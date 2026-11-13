@@ -28,7 +28,7 @@ from .materializer import (
 )
 
 BUNDLED_MARKETPLACE_ROOT = Path(__file__).parent / "bundled"
-PUBLIC_CATALOG_FILE = Path(__file__).parent / "public-catalog.json"
+PUBLIC_CATALOG_FILE = Path(__file__).parent / "api-public-catalog.json"
 
 
 def _effective_marketplace_policy(policy: Any | None) -> Any:

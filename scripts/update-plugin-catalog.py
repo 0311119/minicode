@@ -37,10 +37,10 @@ def github_raw(url: str, revision: str, path: str) -> bytes:
         return response.read()
 
 
-def capture_catalog(root: Path, revision: str, icon_dir: Path) -> dict:
+def capture_catalog(root: Path, revision: str, icon_dir: Path, *, manifest_name: str = "marketplace.json") -> dict:
     if git_revision(root) != revision:
         raise ValueError("The checkout revision does not match the requested revision")
-    catalog = json.loads((root / ".agents/plugins/marketplace.json").read_text(encoding="utf8"))
+    catalog = json.loads((root / ".agents/plugins" / manifest_name).read_text(encoding="utf8"))
     loader = SkillLoader()
     result = []
     icon_dir.mkdir(parents=True, exist_ok=True)
@@ -121,11 +121,14 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("revision")
     parser.add_argument("--source", type=Path)
-    parser.add_argument("--output", type=Path, default=ROOT / "backend/plugins/public-catalog.json")
+    parser.add_argument("--api", action="store_true")
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--icons", type=Path, default=ROOT / "frontend/public/apps/plugin-logos")
     args = parser.parse_args()
+    manifest_name = "api_marketplace.json" if args.api else "marketplace.json"
+    output = args.output or ROOT / "backend/plugins" / ("api-public-catalog.json" if args.api else "public-catalog.json")
     if args.source:
-        catalog = capture_catalog(args.source, args.revision, args.icons)
+        catalog = capture_catalog(args.source, args.revision, args.icons, manifest_name=manifest_name)
     else:
         with tempfile.TemporaryDirectory(prefix="minicode-public-catalog-") as temp:
             checkout = Path(temp) / "plugins"
@@ -133,9 +136,9 @@ def main() -> None:
             subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", REPOSITORY], check=True)
             subprocess.run(["git", "-C", str(checkout), "fetch", "--depth", "1", "origin", args.revision], check=True)
             subprocess.run(["git", "-C", str(checkout), "checkout", "--detach", "FETCH_HEAD"], check=True)
-            catalog = capture_catalog(checkout, args.revision, args.icons)
-    args.output.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
-    print(json.dumps({"revision": catalog["revision"], "plugins": len(catalog["plugins"]), "output": str(args.output)}))
+            catalog = capture_catalog(checkout, args.revision, args.icons, manifest_name=manifest_name)
+    output.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
+    print(json.dumps({"revision": catalog["revision"], "plugins": len(catalog["plugins"]), "output": str(output)}))
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ from backend.plugins.policy import _plugin_policy_from_stack
 
 # Source core-plugins/discoverable.rs. Account-dependent app-only entries are
 # filtered below; MiniCode's packaged computer-use plugin has its own identity.
-DEFAULT_PLUGIN_IDS = frozenset(f"{name}@openai-curated" for name in (
+DEFAULT_PLUGIN_IDS = frozenset(f"{name}@openai-api-curated" for name in (
     "github", "notion", "slack", "gmail", "google-calendar", "google-drive", "openai-developers", "canva",
     "teams", "sharepoint", "outlook-email", "outlook-calendar", "linear", "figma")) | {
     "chrome@openai-bundled", "computer-use@openai-bundled", "computer-use@minicode-bundled"}

@@ -120,18 +120,20 @@ def test_public_catalog_uses_real_pinned_metadata_assets_and_runtime_restriction
     response = env.client.get("/api/plugins/marketplaces", params={"workspace_root": ""})
     assert response.status_code == 200, response.text
     markets = response.json()["marketplaces"]
-    public = next(item for item in markets if item["name"] == "openai-curated")
+    public = next(item for item in markets if item["name"] == "openai-api-curated")
+    assert all(item["name"] != "openai-curated" for item in markets)
     bundled = next(item for item in markets if item["name"] == "minicode-bundled")
-    assert public["revision"] == "0722921d5542fc593105c27bd52630babd8b8c2a"
-    assert len(public["plugins"]) == 65 and len(bundled["plugins"]) == 1
-    assert len({item["id"] for item in public["plugins"]}) == 65
+    assert public["revision"] == "d420d13051bffe4543ed39e30fa46b87148e47dd"
+    assert len(public["plugins"]) == 51 and len(bundled["plugins"]) == 1
+    assert len({item["id"] for item in public["plugins"]}) == 51
+    assert any(item["id"] == "aws-core@openai-api-curated" for item in public["plugins"])
+    assert not any(item["name"] == "gmail" for item in public["plugins"])
     figma = next(item for item in public["plugins"] if item["name"] == "figma")
     assert figma["interface"]["displayName"] == "Figma"
     assert figma["interface"]["shortDescription"] == "Figma design-to-code workflows"
     assert figma["mcp_server_names"] == ["figma"] and len(figma["skill_summaries"]) == 12
     assert figma["installation"]["available"] is False and "oauth_resource" in figma["installation"]["reason"]
     assert next(item for item in public["plugins"] if item["name"] == "remotion")["installation"]["available"] is False
-    assert next(item for item in public["plugins"] if item["name"] == "teams")["installation"]["available"] is False
     source = next(item for item in public["plugins"] if item["name"] == "mixpanel-headless")["source"]
     assert source["sha"] == public["revision"] and source["path"] == "plugins/mixpanel-headless"
     assets = Path(__file__).resolve().parents[2] / "frontend/public"
@@ -139,13 +141,14 @@ def test_public_catalog_uses_real_pinned_metadata_assets_and_runtime_restriction
         for key in ("iconAsset", "iconDarkAsset"):
             if item.get(key):
                 assert (assets / item[key]).is_file()
-    assert sum("iconAsset" in item for item in public["plugins"]) == 61
+    assert sum("iconAsset" in item for item in public["plugins"]) == 48
     logo = env.client.get("/api/plugins/asset", params={"plugin_path": bundled["plugins"][0]["path"], "variant": "logo", "workspace_root": ""})
     assert logo.status_code == 200 and logo.content == (assets / "apps/computer-use.png").read_bytes()
-    for name in ("figma", "remotion", "teams"):
+    for name in ("figma", "remotion"):
         denied = env.client.post("/api/plugins/install", json={"marketplace": public["name"], "plugin_name": name,
             "refresh_marketplace": False, "workspace_root": ""})
         assert denied.status_code == 400
+    assert MarketplaceRegistry(workspace_root=None).get("openai-curated") is None
     assert env.client.get("/api/plugins", params={"workspace_root": ""}).json()["plugins"] == []
 
 

@@ -27,7 +27,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); style.remove(); vi.unstubAllGlobals(); });
 
 it("shows actual names and logos in both the installed and public directory", async () => {
-  const publicCatalog = JSON.parse(readFileSync(resolve(process.cwd(), "../backend/plugins/public-catalog.json"), "utf8"));
+  const publicCatalog = JSON.parse(readFileSync(resolve(process.cwd(), "../backend/plugins/api-public-catalog.json"), "utf8"));
   const figma = publicCatalog.plugins.find((entry: { name: string }) => entry.name === "figma");
   figma.installation = { available: false, reason: figma.runtime_blocker };
   const bundled = { name: "minicode-bundled", directory: "public", isBuiltIn: true, status: "ready", source: {}, plugins: [
@@ -45,13 +45,13 @@ it("shows actual names and logos in both the installed and public directory", as
   expect(installedButton.textContent).toContain("Computer Use");
   expect(getComputedStyle(within(installedButton).getByText("Computer Use")).display).not.toBe("none");
   await waitFor(() => expect(installedButton.querySelector("img")?.getAttribute("src")).toBe("https://test.local/bundled-logo.png"));
-  const figmaButton = await screen.findByRole("button", { name: "查看插件详情 figma@openai-curated" });
+  const figmaButton = await screen.findByRole("button", { name: "查看插件详情 figma@openai-api-curated" });
   const title = within(figmaButton).getByText("Figma");
   expect(getComputedStyle(title).display).not.toBe("none");
   expect(getComputedStyle(title).color).not.toBe("rgba(0, 0, 0, 0)");
   expect(within(figmaButton).getByText("Figma design-to-code workflows")).toBeTruthy();
   expect(new URL(figmaButton.querySelector("img")!.src).pathname).toBe(`/${figma.iconAsset}`);
-  expect(screen.getAllByRole("button", { name: /^查看插件详情 .*@openai-curated$/ })).toHaveLength(65);
+  expect(screen.getAllByRole("button", { name: /^查看插件详情 .*@openai-api-curated$/ })).toHaveLength(51);
   fireEvent.click(figmaButton);
   const detail = screen.getByRole("region", { name: "插件详情" });
   expect(within(detail).getByRole("heading", { name: "Figma" })).toBeTruthy();
