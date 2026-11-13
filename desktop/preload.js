@@ -125,6 +125,10 @@ const runtimeConfig = {
         return () => ipcRenderer.removeListener("minicode:connections:changed", handler);
       },
     },
+    taskPresence: {
+      update: snapshot => ipcRenderer.invoke("minicode:taskPresence:update", snapshot),
+      clear: () => ipcRenderer.invoke("minicode:taskPresence:clear"),
+    },
     preferences: {
       getStartupStatus: () => ipcRenderer.invoke("minicode:preferences:getStartupStatus"),
       openStartupSettings: () => ipcRenderer.invoke("minicode:preferences:openStartupSettings"),

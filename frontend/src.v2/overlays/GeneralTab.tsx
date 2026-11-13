@@ -27,6 +27,37 @@ const FOLLOW_UP_CHOICES = [
   { id: "steer", label: "引导", title: "把新消息立即加入当前任务" },
  ] as const satisfies readonly { id: FollowUpBehavior; label: TranslationKey; title: TranslationKey }[];
 
+const TERMINAL_LOCATION_CHOICES = [
+  { id: "bottom", label: "底部" },
+  { id: "right", label: "右侧" },
+] as const;
+
+const SegmentedPreference = <T extends string,>({ label, value, choices, onSelect, disabled = false }: {
+  label: string;
+  value: T;
+  choices: readonly { id: T; label: TranslationKey; title?: TranslationKey }[];
+  onSelect: (value: T) => void;
+  disabled?: boolean;
+}) => {
+  const { t } = useI18n();
+  return <div className="settings-segmented settings-general-segmented" role="radiogroup" aria-label={label}
+    onKeyDown={event => {
+      if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const current = choices.findIndex(choice => choice.id === value);
+      const index = event.key === "Home" ? 0 : event.key === "End" ? choices.length - 1
+        : (current + (["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 1) + choices.length) % choices.length;
+      const next = choices[index].id;
+      onSelect(next);
+      event.currentTarget.querySelector<HTMLButtonElement>(`[data-value="${next}"]`)!.focus();
+    }}>
+    {choices.map(choice => <button key={choice.id} type="button" role="radio" className="settings-segment"
+      title={choice.title && t(choice.title)} data-value={choice.id} data-active={value === choice.id} disabled={disabled}
+      aria-checked={value === choice.id} tabIndex={value === choice.id ? 0 : -1}
+      onClick={() => onSelect(choice.id)}>{t(choice.label)}</button>)}
+  </div>;
+};
+
 export const GeneralTab = ({
   active = true,
   onOpenLicenses,
@@ -40,6 +71,7 @@ export const GeneralTab = ({
   const followUpBehavior = useAppStore((s) => s.followUpBehavior);
   const setFollowUpBehavior = useAppStore((s) => s.setFollowUpBehavior);
   const modifierSymbol = navigator.platform.startsWith("Mac") ? "⌘" : "^";
+  const invertFollowUpShortcutLabel = formatShortcut(sendShortcut === "enter" ? "Mod+Enter" : "Mod+Shift+Enter");
   return (
     <div className="settings-general-groups">
       {isDesktop() && <DesktopGeneralPreferences active={active} onOpenLicenses={onOpenLicenses} />}
@@ -52,19 +84,9 @@ export const GeneralTab = ({
             {SEND_SHORTCUT_CHOICES.map(choice => <option key={choice.id} value={choice.id} title={t(choice.title)}>{t(choice.label, { modifierSymbol })}</option>)}
           </SelectMenu>
         </SettingsRow>
-        <SettingsRow title={t("跟进行为")} description={t("任务运行时发送新消息的方式。")}>
-          <div className="settings-segmented settings-follow-up-segmented" role="radiogroup" aria-label={t("跟进行为")} onKeyDown={event => {
-            if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
-            event.preventDefault();
-            const next = event.key === "Home" ? "queue" : event.key === "End" ? "steer" : followUpBehavior === "queue" ? "steer" : "queue";
-            setFollowUpBehavior(next);
-            event.currentTarget.querySelector<HTMLButtonElement>(`[data-value="${next}"]`)!.focus();
-          }}>
-            {FOLLOW_UP_CHOICES.map(choice => <button key={choice.id} type="button" role="radio" className="settings-segment"
-              title={t(choice.title)} data-value={choice.id} data-active={followUpBehavior === choice.id}
-              aria-checked={followUpBehavior === choice.id} tabIndex={followUpBehavior === choice.id ? 0 : -1}
-              onClick={() => setFollowUpBehavior(choice.id)}>{t(choice.label)}</button>)}
-          </div>
+        <SettingsRow title={t("跟进行为")} description={t("MiniCode 运行时将后续消息排队，或引导当前任务。按 {invertFollowUpShortcutLabel} 可对单条消息执行相反行为。", { invertFollowUpShortcutLabel })}>
+          <SegmentedPreference label={t("跟进行为")} value={followUpBehavior} choices={FOLLOW_UP_CHOICES}
+            onSelect={setFollowUpBehavior} disabled={!active} />
         </SettingsRow>
       </SettingsGroup>
 
@@ -173,12 +195,17 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
           <option value="auto">{t("自动检测")}</option><option value="zh-CN">简体中文</option><option value="en-US">English</option>
         </SelectMenu>
       </SettingsRow>
+      {desktop()!.platformInfo.platform === "darwin" && <SettingsRow title={t("在菜单栏中显示")} description={t("主窗口关闭后，仍在 macOS 菜单栏中保留 MiniCode。")}>
+        <button type="button" className="settings-toggle" role="switch" aria-label={t("在菜单栏中显示 MiniCode")}
+          aria-checked={preferences.macMenuBarEnabled} data-active={preferences.macMenuBarEnabled}
+          onClick={() => void update({ macMenuBarEnabled: !preferences.macMenuBarEnabled })}><span /></button>
+      </SettingsRow>}
       <SettingsRow title={t("关闭窗口前确认")} description={preferences.confirmBeforeClose === "keyboardOnly" ? t("当关闭标签页快捷键将关闭窗口时提醒。") : t("选择何时在关闭窗口前提醒；Alt+F4 和关闭按钮仅在始终确认时提醒。")}>
         <SelectMenu ariaLabel={t("关闭窗口前确认")} className="settings-select settings-select-regular" align="end" disabled={!active} value={preferences.confirmBeforeClose} onValueChange={(value) => void update({ confirmBeforeClose: value as typeof preferences.confirmBeforeClose })}>
           <option value="never">{t("从不")}</option><option value="keyboardOnly">{t("仅关闭快捷键")}</option><option value="always">{t("始终")}</option>
         </SelectMenu>
       </SettingsRow>
-      <SettingsRow title={t("默认使用完整视图")} description={t("新建聊天时，将聊天和内容显示在同一个标签页栏中")}>
+      <SettingsRow title={t("默认使用完整视图")} description={t("在新聊天中以完整视图打开内容标签页。")}>
         <button type="button" className="settings-toggle" role="switch" aria-label={t("默认使用完整视图")}
           aria-checked={preferences.defaultWorkspaceFullView} data-active={preferences.defaultWorkspaceFullView}
           onClick={() => void update({ defaultWorkspaceFullView: !preferences.defaultWorkspaceFullView })}><span /></button>
@@ -194,6 +221,15 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
           aria-checked={preferences.showBottomPanel} data-active={preferences.showBottomPanel}
           onClick={() => void update({ showBottomPanel: !preferences.showBottomPanel })}><span /></button>
       </SettingsRow>
+      <SettingsRow title={t("默认终端位置")} description={t("选择终端快捷键和环境动作打开终端标签页的位置。")}>
+        <SegmentedPreference label={t("默认终端位置")} value={preferences.defaultTerminalLocation} choices={TERMINAL_LOCATION_CHOICES}
+          onSelect={location => void update({ defaultTerminalLocation: location })} disabled={!active} />
+      </SettingsRow>
+      {desktop()!.platformInfo.platform !== "win32" && <SettingsRow title={t("任务运行时防止睡眠")} description={t("MiniCode 执行任务时保持电脑唤醒。")}>
+        <button type="button" className="settings-toggle" role="switch" aria-label={t("任务运行时防止睡眠")}
+          aria-checked={preferences.preventSleepWhileRunning} data-active={preferences.preventSleepWhileRunning}
+          onClick={() => void update({ preventSleepWhileRunning: !preferences.preventSleepWhileRunning })}><span /></button>
+      </SettingsRow>}
       <SettingsRow title={t("自动归档闲置聊天")} description={t("在一段时间没有活动后归档本地聊天。") }>
         <SelectMenu ariaLabel={t("自动归档闲置聊天")} className="settings-select settings-select-regular" align="end" disabled={!active}
           value={String(preferences.autoArchiveAfterDays)} onValueChange={value => void update({ autoArchiveAfterDays: Number(value) as typeof preferences.autoArchiveAfterDays })}>

@@ -39,6 +39,7 @@
   --surface-selected: color-mix(in oklab, var(--text-primary) 5%, transparent);
   --surface-panel:   oklch(0.269 0 0);
   --surface-raised:  oklch(0.277 0 0);
+  --surface-island:  oklch(0.293 0 0);
   --surface-hover:   oklch(0.293 0 0);
   --surface-active:  oklch(0.321 0 0);
 
@@ -214,6 +215,7 @@
   --shadow-refined-focus: 0 0 0 3px var(--accent-soft);
   --shadow-popover: 0 0 0 .5px var(--border-subtle), 0 8px 24px -6px oklch(0 0 0 / 0.24);
   --shadow-composer: 0 1px 2px oklch(0 0 0 / 0.04), 0 4px 12px oklch(0 0 0 / 0.04);
+  --shadow-island: 0 0 0 .5px var(--border-soft), 0 3px 7.5px oklch(0 0 0 / 0.04), 0 0 20px oklch(0 0 0 / 0.05);
 
   /* ── Glass effects (精致版毛玻璃) ────────────────────── */
   --glass-backdrop: blur(12px) saturate(150%);
@@ -274,6 +276,10 @@
   --easing-panel: linear(0, 0.1024, 0.3007, 0.5008, 0.6662, 0.7889, 0.8735, 0.9285, 0.9623, 0.982, 0.9928, 0.9982, 1.0006, 1.0014, 1.0015, 1.0013, 1);
   --transition-panel-sidebar: var(--duration-panel-sidebar) var(--easing-panel-sidebar);
   --transition-panel: var(--duration-panel) var(--easing-panel);
+  /* Codex summary panels: duration 0.3s, bounce 0.01. */
+  --duration-summary-panel: 300ms;
+  --easing-summary-panel: linear(0, 0.0749, 0.2265, 0.39, 0.5371, 0.6582, 0.7528, 0.8241, 0.8764, 0.9142, 0.9409, 0.9597, 0.9727, 0.9816, 0.9877, 0.9918, 0.9946, 0.9964, 0.9977, 0.9985, 1);
+  --transition-summary-panel: var(--duration-summary-panel) var(--easing-summary-panel);
 
   /* Z-index scale */
   --z-base: 0;
@@ -418,6 +424,7 @@
   --surface-selected: color-mix(in oklab, var(--text-primary) 5%, transparent);
   --surface-panel:   oklch(0.960 0 0);
   --surface-raised:  oklch(1 0 0);
+  --surface-island:  oklch(1 0 0);
   --surface-hover:   oklch(0.940 0 0);
   --surface-active:  oklch(0.915 0 0);
 
@@ -526,6 +533,7 @@
   --shadow-strong-overlay: 0 10px 30px oklch(0.15 0.005 250 / 0.22);
   --shadow-popover: 0 0 0 .5px var(--border-subtle), 0 8px 24px -6px oklch(0 0 0 / 0.16);
   --shadow-composer: 0 1px 2px oklch(0 0 0 / 0.04), 0 4px 12px oklch(0 0 0 / 0.04);
+  --shadow-island: 0 0 0 .5px var(--border-soft), 0 3px 7.5px oklch(0 0 0 / 0.04), 0 0 20px oklch(0 0 0 / 0.05);
 
   /* Backward-compat aliases (mirror :root layout). */
   --surface-elevated:     var(--surface-raised);

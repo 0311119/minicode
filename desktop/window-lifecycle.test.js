@@ -33,6 +33,7 @@ test("actual main drain retains a failed closed-window operation and retries it 
     module: { exports: {} }, Promise, RealtimeVoiceManager,
     remoteDesktop: null,
     popoutWindow: { dispose() { events.push("popout-stopped"); } },
+    taskPresence: { dispose() { events.push("task-presence-stopped"); } },
     dictationHotkeys: { async dispose() { events.push("dictation-stopped"); } },
     generalMaintenance: null, petManager: null, petInitialization: null,
     EMBEDDED_BROWSER_TOKEN: "owned-fixture-token",
@@ -59,6 +60,7 @@ test("actual main drain retains a failed closed-window operation and retries it 
   assert.equal(lifecycle.windowCleanupTasks.size, 0);
   assert.ok(events.indexOf("window-pty-exited") < events.indexOf("backend-exited"));
   assert.ok(events.indexOf("dictation-stopped") < events.indexOf("backend-exited"));
+  assert.ok(events.indexOf("task-presence-stopped") < events.indexOf("backend-exited"));
 });
 
 test("actual rollback preparation orders committed closes, backend exit and trusted compatibility CLI", async () => {

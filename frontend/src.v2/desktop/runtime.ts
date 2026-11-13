@@ -377,6 +377,8 @@ export interface DesktopPreferences extends DictationPreferences {
   confettiEnabled: boolean;
   autoDownloadUpdates: boolean;
   defaultTerminalLocation: "bottom" | "right";
+  macMenuBarEnabled: boolean;
+  preventSleepWhileRunning: boolean;
   composerPlainTextMode: boolean;
   primaryNumberShortcutTarget: "tabs" | "sidebar";
   externalBrowserLinkShortcut: "unassigned" | "primary" | "alt" | "primaryShift";
@@ -400,6 +402,19 @@ export type DesktopPreferencesPatch = Partial<Omit<DesktopPreferences,
 export interface DesktopPreferenceTargets {
   fileOpenTargets: FileOpenTarget[];
   terminalShellTargets: Array<{ id: DesktopPreferences["terminalShell"]; label: string }>;
+}
+export interface DesktopTrayThread {
+  conversationId: string;
+  title: string;
+  projectLabel: string;
+  isProjectless: boolean;
+}
+export interface DesktopTaskPresence {
+  hasRunningLocalTask: boolean;
+  runningThreads: DesktopTrayThread[];
+  unreadThreads: DesktopTrayThread[];
+  pinnedThreads: DesktopTrayThread[];
+  recentThreads: DesktopTrayThread[];
 }
 export interface BrowserHistoryVisit { id: string; url: string; title: string; visitTime: number; source: "agent" | "other" }
 export interface BrowserCaptureRequest { id: string; conversationId: string; expectedUrl: string; rect?: { x: number; y: number; width: number; height: number }; viewport?: { width: number; height: number } }
@@ -432,6 +447,10 @@ export type DesktopVoiceRequest = { type: "cancel"; requestId: string } | {
 };
 
 export interface MiniCodeDesktop {
+  taskPresence: {
+    update(snapshot: DesktopTaskPresence): Promise<void>;
+    clear(): Promise<void>;
+  };
   personalizations?: {
     listHosts(): Promise<PersonalizationHost[]>;
     request(hostId: string, action: PersonalizationAction, payload?: unknown): Promise<unknown>;

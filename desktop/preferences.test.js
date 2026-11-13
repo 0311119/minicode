@@ -32,13 +32,16 @@ test("Source General view, Popout and Toys defaults are off and durable without 
   const initial = preferences.getPreferences();
   assert.equal(initial.defaultWorkspaceFullView, false); assert.equal(initial.popoutWindowShortcut, null);
   assert.equal(initial.popoutWindowProjectlessDefault, false); assert.equal(initial.confettiEnabled, false);
+  assert.equal(initial.macMenuBarEnabled, true); assert.equal(initial.preventSleepWhileRunning, false);
   preferences.setPreferences({ defaultTerminalLocation: "right", defaultPermissionMode: "plan", defaultWorkspaceFullView: true,
-    popoutWindowShortcut: "CommandOrControl+Alt+P", popoutWindowProjectlessDefault: true, confettiEnabled: true });
+    popoutWindowShortcut: "CommandOrControl+Alt+P", popoutWindowProjectlessDefault: true, confettiEnabled: true,
+    macMenuBarEnabled: false, preventSleepWhileRunning: true });
   preferences.init(file);
   const saved = preferences.getPreferences();
   assert.equal(saved.defaultTerminalLocation, "right"); assert.equal(saved.defaultPermissionMode, "plan");
   assert.equal(saved.defaultWorkspaceFullView, true); assert.equal(saved.popoutWindowShortcut, "CommandOrControl+Alt+P");
   assert.equal(saved.popoutWindowProjectlessDefault, true); assert.equal(saved.confettiEnabled, true);
+  assert.equal(saved.macMenuBarEnabled, false); assert.equal(saved.preventSleepWhileRunning, true);
 });
 
 test("persisted preferences drive close and typed notification policy after restart", () => {
@@ -444,7 +447,7 @@ test("native selection preserves backend-minted roots and restores only the exac
   security.init({ initialRoots: [first], trustedRootsFile: ledger });
   fs.writeFileSync(ledger, JSON.stringify({ version: 1, roots: [first, task] }));
   security.rememberTrustedWorkspaceRoot(picked);
-  assert.equal(JSON.parse(fs.readFileSync(ledger, "utf8")).roots.includes(task), true);
+  assert.equal(JSON.parse(fs.readFileSync(ledger, "utf8")).roots.includes(fs.realpathSync(task)), true);
   assert.equal(security.restoreTrustedWorkspaceRoot(task), fs.realpathSync(task));
   assert.equal(security.restoreTrustedWorkspaceRoot(path.join(directory, "base")), "");
   assert.equal(security.isWithinTrustedWorkspace(path.join(directory, "base", "another-task")), false);

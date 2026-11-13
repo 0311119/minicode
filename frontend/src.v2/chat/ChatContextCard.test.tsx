@@ -187,6 +187,31 @@ describe("ChatContextCard", () => {
     expect(screen.getByText("Layout guide")).toBeTruthy();
   });
 
+  it("makes the exiting card inert and restores the same surface on a rapid reopen", async () => {
+    useAppStore.setState({ reducedMotion: false });
+    const { container } = render(<ChatContextCard />);
+    const card = screen.getByRole("dialog", { name: "工作区上下文摘要" });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(card.getAttribute("aria-hidden")).toBe("true");
+    expect(card.hasAttribute("inert")).toBe(true);
+    expect(card.dataset.state).toBe("hidden");
+    act(() => useAppStore.getState().setContextCardCollapsed(false));
+    expect(screen.getByRole("dialog", { name: "工作区上下文摘要" })).toBe(card);
+    expect(card.hasAttribute("inert")).toBe(false);
+    expect(card.dataset.state).toBe("visible");
+    expect(container.querySelectorAll(".mc-chat-context-card")).toHaveLength(1);
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(container.querySelector(".mc-chat-context-card")).toBeNull(), { timeout: 2000 });
+  });
+
+  it("removes the summary with reduced motion without changing its saved pin choice or draft", async () => {
+    useAppStore.setState({ reducedMotion: true, contextCardPinned: true, draft: "Keep the summary draft" });
+    const { container } = render(<ChatContextCard displayMode="gutter" />);
+    act(() => useAppStore.getState().setContextCardCollapsed(true));
+    await waitFor(() => expect(container.querySelector(".mc-chat-context-card")).toBeNull());
+    expect(useAppStore.getState()).toMatchObject({ contextCardPinned: true, draft: "Keep the summary draft" });
+  });
+
   it("leaves the chat summary closed without an overlapping floating glyph", () => {
     useAppStore.setState({ appMode: "chat", contextCardCollapsed: true });
     render(<ChatContextCard />);
@@ -663,7 +688,7 @@ describe("ChatContextCard", () => {
     expect(screen.getByText("layout-reference.png")).toBeTruthy();
     act(() => useAppStore.getState().setContextCardCollapsed(true));
     act(() => useAppStore.setState({ appMode: "cowork" }));
-    expect(container.firstChild).toBeNull();
+    expect(container.querySelector('.mc-chat-context-card[data-state="visible"]')).toBeNull();
     act(() => useAppStore.getState().setContextCardCollapsed(false));
     expect(screen.getByText("layout-reference.png")).toBeTruthy();
     expect(screen.getByText("Layout guide")).toBeTruthy();

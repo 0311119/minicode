@@ -1,12 +1,11 @@
 .chat-pane {
-  --chat-context-card-expanded-width: 306px;
+  --chat-context-card-expanded-width: 300px;
   container: chat-pane / inline-size;
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
 }
-
 .chat-pane-layout {
   position: relative;
   grid-column: 1;
@@ -33,6 +32,8 @@
     "messages"
     "composer";
   grid-template-rows: auto minmax(0, 1fr) auto;
+  transform: translateX(var(--summary-content-shift, 0px));
+  transition: transform var(--transition-summary-panel);
 }
 
 .chat-pane-search {
@@ -46,13 +47,8 @@
   --mc-chat-width: 736px;
 }
 
-.chat-pane-layout:has(> .mc-chat-context-card[data-display-mode="shift"]) {
+.chat-pane-layout:has(> .mc-chat-context-card[data-display-mode="shift"][data-state="visible"]) {
   --summary-content-shift: -157px;
-}
-
-.chat-pane-layout:has(> .mc-chat-context-card[data-surface="inline"]) > .chat-pane-main {
-  transform: translateX(var(--summary-content-shift));
-  transition: transform var(--duration-fast) var(--easing-enter);
 }
 
 .mc-chat-context-card[data-surface="inline"] {
@@ -113,7 +109,6 @@
 .chat-change-deleted { color: var(--diff-removed-foreground); }
 
 .mc-chat-context-card {
-  --mc-context-card-expanded-bg: color-mix(in oklch, var(--surface-page) 86%, var(--surface-base));
   min-width: 0;
   min-height: 0;
   width: 100%;
@@ -126,14 +121,17 @@
   align-self: start;
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--border-subtle);
+  border: 0;
   border-radius: var(--radius-lg);
-  background: var(--surface-page);
+  background: var(--surface-island);
   color: var(--text-secondary);
   font-size: var(--text-sm);
   line-height: 1.5;
-  box-shadow: var(--shadow-soft);
-  animation: mc-context-card-in var(--duration-fast) var(--easing-enter);
+  box-shadow: var(--shadow-island);
+}
+
+.mc-chat-context-card[data-state="hidden"] {
+  pointer-events: none;
 }
 
 .mc-chat-context-card[data-surface="popover"] {
@@ -435,19 +433,6 @@
   font-size: var(--text-xs);
 }
 
-html[data-theme="dark"] .mc-chat-context-card {
-  --mc-context-card-expanded-bg: color-mix(in oklch, var(--surface-sidebar) 86%, var(--surface-page));
-  background: var(--mc-context-card-expanded-bg);
-  border-color: color-mix(in oklch, var(--border-strong) 68%, transparent);
-  box-shadow: none;
-}
-
-html[data-theme="light"] .mc-chat-context-card {
-  --mc-context-card-expanded-bg: var(--surface-base);
-  background: var(--mc-context-card-expanded-bg);
-  box-shadow: var(--shadow-soft);
-}
-
 @container chat-pane (max-width: 900px) {
   .chat-pane-layout:has(> .mc-chat-context-card[data-surface="inline"]) {
     grid-template-columns: minmax(0, 1fr);
@@ -477,9 +462,4 @@ html[data-theme="light"] .mc-chat-context-card {
     transition: none;
     animation: none;
   }
-}
-
-@keyframes mc-context-card-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
 }

@@ -457,6 +457,11 @@ function registerIpcHandlers() {
     return discoveringPreferenceTargets;
   };
   ipcMain.handle("minicode:preferences:get", withMainSender("minicode:preferences:get", () => preferencesSnapshot()));
+  ipcMain.handle("minicode:taskPresence:update", withMainSender("minicode:taskPresence:update", (event, snapshot) => {
+    const record = getWindowRecord(getWin(event));
+    ctx.taskPresence.update(event.sender, snapshot, record.remoteHostId);
+  }));
+  ipcMain.handle("minicode:taskPresence:clear", withMainSender("minicode:taskPresence:clear", event => ctx.taskPresence.releaseOwner(event.sender.id)));
   ipcMain.handle("minicode:preferences:getTargets", withMainSender("minicode:preferences:getTargets", () => preferenceTargets()));
   ipcMain.handle("minicode:dictation:get", withMainSender("minicode:dictation:get", () => ctx.dictationHotkeys.get()));
   ipcMain.handle("minicode:dictation:getLocalRuntime", withMainSender("minicode:dictation:getLocalRuntime", () => {
@@ -514,6 +519,7 @@ function registerIpcHandlers() {
     if ("popoutWindowShortcut" in patch) ctx.popoutWindow.update(patch);
     else ctx.desktopPreferences.setPreferences(patch);
     if ("localeOverride" in patch) ctx.onLocaleChanged();
+    if ("macMenuBarEnabled" in patch || "preventSleepWhileRunning" in patch) ctx.taskPresence.syncPreferences();
     const snapshot = await preferencesSnapshot();
     for (const window of ctx.getMainWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
     return snapshot;

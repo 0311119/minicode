@@ -11,6 +11,10 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
     ["发送快捷键", "选择 Enter 或 Ctrl+Enter 发送消息。", "发送 换行 输入"],
     ["纯文本输入", "编写消息时，将代码、Markdown 和链接保留为字面文本。", "plain text rich composer 富文本 输入 代码 列表 链接"],
     ["跟进行为", "选择运行中的消息排队或引导方式。", "队列 补充 消息"],
+    ["默认终端位置", "选择终端快捷键和环境动作打开终端标签页的位置。", "terminal location bottom right 终端 底部 右侧 快捷键"],
+    ["在菜单栏中显示", "主窗口关闭后，仍在 macOS 菜单栏中保留 MiniCode。", "macOS tray menu bar 菜单栏 常驻"],
+    ["任务运行时防止睡眠", "MiniCode 执行任务时保持电脑唤醒。", "prevent sleep awake power 保持唤醒 电源 睡眠 运行"],
+    ["默认使用完整视图", "在新聊天中以完整视图打开内容标签页。", "full view content tabs 完整视图 内容 标签页"],
     ["自动下载更新", "发现新版本时自动下载；安装前仍会确认并检查未保存的工作。关闭后可在“帮助”菜单手动下载。", "update auto download 更新 版本 下载 安装 手动 检查更新"],
   ]),
   ...options("appearance", [

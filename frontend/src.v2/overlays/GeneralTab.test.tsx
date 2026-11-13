@@ -5,23 +5,29 @@ import { GeneralTab } from "./GeneralTab";
 import { useAppStore } from "../stores";
 import type { DesktopPreferenceTargets } from "../desktop/runtime";
 
-const fixture = vi.hoisted(() => ({ update: vi.fn(), updates: vi.fn(), preferences: {
+const fixture = vi.hoisted(() => ({ update: vi.fn(), updates: vi.fn(), platform: "linux", preferences: {
   defaultTaskDirectory: "C:/AuthoredTasks", taskDirectoryOverride: "C:/AuthoredTasks",
   fileOpenTarget: "minicode", terminalShell: "system",
   localeOverride: "zh-CN", confirmBeforeClose: "keyboardOnly", showFullAccess: true, showBottomPanel: true,
   autoArchiveAfterDays: 0, localHistoryCompression: false, notificationSound: "none", turnCompletionNotifications: "never",
   permissionNotifications: false, questionNotifications: false, showContextWindowUsage: false,
   defaultWorkspaceFullView: false, popoutWindowShortcut: null as string | null, popoutWindowProjectlessDefault: false, confettiEnabled: false,
+  defaultTerminalLocation: "bottom", macMenuBarEnabled: true, preventSleepWhileRunning: false,
 }, targets: null as DesktopPreferenceTargets | null, targetsError: "" }));
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: fixture.preferences, error: "", update: fixture.update }) }));
 vi.mock("../hooks/useDesktopPreferenceTargets", () => ({ useDesktopPreferenceTargets: () => ({ targets: fixture.targets, error: fixture.targetsError }) }));
 vi.mock("../hooks/usePluginsFeature", () => ({ usePluginsFeature: () => ({ enabled: false, locked: false, error: "" }), setPluginsFeatureEnabled: vi.fn() }));
-vi.mock("../desktop/runtime", () => ({ isDesktop: () => true, desktop: () => ({ platformInfo: { platform: "linux" }, updates: { getStatus: fixture.updates } }) }));
+vi.mock("../desktop/runtime", () => ({ isDesktop: () => true, desktop: () => ({ platformInfo: { platform: fixture.platform },
+  preferences: { getStartupStatus: async () => false }, updates: { getStatus: fixture.updates } }) }));
 beforeEach(() => {
   vi.clearAllMocks(); fixture.update.mockResolvedValue(undefined);
   fixture.targets = { fileOpenTargets: [{ id: "minicode", label: "MiniCode", kind: "editor" }], terminalShellTargets: [] };
   fixture.targetsError = "";
   fixture.preferences.popoutWindowShortcut = null;
+  fixture.platform = "linux";
+  fixture.preferences.defaultTerminalLocation = "bottom";
+  fixture.preferences.macMenuBarEnabled = true;
+  fixture.preferences.preventSleepWhileRunning = false;
   fixture.preferences.defaultWorkspaceFullView = false; fixture.preferences.popoutWindowProjectlessDefault = false; fixture.preferences.confettiEnabled = false;
   useAppStore.setState({ draft: "Original unsent draft", attachments: [], composerPlainTextMode: false, sendShortcut: "enter", followUpBehavior: "queue" });
 });
@@ -41,10 +47,12 @@ it("keeps unrelated settings usable while application discovery is loading or fa
   expect(useAppStore.getState().draft).toBe("Original unsent draft");
 });
 
-it("keeps Source's conditional directory Reset while removing the three Source-absent General entry types", () => {
+it("keeps the conditional directory Reset and source terminal setting while preserving the unsent draft", () => {
   render(<GeneralTab />);
   expect(screen.getByRole("button", { name: "重置" })).toBeTruthy();
-  expect(screen.queryByRole("radiogroup", { name: "默认终端位置" })).toBeNull();
+  expect(screen.getByRole("radiogroup", { name: "默认终端位置" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("radio", { name: "右侧" }));
+  expect(fixture.update).toHaveBeenLastCalledWith({ defaultTerminalLocation: "right" });
   expect(screen.queryByLabelText("新任务默认权限")).toBeNull();
   expect(screen.queryByText("高级")).toBeNull();
   expect(screen.queryByRole("button", { name: "检查更新" })).toBeNull();
@@ -52,6 +60,28 @@ it("keeps Source's conditional directory Reset while removing the three Source-a
   expect(fixture.updates).not.toHaveBeenCalled();
   expect(fixture.preferences.taskDirectoryOverride).toBe("C:/AuthoredTasks");
   expect(useAppStore.getState().draft).toBe("Original unsent draft");
+});
+
+it("renders native task power on supported platforms and menu bar availability only on macOS", () => {
+  fixture.platform = "darwin";
+  const view = render(<GeneralTab />);
+  fireEvent.click(screen.getByRole("switch", { name: "在菜单栏中显示 MiniCode" }));
+  fireEvent.click(screen.getByRole("switch", { name: "任务运行时防止睡眠" }));
+  expect(fixture.update.mock.calls).toEqual([[{ macMenuBarEnabled: false }], [{ preventSleepWhileRunning: true }]]);
+  fixture.platform = "win32";
+  view.rerender(<GeneralTab />);
+  expect(screen.queryByRole("switch", { name: "在菜单栏中显示 MiniCode" })).toBeNull();
+  expect(screen.queryByRole("switch", { name: "任务运行时防止睡眠" })).toBeNull();
+  expect(useAppStore.getState().draft).toBe("Original unsent draft");
+});
+
+it("describes the actual inverse follow-up shortcut for the selected send behavior", () => {
+  const view = render(<GeneralTab />);
+  expect(screen.getByText(/按 Ctrl \+ Enter 可对单条消息执行相反行为/)).toBeTruthy();
+  act(() => useAppStore.setState({ sendShortcut: "mod-enter" }));
+  view.rerender(<GeneralTab />);
+  expect(screen.getByText(/按 Ctrl \+ Shift \+ Enter 可对单条消息执行相反行为/)).toBeTruthy();
+  expect(screen.getByText("在新聊天中以完整视图打开内容标签页。")).toBeTruthy();
 });
 
 it("writes the actual full-view, standalone Popout and Toys preference fields without firing a celebration", () => {

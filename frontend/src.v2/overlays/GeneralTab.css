@@ -5,14 +5,14 @@
   min-width: 0;
 }
 
-.settings-segmented.settings-follow-up-segmented {
+.settings-segmented.settings-general-segmented {
   padding: 0;
   gap: 2px;
   border: 0;
   background: transparent;
 }
 
-.settings-follow-up-segmented .settings-segment {
+.settings-general-segmented .settings-segment {
   min-height: 24px;
   border: 0;
   border-radius: 999px;
@@ -20,7 +20,7 @@
   font-weight: var(--fw-regular);
 }
 
-.settings-follow-up-segmented .settings-segment[data-active="true"] {
+.settings-general-segmented .settings-segment[data-active="true"] {
   border: 0;
   background: var(--surface-selected);
 }

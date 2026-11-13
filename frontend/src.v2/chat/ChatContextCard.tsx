@@ -10,6 +10,7 @@ import {
   Terminal,
 } from "../lib/icons";
 import { useEffect, useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { BrandIcon } from "../components/BrandIcon";
 import { RollingNumber } from "../components/RollingNumber";
@@ -53,6 +54,37 @@ import { openSettings } from "../lib/settings-navigation";
 import { handoffConversationWorktree } from "../lib/handoff-worktree";
 import "./ChatContextCard.css";
 
+const SUMMARY_MOTION = {
+  visible: { opacity: 1, transform: "translateX(0%)" },
+  hidden: { opacity: 0, transform: "translateX(100%)" },
+};
+
+const ContextCardSurface = ({ surface, displayMode, label, children }: {
+  surface: "inline" | "popover";
+  displayMode: ReturnType<typeof threadSummaryDisplayMode>;
+  label: string;
+  children: React.ReactNode;
+}) => {
+  const present = useIsPresent();
+  const reducedMotion = useAppStore(state => state.reducedMotion);
+  return <motion.aside
+    id="thread-summary-panel"
+    className="mc-chat-context-card"
+    role={surface === "popover" ? "dialog" : undefined}
+    data-surface={surface}
+    data-display-mode={displayMode}
+    data-state={present ? "visible" : "hidden"}
+    data-collapsed={!present}
+    aria-label={label}
+    aria-hidden={!present || undefined}
+    {...(!present ? { inert: "" } : {})}
+    variants={SUMMARY_MOTION}
+    initial={reducedMotion ? false : "hidden"}
+    animate="visible"
+    exit="hidden"
+    transition={{ type: "spring", duration: reducedMotion ? 0 : 0.3, bounce: 0.01 }}
+  >{children}</motion.aside>;
+};
 
 interface ContextAttachment {
   id: string;
@@ -518,18 +550,12 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
   };
   const openBackgroundTasks = () => useAppStore.getState().setRightStackTab("tasks");
 
-  if (contextCount === 0 || surface === null) return null;
-
   return (
-    <aside
-      id="thread-summary-panel"
-      className="mc-chat-context-card"
-      role={popover ? "dialog" : undefined}
-      data-surface={surface}
-      data-display-mode={displayMode}
-      data-state="visible"
-      data-collapsed={collapsed ? "true" : "false"}
-      aria-label={tr("工作区上下文摘要")}
+    <AnimatePresence initial={false}>
+    {contextCount > 0 && surface !== null && <ContextCardSurface
+      surface={surface}
+      displayMode={displayMode}
+      label={tr("工作区上下文摘要")}
     >
       <header className="mc-chat-context-card-header">
         {hasWorkspace ? <button type="button" className="mc-chat-context-project-name" aria-label={tr("查看工作区：{v0}", { v0: shortPath(workingDirectory) })}
@@ -711,6 +737,7 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
         { label: workspaceGit?.isWorktree ? tr("移到本地") : tr("移动到工作树"), disabled: !workspaceGit?.branch,
           onClick: () => { void handoffConversationWorktree(conversationId!, shortPath(workingDirectory), workspaceGit?.isWorktree ? "local" : "worktree"); } },
       ]} />}
-    </aside>
+    </ContextCardSurface>}
+    </AnimatePresence>
   );
 };

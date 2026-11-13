@@ -35,7 +35,7 @@ const resize = (width: number) => {
     }
   });
 };
-const summary = () => screen.queryByLabelText("工作区上下文摘要");
+const summary = () => document.querySelector<HTMLElement>('.mc-chat-context-card[data-state="visible"]');
 const toggle = () => screen.getByRole("button", { name: "切换摘要" });
 
 beforeEach(() => {

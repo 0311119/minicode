@@ -1,4 +1,4 @@
-const { app, BrowserWindow, crashReporter, dialog, globalShortcut, Menu, Notification, powerMonitor, protocol, safeStorage, session, shell, webContents } = require("electron");
+const { app, BrowserWindow, crashReporter, dialog, globalShortcut, Menu, nativeImage, Notification, powerMonitor, powerSaveBlocker, protocol, safeStorage, session, shell, Tray, webContents } = require("electron");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
@@ -34,6 +34,7 @@ const { createPetManager } = require("./pet-manager");
 const { createPetActionBridge } = require("./pet-action-bridge");
 const { createDictationHotkeys } = require("./dictation-hotkeys");
 const { createPopoutWindow } = require("./popout-window");
+const { createTaskPresence } = require("./task-presence");
 const { RemoteDesktop } = require("./remote-desktop");
 let remoteDesktop = null;
 let petManager = null;
@@ -243,6 +244,32 @@ function resolveDesktopIconPath() {
 }
 
 const DESKTOP_ICON_PATH = resolveDesktopIconPath();
+const taskPresence = createTaskPresence({ app, Tray, Menu, nativeImage, powerSaveBlocker,
+  getPreferences: desktopPreferences.getPreferences,
+  iconPath: path.join(__dirname, "build", "trayTemplate.png"),
+  onOpenApp: windowManager.createMainWindow,
+  onNewChat: async () => {
+    const window = windowManager.getMainWindow();
+    if (!window) return windowManager.createNewWindow();
+    windowManager.focusMainWindow(window);
+    window.webContents.send("minicode:menu:new-chat");
+  },
+  onOpenThread: async thread => {
+    const existing = windowManager.getMainWindows().find(window =>
+      (windowManager.getWindowRecord(window).remoteHostId ?? null) === thread.remoteHostId);
+    if (existing) {
+      dispatchDeepLink({ kind: "conversation", conversationId: thread.conversationId }, existing);
+    } else {
+      const host = thread.remoteHostId ? await getRemoteDesktop().connect(thread.remoteHostId) : null;
+      await windowManager.createNewWindow({ conversationId: thread.conversationId,
+        remoteHostId: thread.remoteHostId, runtime: host?.runtime() ?? null });
+    }
+  },
+  onError: error => {
+    appendDesktopLog(`[tray] ${error.message}`);
+    dialog.showErrorBox(app.getName(), error.message);
+  },
+});
 
 // Logging wrapper that also tracks the log path in startupFailureState
 function appendDesktopLog(message) {
@@ -1204,12 +1231,14 @@ windowManager.init({
     updater.registerWindow(record.windowInstanceId);
     mainWindow.on("focus", () => buildApplicationMenu(mainWindow));
     mainWindow.webContents.on("did-navigate", () => {
+      taskPresence.releaseOwner(record.dictationSenderId);
       realtimeVoiceManager.releaseWindow(record.windowInstanceId);
       dictationHotkeys.releaseWindow(record.dictationSenderId);
       updater.invalidateActivity(record.windowInstanceId, "activity.renderer_navigation");
       petActionBridge.release(record.windowInstanceId);
     });
     mainWindow.webContents.on("render-process-gone", () => {
+      taskPresence.releaseOwner(record.dictationSenderId);
       realtimeVoiceManager.releaseWindow(record.windowInstanceId);
       dictationHotkeys.releaseWindow(record.dictationSenderId);
       updater.invalidateActivity(record.windowInstanceId, "activity.renderer_gone");
@@ -1217,6 +1246,7 @@ windowManager.init({
     });
   },
   onMainWindowClosed: (_mainWindow, record) => {
+    taskPresence.releaseOwner(record.dictationSenderId);
     updater.unregisterWindow(record.windowInstanceId);
     petManager?.releaseActivity(record.windowInstanceId);
     petActionBridge.release(record.windowInstanceId);
@@ -1267,7 +1297,8 @@ ipcHandlers.init({
   completePetAction: (ownerId, result) => petActionBridge.complete(ownerId, result),
   getRemoteDesktop,
   desktopPreferences,
-  onLocaleChanged: buildApplicationMenu,
+  taskPresence,
+  onLocaleChanged: () => { buildApplicationMenu(); taskPresence.syncPreferences(); },
   popoutWindow,
   browserHistory,
   getMainWindows: windowManager.getMainWindows,
@@ -1398,6 +1429,8 @@ async function attemptAppStartup(source = "startup") {
     });
     try { popoutWindow.initialize(); }
     catch (error) { dialog.showErrorBox("Popout Window shortcut", error.message); }
+    try { taskPresence.syncPreferences(); }
+    catch (error) { appendDesktopLog(`[tray] ${error.message}`); dialog.showErrorBox("MiniCode", error.message); }
     closeStartupFailureWindow();
     appendDesktopLog(`[desktop] startup attempt succeeded (${source})`);
     return true;
@@ -1440,6 +1473,7 @@ let rollbackPreparationInProgress = false;
 async function drainDesktopResources() {
   try {
     popoutWindow.dispose();
+    taskPresence.dispose();
     await dictationHotkeys.dispose();
     generalMaintenance?.dispose();
     generalMaintenance = null;
