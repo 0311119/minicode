@@ -9,6 +9,25 @@ from copy import deepcopy
 import pytest
 
 
+def test_context_usage_projection_keeps_the_completed_sample_and_its_model() -> None:
+    from backend.agent.context import ContextBuilder
+    from backend.config import LLMSettings, TokenBudget
+    from backend.llm.base import UsageInfo
+
+    builder = ContextBuilder(
+        llm=SimpleNamespace(_settings=LLMSettings(api_key="", provider="custom", model="fixture", wire_api="responses")),
+        token_budget=TokenBudget(total=50_000),
+    )
+    builder.record_actual_usage(UsageInfo(input_tokens=12_000, output_tokens=150))
+    projected = public_projection.project_public_conversation({
+        "id": "conversation", "context_snapshot": builder.export_snapshot(),
+    })
+    assert projected["context_snapshot"]["context_sampling_usage"] == {
+        "used": 12_150, "limit": 50_000, "provider": "custom", "model": "fixture",
+    }
+    assert projected["context_snapshot"]["context_ledger"]["actual_tokens"] == 12_000
+
+
 def test_message_projection_preserves_owned_turn_diff_without_exposing_arbitrary_metadata():
     payload = {"thread_id": "conversation", "conversation_id": "conversation", "turn_id": "turn-1", "message_id": "assistant-1",
         "task_id": "task-1", "revision": 6, "diff": "diff --git a/parser.py b/parser.py\n+++ b/parser.py\n@@ -0,0 +1 @@\n+def parse(): pass\n",

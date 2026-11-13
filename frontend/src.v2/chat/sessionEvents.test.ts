@@ -2340,6 +2340,37 @@ describe("handleSessionEvent", () => {
     expect(state.conversations.map((conversation) => conversation.id)).toEqual(["conv-active", "conv-archived"]);
   });
 
+  it("restores the completed context sample when attaching to its conversation", () => {
+    useAppStore.setState({ currentProvider: "custom", currentModel: "fixture", contextUsage: null });
+    handleSessionEvent({
+      type: "conversation.switched",
+      conversation_id: "conv-sampled",
+      conversation: {
+        id: "conv-sampled", title: "Sampled",
+        context_snapshot: {
+          context_sampling_usage: { used: 12150, limit: 50000, provider: "custom", model: "fixture" },
+          context_ledger: { estimated_tokens: 900, actual_tokens: 12000, compaction_count: 0, entries: [] },
+        },
+      },
+    } as unknown as ServerEvent, { textStreamBuffer: makeBuffer(), thinkingStreamBuffer: makeBuffer() });
+    expect(useAppStore.getState().contextUsage).toMatchObject({ used: 12150, limit: 50000 });
+  });
+
+  it("does not attach a saved context sample belonging to a different model", () => {
+    useAppStore.setState({ currentProvider: "custom", currentModel: "another-model", contextUsage: null });
+    handleSessionEvent({
+      type: "conversation.switched",
+      conversation_id: "conv-sampled",
+      conversation: {
+        id: "conv-sampled", title: "Sampled",
+        context_snapshot: {
+          context_sampling_usage: { used: 12150, limit: 50000, provider: "custom", model: "fixture" },
+        },
+      },
+    } as unknown as ServerEvent, { textStreamBuffer: makeBuffer(), thinkingStreamBuffer: makeBuffer() });
+    expect(useAppStore.getState().contextUsage).toBeNull();
+  });
+
   it("conversation switch clears token and context usage before the target reports fresh values", () => {
     const textStreamBuffer = makeBuffer();
     const thinkingStreamBuffer = makeBuffer();

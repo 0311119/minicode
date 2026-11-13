@@ -102,6 +102,16 @@ async def settle_provider_stream(
         and not state.stopped_reason
         and not getattr(stream_state, "committed_tool_ids", ())
     )
+    if provider_done and not provider_stream_steered and not rebuild_context_and_retry:
+        # A completed response owns the latest context sample even when its
+        # spending exhausts the turn budget. Rejected prompts and transport
+        # failures still contribute to billing, but cannot replace this sample.
+        sampled = context_builder.record_actual_usage(
+            usage if provider_attempt.usage_reported else None,
+            provider_raw=provider_raw_done,
+        )
+        if sampled is not None:
+            yield AgentEvent.context_usage(used=sampled["used"], limit=sampled["limit"])
     if retry_budget_boundary is not None:
         _, events = await budget_runtime.apply_boundary(retry_budget_boundary)
         for event in events:
@@ -171,16 +181,6 @@ async def settle_provider_stream(
                     recorder,
                     list(memory_citation.get("rollout_ids") or []),
                 )
-        record_actual_usage = getattr(
-            context_builder,
-            "record_actual_usage",
-            None,
-        )
-        if callable(record_actual_usage):
-            # The aggregate starts as UsageInfo(0) for billing. Only a real
-            # provider UsageEvent/DONE usage may replace context estimates.
-            record_actual_usage(usage if provider_attempt.usage_reported else None,
-                                provider_raw=provider_raw_done)
         stream_text.sanitize(scrub_thinking_tags)
     yield ProviderStreamSettlement(
         action=action,

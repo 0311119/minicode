@@ -3,12 +3,17 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
+from backend.agent.context import ContextBuilder
+from backend.agent.message import AgentEvent
 from backend.agent.provider_stream_settlement import (
     ProviderStreamSettlement,
     settle_provider_stream,
 )
 from backend.llm.base import UsageInfo
 from backend.agent.provider_attempt import ProviderAttempt
+from backend.config import LLMSettings, TokenBudget
 
 
 class _Kernel:
@@ -76,3 +81,60 @@ def test_provider_done_closes_attempt_as_completed() -> None:
 
     assert closed[0]["status"] == "completed"
     assert closed[0]["data"] == {"finish_reason": "stop"}
+
+
+@pytest.mark.parametrize(
+    "done,reported,stopped,steered,rebuild,boundary,accepted",
+    [
+        (True, True, "", False, False, False, True),
+        (True, True, "token_budget", False, False, False, True),
+        (True, True, "", False, False, True, True),
+        (False, True, "", False, False, False, False),
+        (True, False, "", False, False, False, False),
+        (True, True, "", True, False, False, False),
+        (True, True, "", False, True, False, False),
+    ],
+)
+def test_context_sample_survives_budget_stop_and_excludes_rejected_responses(
+    done, reported, stopped, steered, rebuild, boundary, accepted,
+) -> None:
+    builder = ContextBuilder(
+        llm=SimpleNamespace(_settings=LLMSettings(api_key="", provider="custom", model="fixture", wire_api="responses")),
+        token_budget=TokenBudget(total=50_000),
+    )
+    builder.record_actual_usage(UsageInfo(input_tokens=100, output_tokens=10))
+    builder.append_user("Continue the accepted context")
+    builder.begin_provider_request(list(builder._history), [])
+    observed_before_stop = []
+
+    async def apply_boundary(_boundary):
+        observed_before_stop.append(builder.export_snapshot()["context_sampling_usage"]["used"])
+        return None, [AgentEvent(type="budget_update", data={"reason": "token_budget"})]
+
+    async def collect():
+        return [item async for item in settle_provider_stream(
+            retry_budget_boundary=object() if boundary else None,
+            budget_runtime=SimpleNamespace(apply_boundary=apply_boundary),
+            turn_kernel=_Kernel(),
+            provider_attempt=ProviderAttempt("iteration", 0, "span", 0, usage_reported=reported),
+            finish_reason="stop" if done else "",
+            provider_stream_steered=steered,
+            rebuild_context_and_retry=rebuild,
+            state=SimpleNamespace(stopped_reason=stopped, iterations=1),
+            pending_tool_calls=[], provider_raw_done={}, provider_done=done,
+            stream_state=SimpleNamespace(finish_reason=""),
+            stream_text=SimpleNamespace(sanitize=lambda _scrub: None),
+            context_builder=builder,
+            usage=UsageInfo(input_tokens=12_000, output_tokens=150), turn_usage=UsageInfo(),
+        )]
+
+    updates = asyncio.run(collect())
+    samples = [item.data for item in updates if isinstance(item, AgentEvent) and item.type == "context_usage"]
+    assert [(sample["used"], sample["limit"]) for sample in samples] == ([(12_150, 50_000)] if accepted else [])
+    assert builder.export_snapshot()["context_sampling_usage"]["used"] == (12_150 if accepted else 110)
+    if boundary:
+        assert observed_before_stop == [12_150]
+        assert [item.type for item in updates if isinstance(item, AgentEvent)] == ["context_usage", "budget_update"]
+        assert updates[-1].action == "terminate"
+    elif stopped:
+        assert updates[-1].action == "terminate"

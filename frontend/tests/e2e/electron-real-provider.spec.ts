@@ -125,7 +125,7 @@ async function initializeRealSession(window: Awaited<ReturnType<Awaited<ReturnTy
     store.getState().createConversation({
       bindWorkspace: true,
       workspaceRoot: workspace,
-      appMode: "code",
+      appMode: "cowork",
     });
   }, { workspace });
   await expect.poll(
@@ -135,7 +135,7 @@ async function initializeRealSession(window: Awaited<ReturnType<Awaited<ReturnTy
 }
 
 function realComposer(window: Awaited<ReturnType<Awaited<ReturnType<typeof electron.launch>>["firstWindow"]>>) {
-  return window.locator('textarea[placeholder*="任务"], textarea[placeholder*="问题"], textarea[placeholder*="指令"]').first();
+  return window.locator('.composer-input-region [role="textbox"]:visible').first();
 }
 
 async function availablePort(): Promise<number> {
@@ -319,11 +319,8 @@ test.describe("real provider desktop multi-agent path", () => {
         "Wait for every result, then reply with all exact FACT lines and the final marker REAL_PROVIDER_E2E_OK.",
       ].join("\n");
 
-      // The composer follows the v2 UI copy (and may use the slash-command
-      // placeholder while focused).  Anchor on the semantic textarea rather
-      // than the removed legacy "随心输入" string so the real-provider path
-      // exercises the same production composer as the regular Electron E2E.
-      const composer = window.locator('textarea[placeholder*="任务"], textarea[placeholder*="问题"], textarea[placeholder*="指令"]').first();
+      // Submit through the production editor, including its keyboard handling.
+      const composer = realComposer(window);
       await expect(composer).toBeVisible({ timeout: 30_000 });
       await composer.fill(prompt);
       await composer.press("Enter");
@@ -1107,6 +1104,9 @@ test.describe("real provider desktop multi-agent path", () => {
         { timeout: 120_000 },
       ).toBe(false);
       const conversationId = await window.evaluate(() => (window as any).__zustandStore?.getState().conversationId ?? "");
+      const getUsage = (page: typeof window) => page.evaluate(() => (globalThis as any).__zustandStore.getState().contextUsage as { used: number; limit: number } | null);
+      await expect.poll(async () => (await getUsage(window))?.used ?? 0).toBeGreaterThan(0);
+      const liveUsage = await getUsage(window);
       await app.close();
 
       const restarted = await launchRealProvider(userDataDir, await availablePort());
@@ -1138,6 +1138,10 @@ test.describe("real provider desktop multi-agent path", () => {
         expect(restored.conversationId).toBe(conversationId);
         expect(restored.messageCount).toBeGreaterThan(0);
         expect(restored.bodyText).toContain("RESTART_REAL_E2E_OK");
+        await expect.poll(async () => {
+          const usage = await getUsage(restartedWindow);
+          return usage && { used: usage.used, limit: usage.limit };
+        }).toEqual({ used: liveUsage!.used, limit: liveUsage!.limit });
       } finally {
         await restarted.close().catch(() => undefined);
       }

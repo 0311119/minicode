@@ -550,16 +550,21 @@ const hydrateConversationAgentState = (
 ) => {
   const agentState = agentStateFromSnapshot(conversation, conversationId);
   const contextLedger = contextLedgerFromSnapshot(conversation);
-  if (contextLedger && useAppStore.getState().conversationId === conversationId) {
-    useAppStore.setState((state) => ({
-      contextUsage: {
-        used: state.contextUsage?.used ?? contextLedger.actual_tokens,
-        limit: state.contextUsage?.limit ?? 0,
-        compactedAt: state.contextUsage?.compactedAt,
-        compactSummary: state.contextUsage?.compactSummary,
-        ledger: contextLedger,
-      },
-    }));
+  if (useAppStore.getState().conversationId === conversationId) {
+    const sample = conversation?.context_snapshot?.context_sampling_usage;
+    useAppStore.setState((state) => {
+      const current = state.contextUsage;
+      const sampled = isRecord(sample) && typeof sample.used === "number" && typeof sample.limit === "number"
+        && (!state.currentModel || state.currentModel === sample.model)
+        && (!state.currentProvider || state.currentProvider === sample.provider) ? { used: sample.used, limit: sample.limit } : null;
+      if (!sampled && !contextLedger) return state;
+      return { contextUsage: {
+        ...current,
+        used: current?.limit ? current.used : sampled?.used ?? current?.used ?? contextLedger?.actual_tokens ?? 0,
+        limit: current?.limit || sampled?.limit || 0,
+        ledger: contextLedger ?? current?.ledger,
+      } };
+    });
   }
   if (!agentState) return;
   const parentStreaming = hasStreamingAssistantForConversation(conversationId);

@@ -3342,14 +3342,14 @@ class ContextBuilder:
 
     def record_actual_usage(
         self, usage: UsageInfo | None, provider_raw: dict[str, Any] | None = None
-    ) -> None:
+    ) -> dict[str, Any] | None:
         """Fold provider-reported prompt usage back into budget checks.
 
         Character estimates are still needed before the first request and after
         compaction, but real provider counts are a better floor once available.
         """
         if usage is None:
-            return
+            return None
         if self.token_budget_enabled:
             window = self._context_window_state
             window.last_response_total_tokens = usage.total_tokens
@@ -3384,6 +3384,7 @@ class ContextBuilder:
                 observed,
                 cache_hit_pct,
             )
+        return self._context_sampling_usage if observed > 0 else None
 
     def strip_historical_media(
         self, *, keep_recent_user_turns: int = 1

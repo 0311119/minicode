@@ -6769,16 +6769,6 @@ class SessionAgentRunnerMixin:
                     AgentEvent(type="agent.run.completed", data=run_completed_payload)
                 )
             terminal_delivered = await _send_done_once()
-            if terminal_conversation_committed and terminal_delivered:
-                active_execution = run_context.active_model_execution or run_context.model_execution
-                observed = run_context_builder.context_sampling_usage(
-                    provider=active_execution.provider, model=active_execution.model,
-                )
-                if observed is not None:
-                    await self.send_event(AgentEvent.context_usage(
-                        used=observed["used"], limit=observed["limit"], conversation_id=conversation.id,
-                        ledger=run_context_builder.context_ledger(),
-                    ))
             mark_delivery_complete = getattr(run_manager, "mark_delivery_complete", None)
             if terminal_projection_owned and terminal_delivered and callable(mark_delivery_complete):
                 mark_delivery_complete(conversation.id, run_task_id)

@@ -530,6 +530,15 @@ def _project_context_snapshot(value: Any) -> dict[str, Any]:
         safe_ledger["entries"] = entries
         projected["context_ledger"] = safe_ledger
 
+    sampling = source.get("context_sampling_usage")
+    if isinstance(sampling, Mapping):
+        used = _nonnegative_int(sampling.get("used"))
+        limit = _nonnegative_int(sampling.get("limit"))
+        provider = public_text(sampling.get("provider"), max_chars=256, single_line=True)
+        model = public_text(sampling.get("model"), max_chars=512, single_line=True)
+        if used is not None and limit and provider and model:
+            projected["context_sampling_usage"] = {"used": used, "limit": limit, "provider": provider, "model": model}
+
     ui_state = source.get("ui_agent_state")
     if isinstance(ui_state, Mapping):
         safe_state: dict[str, Any] = {
