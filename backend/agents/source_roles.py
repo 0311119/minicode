@@ -17,6 +17,7 @@ from typing import Any
 from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
 from backend.feature_flags import FeatureFlags
 from backend.llm.model_request_policy import source_model_request_capabilities
+from backend.agent.agent_registry import DEFAULT_AGENT_NICKNAMES
 
 logger = logging.getLogger(__name__)
 SOURCE_ROLE_NAMES = frozenset({"default", "explorer", "worker"})
@@ -45,6 +46,11 @@ class SourceAgentRole:
     def prompt(self) -> str:
         # Role instructions are developer messages, never part of the user's task.
         return ""
+
+
+def source_agent_nickname_candidates(roles: dict[str, SourceAgentRole], role_name: str | None) -> tuple[str, ...]:
+    role = roles.get(role_name or "default")
+    return role.nickname_candidates if role is not None and role.nickname_candidates is not None else DEFAULT_AGENT_NICKNAMES
 
 
 def _description(raw: Any, label: str) -> str | None:

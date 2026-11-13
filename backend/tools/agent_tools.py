@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import uuid4
 
+from backend.agent.agent_registry import DEFAULT_AGENT_NICKNAMES
 from backend.agent.context import ContextBuilder
 from backend.agent.mailbox_delivery import (
     _run_is_conversation_leader, format_subagent_mailbox_injection, is_structured_protocol_message,
@@ -640,10 +641,11 @@ class TaskTool(BaseTool):
             # used to fall through to the single-execution
             # path, which reads a top-level prompt that parallel calls lack.
             if tasks:
+                nickname_candidates: list[tuple[str, ...]] = []
                 try:
                     for task in tasks:
                         task_runtime_config = _subagent_metadata(task)
-                        await _resolve_subagent_llm(
+                        resolution = await _resolve_subagent_llm(
                             llm,
                             parent_metadata=parent_metadata,
                             run_context=run_context,
@@ -654,7 +656,10 @@ class TaskTool(BaseTool):
                             effort_override=str(task_runtime_config.get("effort") or ""),
                             workspace_root=workspace_root,
                             build_adapter=False,
+                            fork_turns=_normalize_fork_turns(task.get("fork_turns", "none")),
+                            role_requested=task["_source_role_requested"],
                         )
+                        nickname_candidates.append(resolution.nickname_candidates)
                 except (RuntimeError, ValueError) as exc:
                     return self._error_result(str(exc))
                 scopes = _exclusive_parallel_task_scopes(tasks, workspace_root)
@@ -668,7 +673,7 @@ class TaskTool(BaseTool):
                         tasks=tasks,
                         context=context,
                     )
-                return await self._run_parallel_subtasks(tasks, context)
+                return await self._run_parallel_subtasks(tasks, context, nickname_candidates=nickname_candidates)
 
         # ── Single execution path ──
         prompt = str(args.get("prompt") or "").strip()
@@ -1138,7 +1143,7 @@ class TaskTool(BaseTool):
                         await self._prepare_subagent_llm_resolution(
                             context=context,
                             agent_type=task.get("agent_type", "general-purpose"),
-                            subagent_metadata=_subagent_metadata(task),
+                            subagent_metadata=self._requested_child_metadata(task),
                         )
                     )
             except ValueError as exc:
@@ -1395,6 +1400,7 @@ class TaskTool(BaseTool):
                 model=prepared_llm_resolution.model if prepared_llm_resolution is not None else "",
                 provider=prepared_llm_resolution.provider if prepared_llm_resolution is not None else "",
                 reasoning_effort=prepared_llm_resolution.effort if prepared_llm_resolution is not None else "",
+                nickname_candidates=prepared_llm_resolution.nickname_candidates if prepared_llm_resolution is not None else DEFAULT_AGENT_NICKNAMES,
                 agent_type=agent_type,
                 prompt_summary=description,
                 input_prompt=prompt,
@@ -2212,6 +2218,7 @@ class TaskTool(BaseTool):
                 model=llm_resolution.model,
                 provider=llm_resolution.provider,
                 reasoning_effort=llm_resolution.effort,
+                nickname_candidates=llm_resolution.nickname_candidates,
                 objective=description,
                 cancel_with_parent=cancel_with_parent,
                 detach_from_parent=detach_from_parent,
@@ -4654,6 +4661,8 @@ class TaskTool(BaseTool):
         self,
         tasks: list[dict[str, Any]],
         context: ToolExecutionContext | None,
+        *,
+        nickname_candidates: list[tuple[str, ...]],
     ) -> ToolResult:
         """Run multiple independent subtasks concurrently."""
         total = len(tasks)
@@ -4775,6 +4784,7 @@ class TaskTool(BaseTool):
                     owner_task_id=str(getattr(context, "task_id", "") or ""),
                     session_id=str(getattr(context, "session_id", "") or ""),
                     agent_type=tasks[index].get("agent_type", "general-purpose"),
+                    nickname_candidates=nickname_candidates[index],
                     prompt_summary=tasks[index]["description"],
                     input_prompt=tasks[index]["prompt"],
                     canonical_task_name=canonical_task_names[index],

@@ -73,7 +73,7 @@ from backend.agent.parent_notification_outbox import (
     load_parent_outbox,
 )
 from backend.agent.agent_identity import AgentPath, MailboxEpoch
-from backend.agent.agent_registry import AgentRegistry
+from backend.agent.agent_registry import AgentRegistry, DEFAULT_AGENT_NICKNAMES
 from backend.agent.public_projection import (
     project_public_agent_run,
     project_public_metric_payload,
@@ -459,7 +459,8 @@ class AgentRuntime:
             if record.status != "running":
                 self._registry.seal(record.run_id, kind="run")
         for record in self._subagents.values():
-            self._registry.register(record, kind="subagent")
+            self._registry.register(record, kind="subagent",
+                nickname_scope=self._conversation_id_for_agent(record.subagent_id))
             if record.status not in {"pending", "running"}:
                 self._registry.seal(record.subagent_id, kind="subagent")
         self._subagent_results = {
@@ -918,6 +919,7 @@ class AgentRuntime:
         parent_run_id: str = "",
         parent_tool_call_id: str = "",
         agent_type: str,
+        nickname_candidates: tuple[str, ...] = DEFAULT_AGENT_NICKNAMES,
         prompt_summary: str = "",
         input_prompt: str = "",
         background: bool = False,
@@ -1006,6 +1008,8 @@ class AgentRuntime:
             parent_run_id=parent_run_id,
             parent_tool_call_id=parent_tool_call_id or (existing.parent_tool_call_id if promoting_pending else ""),
             agent_type=agent_type,
+            nickname=existing.nickname if existing is not None and existing.nickname else (
+                "" if teammate_name else self._registry.reserve_agent_nickname(conversation_id, nickname_candidates)),
             prompt_summary=prompt_summary,
             input_prompt=input_prompt or (existing.input_prompt if promoting_pending else ""),
             background=background,
@@ -1045,7 +1049,7 @@ class AgentRuntime:
             active_plan_request_id="",
             is_idle=False,
         )
-        registration = self._registry.prepare_registration(record, kind="subagent")
+        registration = self._registry.prepare_registration(record, kind="subagent", nickname_scope=conversation_id)
         persisted = self._swarm_store.upsert_subagent(
             record.to_dict(),
             expected_owner_token=self._runtime_owner_token,
@@ -1513,6 +1517,7 @@ class AgentRuntime:
         provider: str = "",
         reasoning_effort: str = "",
         agent_type: str = "",
+        nickname_candidates: tuple[str, ...] = DEFAULT_AGENT_NICKNAMES,
         prompt_summary: str = "",
         input_prompt: str = "",
         background: bool = False,
@@ -1542,7 +1547,8 @@ class AgentRuntime:
             self.start_subagent(
                 subagent_id=subagent_id, parent_run_id=clean_parent_run_id,
                 parent_tool_call_id=parent_tool_call_id,
-                agent_type=agent_type, prompt_summary=prompt_summary, input_prompt=input_prompt,
+                agent_type=agent_type, nickname_candidates=nickname_candidates,
+                prompt_summary=prompt_summary, input_prompt=input_prompt,
                 background=background, task_id=clean_task_name, session_id=session_id,
                 model=model, provider=provider, reasoning_effort=reasoning_effort, objective=prompt_summary,
                 cancel_with_parent=cancel_with_parent, detach_from_parent=detach_from_parent,
@@ -4085,6 +4091,7 @@ class AgentRuntime:
             )
             return removed
         self.message_boards.delete_tree(owner)
+        self._registry.discard_nickname_pool(owner)
         run_ids = memory_run_ids | {str(value) for value in removed.get("run_ids", [])}
         subagent_ids = memory_subagent_ids | {str(value) for value in removed.get("subagent_ids", [])}
         task_ids = memory_task_ids | {str(value) for value in removed.get("task_ids", [])}

@@ -20,6 +20,7 @@ from backend.agent.turn_state import (
     record_user_input_block,
 )
 from backend.ws.event_log import is_raw_provider_reasoning_event
+from backend.conversations.public_projection import merge_delegation_facts
 
 
 _TERMINAL_TOOL_STATUSES = {
@@ -137,6 +138,8 @@ def _tool_record(
 ) -> dict[str, Any]:
     record = dict(prior or {})
     record.update(dict(payload))
+    if "delegations" in payload:
+        record["delegations"] = merge_delegation_facts((prior or {}).get("delegations", []), payload["delegations"])
     tool_id = _tool_id(payload, record)
     if tool_id:
         record["id"] = tool_id
@@ -598,6 +601,13 @@ def apply_stream_event(
         )
         if record is not None:
             record["finishedAt"] = int(time.time() * 1000)
+            _replace_tool_block(state, record)
+    elif event_type in {"subagent.start", "subagent.done"} and payload.get("parent_message_id") == state_message_id:
+        parent_call_id = payload.get("parent_tool_call_id")
+        delegation = payload.get("delegation")
+        record = state["tool_calls"].get(parent_call_id)
+        if record is not None and delegation is not None:
+            record["delegations"] = merge_delegation_facts(record.get("delegations", []), [delegation])
             _replace_tool_block(state, record)
     elif event_type == "runtime.span":
         runtime_status, runtime_transition = _runtime_span_lifecycle(payload)

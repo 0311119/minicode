@@ -163,7 +163,7 @@ class SpawnAgentTool(CollaborationTool):
         policy = context.metadata.get(ACTIVE_TOOLSET_POLICY_METADATA_KEY)
         options = policy.coordination_options if policy is not None else None
         if options is not None and not options["hide_spawn_agent_metadata"]:
-            output["nickname"] = None
+            output["nickname"] = control.runtime.get_subagent(agent_id).nickname
         return replace(result, content=json.dumps(output))
 
 

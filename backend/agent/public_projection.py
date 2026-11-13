@@ -187,6 +187,7 @@ _SUBAGENT_RUN_PUBLIC_FIELDS = (
     "mailbox_epoch",
     "teammate_name",
     "display_name",
+    "nickname",
     "team_name",
     "permission_mode",
     "plan_mode_required",

@@ -235,7 +235,7 @@ async def _parallel_names(folder: Path, names: list[str], *, background: bool):
               "task_name": name, "_source_role_requested": False, "read_only": True} for name in names]
     try:
         result = await (tool._start_background_subtasks(tasks=tasks, context=context) if background
-            else tool._run_parallel_subtasks(tasks, context))
+            else tool._run_parallel_subtasks(tasks, context, nickname_candidates=[("Ada",)] * len(tasks)))
         return result, AgentControlPlane(context).public_tree_paths()
     finally:
         runtime.complete_run(root.run_id)
@@ -260,14 +260,16 @@ async def test_retained_child_targets_resolve_through_the_durable_owner(tmp_path
     store = FileSwarmStore(tmp_path / "swarm")
     old_root = AgentRunRecord(run_id="old-root", conversation_id="retained-tree", status="completed", phase="final",
                               agent_path="old-root", started_at=1, completed_at=2)
-    store.upsert_agent_run(old_root.to_dict())
     child = SubagentRunRecord(subagent_id="subagent-old-worker", parent_run_id=old_root.run_id, status="completed",
                               task_id="old_worker", agent_path="old-root/old_worker", mailbox_epoch=1,
                               resume_config={"task_name": "old_worker", "source_spawn_version": "v2"}, started_at=1, completed_at=2)
-    store.upsert_subagent(child.to_dict())
-    for index in range(filler_runs):
-        store.upsert_agent_run(AgentRunRecord(run_id=f"recent-{index:04}", conversation_id="unrelated-history",
-            status="completed", phase="final", agent_path=f"recent-{index:04}", started_at=10 + index, completed_at=20 + index).to_dict())
+    # Retention sorts by write time, so every filler must be newer than the root.
+    with patch("backend.agent.swarm_store.epoch_ms", side_effect=range(1, filler_runs + 3)):
+        store.upsert_agent_run(old_root.to_dict())
+        store.upsert_subagent(child.to_dict())
+        for index in range(filler_runs):
+            store.upsert_agent_run(AgentRunRecord(run_id=f"recent-{index:04}", conversation_id="unrelated-history",
+                status="completed", phase="final", agent_path=f"recent-{index:04}", started_at=10 + index, completed_at=20 + index).to_dict())
     runtime = _runtime(tmp_path)
     current = runtime.start_run(conversation_id=old_root.conversation_id, run_id="current-root")
     context = ToolExecutionContext(permission=PermissionContext(), workspace_root=tmp_path,

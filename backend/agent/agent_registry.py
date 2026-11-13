@@ -8,8 +8,49 @@ creating another event loop or persistence dependency.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from random import choice
 from typing import Any
+
+
+DEFAULT_AGENT_NICKNAMES = tuple(
+    name.strip()
+    for name in Path(__file__).with_name("agent_names.txt").read_text(encoding="utf-8").splitlines()
+    if name.strip()
+)
+
+
+def _format_agent_nickname(name: str, reset_count: int) -> str:
+    if reset_count == 0:
+        return name
+    value = reset_count + 1
+    suffix = "th" if 11 <= value % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(value % 10, "th")
+    return f"{name} the {value}{suffix}"
+
+
+@dataclass
+class _AgentNicknamePool:
+    used: set[str] = field(default_factory=set)
+    reset_count: int = 0
+
+    def reserve(self, names: Sequence[str], preferred: str | None) -> str:
+        if preferred is not None:
+            nickname = preferred
+        else:
+            if not names:
+                raise ValueError("no available agent nicknames")
+            available = [name for candidate in names
+                         if (name := _format_agent_nickname(candidate, self.reset_count)) not in self.used]
+            if available:
+                nickname = choice(available)
+            else:
+                self.used.clear()
+                self.reset_count += 1
+                nickname = _format_agent_nickname(choice(names), self.reset_count)
+        self.used.add(nickname)
+        return nickname
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,6 +61,8 @@ class AgentRegistration:
     parent_id: str = ""
     mailbox_epoch: int = 0
     sealed: bool = False
+    nickname: str = ""
+    nickname_scope: str = ""
 
 
 class AgentRegistry:
@@ -27,6 +70,15 @@ class AgentRegistry:
 
     def __init__(self) -> None:
         self._registrations: dict[tuple[str, str], AgentRegistration] = {}
+        self._nickname_pools: dict[str, _AgentNicknamePool] = {}
+
+    def reserve_agent_nickname(
+        self, nickname_scope: str, names: Sequence[str], *, preferred: str | None = None,
+    ) -> str:
+        return self._nickname_pools.setdefault(nickname_scope, _AgentNicknamePool()).reserve(names, preferred)
+
+    def discard_nickname_pool(self, nickname_scope: str) -> None:
+        self._nickname_pools.pop(nickname_scope, None)
 
     @staticmethod
     def _key(kind: str, agent_id: str) -> tuple[str, str]:
@@ -36,7 +88,7 @@ class AgentRegistry:
             raise ValueError("agent_id is required")
         return clean_kind, clean_id
 
-    def prepare_registration(self, record: Any, *, kind: str) -> AgentRegistration:
+    def prepare_registration(self, record: Any, *, kind: str, nickname_scope: str = "") -> AgentRegistration:
         """Validate one registration without publishing mutable lifecycle state."""
         agent_id = str(getattr(record, "run_id", None) or getattr(record, "subagent_id", "")).strip()
         key = self._key(kind, agent_id)
@@ -56,15 +108,19 @@ class AgentRegistry:
             parent_id=parent_id or (previous.parent_id if previous else ""),
             mailbox_epoch=max(epoch, previous.mailbox_epoch if previous else 0),
             sealed=False,
+            nickname=str(getattr(record, "nickname", "") or ""),
+            nickname_scope=nickname_scope,
         )
         return registration
 
     def publish_registration(self, registration: AgentRegistration) -> AgentRegistration:
         self._registrations[(registration.kind, registration.agent_id)] = registration
+        if registration.nickname:
+            self._nickname_pools.setdefault(registration.nickname_scope, _AgentNicknamePool()).used.add(registration.nickname)
         return registration
 
-    def register(self, record: Any, *, kind: str) -> AgentRegistration:
-        return self.publish_registration(self.prepare_registration(record, kind=kind))
+    def register(self, record: Any, *, kind: str, nickname_scope: str = "") -> AgentRegistration:
+        return self.publish_registration(self.prepare_registration(record, kind=kind, nickname_scope=nickname_scope))
 
     def get(self, agent_id: str, *, kind: str = "run") -> AgentRegistration | None:
         return self._registrations.get(self._key(kind, agent_id))
@@ -81,6 +137,8 @@ class AgentRegistry:
             parent_id=current.parent_id,
             mailbox_epoch=current.mailbox_epoch,
             sealed=True,
+            nickname=current.nickname,
+            nickname_scope=current.nickname_scope,
         )
         self._registrations[key] = sealed
         return sealed

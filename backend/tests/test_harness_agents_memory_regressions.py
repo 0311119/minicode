@@ -82,7 +82,7 @@ def test_parallel_scope_overlap_uses_cwd_and_root_paths(tmp_path):
 
 
 class CaptureTaskTool(agent_tools.TaskTool):
-    async def _run_parallel_subtasks(self, tasks, context):
+    async def _run_parallel_subtasks(self, tasks, context, *, nickname_candidates):
         return ToolResult(content="dispatched", status="dispatched")
 
     async def _start_background_subtasks(self, *, tasks, context):

@@ -25,7 +25,9 @@ from backend.agents.source_roles import (
     source_child_role,
     source_agent_options,
     source_spawn_version,
+    source_agent_nickname_candidates,
 )
+from backend.agent.agent_registry import DEFAULT_AGENT_NICKNAMES
 from backend.artifact.store import ArtifactStore
 from backend.config import (
     AppConfig,
@@ -329,6 +331,7 @@ class _SubagentLLMResolution:
     owns_llm: bool = False
     role_overrides: dict[str, Any] = field(default_factory=dict)
     source_role_name: str | None = None
+    nickname_candidates: tuple[str, ...] = DEFAULT_AGENT_NICKNAMES
 
 
 async def _close_subagent_llm(adapter: Any) -> None:
@@ -477,6 +480,7 @@ async def _resolve_subagent_llm(
     source_policy_active = _apply_source_role and (agent_type in {"default", "explorer", "worker"} or isinstance(definition, SourceAgentRole))
     if not source_policy_active:
         source_role_name = None
+    nickname_candidates = source_agent_nickname_candidates(roles, source_role_name)
     if isinstance(definition, SourceAgentRole) or not _apply_source_role:
         requested_model = model_override
         requested_effort = effort_override
@@ -525,7 +529,8 @@ async def _resolve_subagent_llm(
         # since changed. No new selection or adapter resolution is involved.
         child_config = replace(parent_config, model_request_policy=request_policy) if source_policy_active else parent_config
         return _SubagentLLMResolution(llm=inherited_llm, config=child_config,
-            provider=parent_provider, model=parent_model, effort=parent_effort, owns_llm=False, role_overrides=source_overrides, source_role_name=source_role_name)
+            provider=parent_provider, model=parent_model, effort=parent_effort, owns_llm=False, role_overrides=source_overrides,
+            source_role_name=source_role_name, nickname_candidates=nickname_candidates)
     if not model_inherits:
         target_model = requested_model
         alias = requested_model.strip().lower()
@@ -589,6 +594,7 @@ async def _resolve_subagent_llm(
                 model=parent_model,
                 effort=parent_effort,
                 owns_llm=False, role_overrides=source_overrides, source_role_name=source_role_name,
+                nickname_candidates=nickname_candidates,
             )
         raise ValueError("Unable to resolve the child provider/model from the parent turn.")
 
@@ -689,6 +695,7 @@ async def _resolve_subagent_llm(
             model=target_model,
             effort=effective_effort,
             owns_llm=False, role_overrides=source_overrides, source_role_name=source_role_name,
+            nickname_candidates=nickname_candidates,
         )
 
     from backend.llm.model_registry import create_session_llm
@@ -787,6 +794,7 @@ async def _resolve_subagent_llm(
         model=target_model,
         effort=effective_effort,
         owns_llm=adapter is not inherited_llm, role_overrides=source_overrides, source_role_name=source_role_name,
+        nickname_candidates=nickname_candidates,
     )
 
 

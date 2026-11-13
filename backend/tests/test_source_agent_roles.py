@@ -9,6 +9,7 @@ from backend.agent.context import ContextBuilder
 from backend.agent.model_execution import ModelExecutionSnapshot
 from backend.agent.run_context import RunContext
 from backend.agent.runtime import AgentRuntime
+from backend.agent.agent_registry import DEFAULT_AGENT_NICKNAMES
 from backend.agent.state import AgentState
 from backend.agents.source_roles import (
     SourceAgentRole, inherit_role_restrictions, load_source_agent_roles,
@@ -90,6 +91,30 @@ def test_source_explorer_is_not_a_private_read_only_prompt():
     role = SourceAgentRole("worker", "Configured worker", overrides={"model": "locked", "model_reasoning_effort": "high"})
     guidance = agent_type_description(["worker"], get_custom_agent=lambda name: role)
     assert "Configured worker" in guidance and "locked" in guidance and "cannot be changed" in guidance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_type, requested, expected", [
+    ("worker", True, ("ConfiguredWorker",)),
+    ("worker", False, ("DefaultWorker",)),
+    ("explorer", True, DEFAULT_AGENT_NICKNAMES),
+])
+async def test_resolved_child_captures_nickname_candidates_from_selected_source_role(tmp_path, agent_type, requested, expected):
+    from backend.tests.test_task_model_resolution import _parent_fixture, _parent_run_context
+
+    parent, _runtime, config, metadata = _parent_fixture()
+    config.config_layer_stack = role_stack(tmp_path, {
+        "default": {"description": "Default", "nickname_candidates": ["DefaultWorker"]},
+        "worker": {"description": "Worker", "nickname_candidates": ["ConfiguredWorker"]},
+    }, version="v2").config_layer_stack
+    metadata["_subagent_parent_runtime"]["config"] = config
+    owner = _parent_run_context(metadata)
+    resolved = await _resolve_subagent_llm(parent, parent_metadata={}, run_context=owner,
+        agent_type=agent_type, role_requested=requested, multi_agent_version="v2", fork_turns="none",
+        workspace_root=tmp_path, build_adapter=False)
+    assert resolved.nickname_candidates == expected
+    config.config_layer_stack = role_stack(tmp_path, {}).config_layer_stack
+    assert resolved.nickname_candidates == expected
 
 
 @pytest.mark.parametrize("version, requested, expected", [("v1", False, False), ("v2", False, False), ("v2", True, True)])
@@ -263,17 +288,20 @@ async def test_cold_resume_reapplies_current_role_toml_instead_of_old_role_snaps
 
     parent, _runtime, config, metadata = _parent_fixture()
     path = tmp_path / "worker.toml"
-    path.write_text('developer_instructions="Old role"\n[features]\nshell_tool=false\n', encoding="utf-8")
+    path.write_text('developer_instructions="Old role"\nnickname_candidates=["Original worker"]\n[features]\nshell_tool=false\n', encoding="utf-8")
     config.config_layer_stack = role_stack(tmp_path, {"worker": {"description": "Worker", "config_file": "worker.toml"}}).config_layer_stack
     metadata["_subagent_parent_runtime"]["config"] = config
     owner = _parent_run_context(metadata)
     first = await _resolve_subagent_llm(parent, parent_metadata={}, run_context=owner, agent_type="worker", workspace_root=tmp_path, build_adapter=False)
     assert first.source_role_name == "worker"
+    assert first.nickname_candidates == ("Original worker",)
     assert first.role_overrides["features"]["shell_tool"] is False
-    path.write_text('developer_instructions="Current role"\n[features]\nshell_tool=true\n', encoding="utf-8")
+    path.write_text('developer_instructions="Current role"\nnickname_candidates=["Current worker"]\n[features]\nshell_tool=true\n', encoding="utf-8")
     resumed = await _resolve_subagent_llm(parent, parent_metadata={}, run_context=owner, agent_type="worker", workspace_root=tmp_path,
         build_adapter=False, resume_source_role=True, resumed_role_name="worker")
     assert resumed.config.config_layer_stack.effective_config()["developer_instructions"] == "Current role"
+    assert resumed.nickname_candidates == ("Current worker",)
+    assert first.nickname_candidates == ("Original worker",)
     assert "shell_tool" not in resumed.role_overrides.get("features", {})
 
 
@@ -311,10 +339,13 @@ class RecordingModel(LLMAdapter):
 
 
 @pytest.mark.asyncio
-async def test_task_uses_source_role_developer_and_real_hidden_tool_surface(tmp_path):
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("requested_role", [False, True])
+async def test_task_uses_source_role_developer_and_real_hidden_tool_surface(tmp_path, parallel, requested_role):
     role = tmp_path / "worker.toml"
-    role.write_text('developer_instructions="Own exactly feature.py"\n[features]\nshell_tool=false\nrequest_permissions_tool=false\n', encoding="utf-8")
-    config = role_stack(tmp_path, {"worker": {"description": "Feature worker", "config_file": "worker.toml"}})
+    role.write_text('developer_instructions="Own exactly feature.py"\nnickname_candidates=["FeatureWorker"]\n[features]\nshell_tool=false\nrequest_permissions_tool=false\n', encoding="utf-8")
+    config = role_stack(tmp_path, {name: {"description": "Feature worker", "config_file": "worker.toml"}
+        for name in ("worker", "default")})
     config.agent = replace(config.agent, code_mode_only=False)
     model = RecordingModel()
     runtime = AgentRuntime(metrics_file=tmp_path / "metrics.jsonl", swarm_store_dir=tmp_path / "swarm", enable_lease_heartbeat=False)
@@ -332,7 +363,9 @@ async def test_task_uses_source_role_developer_and_real_hidden_tool_surface(tmp_
         tool_registry=registry, permission_checker=checker, llm=model, model_execution=snapshot,
         run_context=RunContext(agent_runtime=runtime, model_execution=snapshot))
     try:
-        result = await task.execute({"description": "Feature", "prompt": "Inspect feature.py", "agent_type": "worker"}, parent)
+        requested = {"description": "Feature", "prompt": "Inspect feature.py", **({"agent_type": "worker"} if requested_role else {})}
+        args = {"parallel_tasks": [{**requested, "read_only": True}, {**requested, "description": "Second", "read_only": True}]} if parallel else requested
+        result = await task.execute(args, parent)
         assert not result.is_error, result.content
         assert model.calls
         messages, tools = model.calls[0]
@@ -341,8 +374,14 @@ async def test_task_uses_source_role_developer_and_real_hidden_tool_surface(tmp_
         assert all("Task:\nInspect feature.py" not in message.content for message in messages)
         names = {tool["function"]["name"] for tool in tools}
         assert "read_file" in names and "run_command" not in names
-        record = runtime.get_subagent(result.runtime_metadata["subagent_id"])
-        assert record.agent_type == "worker"
+        records = [runtime.get_subagent(item["subagent_id"]) for item in result.runtime_metadata["parallel_subtasks"]] if parallel else [runtime.get_subagent(result.runtime_metadata["subagent_id"])]
+        record = records[0]
+        assert record.agent_type == ("worker" if requested_role else "default")
+        assert record.nickname == "FeatureWorker" and record.display_name == "FeatureWorker"
+        assert result.runtime_metadata["delegations"][0]["name"] == "FeatureWorker"
+        if parallel:
+            assert {child.nickname for child in records} == {"FeatureWorker", "FeatureWorker the 2nd"}
+            assert [item["name"] for item in result.runtime_metadata["delegations"]] == [child.nickname for child in records]
         assert record.resume_config["source_role_overrides"]["features"]["shell_tool"] is False
         assert "shell_tool" not in config.feature_flags.flags
     finally:

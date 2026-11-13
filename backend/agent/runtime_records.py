@@ -148,6 +148,7 @@ class SubagentRunRecord:
     subagent_id: str
     parent_run_id: str = ""
     agent_type: str = "general-purpose"
+    nickname: str = ""
     role: AgentRole = "subagent"
     write_scope_strategy: str = "workspace"
     prompt_summary: str = ""
@@ -203,7 +204,9 @@ class SubagentRunRecord:
 
     @property
     def display_name(self) -> str:
-        return self.teammate_name or str(self.resume_config.get("task_name") or self.prompt_summary)
+        task_name = str(self.resume_config.get("task_name") or "")
+        source_name = self.nickname if self.resume_config.get("source_spawn_version") == "v1" else task_name
+        return self.teammate_name or source_name or self.nickname or task_name or self.prompt_summary
 
     @property
     def execution_started_at(self) -> int:
@@ -542,6 +545,7 @@ def _subagent_from_dict(data: dict[str, Any]) -> SubagentRunRecord:
         parent_run_id=str(data.get("parent_run_id") or ""),
         parent_tool_call_id=str(data.get("parent_tool_call_id") or ""),
         agent_type=str(data.get("agent_type") or "general-purpose") or "general-purpose",
+        nickname=str(data.get("nickname") or ""),
         role=str(data.get("role") or "subagent"),  # type: ignore[arg-type]
         write_scope_strategy=str(data.get("write_scope_strategy") or "workspace"),
         prompt_summary=str(data.get("prompt_summary") or ""),

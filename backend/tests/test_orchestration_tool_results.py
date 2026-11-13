@@ -76,6 +76,7 @@ def test_parallel_task_preserves_child_completion_and_result_identity(
         [{"description": "First", "prompt": "First", "_source_role_requested": False},
          {"description": "Second", "prompt": "Second", "_source_role_requested": False}],
         context,
+        nickname_candidates=[("Ada",), ("Grace",)],
     ))
 
     assert result.status == expected_status
