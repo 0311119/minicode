@@ -494,6 +494,7 @@ class ConversationRuntime:
                 retained_admissions[str(message_id)] = deepcopy(value)
         snapshot["turn_admissions"] = retained_admissions
         snapshot.pop("context_ledger", None)
+        snapshot.pop("context_sampling_usage", None)
         from backend.agent.plans import ensure_plan_file_for_resume
         from backend.memory.settings import memory_settings_for_workspace
         memory_settings = memory_settings_for_workspace(getattr(conversation, "worktree_path", "") or getattr(conversation, "workspace_root", ""))

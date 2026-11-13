@@ -87,6 +87,7 @@ MODEL_CONTEXT_SNAPSHOT_KEYS = frozenset({
     "git_status_context", "git_status_workspace", "execution_cwd", "invoked_skills",
     "consecutive_autocompact_failures", "context_ledger", "context_window_state",
     "inactive_context_windows", "history_notes_hint",
+    "context_sampling_usage",
 })
 
 
@@ -681,6 +682,7 @@ class ContextBuilder:
         self._attachment_store = AttachmentStore()
         self._last_actual_prompt_tokens = 0
         self._last_estimated_prompt_tokens = 0
+        self._context_sampling_usage: dict[str, Any] | None = None
         self._request_prompt_estimate = 0
         self._request_history_estimate = 0
         self._observed_prompt_estimate = 0
@@ -3317,7 +3319,10 @@ class ContextBuilder:
         return {
             "schema_version": 1,
             "estimated_tokens": max(self.token_usage, self._last_actual_prompt_tokens),
-            "actual_tokens": self._last_actual_prompt_tokens,
+            "actual_tokens": (
+                self._context_sampling_usage["input"] if self._context_sampling_usage is not None
+                else self._last_actual_prompt_tokens
+            ),
             "compaction_count": self._compaction_count,
             "native_attachment_tokens": native_attachment_tokens,
             "native_attachment_count": native_attachment_count,
@@ -3326,7 +3331,7 @@ class ContextBuilder:
 
     def begin_provider_request(self, messages: list[LLMMessage], tools: list[dict[str, Any]]) -> None:
         """Capture the admitted input before streamed tool items change history."""
-        self._request_prompt_estimate = estimate_llm_context_tokens(messages, tools)
+        self._request_prompt_estimate = estimate_llm_context_tokens(messages) + self._estimate_tool_tokens(tools)
         self._request_history_estimate = self._history_tokens_total
         if self.token_budget_enabled:
             window = self._context_window_state
@@ -3360,6 +3365,15 @@ class ContextBuilder:
             self._last_actual_prompt_tokens = observed
             self._observed_prompt_estimate = self._request_prompt_estimate
             self._observed_history_estimate = self._request_history_estimate
+            execution = self._tool_execution_context.model_execution if self._tool_execution_context is not None else None
+            model = execution if execution is not None else capabilities_for_adapter(self._llm)
+            self._context_sampling_usage = {
+                "provider": model.provider,
+                "model": model.model,
+                "input": observed,
+                "used": usage.total_tokens,
+                "limit": self._budget.total,
+            }
         # Cache-hit diagnostic: log cache efficiency when provider reports cache reads
         if cache_read > 0 and observed > 0:
             logger.info(
@@ -3492,7 +3506,7 @@ class ContextBuilder:
                     plugin_tokens += tokens
             else:
                 history_tokens += tokens
-        tools_tokens = estimate_tool_schema_tokens(tool_schemas)
+        tools_tokens = self._estimate_tool_tokens(tool_schemas)
         if tool_schemas is not None:
             self._request_tool_schema_tokens = tools_tokens
         observed_actual = self._last_actual_prompt_tokens
@@ -3523,6 +3537,18 @@ class ContextBuilder:
                 "observed_actual": observed_actual,
             },
         }
+
+    def _estimate_tool_tokens(self, tools: list[dict[str, Any]] | None) -> int:
+        if isinstance(self._llm, LLMAdapter):
+            return self._llm.estimate_tool_tokens(tools)
+        return estimate_tool_schema_tokens(tools)
+
+    def context_sampling_usage(self, *, provider: str, model: str) -> dict[str, Any] | None:
+        """The last sampled window, separate from estimated next-request cost."""
+        usage = self._context_sampling_usage
+        if usage is not None and (usage["provider"], usage["model"]) == (provider, model):
+            return usage
+        return None
 
     def needs_compaction(
         self,
@@ -3847,6 +3873,7 @@ class ContextBuilder:
         cloned._history_store.rebuild_token_cache()
         cloned._last_actual_prompt_tokens = 0
         cloned._last_estimated_prompt_tokens = 0
+        cloned._context_sampling_usage = None
         return cloned
 
     async def side_query(
@@ -4082,6 +4109,7 @@ class ContextBuilder:
         self._last_actual_prompt_tokens = 0
         self._last_estimated_prompt_tokens = 0
         self._history_store.ensure_timestamps()
+        self._context_sampling_usage = None
         self._history_store.rebuild_token_cache()
         initial_tokens = estimate_llm_context_tokens(self._render_prompt_messages(state, self._workspace_root_for_state(state))) + self._request_tool_schema_tokens
         self._context_window_state.last_response_total_tokens = initial_tokens
@@ -4200,6 +4228,7 @@ class ContextBuilder:
         self._extension_history_floor = max(inserted_prefix, self._extension_history_floor - removed_prefix + inserted_prefix)
         self._last_actual_prompt_tokens = 0
         self._last_estimated_prompt_tokens = 0
+        self._context_sampling_usage = None
         self._restore_recent_files_after_compaction(restore_state)
 
     async def _compaction_chat(
@@ -4406,6 +4435,7 @@ class ContextBuilder:
         # on its first turn.
         self._last_actual_prompt_tokens = 0
         self._last_estimated_prompt_tokens = 0
+        self._context_sampling_usage = None
 
     def export_snapshot(
         self,
@@ -4588,6 +4618,8 @@ class ContextBuilder:
             "invoked_skills": deepcopy(list(self._invoked_skill_payloads.values())),
             "consecutive_autocompact_failures": self._consecutive_autocompact_failures,
             "context_ledger": self.context_ledger(),
+            **({"context_sampling_usage": dict(self._context_sampling_usage)}
+               if self._context_sampling_usage is not None and max_messages is None and max_chars is None else {}),
             **({"context_window_state": asdict(self._context_window_state)} if self._context_window_state is not None else {}),
             **({"inactive_context_windows": deepcopy(self._inactive_context_windows)} if self._inactive_context_windows else {}),
             **({"history_notes_hint": deepcopy(self._history_notes_hint)} if self._history_notes_hint else {}),
@@ -4935,6 +4967,7 @@ class ContextBuilder:
             self.guardian_evidence.retained.verified_answers_incomplete = True
         if "context_window_state" in snapshot:
             self._context_window_state = ContextWindowState(**snapshot["context_window_state"])
+        self._context_sampling_usage = deepcopy(snapshot.get("context_sampling_usage"))
         self._inactive_context_windows = deepcopy(snapshot.get("inactive_context_windows", []))
         from backend.agent.checkpoint import CONTEXT_SNAPSHOT_SCHEMA_VERSION
         if int(snapshot.get("context_schema_version") or 1) not in (1, 2, 3, CONTEXT_SNAPSHOT_SCHEMA_VERSION):

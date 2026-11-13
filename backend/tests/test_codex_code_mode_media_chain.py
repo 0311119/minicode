@@ -161,6 +161,30 @@ def test_selected_raw_body_is_private_and_cold_replay_keeps_only_admitted_native
     asyncio.run(scenario())
 
 
+def test_code_mode_history_uses_the_issuing_models_limit_without_trimming_the_receipt(tmp_path):
+    async def scenario():
+        model = ScriptModel('text("BEGIN" + "汉".repeat(6000) + "END");', max_output_tokens=20_000)
+        model._settings = LLMSettings(api_key="", model="fixture-model", truncation_policy={"mode": "tokens", "limit": 128})
+        model_info = ModelDefinition(id="fixture-model", provider="custom", name="History limit fixture",
+            api="openai-responses", base_url="https://fixture.invalid/v1", truncation_policy={"mode": "tokens", "limit": 128})
+        state, _, journal, events, _ = await run_model(tmp_path, model, model_info=model_info)
+        assert state.terminal_status == "completed"
+        sent = next(message for message in model.inputs[1] if message.name == "tool_exec")
+        wire = _responses_function_call_output_item(sent)["output"]
+        assert wire[0]["text"].startswith("Script completed\n")
+        assert wire[1]["text"].startswith("BEGIN")
+        assert wire[1]["text"].endswith("END")
+        assert "tokens truncated" in wire[1]["text"]
+        assert mcp_output_visible_bytes(wire) < 650
+        receipt = next(record for record in state.tool_calls if record.tool_name == "tool_exec")
+        assert receipt.result_payload["code_mode_raw_output"][0]["text"] == "BEGIN" + "汉" * 6000 + "END"
+        ui = next(event for event in events if event.type == "tool_result" and event.data["id"] == sent.tool_call_id)
+        assert json.loads(ui.data["summary"])["output"] == ["BEGIN" + "汉" * 6000 + "END"]
+        replayed = next(item for item in journal.reconstruct_history() if item.get("name") == "tool_exec")
+        assert replayed["code_mode_output"] == wire
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("original", [False, True])
 def test_actual_responses_request_preserves_helper_order_detail_audio_and_no_json_receipt(tmp_path, original):
     async def scenario():

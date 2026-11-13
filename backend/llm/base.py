@@ -1083,6 +1083,9 @@ class LLMAdapter(ABC):
             or ""
         )
 
+    def estimate_tool_tokens(self, tools: list[dict[str, Any]] | None) -> int:
+        return estimate_tool_schema_tokens(tools)
+
     def model_instructions(self) -> str:
         """Return instructions bound to this adapter's selected model."""
         settings = getattr(self, "_settings", None)

@@ -35,6 +35,7 @@ from backend.llm.base import (
     UsageInfo,
     emit_provider_lifecycle_headers,
     emit_provider_lifecycle_response,
+    estimate_tool_schema_tokens,
     sanitize_llm_request_metadata,
 )
 from backend.llm.provider_contracts import ReasoningPolicy
@@ -2154,6 +2155,9 @@ class AnthropicAdapter(LLMAdapter):
             self._tool_schema_cache[cache_key] = at
             result.append(at)
         return result
+
+    def estimate_tool_tokens(self, tools: list[dict[str, Any]] | None) -> int:
+        return estimate_tool_schema_tokens(self._convert_tools_cached(tools)) if tools else 0
 
     def clear_tool_schema_cache(self) -> None:
         """Clear the session-scoped tool schema cache (on /clear, /compact)."""

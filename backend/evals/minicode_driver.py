@@ -32,6 +32,8 @@ if str(ROOT) not in sys.path:
 from backend.agent.query_engine import AgentSession, QueryEngine, QuerySubmission
 from backend.agent.state import AgentState
 from backend.agent.loop import AgentLoopSessionContext
+from backend.agent.model_execution import ModelExecutionSnapshot
+from backend.agent.run_context import RunContext
 from backend.artifact.store import ArtifactStore
 from backend.config import AgentSettings, AppConfig, LLMSettings, PermissionSettings, TokenBudget
 from backend.permissions.checker import PermissionChecker
@@ -601,15 +603,12 @@ async def _run(prompt: str) -> int:
         agent_values["max_turn_seconds"] = _eval_max_turn_seconds()
     agent_settings = AgentSettings(**agent_values)
     token_budget = TokenBudget(**profile.get("token_budget", {}))
+    config = AppConfig(llm=settings, agent=agent_settings, token_budget=token_budget)
     artifacts = ArtifactStore()
     registry = build_tool_registry(
         artifacts,
         workspace_root=workspace,
-        config=AppConfig(
-            llm=settings,
-            agent=agent_settings,
-            token_budget=token_budget,
-        ),
+        config=config,
         llm_provider=lambda: llm,
     )
     # Repository evaluation is an autonomous host boundary: there is no
@@ -650,6 +649,7 @@ async def _run(prompt: str) -> int:
         session_id=f"eval-{os.environ.get('MINICODE_EVAL_TASK_ID', 'task')}",
         task_id=os.environ.get("MINICODE_EVAL_TASK_ID", ""),
         emit_event=capture_runtime_event,
+        run_context=RunContext(model_execution=ModelExecutionSnapshot.capture(config, llm)),
         metadata={
             "eval": True,
             "resume_from_checkpoint": _env_bool("MINICODE_EVAL_RESUME_FROM_CHECKPOINT"),

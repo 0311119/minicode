@@ -76,6 +76,7 @@ from backend.llm.base import (
     clamp_max_tokens_to_context,
     emit_provider_lifecycle_headers,
     emit_provider_lifecycle_response,
+    estimate_tool_schema_tokens,
     sanitize_llm_request_metadata,
 )
 from backend.llm.capabilities import (
@@ -3709,9 +3710,7 @@ class OpenAIAdapter(LLMAdapter):
         has_response_tools = False
         responses_tools: list[dict[str, Any]] = []
         if tools:
-            responses_tools = self._convert_tools_to_responses_format(
-                tools, supports_custom_tools=self._settings.supports_custom_tools,
-            )
+            responses_tools = self._responses_tools(tools)
             has_response_tools = bool(responses_tools)
         custom_fields = {
             tool["function"]["name"]: tool["_minicode_freeform"]["input_field"]
@@ -6021,6 +6020,17 @@ class OpenAIAdapter(LLMAdapter):
                 result.append(output_item)
 
         return prepare_content_item_kinds(result, enabled=self._content_item_kinds_enabled)
+
+    def _responses_tools(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return self._convert_tools_to_responses_format(
+            tools, supports_custom_tools=self._settings.supports_custom_tools,
+        )
+
+    def estimate_tool_tokens(self, tools: list[dict[str, Any]] | None) -> int:
+        if not tools:
+            return 0
+        project = self._responses_tools if self._settings.wire_api == "responses" else self._normalize_chat_tools
+        return estimate_tool_schema_tokens(project(tools))
 
     @staticmethod
     def _convert_tools_to_responses_format(

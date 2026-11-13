@@ -117,7 +117,11 @@ if (process.env.MINICODE_BROWSER_CAPTURE_TEST_CHILD === "1") {
       assert.ok(buffer.length > 1000);
       assert.ok(result.width >= 900 && result.height >= 600);
       const pixel = image.toBitmap().subarray(0, 3);
-      assert.deepEqual(Array.from(pixel), [71, 133, 17]);
+      // The native compositor's color conversion on macOS can round a
+      // channel by one level. Keep this a check of the actual page color.
+      const expectedPixel = [71, 133, 17];
+      assert.ok(expectedPixel.every((channel, index) => Math.abs(pixel[index] - channel) <= 1),
+        `Unexpected page color (BGR): ${Array.from(pixel)}`);
       assert.equal(view.webContents.getURL(), url);
       assert.equal(manager.listTargets("capture-owner", "fixture-window").length, 1);
       process.stdout.write(`Real same-page compositor capture ${result.width}x${result.height}, ${buffer.length} bytes; hidden wait cancellation and ownership passed.\n`);

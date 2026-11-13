@@ -8,6 +8,8 @@ from dataclasses import asdict, replace
 from backend.agent.message import AgentEvent
 from backend.agent.code_execution_output import code_mode_model_output
 from backend.async_cleanup import to_thread_cancel_safe
+from backend.llm.source_context_metadata import source_context_metadata
+from backend.mcp.result_projection import truncate_history_output
 from backend.permissions.context import ToolExecutionContext
 from backend.tools.base import BaseTool, ToolResult, ToolSchema, artifact_owner_workspace_root, validate_tool_input
 
@@ -18,10 +20,13 @@ async def _present_result(result: ToolResult, context: ToolExecutionContext, max
         model_info = issuing.model_info if issuing is not None else None
         settings = issuing.config.llm if issuing is not None else getattr(context.llm, "_settings", None)
         original_supported = model_info.supports_image_detail_original if model_info is not None else settings.supports_image_detail_original if settings is not None else False
+        policy = model_info.truncation_policy if model_info is not None else getattr(settings, "truncation_policy", None)
+        if policy is None:
+            policy = source_context_metadata(context.llm.model_id().rsplit("/", 1)[-1])["truncation_policy"]
         native = code_mode_model_output(result.code_mode_output,
             status=result.runtime_metadata["code_mode_status"], wall_time=result.runtime_metadata["code_mode_wall_time_seconds"],
             max_tokens=max_tokens, original_supported=original_supported)
-        result = replace(result, code_mode_output=native)
+        result = replace(result, code_mode_output=truncate_history_output(native, policy))
     # The UI receipt preserves leaf provenance separately from the ordered
     # model body. A large display receipt points to its original artifact.
     max_chars = max_tokens * 4

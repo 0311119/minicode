@@ -16,7 +16,9 @@ from backend.agent.runtime import AgentRuntime
 from backend.agent.state import AgentState
 from backend.artifact.store import ArtifactStore
 from backend.config import AgentSettings, PermissionSettings, TokenBudget
+from backend.llm.base import ToolCallEvent
 from backend.permissions.checker import PermissionChecker
+from backend.tools.base import ToolResult
 from backend.tools.registry import ToolRegistry
 
 
@@ -39,6 +41,27 @@ class SlowJournal:
 def recorder(journal):
     return QueryJournalRecorder(journal=journal, metadata={}, state=AgentState(user_message="test"),
         context_builder=ContextBuilder(), turn_kernel=None, conversation_id="owner")
+
+
+def test_cold_replay_keeps_model_tool_preview_separate_from_the_public_output(tmp_path, monkeypatch):
+    monkeypatch.setattr("backend.agent.tool_result_persistence.TOOL_RESULT_DATA_DIR", tmp_path / "results")
+    journal = ExecutionJournal("preview-owner", base_dir=tmp_path / "journals")
+    owner = recorder(journal)
+    builder = owner.context_builder
+    call = ToolCallEvent(id="large-read", name="read_file", arguments={"file_path": "large.txt"})
+    builder.append_user("Read the file")
+    builder.append_assistant_tool_calls([call])
+    owner.record_event(AgentEvent("tool_call", {"id": call.id, "name": call.name, "args": call.arguments}))
+    full = "begin\n" + ("source line\n" * 6000) + "end"
+    builder.append_tool_result(call.id, call.name, ToolResult(full))
+    event = AgentEvent("tool_result", {"id": call.id, "summary": full})
+    owner.record_event(event)
+
+    live_body = builder._history[-1].content
+    assert live_body.startswith("<persisted-output>")
+    assert journal.read_events()[-1].payload["content"] == full
+    assert journal.reconstruct_history()[-1]["content"] == live_body
+    assert "model_content" not in event.data
 
 
 @pytest.mark.asyncio

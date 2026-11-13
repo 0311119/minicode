@@ -7,7 +7,7 @@ import math
 from copy import deepcopy
 from typing import Any
 
-from backend.mcp.result_projection import _truncate_text, estimate_audio_tokens
+from backend.mcp.result_projection import _truncate_text, truncate_output_items
 
 
 def wav_duration_seconds(audio_url: str) -> float | None:
@@ -95,35 +95,7 @@ def code_mode_model_output(items: list[dict[str, Any]], *, status: str, wall_tim
                 f"Warning: truncated output (original token count: {original_tokens})\nTotal output lines: {lines}\n\n"
                 + _truncate_text(combined, "tokens", max_tokens)}]
     else:
-        remaining = max_tokens
-        projected = []
-        omitted_text = omitted_audio = 0
-        for item in items:
-            kind = item["type"]
-            if kind == "input_text":
-                text = item["text"]
-                if not text:
-                    continue
-                if remaining == 0:
-                    omitted_text += 1
-                    continue
-                cost = (len(text.encode("utf-8")) + 3) // 4
-                projected.append({"type": "input_text", "text": text if cost <= remaining else _truncate_text(text, "tokens", remaining)})
-                remaining = max(0, remaining - cost)
-            elif kind == "input_audio":
-                cost = estimate_audio_tokens(item["audio_url"])
-                if cost <= remaining:
-                    projected.append(item)
-                    remaining -= cost
-                else:
-                    omitted_audio += 1
-            else:
-                projected.append(item)
-        if omitted_text:
-            projected.append({"type": "input_text", "text": f"[omitted {omitted_text} text items ...]"})
-        if omitted_audio:
-            projected.append({"type": "input_text", "text": f"[omitted {omitted_audio} audio items ...]"})
-        items = projected
+        items = truncate_output_items(items, "tokens", max_tokens)
     rounded_time = math.floor(wall_time * 10 + 0.5) / 10
     return [{"type": "input_text", "text": f"{status}\nWall time {rounded_time:.1f} seconds\nOutput:\n"}, *items]
 

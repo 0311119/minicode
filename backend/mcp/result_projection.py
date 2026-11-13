@@ -5,6 +5,7 @@ from collections import OrderedDict
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from threading import Lock
 from typing import Any, cast
 
@@ -156,12 +157,28 @@ def budget_mcp_output(result: dict[str, Any], *, wall_time: float, policy: dict[
     mode, limit = effective["mode"], effective["limit"]
     if output_token_limit is not None and output_token_limit * 4 < (limit * 4 if mode == "tokens" else limit):
         mode, limit = "tokens", output_token_limit
-    limit = math.ceil(limit * 1.2)
     output = mcp_model_output(result)
     header = f"Wall time: {wall_time:.4f} seconds\nOutput:"
     if isinstance(output, str):
-        return _truncate_text(header + ("\n" + output if output else ""), mode, limit)
+        return truncate_history_output(header + ("\n" + output if output else ""), {"mode": mode, "limit": limit})
     items = [{"type": "input_text", "text": header}, *output]
+    items = [{**item, "detail": "high"}
+        if item["type"] == "input_image" and item["detail"] == "original" and not original_image_detail_supported
+        else item for item in items]
+    return truncate_history_output(items, {"mode": mode, "limit": limit})
+
+
+def truncate_history_output(
+    output: str | list[dict[str, Any]], policy: Mapping[str, Any],
+) -> str | list[dict[str, Any]]:
+    """Apply the model history policy, including Codex's serialization allowance."""
+    mode, limit = policy["mode"], math.ceil(policy["limit"] * 1.2)
+    if isinstance(output, str):
+        return _truncate_text(output, mode, limit)
+    return truncate_output_items(output, mode, limit)
+
+
+def truncate_output_items(items: list[dict[str, Any]], mode: str, limit: int) -> list[dict[str, Any]]:
     remaining = limit
     projected = []
     omitted_text = omitted_audio = 0
@@ -184,10 +201,6 @@ def budget_mcp_output(result: dict[str, Any], *, wall_time: float, policy: dict[
                 remaining -= cost
             else:
                 omitted_audio += 1
-        elif kind == "input_image":
-            if item["detail"] == "original" and not original_image_detail_supported:
-                item = {**item, "detail": "high"}
-            projected.append(item)
         else:
             projected.append(item)
     if omitted_text:

@@ -191,6 +191,7 @@ def test_usage_inspect_renders_the_active_conversation_workspace(tmp_path, previ
         builder = ContextBuilder(conversation_id=owner, workspace_root=root)
         session = SimpleNamespace(
             session_id="usage-snapshot", active_conversation_id=owner,
+            provider="custom", selected_model="fixture",
             last_agent_state=AgentState(user_message="", conversation_id=previous_owner) if previous_owner else None,
             session_lifecycle=SimpleNamespace(current_workspace_root=lambda: root),
             refresh_tool_registry_if_mcp_changed=lambda: None,

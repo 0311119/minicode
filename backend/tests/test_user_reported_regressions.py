@@ -654,6 +654,8 @@ def test_usage_snapshot_emits_budget_and_context_without_visible_silent_result(
     session = SimpleNamespace(
         session_id="session-usage",
         active_conversation_id="conv-usage",
+        provider="custom",
+        selected_model="fixture",
         session_lifecycle=SimpleNamespace(current_workspace_root=lambda: None),
         last_agent_state=None,
         refresh_tool_registry_if_mcp_changed=Mock(),
@@ -663,6 +665,7 @@ def test_usage_snapshot_emits_budget_and_context_without_visible_silent_result(
         permission_checker=SimpleNamespace(),
         permission_context=SimpleNamespace(),
         context_builder=SimpleNamespace(
+            context_sampling_usage=Mock(return_value=None),
             get_budget_snapshot=Mock(return_value={"used": 0, "total": 128_000, "breakdown": {}}),
             context_ledger=Mock(return_value=None),
         ),

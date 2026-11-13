@@ -68,18 +68,19 @@ async def emit_session_usage_snapshot(session: "WebSocketSession") -> Any:
             workspace_root=session.session_lifecycle.current_workspace_root(),
         )
 
-    # Surface MCP tools connected since this session started before snapshotting.
-    session.refresh_tool_registry_if_mcp_changed()
-
-    tool_schemas = session.tool_registry.get_schemas(
-        permission_checker=session.permission_checker,
-        permission_context=session.permission_context,
-        toolset_policy=session.runtime_toolset_policy(session.tool_registry),
-    )
-    budget_snapshot = session.context_builder.get_budget_snapshot(
-        state=state,
-        tool_schemas=tool_schemas,
-    )
+    builder = session.context_builder
+    observed = builder.context_sampling_usage(provider=session.provider, model=session.selected_model)
+    if observed is not None:
+        budget_snapshot = {"used": observed["used"], "total": observed["limit"]}
+    else:
+        # A new conversation or model has no observed sample yet.
+        session.refresh_tool_registry_if_mcp_changed()
+        tool_schemas = session.tool_registry.get_schemas(
+            permission_checker=session.permission_checker,
+            permission_context=session.permission_context,
+            toolset_policy=session.runtime_toolset_policy(session.tool_registry),
+        )
+        budget_snapshot = builder.get_budget_snapshot(state=state, tool_schemas=tool_schemas)
 
     conversation_id = str(session.active_conversation_id or "").strip()
     budget_event, context_event, outcome = build_usage_inspect_result(
@@ -87,7 +88,7 @@ async def emit_session_usage_snapshot(session: "WebSocketSession") -> Any:
         conversation_id=conversation_id,
         tracker_summary=tracker_summary,
         budget_snapshot=budget_snapshot,
-        context_ledger=session.context_builder.context_ledger(),
+        context_ledger=builder.context_ledger(),
     )
     await session.send_event(budget_event)
     await session.send_event(context_event)

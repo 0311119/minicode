@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 import asyncio
 import json
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -81,10 +82,19 @@ async def authorize(host, *, ident="exec-call", command='Write-Output "SOURCE_NA
     return call, result
 
 
+@pytest.fixture(autouse=True)
+def resolve_test_interpreter(monkeypatch):
+    if sys.platform != "win32":
+        monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+
+
 def output_command(text):
     if sys.platform == "win32":
         return f'Write-Output "{text}"', ["Write-Output"]
-    arguments = [sys.executable, "-c", f"print({text!r})"]
+    # Source's plain-command parser requires a word command name. Resolve
+    # the project interpreter through PATH so a checkout path with spaces
+    # does not turn this into a test of the shell-level amendment.
+    arguments = [Path(sys.executable).name, "-c", f"print({text!r})"]
     return shlex.join(arguments), arguments
 
 

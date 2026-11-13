@@ -1,13 +1,16 @@
 from copy import deepcopy
 from dataclasses import replace
 from unittest.mock import Mock
+from types import SimpleNamespace
 
 import pytest
 
 from backend.agent.context import ContextBuilder
 from backend.agent.state import AgentState
-from backend.config import TokenBudget
-from backend.llm.base import LLMMessage, ToolCallEvent, estimate_llm_context_tokens, estimate_llm_message_tokens
+from backend.config import LLMSettings, TokenBudget
+from backend.llm.base import LLMMessage, ToolCallEvent, UsageInfo, estimate_llm_context_tokens, estimate_llm_message_tokens, estimate_tool_schema_tokens
+from backend.llm.openai_adapter import OpenAIAdapter
+from backend.tools.code_execution import ToolExecTool
 
 
 def test_rendered_budget_reuses_retained_history_and_preserves_signed_usage_correction(monkeypatch):
@@ -52,6 +55,29 @@ def test_budget_counts_media_projection_and_repaired_tools_from_actual_request(m
     assert estimate.call_args_list[1].args[0].tool_call_id == "read"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_responses_budget_charges_only_the_admitted_code_mode_tool_definition(native):
+    llm = OpenAIAdapter(LLMSettings(api_key="test", model="fixture", wire_api="responses", supports_custom_tools=native))
+    try:
+        tool = ToolExecTool().get_schema().to_openai_tool()
+        tools = [tool]
+        messages = [LLMMessage(role="user", content="Read the marker.")]
+        payload, *_ = llm._responses_request_payload(messages, tools, None)
+        expected = estimate_tool_schema_tokens(payload["tools"])
+        assert expected < estimate_tool_schema_tokens(tools)
+        builder = ContextBuilder(llm=llm)
+        state = AgentState(user_message=messages[0].content)
+        snapshot = builder.get_budget_snapshot(state, tools, messages=messages)
+        assert snapshot["breakdown"]["tools"] == expected
+        assert snapshot["used"] == estimate_llm_message_tokens(messages[0]) + expected
+        builder.begin_provider_request(messages, tools)
+        builder.record_actual_usage(UsageInfo(input_tokens=2000))
+        assert builder.get_budget_snapshot(state, tools, messages=messages)["used"] == 2000
+    finally:
+        await llm.aclose()
+
+
 @pytest.mark.parametrize("change", ["append", "replace", "rewrite", "clear", "restore"])
 def test_budget_follows_canonical_history_mutations_and_detached_extension_content(change):
     builder = ContextBuilder(token_budget=TokenBudget(total=50_000))
@@ -75,3 +101,23 @@ def test_budget_follows_canonical_history_mutations_and_detached_extension_conte
         projected[0] = replace(builder._history[0], content="extension transformed input" * 50)
     snapshot = builder.get_budget_snapshot(AgentState(user_message=""), messages=projected)
     assert snapshot["used"] == estimate_llm_context_tokens(projected)
+
+
+def test_completed_provider_context_usage_survives_cold_restore_without_reestimating_the_request():
+    settings = LLMSettings(api_key="", provider="custom", model="fixture", wire_api="responses")
+    builder = ContextBuilder(llm=SimpleNamespace(_settings=settings), token_budget=TokenBudget(total=50_000))
+    builder.append_user("Read the fixture")
+    builder.begin_provider_request(list(builder._history), [])
+    builder.record_actual_usage(UsageInfo(input_tokens=12_000, output_tokens=150))
+    builder.append_assistant("Done.")
+    snapshot = builder.export_snapshot()
+
+    cold = ContextBuilder()
+    cold.load_snapshot_partial(snapshot)
+    sample = cold.context_sampling_usage(provider="custom", model="fixture")
+    assert (sample["used"], sample["limit"]) == (12_150, 50_000)
+    assert cold.context_ledger()["actual_tokens"] == 12_000
+    assert cold.context_sampling_usage(provider="custom", model="another-model") is None
+    assert cold.fork_from(0).context_sampling_usage(provider="custom", model="fixture") is None
+    cold.clear()
+    assert cold.context_sampling_usage(provider="custom", model="fixture") is None
