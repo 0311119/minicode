@@ -146,7 +146,7 @@
 
 .mc-select-popover[data-state="closed"] {
   pointer-events: none;
-  animation: mc-dropdown-exit var(--duration-micro) var(--easing-exit) both;
+  animation: mc-dropdown-exit var(--duration-fast) var(--easing-exit) both;
 }
 
 /* Voice and Config scope selects use the menu surface at the default size. */
@@ -261,7 +261,7 @@
 }
 
 @keyframes mc-select-enter {
-  from { opacity: 0; transform: scale(.99); }
+  from { opacity: 0; transform: scale(.97); }
   to { opacity: 1; transform: scale(1); }
 }
 

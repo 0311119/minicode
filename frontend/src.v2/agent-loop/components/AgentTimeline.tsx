@@ -17,6 +17,7 @@ import {
 import { isProviderReasoningSummary } from "../../lib/provider-reasoning";
 import { useTranscriptSearch } from "../../chat/TranscriptSearchContext";
 import { ProcessDetailReadingContext, useTranscriptReadingPreference } from "../../chat/transcriptReadingState";
+import { LiveWave } from "../../components/Particles";
 import { useProcessDisclosure } from "./useProcessDisclosure";
 import { useActivitySummary } from "./useActivitySummary";
 import { useI18n, type Translate, type TranslationKey, type Locale } from "../../i18n";
@@ -231,6 +232,7 @@ const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups,
       }}>
         <span className="agent-loop-timeline-group-icon" aria-hidden="true">{workGlyph(liveGroup && summary.key !== "summary" ? group.cells.find((cell) => cell.id === summary.key) : summaryIconCell)}</span>
         <span className={liveGroup ? "agent-loop-timeline-group-live-title" : "agent-loop-timeline-group-label"} title={title}>{title}</span>
+        {liveGroup && <LiveWave />}
         <span className="agent-loop-timeline-group-chevron" aria-hidden="true">
           <ChevronRight size={14} className="mc-process-disclosure" data-expanded={expanded} />
         </span>

@@ -234,7 +234,9 @@
   --easing-standard: cubic-bezier(0.2, 0, 0, 1);
   --easing-css-default: ease;
   --easing-css-out: ease-out;
-  --easing-enter: cubic-bezier(0.19, 1, 0.22, 1);
+  /* Entrances decelerate over the whole duration instead of landing in the
+     first third, so surfaces settle rather than snap. */
+  --easing-enter: cubic-bezier(0.32, 0.72, 0, 1);
   --easing-enter-snappy: cubic-bezier(0.23, 1, 0.32, 1);
   --easing-exit: cubic-bezier(0.8, 0, 0.4, 1);
   --easing-pulse: cubic-bezier(0.42, 0, 0.18, 1);
@@ -250,6 +252,9 @@
   --duration-reveal: 160ms;
   --duration-base:  200ms;
   --duration-slow:  250ms;
+  /* Large surfaces (dialogs, palette, drawers) travel further than controls
+     and take one step longer to settle. */
+  --duration-surface: 320ms;
   --duration-status-sweep: calc(var(--duration-slow) * 7);
 
   /* ── Transitions (4) — Cross-cutting #7
@@ -260,6 +265,15 @@
   --transition-fast:   var(--duration-fast) var(--easing-standard);
   --transition-normal: var(--duration-base) var(--easing-standard);
   --transition-slow:   var(--duration-slow) var(--easing-standard);
+
+  /* Shell panels resize on sampled springs (bounce 0.1): the navigation
+     sidebar settles in 300ms, the right panel and bottom dock in 500ms. */
+  --duration-panel-sidebar: 300ms;
+  --duration-panel: 500ms;
+  --easing-panel-sidebar: linear(0, 0.2543, 0.5979, 0.821, 0.9332, 0.9804, 0.9968, 1.0011, 1.0015, 1);
+  --easing-panel: linear(0, 0.1024, 0.3007, 0.5008, 0.6662, 0.7889, 0.8735, 0.9285, 0.9623, 0.982, 0.9928, 0.9982, 1.0006, 1.0014, 1.0015, 1.0013, 1);
+  --transition-panel-sidebar: var(--duration-panel-sidebar) var(--easing-panel-sidebar);
+  --transition-panel: var(--duration-panel) var(--easing-panel);
 
   /* Z-index scale */
   --z-base: 0;

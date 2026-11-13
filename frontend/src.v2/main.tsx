@@ -17,6 +17,7 @@ import "./agent-loop/styles/agent-loop.css";  // Agent-loop owner
 import "./composer/composer.css";               // Composer owner
 import "./shell/shell.css";                     // Shell/header/sidebar/layout owner
 import "./styles/ui-polish.css";                // Canonical final typography and surface layer
+import "./styles/aura.css";                     // Brand color, particles and glass
 
 initializeWindowNavigation();
 startUpdateActivityMirror();

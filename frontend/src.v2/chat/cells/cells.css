@@ -148,25 +148,6 @@
    ::after on the streaming answer body.
    ════════════════════════════════════════════════════════ */
 
-.assistant-cell-wrap[data-streaming="true"] .assistant-cell-content::after {
-  content: "";
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  margin-left: 8px;
-  border-radius: var(--radius-full);
-  background: var(--accent-primary);
-  box-shadow: 0 0 0 3px color-mix(in oklch, var(--accent-primary) 14%, transparent);
-  vertical-align: middle;
-  will-change: transform, opacity;
-  animation: thinking-pulse 1.4s cubic-bezier(0.37, 0, 0.63, 1) infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  html:not([data-reduced-motion="false"]) .assistant-cell-wrap[data-streaming="true"] .assistant-cell-content::after {
-    animation: none;
-  }
-}
 
 /* ════════════════════════════════════════════════════════
    User message cell (right-aligned bubble)
@@ -1125,7 +1106,7 @@
   border-radius: 0;
   background: transparent;
   box-shadow: none;
-  animation: expand-detail var(--duration-fast) cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: expand-detail var(--duration-base) var(--easing-enter);
 }
 
 .activity-cell-tool-detail-card,

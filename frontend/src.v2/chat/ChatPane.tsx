@@ -13,6 +13,7 @@ import { useAppStore } from "../stores";
 import { TranscriptSearchContext } from "./TranscriptSearchContext";
 import { threadSummaryDisplayMode } from "./thread-summary-layout";
 import { selectPendingDraftUserMessage } from "../stores/conversation-drafts";
+import { AmbientField } from "../components/Particles";
 
 const ThreadSummary = ({ pane }: { pane: HTMLDivElement }) => {
   const [displayMode, setDisplayMode] = useState(() => threadSummaryDisplayMode(pane.clientWidth));
@@ -124,6 +125,8 @@ export const ChatPane = memo(function ChatPane() {
           </div>
         )}
         <div className="chat-pane-layout" aria-hidden={showLoading || undefined} style={showLoading ? { visibility: "hidden" } : undefined}>
+        {/* The home backdrop spans the whole pane, behind the hero and composer. */}
+        {!hasMessages && !pendingDraftMessage && !switching && <div className="mc-home-aura"><AmbientField /></div>}
         <div className="chat-pane-main">
           {showSearch && (
             <ChatSearch onClose={handleCloseSearch} containerRef={messageContainerRef} />

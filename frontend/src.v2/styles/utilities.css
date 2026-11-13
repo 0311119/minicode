@@ -532,7 +532,7 @@ html[data-theme="dark"] .md-body .md-web-link-icon > img:not([data-icon-kind="mo
    Panel switching transition (Phase 6 UI optimization)
    ════════════════════════════════════════════════════════ */
 .panel-content-wrapper {
-  animation: panel-fade-in var(--duration-base) cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: panel-fade-in var(--duration-base) var(--easing-enter);
 }
 
 @keyframes panel-fade-in {

@@ -309,7 +309,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 /* Active session stays neutral so the task list reads as one flat surface. */
 :is(.mc-sidebar-left, .mc-pinned-drag-overlay, .mc-sidebar-sort-overlay) .session-row-hover[data-active] {
   border-color: transparent !important;
-  background: var(--surface-selected) !important;
+  background: linear-gradient(90deg, var(--brand-wash), transparent 72%), var(--surface-selected) !important;
   box-shadow: none !important;
 }
 
@@ -657,7 +657,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   border: 0 !important;
   background: transparent !important;
   color: var(--text-primary) !important;
-  caret-color: var(--accent-primary);
+  caret-color: var(--brand-ember);
   font-family: var(--font-prose) !important;
   font-size: var(--mc-font-reading) !important;
   font-weight: var(--fw-regular) !important;
@@ -761,20 +761,21 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   min-width: 28px !important;
   min-height: 28px !important;
   border-radius: 50% !important;
-  background: var(--text-primary) !important;
-  color: var(--surface-base) !important;
-  box-shadow: none !important;
+  background: var(--brand-gradient) !important;
+  color: oklch(1 0 0) !important;
+  box-shadow: 0 4px 14px -4px var(--mc-send-glow, var(--brand-glow)) !important;
 }
 
 .composer-send-btn:hover:not(:disabled) {
-  background: var(--text-secondary) !important;
+  background: var(--brand-gradient) !important;
   transform: none !important;
-  box-shadow: none !important;
+  box-shadow: 0 6px 20px -4px var(--mc-send-glow, var(--brand-glow)) !important;
 }
 
 .composer-send-btn:disabled {
   background: var(--workbench-active) !important;
   color: var(--text-muted) !important;
+  --mc-send-glow: transparent;
   opacity: 1 !important;
 }
 
@@ -843,7 +844,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 .context-menu-surface[data-state="closed"],
 .mc-dropdown-menu.composer-add-menu[data-state="closed"] {
   pointer-events: none;
-  animation: mc-dropdown-exit var(--duration-micro) var(--easing-exit) both;
+  animation: mc-dropdown-exit var(--duration-fast) var(--easing-exit) both;
 }
 
 .context-menu-surface .mc-menu-item {
@@ -901,13 +902,15 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 .composer-floating-model-icon { display: none; }
 
 @keyframes mc-dropdown-enter {
-  from { opacity: 0; transform: translateY(4px) scale(0.99); }
-  to { opacity: 1; transform: none; }
+  /* Scale only: each menu grows out of its own transform-origin, so the
+     motion follows the anchor whether the menu opens above or below it. */
+  from { opacity: 0; transform: scale(0.95); filter: blur(4px); }
+  to { opacity: 1; transform: none; filter: none; }
 }
 
 @keyframes mc-dropdown-exit {
   from { opacity: 1; transform: none; }
-  to { opacity: 0; transform: scale(0.99); }
+  to { opacity: 0; transform: scale(0.97); filter: blur(2px); }
 }
 
 /* Settings and secondary pages */
@@ -1307,7 +1310,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 
 .command-palette-surface {
   border-radius: calc(var(--mc-control-radius) + 2px) !important;
-  animation: mc-palette-enter var(--duration-base) var(--easing-enter) both;
+  animation: mc-palette-enter var(--duration-surface) var(--easing-enter) both;
 }
 
 .command-palette-input {
@@ -1340,8 +1343,8 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 }
 
 @keyframes mc-palette-enter {
-  from { opacity: 0; transform: translateY(-5px) scale(0.99); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+  from { opacity: 0; transform: translateY(-8px) scale(0.96); filter: blur(4px); }
+  to { opacity: 1; transform: none; filter: none; }
 }
 
 /* Only compact action controls compress on press. Navigation, menu rows and
@@ -1358,7 +1361,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   .mc-icon-button, .settings-icon-button, .plugin-icon-button,
   .skills-icon-button, .cell-action-btn, .mc-pdf-icon-button, .btn
 ):not(:disabled):not([aria-disabled="true"]):active {
-  transform: scale(0.98);
+  transform: scale(0.96);
 }
 
 .command-palette-option {

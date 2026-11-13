@@ -694,8 +694,8 @@ html[data-theme="light"] .workbench-home {
   flex: 0 0 auto;
   padding: 11px 9px 8px;
   transition:
-    width var(--transition-fast),
-    opacity var(--transition-fast),
+    width var(--transition-panel-sidebar),
+    opacity var(--transition-panel-sidebar),
     border-color var(--transition-fast);
 }
 
@@ -1305,7 +1305,6 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
   display: grid;
   min-width: 0;
   overflow: hidden;
-  animation: mc-workspace-group-expand var(--duration-slow) var(--easing-enter) both;
 }
 
 .mc-workspace-group-body-inner {
@@ -1318,21 +1317,16 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
 }
 
 .mc-narrow-drawer-surface[data-side="left"] {
-  animation: mc-shell-drawer-left-in var(--duration-slow) var(--easing-enter) both;
+  animation: mc-shell-drawer-left-in var(--duration-surface) var(--easing-enter) both;
 }
 
 .mc-narrow-drawer-surface[data-side="right"] {
-  animation: mc-shell-drawer-right-in var(--duration-slow) var(--easing-enter) both;
+  animation: mc-shell-drawer-right-in var(--duration-surface) var(--easing-enter) both;
 }
 
 @keyframes mc-workspace-folder-glyph-in {
   from { opacity: 0.45; transform: scale(0.9); }
   to { opacity: 1; transform: scale(1); }
-}
-
-@keyframes mc-workspace-group-expand {
-  from { grid-template-rows: 0fr; opacity: 0; transform: translateY(-3px); }
-  to { grid-template-rows: 1fr; opacity: 1; transform: translateY(0); }
 }
 
 @keyframes mc-sidebar-panel-view-in {
@@ -1346,12 +1340,12 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
 }
 
 @keyframes mc-shell-drawer-left-in {
-  from { opacity: 0; transform: translateX(-8px); }
+  from { opacity: 0; transform: translateX(-16px); }
   to { opacity: 1; transform: translateX(0); }
 }
 
 @keyframes mc-shell-drawer-right-in {
-  from { opacity: 0; transform: translateX(8px); }
+  from { opacity: 0; transform: translateX(16px); }
   to { opacity: 1; transform: translateX(0); }
 }
 
@@ -1375,7 +1369,6 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
   }
 
   html:not([data-reduced-motion="false"]) .mc-workspace-folder-glyph,
-  html:not([data-reduced-motion="false"]) .mc-workspace-group-body,
   html:not([data-reduced-motion="false"]) .mc-sidebar-panel-view,
   html:not([data-reduced-motion="false"]) .mc-narrow-drawer-backdrop,
   html:not([data-reduced-motion="false"]) .mc-narrow-drawer-surface,

@@ -482,9 +482,10 @@
   background-image: linear-gradient(
     90deg,
     var(--text-primary) 0%,
-    var(--text-primary) 34%,
-    color-mix(in oklch, var(--text-primary) 22%, white) 38%,
-    var(--text-muted) 43%,
+    var(--text-primary) 30%,
+    var(--brand-ember) 36%,
+    var(--brand-coral) 40%,
+    var(--text-muted) 46%,
     var(--text-muted) 100%
   );
   background-position: 100% 0;

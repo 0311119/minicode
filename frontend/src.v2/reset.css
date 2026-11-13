@@ -66,17 +66,17 @@ select {
 }
 
 @keyframes modal-in {
-  from { opacity: 0; transform: scale(0.98) translateY(6px); }
+  from { opacity: 0; transform: scale(0.96) translateY(8px); }
   to { opacity: 1; transform: scale(1) translateY(0); }
 }
 
 @keyframes message-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; transform: translateY(6px); filter: blur(4px); }
+  to { opacity: 1; transform: none; filter: none; }
 }
 
 @keyframes slide-up {
-  from { opacity: 0; transform: translateY(12px); }
+  from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: translateY(0); }
 }
 
@@ -111,7 +111,7 @@ select {
 }
 
 /* 命名为 shimmer-slide：styles/animations.css 另有一个 background-position
-   版的 @keyframes shimmer（.anim-shimmer / .panel-skeleton-shimmer 使用），
+   版的 @keyframes shimmer（.panel-skeleton-shimmer 使用），
    且加载顺序在其后。同名会让下面这条 42%-宽滑块实现被全局覆盖失效。 */
 @keyframes shimmer-slide {
   0% { transform: translate3d(-120%, 0, 0); }
@@ -135,7 +135,7 @@ select {
 /* ── Overlay & Modal Animations ──────────────────────── */
 
 .overlay-backdrop {
-  animation: overlay-in var(--transition-normal) both;
+  animation: overlay-in var(--duration-surface) var(--easing-standard) both;
 }
 
 .overlay-backdrop.closing {
@@ -146,17 +146,13 @@ select {
    确认 / 设置 / 命令这类严肃操作，弹跳会读作"轻浮"，也与 toast、下拉、
    命令面板已统一的 --easing-enter 不一致。 */
 .modal-content {
-  animation: modal-in var(--duration-base) var(--easing-enter) both;
+  animation: modal-in var(--duration-surface) var(--easing-enter) both;
 }
 
 /* ── Message Animations ──────────────────────────────── */
 
-.message-enter {
-  animation: message-in var(--transition-normal) both;
-}
-
 .tool-call-enter {
-  animation: slide-up var(--duration-slow) cubic-bezier(0.4, 0, 0.2, 1) both;
+  animation: slide-up var(--duration-slow) var(--easing-enter) both;
 }
 
 /* ── Toast Notifications ─────────────────────────────── */
@@ -343,13 +339,7 @@ button {
 /* 按压反馈只作用于主操作按钮；不再全局缩放所有 button ——
    窗口控制、菜单项、列表行被整体缩放会显得松散，且干扰拖拽区。 */
 .btn:not(:disabled):active {
-  transform: scale(0.98);
-}
-
-/* ── Sidebar & Panel Transitions ─────────────────────── */
-
-.sidebar-animate {
-  transition: width var(--transition-normal);
+  transform: scale(0.97);
 }
 
 
@@ -405,7 +395,7 @@ textarea:focus-visible {
 /* ── Selection color ─────────────────────────────────── */
 
 ::selection {
-  background: color-mix(in oklch, var(--accent-primary) 30%, transparent);
+  background: color-mix(in oklch, var(--brand-ember) 30%, transparent);
 }
 
 /* ── Reduced motion ──────────────────────────────────── */

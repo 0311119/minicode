@@ -1,3 +1,4 @@
+import { LiveWave } from "../../components/Particles";
 import { useI18n } from "../../i18n";
 import { AlertTriangle, ChevronDown, ChevronUp, Copy, Download, Image as ImageIcon, LoaderCircle, Maximize2, Quote, RotateCw, X } from "lucide-react";
 import { fileIcon } from "../../lib/file-icons";
@@ -374,6 +375,7 @@ export function AssistantMarkdownCell({
           </div>
         )}
       </div>
+      {cell.isStreaming && <LiveWave />}
       {afterContent}
       {(sources.length > 0 || (!isTranscriptMode && isSettled)) && (
       <div className="assistant-cell-actions" data-has-sources={sources.length > 0 ? "true" : "false"}>
