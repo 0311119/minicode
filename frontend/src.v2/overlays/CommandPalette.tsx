@@ -125,15 +125,14 @@ export const CommandPalette = () => {
 
   const trimmedQuery = query.trim().toLowerCase();
   const conversationCandidates = conversations.filter(
-    (c) => !c.archived && !c.attachedToThreadId && c.conversationType !== "side_chat" && c.id !== conversationId,
+    (c) => !c.archived && !c.attachedToThreadId && c.conversationType !== "side_chat",
   );
   const metadataMatches = trimmedQuery && globalSearchEnabled
     ? conversationCandidates.filter((c) =>
         `${c.title ?? ""} ${c.goal?.text ?? ""}`.toLowerCase().includes(trimmedQuery),
       )
-    : conversationCandidates.slice(0, 9);
-  const contentMatches = new Map(bodySearch.results.filter(result => result.conversation.id !== conversationId
-    && !result.conversation.archived && result.conversation.conversation_type !== "side_chat"
+    : conversationCandidates.filter(c => c.id !== conversationId).slice(0, 9);
+  const contentMatches = new Map(bodySearch.results.filter(result => !result.conversation.archived && result.conversation.conversation_type !== "side_chat"
     && !conversations.some(c => c.id === result.conversation.id && c.archived))
     .map(result => [result.conversation.id, result]));
   const matchedConversations = trimmedQuery && globalSearchEnabled

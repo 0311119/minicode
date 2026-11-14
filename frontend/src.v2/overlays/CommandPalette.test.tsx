@@ -123,6 +123,50 @@ describe("CommandPalette pending user action guard", () => {
     expect(useAppStore.getState().editorTabs[0].content).toBe("unsaved editor text");
   });
 
+  it("finds the current chat title and selects it without switching or changing the draft", () => {
+    useAppStore.setState({ conversationId: "active-owner", pendingConversationSwitchId: null, activeConversationDraftId: null,
+      conversationDrafts: {}, runtimeSession: null, isConnected: true, draft: "current chat unsent draft",
+      conversations: [{ id: "active-owner", title: "Current title needle", updatedAt: "2026-11-15" }] });
+    render(<CommandPalette />);
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "  title needle  " } });
+    fireEvent.click(screen.getByRole("option", { name: /Current title needle/ }));
+    expect(useAppStore.getState()).toMatchObject({ commandPaletteOpen: false, conversationId: "active-owner",
+      pendingConversationSwitchId: null, draft: "current chat unsent draft" });
+    expect(vi.mocked(sendClientCommand).mock.calls.some(([command]) => command.type === "conversation.switch")).toBe(false);
+  });
+
+  it("reveals a current chat body match in the same owner while retaining unsaved content", async () => {
+    bodySearchRequest.mockResolvedValueOnce({ data: [{ conversation: { id: "active-owner", title: "Current chat", updated_at: "2026-11-15", archived: false },
+      message_id: "active-source-message", snippet: "an earlier active body needle" }], next_cursor: null });
+    const source = { id: "active-source-message", role: "user" as const, content: "an earlier active body needle", timestamp: 1 };
+    useAppStore.setState({ conversationId: "active-owner", pendingConversationSwitchId: null, activeConversationDraftId: null,
+      runtimeSession: null, isConnected: true, messages: [source], messageRevealTarget: null, draft: "current chat unsent draft",
+      conversations: [{ id: "active-owner", title: "Current chat", updatedAt: "2026-11-15" }],
+      editorTabs: [{ id: "editor-current", path: "C:/unsaved.ts", content: "unsaved current editor", original: "saved editor", loading: false, language: "typescript" }],
+      activeTabPath: "C:/unsaved.ts" });
+    render(<CommandPalette />);
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "active body needle" } });
+    const result = await screen.findByRole("option", { name: /Current chat.*active body needle/ });
+    expect(bodySearchRequest).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "palette-search-owner", query: "active body needle", archived: false, limit: 50 }));
+    fireEvent.click(result);
+    expect(useAppStore.getState()).toMatchObject({ commandPaletteOpen: false, conversationId: "active-owner", pendingConversationSwitchId: null,
+      draft: "current chat unsent draft", messageRevealTarget: { conversationId: "active-owner", messageId: source.id } });
+    expect(useAppStore.getState().messages).toEqual([source]);
+    expect(useAppStore.getState().editorTabs[0].content).toBe("unsaved current editor");
+    expect(vi.mocked(sendClientCommand).mock.calls.some(([command]) => command.type === "conversation.switch")).toBe(false);
+  });
+
+  it("keeps the current chat out of the blank recent shortcuts before taking nine results", () => {
+    useAppStore.setState({ conversationId: "active-owner", runtimeSession: null,
+      conversations: [{ id: "active-owner", title: "Current chat", updatedAt: "2026-11-15" },
+        ...Array.from({ length: 10 }, (_, index) => ({ id: `recent-${index}`, title: `Recent chat ${index}`, updatedAt: "2026-11-14" }))] });
+    render(<CommandPalette />);
+    expect(screen.queryByRole("option", { name: /Current chat/ })).toBeNull();
+    expect(screen.getByRole("option", { name: /Recent chat 0.*Ctrl\+1/ })).toBeTruthy();
+    expect(screen.getByRole("option", { name: /Recent chat 8.*Ctrl\+9/ })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /Recent chat 9/ })).toBeNull();
+  });
+
   it("closes on Escape and leaves the restored pending user action to the composer", () => {
     render(<CommandPalette />);
 
