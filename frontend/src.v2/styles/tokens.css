@@ -142,6 +142,7 @@
   --font-cjk:   "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
   --font-app:   "Anthropic Sans", var(--font-cjk);
   --font-ui:    var(--font-app);
+  --font-ui-weight: var(--fw-regular);
   --font-mono:  "SFMono-Regular", Menlo, Consolas, "Liberation Mono", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;
   --editor-font-family: var(--font-mono);
   --font-prose: var(--font-app);
@@ -390,6 +391,11 @@
   --ai-accent-strong-rgb: 232, 232, 232;
   --ai-accent-deep-rgb:   158, 158, 158;
   --accent-rgb:           194, 194, 194;
+}
+
+/* Codex desktop uses a separate weight for inherited UI text. */
+:root[data-minicode-window-type="electron"] {
+  --font-ui-weight: 430;
 }
 
 /* ════════════════════════════════════════════════════════

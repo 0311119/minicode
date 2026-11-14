@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "./App";
 import { ChunkErrorBoundary } from "./shell/ChunkErrorBoundary";
+import { isDesktop } from "./desktop/runtime";
 import { startUpdateActivityMirror } from "./desktop/updateActivityMirror";
 import { initializeWindowNavigation } from "./desktop/windowNavigation";
 import "./styles/fonts.css";
@@ -18,6 +19,8 @@ import "./composer/composer.css";               // Composer owner
 import "./shell/shell.css";                     // Shell/header/sidebar/layout owner
 import "./styles/ui-polish.css";                // Canonical final typography and surface layer
 import "./styles/aura.css";                     // Brand color, particles and glass
+
+document.documentElement.setAttribute("data-minicode-window-type", isDesktop() ? "electron" : "web");
 
 initializeWindowNavigation();
 startUpdateActivityMirror();

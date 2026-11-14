@@ -397,6 +397,7 @@
 .settings-row-description {
   margin: 0;
   font-size: var(--text-2xs);
+  font-weight: var(--font-ui-weight);
   line-height: calc(16 / 12);
 }
 
