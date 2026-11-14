@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ClipboardCopy } from "lucide-react";
+import { DisableRichView, DisableWordWrap, EnableRichView, EnableWordWrap } from "../lib/icons";
 import { ChevronDown, ChevronRight, ChevronUp, FolderTree, LoaderCircle, MoreHorizontal, Search, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { useI18n } from "../i18n";
@@ -209,8 +210,8 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
     { label: t("复制路径"), icon: <ClipboardCopy size={16} />, onClick: () => { void copyPath(); } },
     { label: t("复制相对路径"), icon: <ClipboardCopy size={16} />, onClick: () => { void copyPath(true); } },
     ...(!nativeMedia && preview?.kind !== "binary" ? [{ label: t("复制文件内容"), icon: <ClipboardCopy size={16} />, onClick: () => { void copy(); } }] : []),
-    ...(media === "text/markdown" ? [{ label: t(renderMarkdown ? "禁用富文本视图" : "启用富文本视图"), onClick: () => setRenderMarkdown(value => !value) }] : []),
-    ...(!nativeMedia && preview?.kind !== "binary" ? [{ label: t(wordWrap ? "禁用自动换行" : "启用自动换行"), onClick: () => setWordWrap(value => !value) }] : []),
+    ...(media === "text/markdown" ? [{ label: t(renderMarkdown ? "禁用富文本视图" : "启用富文本视图"), icon: renderMarkdown ? <DisableRichView size={16} /> : <EnableRichView size={16} />, onClick: () => setRenderMarkdown(value => !value) }] : []),
+    ...(!nativeMedia && preview?.kind !== "binary" ? [{ label: t(wordWrap ? "禁用自动换行" : "启用自动换行"), icon: wordWrap ? <DisableWordWrap size={16} /> : <EnableWordWrap size={16} />, onClick: () => setWordWrap(value => !value) }] : []),
   ];
   const toggleMenu = (kind: "viewer" | "open", button: HTMLButtonElement) => {
     const rect = button.getBoundingClientRect(); setMenu(value => value?.kind === kind ? null : { kind, x: rect.left, y: rect.bottom + 4 });

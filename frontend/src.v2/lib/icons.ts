@@ -191,3 +191,8 @@ export {
   Webhook,
   Workflow,
 } from "lucide-react";
+
+export { EnableWordWrap } from "./file-viewer-source-icons";
+export { DisableWordWrap } from "./file-viewer-source-icons";
+export { EnableRichView } from "./file-viewer-source-icons";
+export { DisableRichView } from "./file-viewer-source-icons";
