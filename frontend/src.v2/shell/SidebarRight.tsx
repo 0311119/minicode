@@ -554,9 +554,10 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
     const startWidth = sidebarWidth;
     let nextWidth = startWidth;
     let frame: number | null = null;
+    const widthAt = (clientX: number) => boundWidth(startWidth + startX - clientX);
     const onMove = (moveEvent: PointerEvent) => {
       if (moveEvent.pointerId !== pointerId) return;
-      nextWidth = boundWidth(startWidth + startX - moveEvent.clientX);
+      nextWidth = widthAt(moveEvent.clientX);
       if (frame === null) frame = requestAnimationFrame(() => {
         frame = null;
         setRightSidebarWidth(nextWidth, { mainContentWidth, persist: false });
@@ -580,6 +581,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
     };
     const onUp = (upEvent: PointerEvent) => {
       if (upEvent.pointerId !== pointerId) return;
+      if (upEvent.type === "pointerup") nextWidth = widthAt(upEvent.clientX);
       finishResize();
     };
     resizeCleanupRef.current = cleanup;

@@ -1548,7 +1548,8 @@ describe("SidebarRight activity", () => {
     await waitFor(() => expect(useAppStore.getState().rightSidebarWidth).toBe(560));
     expect(document.body.classList.contains("layout-dragging")).toBe(true);
 
-    fireEvent.pointerUp(window, { pointerId: 1 });
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 600 });
+    expect(useAppStore.getState().rightSidebarWidth).toBe(580);
 
     expect(document.body.classList.contains("layout-dragging")).toBe(false);
 
@@ -1601,7 +1602,7 @@ describe("SidebarRight activity", () => {
     fireEvent.pointerMove(window, { pointerId: 8, clientX: 766 });
     await waitFor(() => expect(useAppStore.getState().rightSidebarWidth).toBe(614));
     expect(localStorage.getItem("minicode.layout.right-width-ratio:v3")).toBe(persisted);
-    fireEvent.pointerUp(window, { pointerId: 8 });
+    fireEvent.pointerUp(window, { pointerId: 8, clientX: 766 });
     expect(localStorage.getItem("minicode.layout.right-width-ratio:v3")).toBe("0.5");
     act(() => useAppStore.getState().setRightStackTab("browser"));
     expect(container.querySelector("aside")?.style.width).toBe("614px");
