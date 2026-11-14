@@ -111,6 +111,24 @@ def resolve_context_window_config(config: Any, model_info: Any = None) -> Contex
     return resolved
 
 
+def resolve_model_context_window_config(config: Any, model_info: Any = None) -> ContextWindowConfig:
+    """Resolve model limits without enabling experimental context tools."""
+    if config.feature_flags.enabled("token_budget"):
+        return resolve_context_window_config(config, model_info)
+    settings = _settings(config)
+    configured = config.context_window_config
+    values = {
+        name: settings[name] if name in settings else getattr(configured, name)
+        for name in (
+            "model_context_window", "model_auto_compact_token_limit",
+            "model_auto_compact_token_limit_scope",
+        ) if name in settings or configured is not None
+    }
+    resolved = ContextWindowConfig(**values)
+    resolved.validate()
+    return resolved
+
+
 def token_budget_auth_for_snapshot(snapshot: Any) -> Any:
     supports = snapshot.model_info.supports_experimental_context if snapshot.model_info is not None else snapshot.config.llm.supports_experimental_context
     if not snapshot.config.feature_flags.enabled("context_management") or not supports:

@@ -1,7 +1,6 @@
 """Small windows must leave room for the real tool/prompt floor and history."""
 
 import asyncio
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,12 +13,13 @@ from backend.config import AppConfig, LLMSettings, TokenBudget
 from backend.llm.base import LLMMessage, estimate_llm_context_tokens
 from backend.llm.model_selection import config_with_model_budget
 from backend.services.context_budget import manage_context_budget
+from backend.tests.test_codex_context_window import WindowModel
 
 
 @pytest.mark.parametrize("window", [28_000, 32_768, 36_000])
 def test_small_window_keeps_post_compaction_prompt_without_recompacting(window):
     budget = TokenBudget(total=window)
-    ctx = ContextBuilder(token_budget=budget)
+    ctx = ContextBuilder(llm=WindowModel([], window=window), token_budget=budget)
     state = AgentState(user_message="Continue the coding task")
     # Reproduce the 19-20K irreducible prompt from the live 36K failure.
     messages = [LLMMessage(role="user", content="x" * 80_000)]
@@ -38,10 +38,11 @@ def test_small_window_keeps_post_compaction_prompt_without_recompacting(window):
     asyncio.run(run())
     ctx.compact.assert_not_called()
     assert budget.history_budget >= 10_000
-    # The same measured prompt still compacts at the exact configured boundary.
-    ctx.bind_budget(replace(budget, total=used + 100, response_reserve=100))
+    # Keep the same request while changing the declared receiving model window.
+    # Source compares its 90% auto limit inclusively, independently of reserve.
+    ctx.bind_llm(WindowModel([], window=((used + 1) * 10 + 8) // 9))
     assert not ctx.needs_compaction(state, messages=messages)
-    ctx.bind_budget(replace(budget, total=used + 99, response_reserve=100))
+    ctx.bind_llm(WindowModel([], window=(used * 10 + 8) // 9))
     assert ctx.needs_compaction(state, messages=messages)
 
 

@@ -123,7 +123,8 @@ async def test_automatic_stop_preserves_before_or_committed_window_and_emits_act
         events = [event async for event in run_context_window_compaction(context, state)]
         compacted = context._context_window_state.window_number
     else:
-        context = _BudgetCtx(token_usage=900, after_compact_usage=500); context.hook_manager = Hooks()
+        context = _BudgetCtx(token_usage=900, after_compact_usage=500)
+        context.bind_hook_manager(Hooks())
         from backend.config import TokenBudget
         events = [event async for event in manage_context_budget(context, state, TokenBudget(total=1000, response_reserve=150), [])]
         compacted = context.compact_calls

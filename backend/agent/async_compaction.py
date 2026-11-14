@@ -81,13 +81,13 @@ class AsyncCompaction:
         adapter = execution.llm
         if phase == "pre_turn" and not adapter.has_compaction_route(metadata):
             return
-        limit = adapter.capabilities.context_window
+        limit = context._model_context_window_config.resolved_context_window(adapter, execution.model_info)
         if not limit or not context._history or context._compaction_inflight_start() != len(context._history):
             return
-        budget = context.get_budget_snapshot(state, tool_schemas=tools, messages=messages)
-        if budget["used"] >= context._budget.total - context._budget.reserved_response_tokens:
+        status = context.context_window_status(state, tool_schemas=tools, messages=messages)
+        if status["token_limit_reached"]:
             return  # Foreground compaction already owns the exhausted window.
-        if budget["used"] * 100 < limit * threshold_percent(execution.config):
+        if status["active_context_tokens"] * 100 < limit * threshold_percent(execution.config):
             return
         identity = adapter.compaction_identity()
         history = context._history_store

@@ -37,7 +37,7 @@ async def manage_context_budget(
     *,
     messages: list[LLMMessage] | None = None,
 ) -> AsyncIterator[AgentEvent]:
-    """Run automatic compaction at the configured reserve boundary.
+    """Run automatic compaction at the active model's window boundary.
 
     A bounded circuit breaker stops repeated failed compactions after three
     consecutive attempts.
@@ -46,24 +46,20 @@ async def manage_context_budget(
     Without this guard a context that cannot be reduced below the threshold
     will loop indefinitely, burning API calls.
     """
-    if isinstance(ctx, ContextBuilder) and ctx.auto_compaction_disabled:
+    if ctx.auto_compaction_disabled:
         return
     request_args = {"messages": messages} if messages is not None else {}
-    if isinstance(ctx, ContextBuilder) and ctx.token_budget_enabled:
+    if ctx.token_budget_enabled:
         if ctx.needs_compaction(state, tool_schemas=tool_schemas, **request_args):
             from backend.agent.token_budget_runtime import run_context_window_compaction
             async for event in run_context_window_compaction(ctx, state):
                 yield event
         return
-    snapshot = ctx.get_budget_snapshot(state, tool_schemas=tool_schemas, **request_args)
-    prepared = (isinstance(ctx, ContextBuilder) and ctx._async_compaction is not None
+    status = ctx.context_window_status(state, tool_schemas=tool_schemas, **request_args)
+    prepared = (ctx._async_compaction is not None
         and ctx._async_compaction.ready(ctx, ctx._async_compaction_execution))
-    if not prepared and int(snapshot.get("used", 0)) <= max(0, budget.total - budget.reserved_response_tokens):
-        warning = _pre_compaction_warning(ctx, state, budget, tool_schemas, snapshot=snapshot, **request_args)
-        if warning is not None:
-            yield warning
+    if not prepared and not status["token_limit_reached"]:
         return
-    state.budget_warning_emitted = False
 
     # Consecutive-failure circuit breaker: three failed attempts open it.
     MAX_CONSECUTIVE_FAILURES = 3
@@ -86,55 +82,6 @@ async def manage_context_budget(
 
     async for event in _run_normal_compaction(ctx, state, tool_schemas):
         yield event
-
-
-# Width of the advisory band below the compaction boundary, matching cc's
-# WARNING_THRESHOLD_BUFFER_TOKENS. Inside it the turn still runs normally; the
-# user is only told that the next few turns will trigger compaction.
-_WARNING_BAND_TOKENS = 20_000
-
-
-def _pre_compaction_warning(
-    ctx: ContextBuilder,
-    state: AgentState,
-    budget: TokenBudget,
-    tool_schemas: list[dict[str, Any]],
-    *,
-    messages: list[LLMMessage] | None = None,
-    snapshot: dict[str, Any] | None = None,
-) -> AgentEvent | None:
-    """Announce the approaching compaction boundary exactly once per band.
-
-    ``budget.warning`` had a complete transport and renderer but no producer, so
-    compaction always arrived unannounced. Emitting from here keeps the trigger
-    arithmetic beside the only caller that decides to compact.
-    """
-
-    trigger = budget.total - budget.reserved_response_tokens
-    band_floor = trigger - min(_WARNING_BAND_TOKENS, budget.total // 10)
-    if band_floor <= 0:
-        # The reserve alone fills the window, so there is no span between
-        # "roomy" and "compacting" to warn about.
-        return None
-    request_args = {"messages": messages} if messages is not None else {}
-    if snapshot is None:
-        snapshot = ctx.get_budget_snapshot(state, tool_schemas=tool_schemas, **request_args)
-    total = int(snapshot.get("total", 0) or 0)
-    if total <= 0:
-        return None
-    used = int(snapshot.get("used", 0) or 0)
-    if used < band_floor:
-        # Left the band (a compaction or /clear freed room); re-arm the notice.
-        state.budget_warning_emitted = False
-        return None
-    if state.budget_warning_emitted:
-        return None
-    state.budget_warning_emitted = True
-    return AgentEvent.budget_warning(
-        "context",
-        min(1.0, used / total),
-        will_compact=True,
-    )
 
 
 async def _run_normal_compaction(

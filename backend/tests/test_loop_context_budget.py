@@ -4,9 +4,11 @@ from types import SimpleNamespace
 import pytest
 
 from backend.agent.state import AgentState
+from backend.agent.context import ContextBuilder
 from backend.config import TokenBudget
 from backend.services.context_budget import build_context_budget_snapshot, manage_context_budget
 from backend.hooks.manager import HookEvent, HookResult
+from backend.tests.test_codex_context_window import WindowModel
 
 
 async def _collect(ctx, state, budget):
@@ -32,26 +34,27 @@ def test_context_budget_snapshot_does_not_hide_tool_schema_failure() -> None:
         build_context_budget_snapshot(session, object())
 
 
-class _BudgetCtx:
-    def __init__(self, *, token_usage: int, after_compact_usage: int | None = None) -> None:
-        self.token_usage = token_usage
+class _BudgetCtx(ContextBuilder):
+    """Control compaction results while using the declared model window rules."""
+
+    def __init__(self, *, token_usage: int, after_compact_usage: int | None = None,
+                 model_window: int = 1000) -> None:
+        self._fixture_usage = token_usage
+        super().__init__(llm=WindowModel([], window=model_window), token_budget=TokenBudget(total=model_window))
         self.after_compact_usage = after_compact_usage
         self.compact_calls = 0
-        self.consecutive_autocompact_failures = 0
-        self.hook_manager = None
 
-    def record_autocompact_failure(self):
-        self.consecutive_autocompact_failures += 1
-        return self.consecutive_autocompact_failures
+    @property
+    def token_usage(self):
+        return self._fixture_usage
 
-    def reset_autocompact_failures(self):
-        self.consecutive_autocompact_failures = 0
+    @token_usage.setter
+    def token_usage(self, value):
+        self._fixture_usage = value
+        self._invalidate_context_window_usage()
 
-    def needs_compaction(self, state=None, *, tool_schemas=None):
-        return self.token_usage > 850
-
-    def get_budget_snapshot(self, state=None, *, tool_schemas=None):
-        return {"used": self.token_usage, "total": 1000, "breakdown": {}}
+    def get_budget_snapshot(self, state=None, *, tool_schemas=None, messages=None):
+        return {"used": self.token_usage, "total": self._budget.total, "breakdown": {}}
 
     async def compact(self, *args, **kwargs):
         self.compact_calls += 1
@@ -75,30 +78,30 @@ class _BudgetCtx:
         }
 
 
-def test_manage_context_budget_does_nothing_below_pi_reserve_boundary() -> None:
-    ctx = _BudgetCtx(token_usage=700)
+@pytest.mark.parametrize("reserve", [0, 150, 500])
+def test_manage_context_budget_stays_below_source_limit_independently_of_response_reserve(reserve) -> None:
+    ctx = _BudgetCtx(token_usage=899)
     state = AgentState(user_message="continue")
 
-    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000, response_reserve=150)))
+    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000, response_reserve=reserve)))
 
     assert events == []
     assert ctx.compact_calls == 0
 
 
-def test_compaction_decision_and_warning_share_one_exact_request_measurement():
+def test_ordinary_compaction_uses_one_exact_cold_request_measurement_without_a_warning():
     from unittest.mock import Mock
-    from backend.agent.context import ContextBuilder
     from backend.llm.base import LLMMessage
 
     budget = TokenBudget(total=200_000)
-    context = ContextBuilder(token_budget=budget)
+    context = ContextBuilder(llm=WindowModel([], window=200_000), token_budget=budget)
     context.get_budget_snapshot = Mock(wraps=context.get_budget_snapshot)
     messages = [LLMMessage(role="user", content="x" * (170_000 * 4))]
     state = AgentState(user_message="continue")
     async def collect():
         return [event async for event in manage_context_budget(context, state, budget, [], messages=messages)]
     events = asyncio.run(collect())
-    assert [event.type for event in events] == ["budget.warning"]
+    assert events == []
     context.get_budget_snapshot.assert_called_once()
     assert context.get_budget_snapshot.call_args.kwargs["messages"] is messages
 
@@ -111,24 +114,24 @@ def test_manage_context_budget_lets_the_provider_decide_when_the_estimate_stays_
     drives reactive recovery instead.
     """
 
-    ctx = _BudgetCtx(token_usage=900, after_compact_usage=870)
+    ctx = _BudgetCtx(token_usage=950, after_compact_usage=930)
     state = AgentState(user_message="continue")
 
-    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000, response_reserve=150)))
+    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000)))
 
     assert [event.type for event in events] == ["context_compacted"]
-    assert events[0].data["before_tokens"] == 900
-    assert events[0].data["after_tokens"] == 870
+    assert events[0].data["before_tokens"] == 950
+    assert events[0].data["after_tokens"] == 930
     assert events[0].data["retained_categories"] == ["history"]
     assert state.stopped_reason is None
     assert ctx.compact_calls == 1
 
 
-def test_manage_context_budget_emits_one_compaction_when_reserve_is_restored() -> None:
+def test_manage_context_budget_emits_one_compaction_at_the_inclusive_source_limit() -> None:
     ctx = _BudgetCtx(token_usage=900, after_compact_usage=500)
     state = AgentState(user_message="continue")
 
-    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000, response_reserve=150)))
+    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000)))
 
     assert [event.type for event in events] == ["context_compacted"]
     assert ctx.compact_calls == 1
@@ -143,13 +146,13 @@ def test_autocompact_failure_counter_is_owned_by_context_across_turn_states() ->
     ctx = _FailingCtx(token_usage=900)
     for _ in range(3):
         events = asyncio.run(
-            _collect(ctx, AgentState(user_message="continue"), TokenBudget(total=1000, response_reserve=150))
+            _collect(ctx, AgentState(user_message="continue"), TokenBudget(total=1000))
         )
         assert events[-1].type == "error"
 
     assert ctx.consecutive_autocompact_failures == 3
     fourth = asyncio.run(
-        _collect(ctx, AgentState(user_message="continue"), TokenBudget(total=1000, response_reserve=150))
+        _collect(ctx, AgentState(user_message="continue"), TokenBudget(total=1000))
     )
     assert fourth[0].data["error_code"] == "autocompact_circuit_open"
     assert ctx.compact_calls == 3
@@ -165,7 +168,7 @@ def test_compaction_boundary_uses_estimate_until_post_compaction_actual_is_known
     ctx = _EstimatedAfterCompactCtx(token_usage=900, after_compact_usage=500)
     state = AgentState(user_message="continue")
 
-    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000, response_reserve=150)))
+    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000)))
 
     assert events[0].type == "context_compacted"
     assert events[0].data["before_tokens"] == 900
@@ -185,10 +188,10 @@ def test_pre_compact_blocked_is_reported_without_vetoing_compaction() -> None:
             return HookResult(blocked=True, message="keep the original context")
 
     ctx = _BudgetCtx(token_usage=900, after_compact_usage=500)
-    ctx.hook_manager = _HookManager()
+    ctx.bind_hook_manager(_HookManager())
     state = AgentState(user_message="continue")
 
-    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000, response_reserve=150)))
+    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000)))
 
     assert ctx.compact_calls == 1
     assert "pre_compact_blocked" not in [event.data.get("error_code") for event in events]
@@ -222,7 +225,7 @@ def test_compact_hook_messages_are_visible_without_becoming_model_instructions()
             )
 
     ctx = _HookAwareCtx()
-    ctx.hook_manager = _HookManager()
+    ctx.bind_hook_manager(_HookManager())
     state = AgentState(user_message="continue")
     compact_focus: list[str] = []
 
@@ -234,7 +237,7 @@ def test_compact_hook_messages_are_visible_without_becoming_model_instructions()
         return "summary"
 
     ctx.compact = compact
-    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000, response_reserve=150)))
+    events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000)))
 
     assert events and events[0].type == "context_compacted"
     assert compact_focus == ["continue"]
@@ -242,62 +245,37 @@ def test_compact_hook_messages_are_visible_without_becoming_model_instructions()
     assert events[1].type == "system_notice" and events[1].data["content"] == "post-compact system note"
 
 
-class _SnapshotCtx(_BudgetCtx):
-    """A ctx that answers the budget snapshot the warning band needs."""
-
-    def __init__(self, *, used: int, total: int) -> None:
-        super().__init__(token_usage=used)
-        self.used = used
-        self.total = total
-
-    def needs_compaction(self, state=None, *, tool_schemas=None):
-        return self.used > self.total - 16_384
-
-    def get_budget_snapshot(self, state=None, *, tool_schemas=None):
-        return {"used": self.used, "total": self.total, "breakdown": {}}
-
-
-def test_budget_warning_is_emitted_once_inside_the_pre_compaction_band() -> None:
+@pytest.mark.parametrize("used", [163_616, 170_000, 179_999])
+def test_ordinary_context_stays_silent_below_the_actual_model_limit(used) -> None:
     budget = TokenBudget(total=200_000)
-    # 200000 - 16384 reserve - 20000 band = 163616 is the band floor.
-    ctx = _SnapshotCtx(used=170_000, total=200_000)
+    ctx = _BudgetCtx(token_usage=used, model_window=200_000)
     state = AgentState(user_message="continue")
 
     first = asyncio.run(_collect(ctx, state, budget))
-    assert [event.type for event in first] == ["budget.warning"]
-    assert first[0].data["will_compact"] is True
-    assert first[0].data["bucket"] == "context"
+    assert first == []
     assert ctx.compact_calls == 0
-
-    # Still in the band on the next turn: no repeated toast.
     assert asyncio.run(_collect(ctx, state, budget)) == []
 
 
-def test_budget_warning_stays_silent_below_the_band_and_re_arms() -> None:
+def test_ordinary_context_follows_changed_estimates_without_a_warning_band() -> None:
     budget = TokenBudget(total=200_000)
-    ctx = _SnapshotCtx(used=100_000, total=200_000)
+    ctx = _BudgetCtx(token_usage=100_000, model_window=200_000)
     state = AgentState(user_message="continue")
 
+    for used in (100_000, 170_000, 100_000, 179_999):
+        ctx.token_usage = used
+        assert asyncio.run(_collect(ctx, state, budget)) == []
+    assert ctx.compact_calls == 0
+
+
+@pytest.mark.parametrize("window", [16_000, 24_000])
+def test_small_declared_model_window_compacts_at_ninety_percent_without_a_warning(window) -> None:
+    budget = TokenBudget(total=window)
+    ctx = _BudgetCtx(token_usage=window // 2, model_window=window, after_compact_usage=window // 4)
+    state = AgentState(user_message="continue")
     assert asyncio.run(_collect(ctx, state, budget)) == []
-
-    ctx.used = 170_000
-    assert [e.type for e in asyncio.run(_collect(ctx, state, budget))] == ["budget.warning"]
-
-    # Compaction freed room; leaving the band re-arms the notice.
-    ctx.used = 100_000
+    ctx.token_usage = window * 84 // 100
     assert asyncio.run(_collect(ctx, state, budget)) == []
-    assert state.budget_warning_emitted is False
-
-    ctx.used = 170_000
-    assert [e.type for e in asyncio.run(_collect(ctx, state, budget))] == ["budget.warning"]
-
-
-def test_small_context_warning_does_not_start_at_half_full_or_disappear() -> None:
-    from backend.services.context_budget import _pre_compaction_warning
-    for total in (16_000, 24_000):
-        budget = TokenBudget(total=total)
-        ctx = _SnapshotCtx(used=total // 2, total=total)
-        state = AgentState(user_message="continue")
-        assert _pre_compaction_warning(ctx, state, budget, []) is None
-        ctx.used = total * 84 // 100
-        assert _pre_compaction_warning(ctx, state, budget, []).type == "budget.warning"
+    ctx.token_usage = window * 9 // 10
+    assert [event.type for event in asyncio.run(_collect(ctx, state, budget))] == ["context_compacted"]
+    assert ctx.compact_calls == 1

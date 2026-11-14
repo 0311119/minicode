@@ -168,6 +168,7 @@ def clone_context_builder(builder: "ContextBuilder", *, copy_history: bool = Tru
     cloned._prepared_environment_snapshot = None
     cloned._environment_project_guidelines = ""
     cloned._environment_project_directory = None
+    cloned._request_usage_accepted = False
     return cloned
 
 
@@ -685,6 +686,10 @@ class ContextBuilder:
         self._context_sampling_usage: dict[str, Any] | None = None
         self._request_prompt_estimate = 0
         self._request_history_estimate = 0
+        self._request_history_count = 0
+        self._request_usage_accepted = False
+        self._pending_hydration_usage_prefix_count = 0
+        self._pending_hydration_model_output_prefix_count = 0
         self._observed_prompt_estimate = 0
         self._request_tool_schema_tokens = 0
         self._observed_history_estimate = 0
@@ -732,10 +737,11 @@ class ContextBuilder:
         # transcript compaction and restores it after resume/compaction.
         self._invoked_skill_payloads: dict[str, dict[str, str]] = {}
         self._context_window_config: ContextWindowConfig | None = None
+        self._model_context_window_config = ContextWindowConfig()
         self._context_window_source_config: Any = None
         self._context_window_input_preferences = None
         self._context_window_model_info: Any = None
-        self._context_window_state: ContextWindowState | None = None
+        self._context_window_state = ContextWindowState()
         self._inactive_context_windows: list[dict[str, Any]] = []
         self._history_notes_backend = None
         self._history_notes_hint: dict[str, Any] = {}
@@ -759,6 +765,7 @@ class ContextBuilder:
 
     def release_turn_bindings(self) -> None:
         """Retain model history while relinquishing the completed turn's owners."""
+        self._request_usage_accepted = False
         self._tool_execution_context = None
         self._llm_turn_context = None
         self._hook_manager = None
@@ -810,14 +817,21 @@ class ContextBuilder:
             self._prepared_prompt_parts = None
             self._prepared_prompt_state = None
         self._context_window_config = config
-        if config is not None and self._context_window_state is None:
-            self._context_window_state = ContextWindowState()
+        if config is not None:
+            self._model_context_window_config = config
+        else:
+            self._model_context_window_config = ContextWindowConfig(
+                model_context_window=self._model_context_window_config.model_context_window,
+                model_auto_compact_token_limit=self._model_context_window_config.model_auto_compact_token_limit,
+                model_auto_compact_token_limit_scope=self._model_context_window_config.model_auto_compact_token_limit_scope,
+            )
 
     def bind_context_window_model(self, snapshot: Any, *, startup: bool = False,
                                   inherit_activation: bool = False) -> Any:
         self.bind_guardian_model(snapshot, restored=startup)
         from backend.agent.token_budget_activation import (
             config_for_model_switch, prepare_snapshot_token_budget, resolve_context_window_config,
+            resolve_model_context_window_config,
         )
 
         settings = snapshot.config.config_layer_stack.effective_config() if snapshot.config.config_layer_stack is not None else {}
@@ -839,6 +853,7 @@ class ContextBuilder:
         self._context_window_input_preferences = preferences
         self._context_window_model_info = prepared.model_info
         self.configure_context_window(resolve_context_window_config(prepared.config, prepared.model_info))
+        self._model_context_window_config = resolve_model_context_window_config(prepared.config, prepared.model_info)
         return prepared
 
     @property
@@ -909,15 +924,48 @@ class ContextBuilder:
     def new_context_window_requested(self) -> bool:
         return self._context_window_state is not None and self._context_window_state.new_context_requested
 
-    def context_window_status(self) -> dict[str, Any]:
+    def context_window_status(
+        self,
+        state: AgentState | None = None,
+        *,
+        tool_schemas: list[dict[str, Any]] | None = None,
+        messages: list[LLMMessage] | None = None,
+        snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         window = self._context_window_state
-        # Source counts the completed response's input + output, plus local
-        # items after the last model-produced item. UI reserves are unrelated.
-        model_index = next((index for index in range(len(self._history) - 1, -1, -1)
-                            if self._history[index].role == "assistant"), len(self._history) - 1)
-        added = sum(self._window_item_tokens(message) for message in self._history[model_index + 1:])
-        used = (window.last_response_total_tokens or 0) + added
-        return window.status(self._context_window_config, self._llm, used, self._context_window_model_info)
+        if window.last_response_total_tokens is None:
+            if snapshot is None:
+                snapshot = self.get_budget_snapshot(
+                    state or AgentState(user_message=""), tool_schemas=tool_schemas, messages=messages,
+                )
+            used = snapshot["used"]
+            if not window.prefill_server_observed:
+                window.prefill_input_tokens = used
+        else:
+            # The accepted count covers its admitted input and model output.
+            # Failed/usage-less output and local tool or agent items remain in
+            # the tail until a later accepted request actually covers them.
+            added = sum(self._window_item_tokens(message)
+                for message in self._history[window.last_usage_history_count:])
+            used = window.last_response_total_tokens + added
+        return window.status(self._model_context_window_config, self._llm, used, self._context_window_model_info)
+
+    def _record_model_output_boundary(self, message: LLMMessage) -> None:
+        window = self._context_window_state
+        count = next(index + 1 for index, item in enumerate(self._history) if item is message)
+        window.last_model_output_history_count = count
+        # MiniCode commits non-streamed output after usage settlement. The
+        # same accepted request still owns those output bytes; local tool
+        # results after the model item never cross this boundary.
+        if self._request_usage_accepted:
+            window.last_usage_history_count = max(window.last_usage_history_count, count)
+            self._request_usage_accepted = False
+
+    def _invalidate_context_window_usage(self) -> None:
+        self._context_window_state.last_response_total_tokens = None
+        self._context_window_state.last_usage_history_count = 0
+        self._context_window_state.last_model_output_history_count = 0
+        self._request_usage_accepted = False
 
     @staticmethod
     def _window_item_tokens(message: LLMMessage) -> int:
@@ -1844,6 +1892,7 @@ class ContextBuilder:
         self._history_store.rebuild_token_cache()
         self._last_actual_prompt_tokens = 0
         self._last_estimated_prompt_tokens = 0
+        self._invalidate_context_window_usage()
         self._reconstruct_tool_result_budget_state()
         reset_cache_editing = getattr(self._llm, "reset_prompt_cache_editing", None)
         if callable(reset_cache_editing):
@@ -2189,6 +2238,7 @@ class ContextBuilder:
         self._history_store.rebuild_token_cache()
         self._last_actual_prompt_tokens = 0
         self._last_estimated_prompt_tokens = 0
+        self._invalidate_context_window_usage()
         return True
 
     @staticmethod
@@ -2631,16 +2681,15 @@ class ContextBuilder:
         provider_items: list[dict[str, Any]] | None = None,
         answer_source: str = "",
     ) -> None:
-        self._history_store.append(
-            LLMMessage(
-                role="assistant",
-                content=str(content),
-                phase=str(phase or ""),
-                answer_source=answer_source,
-                provider_items=list(provider_items or []),
-            ),
-            raw_content=content,
+        message = LLMMessage(
+            role="assistant",
+            content=str(content),
+            phase=str(phase or ""),
+            answer_source=answer_source,
+            provider_items=list(provider_items or []),
         )
+        self._history_store.append(message, raw_content=content)
+        self._record_model_output_boundary(message)
         if answer_source in {"model_final", "model_commentary", "retained"}:
             self._record_guardian_assistant(content, phase=phase, provider_items=provider_items)
 
@@ -2767,6 +2816,7 @@ class ContextBuilder:
             if provider_items:
                 message.provider_items = list(provider_items)
             self._history_store.refresh_message_estimate(message)
+        self._record_model_output_boundary(message)
         self._record_guardian_assistant(content, phase=phase, provider_items=provider_items,
             fallback_id=f"assistant-tool:{tool_calls[0].id}" if tool_calls else None)
         return message
@@ -3018,6 +3068,7 @@ class ContextBuilder:
             self._history_store.rebuild_token_cache()
             self._last_actual_prompt_tokens = 0
             self._last_estimated_prompt_tokens = 0
+            self._invalidate_context_window_usage()
         return changed
 
     def _enforce_per_message_tool_budget(
@@ -3317,12 +3368,14 @@ class ContextBuilder:
         """Capture the admitted input before streamed tool items change history."""
         self._request_prompt_estimate = estimate_llm_context_tokens(messages) + self._estimate_tool_tokens(tools)
         self._request_history_estimate = self._history_tokens_total
-        if self.token_budget_enabled:
-            window = self._context_window_state
-            if window.last_response_total_tokens is None:
-                window.last_response_total_tokens = self._request_prompt_estimate
-            if window.prefill_input_tokens is None:
-                window.prefill_input_tokens = self._request_prompt_estimate
+        self._request_history_count = len(self._history)
+        self._request_usage_accepted = False
+        window = self._context_window_state
+        if window.last_response_total_tokens is None:
+            window.last_response_total_tokens = self._request_prompt_estimate
+            window.last_usage_history_count = self._request_history_count
+        if window.prefill_input_tokens is None:
+            window.prefill_input_tokens = self._request_prompt_estimate
 
     def record_actual_usage(
         self, usage: UsageInfo | None, provider_raw: dict[str, Any] | None = None
@@ -3334,12 +3387,15 @@ class ContextBuilder:
         """
         if usage is None:
             return None
-        if self.token_budget_enabled:
-            window = self._context_window_state
-            window.last_response_total_tokens = usage.total_tokens
-            if not window.prefill_server_observed:
-                window.prefill_input_tokens = usage.input_tokens
-                window.prefill_server_observed = True
+        window = self._context_window_state
+        window.last_response_total_tokens = usage.total_tokens
+        window.last_usage_history_count = max(
+            self._request_history_count, window.last_model_output_history_count,
+        )
+        self._request_usage_accepted = window.last_model_output_history_count <= self._request_history_count
+        if not window.prefill_server_observed:
+            window.prefill_input_tokens = usage.input_tokens
+            window.prefill_server_observed = True
         stats = prompt_cache_usage_stats(usage, provider_raw)
         observed = int(stats.get("prompt_cache_total_tokens") or 0)
         cache_hit_pct = float(stats.get("prompt_cache_hit_rate") or 0.0)
@@ -3391,6 +3447,7 @@ class ContextBuilder:
         if stats["messages"]:
             self._last_actual_prompt_tokens = 0
             self._last_estimated_prompt_tokens = 0
+            self._invalidate_context_window_usage()
         return stats
 
     def quarantine_latest_external_web_results(self) -> int:
@@ -3459,6 +3516,7 @@ class ContextBuilder:
             self._history_store.rebuild_token_cache()
             self._last_actual_prompt_tokens = 0
             self._last_estimated_prompt_tokens = 0
+            self._invalidate_context_window_usage()
             logger.info("[ContentFilterRecovery] quarantined_web_results=%d", changed)
         return changed
 
@@ -3544,18 +3602,8 @@ class ContextBuilder:
     ) -> bool:
         if self.auto_compaction_disabled:
             return False
-        if self.token_budget_enabled:
-            return self.new_context_window_requested or self.context_window_status()["token_limit_reached"]
-        # The compaction boundary is the request that can actually be sent:
-        # rendered prompt tokens plus the provider response reserve.  Keep the
-        # snapshot and trigger on that single contract; a second fixed buffer
-        # makes low-window providers compact even when the rendered request
-        # fits exactly, and had no matching production-source owner.
-        snapshot = self.get_budget_snapshot(
-            state or AgentState(user_message=""), tool_schemas=tool_schemas, messages=messages
-        )
-        trigger = max(0, self._budget.total - self._budget.reserved_response_tokens)
-        return int(snapshot.get("used", 0)) > trigger
+        return (self.token_budget_enabled and self.new_context_window_requested
+            or self.context_window_status(state, tool_schemas=tool_schemas, messages=messages)["token_limit_reached"])
 
     def _restore_recent_files_after_compaction(
         self, state: AgentState | None = None, *, executor_blocks: list[str] | None = None,
@@ -3582,20 +3630,16 @@ class ContextBuilder:
                 return
 
         # Restored files share the history allocation with the summary/tail.
-        # Count the actual system/developer projection and active tool schemas:
-        # token_usage omits those request-owned fields and used to refill a
-        # compacted 24K window beyond its trigger before the next tool turn.
+        # Include request-owned instructions and schemas, then keep optional
+        # restoration below Source's inclusive model-window boundaries.
         rendered_tokens = sum(
             self._estimate_history_message(message)
             for message in self._render_prompt_messages(state, self._workspace_root_for_state(state))
         ) + self._request_tool_schema_tokens
-        context_available_tokens = max(
-            0,
-            min(
-                self._budget.history_budget - self._history_tokens_total,
-                self._budget.total - self._budget.reserved_response_tokens - rendered_tokens,
-            ),
-        )
+        context_available_tokens = max(0, self._budget.history_budget - self._history_tokens_total)
+        tokens_left = self.context_window_status(state, snapshot={"used": rendered_tokens})["tokens_left"]
+        if tokens_left is not None:
+            context_available_tokens = min(context_available_tokens, max(0, tokens_left - 1))
         structured_blocks = self._post_compaction_structured_state_blocks(state, root)
         if structured_blocks:
             structured_content = "\n\n".join(structured_blocks)
@@ -3859,6 +3903,9 @@ class ContextBuilder:
         cloned._last_actual_prompt_tokens = 0
         cloned._last_estimated_prompt_tokens = 0
         cloned._context_sampling_usage = None
+        cloned._invalidate_context_window_usage()
+        cloned._context_window_state.prefill_input_tokens = None
+        cloned._context_window_state.prefill_server_observed = False
         return cloned
 
     async def side_query(
@@ -4098,6 +4145,7 @@ class ContextBuilder:
         self._history_store.rebuild_token_cache()
         initial_tokens = estimate_llm_context_tokens(self._render_prompt_messages(state, self._workspace_root_for_state(state))) + self._request_tool_schema_tokens
         self._context_window_state.last_response_total_tokens = initial_tokens
+        self._context_window_state.last_usage_history_count = len(self._history)
         self._context_window_state.prefill_input_tokens = initial_tokens
         # No summarizer, synthetic handoff, or restoration of old tool output.
         return ""
@@ -4214,6 +4262,8 @@ class ContextBuilder:
         self._last_actual_prompt_tokens = 0
         self._last_estimated_prompt_tokens = 0
         self._context_sampling_usage = None
+        self._context_window_state.advance()
+        self._request_usage_accepted = False
         self._restore_recent_files_after_compaction(restore_state)
 
     async def _compaction_chat(
@@ -4404,7 +4454,7 @@ class ContextBuilder:
         self._tool_result_budget_seen_ids.clear()
         self._tool_result_budget_replacements.clear()
         self._invoked_skill_payloads.clear()
-        self._context_window_state = ContextWindowState() if self.token_budget_enabled else None
+        self._context_window_state = ContextWindowState()
         self._context_window_source_config = None
         self._context_window_model_info = None
         self._context_window_input_preferences = None
@@ -4421,6 +4471,10 @@ class ContextBuilder:
         self._last_actual_prompt_tokens = 0
         self._last_estimated_prompt_tokens = 0
         self._context_sampling_usage = None
+        self._request_history_count = 0
+        self._request_usage_accepted = False
+        self._pending_hydration_usage_prefix_count = 0
+        self._pending_hydration_model_output_prefix_count = 0
 
     def export_snapshot(
         self,
@@ -4583,6 +4637,10 @@ class ContextBuilder:
         if max_messages is not None or max_chars is not None:
             from backend.agent.extension_history import rebase_extension_history
             rebase_extension_history(extension_state, removed_prefix=omitted_prefix_count, inserted_prefix=0)
+        window_state = asdict(self._context_window_state)
+        if max_messages is not None or max_chars is not None:
+            for key in ("last_usage_history_count", "last_model_output_history_count"):
+                window_state[key] = max(0, window_state[key] - omitted_prefix_count)
         return {
             "context_schema_version": CONTEXT_SNAPSHOT_SCHEMA_VERSION,
             "guardian_evidence": self.guardian_evidence.checkpoint(),
@@ -4605,7 +4663,7 @@ class ContextBuilder:
             "context_ledger": self.context_ledger(),
             **({"context_sampling_usage": dict(self._context_sampling_usage)}
                if self._context_sampling_usage is not None and max_messages is None and max_chars is None else {}),
-            **({"context_window_state": asdict(self._context_window_state)} if self._context_window_state is not None else {}),
+            "context_window_state": window_state,
             **({"inactive_context_windows": deepcopy(self._inactive_context_windows)} if self._inactive_context_windows else {}),
             **({"history_notes_hint": deepcopy(self._history_notes_hint)} if self._history_notes_hint else {}),
         }
@@ -4717,6 +4775,11 @@ class ContextBuilder:
             pending_history = [item for group in pending_groups for item in group]
 
         pending_count = len(pending_history)
+        window = self._context_window_state
+        self._pending_hydration_usage_prefix_count = min(pending_count, window.last_usage_history_count)
+        self._pending_hydration_model_output_prefix_count = min(pending_count, window.last_model_output_history_count)
+        window.last_usage_history_count = max(0, window.last_usage_history_count - pending_count)
+        window.last_model_output_history_count = max(0, window.last_model_output_history_count - pending_count)
         full_frozen_count = (
             max(0, int(self._history_frozen_count))
             if self._history_frozen_metadata_present
@@ -4777,6 +4840,11 @@ class ContextBuilder:
         self.prepend_prepared_history(self._history_store.prepare_prefix(messages))
 
     def prepend_prepared_history(self, prefix: ConversationHistory) -> None:
+        if prefix.messages:
+            self._context_window_state.last_usage_history_count += self._pending_hydration_usage_prefix_count
+            self._context_window_state.last_model_output_history_count += self._pending_hydration_model_output_prefix_count
+        self._pending_hydration_usage_prefix_count = 0
+        self._pending_hydration_model_output_prefix_count = 0
         self._history_store.prepend_prepared(prefix)
         self._ensure_invoked_skill_messages()
         self._reconstruct_tool_result_budget_state()

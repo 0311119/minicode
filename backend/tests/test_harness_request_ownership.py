@@ -14,8 +14,9 @@ from backend.skills.loader import SkillLoader
 from backend.skills.manager import SkillManager
 
 
-def _adapter(*, pdf=False):
-    return SimpleNamespace(capabilities=ProviderCapabilities(vision=True, native_pdf=pdf, wire_api="responses" if pdf else "chat"))
+def _adapter(*, pdf=False, window=272_000):
+    return SimpleNamespace(capabilities=ProviderCapabilities(vision=True, native_pdf=pdf, wire_api="responses" if pdf else "chat",
+        context_window=window, context_window_source="declared-fixture", context_window_verified=True))
 
 
 def _attachment(store, workspace, *, kind, content=""):
@@ -79,7 +80,7 @@ def test_pdf_budget_uses_sent_text_and_large_pdf_is_available_for_paged_read(tmp
 
 
 def test_final_extension_input_is_counted_by_the_same_budget_contract():
-    builder = ContextBuilder(token_budget=TokenBudget(total=32768, response_reserve=4096))
+    builder = ContextBuilder(llm=_adapter(window=32768), token_budget=TokenBudget(total=32768, response_reserve=4096))
     state = AgentState(user_message="hello")
     builder.append_user("hello")
     ordinary = asyncio.run(builder.build(state))

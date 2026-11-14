@@ -193,13 +193,15 @@ def test_compaction_tail_keeps_small_complete_tool_group():
 
 
 def test_restored_files_share_small_window_with_tool_schemas_and_runtime_guidance(tmp_path):
+    from backend.tests.test_codex_context_window import WindowModel
+
     state = AgentState(user_message="continue the repair", workspace_root=tmp_path)
     state.tool_runtime_guidance = "Tool usage guidance. " * 500
     for index in range(4):
         path = tmp_path / f"source{index}.py"
         path.write_text("print('source line')\n" * 2500, encoding="utf-8")
         state.record_tool_call("read_file", {"file_path": path.name}, "ok")
-    builder = ContextBuilder(TokenBudget(total=24000), workspace_root=tmp_path)
+    builder = ContextBuilder(TokenBudget(total=24000), llm=WindowModel([], window=24000), workspace_root=tmp_path)
     builder.append_user("Compaction checkpoint: repair the bug without changing the public API.")
     schemas = [{"type": "function", "function": {"name": "large_schema", "description": "schema " * 4500,
                 "parameters": {"type": "object", "properties": {}}}}]

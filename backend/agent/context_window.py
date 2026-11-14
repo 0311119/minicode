@@ -1,4 +1,4 @@
-"""Codex TokenBudget window state, separate from the UI's prompt budget."""
+"""Codex model window state and optional TokenBudget preferences."""
 
 from __future__ import annotations
 
@@ -97,18 +97,26 @@ class ContextWindowConfig:
         if self.auto_compact_fallback_prompt is not None and self.auto_compact_fallback_buffer_tokens is None:
             raise ValueError("features.token_budget.auto_compact_fallback_buffer_tokens is required when auto_compact_fallback_prompt is set")
 
-    def limits(self, llm: Any, model_info: Any = None) -> tuple[int | None, int | None]:
-        capabilities = capabilities_for_adapter(llm)
+    def resolved_context_window(self, llm: Any, model_info: Any = None) -> int | None:
+        model = model_info if model_info is not None else capabilities_for_adapter(llm)
         model_window = self.model_context_window
-        if model_window is not None and capabilities.max_context_window_verified and capabilities.max_context_window:
-            model_window = min(model_window, int(capabilities.max_context_window))
+        if model_window is not None and model.max_context_window:
+            model_window = min(model_window, int(model.max_context_window))
         if model_window is None:
-            model_window = int(capabilities.context_window or capabilities.max_context_window) or None
-        default_limit = model_window * 9 // 10 if model_window is not None else None
-        if self.model_auto_compact_token_limit_scope == "body_after_prefix":
-            auto_limit = self.model_auto_compact_token_limit if self.model_auto_compact_token_limit is not None else default_limit
-        else:
-            auto_limit = min(default_limit, self.model_auto_compact_token_limit) if default_limit is not None and self.model_auto_compact_token_limit is not None else default_limit if default_limit is not None else self.model_auto_compact_token_limit
+            model_window = int(model.context_window or model.max_context_window) or None
+        return model_window
+
+    def limits(self, llm: Any, model_info: Any = None) -> tuple[int | None, int | None]:
+        model_window = self.resolved_context_window(llm, model_info)
+        context_limit = model_window * 9 // 10 if model_window is not None else None
+        configured_limit = self.model_auto_compact_token_limit
+        if configured_limit is None and model_info is not None:
+            configured_limit = model_info.extra.get("auto_compact_token_limit")
+        auto_limit = configured_limit
+        if context_limit is not None:
+            auto_limit = min(configured_limit, context_limit) if configured_limit is not None else context_limit
+        if self.model_auto_compact_token_limit_scope == "body_after_prefix" and self.model_auto_compact_token_limit is not None:
+            auto_limit = self.model_auto_compact_token_limit
         # The full window is the model's declared usable share of its context
         # (Source resolved_context_window * effective_context_window_percent).
         percent = int(model_info.extra.get("effective_context_window_percent", 95)) if model_info is not None else 95
@@ -128,6 +136,8 @@ class ContextWindowState:
     window_number: int = 0
     new_context_requested: bool = False
     last_response_total_tokens: int | None = None
+    last_usage_history_count: int = 0
+    last_model_output_history_count: int = 0
     prefill_input_tokens: int | None = None
     prefill_server_observed: bool = False
     reminder_delivered: bool = False
@@ -143,6 +153,8 @@ class ContextWindowState:
         self.window_number += 1
         self.new_context_requested = False
         self.last_response_total_tokens = None
+        self.last_usage_history_count = 0
+        self.last_model_output_history_count = 0
         self.prefill_input_tokens = None
         self.prefill_server_observed = False
         self.reminder_delivered = False

@@ -20,7 +20,7 @@ from backend.agent.state import AgentState
 from backend.config import AppConfig, LLMSettings, TokenBudget
 from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
 from backend.feature_flags import FeatureFlags, load_feature_flags
-from backend.llm.base import LLMMessage, LLMTurnContext
+from backend.llm.base import LLMMessage, LLMTurnContext, UsageInfo
 from backend.llm.native_compaction import native_compaction_windows
 from backend.llm.openai_adapter import OpenAIAdapter
 from backend.permissions.context import PermissionContext, ToolExecutionContext
@@ -64,7 +64,7 @@ async def fixture(tmp_path):
         base_url="https://fixture.invalid/v1", wire_api="responses", context_window=100_000, max_tokens=1024)
     adapter = OpenAIAdapter(settings, http_client=client)
     adapter.configure_remote_compaction("v2")
-    config = AppConfig(llm=settings, token_budget=TokenBudget(total=100_000, response_reserve=4096),
+    config = AppConfig(llm=settings, token_budget=TokenBudget(total=100_000),
         feature_flags=FeatureFlags({"async_compaction": True}),
         config_layer_stack=ConfigLayerStack((ConfigLayer(ConfigLayerSource(kind="user"),
             {"features": {"async_compaction": {"enabled": True, "model_async_compact_threshold_percent": 1}}}),)))
@@ -231,25 +231,36 @@ async def test_pre_turn_requires_a_real_route_and_default_feature_does_not_launc
 
 
 @pytest.mark.asyncio
-async def test_model_lease_and_lifecycle_generation_wait_for_background_without_marking_a_foreground_run(fixture):
+async def test_model_lease_and_lifecycle_generation_wait_for_background_without_marking_a_foreground_run(fixture, tmp_path):
     f = fixture
     from backend.ws.agent_runner import _lease_session_llm_for_task, _clear_session_llm_cache
 
-    session = SimpleNamespace(session_id="lease", _llm_adapter_cache={"active": f.adapter}, _llm_adapter_leases={},
+    session = SimpleNamespace(session_id="lease", conversation_repo=SimpleNamespace(_base_dir=tmp_path / "lease-conversations"),
+        _llm_adapter_cache={"active": f.adapter}, _llm_adapter_leases={},
         _retired_llm_adapters={}, _llm_close_tasks=set())
     manager = SessionRunManager(session)
-    f.run.retain_model = lambda adapter, task: _lease_session_llm_for_task(session, adapter, task)
-    f.run.retain_background_model = lambda task: manager.retain_background_model_task("thread", task)
-    launch(f)
-    await asyncio.wait_for(f.endpoint.started.wait(), 5)
-    _clear_session_llm_cache(session)
-    assert not f.adapter._closed and not manager.run_tasks
-    fence = manager.lifecycle_release_fence("thread")
-    assert fence is not None and not fence.done()
-    await manager.close_background_models("thread")
-    await fence
-    await asyncio.gather(*session._llm_close_tasks)
-    assert f.adapter._closed and f.endpoint.closed.is_set()
+    fence = None
+    try:
+        f.run.retain_model = lambda adapter, task: _lease_session_llm_for_task(session, adapter, task)
+        f.run.retain_background_model = lambda task: manager.retain_background_model_task("thread", task)
+        launch(f)
+        await asyncio.wait_for(f.endpoint.started.wait(), 5)
+        _clear_session_llm_cache(session)
+        assert not f.adapter._closed and not manager.run_tasks
+        fence = manager.lifecycle_release_fence("thread")
+        assert fence is not None and not fence.done()
+        await manager.close_background_models("thread")
+        await fence
+        await asyncio.gather(*session._llm_close_tasks)
+        assert f.adapter._closed and f.endpoint.closed.is_set()
+    finally:
+        f.endpoint.release.set()
+        await manager.shutdown_notification_wakes()
+        await manager.close_background_models("thread")
+        if fence is not None:
+            await fence
+        await asyncio.gather(*session._llm_close_tasks)
+        manager.close_durable_queue()
 
 
 @pytest.mark.parametrize("value", [0, 101, True, "65", 2.5])
@@ -263,7 +274,8 @@ async def test_exhausted_foreground_reuses_matching_pending_request(fixture):
     f = fixture
     launch(f)
     await asyncio.wait_for(f.endpoint.started.wait(), 5)
-    f.builder._last_actual_prompt_tokens = 100_001
+    f.builder.begin_provider_request(list(f.builder._history), [])
+    f.builder.record_actual_usage(UsageInfo(89_500, 500))
     consume = asyncio.create_task(_budget_events(f))
     await asyncio.sleep(0.02)
     assert not consume.done() and len(f.endpoint.requests) == 1
@@ -314,12 +326,13 @@ async def test_history_replacement_while_waiting_rejects_prepared_prefix(fixture
 
 
 @pytest.mark.asyncio
-async def test_ready_candidate_still_over_budget_uses_one_foreground_compaction(fixture):
+async def test_ready_candidate_with_suffix_above_the_declared_model_limit_uses_one_foreground_compaction(fixture):
     f = fixture
     launch(f)
     await finish(f)
-    f.builder._history_store.append(LLMMessage("user", "late suffix " * 12_000, is_user_input=True))
-    f.builder.bind_budget(TokenBudget(total=20_000, response_reserve=4096))
+    # The real 100K model has a 90K auto limit. This 96K suffix still needs
+    # foreground compaction after the captured prefix has been replaced.
+    f.builder._history_store.append(LLMMessage("user", "late suffix " * 32_000, is_user_input=True))
     await f.builder.compact(tool_schemas=[])
     assert len(f.endpoint.requests) == 2
     assert f.builder._compaction_count == 2
