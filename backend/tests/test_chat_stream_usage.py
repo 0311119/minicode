@@ -248,3 +248,62 @@ def test_chat_tool_calls_fail_closed_when_finish_reason_says_stop():
         for event in events
         if event.type == StreamEventType.TOOL_CALL and event.tool_calls_final
     ]
+
+
+def test_long_tool_arguments_commit_at_finish_before_trailing_usage():
+    arguments = {"code": 'const value = {name: "task", values: [1, 2, 3]};\n' * 700}
+    encoded = json.dumps(arguments)
+    lines = [_sse({"choices": [{"delta": {"content": "Reading now. "}}]})]
+    lines.append(_sse({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "long-call", "function": {"name": "tool_exec", "arguments": ""}},
+    ]}}]}))
+    for offset in range(0, len(encoded), 17):
+        lines.append(_sse({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": encoded[offset:offset + 17]}},
+        ]}}]}))
+    lines.extend([
+        _sse({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": json.dumps(arguments, indent=2)}},
+        ]}, "finish_reason": "tool_calls"}]}),
+        _sse({"choices": [], "usage": {"prompt_tokens": 42, "completion_tokens": 9}}),
+        "data: [DONE]",
+    ])
+    adapter = OpenAIAdapter(LLMSettings(api_key="x"))
+    adapter._http_client = _FakeHTTPClient(lines)
+    events = asyncio.run(_collect(adapter, {}))
+
+    assert events[0].type == StreamEventType.TEXT_CHUNK
+    starts = [event for event in events if event.type == StreamEventType.TOOL_CALL_START]
+    assert len(starts) == 1
+    assert starts[0].tool_call_start.id == "long-call"
+    deltas = [event.tool_call_delta.partial_arguments for event in events if event.type == StreamEventType.TOOL_CALL_DELTA]
+    assert deltas
+    assert all(encoded.startswith(partial) for partial in deltas)
+    assert all(len(first) < len(second) for first, second in zip(deltas, deltas[1:]))
+    committed = next(index for index, event in enumerate(events) if event.tool_calls_committed)
+    usage = next(index for index, event in enumerate(events) if event.type == StreamEventType.USAGE)
+    final = next(index for index, event in enumerate(events) if event.type == StreamEventType.TOOL_CALL and event.tool_calls_final)
+    assert committed < usage < final
+    assert events[committed].tool_calls[0].arguments == arguments
+    assert events[final].tool_calls[0].arguments == arguments
+    assert events[-1].type == StreamEventType.DONE
+    assert events[-1].usage.input_tokens == 42
+    assert events[-1].usage.output_tokens == 9
+
+
+def test_incomplete_parallel_tool_batch_never_commits_its_complete_half():
+    lines = [
+        _sse({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "complete", "function": {"name": "read_file", "arguments": '{"file_path":"a.py"}'}},
+            {"index": 1, "function": {"arguments": '{"file_path":"b.py"}'}},
+        ]}, "finish_reason": "tool_calls"}]}),
+        "data: [DONE]",
+    ]
+    adapter = OpenAIAdapter(LLMSettings(api_key="x"))
+    adapter._http_client = _FakeHTTPClient(lines)
+    events = asyncio.run(_collect(adapter, {}))
+
+    assert not any(event.type == StreamEventType.TOOL_CALL for event in events)
+    assert events[-1].type == StreamEventType.ERROR
+    assert "without an id or name" in events[-1].content
+    assert events[-1].raw["provider_error_type"] == "protocol"

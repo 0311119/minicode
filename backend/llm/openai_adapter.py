@@ -6039,7 +6039,6 @@ class OpenAIAdapter(LLMAdapter):
         if self._http_client is None:
             raise RuntimeError("Chat HTTP client is not initialized")
 
-        full_text = ""
         accumulator = _ToolCallAccumulator()
         usage: UsageInfo | None = None
         provider_timeline: list[dict[str, Any]] = []
@@ -6222,7 +6221,6 @@ class OpenAIAdapter(LLMAdapter):
                     )
                     visible = content_sanitizer.feed(str(content))
                     if visible:
-                        full_text += visible
                         yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content=visible, raw=raw_text_delta)
 
                 tool_call_deltas = delta.get("tool_calls") or []
@@ -6233,7 +6231,6 @@ class OpenAIAdapter(LLMAdapter):
                     # truncated narration and the held characters arrive late.
                     visible = content_sanitizer.finish()
                     if visible:
-                        full_text += visible
                         yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content=visible, raw=raw_text_delta)
 
                 for tool_call in tool_call_deltas:
@@ -6243,29 +6240,29 @@ class OpenAIAdapter(LLMAdapter):
                         provider_timeline,
                         "chat.tool_call.delta",
                         index=idx,
-                        call_id=slot.get("id"),
-                        name=slot.get("name"),
-                        arguments_chars=len(str(slot.get("arguments") or "")),
+                        call_id=slot.id,
+                        name=slot.name,
+                        arguments_chars=slot.argument_chars,
                     )
                     if should_start:
                         yield StreamEvent(
                             type=StreamEventType.TOOL_CALL_START,
                             tool_call_start=ToolCallStartEvent(
-                                id=slot["id"],
-                                name=slot["name"],
+                                id=slot.id,
+                                name=slot.name,
                                 index=idx,
                             ),
                         )
                     elif (
-                        slot["_start_emitted"]
-                        and slot["_delta_bytes"] >= _DELTA_DEBOUNCE_BYTES
+                        slot.start_emitted
+                        and slot.pending_delta_chars >= _DELTA_DEBOUNCE_BYTES
                     ):
-                        slot["_delta_bytes"] = 0
+                        slot.pending_delta_chars = 0
                         yield StreamEvent(
                             type=StreamEventType.TOOL_CALL_DELTA,
                             tool_call_delta=ToolCallDeltaEvent(
-                                id=slot["id"],
-                                partial_arguments=slot["arguments"],
+                                id=slot.id,
+                                partial_arguments=slot.arguments,
                             ),
                         )
 
@@ -6284,7 +6281,6 @@ class OpenAIAdapter(LLMAdapter):
                     if not tool_prefetch_emitted and finish_reason == "tool_calls":
                         visible = content_sanitizer.finish()
                         if visible:
-                            full_text += visible
                             yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content=visible, raw=raw_text_delta)
                         # Never prefetch an incomplete batch: the guard after
                         # the loop fails the turn instead of letting half of
@@ -6347,7 +6343,6 @@ class OpenAIAdapter(LLMAdapter):
 
         visible = content_sanitizer.finish()
         if visible:
-            full_text += visible
             yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content=visible)
 
         tool_call_events = accumulator.finalize()
