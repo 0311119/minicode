@@ -1257,13 +1257,18 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, fileO
 
 const MarkdownResourceContext = createContext<MessageResourceScope>({});
 
-const mdComponents = (
-  resolvedTheme: ResolvedTheme,
-  scopeId: string,
-  headingId: ReturnType<typeof createMarkdownHeadingIdAssigner>,
-  streamingTail = false,
-): MarkdownComponents => {
-  const heading = (level: 1 | 2 | 3 | 4 | 5 | 6) => ({ node, ...props }: MarkdownPositionedProps<React.HTMLAttributes<HTMLHeadingElement>>) => {
+const MarkdownRenderContext = createContext<{
+  resolvedTheme: ResolvedTheme;
+  scopeId: string;
+  headingId: ReturnType<typeof createMarkdownHeadingIdAssigner>;
+  streamingTail: boolean;
+} | null>(null);
+
+// Component identities stay fixed while the tail becomes a committed block.
+// Render context can change without replacing the reader's DOM or selection.
+
+const heading = (level: 1 | 2 | 3 | 4 | 5 | 6) => ({ node, ...props }: MarkdownPositionedProps<React.HTMLAttributes<HTMLHeadingElement>>) => {
+    const { headingId } = useContext(MarkdownRenderContext)!;
     const base = markdownHeadingSlug(textFromReactNode(props.children));
     const id = headingId(base, node?.position?.start?.line);
     const Tag = `h${level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
@@ -1276,10 +1281,9 @@ const mdComponents = (
           : "text-[length:var(--text-base)] font-semibold";
     return <Tag {...props} id={id} data-markdown-heading={base} tabIndex={-1} className={className} style={{ scrollMarginTop: 16, ...props.style }} />;
   };
-  return ({
-  pre: ({ children }) => <>{children}</>,
-  input: ({ node: _node, checked, ...props }) => <input {...props} checked={checked} role="checkbox" aria-checked={Boolean(checked)} />,
+const markdownComponents: MarkdownComponents = {
   code({ className, children, node }: MarkdownCodeProps) {
+    const { resolvedTheme, streamingTail } = useContext(MarkdownRenderContext)!;
     const resourceScope = useContext(MarkdownResourceContext);
     const text = String(children).replace(/\n$/, "");
     const match = /language-(\w+)/.exec(className ?? "");
@@ -1333,6 +1337,7 @@ const mdComponents = (
     );
   },
   a: ({ node: _node, ...props }: MarkdownElementProps<React.AnchorHTMLAttributes<HTMLAnchorElement>>) => {
+    const { scopeId } = useContext(MarkdownRenderContext)!;
     const resourceScope = useContext(MarkdownResourceContext);
     const href = typeof props.href === "string" ? props.href : "";
     const childrenText = textFromReactNode(props.children);
@@ -1415,6 +1420,9 @@ const mdComponents = (
       </a>
     );
   },
+
+  pre: ({ children }) => <>{children}</>,
+  input: ({ node: _node, checked, ...props }) => <input {...props} checked={checked} role="checkbox" aria-checked={Boolean(checked)} />,
   p: ({ node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLParagraphElement>>) => (
     <p {...props} className="md-paragraph" />
   ),
@@ -1441,18 +1449,18 @@ const mdComponents = (
   blockquote: ({ node: _node, ...props }: MarkdownElementProps<React.BlockquoteHTMLAttributes<HTMLQuoteElement>>) => (
     <blockquote {...props} className="border border-[var(--border-subtle)] rounded-[10px] bg-[var(--surface-soft)] px-3.5 py-2.5 my-2 text-[var(--text-secondary)]" />
   ),
+  hr: () => <hr className="border-0 h-px my-4 bg-gradient-to-r from-transparent via-[var(--border-subtle)] to-transparent" />,
+
   h1: heading(1),
   h2: heading(2),
   h3: heading(3),
   h4: heading(4),
   h5: heading(5),
   h6: heading(6),
-  hr: () => <hr className="border-0 h-px my-4 bg-gradient-to-r from-transparent via-[var(--border-subtle)] to-transparent" />,
   img: ({ node: _node, ...props }: MarkdownElementProps<React.ImgHTMLAttributes<HTMLImageElement>>) => {
     const resourceScope = useContext(MarkdownResourceContext);
     return <MarkdownImage {...props} workspaceRoot={resourceScope.workspaceRoot} documentDirectory={resourceScope.documentDirectory} conversationId={resourceScope.conversationId} fileOwner={resourceScope.fileOwner} />;
   },
-  });
 };
 
 const remarkPlugins: MarkdownRemarkPlugins = [
@@ -1627,28 +1635,8 @@ export function findStableSplitPoint(content: string): number {
   return bestSplit > 100 ? bestSplit : 0;
 }
 
-// ── Plain-text fast path ────────────────────────────────────────────
-// If content has no markdown syntax markers, skip the full react-markdown
-// pipeline and render as a simple <p>. This covers the majority of short
-// assistant replies ("Sure, let me help with that.") and saves ~2-3ms of
-// parse + render per message.
-const MD_SYNTAX_RE = /[#*`|[><\\&_$~\-]|[\n\t]|^ {4}|^ {0,3}(?:\d+[.)]|\+)\s|https?:\/\/|www\.|@/i;
-const FILE_REF_HINT_RE = new RegExp(bareFileRefPattern.source, "i");
-function hasMarkdownSyntax(s: string): boolean {
-  return MD_SYNTAX_RE.test(s) || FILE_REF_HINT_RE.test(s);
-}
-
-const PlainText = memo(({ content }: { content: string }) => (
-  <p className="md-paragraph">{content}</p>
-));
-PlainText.displayName = "PlainText";
-
 /** Memoized renderer for the stable (completed) portion of streaming content. */
 const StableMarkdown = memo(({ content, components, plugins }: { content: string; components: MarkdownComponents; plugins: MarkdownRemarkPlugins }) => {
-  // Check if this is plain text — skip react-markdown entirely
-  if (!hasMarkdownSyntax(content)) {
-    return <PlainText content={content} />;
-  }
   return (
     <ReactMarkdown remarkPlugins={plugins} rehypePlugins={rehypePlugins} components={components} urlTransform={markdownUrlTransform}>
       {content}
@@ -1659,11 +1647,11 @@ StableMarkdown.displayName = "StableMarkdown";
 
 export const MarkdownRenderer = memo(StreamingMarkdownView);
 
-const MarkdownPiece = memo(({ part, scopeId, resources, resolved, plugins, openFence = -1, streamingTail = false }: {
-  part: MarkdownPart; scopeId: string; resources: MessageResourceScope; resolved: ResolvedTheme; plugins: MarkdownRemarkPlugins; openFence?: number; streamingTail?: boolean;
+const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, streamingTail = false }: {
+  part: MarkdownPart; scopeId: string; resolved: ResolvedTheme; plugins: MarkdownRemarkPlugins; openFence?: number; streamingTail?: boolean;
 }) => {
   const headingId = useMemo(() => createMarkdownHeadingIdAssigner(`${scopeId}-p${part.start}`), [scopeId, part.start]);
-  const components = useMemo(() => mdComponents(resolved, scopeId, headingId, streamingTail), [resolved, scopeId, headingId, streamingTail]);
+  const renderContext = useMemo(() => ({ resolvedTheme: resolved, scopeId, headingId, streamingTail }), [resolved, scopeId, headingId, streamingTail]);
   const fence = useMemo(() => {
     if (!part.fence) return undefined;
     if (openFence !== 0) {
@@ -1686,7 +1674,9 @@ const MarkdownPiece = memo(({ part, scopeId, resources, resolved, plugins, openF
         resolvedTheme={resolved} isStreaming={streamingTail || openFence === 0}>{fence.text}</CodeThemeHighlighter>
     </CodeBlockFrame>;
   }
-  return <StableMarkdown content={content} components={components} plugins={plugins} />;
+  return <MarkdownRenderContext.Provider value={renderContext}>
+    <StableMarkdown content={content} components={markdownComponents} plugins={plugins} />
+  </MarkdownRenderContext.Provider>;
 });
 
 function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot, documentDirectory, conversationId, knownFilePaths, fileOwner, openFileLinksInSidePanel }: Props) {
@@ -1718,11 +1708,11 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
   // Completed blocks and the mutable tail share one keyed child list. Moving
   // a finished block under another component remounted its measured DOM.
   const committed = useMemo(() => view.wholeDocument ? [] : view.parts.map(part =>
-    <MarkdownPiece key={part.start} part={part} scopeId={scopeId} resources={resources} resolved={resolved} plugins={plugins} />),
-  [view.wholeDocument, view.parts, view.parts.length, scopeId, resources, resolved, plugins]);
+    <MarkdownPiece key={part.start} part={part} scopeId={scopeId} resolved={resolved} plugins={plugins} />),
+  [view.wholeDocument, view.parts, view.parts.length, scopeId, resolved, plugins]);
   return <MarkdownResourceContext.Provider value={resources}><div id={scopeId} className="md-body">
     {[...committed, tail.content.trim() && <MarkdownPiece key={tail.start} part={tail} openFence={isStreaming ? view.openFence : -1}
-      streamingTail={Boolean(isStreaming)} scopeId={scopeId} resources={resources} resolved={resolved} plugins={plugins} />]}
+      streamingTail={Boolean(isStreaming)} scopeId={scopeId} resolved={resolved} plugins={plugins} />]}
   </div></MarkdownResourceContext.Provider>;
 }
 

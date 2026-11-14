@@ -17,6 +17,40 @@ import { readFileWorkspacePreview, workspaceFileAbsolutePath } from "../../proto
 import * as protocolApi from "../../protocol/api";
 import type { WorkspaceFileOwner } from "../../stores/types";
 
+it.each([
+  { kind: "plain paragraph", content: "Already rendered words stay selected.", selector: "p" },
+  { kind: "formatted paragraph", content: "**Already rendered** words stay selected.", selector: "p strong" },
+  { kind: "heading", content: "## Already rendered heading", selector: "h2" },
+  { kind: "link", content: "[Already rendered](https://example.com) words stay selected.", selector: "p a" },
+  { kind: "inline code", content: "`Already_rendered` words stay selected.", selector: "p code" },
+])("retains the $kind and selected text through later tail updates, commitment and settlement", ({ content, selector }) => {
+  const view = render(<MarkdownRenderer content={content} isStreaming />);
+  const element = view.container.querySelector(selector)!;
+  const text = document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode()!;
+  const range = document.createRange();
+  range.setStart(text, 0);
+  range.setEnd(text, 7);
+  const selection = window.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  try {
+    for (const next of [`${content}\n`, `${content}\n\nA later paragraph.`, `${content}\n\nA later paragraph grows.`]) {
+      view.rerender(<MarkdownRenderer content={next} isStreaming />);
+      expect(view.container.querySelector(selector)).toBe(element);
+      expect(document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode()).toBe(text);
+      expect(selection.anchorNode).toBe(text);
+      expect(selection.toString()).toBe("Already");
+    }
+    view.rerender(<MarkdownRenderer content={`${content}\n\nA later paragraph grows.`} isStreaming={false} />);
+    expect(view.container.querySelector(selector)).toBe(element);
+    expect(document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode()).toBe(text);
+    expect(selection.anchorNode).toBe(text);
+    expect(selection.toString()).toBe("Already");
+  } finally {
+    selection.removeAllRanges();
+  }
+});
+
 const { sendMock, openPathMock, revealPathMock, socketState } = vi.hoisted(() => {
   Object.defineProperty(globalThis, "matchMedia", {
     configurable: true,

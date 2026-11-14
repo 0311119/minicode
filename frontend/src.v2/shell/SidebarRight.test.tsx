@@ -1472,7 +1472,9 @@ describe("SidebarRight activity", () => {
     const handle = screen.getByRole("separator", { name: "调整右侧栏宽度" });
 
     fireEvent.keyDown(handle, { key: "ArrowLeft" });
-    expect(useAppStore.getState().rightSidebarWidth).toBe(396);
+    expect(useAppStore.getState().rightSidebarWidth).toBe(390);
+    fireEvent.keyDown(handle, { key: "ArrowLeft", shiftKey: true });
+    expect(useAppStore.getState().rightSidebarWidth).toBe(400);
     fireEvent.keyDown(handle, { key: "Home" });
     expect(useAppStore.getState().rightSidebarWidth).toBe(320);
     fireEvent.keyDown(handle, { key: "End" });
@@ -1480,6 +1482,8 @@ describe("SidebarRight activity", () => {
     expect(handle.getAttribute("aria-valuenow")).toBe("908");
     expect(handle.getAttribute("aria-valuemax")).toBe("908");
     fireEvent.keyDown(handle, { key: "Enter" });
+    expect(useAppStore.getState().rightSidebarWidth).toBe(908);
+    fireEvent.doubleClick(handle);
     expect(useAppStore.getState().rightSidebarWidth).toBe(640);
   });
 
@@ -1492,8 +1496,8 @@ describe("SidebarRight activity", () => {
     expect(handle.getAttribute("aria-valuenow")).toBe("508");
     expect(handle.getAttribute("aria-valuemax")).toBe("508");
     fireEvent.keyDown(handle, { key: "ArrowRight" });
-    expect(useAppStore.getState().rightSidebarWidth).toBe(492);
-    expect(container.querySelector("aside")?.style.width).toBe("492px");
+    expect(useAppStore.getState().rightSidebarWidth).toBe(498);
+    expect(container.querySelector("aside")?.style.width).toBe("498px");
   });
 
   it("persists a drag only on release and keeps its ratio across tabs and viewport changes", async () => {

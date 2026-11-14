@@ -577,15 +577,15 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
     setRightSidebarWidth(defaultSidebarWidth, { mainContentWidth });
   };
   const handleResizeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    const step = event.shiftKey ? 48 : 16;
+    const step = 10;
     let nextWidth: number | null = null;
     if (event.key === "ArrowLeft") nextWidth = sidebarWidth + step;
     else if (event.key === "ArrowRight") nextWidth = sidebarWidth - step;
     else if (event.key === "Home") nextWidth = effectiveResizeMin;
     else if (event.key === "End") nextWidth = effectiveResizeMax;
-    else if (event.key === "Enter") nextWidth = defaultSidebarWidth;
     if (nextWidth == null) return;
     event.preventDefault();
+    event.stopPropagation();
     setRightSidebarWidth(boundWidth(nextWidth), { mainContentWidth });
   };
 

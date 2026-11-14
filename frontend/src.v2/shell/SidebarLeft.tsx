@@ -100,14 +100,14 @@ export const SidebarLeft = ({
     });
   };
   const resizeWithKeyboard = (event: KeyboardEvent<HTMLDivElement>) => {
-    const step = event.shiftKey ? 40 : 10;
+    const step = 10;
     const next = event.key === "ArrowLeft" ? visibleTotalWidth - step
       : event.key === "ArrowRight" ? visibleTotalWidth + step
       : event.key === "Home" ? minimumWidth
-      : event.key === "End" ? LEFT_SIDEBAR_MAX_WIDTH
-      : event.key === "Enter" ? LEFT_SIDEBAR_DEFAULT_WIDTH : null;
+      : event.key === "End" ? LEFT_SIDEBAR_MAX_WIDTH : null;
     if (next === null) return;
     event.preventDefault();
+    event.stopPropagation();
     setLeftSidebarWidth(visibleLeftSidebarWidth(next, Infinity, minimumWidth));
   };
 

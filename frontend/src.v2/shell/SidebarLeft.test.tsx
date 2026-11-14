@@ -190,8 +190,8 @@ describe("SidebarLeft session status", () => {
     expect(aside).not.toBeNull();
     expect(aside!.style.width).toBe("320px");
     fireEvent.keyDown(handle, { key: "ArrowRight", shiftKey: true });
-    expect(aside!.style.width).toBe("360px");
-    expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(360);
+    expect(aside!.style.width).toBe("330px");
+    expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(330);
     fireEvent.keyDown(handle, { key: "Home" });
     expect(aside!.style.width).toBe(`${LEFT_SIDEBAR_MIN_WIDTH}px`);
     fireEvent.keyDown(handle, { key: "ArrowLeft" });
@@ -235,8 +235,8 @@ describe("SidebarLeft session status", () => {
     expect(handle.getAttribute("aria-valuenow")).toBe("340");
     expect(handle.getAttribute("aria-valuemin")).toBe(String(LEFT_SIDEBAR_RAIL_MIN_WIDTH));
     fireEvent.keyDown(handle, { key: "ArrowRight", shiftKey: true });
-    expect(useAppStore.getState().leftSidebarWidth).toBe(380);
-    expect(localStorage.getItem("minicode.layout.left-width")).toBe("380");
+    expect(useAppStore.getState().leftSidebarWidth).toBe(350);
+    expect(localStorage.getItem("minicode.layout.left-width")).toBe("350");
     fireEvent.keyDown(handle, { key: "Home" });
     fireEvent.keyDown(handle, { key: "ArrowLeft" });
     expect(useAppStore.getState().leftSidebarWidth).toBe(290);
@@ -244,7 +244,7 @@ describe("SidebarLeft session status", () => {
     fireEvent.keyDown(handle, { key: "End" });
     expect(useAppStore.getState().leftSidebarWidth).toBe(520);
     fireEvent.keyDown(handle, { key: "Enter" });
-    expect(useAppStore.getState().leftSidebarWidth).toBe(340);
+    expect(useAppStore.getState().leftSidebarWidth).toBe(520);
     fireEvent.keyDown(handle, { key: "ArrowRight" });
     fireEvent.doubleClick(handle);
     expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(340);
