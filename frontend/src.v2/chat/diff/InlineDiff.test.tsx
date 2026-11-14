@@ -152,6 +152,33 @@ describe("InlineDiff", () => {
     expect(screen.getByText("first")).toBeTruthy();
   });
 
+  it("retains parsed syntax input only for the same reading owner, patch and path", () => {
+    const owner = new Map<string, unknown>();
+    const patch = "@@ -1 +1 @@\n-old\n+new";
+    const view = (preferences = owner, source = patch, filePath = "app.ts") => <TranscriptReadingContext.Provider value={preferences}>
+      <InlineDiff patch={source} filePath={filePath} readingKey="edit-1" />
+    </TranscriptReadingContext.Provider>;
+    const first = render(view());
+    const input = vi.mocked(useColorizedLines).mock.calls.at(-1)![0];
+    first.unmount();
+    const second = render(view());
+    expect(vi.mocked(useColorizedLines).mock.calls.at(-1)![0]).toBe(input);
+    expect(screen.getByText("new")).toBeTruthy();
+    second.rerender(view(owner, patch.replace("+new", "+updated")));
+    const updated = vi.mocked(useColorizedLines).mock.calls.at(-1)![0];
+    expect(updated).not.toBe(input);
+    expect(screen.getByText("updated")).toBeTruthy();
+    expect(screen.queryByText("new")).toBeNull();
+    second.rerender(view(owner, patch.replace("+new", "+updated"), "app.py"));
+    const moved = vi.mocked(useColorizedLines).mock.calls.at(-1)!;
+    expect(moved[0]).not.toBe(updated);
+    expect(moved[1]).toBe("python");
+    second.unmount();
+    render(view(new Map()));
+    expect(vi.mocked(useColorizedLines).mock.calls.at(-1)![0]).not.toBe(input);
+    expect(screen.getByText("new")).toBeTruthy();
+  });
+
   it("combines changed words with existing syntax tokens without changing source text", () => {
     const { container } = render(<InlineDiff patch={"@@ -10 +20 @@\n-const answer = old;\n+const answer = new;"} filePath="answer.ts" />);
     const before = container.querySelector(".inline-diff-line-removed .inline-diff-text")!;

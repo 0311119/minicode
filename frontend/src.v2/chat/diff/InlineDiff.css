@@ -1,6 +1,11 @@
 .inline-diff .inline-diff-line {
   border-left: 2px solid transparent;
+  display: flex;
 }
+
+.inline-diff .inline-diff-number { flex: 0 0 40px; min-width: 0; }
+.inline-diff .inline-diff-marker { flex: 0 0 18px; }
+.inline-diff .inline-diff-text { flex: 1 0 auto; }
 html[data-diff-marker-style="color"] .inline-diff-marker { visibility: hidden; }
 html[data-diff-marker-style="symbols"] .inline-diff .inline-diff-line { border-left-color: transparent; }
 

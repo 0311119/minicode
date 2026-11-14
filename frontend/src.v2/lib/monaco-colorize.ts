@@ -30,6 +30,18 @@ const languageLoaders: Record<string, () => Promise<unknown>> = {
   kotlin: () => import("monaco-editor/languages/definitions/kotlin/register.js"),
 };
 const loadedLanguages = new Set<string>();
+type ColorizedLines = { kind: string; text: string }[];
+type ColorizedResult = {
+  lines: ColorizedLines;
+  language: string;
+  theme: ReturnType<typeof useAppStore.getState>["resolvedTheme"];
+  colors: ReturnType<typeof useAppStore.getState>["appearanceColors"]["light"];
+  selection: ReturnType<typeof useAppStore.getState>["appearanceThemes"]["light"];
+  html: string[];
+};
+// Input arrays belong to the reading owner's parsed diff or a panel's source.
+// Weak keys keep complete markup only while that actual source is retained.
+const colorizedResults = new WeakMap<ColorizedLines, ColorizedResult>();
 
 async function getMonaco(language: string): Promise<Monaco> {
   if (!monacoLoading) {
@@ -121,19 +133,22 @@ export function sanitizeColorizedHtml(rawHtml: string): string {
 }
 
 export function useColorizedLines(
-  lines: { kind: string; text: string }[],
+  lines: ColorizedLines,
   language: string,
 ): string[] | null {
   const theme = useAppStore((state) => state.resolvedTheme);
   const colors = useAppStore((state) => state.appearanceColors[theme]);
   const selection = useAppStore((state) => state.appearanceThemes[theme]);
-  const [result, setResult] = useState<{ lines: typeof lines; language: string; theme: string; colors: typeof colors; selection: typeof selection; html: string[] } | null>(null);
+  const [result, setResult] = useState<ColorizedResult | null>(null);
+  const matches = (saved: ColorizedResult | null | undefined): saved is ColorizedResult => saved?.lines === lines && saved.language === language
+    && saved.theme === theme && saved.colors === colors && saved.selection === selection;
 
   useEffect(() => {
     if (language === "plaintext" || lines.length === 0) {
       setResult(null);
       return;
     }
+    if (matches(colorizedResults.get(lines))) return;
 
     let canceled = false;
     const codeLines = lines
@@ -146,11 +161,12 @@ export function useColorizedLines(
     }
 
     const code = codeLines.join("\n");
-    const isCurrent = () => {
+    const isPaletteCurrent = () => {
       const current = useAppStore.getState();
-      return !canceled && current.resolvedTheme === theme
+      return current.resolvedTheme === theme
         && current.appearanceColors[theme] === colors && current.appearanceThemes[theme] === selection;
     };
+    const isCurrent = () => !canceled && isPaletteCurrent();
 
     const colorize = async () => {
       if (selection) {
@@ -158,14 +174,17 @@ export function useColorizedLines(
         return highlightCodeInWorker(code, language, selection.codeThemeId, theme);
       }
       const monaco = await getMonaco(language);
-      if (!isCurrent()) return [];
+      if (!isCurrent()) return null;
       await defineMiniCodeMonacoTheme(monaco, theme);
-      if (!isCurrent()) return [];
+      if (!isCurrent()) return null;
       monaco.editor.setTheme(miniCodeMonacoThemeName(theme));
-      return (await monaco.editor.colorize(code, language, { tabSize: 2 })).split("<br/>").map(sanitizeColorizedHtml);
+      // Monaco emits a closed token tree and <br/> for each source line.
+      // Preserve those boundaries while parsing the complete markup once.
+      const html = await monaco.editor.colorize(code, language, { tabSize: 2 });
+      return sanitizeColorizedHtml(html.replaceAll("<br/>", "\n")).split("\n");
     };
     colorize().then((htmlLines) => {
-        if (canceled) return;
+        if (htmlLines === null || !isPaletteCurrent()) return;
         const htmlByLine: string[] = [];
         let codeIdx = 0;
         for (const line of lines) {
@@ -176,13 +195,15 @@ export function useColorizedLines(
             htmlByLine.push("");
           }
         }
-        setResult({ lines, language, theme, colors, selection, html: htmlByLine });
+        const next = { lines, language, theme, colors, selection, html: htmlByLine };
+        colorizedResults.set(lines, next);
+        if (!canceled) setResult(next);
     }).catch(error => {
       if (!canceled) { console.error("Code colorization failed", error); setResult(null); }
     });
     return () => { canceled = true; };
   }, [lines, language, theme, colors, selection]);
 
-  return result?.lines === lines && result.language === language && result.theme === theme
-    && result.colors === colors && result.selection === selection ? result.html : null;
+  const cached = colorizedResults.get(lines);
+  return matches(cached) ? cached.html : matches(result) ? result.html : null;
 }

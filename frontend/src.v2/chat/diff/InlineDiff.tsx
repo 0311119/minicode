@@ -1,5 +1,5 @@
 import { useI18n } from "../../i18n";
-import { useContext, useId, useMemo } from "react";
+import { memo, useContext, useId, useMemo } from "react";
 import { ChevronRight } from "../../lib/icons";
 import { guessLanguageFromPath, useColorizedLines } from "../../lib/monaco-colorize";
 import { extractFilePathFromDiff, parseUnifiedDiffLines, type UnifiedDiffLine } from "../../lib/unified-diff";
@@ -25,6 +25,7 @@ type DiffLine = {
 type DiffFile = { path: string; lines: DiffLine[] };
 type DiffPart = { kind: "line"; line: DiffLine } | { kind: "context"; lines: DiffLine[] };
 const NO_COLORIZED_LINES: DiffLine[] = [];
+const parsedDiffs = new WeakMap<Map<string, unknown>, Map<string, { patch: string; filePath?: string; files: DiffFile[] }>>();
 
 function parseFiles(patch: string, filePath: string | undefined): DiffFile[] {
   const files: UnifiedDiffLine[][] = [];
@@ -67,6 +68,21 @@ function parseFiles(patch: string, filePath: string | undefined): DiffFile[] {
   });
 }
 
+// The reading owner already survives disclosure and virtual-row remounts.
+// Replacing a patch replaces its derived lines; releasing the owner releases them.
+function ownerDiffFiles(owner: Map<string, unknown>, readingKey: string, patch: string, filePath: string | undefined): DiffFile[] {
+  let entries = parsedDiffs.get(owner);
+  if (!entries) {
+    entries = new Map();
+    parsedDiffs.set(owner, entries);
+  }
+  const previous = entries.get(readingKey);
+  if (previous?.patch === patch && previous.filePath === filePath) return previous.files;
+  const files = parseFiles(patch, filePath);
+  entries.set(readingKey, { patch, filePath, files });
+  return files;
+}
+
 function foldContext(lines: DiffLine[], contextLines: number | undefined): DiffPart[] {
   if (contextLines == null || contextLines < 0 || !lines.some(line => line.kind === "add" || line.kind === "del")) {
     return lines.map(line => ({ kind: "line", line }));
@@ -97,14 +113,14 @@ function foldContext(lines: DiffLine[], contextLines: number | undefined): DiffP
   return parts;
 }
 
-function DiffRow({ line, html }: { line: DiffLine; html?: string }) {
+const DiffRow = memo(function DiffRow({ line, html }: { line: DiffLine; html?: string }) {
   const kind = line.kind === "add" ? "added" : line.kind === "del" ? "removed" : line.kind;
   return <div className={`inline-diff-line inline-diff-line-${kind}`}>
     <span className="inline-diff-number">{line.kind === "del" ? line.oldLine ?? "" : line.newLine ?? line.oldLine ?? ""}</span>
     <span className="inline-diff-marker" aria-hidden="true">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}</span>
     {html ? <span className="inline-diff-text" dangerouslySetInnerHTML={{ __html: html }} /> : <span className="inline-diff-text">{line.text}</span>}
   </div>;
-}
+});
 
 function ContextSection({ lines, colorized, readingKey }: { lines: DiffLine[]; colorized: string[] | null; readingKey: string }) {
   const { t: tr } = useI18n();
@@ -169,9 +185,10 @@ export function InlineDiff({ patch, contextLines, filePath, readingKey = "inline
   const { t: tr } = useI18n();
   const transcriptReading = useContext(TranscriptReadingContext);
   const localReading = useMemo(() => new Map<string, unknown>(), [readingKey]);
+  const readingOwner = transcriptReading ?? localReading;
   const { palette, variant } = useDiffPalette();
-  const files = useMemo(() => parseFiles(patch, filePath), [patch, filePath]);
-  return <TranscriptReadingContext.Provider value={transcriptReading ?? localReading}>
+  const files = useMemo(() => ownerDiffFiles(readingOwner, readingKey, patch, filePath), [readingOwner, readingKey, patch, filePath]);
+  return <TranscriptReadingContext.Provider value={readingOwner}>
   <div className="inline-diff" data-diff-palette={palette ? "textmate" : "native"} style={diffPaletteStyle(palette, variant)} role="region" aria-label={tr("文件修改差异")}>
     {files.map((file, index) => {
       const fileReadingKey = `${readingKey}:file:${index}:${file.path}`;

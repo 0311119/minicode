@@ -10,6 +10,18 @@ function rendered(text: string, html: string | undefined, spans: { start: number
 const changed = (body: HTMLElement) => [...body.querySelectorAll<HTMLElement>("[data-diff-span]")].map(node => node.textContent);
 
 describe("Diff syntax and word decoration merging", () => {
+  it("retains completed syntax and literal source when a line has no changed-word spans", () => {
+    const source = '<tag> & "value"';
+    const html = '<span class="mtk1" style="color: #123456">&lt;tag&gt; &amp; "value"</span>';
+    const highlighted = rendered(source, html, []);
+    expect(highlighted.textContent).toBe(source);
+    expect(highlighted.querySelector("tag")).toBeNull();
+    expect(highlighted.querySelector<HTMLElement>(".mtk1")?.style.color).toBe("rgb(18, 52, 86)");
+    const plain = rendered(source, undefined, []);
+    expect(plain.textContent).toBe(source);
+    expect(plain.querySelector("tag")).toBeNull();
+    expect(changed(plain)).toEqual([]);
+  });
   it("escapes source code on the pending/plain path without making markup executable", () => {
     const code = '<img src=x onerror="alert(1)"> & </span>';
     const body = rendered(code, undefined, [{ start: 1, end: 4 }]);

@@ -23,10 +23,10 @@ function renderedOffsets(text: string, rendered: string): number[] {
 /** html is the already-sanitized useColorizedLines result. Decorations only
  * split text nodes; token classes/styles, decoded entities and code stay intact. */
 export function decorateDiffLineHtml(text: string, html: string | undefined, spans: readonly DiffWordSpan[]): string {
+  if (spans.length === 0) return html || text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   const template = document.createElement("template");
   if (html) template.innerHTML = html;
   else template.content.append(document.createTextNode(text));
-  if (spans.length === 0) return template.innerHTML;
 
   const offsets = renderedOffsets(text, template.content.textContent ?? "");
   const ranges = spans.map(span => ({ start: offsets[span.start], end: offsets[span.end] }));
