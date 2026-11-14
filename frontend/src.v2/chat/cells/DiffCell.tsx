@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, FileDiff, RotateCcw } from "lucide-react";
 import type { DiffCellState, DiffFileChange } from "./cellTypes";
 import { diffCellTitle, diffFileChangeType } from "./diffCellLabels";
@@ -14,6 +14,7 @@ import "./cells.css";
 import { useTranscriptReadingPreference } from "../transcriptReadingState";
 import { loadMessageTurnDiff } from "../loadMessageTurnDiff";
 import { summarizeTurnDiff } from "../../lib/turn-diff";
+import { InlineDiff } from "../diff/InlineDiff";
 
 export function DiffCell({ cell, showActions = true, allowRevert = true, conversationId, workspaceRoot }: { cell: DiffCellState; showActions?: boolean; allowRevert?: boolean; conversationId?: string; workspaceRoot?: string }) {
   const [showAllFiles, setShowAllFiles, userChangedFiles] = useTranscriptReadingPreference(`diff-files:${cell.id}`, false);
@@ -81,8 +82,8 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
     useAppStore.getState().setRightStackTab("diff");
   };
 
-  const openDiffReview = async (path?: string) => {
-    if (!cell.deferredDiff) { showDiffReview(files, path); return; }
+  const loadDiffFiles = async () => {
+    if (!cell.deferredDiff) return;
     if (diffRequest.current) return;
     const request = new AbortController();
     diffRequest.current = request;
@@ -93,10 +94,10 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
       if (!loaded || request.signal.aborted) return;
       const summary = summarizeTurnDiff(loaded);
       if (!summary) throw new Error("这一轮没有可用的历史差异");
-      showDiffReview(summary.files.map((file) => ({ ...file,
+      return { files: summary.files.map((file) => ({ ...file,
         path: workspaceRelativeDiffPath(file.path, workingDirectory) || file.path,
         isTruncated: loaded.truncated,
-      })), path, loaded.truncated);
+      })), truncated: loaded.truncated };
     } catch (error) {
       if (request.signal.aborted) return;
       const message = error instanceof Error ? error.message : "无法加载历史差异";
@@ -105,6 +106,12 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
     } finally {
       if (diffRequest.current === request) { diffRequest.current = null; setLoadingDiff(false); }
     }
+  };
+
+  const openDiffReview = async (path?: string) => {
+    if (!cell.deferredDiff) { showDiffReview(files, path); return; }
+    const loaded = await loadDiffFiles();
+    if (loaded) showDiffReview(loaded.files, path, loaded.truncated);
   };
 
   const revertDiffFiles = async () => {
@@ -193,7 +200,9 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
       {cell.truncated && <span className="diff-cell-history-note">不完整历史Diff：保存的差异已截断，无法撤销。</span>}
       {diffError && <span className="diff-cell-history-error" role="alert">{diffError}</span>}
       <div className="diff-cell-files">
-        {visibleFiles.map((file, index) => <DiffFileSection key={file.path || index} file={file} disabled={loadingDiff}
+        {visibleFiles.map((file, index) => <DiffFileSection key={`${ownerConversationId}:${cell.id}:${file.path || index}`} file={file} disabled={loadingDiff}
+          readingKey={`diff-file:${cell.id}:${file.path || index}`}
+          onLoad={cell.deferredDiff ? () => void loadDiffFiles() : undefined}
           onOpen={showActions && (file.patch || cell.deferredDiff) ? () => void openDiffReview(file.path) : undefined} />)}
       </div>
       {files.length > 3 && (
@@ -211,7 +220,11 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
   );
 }
 
-function DiffFileSection({ file, onOpen, disabled }: { file: DiffFileChange; onOpen?: () => void; disabled?: boolean }) {
+function DiffFileSection({ file, onOpen, onLoad, disabled, readingKey }: {
+  file: DiffFileChange; onOpen?: () => void; onLoad?: () => void; disabled?: boolean; readingKey: string;
+}) {
+  const bodyId = useId();
+  const [expanded, setExpanded, userChanged] = useTranscriptReadingPreference(readingKey, false);
   const changeType = diffFileChangeType(file);
   const displayPath = changeType === "renamed" && file.oldPath
     ? `${file.oldPath.split(/[\\/]/).pop()} → ${file.path.split(/[\\/]/).pop()}`
@@ -222,6 +235,19 @@ function DiffFileSection({ file, onOpen, disabled }: { file: DiffFileChange; onO
         ? <button type="button" className="diff-cell-file-path" title={file.path} onClick={onOpen} disabled={disabled}>{displayPath}</button>
         : <span className="diff-cell-file-path" title={file.path}>{displayPath}</span>}
       <span className="diff-cell-stats"><RollingNumber value={file.additions} prefix="+" className="diff-cell-added" /><RollingNumber value={file.deletions} prefix="-" className="diff-cell-removed" /></span>
+      {(file.patch || onLoad) && <button type="button" className="diff-file-toggle"
+        aria-label={`${expanded ? "收起" : "展开"} ${displayPath} 的差异`} aria-expanded={expanded} aria-controls={bodyId}
+        disabled={disabled && !expanded}
+        onClick={() => {
+          userChanged.current = true;
+          setExpanded(value => !value);
+          if (!expanded && !file.patch) onLoad?.();
+        }}>
+        <ChevronDown size={14} className="diff-file-disclosure" data-expanded={expanded} aria-hidden="true" />
+      </button>}
     </div>
+    {expanded && <div className="diff-file-section-body" id={bodyId} aria-busy={disabled && !file.patch}>
+      {file.patch && <InlineDiff patch={file.patch} filePath={file.path} readingKey={`${readingKey}:patch`} />}
+    </div>}
   </section>;
 }

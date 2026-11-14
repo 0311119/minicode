@@ -2138,6 +2138,49 @@
   border-bottom: 0;
 }
 
+.diff-file-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 2px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.diff-file-toggle:hover:not(:disabled) {
+  background: var(--surface-soft);
+  color: var(--text-primary);
+}
+
+.diff-file-toggle:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.diff-file-disclosure {
+  transition: transform var(--transition-fast);
+}
+
+.diff-file-disclosure[data-expanded="true"] {
+  transform: rotate(180deg);
+}
+
+.diff-file-section-body {
+  padding: 0 12px 8px;
+}
+
+.diff-file-section-body .inline-diff {
+  margin: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+}
+
 .diff-cell-file-path {
   flex: 0 1 auto;
   min-width: 0;

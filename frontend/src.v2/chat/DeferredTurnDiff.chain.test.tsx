@@ -47,6 +47,13 @@ const seed = (state = deferredState()) => {
   return state;
 };
 
+function HistoricalDiffCard() {
+  const state = useAppStore(store => store.messages[0].turnDiff);
+  const [turn] = applyAuthoritativeTurnDiff([{ id: "answer-a", turnId: "turn-a", startedAt: 1,
+    committedCells: [] } as unknown as Parameters<typeof applyAuthoritativeTurnDiff>[0][number]], state);
+  return <DiffCell cell={turn.committedCells[0] as DiffCellState} conversationId="A" workspaceRoot="C:/A" />;
+}
+
 beforeEach(() => { vi.clearAllMocks(); mocks.fetch.mockResolvedValue(response()); seed(); });
 afterEach(cleanup);
 
@@ -81,6 +88,35 @@ describe("deferred historical turn diff", () => {
     expect(useAppStore.getState().messages[0].turnDiff).toMatchObject({ deferred: false, diff: fullPatch });
     expect(buildReviewHistory(useAppStore.getState().messages, undefined, "A")[0].files.map((file) => file.path)).toEqual(["src/a.ts", "src/b.ts"]);
     expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads a disclosed historical file once and keeps independent choices through patch hydration", async () => {
+    const view = render(<HistoricalDiffCard />);
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "展开 src/b.ts 的差异" }));
+    await waitFor(() => expect(view.container.querySelectorAll('.diff-file-section:nth-child(2) .inline-diff')).toHaveLength(1));
+    expect(view.container.querySelector('.diff-file-section:first-child .inline-diff')).toBeNull();
+    expect(screen.getByRole("button", { name: "收起 src/b.ts 的差异" }).getAttribute("aria-expanded")).toBe("true");
+    expect(useAppStore.getState().diffReview).toBeNull();
+    expect(useAppStore.getState().messages[0].turnDiff).toMatchObject({ deferred: false, diff: fullPatch });
+    fireEvent.click(screen.getByRole("button", { name: "展开 src/a.ts 的差异" }));
+    expect(view.container.querySelectorAll('.diff-file-section .inline-diff')).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "收起 src/b.ts 的差异" }));
+    expect(view.container.querySelectorAll('.diff-file-section .inline-diff')).toHaveLength(1);
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels a disclosed file's late patch after its conversation is switched", async () => {
+    let finish!: (value: ReturnType<typeof response>) => void;
+    mocks.fetch.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    render(<DiffCell cell={card(deferredState())} conversationId="A" workspaceRoot="C:/A" />);
+    fireEvent.click(screen.getByRole("button", { name: "展开 src/b.ts 的差异" }));
+    act(() => useAppStore.setState({ conversationId: "B", workingDirectory: "C:/B", messages: [] }));
+    expect(mocks.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+    await act(async () => finish(response()));
+    expect(useAppStore.getState().messages).toHaveLength(0);
+    expect(useAppStore.getState().diffReview).toBeNull();
+    expect(mocks.toast).not.toHaveBeenCalled();
   });
 
   it.each(["switch", "delete", "revision", "live revision"])("does not install or open a late response after %s", async (change) => {
@@ -130,6 +166,18 @@ describe("deferred historical turn diff", () => {
     expect(useAppStore.getState().messages[0].turnDiff?.deferred).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "查看变更" }));
     await waitFor(() => expect(useAppStore.getState().diffReview?.files).toHaveLength(2));
+    expect(mocks.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a failed historical disclosure when the reader closes and reopens it", async () => {
+    mocks.fetch.mockResolvedValueOnce({ ok: false, status: 503, statusText: "Unavailable", text: async () => '{"detail":"历史差异读取失败"}' });
+    const view = render(<HistoricalDiffCard />);
+    fireEvent.click(screen.getByRole("button", { name: "展开 src/a.ts 的差异" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("历史差异读取失败"));
+    fireEvent.click(screen.getByRole("button", { name: "收起 src/a.ts 的差异" }));
+    fireEvent.click(screen.getByRole("button", { name: "展开 src/a.ts 的差异" }));
+    await waitFor(() => expect(view.container.querySelectorAll('.diff-file-section .inline-diff')).toHaveLength(1));
+    expect(useAppStore.getState().diffReview).toBeNull();
     expect(mocks.fetch).toHaveBeenCalledTimes(2);
   });
 

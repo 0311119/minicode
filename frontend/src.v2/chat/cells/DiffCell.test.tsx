@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { useAppStore } from "../../stores";
 import { DiffCell } from "./DiffCell";
 import type { DiffCellState } from "./cellTypes";
+import { TranscriptReadingContext } from "../transcriptReadingState";
 
 const cell: DiffCellState = {
   kind: "diff",
@@ -20,10 +21,10 @@ const cell: DiffCellState = {
 };
 
 describe("DiffCell", () => {
-  beforeEach(() => useAppStore.setState({ workingDirectory: "", activeEditorPath: null }));
+  beforeEach(() => useAppStore.setState({ workingDirectory: "", activeEditorPath: null, diffReview: null }));
   afterEach(cleanup);
 
-  it("renders a static final card with review and revert actions", () => {
+  it("renders a collapsed final card with review and revert actions", () => {
     const { container } = render(<DiffCell cell={cell} />);
     expect(screen.getByText("已编辑 2 个文件")).toBeTruthy();
     expect(container.querySelectorAll(".diff-file-section")).toHaveLength(2);
@@ -32,7 +33,7 @@ describe("DiffCell", () => {
     expect(screen.queryByText("newB")).toBeNull();
     expect(screen.getByRole("button", { name: "查看变更" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "撤销" })).toBeTruthy();
-    expect(container.querySelectorAll(".diff-file-toggle")).toHaveLength(0);
+    expect(container.querySelectorAll('.diff-file-toggle[aria-expanded="false"]')).toHaveLength(2);
     expect(container.querySelectorAll(".diff-file-section")).toHaveLength(2);
     expect(container.querySelectorAll(".diff-file-section-header")).toHaveLength(2);
     expect(container.querySelectorAll(".diff-file-section-header > .diff-cell-file-path")).toHaveLength(2);
@@ -55,11 +56,46 @@ describe("DiffCell", () => {
     expect(count?.getAttribute("data-animating")).toBe("true");
   });
 
-  it("does not inline-expand file patches in the final card", () => {
+  it("expands each file independently without opening review", () => {
     render(<DiffCell cell={cell} />);
     expect(screen.getByText("src/a.ts")).toBeTruthy();
     expect(screen.queryByText("oldA")).toBeNull();
     expect(screen.queryByText("newA")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "展开 src/a.ts 的差异" }));
+    expect(screen.getByText("oldA")).toBeTruthy();
+    expect(screen.getByText("newA")).toBeTruthy();
+    expect(screen.queryByText("newB")).toBeNull();
+    expect(useAppStore.getState().diffReview).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "展开 src/b.ts 的差异" }));
+    expect(screen.getByText("newB")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "收起 src/a.ts 的差异" }));
+    expect(screen.queryByText("oldA")).toBeNull();
+    expect(screen.queryByText("newA")).toBeNull();
+    expect(screen.getByText("newB")).toBeTruthy();
+  });
+
+  it("retains file disclosure after a virtual row remount without borrowing another transcript's choice", () => {
+    const reading = new Map<string, unknown>();
+    const mount = (preferences = reading) => render(<TranscriptReadingContext.Provider value={preferences}>
+      <DiffCell cell={cell} conversationId="A" />
+    </TranscriptReadingContext.Provider>);
+    let view = mount();
+    fireEvent.click(screen.getByRole("button", { name: "展开 src/b.ts 的差异" }));
+    view.unmount();
+    view = mount(new Map());
+    expect(screen.queryByText("newB")).toBeNull();
+    view.unmount();
+    mount();
+    expect(screen.getByText("newB")).toBeTruthy();
+    expect(screen.queryByText("newA")).toBeNull();
+  });
+
+  it("allows disclosure in a read-only transcript without review or revert actions", () => {
+    render(<DiffCell cell={cell} showActions={false} />);
+    expect(screen.queryByRole("button", { name: "查看变更" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "展开 src/a.ts 的差异" }));
+    expect(screen.getByText("newA")).toBeTruthy();
   });
 
   it("shows three files by default and can fold the remaining file rows again", () => {
@@ -76,6 +112,7 @@ describe("DiffCell", () => {
     render(<DiffCell cell={cell} />);
     fireEvent.click(screen.getByRole("button", { name: "src/b.ts" }));
     expect(useAppStore.getState().diffReview).toMatchObject({ selectedPath: "src/b.ts", diff: cell.files[1].patch, mode: "view" });
+    expect(screen.getByRole("button", { name: "展开 src/b.ts 的差异" }).getAttribute("aria-expanded")).toBe("false");
   });
 
   it("shows rename evidence as one file section", () => {
