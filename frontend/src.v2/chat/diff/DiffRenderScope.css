@@ -1,0 +1,6 @@
+:host { display: block; }
+*, ::before, ::after { box-sizing: border-box; }
+button { font-family: inherit; font-size: inherit; line-height: inherit; color: inherit; margin: 0; appearance: button; }
+svg { display: block; vertical-align: middle; }
+.mc-process-disclosure { flex-shrink: 0; transition: transform var(--duration-base) var(--easing-standard); }
+.mc-process-disclosure[data-expanded="true"] { transform: rotate(90deg); }

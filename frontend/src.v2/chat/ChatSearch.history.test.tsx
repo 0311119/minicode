@@ -151,4 +151,56 @@ describe("loaded transcript search", () => {
     expect(window.getSelection()?.getRangeAt(0).startContainer).toBe(selectedNode);
     expect(scroll).not.toHaveBeenCalled();
   });
+
+  it("keeps document and shadow matches in displayed order without crossing Range roots", async () => {
+    const containerRef = createRef<HTMLDivElement>();
+    let shadow: ShadowRoot;
+    const addRange = vi.spyOn(window.getSelection()!, "addRange");
+    const view = render(<><ChatSearch containerRef={containerRef} onClose={() => {}} />
+      <main ref={containerRef}><p>before ordinal</p><div ref={host => {
+        if (!host) return;
+        shadow = host.attachShadow({ mode: "open" });
+        shadow.innerHTML = '<p>inside ordinal</p><p><span>Value</span><span>&nbsp;</span><span>1599</span></p><style>hidden ordinal stylesheet</style>';
+      }} /><p>after ordinal</p></main></>);
+    const input = view.getByLabelText("搜索对话内容");
+    fireEvent.change(input, { target: { value: "ordinal" } });
+    expect(view.getByText("1/3")).toBeTruthy();
+    expect(addRange.mock.lastCall![0].startContainer.getRootNode()).toBe(document);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(view.getByText("2/3")).toBeTruthy();
+    expect(addRange.mock.lastCall![0].startContainer.getRootNode()).toBe(shadow!);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(view.getByText("3/3")).toBeTruthy();
+    expect(addRange.mock.lastCall![0].startContainer.parentElement?.textContent).toBe("after ordinal");
+    fireEvent.change(input, { target: { value: "Value 1599" } });
+    expect(view.getByText("1/1")).toBeTruthy();
+    const range = addRange.mock.lastCall![0];
+    expect(range.startContainer.getRootNode()).toBe(shadow!);
+    expect(range.endContainer.getRootNode()).toBe(shadow!);
+    expect(range.toString().replaceAll("\u00a0", " ")).toBe("Value 1599");
+    fireEvent.change(input, { target: { value: "ordinalafter" } });
+    expect(view.getByText("无匹配项")).toBeTruthy();
+  });
+
+  it("recomputes an unchanged query after text changes only inside a mounted shadow root", async () => {
+    const containerRef = createRef<HTMLDivElement>();
+    let shadow: ShadowRoot;
+    const addRange = vi.spyOn(window.getSelection()!, "addRange");
+    const view = render(<><ChatSearch containerRef={containerRef} onClose={() => {}} />
+      <main ref={containerRef}><div ref={host => {
+        if (!host) return;
+        shadow = host.attachShadow({ mode: "open" });
+        shadow.innerHTML = '<p>old shadow evidence</p>';
+      }} /></main></>);
+    const lightDOM = containerRef.current!.innerHTML;
+    fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "new-shadow-needle" } });
+    expect(view.getByText("无匹配项")).toBeTruthy();
+    await act(async () => { shadow!.querySelector("p")!.textContent = "new-shadow-needle"; });
+    await waitFor(() => expect(view.getByText("1/1")).toBeTruthy());
+    expect(containerRef.current!.innerHTML).toBe(lightDOM);
+    const range = addRange.mock.lastCall![0];
+    expect(range.startContainer.getRootNode()).toBe(shadow!);
+    expect(range.toString()).toBe("new-shadow-needle");
+  });
+
 });

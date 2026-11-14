@@ -1,4 +1,5 @@
 .inline-diff [data-diff-span],
+:host [data-diff-span],
 .mc-diff-code-body [data-diff-span] {
   box-decoration-break: clone;
   border-radius: 3px;

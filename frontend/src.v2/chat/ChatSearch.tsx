@@ -4,6 +4,50 @@ import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { useAppStore } from "../stores";
 import { loadEarlierConversationMessages, loadEarlierToolItems } from "./historyPagination";
 
+type SearchSpan = { node: Text; start: number; end: number };
+type SearchTextStream = { root: Node; text: string; spans: SearchSpan[]; previousBlock: Element | null };
+const excludedSearchContent = "script, style, [hidden], [aria-hidden='true'], input, textarea, [contenteditable='true'], .cell-action-btn, .exec-cell-stop-button";
+const searchBlock = "p, li, pre, blockquote, h1, h2, h3, h4, h5, h6, td, th, .user-cell-bubble, .assistant-cell-content, .agent-loop-turn, .inline-diff-line";
+
+/** DOM Ranges stay inside one tree root, in the transcript's displayed order. */
+function searchTextStreams(container: HTMLElement) {
+  const streams: SearchTextStream[] = [];
+  const roots: Node[] = [container];
+  const visit = (node: Node, block: Element | null) => {
+    if (node instanceof Text) {
+      // Monaco uses NBSP for displayed spaces; this keeps the UTF-16 offsets.
+      const value = node.data.replaceAll("\u00a0", " ");
+      if (!value) return;
+      const root = node.getRootNode();
+      let stream = streams.at(-1);
+      if (!stream || stream.root !== root) {
+        stream = { root, text: "", spans: [], previousBlock: block };
+        streams.push(stream);
+      }
+      if (stream.spans.length > 0 && block !== stream.previousBlock) stream.text += "\n";
+      stream.previousBlock = block;
+      stream.spans.push({ node, start: stream.text.length, end: stream.text.length + value.length });
+      stream.text += value;
+      return;
+    }
+    let children = node.childNodes;
+    if (node instanceof Element) {
+      if (node.matches(excludedSearchContent)) return;
+      if (node.matches(searchBlock)) block = node;
+      if (node.shadowRoot) {
+        roots.push(node.shadowRoot);
+        children = node.shadowRoot.childNodes;
+      } else if (node instanceof HTMLSlotElement) {
+        for (const child of node.assignedNodes({ flatten: true })) visit(child, block);
+        return;
+      }
+    }
+    for (const child of children) visit(child, block);
+  };
+  visit(container, null);
+  return { streams, roots };
+}
+
 interface SearchMatch {
   range: Range;
 }
@@ -58,55 +102,31 @@ export function ChatSearch({ onClose, containerRef }: ChatSearchProps) {
         setMatchCount(0);
         setCurrentIndex(0);
         window.getSelection()?.removeAllRanges();
-        return;
+        return [];
       }
-      const container = containerRef.current;
-      const treeWalker = document.createTreeWalker(
-        container,
-        NodeFilter.SHOW_TEXT,
-        {
-          acceptNode(node) {
-            return node.parentElement?.closest("[hidden], [aria-hidden='true'], input, textarea, [contenteditable='true'], .cell-action-btn, .exec-cell-stop-button")
-              ? NodeFilter.FILTER_REJECT
-              : NodeFilter.FILTER_ACCEPT;
-          },
-        },
-      );
-      let combined = "";
-      let previousBlock: Element | null | undefined;
-      const spans: Array<{ node: Text; start: number; end: number }> = [];
-      while (treeWalker.nextNode()) {
-        const node = treeWalker.currentNode as Text;
-        const value = node.data;
-        if (!value) continue;
-        const block = node.parentElement?.closest(
-          "p, li, pre, blockquote, h1, h2, h3, h4, h5, h6, td, th, .user-cell-bubble, .assistant-cell-content, .agent-loop-turn",
-        );
-        if (spans.length > 0 && block !== previousBlock) combined += "\n";
-        previousBlock = block;
-        spans.push({ node, start: combined.length, end: combined.length + value.length });
-        combined += value;
-      }
+      const { streams, roots } = searchTextStreams(containerRef.current);
       // Case folding can change UTF-16 length (for example İ). Regex matches
       // retain original offsets, which are the offsets DOM Range requires.
       const pattern = new RegExp(text.replace(/[.*+?^\u0024{}()|[\]\\]/g, "\\$&"), "giu");
       const matches: SearchMatch[] = [];
-      let spanIndex = 0;
-      for (const match of combined.matchAll(pattern)) {
-        const start = match.index;
-        const end = start + match[0].length;
-        while (spanIndex < spans.length && start >= spans[spanIndex].end) spanIndex += 1;
-        const startSpan = spans[spanIndex];
-        let endSpanIndex = spanIndex;
-        while (endSpanIndex < spans.length && end > spans[endSpanIndex].end) endSpanIndex += 1;
-        const endSpan = spans[endSpanIndex];
-        if (startSpan && endSpan && start >= startSpan.start && end > endSpan.start) {
-          const range = document.createRange();
-          range.setStart(startSpan.node, start - startSpan.start);
-          range.setEnd(endSpan.node, end - endSpan.start);
-          matches.push({ range });
+      for (const { text: combined, spans } of streams) {
+        let spanIndex = 0;
+        for (const match of combined.matchAll(pattern)) {
+          const start = match.index;
+          const end = start + match[0].length;
+          while (spanIndex < spans.length && start >= spans[spanIndex].end) spanIndex += 1;
+          const startSpan = spans[spanIndex];
+          let endSpanIndex = spanIndex;
+          while (endSpanIndex < spans.length && end > spans[endSpanIndex].end) endSpanIndex += 1;
+          const endSpan = spans[endSpanIndex];
+          if (startSpan && endSpan && start >= startSpan.start && end > endSpan.start) {
+            const range = document.createRange();
+            range.setStart(startSpan.node, start - startSpan.start);
+            range.setEnd(endSpan.node, end - endSpan.start);
+            matches.push({ range });
+          }
+          spanIndex = endSpanIndex;
         }
-        spanIndex = endSpanIndex;
       }
       const selectedIndex = !resetSelection && selectedRange
         ? matches.findIndex(({ range }) => range.startContainer === selectedRange.startContainer
@@ -122,18 +142,22 @@ export function ChatSearch({ onClose, containerRef }: ChatSearchProps) {
         setCurrentIndex(0);
         window.getSelection()?.removeAllRanges();
       }
+      return roots;
     },
     [containerRef, selectMatch],
   );
 
   useEffect(() => {
-    collectMatches(query);
-    const container = containerRef.current;
-    if (!container || !query) return;
-    // The ref owns transcript DOM only, so updating the match label/selection
-    // cannot feed this observer. Streams and history hydration update it.
-    const observer = new MutationObserver(() => collectMatches(query, false));
-    observer.observe(container, { childList: true, characterData: true, subtree: true });
+    const roots = collectMatches(query);
+    if (!containerRef.current || !query) return;
+    // MutationObserver does not cross ShadowRoot boundaries. Observe each
+    // displayed tree and refresh that set when a disclosure mounts or unmounts.
+    const observe = (nextRoots: Node[]) => {
+      observer.disconnect();
+      for (const root of nextRoots) observer.observe(root, { childList: true, characterData: true, subtree: true });
+    };
+    const observer = new MutationObserver(() => observe(collectMatches(query, false)));
+    observe(roots);
     return () => observer.disconnect();
   }, [query, collectMatches]);
 

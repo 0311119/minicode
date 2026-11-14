@@ -11,6 +11,7 @@ import { buildDiffWordDecorations } from "./diff-word-spans";
 import { decorateDiffLineHtml } from "./decorated-diff-syntax";
 import { useWordDiffsPreference } from "./word-diff-preference";
 import "./InlineDiff.css";
+import { DiffRenderScope } from "./DiffRenderScope";
 import "./diff-word-spans.css";
 
 type DiffLine = {
@@ -190,11 +191,13 @@ export function InlineDiff({ patch, contextLines, filePath, readingKey = "inline
   const files = useMemo(() => ownerDiffFiles(readingOwner, readingKey, patch, filePath), [readingOwner, readingKey, patch, filePath]);
   return <TranscriptReadingContext.Provider value={readingOwner}>
   <div className="inline-diff" data-diff-palette={palette ? "textmate" : "native"} style={diffPaletteStyle(palette, variant)} role="region" aria-label={tr("文件修改差异")}>
+    <DiffRenderScope>
     {files.map((file, index) => {
       const fileReadingKey = `${readingKey}:file:${index}:${file.path}`;
       return files.length > 1 && file.path
         ? <CollapsibleFileDiff key={fileReadingKey} file={file} contextLines={contextLines} readingKey={fileReadingKey} />
         : <FileDiff key={fileReadingKey} file={file} contextLines={contextLines} readingKey={fileReadingKey} />;
     })}
+    </DiffRenderScope>
   </div></TranscriptReadingContext.Provider>;
 }
