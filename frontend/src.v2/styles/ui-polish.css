@@ -206,7 +206,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   background: transparent !important;
   color: var(--text-primary) !important;
   font-size: var(--text-sm) !important;
-  font-weight: var(--fw-regular) !important;
+  font-weight: inherit !important;
   box-shadow: none !important;
 }
 
@@ -222,7 +222,6 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 .mc-sidebar-action[data-active="true"] {
   background: var(--surface-selected) !important;
   color: var(--text-primary) !important;
-  font-weight: var(--fw-regular) !important;
   box-shadow: none !important;
 }
 
@@ -232,10 +231,18 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 
 .mc-sidebar-action-icon,
 .mc-sidebar-mode-icon {
-  width: 20px !important;
-  height: 20px !important;
   border-radius: var(--radius-sm) !important;
   color: var(--text-secondary);
+}
+
+.mc-sidebar-action-icon {
+  width: 16px !important;
+  height: 16px !important;
+}
+
+.mc-sidebar-mode-icon {
+  width: 20px !important;
+  height: 20px !important;
 }
 
 .mc-sidebar-action-icon > svg,
