@@ -1,5 +1,6 @@
 import type { Tab } from "./settingsShared";
 import type { TranslationKey } from "../i18n";
+import { createNativeTextMatcher } from "../lib/native-text-matcher";
 
 type SettingsOption = { tab: Tab; title: TranslationKey; description: TranslationKey; keywords: string };
 const options = (tab: Tab, entries: [TranslationKey, TranslationKey, string][]): SettingsOption[] =>
@@ -115,3 +116,97 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
   ...options("scheduler", [["任务名称", "创建或编辑任务时间、提示词和工作区。", "定时 计划 cron 时区 自动"]]),
   ...options("archived", [["搜索已归档任务", "按任务标题、项目和日期找回对话。", "归档 历史 恢复 搜索"]]),
 ];
+
+export type SearchableSettingsOption = {
+  tab: Tab; title: string; sourceTitle: string; description: string; keywords: string;
+};
+export type SettingsSearchPanel = { tab: Tab; label: string; terms?: readonly string[] };
+export type SettingsSearchResult = {
+  tab: Tab;
+  panelTab: Tab;
+  panelLabel: string;
+  label: string;
+  target: { title: string; sourceTitle: string } | null;
+};
+
+export function settingsPanelTab(tab: Tab): Tab {
+  return ["plugins", "skills", "connectors", "marketplace"].includes(tab) ? "plugins"
+    : tab === "features" ? "config" : tab;
+}
+
+type SearchText = { text: string; option: SearchableSettingsOption | null };
+type TextScore = (text: string) => number;
+
+function bestText(texts: readonly SearchText[], queryScore: TextScore, tokenScores: readonly TextScore[]) {
+  let best: { item: SearchText; score: number } | null = null;
+  for (const item of texts) {
+    const score = Math.max(queryScore(item.text), ...tokenScores.map(match => match(item.text)));
+    if (score > 0 && (best === null || score > best.score)) best = { item, score };
+  }
+  return best;
+}
+
+function groupScore(panelLabel: string, texts: readonly SearchText[], tokenScores: readonly TextScore[], messageScores = tokenScores): number {
+  const scores = tokenScores.map((match, index) => Math.max(0, match(panelLabel), ...texts.map(item => messageScores[index](item.text))));
+  return scores.some(score => score === 0) ? 0 : scores.reduce((sum, score) => sum + score, 0);
+}
+
+/** Choose and rank native section destinations before deduplicating their containing pages. */
+export function rankSettingsSearchResults(panels: readonly SettingsSearchPanel[], options: readonly SearchableSettingsOption[], query: string): SettingsSearchResult[] {
+  const trimmed = query.trim();
+  if (trimmed.length === 0) return [];
+  const normalized = trimmed.toLocaleLowerCase();
+  const tokens = trimmed.split(/\s+/);
+  const queryScore = createNativeTextMatcher(trimmed);
+  const tokenScores = tokens.map(createNativeTextMatcher);
+  const contains = (text: string, token: string) => text.toLocaleLowerCase().includes(token.toLocaleLowerCase());
+  const messageQueryScore: TextScore = text => contains(text, trimmed) ? queryScore(text) : 0;
+  const messageScores = tokens.map((token, index): TextScore => text => contains(text, token) ? tokenScores[index](text) : 0);
+  const environmentPrefix = panels.some(panel => panel.tab === "advanced" && panel.label.toLocaleLowerCase().startsWith(normalized));
+  const environmentOrder = (tab: Tab) => tab === "advanced" ? 0 : tab === "worktrees" ? 1 : 2;
+  const matches = panels.flatMap<SettingsSearchResult & { priority: number; score: number; order: number }>((panel, order) => {
+    const panelTab = settingsPanelTab(panel.tab);
+    const panelLabel = panels.find(candidate => candidate.tab === panelTab)!.label;
+    const panelScore = queryScore(panel.label);
+    if (panelScore > 0) return [{ tab: panel.tab, panelTab, panelLabel, label: panel.label, target: null, priority: 0, score: panelScore, order }];
+
+    const pageOptions = options.filter(option => option.tab === panel.tab);
+    const terms: SearchText[] = [...pageOptions.flatMap(option => option.keywords.split(/\s+/).filter(Boolean).map(text => ({ text, option }))),
+      ...(panel.terms ?? []).map(text => ({ text, option: null }))];
+    const termScore = groupScore(panel.label, terms, tokenScores);
+    const term = termScore === 0 ? null : bestText(terms, queryScore, tokenScores);
+    const panelTokenMatches = tokenScores.map(match => match(panel.label) > 0);
+    const groups = pageOptions.map(option => [option.title, option.description].map(text => ({ text, option })))
+      .filter(group => messageScores.every((match, index) => panelTokenMatches[index] || group.some(item => match(item.text) > 0)));
+    const uniqueTexts = new Map<string, SearchText>();
+    for (const item of groups.flat()) if (!uniqueTexts.has(item.text)) uniqueTexts.set(item.text, item);
+    const texts = Array.from(uniqueTexts.values());
+    const textScore = groupScore(panel.label, texts, tokenScores, messageScores);
+    const message = textScore === 0 ? null : bestText(texts, messageQueryScore, messageScores);
+    if (termScore === 0 && textScore === 0) return [];
+    const useMessage = termScore === 0 || textScore > 0 && message !== null && (term === null || message.score > term.score);
+    const best = useMessage ? message : term;
+    const option = best?.item.option;
+    const text = best?.item.text ?? panel.label;
+    return [{
+      tab: panel.tab, panelTab, panelLabel,
+      label: /[<{]/u.test(text) ? panel.label : text,
+      target: option ? { title: option.title, sourceTitle: option.sourceTitle } : null,
+      priority: useMessage ? 2 : 1, score: useMessage ? textScore : termScore, order,
+    }];
+  }).sort((left, right) => {
+    if (environmentPrefix) {
+      const order = environmentOrder(left.tab) - environmentOrder(right.tab);
+      if (order !== 0) return order;
+    }
+    const exact = (label: string) => label.toLocaleLowerCase() === normalized;
+    return Number(exact(right.label)) - Number(exact(left.label)) || left.priority - right.priority
+      || right.score - left.score || left.order - right.order;
+  });
+  const seen = new Set<Tab>();
+  return matches.filter(result => {
+    if (seen.has(result.panelTab)) return false;
+    seen.add(result.panelTab);
+    return true;
+  }).map(({ priority: _priority, score: _score, order: _order, ...result }) => result);
+}

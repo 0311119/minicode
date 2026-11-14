@@ -27,7 +27,7 @@ import { GeneralTab } from "./GeneralTab";
 import { FeatureFlagsTab } from "./FeatureFlagsTab";
 import { PluginsTab, PluginSettingsToolbar } from "./PluginsTab";
 import { formatSettingsLoadError } from "./settingsLoad";
-import { SETTINGS_OPTIONS } from "./settingsSearch";
+import { SETTINGS_OPTIONS, rankSettingsSearchResults, settingsPanelTab } from "./settingsSearch";
 import { formatShortcut, isCodeShortcut, SHORTCUT_DEFINITIONS } from "../lib/keyboard-shortcuts";
 import { ImportSettingsTab } from "./ImportSettingsTab";
 import { createPetChat } from "../pets/createPetChat";
@@ -271,36 +271,33 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
       setActiveTab("connectors");
     }
   }, [activeTab, pluginCount, settingsOpen, setActiveTab, skillCount, marketplaceCount, pluginsEnabled]);
-  const navigationTab = integrationOpen ? "plugins" : activeTab === "features" ? "config" : activeTab;
+  const navigationTab = settingsPanelTab(activeTab);
   const activeTabMeta = tabs.find((tab) => tab.id === navigationTab)!;
   const documentationHref = activeTab === "config" ? "https://developers.openai.com/codex/config-basic"
     : activeTab === "hooks" ? "https://developers.openai.com/codex/hooks" : null;
   const normalizedSettingsQuery = settingsQuery.trim().toLowerCase();
   const navigationTabs = tabs.filter(tab => !["skills", "connectors", "marketplace", "provider", "features", "scheduler"].includes(tab.id)
     && (tab.id !== "computerUse" || computerUse.data?.navigation_visible));
-  const visibleTabs = normalizedSettingsQuery
-    ? navigationTabs.filter(tab => `${tab.label} ${tab.group} ${tab.description} ${tab.keywords}`.toLowerCase().includes(normalizedSettingsQuery))
-    : navigationTabs;
+  const visibleTabs = normalizedSettingsQuery ? [] : navigationTabs;
 
   const searchableOptions = [...SETTINGS_OPTIONS.map((option) => ({ ...option, sourceTitle: option.title, title: tr(option.title), description: tr(option.description) })),
     ...SHORTCUT_DEFINITIONS.filter(shortcut => appMode === "code" || !isCodeShortcut(shortcut.id)).map((shortcut) => ({ tab: "shortcuts" as const, sourceTitle: shortcut.label, title: tr(shortcut.label), description: tr("快捷键绑定：{binding}", { binding: formatShortcut(shortcutBindings[shortcut.id]) || tr("未绑定") }), keywords: `${shortcut.action} ${formatShortcut(shortcutBindings[shortcut.id])}` })),
   ];
-  const matchingOptions = normalizedSettingsQuery ? searchableOptions.filter((option) =>
-    (option.tab !== "computerUse" || computerUse.data?.navigation_visible)
-      && `${option.title} ${option.description} ${option.keywords}`.toLowerCase().includes(normalizedSettingsQuery)) : [];
-  const searchResultKeys = matchingOptions.map(option => JSON.stringify([option.tab, option.sourceTitle])).join("\0");
+  const matchingOptions = rankSettingsSearchResults(tabs.filter(tab => tab.id !== "computerUse" || computerUse.data?.navigation_visible)
+    .map(tab => ({ tab: tab.id, label: tab.label, terms: tab.keywords.split(/\s+/) })), searchableOptions, settingsQuery);
+  const searchResultKeys = matchingOptions.map(option => JSON.stringify([option.tab, option.label, option.target?.sourceTitle])).join("\0");
   useEffect(() => { setHighlightedSearchIndex(-1); }, [settingsQuery, searchResultKeys]);
   useEffect(() => {
     if (highlightedSearchIndex < 0) return;
     (searchResultsRef.current!.children[highlightedSearchIndex] as HTMLElement).scrollIntoView({ block: "nearest" });
   }, [highlightedSearchIndex]);
   const selectSearchOption = (option: typeof matchingOptions[number]) => {
-    if (option.tab === "provider" && option.sourceTitle === "听写模型" && runtime()?.remoteHost) {
+    if (option.tab === "provider" && option.target?.sourceTitle === "听写模型" && runtime()?.remoteHost) {
       void openDictationProviderSettings().catch(error => pushToast(error instanceof Error ? error.message : String(error), "error"));
       return;
     }
     setActiveTab(option.tab);
-    setSearchTarget({ tab: option.tab, title: option.title, sourceTitle: option.sourceTitle });
+    setSearchTarget(option.target ? { tab: option.tab, ...option.target } : null);
   };
   const clearSettingsSearch = () => {
     setSettingsQuery("");
@@ -380,10 +377,17 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
           next?.focus(); next?.click();
         }}>
           {matchingOptions.length > 0 && <div ref={searchResultsRef} id={searchResultsId} className="settings-search-results" aria-label={tr("设置选项结果")}>
-            {matchingOptions.map((option, index) => <button key={`${option.tab}:${option.title}`} type="button"
-              id={`${searchResultsId}-${index}`} aria-current={highlightedSearchIndex === index ? "page" : undefined}
-              className="settings-search-result" onClick={() => selectSearchOption(option)}>
-              <strong>{tabs.find((tab) => tab.id === option.tab)?.label} / {option.title}</strong><span>{option.description}</span>
+            {matchingOptions.map((option, index) => <button key={option.panelTab} type="button"
+              id={`${searchResultsId}-${index}`} aria-current={navigationTab === option.panelTab ? "page" : undefined}
+              aria-label={option.label === option.panelLabel ? option.label : `${option.label}, ${option.panelLabel}`}
+              data-highlighted={highlightedSearchIndex === index || undefined}
+              className={`settings-center-tab settings-search-result${option.label !== option.panelLabel ? " settings-search-result-detailed" : ""}`}
+              onClick={() => selectSearchOption(option)}>
+              <span className="settings-center-tab-icon" aria-hidden="true">{tabs.find(tab => tab.id === option.panelTab)!.icon}</span>
+              <span className="settings-search-result-copy">
+                <span className="settings-center-tab-label">{option.label}</span>
+                {option.label !== option.panelLabel && <span className="settings-search-result-panel">{option.panelLabel}</span>}
+              </span>
             </button>)}
           </div>}
           {[tr("个人"), tr("集成"), tr("编码")].map((group) => {

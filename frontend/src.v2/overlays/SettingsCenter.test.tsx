@@ -271,7 +271,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     expect(screen.queryByText("控制")).toBeNull();
     expect(useAppStore.getState().draft).toBe("Keep this draft");
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "始终允许" } });
-    expect(screen.getByRole("button", { name: /电脑操控 \/ 始终允许的应用/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^始终允许.*电脑操控$/ })).toBeTruthy();
   });
 
   it("hides unsupported provider management from navigation and search and redirects a hidden direct route", async () => {
@@ -284,7 +284,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     await waitFor(() => expect(useAppStore.getState().settingsTab).toBe("general"));
     expect(screen.queryByRole("button", { name: "电脑操控" })).toBeNull();
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "始终允许" } });
-    expect(screen.queryByRole("button", { name: /电脑操控 \/ 始终允许的应用/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^始终允许.*电脑操控$/ })).toBeNull();
     expect(screen.queryByRole("heading", { name: "始终允许的应用" })).toBeNull();
   });
 
@@ -553,7 +553,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     expect(fetchMock.mock.calls.some(([input, init]) => new URL(String(input)).pathname === "/api/settings/import" && init?.method === "POST")).toBe(false);
     fireEvent.click(within(navigation).getByRole("button", { name: "常规", exact: true }));
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "自动同步" } });
-    fireEvent.click(within(navigation).getByRole("button", { name: /^导入 \/ 自动同步/ }));
+    fireEvent.click(within(navigation).getByRole("button", { name: "自动同步, 导入" }));
     expect(useAppStore.getState().settingsTab).toBe("import");
     expect(document.querySelector('[data-settings-tab="import"]')).toBe(importPage);
     fireEvent.click(await screen.findByRole("button", { name: "从 Claude Code 导入" }));
@@ -672,9 +672,11 @@ describe("SettingsCenter reasoning effort visibility", () => {
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "下载" } });
 
     expect(screen.getByRole("heading", { name: "常规", level: 2 })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /浏览器 \/ 浏览数据/ }));
+    fireEvent.click(screen.getByRole("button", { name: "下载, 浏览器" }));
 
     expect(screen.getByRole("heading", { name: "浏览器", level: 2 })).toBeTruthy();
+    expect(document.querySelectorAll("[data-settings-panel]")).toHaveLength(0);
+    fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "" } });
     expect(screen.getByRole("button", { name: "浏览器" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "模型" })).toBeNull();
   });
@@ -786,9 +788,37 @@ describe("SettingsCenter reasoning effort visibility", () => {
   it("finds reduced motion by an animation synonym and focuses the real option", async () => {
     render(<SettingsCenter />);
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "减少动画" } });
-    fireEvent.click(screen.getByRole("button", { name: /外观 \/ 减少动态效果/ }));
+    fireEvent.click(screen.getByRole("button", { name: "减少动画, 外观" }));
     expect(screen.getByRole("heading", { name: "外观", level: 2 })).toBeTruthy();
     await waitFor(() => expect(document.activeElement).toBe(within(screen.getByRole("radiogroup", { name: "减少动态效果" })).getByRole("radio", { name: "系统" })));
+  });
+
+  it("replaces categories with one native destination per page and restores them after clearing", async () => {
+    useAppStore.setState({ draft: "Keep this unsent settings draft" });
+    render(<SettingsCenter />);
+    const search = screen.getByRole("searchbox", { name: "搜索设置" });
+    const navigation = screen.getByRole("navigation", { name: "设置分类" });
+    fireEvent.change(search, { target: { value: "外观" } });
+    expect(within(navigation).getAllByRole("button")).toHaveLength(1);
+    const page = within(navigation).getByRole("button", { name: "外观", exact: true });
+    expect(page.querySelector(".settings-center-tab-icon")).toBeTruthy();
+    expect(page.querySelector(".settings-search-result-panel")).toBeNull();
+    expect(document.querySelectorAll("[data-settings-panel]")).toHaveLength(0);
+    fireEvent.change(search, { target: { value: "字号" } });
+    const destination = within(navigation).getByRole("button", { name: "字号, 外观", exact: true });
+    expect(within(navigation).getAllByRole("button")).toHaveLength(1);
+    expect(destination.querySelector(".settings-search-result-panel")?.textContent).toBe("外观");
+    expect(within(navigation).queryByText("调整应用界面的基础字号")).toBeNull();
+    fireEvent.click(destination);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("spinbutton", { name: "界面字号" })));
+    expect(search).toHaveProperty("value", "字号");
+    expect(useAppStore.getState().draft).toBe("Keep this unsent settings draft");
+    fireEvent.click(screen.getByRole("button", { name: "清除搜索" }));
+    expect(document.querySelectorAll(".settings-search-result")).toHaveLength(0);
+    expect(within(navigation).getByRole("button", { name: "常规", exact: true })).toBeTruthy();
+    expect(within(navigation).getByRole("button", { name: "外观", exact: true })).toBeTruthy();
+    fireEvent.change(search, { target: { value: "   " } });
+    expect(document.querySelectorAll("[data-settings-panel]").length).toBeGreaterThan(1);
   });
 
   it.each(["altKey", "ctrlKey", "metaKey", "shiftKey"] as const)("does not select a settings search result with %s + Enter", modifier => {
@@ -813,7 +843,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     const view = render(<SettingsCenter />);
     const search = screen.getByRole("searchbox", { name: "搜索设置" }) as HTMLInputElement;
     search.focus();
-    fireEvent.change(search, { target: { value: "字体" } });
+    fireEvent.change(search, { target: { value: "终端" } });
     const results = Array.from(document.querySelectorAll<HTMLButtonElement>(".settings-search-result"));
     expect(results.length).toBeGreaterThan(1);
     fireEvent.keyDown(search, { key: "Enter" });
@@ -860,13 +890,13 @@ describe("SettingsCenter reasoning effort visibility", () => {
   it("searches the actual advanced typography and pointer controls without stale size entries", async () => {
     render(<SettingsCenter />);
     const search = screen.getByRole("searchbox", { name: "搜索设置" });
-    fireEvent.change(search, { target: { value: "字号" } });
-    expect(screen.queryByRole("button", { name: /外观 \/ 正文字号/ })).toBeNull();
-    expect(screen.queryByRole("button", { name: /外观 \/ 编辑器字号/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /外观 \/ 代码字号/ }));
+    fireEvent.change(search, { target: { value: "代码字号" } });
+    expect(screen.queryByRole("button", { name: /正文字号.*外观/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /编辑器字号.*外观/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "代码字号, 外观" }));
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("spinbutton", { name: "代码字号" })));
     fireEvent.change(search, { target: { value: "pointer" } });
-    fireEvent.click(screen.getByRole("button", { name: /外观 \/ 使用手形指针/ }));
+    fireEvent.click(screen.getByRole("button", { name: "pointer, 外观" }));
     const pointer = screen.getByRole("switch", { name: "使用手形指针" });
     await waitFor(() => expect(document.activeElement).toBe(pointer));
     fireEvent.click(pointer);
