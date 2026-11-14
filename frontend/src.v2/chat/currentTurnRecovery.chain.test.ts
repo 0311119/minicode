@@ -8,6 +8,7 @@ import { useAppStore } from "../stores";
 import { handleRuntimeEvent } from "./runtimeEvents";
 import { handleSessionEvent } from "./sessionEvents";
 import { handleChatStreamEvent } from "./chatStreamEvents";
+import { captureSteerTurnId } from "../lib/steer-command";
 
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: vi.fn() }));
 vi.mock("../protocol/ws-outbox", () => ({
@@ -207,5 +208,64 @@ describe("real current turn recovery after a previous in-flight checkpoint", () 
     handleRuntimeEvent(event({ type: "task.update", session: { active_stream_conversation_ids: [owner] } }), owner);
     expect(messages().find(message => message.id === "current-assistant")?.isStreaming).toBe(true);
     expect(messages().find(message => message.id === "queued-assistant")?.isStreaming).not.toBe(true);
+  });
+
+  it.each(["active", "cached", "side"] as const)("keeps the same live turn through queue snapshot and resume after a rejected local input (%s)", (surface) => {
+    const id = `rejected-input-${surface}`;
+    const live: ChatMessage = { id, role: "assistant", content: "", artifacts: [], timestamp: 2,
+      isStreaming: true, isThinkingStreaming: true, turnId: id + "-turn" };
+    const rejected: ChatMessage = { ...user("rejected-local-user"), deliveryStatus: "failed",
+      content: "Keep this rejected input\n保留原附件", attachmentRefs: [
+        { id: "rejected-file", name: "notes.txt", kind: "document", artifactId: "rejected-upload" },
+      ] };
+    const history = [user("review-user"), live, rejected];
+    const reader = surface === "active" ? owner : "reader-b";
+    if (surface === "side") useAppStore.getState().ensureSideChat(owner);
+    useAppStore.setState({ conversationId: reader, messages: reader === owner ? history : [user("reader-user")],
+      conversationMessages: surface === "side" ? {} : { [owner]: history },
+      sideChats: surface === "side" ? { [owner]: { ...useAppStore.getState().sideChats[owner], messages: history, isStreaming: true } } : {},
+      isStreaming: reader === owner, conversationStreaming: { [owner]: true } });
+    const ownedMessages = () => useAppStore.getState().getVisibleMessages(owner);
+
+    handleRuntimeEvent(event({ type: "task.update", partial: true, conversation_id: reader, session: {
+      active_conversation_id: reader, active_stream_conversation_ids: [owner],
+      queued_user_messages: [{ conversation_id: owner, message_id: "queued-answer", user_message_id: "queued-user",
+        content: "real queue input", display_content: "real queue input", position: 1, paused: false,
+        attachments: [{ id: "queued-file", kind: "document", file_name: "queued.txt", artifact_id: "queued-upload" }] },
+      ],
+    } }), reader);
+    expect(ownedMessages().find(message => message.id === id)).toMatchObject({
+      turnId: id + "-turn", isStreaming: true, isThinkingStreaming: true,
+    });
+    expect(captureSteerTurnId(useAppStore.getState(), owner)).toBe(id + "-turn");
+    expect(ownedMessages().find(message => message.id === rejected.id)).toEqual(rejected);
+    const queued = ownedMessages().find(message => message.id === "queued-user")!;
+    expect(queued).toMatchObject({ queueState: "queued", queuePosition: 1,
+      attachmentRefs: [expect.objectContaining({ artifactId: "queued-upload", name: "queued.txt" })] });
+    expect(ownedMessages().find(message => message.id === "queued-answer")?.isStreaming).toBe(false);
+
+    chat({ type: "stream_resume", message_id: id, turn_id: id + "-turn", event_seq: 101,
+      stream_status: "running", content_blocks: [], tool_states: [], tool_calls_pending: [] });
+    expect(ownedMessages().find(message => message.id === id)).toMatchObject({ turnId: id + "-turn", isStreaming: true });
+    expect(captureSteerTurnId(useAppStore.getState(), owner)).toBe(id + "-turn");
+    expect(useAppStore.getState().inspectorEntries.some(entry => entry.payload?.reason === "newer_user_turn_exists")).toBe(false);
+    expect(ownedMessages().find(message => message.id === rejected.id)).toEqual(rejected);
+    expect(ownedMessages().find(message => message.id === "queued-user")).toEqual(queued);
+    expect(useAppStore.getState()).toMatchObject({ conversationId: reader, draft: "original unsent input", workingDirectory: "C:/a" });
+  });
+
+  it.each([undefined, "sending", "sent"] as const)("keeps the newer user turn boundary for delivery status %s", (deliveryStatus) => {
+    const id = `older-before-${deliveryStatus ?? "raw"}`;
+    useAppStore.setState({ messages: [user("original-user"),
+      { id, role: "assistant", content: "", artifacts: [], timestamp: 2, isStreaming: true, turnId: id + "-turn" },
+      { ...user("newer-user"), deliveryStatus }], isStreaming: true, conversationStreaming: { [owner]: true } });
+
+    handleRuntimeEvent(event({ type: "task.update", partial: true,
+      session: { active_conversation_id: owner, active_stream_conversation_ids: [owner] } }), owner);
+    expect(messages().find(message => message.id === id)?.isStreaming).toBe(false);
+    chat({ type: "stream_resume", message_id: id, turn_id: id + "-turn", event_seq: 102,
+      stream_status: "running", content_blocks: [], tool_calls_pending: [] });
+    expect(messages().find(message => message.id === id)?.isStreaming).toBe(false);
+    expect(useAppStore.getState().inspectorEntries.at(-1)?.payload).toMatchObject({ ignored: true, reason: "newer_user_turn_exists" });
   });
 });

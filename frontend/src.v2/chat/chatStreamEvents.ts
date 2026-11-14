@@ -36,6 +36,7 @@ import { eventMessageId, stableTextHash } from "../lib/identity";
 import { adoptGeneratedConversation } from "./conversationAdoption";
 import { notifyCompletedTurn } from "./completionNotifications";
 import { pendingPromptMatchesOwner } from "../lib/pending-prompts";
+import { isUserTurnBoundary } from "../lib/user-turn-boundary";
 
 interface ChatStreamHandlers {
   textStreamBuffer: StreamBuffer;
@@ -467,7 +468,7 @@ const streamResumeRejectionReason = (
   const targetIndex = messages.findIndex((message) => message.role === "assistant" && message.id === targetMessageId);
   let latestUserIndex = -1;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index].role === "user" && !messages[index].queueState && !messages[index].steeredIntoMessageId) {
+    if (isUserTurnBoundary(messages[index])) {
       latestUserIndex = index;
       break;
     }

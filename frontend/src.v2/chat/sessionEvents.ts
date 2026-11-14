@@ -73,6 +73,7 @@ import { providerTracePayloadFromDone } from "./providerTrace";
 import { incomingConversationMetaIsStale, isVisibleConversationMeta, normalizedConversationRevision } from "./activeConversation";
 import { modelSelectionPatch, runtimeModelSelectionPatch } from "../lib/model-selection";
 import { releaseConversationReadingState } from "./transcriptReadingState";
+import { isUserTurnBoundary } from "../lib/user-turn-boundary";
 
 type ConversationSummary = ConversationSummaryPayload;
 type ConversationPayload = ConversationRecordPayload;
@@ -904,7 +905,7 @@ export const applyActiveStreamSnapshot = (session: RuntimeSessionSnapshot) => {
     const targets = steerTargets.get(conversationId);
     let latestUserIndex = -1;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
-      if (messages[index].role === "user" && !messages[index].queueState && !messages[index].steeredIntoMessageId) {
+      if (isUserTurnBoundary(messages[index])) {
         latestUserIndex = index;
         break;
       }

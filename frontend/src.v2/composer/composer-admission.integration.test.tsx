@@ -1016,6 +1016,81 @@ describe("actual composer durable admission boundary", () => {
     expect(useAppStore.getState().isStreaming).toBe(false);
   });
 
+  it("keeps the original review through direct rejection, queue snapshot, queued steer rejection and same-turn resume", async () => {
+    const originalMessageId = "original-review-answer";
+    const originalTurnId = "original-review-turn";
+    const { file, attachment } = fileDraft();
+    const directText = "Rejected review direction\n保留输入和原附件";
+    const queueCommands: ClientCommand[] = [];
+    registerWebSocketSender(command => {
+      if (command.type === "user_message") wire.commands.push(command);
+      if (command.type === "user_message.queue.steer" || command.type === "user_message.queue.start") queueCommands.push(command);
+      return true;
+    });
+    useAppStore.setState({ messages: [{ id: "original-review-user", role: "user", content: "Review my change", artifacts: [], timestamp: 1 }],
+      draft: directText, attachments: [attachment], followUpBehavior: "steer" });
+    act(() => handleRuntimeEvent({ type: "agent.run.started", role: "main", conversation_id: "main",
+      message_id: originalMessageId, turn_id: originalTurnId, run_id: originalTurnId } as ServerEvent));
+    render(<Composer />); submit();
+    await waitFor(() => expect(wire.commands).toHaveLength(1));
+    const direct = wire.commands[0];
+    expect(direct).toMatchObject({ streaming_behavior: "steer", expected_turn_id: originalTurnId });
+    act(() => acknowledgeClientCommand({ type: "client.command.ack", client_command_id: direct.client_command_id,
+      command_type: "user_message" } as ServerEvent));
+    await act(async () => handleCommandResultEvent(receipt(direct, { admitted: false, queued: false,
+      reason: "active_turn_not_steerable", turn_kind: "review", active_turn_id: originalTurnId, expected_turn_id: originalTurnId }, "error")));
+    await waitFor(() => expect(useAppStore.getState().draft).toBe(directText));
+    expect(useAppStore.getState().attachments[0].localFile).toBe(file);
+    expect(useAppStore.getState().messages.find(message => message.id === direct.user_message_id)).toMatchObject({ deliveryStatus: "failed", queueState: undefined });
+
+    act(() => useAppStore.setState({ draft: "Queue this exact follow-up\n原附件留在队列", followUpBehavior: "queue" }));
+    submit(); await waitFor(() => expect(wire.commands).toHaveLength(2));
+    const queued = wire.commands[1];
+    act(() => {
+      applyUserMessageQueueUpdate(queueFact(queued, "queued"));
+      handleCommandResultEvent(receipt(queued, { admitted: false, queued: true }));
+      // This is the production seq43/44/45 order observed after queue admission.
+      handleRuntimeEvent({ type: "task.update", partial: true, conversation_id: "main", session: {
+        active_conversation_id: "main", active_stream_conversation_ids: ["main"], active_task_id: "original-review-task",
+        queued_user_messages: [{ conversation_id: "main", message_id: queued.assistant_message_id,
+          user_message_id: queued.user_message_id, content: queued.content, display_content: queued.display_content,
+          attachments: queued.attachments, context_refs: queued.context_refs, quoted_message: queued.quoted_message,
+          position: 1, paused: false }],
+      } } as ServerEvent);
+    });
+    await waitFor(() => expect(useAppStore.getState().draft).toBe(""));
+    const queuedBefore = useAppStore.getState().messages.filter(message => message.queueState === "queued");
+    const queueBytes = JSON.stringify(queuedBefore);
+    expect(queuedBefore.find(message => message.role === "user")).toMatchObject({ content: queued.display_content,
+      attachmentRefs: [expect.objectContaining({ artifactId: "artifact-original", name: file.name })] });
+    expect(useAppStore.getState().messages.find(message => message.id === originalMessageId)).toMatchObject({ isStreaming: true, turnId: originalTurnId });
+    fireEvent.click(screen.getByRole("button", { name: "引导", exact: true }));
+    expect(queueCommands).toEqual([expect.objectContaining({ type: "user_message.queue.steer", conversation_id: "main",
+      message_id: queued.assistant_message_id, user_message_id: queued.user_message_id, expected_turn_id: originalTurnId })]);
+    act(() => handleCommandResultEvent({ type: "command.result", command: "user_message.queue.steer", level: "error",
+      conversation_id: "main", message: "The review turn is not steerable.", data: { reason: "active_turn_not_steerable",
+        admitted: false, queued: false, turn_kind: "review", active_turn_id: originalTurnId, expected_turn_id: originalTurnId } }));
+    expect(JSON.stringify(useAppStore.getState().messages.filter(message => message.queueState === "queued"))).toBe(queueBytes);
+    expect(useAppStore.getState().messages.find(message => message.id === originalMessageId)).toMatchObject({ isStreaming: true, turnId: originalTurnId });
+
+    act(() => stream({ type: "stream_resume", conversation_id: "main", message_id: originalMessageId, turn_id: originalTurnId,
+      event_seq: 104, stream_status: "running", content_blocks: [], tool_calls_pending: [] } as ServerEvent));
+    expect(useAppStore.getState().messages.find(message => message.id === originalMessageId)).toMatchObject({ isStreaming: true, turnId: originalTurnId });
+    expect(JSON.stringify(useAppStore.getState().messages.filter(message => message.queueState === "queued"))).toBe(queueBytes);
+    act(() => {
+      applyUserMessageQueueUpdate(queueFact(queued, "cancelled"));
+      const scope = { conversation_id: "main", message_id: originalMessageId, turn_id: originalTurnId };
+      stream({ type: "item.started", ...scope, item: { id: "review-result", type: "agent_message", text: "", status: "in_progress" } } as ServerEvent);
+      stream({ type: "agent_message.delta", ...scope, item_id: "review-result", delta: "Original review completed." } as ServerEvent);
+      stream({ type: "item.completed", ...scope, item: { id: "review-result", type: "agent_message", text: "Original review completed.", source: "model_final", status: "completed" } } as ServerEvent);
+      handleRuntimeEvent({ type: "agent.run.completed", role: "main", ...scope, run_id: originalTurnId, status: "completed" } as ServerEvent);
+      stream({ type: "done", ...scope, status: "completed" } as ServerEvent);
+    });
+    expect(useAppStore.getState().messages.find(message => message.id === originalMessageId)).toMatchObject({
+      content: "Original review completed.", turnId: originalTurnId, isStreaming: false, terminalStatus: "completed" });
+    expect(useAppStore.getState().isStreaming).toBe(false);
+  });
+
   it("keeps user-cancelled input without an error toast or fabricated failed turn", async () => {
     useAppStore.setState({ draft: "cancelled before first step" });
     render(<Composer />); submit(); await waitFor(() => expect(wire.commands).toHaveLength(1));
