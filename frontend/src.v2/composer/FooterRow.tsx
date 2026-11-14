@@ -5,7 +5,7 @@ import type { SendButtonState } from "../lib/send-state";
 import { useAppStore } from "../stores";
 import { RealtimeComposerActions } from "./RealtimeComposerActions";
 import { sendClientCommand } from "../protocol/ws-outbox";
-import { uploadComposerFiles, uploadComposerRemoteFiles } from "./uploads";
+import { addPickedComposerAttachments, uploadComposerFiles, uploadComposerRemoteFiles } from "./uploads";
 import type { EffortLevel, PermissionMode } from "../stores/types";
 import { formatModelLabel } from "../lib/model-label";
 import { UsageRing } from "../shell/UsageRing";
@@ -16,7 +16,7 @@ import { pushToast } from "../overlays/ToastContainer";
 import { Button } from "../components/Button";
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { PromptSourceIcon } from "../lib/prompt-source-icons";
-import { isDesktop, openExternal } from "../desktop/runtime";
+import { desktop, isDesktop, openExternal } from "../desktop/runtime";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { Target } from "../lib/icons";
@@ -107,11 +107,11 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
       || state.pendingConversationSwitchId !== previous.pendingConversationSwitchId
       || state.pendingConversationCreateId !== previous.pendingConversationCreateId) {
       filePickerActive.current = false;
-      remotePickerController.current?.abort();
+      pickerController.current?.abort();
     }
   }), []);
-  const remotePickerController = useRef<AbortController | null>(null);
-  useEffect(() => () => { filePickerActive.current = false; remotePickerController.current?.abort(); }, []);
+  const pickerController = useRef<AbortController | null>(null);
+  useEffect(() => () => { filePickerActive.current = false; pickerController.current?.abort(); }, []);
   const remoteHost = window.__MINICODE_RUNTIME__?.remoteHost;
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionOpen, setPermissionOpen] = useState(false);
@@ -243,19 +243,32 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     if (accepted) uploadComposerFiles(selected);
   };
 
-  const openFilePicker = (event?: React.MouseEvent | React.KeyboardEvent) => {
+  const openFilePicker = async (event?: React.MouseEvent | React.KeyboardEvent) => {
     event?.preventDefault();
     event?.stopPropagation();
-    remotePickerController.current?.abort();
-    remotePickerController.current = null;
+    pickerController.current?.abort();
+    pickerController.current = null;
     filePickerActive.current = true;
-    fileRef.current?.click();
+    if (!isDesktop()) {
+      fileRef.current?.click();
+      return;
+    }
+    const controller = new AbortController();
+    pickerController.current = controller;
+    try {
+      const picked = await desktop()!.attachments.pickFiles(tr("文件和文件夹"));
+      if (!controller.signal.aborted && filePickerActive.current && picked.length) addPickedComposerAttachments(picked);
+    } catch (error) {
+      if (!controller.signal.aborted) pushToast(error instanceof Error ? error.message : String(error), "error");
+    } finally {
+      if (pickerController.current === controller) { pickerController.current = null; filePickerActive.current = false; }
+    }
   };
 
   const openRemoteFilePicker = async () => {
-    remotePickerController.current?.abort();
+    pickerController.current?.abort();
     const controller = new AbortController();
-    remotePickerController.current = controller;
+    pickerController.current = controller;
     filePickerActive.current = true;
     try {
       const [{ showRemoteFilePicker }, { remoteDirectoryEntries }] = await Promise.all([
@@ -268,7 +281,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     } catch (error) {
       if (!controller.signal.aborted) pushToast(error instanceof Error ? error.message : String(error), "error");
     } finally {
-      if (remotePickerController.current === controller) { remotePickerController.current = null; filePickerActive.current = false; }
+      if (pickerController.current === controller) { pickerController.current = null; filePickerActive.current = false; }
     }
   };
 

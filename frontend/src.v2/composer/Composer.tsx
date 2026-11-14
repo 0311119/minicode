@@ -62,9 +62,12 @@ import { composerSkillReference, type ComposerReferenceInsertion, type InlineCom
 
 let initialCatalogRequested = false;
 const CodeReviewMenu = lazy(() => import("./CodeReviewMenu").then(module => ({ default: module.CodeReviewMenu })));
-const selectedContextReferences = (state: Pick<AppStore, "richDraft" | "selectedMentions" | "selectedSkills">) => state.richDraft
-  ? [...inlineComposerReferences(state.richDraft), ...state.selectedMentions.filter(reference => reference.kind === "browser_annotation")]
-  : [...state.selectedMentions, ...state.selectedSkills];
+const selectedContextReferences = (state: Pick<AppStore, "richDraft" | "selectedMentions" | "selectedSkills" | "attachments">) => [
+  ...(state.richDraft
+    ? [...inlineComposerReferences(state.richDraft), ...state.selectedMentions.filter(reference => reference.kind === "browser_annotation")]
+    : [...state.selectedMentions, ...state.selectedSkills]),
+  ...state.attachments.flatMap(attachment => attachment.contextRef ? [attachment.contextRef] : []),
+];
 
 // Agent prompts and template slash commands share the context pipeline:
 // resolves the target conversation, uploads @mention/skill context attachments,
@@ -722,7 +725,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
       return;
     }
     const composerAttachments = useAppStore.getState().attachments;
-    const blockingAttachment = composerAttachments.find((a) => a.status !== "ready" || !a.attachment);
+    const blockingAttachment = composerAttachments.find((a) => a.status !== "ready" || (!a.attachment && !a.contextRef));
     if (blockingAttachment) {
       const message = blockingAttachment.status === "uploading"
         ? tr("“{name}”仍在上传，请等待完成后发送。", { name: blockingAttachment.name })

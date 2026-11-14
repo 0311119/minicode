@@ -19,6 +19,7 @@ import { QueuedMessageList } from "./QueuedMessageList";
 import { collectComposerDrafts, emptyComposerDraft, flushComposerDrafts, loadComposerDrafts, persistComposerDrafts } from "../stores/composer-drafts";
 import { clearDiffCommentScope, getDiffCommentScope, readDiffCommentState, setDiffComments } from "../lib/diff-comment-storage";
 import { completeRetainedInputEdit, retainFailedComposerInput, restoreRetainedComposerInput } from "./retainedComposerInputs";
+import { buildContextNativeAttachments, buildContextPayload } from "./contextPayload";
 
 const wire = vi.hoisted(() => ({ commands: [] as ClientCommand[], toast: vi.fn() }));
 vi.hoisted(() => Object.defineProperty(window, "matchMedia", { configurable: true,
@@ -101,6 +102,24 @@ afterEach(async () => {
   await flushComposerDrafts();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it("keeps a recalled queued directory as path context without preparing directory media", async () => {
+  const folder = { kind: "folder" as const, name: "assets", path: `${root}/assets/`, workspaceRoot: root };
+  const message = { ...first, attachmentRefs: [], contextRefs: [folder] };
+  queue[0] = message;
+  useAppStore.setState(state => ({ messages: state.messages.map(item => item.id === first.id ? message : item), draft: "newer draft" }));
+  await beginQueuedMessageEdit(owner, message);
+  const refs = useAppStore.getState().selectedMentions;
+  expect(refs).toEqual([folder]);
+  expect(await buildContextPayload(refs)).toBe(`Directory reference: ${folder.path}`);
+  const fetch = vi.spyOn(globalThis, "fetch");
+  expect(await buildContextNativeAttachments(refs, "queue-session", owner, root))
+    .toEqual({ attachments: [], attachmentRefs: [], notes: "", conversationId: owner });
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await cancelQueuedMessageEdit()).toBe(true);
+  expect(useAppStore.getState().draft).toBe("newer draft");
+  expect(queue[0].contextRefs).toEqual([folder]);
 });
 
 it("moves a queued input into the original composer and Escape restores its position and the complete prior draft", async () => {

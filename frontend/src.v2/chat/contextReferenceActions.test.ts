@@ -6,13 +6,37 @@ import { buildContextPayload } from "../composer/contextPayload";
 import { contextReferenceLabel, openContextReference } from "./contextReferenceActions";
 import type { FileContextRef } from "../stores/types";
 
-vi.mock("../desktop/runtime", () => ({ desktop: () => undefined, isDesktop: () => false }));
-vi.mock("../overlays/ToastContainer", () => ({ pushToast: vi.fn() }));
+const folderActions = vi.hoisted(() => ({ reveal: vi.fn(async (_path: string) => true), toast: vi.fn() }));
+
+vi.mock("../desktop/runtime", () => ({ desktop: () => undefined, isDesktop: () => false, revealPath: folderActions.reveal }));
+vi.mock("../overlays/ToastContainer", () => ({ pushToast: folderActions.toast }));
 
 const range = { startLineNumber: 40, startColumn: 3, endLineNumber: 56, endColumn: 1 };
 const reference: FileContextRef = { kind: "file", name: "same.ts", path: "src/same.ts", range, text: "selected body", workspaceRoot: "/repo" };
 
-beforeEach(() => useAppStore.setState({ workingDirectory: "/repo", editorOpenRequests: [], activeEditorOpenRequestId: null, sideChats: {}, sideChatOpen: false }));
+beforeEach(() => {
+  folderActions.reveal.mockReset().mockResolvedValue(true); folderActions.toast.mockClear();
+  useAppStore.setState({ workingDirectory: "/repo", editorOpenRequests: [], activeEditorOpenRequestId: null, sideChats: {}, sideChatOpen: false });
+});
+
+describe("folder context navigation", () => {
+  const folder: FileContextRef = { kind: "folder", name: "assets", path: "/outside/assets/", workspaceRoot: "/previous-workspace" };
+  it("reveals external directory context independently of the active editor workspace", async () => {
+    openContextReference(folder);
+    expect(folderActions.reveal).toHaveBeenCalledExactlyOnceWith(folder.path);
+    await vi.waitFor(() => expect(folderActions.toast).not.toHaveBeenCalled());
+    expect(useAppStore.getState().editorOpenRequests).toEqual([]);
+  });
+  it("reports a false native reveal result", async () => {
+    folderActions.reveal.mockResolvedValue(false); openContextReference(folder);
+    await vi.waitFor(() => expect(folderActions.toast).toHaveBeenCalledWith("无法在文件管理器中显示 assets。", "error"));
+    expect(useAppStore.getState().editorOpenRequests).toEqual([]);
+  });
+  it("preserves a rejected native reveal reason", async () => {
+    folderActions.reveal.mockRejectedValue(new Error("NATIVE_REVEAL_REJECTED")); openContextReference(folder);
+    await vi.waitFor(() => expect(folderActions.toast).toHaveBeenCalledWith("NATIVE_REVEAL_REJECTED", "error"));
+  });
+});
 
 describe("code context round trip", () => {
   it("preserves the complete selection through payload, transcript hydration and source navigation", async () => {

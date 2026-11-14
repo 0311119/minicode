@@ -628,6 +628,29 @@ function registerIpcHandlers() {
     throw new Error("Remote attachments require a connected remote host");
   }));
 
+  ipcMain.handle("minicode:attachments:pickFiles", withMainSender("minicode:attachments:pickFiles", async (event, pickerTitle) => {
+    const properties = ["openFile"];
+    if (process.platform === "darwin") properties.push("openDirectory");
+    properties.push("multiSelections");
+    const result = await dialog.showOpenDialog(getWin(event), { title: pickerTitle, properties });
+    if (result.canceled || result.filePaths.length === 0) return [];
+    const picked = (await Promise.all(result.filePaths.map(async selected => {
+      const resolved = path.resolve(selected);
+      let stat;
+      try {
+        stat = await fs.promises.stat(resolved);
+      } catch (error) {
+        if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+        throw error;
+      }
+      const name = path.basename(resolved);
+      if (stat.isDirectory()) return { kind: "folder", name, path: `${resolved}${path.sep}` };
+      return { kind: "file", name, path: resolved, bytes: await fs.promises.readFile(resolved), lastModified: stat.mtimeMs };
+    }))).filter(item => item !== null);
+    if (picked.length === 0) throw new Error("No selected paths exist");
+    return picked;
+  }));
+
   ipcMain.handle("minicode:workspace:trust", withMainSender("minicode:workspace:trust", (_event, targetPath) => {
     if (typeof targetPath !== "string" || !targetPath.trim()) {
       return "";
@@ -676,9 +699,6 @@ function registerIpcHandlers() {
     }
     try {
       const resolved = path.resolve(target.trim());
-      if (!isReadablePath(resolved)) {
-        throw new Error("Path is outside trusted or approved user-output locations.");
-      }
       shell.showItemInFolder(resolved);
       return true;
     } catch (error) {

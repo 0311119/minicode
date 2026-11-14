@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { AttachmentStrip } from "./AttachmentStrip";
+import * as desktopRuntime from "../desktop/runtime";
 
 const uploadMocks = vi.hoisted(() => ({
   cancelComposerUpload: vi.fn(),
@@ -48,6 +49,22 @@ describe("AttachmentStrip", () => {
     cleanup();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("reveals a picked folder through the shared file-manager navigation action", () => {
+    const revealPath = vi.fn(async () => true);
+    vi.spyOn(desktopRuntime, "desktop").mockReturnValue({ revealPath } as never);
+    vi.spyOn(desktopRuntime, "revealPath").mockImplementation(revealPath);
+    useAppStore.setState({ attachments: [{ id: "folder", name: "assets", type: "inode/directory", size: 0, status: "ready",
+      contextRef: { kind: "folder", name: "assets", path: "/outside/assets/" } }] });
+    render(<AttachmentStrip />);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByText("文件夹")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "assets", exact: true }));
+    expect(revealPath).toHaveBeenCalledExactlyOnceWith("/outside/assets/");
+    fireEvent.click(screen.getByRole("button", { name: "移除 assets" }));
+    expect(useAppStore.getState().attachments).toHaveLength(0);
+    expect(revealPath).toHaveBeenCalledOnce();
   });
 
   it("releases a main composer's blob exactly once through its store removal owner", () => {

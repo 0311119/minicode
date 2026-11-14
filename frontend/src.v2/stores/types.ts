@@ -1802,6 +1802,7 @@ export interface ComposerAttachment {
   sourceCharCount?: number;
   localFile?: File;
   remoteSourcePath?: string;
+  contextRef?: FileContextRef & { kind: "folder" };
 }
 
 export interface ComposerQuote {

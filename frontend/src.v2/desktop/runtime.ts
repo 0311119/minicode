@@ -531,6 +531,7 @@ export interface MiniCodeDesktop {
   openPreferredPath(target: string, line?: number, options?: OpenPreferredPathOptions): Promise<{ openInEditor: boolean; path: string }>;
   saveFile(filename: string, bytes: Uint8Array): Promise<boolean>;
   attachments: {
+    pickFiles(pickerTitle: string): Promise<DesktopPickedAttachment[]>;
     importRemoteFile(request: { path: string; sessionId: string; conversationId: string; workspaceRoot: string }): Promise<UploadResponse>;
   };
   platformInfo: { isDesktop: boolean; platform: string; arch: string };
@@ -583,7 +584,7 @@ export interface MiniCodeDesktop {
   trustWorkspace(path: string): Promise<string | null>;
   openExternal(target: string): Promise<boolean>;
   openPath(target: string): Promise<boolean>;
-  revealPath(target: string): Promise<void>;
+  revealPath(target: string): Promise<boolean>;
   settings: { openTarget(request: ManagedSettingsTarget): Promise<ManagedSettingsOpenResult> };
   skills: {
     reveal(request: { path: string; workspaceRoot: string }): Promise<boolean>;
@@ -670,6 +671,9 @@ export interface MiniCodeDesktop {
     onEvent(callback: (payload: EmbeddedBrowserState) => void): (() => void) | void;
   };
 }
+
+export type DesktopPickedAttachment = { kind: "folder"; name: string; path: string }
+  | { kind: "file"; name: string; path: string; bytes: Uint8Array; lastModified: number };
 
 declare global {
   interface Window {

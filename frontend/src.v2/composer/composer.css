@@ -264,6 +264,60 @@
   font-size: var(--text-xs);
 }
 
+.composer-attachment-file[data-kind="folder"] {
+  width: fit-content;
+  max-width: 256px;
+  padding: 0;
+  border-radius: 8px;
+}
+
+.composer-attachment-file[data-kind="folder"] .composer-attachment-file-preview {
+  gap: 10px;
+  padding: 6px 24px 6px 6px;
+}
+
+.composer-attachment-folder-icon {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  color: var(--text-secondary);
+}
+
+.composer-attachment-folder-label {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 144px;
+  text-align: start;
+  line-height: 1.5;
+}
+
+.composer-attachment-folder-label .composer-attachment-name {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.composer-attachment-folder-label .composer-attachment-meta {
+  font-size: var(--text-xs);
+}
+
+.composer-attachment-file[data-kind="folder"] .composer-attachment-action {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-full);
+  background: light-dark(#181818, #f3f3f3);
+  color: light-dark(#fff, #0d0d0d);
+}
+
 .composer-attachment-file[data-problem] {
   max-width: 420px;
 }

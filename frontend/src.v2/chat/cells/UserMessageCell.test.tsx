@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { UserMessageCell } from "./UserMessageCell";
 import { useAppStore } from "../../stores";
+import * as desktopRuntime from "../../desktop/runtime";
 
 const { sendMock, cancelQueuedMessageMock, openAttachmentPreviewMock, openLocalFilePreviewMock, socket } = vi.hoisted(() => {
   Object.defineProperty(globalThis, "__MINICODE_RUNTIME__", { configurable: true,
@@ -72,6 +73,19 @@ afterEach(() => {
 });
 
 describe("UserMessageCell", () => {
+  it("keeps a sent directory as a clickable folder pill above the user text", () => {
+    const reveal = vi.spyOn(desktopRuntime, "revealPath").mockResolvedValue(true);
+    useAppStore.setState({ editorOpenRequests: [] });
+    const { container } = render(<UserMessageCell conversationId="folder-owner" cell={{ kind: "user_message", id: "sent-folder", createdAt: 1,
+      content: "inspect assets", contextRefs: [{ kind: "folder", name: "assets", path: "/outside/assets/", workspaceRoot: "/previous-workspace" }] }} />);
+    const pill = screen.getByRole("button", { name: "打开引用 assets", exact: true });
+    expect(pill.hasAttribute("disabled")).toBe(false); expect(pill.className).toBe("user-cell-attachment-chip");
+    expect(pill.textContent).toBe("assets"); expect(pill.querySelector('svg[data-source-icon="folder-light-16"]')).toBeTruthy();
+    expect(pill.closest(".user-cell-attachments")?.nextElementSibling).toBe(container.querySelector(".edit-bubble-wrap"));
+    expect(container.querySelector(".composer-attachment-file")).toBeNull();
+    fireEvent.click(pill); expect(reveal).toHaveBeenCalledExactlyOnceWith("/outside/assets/");
+    expect(useAppStore.getState().editorOpenRequests).toEqual([]);
+  });
   it("keeps signed thumbnail URLs stable across turn rebuilds and refreshes them for a new session", () => {
     let now = 100_000;
     vi.spyOn(Date, "now").mockImplementation(() => now);

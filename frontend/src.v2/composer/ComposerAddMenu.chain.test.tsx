@@ -11,7 +11,7 @@ import { sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { ComposerTextarea } from "./ComposerTextarea";
 import { pluginAssetResourceUrlWithToken } from "../protocol/api";
-const remote = vi.hoisted(() => ({ pick: vi.fn(), upload: vi.fn(), list: vi.fn() }));
+const remote = vi.hoisted(() => ({ pick: vi.fn(), upload: vi.fn(), list: vi.fn(), desktop: false, nativePick: vi.fn(), addPicked: vi.fn() }));
 
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => null }));
 vi.mock("../protocol/ws-outbox", () => ({
@@ -23,12 +23,19 @@ vi.mock("../protocol/ws-outbox", () => ({
   commandResultSucceeded: () => true,
 }));
 vi.mock("../overlays/DialogService", () => ({ showPrompt: vi.fn() }));
-vi.mock("../desktop/runtime", () => ({ isDesktop: () => false, desktop: () => undefined, pickDirectory: vi.fn(), remoteDirectoryEntries: remote.list }));
+vi.mock("../desktop/runtime", () => {
+  const nativeDesktop = { attachments: { pickFiles: remote.nativePick }, preferences: {
+    get: async () => null, onChanged: () => () => {},
+  } };
+  return { isDesktop: () => remote.desktop, desktop: () => remote.desktop ? nativeDesktop : undefined,
+    pickDirectory: vi.fn(), remoteDirectoryEntries: remote.list };
+});
 vi.mock("../overlays/RemoteFilePicker", () => ({ showRemoteFilePicker: remote.pick }));
-vi.mock("./uploads", () => ({ uploadComposerFiles: vi.fn(), uploadComposerRemoteFiles: remote.upload }));
+vi.mock("./uploads", () => ({ uploadComposerFiles: vi.fn(), uploadComposerRemoteFiles: remote.upload, addPickedComposerAttachments: remote.addPicked }));
 
 beforeEach(() => {
   remote.pick.mockReset(); remote.upload.mockReset(); remote.list.mockReset();
+  remote.desktop = false; remote.nativePick.mockReset(); remote.addPicked.mockReset();
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({plugins:[
     {id:"notes@personal",name:"notes",displayName:"Notes",marketplace:"personal",enabled:true},
     {id:"disabled@personal",name:"disabled",marketplace:"personal",enabled:false},
@@ -45,6 +52,69 @@ const bindRemote = () => {
   window.__MINICODE_RUNTIME__ = { remoteHost: { id: "ssh-owner", displayName: "Remote", kind: "ssh", platform: "linux", home: "/home/dev", generation: "generation-1" } };
   useAppStore.setState({ conversationId: "remote-chat", workingDirectory: "/srv/project", draft: "Keep remote draft" });
 };
+
+it("opens one native mixed picker and keeps the draft separate from picked attachments", async () => {
+  remote.desktop = true;
+  const picked = [{ kind: "file", name: "keep.bin", path: "/project/keep.bin", bytes: new Uint8Array([0, 127, 255]), lastModified: 42 },
+    { kind: "folder", name: "assets", path: "/project/assets/" }];
+  remote.nativePick.mockResolvedValue(picked);
+  const view = render(<FooterRow sendState="idle" onSend={() => {}} />);
+  const webPicker = vi.fn(); view.container.querySelector('input[type="file"]')!.addEventListener("click", webPicker);
+  fireEvent.click(screen.getByRole("button", { name: "添加文件等内容" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "文件和文件夹" }));
+  await waitFor(() => expect(remote.addPicked).toHaveBeenCalledWith(picked));
+  expect(remote.nativePick).toHaveBeenCalledOnce();
+  expect(webPicker).not.toHaveBeenCalled();
+  expect(useAppStore.getState().draft).toBe("Keep this draft");
+});
+
+it("keeps attachments and rich text intact when the native picker is cancelled", async () => {
+  remote.desktop = true; remote.nativePick.mockResolvedValue([]);
+  const attachments = [{ id: "existing", name: "existing.txt", type: "text/plain", size: 2, status: "ready" as const }];
+  const richDraft = { markdown: "**Keep this draft**", plainTextMode: false, document: { type: "doc", content: [] } };
+  useAppStore.setState({ attachments, richDraft });
+  render(<FooterRow sendState="idle" onSend={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "添加文件等内容" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "文件和文件夹" }));
+  await act(async () => {});
+  expect(remote.addPicked).not.toHaveBeenCalled();
+  expect(useAppStore.getState()).toMatchObject({ draft: "Keep this draft", attachments, richDraft });
+});
+
+it("rejects a retired native picker after A-to-B-to-A without retiring the newer one", async () => {
+  remote.desktop = true;
+  let finishOld!: (paths: unknown[]) => void, finishNew!: (paths: unknown[]) => void;
+  remote.nativePick.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finishNew = resolve; }));
+  render(<FooterRow sendState="idle" onSend={() => {}} />);
+  const pick = () => {
+    fireEvent.click(screen.getByRole("button", { name: "添加文件等内容" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "文件和文件夹" }));
+  };
+  pick();
+  act(() => { useAppStore.setState({ conversationId: "other" }); useAppStore.setState({ conversationId: "menu-owner", draft: "newer draft" }); });
+  pick();
+  await act(async () => { finishOld([{ kind: "folder", name: "stale", path: "/project/stale/" }]); });
+  expect(remote.addPicked).not.toHaveBeenCalled();
+  const newer = [{ kind: "folder", name: "newer", path: "/project/newer/" }];
+  await act(async () => { finishNew(newer); });
+  expect(remote.addPicked).toHaveBeenCalledExactlyOnceWith(newer);
+  expect(useAppStore.getState().draft).toBe("newer draft");
+});
+
+it.each(["workspace", "draft"])("discards native selection after its %s owner changes", async change => {
+  remote.desktop = true;
+  let finish!: (paths: unknown[]) => void;
+  remote.nativePick.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  render(<FooterRow sendState="idle" onSend={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "添加文件等内容" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "文件和文件夹" }));
+  act(() => useAppStore.setState(change === "workspace" ? { workingDirectory: "C:/another", draft: "owner draft" }
+    : { activeConversationDraftId: "another-draft", draft: "owner draft" }));
+  await act(async () => { finish([{ kind: "folder", name: "stale", path: "/project/stale/" }]); });
+  expect(remote.addPicked).not.toHaveBeenCalled();
+  expect(useAppStore.getState().draft).toBe("owner draft");
+});
 
 it("exposes the source remote action only in a remote window and lists files on its original host", async () => {
   render(<FooterRow sendState="idle" onSend={() => {}} />);

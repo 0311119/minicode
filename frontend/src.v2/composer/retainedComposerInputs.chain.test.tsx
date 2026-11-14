@@ -13,6 +13,7 @@ import { handleCommandResultEvent } from "../chat/commandResultEvents";
 import * as outbox from "../protocol/ws-outbox";
 import { cancelRetainedInputEdit, completeRetainedInputEdit, installRetainedInputEditRecovery, reconcileRetainedInputOutcome, retainFailedComposerInput, retainPendingComposerInput, restoreRetainedComposerInput } from "./retainedComposerInputs";
 import { applyQueuedUserMessageSnapshot } from "../chat/sessionEvents";
+import { buildContextNativeAttachments } from "./contextPayload";
 
 const root = "C:/retained-owner", owner = "retained-owner", scope = getDiffCommentScope(owner, root);
 const comment = (text: string): DiffComment => ({ type: "comment", content: [{ content_type: "text", text }], position: { path: "file.ts", side: "right", line: 3 } });
@@ -118,6 +119,52 @@ it("owns failed-image previews independently and releases each recalled copy on 
   completeRetainedInputEdit(input.message.id);
   expect(revoke.mock.calls.at(-1)).toEqual(["blob:retained-image"]);
   expect(revoke).not.toHaveBeenCalledWith("blob:newer-image");
+});
+
+it("retains each image by its uploaded identity when directory context precedes the files", () => {
+  const create = vi.fn((file: File) => `blob:retained-${file.name}`), revoke = vi.fn();
+  vi.stubGlobal("URL", class extends URL { static createObjectURL = create; static revokeObjectURL = revoke; });
+  const input = failedInput("folder-before-images"), original = input.draft.attachments[0];
+  input.draft.attachments = [
+    { id: "picked-folder", name: "assets", type: "inode/directory", size: 0, status: "ready",
+      contextRef: { kind: "folder", name: "assets", path: `${root}/assets/`, workspaceRoot: root } },
+    ...["a", "b"].map(name => ({ ...original, id: `composer-${name}`, name: `${name}.png`, type: "image/png",
+      attachment: { id: `uploaded-${name}`, artifact_id: `artifact-${name}` }, dataUrl: `blob:submitted-${name}`,
+      localFile: new File([name], `${name}.png`, { type: "image/png" }) })),
+  ];
+  input.message.attachmentRefs = [
+    ...["a", "b"].map(name => ({ id: `uploaded-${name}`, name: `${name}.png`, kind: "image" as const,
+      mediaType: "image/png", dataUrl: `blob:submitted-${name}` })),
+    { id: "mention-image", name: "mention.png", kind: "image", mediaType: "image/png", dataUrl: "blob:mention-image" },
+  ];
+  input.message.contextRefs = [input.draft.attachments[0].contextRef!];
+  retainPendingComposerInput(input);
+  const retained = useAppStore.getState().retainedComposerInputs[input.message.id];
+  expect(retained.message.attachmentRefs?.map(reference => [reference.id, reference.dataUrl])).toEqual([
+    ["uploaded-a", "blob:retained-a.png"], ["uploaded-b", "blob:retained-b.png"], ["mention-image", "blob:mention-image"],
+  ]);
+  expect(retained.message.contextRefs).toEqual(input.message.contextRefs);
+  expect(retained.draft.attachments[0]).toEqual(input.draft.attachments[0]);
+  expect(input.draft.attachments.slice(1).map(attachment => attachment.dataUrl)).toEqual(["blob:submitted-a", "blob:submitted-b"]);
+  retainFailedComposerInput(retained);
+  expect(useAppStore.getState().retainedComposerInputs[input.message.id].message.attachmentRefs?.map(reference => reference.dataUrl))
+    .toEqual(["blob:retained-a.png", "blob:retained-b.png", "blob:mention-image"]);
+});
+
+it("recalls a picked directory as path context without uploading its contents", async () => {
+  const input = failedInput("retained-folder"), folder = { kind: "folder" as const, name: "assets", path: `${root}/assets/`, workspaceRoot: root };
+  input.draft = { ...emptyComposerDraft(), attachments: [{ id: "picked-folder", name: folder.name, type: "inode/directory",
+    size: 0, status: "ready", contextRef: folder }] };
+  input.message = { ...input.message, content: "", attachmentRefs: [], contextRefs: [folder] };
+  retainFailedComposerInput(input);
+  expect(restoreRetainedComposerInput(input.message.id)).toBe(true);
+  const recalled = useAppStore.getState().attachments[0];
+  expect(recalled.contextRef).toEqual(folder);
+  expect(recalled.attachment).toBeUndefined();
+  const fetch = vi.spyOn(globalThis, "fetch");
+  expect(await buildContextNativeAttachments([recalled.contextRef!], "retained-session", owner, root))
+    .toEqual({ attachments: [], attachmentRefs: [], notes: "", conversationId: owner });
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it("switches a restored accepted image to its durable artifact before releasing the retained preview", () => {

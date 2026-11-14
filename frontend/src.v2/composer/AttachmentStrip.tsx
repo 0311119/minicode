@@ -1,5 +1,6 @@
 import { useI18n, type Translate } from "../i18n";
 import { LoaderCircle, RotateCcw, TriangleAlert, X } from "lucide-react";
+import { Folder } from "../lib/icons";
 import { fileIcon } from "../lib/file-icons";
 import { useAppStore } from "../stores";
 import type { ComposerAttachment } from "../stores/types";
@@ -7,6 +8,8 @@ import { cancelComposerUpload, retryComposerAttachment } from "./uploads";
 import { openAttachmentPreview, openLocalFilePreview } from "../chat/openAttachmentPreview";
 import { attachmentRawResourceUrlWithToken } from "../protocol/api";
 import { getWebSocket } from "../hooks/useWebSocket";
+import { desktop } from "../desktop/runtime";
+import { openContextReference } from "../chat/contextReferenceActions";
 
 const NO_ATTACHMENTS: ComposerAttachment[] = [];
 export const AttachmentStrip = ({ conversationId }: { conversationId?: string } = {}) => {
@@ -114,6 +117,22 @@ const ImageChip = ({ attachment: a, onRemove }: { attachment: ComposerAttachment
 
 const FileChip = ({ attachment: a, onRemove }: { attachment: ComposerAttachment; onRemove: () => void }) => {
   const { t: tr } = useI18n();
+  const folder = a.contextRef;
+  if (folder) return (
+    <div title={folder.path} className="composer-attachment-file" data-kind="folder">
+      <button type="button" aria-label={a.name} className="composer-attachment-file-preview" disabled={!desktop()}
+        onClick={() => openContextReference(folder)}>
+        <span className="composer-attachment-folder-icon"><Folder size={16} className="size-6" aria-hidden="true" /></span>
+        <span className="composer-attachment-folder-label">
+          <span className="composer-attachment-name">{a.name}</span>
+          <span className="composer-attachment-meta">{tr("文件夹")}</span>
+        </span>
+      </button>
+      <button type="button" aria-label={tr("移除 {name}", { name: a.name })} className="composer-attachment-action"
+        onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}
+        onClick={event => { event.preventDefault(); event.stopPropagation(); onRemove(); }}><X size={14} /></button>
+    </div>
+  );
   const problem = a.error || (a.status === "error" ? tr("上传失败") : "");
   const canPreview = Boolean(a.artifactId || a.localFile || a.dataUrl);
 

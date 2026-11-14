@@ -4,6 +4,7 @@ import { workspaceRootsEqual } from "../lib/workspace-path";
 import { pushToast } from "../overlays/ToastContainer";
 import { openWebTarget } from "./openWebTarget";
 import { returnToBrowserPage } from "./openWebInBrowser";
+import { revealPath } from "../desktop/runtime";
 
 export function contextReferenceLabel(ref: MessageContextRef): string {
   if (ref.kind === "skill") return ref.displayName || ref.name;
@@ -20,6 +21,10 @@ export function openContextReference(ref: MessageContextRef, conversationId?: st
     else openWebTarget(ref.url);
   } else if (ref.kind === "url") {
     openWebTarget(ref.path);
+  } else if (ref.kind === "folder") {
+    void revealPath(ref.path)?.then(revealed => {
+      if (!revealed) pushToast(`无法在文件管理器中显示 ${ref.name}。`, "error");
+    }).catch(error => pushToast(error instanceof Error ? error.message : String(error), "error"));
   } else if (ref.kind === "file") {
     if (ref.workspaceRoot && !workspaceRootsEqual(ref.workspaceRoot, state.workingDirectory)) {
       pushToast(`这段引用属于 ${ref.workspaceRoot}，切回该工作区后可定位原代码。`, "info", 5000);

@@ -1,5 +1,6 @@
 import { useI18n } from "../../i18n";
 import { Clock3, Copy, RotateCcw, X } from "lucide-react";
+import { Folder } from "../../lib/icons";
 import { fileIcon } from "../../lib/file-icons";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type React from "react";
@@ -161,11 +162,12 @@ export function UserMessageCell({
           {ordinaryRefs.map((ref, index) => (
             <button type="button" key={ref.kind + ":" + ref.path + ":" + index} className="user-cell-attachment-chip"
               onClick={() => openContextReference(ref, ownerConversationId)}
-              disabled={!["file", "url", "browser_annotation"].includes(ref.kind)}
+              disabled={!["file", "folder", "url", "browser_annotation"].includes(ref.kind)}
               aria-label={tr("打开引用 {v0}", { v0: contextReferenceLabel(ref) })}
               title={ref.kind === "browser_annotation" ? ref.url + "\n" + ref.note : ref.path}>
-              {fileIcon(ref.kind === "skill" ? "SKILL.md" : ref.name, { size: 15, className: "user-cell-attachment-file-icon" })}
-              <span>{(ref.kind === "skill" ? "$" : "@") + contextReferenceLabel(ref)}</span>
+              {ref.kind === "folder" ? <Folder size={15} className="user-cell-attachment-file-icon" aria-hidden="true" />
+                : fileIcon(ref.kind === "skill" ? "SKILL.md" : ref.name, { size: 15, className: "user-cell-attachment-file-icon" })}
+              <span>{(ref.kind === "folder" ? "" : ref.kind === "skill" ? "$" : "@") + contextReferenceLabel(ref)}</span>
             </button>
           ))}
         </div>

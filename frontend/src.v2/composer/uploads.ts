@@ -3,10 +3,13 @@ import { pushToast } from "../overlays/ToastContainer";
 import { uploadAttachment, type UploadResponse } from "../protocol/api";
 import { useAppStore } from "../stores";
 import { conversationWorkspacePath } from "../stores/shared-helpers";
-import type { ComposerAttachment } from "../stores/types";
+import type { ComposerAttachment, FileContextRef } from "../stores/types";
 import { getPastedTextMetadata, PASTED_TEXT_INPUT_SOURCE } from "./pastedText";
 import { prepareNativeImageFile } from "./imagePreparation";
-import { desktop } from "../desktop/runtime";
+import { desktop, type DesktopPickedAttachment } from "../desktop/runtime";
+import { mediaTypeForPath } from "../lib/media-types";
+import { workspaceFilePathsEqual } from "../lib/workspace-path";
+import { inlineComposerReferences } from "./rich-composer-document";
 import { composerDraftAttachments, composerDraftOf, updateComposerDraftAttachment } from "../stores/composer-drafts";
 
 const activeUploads = new Map<string, AbortController>();
@@ -201,7 +204,7 @@ const completeUpload = (
   }, ownerConversationId, attachment);
 };
 
-type ComposerUploadInput = { file: File } | { remotePath: string; name: string };
+type ComposerUploadInput = { file: File } | { remotePath: string; name: string } | { folder: FileContextRef & { kind: "folder" } };
 
 const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?: string) => {
   const sessionId = getWebSocket()?.sessionId?.trim() || "";
@@ -219,25 +222,27 @@ const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?
   const initialWorkspaceRoot = sideConversationId ? initialState.sideChats[sideConversationId].workspaceRoot ?? "" : initialState.workingDirectory;
   const created: ComposerAttachment[] = inputs.map((input) => {
     const file = "file" in input ? input.file : undefined;
+    const folder = "folder" in input ? input.folder : undefined;
     const isImage = Boolean(file?.type.startsWith("image/"));
     const pastedText = file ? getPastedTextMetadata(file) : undefined;
     return {
       id: attachmentId(),
-      name: "file" in input ? input.file.name || (isImage ? "粘贴的图片.png" : "附件") : input.name,
-      type: file?.type || "application/octet-stream",
+      name: "file" in input ? input.file.name || (isImage ? "粘贴的图片.png" : "附件") : "folder" in input ? input.folder.name : input.name,
+      type: folder ? "inode/directory" : file?.type || "application/octet-stream",
       size: file?.size ?? 0,
-      status: sessionId ? "uploading" : "error",
-      progress: sessionId ? 0 : undefined,
-      uploadPhase: sessionId ? "uploading" : undefined,
+      status: folder ? "ready" : sessionId ? "uploading" : "error",
+      progress: !folder && sessionId ? 0 : undefined,
+      uploadPhase: !folder && sessionId ? "uploading" : undefined,
       conversationId: initialConversationId || undefined,
       draftId: initialDraftId || undefined,
       workspaceRoot: initialWorkspaceRoot,
       dataUrl: isImage ? URL.createObjectURL(file!) : undefined,
-      inputSource: pastedText?.inputSource ?? "upload",
+      inputSource: folder ? undefined : pastedText?.inputSource ?? "upload",
       sourceCharCount: pastedText?.charCount,
       localFile: file,
+      contextRef: folder,
       ...("remotePath" in input ? { remoteSourcePath: input.remotePath } : {}),
-      ...(!sessionId ? { error: "连接已断开，请在重连后上传。" } : {}),
+      ...(!folder && !sessionId ? { error: "连接已断开，请在重连后上传。" } : {}),
     };
   });
 
@@ -257,17 +262,18 @@ const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?
     }
   }
 
-  if (sessionId && created.length > 0) {
+  const uploads = created.filter(attachment => !attachment.contextRef);
+  if (sessionId && uploads.length > 0) {
     void (async () => {
       const ownerConversationId = initialConversationId || (initialDraftId
         ? await useAppStore.getState().materializeConversationDraft(initialDraftId) : null);
       if (!ownerConversationId) {
-        for (const attachment of created) patchAttachment(attachment.id, { status: "error", progress: undefined,
+        for (const attachment of uploads) patchAttachment(attachment.id, { status: "error", progress: undefined,
           uploadPhase: undefined, error: "会话尚未创建，附件已保留，可重试。" }, "", attachment);
         return;
       }
       const workspace = conversationWorkspacePath(useAppStore.getState().conversations.find(item => item.id === ownerConversationId)) || initialWorkspaceRoot;
-      await Promise.all(created.map(async (attachment) => {
+      await Promise.all(uploads.map(async (attachment) => {
         const result = await performUpload(attachment, sessionId, ownerConversationId, workspace);
         if (result) completeUpload(attachment, result, ownerConversationId);
       }));
@@ -283,6 +289,29 @@ const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?
 
 export const uploadComposerFiles = (files: File[], sideConversationId?: string) =>
   uploadComposerInputs(files.map(file => ({ file })), sideConversationId);
+
+export const addPickedComposerAttachments = (picked: DesktopPickedAttachment[]) => {
+  const state = useAppStore.getState();
+  const inputs: ComposerUploadInput[] = [];
+  const folders = [
+    ...state.attachments.flatMap(attachment => attachment.contextRef ? [attachment.contextRef] : []),
+    ...(state.richDraft ? inlineComposerReferences(state.richDraft) : state.selectedMentions),
+  ].filter((reference): reference is FileContextRef & { kind: "folder" } => reference.kind === "folder");
+  let rejectedFolder = false;
+  for (const item of picked) {
+    if (item.kind === "folder") {
+      if (window.__MINICODE_RUNTIME__?.remoteHost) { rejectedFolder = true; continue; }
+      if (folders.some(folder => workspaceFilePathsEqual(folder.path, item.path, state.workingDirectory))) continue;
+      const folder: FileContextRef & { kind: "folder" } = { kind: "folder", name: item.name, path: item.path, workspaceRoot: state.workingDirectory };
+      folders.push(folder);
+      inputs.push({ folder });
+    } else {
+      inputs.push({ file: new File([new Uint8Array(item.bytes)], item.name, { type: mediaTypeForPath(item.path), lastModified: item.lastModified }) });
+    }
+  }
+  if (rejectedFolder) pushToast("文件夹只能添加到本地会话。", "error");
+  if (inputs.length) return uploadComposerInputs(inputs);
+};
 
 export const uploadComposerRemoteFiles = (paths: string[]) => uploadComposerInputs(paths.map(remotePath => ({
   remotePath, name: remotePath.split(/[\\/]/).at(-1)!,

@@ -217,6 +217,7 @@ const runtimeConfig = {
     pickWorkspaceDirectory: () => ipcRenderer.invoke("minicode:workspace:pickDirectory"),
     workspaceDirectoryEntries: (directoryPath, directoriesOnly) => ipcRenderer.invoke("minicode:workspace:directoryEntries", directoryPath, directoriesOnly),
     attachments: {
+      pickFiles: pickerTitle => ipcRenderer.invoke("minicode:attachments:pickFiles", pickerTitle),
       importRemoteFile: request => ipcRenderer.invoke("minicode:attachments:importRemoteFile", request),
     },
     trustWorkspace: (path) => ipcRenderer.invoke("minicode:workspace:trust", path),

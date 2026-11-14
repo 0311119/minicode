@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { waitFor } from "@testing-library/react";
+import { File as NativeFile } from "node:buffer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -55,6 +56,7 @@ vi.mock("../overlays/ToastContainer", () => ({
 
 import { useAppStore } from "../stores";
 import { emptyComposerDraft, flushComposerDrafts, loadComposerDrafts } from "../stores/composer-drafts";
+import { richComposerSchema, richDocumentState } from "./rich-composer-document";
 import { handleCommandResultEvent } from "../chat/commandResultEvents";
 import { handleSessionEvent } from "../chat/sessionEvents";
 import { retainFailedComposerInput, restoreRetainedComposerInput, cancelRetainedInputEdit } from "./retainedComposerInputs";
@@ -66,10 +68,77 @@ const switchProjection = (command: { type: string; conversation_id: string; clie
   handleSessionEvent(event, buffers); for (const listener of [...mocks.listeners]) listener(event);
 };
 afterEach(() => { useAppStore.setState({ isConnected: false }); });
+afterEach(() => { delete window.__MINICODE_RUNTIME__; vi.unstubAllGlobals(); });
 import { buildPastedTextFile } from "./pastedText";
-import { cancelComposerUpload, retryComposerAttachment, uploadComposerFiles, uploadComposerRemoteFiles } from "./uploads";
+import { addPickedComposerAttachments, cancelComposerUpload, retryComposerAttachment, uploadComposerFiles, uploadComposerRemoteFiles } from "./uploads";
 
 describe("composer uploads", () => {
+  it("uploads only selected file bytes while retaining a native folder as context outside rich text", async () => {
+    vi.stubGlobal("File", NativeFile);
+    const richDraft = { markdown: "**keep**", plainTextMode: false, document: { type: "doc", content: [] } };
+    useAppStore.setState({ conversationId: "picked-owner", workingDirectory: "/picked", activeConversationDraftId: null,
+      composerDraftsReady: true, draft: "**keep**", richDraft, attachments: [], selectedMentions: [], conversationWorkbenchStates: {} });
+    mocks.uploadAttachment.mockResolvedValue({ conversation_id: "picked-owner", artifact_id: "picked-bytes", attachment: { artifact_id: "picked-bytes" } });
+    addPickedComposerAttachments([{ kind: "file", name: "keep.bin", path: "/picked/keep.bin", bytes: new Uint8Array([0, 127, 255]), lastModified: 42 },
+      { kind: "folder", name: "assets", path: "/picked/assets/" }]);
+    const folder = useAppStore.getState().attachments.find(item => item.contextRef)!;
+    expect(folder).toMatchObject({ status: "ready", contextRef: { kind: "folder", path: "/picked/assets/", workspaceRoot: "/picked" } });
+    expect(folder).not.toHaveProperty("attachment");
+    expect(folder.progress).toBeUndefined(); expect(folder.uploadPhase).toBeUndefined(); expect(folder.artifactId).toBeUndefined();
+    await waitFor(() => expect(mocks.uploadAttachment).toHaveBeenCalledOnce());
+    const [session, owner, file, options] = mocks.uploadAttachment.mock.calls[0];
+    expect([session, owner, options.workspaceRoot]).toEqual(["session-1", "picked-owner", "/picked"]);
+    expect(file.lastModified).toBe(42);
+    expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array([0, 127, 255]));
+    await waitFor(() => expect(useAppStore.getState().attachments.every(item => item.status === "ready")).toBe(true));
+    expect(useAppStore.getState()).toMatchObject({ draft: "**keep**", richDraft, selectedMentions: [] });
+  });
+
+  it("deduplicates native folders and keeps a folder-only draft local until submission", async () => {
+    mocks.sessionId = null;
+    useAppStore.setState({ conversationId: "", activeConversationDraftId: "picked-draft", workingDirectory: "/picked",
+      composerDraftsReady: true, draft: "unsubmitted", attachments: [], selectedMentions: [], conversationWorkbenchStates: {},
+      workspaceComposerDrafts: {}, conversationDrafts: { "picked-draft": { id: "picked-draft", conversationId: "future-owner", workspaceRoot: "/picked" } as never } });
+    addPickedComposerAttachments([{ kind: "folder", name: "assets", path: "/picked/assets/" }, { kind: "folder", name: "assets", path: "/picked/assets" }]);
+    addPickedComposerAttachments([{ kind: "folder", name: "assets", path: "/picked/assets/" }]);
+    expect(useAppStore.getState().attachments).toHaveLength(1);
+    const folder = useAppStore.getState().attachments[0];
+    expect(folder).toMatchObject({ status: "ready", draftId: "picked-draft", contextRef: { kind: "folder", path: "/picked/assets/" } });
+    expect(folder.conversationId).toBeUndefined(); expect(folder.error).toBeUndefined();
+    expect(mocks.uploadAttachment).not.toHaveBeenCalled(); expect(mocks.command).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draft).toBe("unsubmitted");
+  });
+
+  it.each([false, true])("does not duplicate a directory restored as an existing reference (rich %s)", rich => {
+    const folder = { kind: "folder" as const, name: "assets", path: "/picked/assets", workspaceRoot: "/picked" };
+    const richDraft = rich ? richDocumentState(richComposerSchema.node("doc", null,
+      richComposerSchema.node("paragraph", null, richComposerSchema.nodes.context_mention.create({ reference: folder })))) : undefined;
+    useAppStore.setState({ ...emptyComposerDraft(), conversationId: "recalled-folder", activeConversationDraftId: null,
+      workingDirectory: "/picked", composerDraftsReady: true, draft: "recalled directory", richDraft,
+      selectedMentions: rich ? [] : [folder], attachments: [] });
+    addPickedComposerAttachments([{ kind: "folder", name: "assets", path: "/picked/assets/" }]);
+    expect(useAppStore.getState().attachments).toEqual([]);
+    expect(useAppStore.getState().draft).toBe("recalled directory");
+    expect(useAppStore.getState().richDraft).toEqual(richDraft);
+    expect(mocks.uploadAttachment).not.toHaveBeenCalled();
+    expect(mocks.command).not.toHaveBeenCalled();
+  });
+
+  it("rejects local folders on a remote host while keeping real local files on the original upload path", async () => {
+    vi.stubGlobal("File", NativeFile);
+    window.__MINICODE_RUNTIME__ = { remoteHost: { id: "remote", displayName: "Remote", kind: "ssh", platform: "linux", home: "/home/dev", generation: "1" } };
+    useAppStore.setState({ conversationId: "remote-picked", activeConversationDraftId: null, workingDirectory: "/srv/project",
+      composerDraftsReady: true, draft: "remote draft", attachments: [], conversationWorkbenchStates: {} });
+    mocks.uploadAttachment.mockResolvedValue({ conversation_id: "remote-picked", artifact_id: "local-file", attachment: { artifact_id: "local-file" } });
+    addPickedComposerAttachments([{ kind: "folder", name: "local-folder", path: "/local/folder/" },
+      { kind: "file", name: "local.txt", path: "/local/local.txt", bytes: new Uint8Array([1, 2]), lastModified: 43 }]);
+    await waitFor(() => expect(mocks.uploadAttachment).toHaveBeenCalledOnce());
+    expect(mocks.pushToast).toHaveBeenCalledWith("文件夹只能添加到本地会话。", "error");
+    expect(useAppStore.getState().attachments).toHaveLength(1);
+    expect(useAppStore.getState().attachments[0].contextRef).toBeUndefined();
+    expect(mocks.uploadAttachment.mock.calls[0][1]).toBe("remote-picked");
+    expect(useAppStore.getState().draft).toBe("remote draft");
+  });
   it("cancels uploads added during a recalled failed edit without inserting their late response into the restored draft", async () => {
     useAppStore.setState({ conversationId: "cancel-retry", workingDirectory: "C:/cancel-retry", activeConversationDraftId: null,
       draft: "newer draft", messages: [], conversationMessages: {}, retainedComposerInputs: {},

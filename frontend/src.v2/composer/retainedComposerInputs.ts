@@ -59,12 +59,16 @@ const freshPreviews = (draft: ComposerDraft): ComposerDraft => ({ ...draft,
   })),
 });
 
-export const retainedInputMessage = (message: ChatMessage, draft: ComposerDraft, unconfirmed = false): ChatMessage => ({ ...message,
-  deliveryStatus: unconfirmed ? "sending" : "failed", attachmentRefs: message.attachmentRefs?.map((reference, index) => ({ ...reference,
-    // Composer captures these references in the same order as its attachments.
-    dataUrl: draft.attachments[index]?.dataUrl ?? reference.dataUrl,
-  })),
-});
+export const retainedInputMessage = (message: ChatMessage, draft: ComposerDraft, unconfirmed = false): ChatMessage => {
+  const attachmentsById = new Map(draft.attachments.filter(attachment => attachment.attachment).map(attachment => [
+    String(attachment.attachment!.id || attachment.id), attachment,
+  ]));
+  return { ...message, deliveryStatus: unconfirmed ? "sending" : "failed",
+    attachmentRefs: message.attachmentRefs?.map(reference => ({ ...reference,
+      dataUrl: attachmentsById.get(reference.id)?.dataUrl ?? reference.dataUrl,
+    })),
+  };
+};
 
 /** Transfer the submitted bytes before clearing the editor, in the same draft database. */
 export function retainPendingComposerInput(input: RetainedComposerInput): void {

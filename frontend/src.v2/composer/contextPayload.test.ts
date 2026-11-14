@@ -82,16 +82,29 @@ describe("contextPayload native attachments", () => {
     });
   });
 
-  it("collects native PDF files from selected folders", async () => {
+  it.each(["", "conv-context"])("keeps directory context as a path without enumerating or uploading media (owner %s)", async conversationId => {
     mocks.listWorkspaceTree.mockResolvedValue({
       name: "docs",
       path: "docs",
       is_dir: true,
       children: [
         { name: "paper.pdf", path: "docs/paper.pdf", is_dir: false, size_bytes: 100 },
-        { name: "notes.md", path: "docs/notes.md", is_dir: false, size_bytes: 80 },
+        { name: "image.png", path: "docs/image.png", is_dir: false, size_bytes: 80 },
       ],
     });
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    const refs = [{ kind: "folder" as const, path: "docs", name: "docs" }];
+    expect(await buildContextPayload(refs)).toBe("Directory reference: docs");
+    expect(await buildContextNativeAttachments(refs, "session-1", conversationId, "/project")).toEqual({
+      attachments: [], attachmentRefs: [], notes: "", ...(conversationId ? { conversationId } : {}),
+    });
+    expect(mocks.listWorkspaceTree).not.toHaveBeenCalled();
+    expect(mocks.fsListTree).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mocks.uploadAttachment).not.toHaveBeenCalled();
+  });
+
+  it("uploads an explicitly referenced PDF as a native document", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue({
       ok: true,
       blob: async () => new Blob(["pdf"], { type: "application/pdf" }),
@@ -112,7 +125,7 @@ describe("contextPayload native attachments", () => {
     });
 
     const native = await buildContextNativeAttachments([
-      { kind: "folder", path: "docs", name: "docs" },
+      { kind: "file", path: "docs/paper.pdf", name: "paper.pdf" },
     ], "session-1");
 
     expect(mocks.uploadAttachment).toHaveBeenCalledOnce();
@@ -123,23 +136,16 @@ describe("contextPayload native attachments", () => {
     });
   });
 
-  it("rejects workspace media above Claude Code's safe source limits before fetching", async () => {
-    mocks.listWorkspaceTree.mockResolvedValue({
-      name: "media",
-      path: "media",
-      is_dir: true,
-      children: [
-        { name: "large.png", path: "media/large.png", is_dir: false, size_bytes: 21 * 1024 * 1024 },
-        { name: "large.pdf", path: "media/large.pdf", is_dir: false, size_bytes: 21 * 1024 * 1024 },
-      ],
-    });
-    const fetchMock = vi.spyOn(globalThis, "fetch");
+  it("keeps the native source limits for explicitly referenced images and PDFs", async () => {
+    const blob = new Blob([new Uint8Array(21 * 1024 * 1024)]);
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue({ ok: true, blob: async () => blob } as Response);
 
     const native = await buildContextNativeAttachments([
-      { kind: "folder", path: "media", name: "media" },
+      { kind: "file", path: "media/large.png", name: "large.png" },
+      { kind: "file", path: "media/large.pdf", name: "large.pdf" },
     ], "session-1");
 
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(mocks.uploadAttachment).not.toHaveBeenCalled();
     expect(native.attachments).toEqual([]);
     expect(native.notes).toContain("large.png");
@@ -147,17 +153,6 @@ describe("contextPayload native attachments", () => {
   });
 
   it("caps native workspace media at the provider's 100-item request limit", async () => {
-    mocks.listWorkspaceTree.mockResolvedValue({
-      name: "media",
-      path: "media",
-      is_dir: true,
-      children: Array.from({ length: 101 }, (_, index) => ({
-        name: `image-${index}.png`,
-        path: `media/image-${index}.png`,
-        is_dir: false,
-        size_bytes: 1,
-      })),
-    });
     vi.spyOn(globalThis, "fetch").mockResolvedValue({
       ok: true,
       blob: async () => new Blob(["x"], { type: "image/png" }),
@@ -177,9 +172,9 @@ describe("contextPayload native attachments", () => {
       },
     }));
 
-    const native = await buildContextNativeAttachments([
-      { kind: "folder", path: "media", name: "media" },
-    ], "session-1");
+    const native = await buildContextNativeAttachments(Array.from({ length: 101 }, (_, index) => ({
+      kind: "file", name: `image-${index}.png`, path: `media/image-${index}.png`,
+    })), "session-1");
 
     expect(native.attachments).toHaveLength(100);
     expect(mocks.uploadAttachment).toHaveBeenCalledTimes(100);

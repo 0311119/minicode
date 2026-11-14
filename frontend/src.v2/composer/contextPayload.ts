@@ -1,7 +1,5 @@
-import { fsListTree, isDesktop } from "../desktop/runtime";
 import { apiBase, authHeaders, fetchWithTimeout } from "../protocol/api";
 import { uploadAttachment } from "../protocol/api";
-import { listWorkspaceTree } from "../protocol/workspace";
 import type { MessageAttachmentRef, MessageContextRef } from "../stores/types";
 import { MAX_IMAGE_SOURCE_BYTES, prepareNativeImageFile } from "./imagePreparation";
 import { workspaceFilePathComparisonKey } from "../lib/workspace-path";
@@ -40,7 +38,7 @@ export const buildContextNativeAttachments = async (
   if (!sessionId) return emptyNativeContextAttachments(initialOwner);
 
   const owner = initialOwner ? { session_id: sessionId, conversation_id: initialOwner } : undefined;
-  const candidates = await collectNativeContextCandidates(refs, workspaceRoot, owner);
+  const candidates = collectNativeContextCandidates(refs);
   if (candidates.length === 0) return emptyNativeContextAttachments(initialOwner);
 
   const attachments: Record<string, unknown>[] = [];
@@ -61,11 +59,6 @@ export const buildContextNativeAttachments = async (
     const sourceLimit = candidate.mediaType === "application/pdf"
       ? MAX_NATIVE_PDF_BYTES
       : MAX_IMAGE_SOURCE_BYTES;
-    if (candidate.sizeBytes != null && candidate.sizeBytes > sourceLimit) {
-      notes.push(`Native attachment skipped: ${candidate.path} is ${formatBytes(candidate.sizeBytes)}, above ${formatBytes(sourceLimit)}.`);
-      continue;
-    }
-
     try {
       const blob = await fetchWorkspaceBlob(candidate.path, workspaceRoot, owner);
       if (blob.size > sourceLimit) {
@@ -147,7 +140,6 @@ interface NativeContextCandidate {
   path: string;
   name: string;
   mediaType: string;
-  sizeBytes?: number | null;
 }
 
 const emptyNativeContextAttachments = (conversationId = ""): NativeContextAttachments => ({
@@ -157,56 +149,16 @@ const emptyNativeContextAttachments = (conversationId = ""): NativeContextAttach
   ...(conversationId.trim() ? { conversationId: conversationId.trim() } : {}),
 });
 
-const collectNativeContextCandidates = async (
-  refs: MessageContextRef[],
-  workspaceRoot: string,
-  owner?: WorkspaceRequestOwner,
-): Promise<NativeContextCandidate[]> => {
+const collectNativeContextCandidates = (refs: MessageContextRef[]): NativeContextCandidate[] => {
   const candidates: NativeContextCandidate[] = [];
   for (const ref of refs) {
-    if (ref.kind === "file") {
-      const { path, anchor } = splitAnchor(ref.path);
-      if (!anchor && isNativeContextPath(path)) {
-        candidates.push({
-          path,
-          name: ref.name || basename(path),
-          mediaType: mediaTypeForPath(path),
-        });
-      }
-      continue;
-    }
-    if (ref.kind === "folder") {
-      candidates.push(...await nativeFolderCandidates(ref.path, workspaceRoot, owner));
+    if (ref.kind !== "file") continue;
+    const { path, anchor } = splitAnchor(ref.path);
+    if (!anchor && isNativeContextPath(path)) {
+      candidates.push({ path, name: ref.name || basename(path), mediaType: mediaTypeForPath(path) });
     }
   }
   return candidates;
-};
-
-const nativeFolderCandidates = async (path: string, workspaceRoot: string, owner?: WorkspaceRequestOwner): Promise<NativeContextCandidate[]> => {
-  const entries = owner ? (await listWorkspaceTree(workspaceRoot, path, owner))?.children?.map(entry => ({
-    name: entry.name, path: entry.path, isDirectory: entry.is_dir, sizeBytes: entry.size_bytes,
-  })) ?? [] : isDesktop()
-    ? (await fsListTree(path)).map((entry) => ({
-        name: entry.name,
-        path: entry.path,
-        isDirectory: entry.isDirectory,
-        sizeBytes: entry.sizeBytes,
-      }))
-    : (await listWorkspaceTree(workspaceRoot, path))?.children?.map((entry) => ({
-        name: entry.name,
-        path: entry.path,
-        isDirectory: entry.is_dir,
-        sizeBytes: entry.size_bytes,
-      })) ?? [];
-
-  return entries
-    .filter((entry) => !entry.isDirectory && isNativeContextPath(entry.path || entry.name))
-    .map((entry) => ({
-      path: entry.path || entry.name,
-      name: entry.name || basename(entry.path),
-      mediaType: mediaTypeForPath(entry.path || entry.name),
-      sizeBytes: entry.sizeBytes,
-    }));
 };
 
 const fetchWorkspaceBlob = async (path: string, workspaceRoot: string, owner?: WorkspaceRequestOwner): Promise<Blob> => {
