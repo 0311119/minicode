@@ -33,6 +33,7 @@ import { workspaceFileTabMenuItems } from "./WorkspaceFileTabs";
 import { ContextMenu } from "../components/ContextMenu";
 import { SideChatPanel } from "../panels/SideChatPanel";
 import type { BrowserTabSummary } from "../panels/BrowserPanel";
+import type { TerminalPanelHandle, TerminalTabSummary } from "../panels/TerminalPanel";
 import { formatShortcut } from "../lib/keyboard-shortcuts";
 import { allowDebugMenu } from "../lib/desktop-debug";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
@@ -203,19 +204,25 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
     ...(debugAllowed ? [{ id: "diagnostics" as const, label: tr("运行状态"), badge: mcpErrors ? String(mcpErrors) : undefined, icon: <HeartPulse {...sidebarIconProps} /> }] : []),
   ];
   const [browserTabs, setBrowserTabs] = useState<BrowserTabSummary[]>([]);
-  const [browserTabHosts, setBrowserTabHosts] = useState<Record<string, HTMLElement>>({});
-  const browserHostCallbacks = useRef(new Map<string, (node: HTMLDivElement | null) => void>());
-  const browserHostRef = (id: string) => {
-    if (!browserHostCallbacks.current.has(id)) browserHostCallbacks.current.set(id, node => {
-      setBrowserTabHosts(current => {
+  const [terminalTabs, setTerminalTabs] = useState<TerminalTabSummary[]>([]);
+  const terminalPanelRef = useRef<TerminalPanelHandle>(null);
+  const [nativeTabHosts, setNativeTabHosts] = useState<Record<string, HTMLElement>>({});
+  const nativeHostCallbacks = useRef(new Map<string, (node: HTMLDivElement | null) => void>());
+  const nativeHostRef = (key: string) => {
+    if (!nativeHostCallbacks.current.has(key)) nativeHostCallbacks.current.set(key, node => {
+      setNativeTabHosts(current => {
         const next = { ...current };
-        if (node) next[id] = node;
-        else delete next[id];
+        if (node) next[key] = node;
+        else delete next[key];
         return next;
       });
     });
-    return browserHostCallbacks.current.get(id)!;
+    return nativeHostCallbacks.current.get(key)!;
   };
+  const browserTabHosts = useMemo(() => Object.fromEntries(Object.entries(nativeTabHosts)
+    .filter(([key]) => key.startsWith("browser:")).map(([key, node]) => [key.slice(8), node])), [nativeTabHosts]);
+  const terminalTabHosts = useMemo(() => Object.fromEntries(Object.entries(nativeTabHosts)
+    .filter(([key]) => key.startsWith("terminal:")).map(([key, node]) => [key.slice(9), node])), [nativeTabHosts]);
   const [tabOrder, setTabOrder] = useState<string[]>([]);
   const tabPointerDrag = useRef<{ key: string; pointerId: number; x: number; y: number; active: boolean; element: HTMLDivElement } | null>(null);
   const suppressTabClick = useRef(false);
@@ -226,7 +233,12 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
   type SharedTab = { key: string; label: string; panel: typeof openedTabs[number]; nativeId?: string };
   const sharedTabs = openedTabs.flatMap<SharedTab>(panel => panel.id === "browser"
     ? browserTabs.map(tab => ({ key: `browser:${tab.id}`, label: tab.title, panel, nativeId: tab.id }))
+    : panel.id === "terminal" && terminalTabs.length
+      ? terminalTabs.map(tab => ({ key: `terminal:${tab.id}`, label: tab.title, panel, nativeId: tab.id }))
     : [{ key: panel.id, label: panel.label, panel }]);
+  const nativeTabActive = (tab: SharedTab) => tab.panel.id === "browser"
+    ? browserTabs.find(value => value.id === tab.nativeId)?.active
+    : terminalTabs.find(value => value.id === tab.nativeId)?.active;
   const orderedTabs = [...sharedTabs].sort((left, right) => {
     const position = (tab: SharedTab) => tabOrder.includes(tab.key) ? tabOrder.indexOf(tab.key) : tabOrder.length + sharedTabs.indexOf(tab);
     return position(left) - position(right);
@@ -316,6 +328,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
     setOpenTabIds(nextTabs);
     if (dispose && tab.startsWith("file:")) useAppStore.getState().closeWorkspaceFileTab(tab.slice(5));
     if (tab === "browser") setBrowserTabs([]);
+    if (tab === "terminal") setTerminalTabs([]);
     if (tab === "sidechat") closeSideChat();
     if (nextTabs.length === 0) {
       setActiveTab("tasks");
@@ -332,22 +345,28 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
     if (initialTab === undefined && !panelWasOpen && useAppStore.getState().rightPanelOpen) toggleRightPanel();
     if (adjacent) scheduleTabActivation(adjacent.key);
   }, [activeTab, setActiveTab, openTabIds, orderedTabs, tabById, closeSideChat, rightPanelOpen, toggleRightPanel, initialTab]);
-  const closeSharedTabs = (keys: string[]) => {
+  const closeSharedTabs = async (keys: string[]) => {
     setTabMenu(null);
     const closing = orderedTabs.filter(tab => keys.includes(tab.key));
+    const closedKeys = new Set<string>();
     for (const tab of closing) {
-      if (tab.nativeId) browserTabHosts[tab.nativeId].querySelector<HTMLButtonElement>('button:not([role="tab"])')!.click();
+      if (tab.nativeId && tab.panel.id === "terminal") {
+        if (!await terminalPanelRef.current!.close(tab.nativeId)) continue;
+      }
+      else if (tab.nativeId) browserTabHosts[tab.nativeId].querySelector<HTMLButtonElement>('button:not([role="tab"])')!.click();
       else {
         if (tab.panel.id.startsWith("file:")) useAppStore.getState().closeWorkspaceFileTab(tab.panel.id.slice(5));
         if (tab.panel.id.startsWith("mcp-app:")) closeMcpAppPanel(tab.panel.id.slice(8));
         if (tab.panel.id.startsWith("automation:")) closeThreadAutomationEditor(tab.panel.id.slice(11));
         if (tab.panel.id === "sidechat") closeSideChat();
       }
+      closedKeys.add(tab.key);
     }
-    const closedPanels = new Set(closing.filter(tab => !tab.nativeId).map(tab => tab.panel.id));
+    const confirmed = closing.filter(tab => closedKeys.has(tab.key));
+    const closedPanels = new Set(confirmed.filter(tab => !tab.nativeId).map(tab => tab.panel.id));
     setOpenTabIds(current => current.filter(id => !closedPanels.has(id)));
-    const remaining = orderedTabs.filter(tab => !keys.includes(tab.key));
-    if (closing.some(tab => tab.panel.id === activeTab)) {
+    const remaining = orderedTabs.filter(tab => !closedKeys.has(tab.key));
+    if (confirmed.some(tab => tab.panel.id === activeTab && (!tab.nativeId || nativeTabActive(tab)))) {
       if (remaining.length) { setActiveTab(remaining[0].panel.id); scheduleTabActivation(remaining[0].key); }
       else { setActiveTab("tasks"); if (useAppStore.getState().rightPanelOpen) toggleRightPanel(); }
     }
@@ -372,11 +391,12 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
     window.addEventListener("goal:close-editor", close);
     return () => window.removeEventListener("goal:close-editor", close);
   }, [conversationId, closeGoalEditor]);
-  const nativeTabClosed = (id: string, wasActive: boolean) => {
-    if (!wasActive || (initialTab === undefined ? useAppStore.getState().rightStackTab : activeTab) !== "browser") return;
-    const index = orderedTabs.findIndex(tab => tab.nativeId === id);
-    const remaining = orderedTabs.filter(tab => tab.nativeId !== id);
-    if (remaining.length === 0) { closeOpenTab("browser"); return; }
+  const nativeTabClosed = (panel: "browser" | "terminal", id: string, wasActive: boolean) => {
+    if (!wasActive || (initialTab === undefined ? useAppStore.getState().rightStackTab : activeTab) !== panel) return;
+    const key = `${panel}:${id}`;
+    const index = orderedTabs.findIndex(tab => tab.key === key);
+    const remaining = orderedTabs.filter(tab => tab.key !== key);
+    if (remaining.length === 0) { closeOpenTab(panel); return; }
     const adjacent = remaining[Math.min(index, remaining.length - 1)];
     setActiveTab(adjacent.panel.id);
     scheduleTabActivation(adjacent.key);
@@ -404,10 +424,11 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
       if (workspaceVisible && state.rightPanelOpen && orderedTabs.length > 0) {
         if (numbered) { const tab = orderedTabs[numbered.index]; if (tab) activateSharedTab(tab.key); return; }
         const index = orderedTabs.findIndex(tab => tab.panel.id === state.rightStackTab
-          && (!tab.nativeId || browserTabs.find(browser => browser.id === tab.nativeId)?.active));
+          && (!tab.nativeId || nativeTabActive(tab)));
         const tab = orderedTabs[index];
         if (event.type === "close-tab") {
-          if (tab.nativeId) browserTabHosts[tab.nativeId].querySelector<HTMLButtonElement>('button:not([role="tab"])')!.click();
+          if (tab.nativeId && tab.panel.id === "terminal") void terminalPanelRef.current!.close(tab.nativeId);
+          else if (tab.nativeId) browserTabHosts[tab.nativeId].querySelector<HTMLButtonElement>('button:not([role="tab"])')!.click();
           else closeOpenTab(tab.panel.id);
         } else {
           const next = (index + (event.type === "next-tab" ? 1 : -1) + orderedTabs.length) % orderedTabs.length;
@@ -427,7 +448,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
       window.removeEventListener("close-tab", run);
       window.removeEventListener("select-numbered-tab", run);
     };
-  }, [initialTab, visible, orderedTabs, browserTabs, browserTabHosts, closeOpenTab]);
+  }, [initialTab, visible, orderedTabs, browserTabs, terminalTabs, browserTabHosts, closeOpenTab]);
   useEffect(() => {
     if (rightPanelOpen && (activeTab !== "sidechat" || sideChatOpen)) addOpenTab(activeTab);
   }, [activeTab, addOpenTab, rightPanelOpen, sideChatOpen]);
@@ -646,7 +667,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
         {expanded && <button type="button" className="mc-sidebar-return-chat" aria-label={tr("返回主聊天")} title={tr("返回主聊天")}
           onClick={() => setRightPanelExpanded(false)}><MessageCircle size={15} /><span>{mainConversationTitle}</span></button>}
         <div ref={tabListRef} className="mc-sidebar-right-tabs" role="tablist" aria-label={tr("右侧栏面板")}>
-        {orderedTabs.map(({ panel: t, nativeId, key }) => nativeId ? <div key={key} ref={browserHostRef(nativeId)} className="mc-sidebar-browser-tab-host" /> : (
+        {orderedTabs.map(({ panel: t, nativeId, key }) => nativeId ? <div key={key} ref={nativeHostRef(key)} className={t.id === "browser" ? "mc-sidebar-browser-tab-host" : "mc-terminal-tab-host"} /> : (
           <div
             key={key}
             {...tabInteractions(key)}
@@ -712,9 +733,10 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
           >{expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>}
           <button
             type="button"
-            onClick={() => { setOpenedPanelPosition(null); openNewBrowserTab(); }}
-            title={tr("新建标签页")}
-            aria-label={tr("新建标签页")}
+            onClick={() => { setOpenedPanelPosition(null); if (activeTab === "terminal") void terminalPanelRef.current!.create(); else openNewBrowserTab(); }}
+            disabled={activeTab === "terminal" && !terminalPanelRef.current}
+            title={tr(activeTab === "terminal" ? "新建终端" : "新建标签页")}
+            aria-label={tr(activeTab === "terminal" ? "新建终端" : "新建标签页")}
             className="mc-sidebar-right-action mc-sidebar-right-action-add mc-icon-button"
           >
             <Plus size={18} strokeWidth={1.8} />
@@ -736,7 +758,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
         position={openedPanelPosition}
         onClose={() => setOpenedPanelPosition(null)}
         items={orderedTabs.map((tab) => ({
-          label: `${tab.label}${activeTab === tab.panel.id && (!tab.nativeId || browserTabs.find(item => item.id === tab.nativeId)?.active) ? tr(" · 当前") : ""}`,
+          label: `${tab.label}${activeTab === tab.panel.id && (!tab.nativeId || nativeTabActive(tab)) ? tr(" · 当前") : ""}`,
           icon: tab.panel.icon,
           onClick: () => activateSharedTab(tab.key),
         }))}
@@ -762,7 +784,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
         className="mc-sidebar-panel-view flex-1 overflow-hidden text-sm flex flex-col"
         id={`right-panel-${panelTab}`}
         role="tabpanel"
-        aria-labelledby={panelTab === "browser" ? `right-browser-tab-${browserTabs.find(tab => tab.active)?.id}` : `right-tab-${panelTab}`}
+        aria-labelledby={panelTab === "browser" ? `right-browser-tab-${browserTabs.find(tab => tab.active)?.id}`
+          : panelTab === "terminal" && terminalTabs.length ? `right-terminal-tab-${terminalTabs.find(tab => tab.active)?.id}` : `right-tab-${panelTab}`}
         hidden={activeTab !== panelTab}
         style={{ display: activeTab === panelTab ? "flex" : "none" }}
       >
@@ -784,13 +807,16 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
             <ChunkErrorBoundary>
               <Suspense fallback={<PanelSkeleton kind="browser" />}>
                 <SafeBoundary fallback={<PanelErrorFallback panelName={tr("浏览器")} />}>
-                  <LazyBrowserPanel tabHosts={browserTabHosts} tabInteractions={id => tabInteractions(`browser:${id}`)} onTabsChanged={setBrowserTabs} onTabClosed={nativeTabClosed} onLastTabClosed={() => closeOpenTab("browser")} />
+                  <LazyBrowserPanel tabHosts={browserTabHosts} tabInteractions={id => tabInteractions(`browser:${id}`)} onTabsChanged={setBrowserTabs} onTabClosed={(id, active) => nativeTabClosed("browser", id, active)} onLastTabClosed={() => closeOpenTab("browser")} />
                 </SafeBoundary>
               </Suspense>
             </ChunkErrorBoundary>
           )}
           {panelTab === "terminal" && (embedded || rightPanelOpen) && <Suspense fallback={<PanelSkeleton kind="terminal" />}>
-            <LazyTerminalPanel visible={ownerVisible && activeTab === "terminal"} />
+            <LazyTerminalPanel ref={terminalPanelRef} visible={ownerVisible && activeTab === "terminal"} tabHosts={terminalTabHosts}
+              tabIdPrefix="right-terminal-tab" panelId="right-panel-terminal" tabInteractions={id => tabInteractions(`terminal:${id}`)}
+              onTabsChanged={setTerminalTabs} onActivateTab={() => activateTab("terminal")}
+              onTabClosed={(id, active) => nativeTabClosed("terminal", id, active)} onLastTabClosed={() => closeOpenTab("terminal")} />
           </Suspense>}
           {panelTab === "files" && <Suspense fallback={<PanelSkeleton kind="inspector" />}><LazyFilesPanel active={ownerVisible && activeTab === "files"} /></Suspense>}
           {panelTab === "goal" && goalsEnabled && <Suspense fallback={<PanelSkeleton kind="inspector" />}><LazyGoalPanel key={conversationId || ""}

@@ -1,7 +1,8 @@
 import { useI18n, type Translate } from "../i18n";
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type HTMLAttributes } from "react";
+import { createPortal } from "react-dom";
 import { formatHex8 } from "culori";
-import { Copy, ExternalLink, Globe, Plus, RotateCcw, Square, Trash2 } from "lucide-react";
+import { Plus, RotateCcw, TerminalSquare, X } from "lucide-react";
 import "@xterm/xterm/css/xterm.css";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { useAppStore } from "../stores";
@@ -9,8 +10,8 @@ import { useShallow } from "zustand/react/shallow";
 import { desktop, isDesktop, ptyAckExit, ptyClear, ptyKill, ptyList, ptyResize, ptyRestart, ptySnapshot, ptySpawn, ptyWrite } from "../desktop/runtime";
 import type { TerminalSessionInfo } from "../stores/types";
 import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
-import { openWebInBrowser } from "../chat/openWebInBrowser";
 import { codeFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
+import "./TerminalPanel.css";
 
 type XtermLike = {
   cols: number;
@@ -125,20 +126,15 @@ const terminalFontFamily = (): string => {
   return codeFontFamily();
 };
 
-const TERMINAL_BASE_FONT_SIZE = 13;
-
 const terminalFontSize = (): number => {
-  return Math.max(9, Math.round(TERMINAL_BASE_FONT_SIZE * useAppStore.getState().codeTextScale));
+  const { codeFontBase, codeTextScale } = useAppStore.getState();
+  return codeFontBase * codeTextScale;
 };
 
 const terminalTheme = (isLight: boolean): Record<string, string> => {
-  // Keep the default ANSI palette; selected chrome colors also reach xterm's canvas.
+  // Resolve chrome colors from the shared surface and keep the default ANSI palette.
   const palette = isLight
     ? {
-        background: "#ffffff",
-        foreground: "#191b1d",
-        cursor: "#1467c2",
-        selectionBackground: "#cbdbed",
         black: "#121416",
         red: "#b33830",
         green: "#207e18",
@@ -157,10 +153,6 @@ const terminalTheme = (isLight: boolean): Record<string, string> => {
         brightWhite: "#040405",
       }
     : {
-        background: "#050606",
-        foreground: "#e6e8ea",
-        cursor: "#0f92f7",
-        selectionBackground: "#2b343d",
         black: "#030304",
         red: "#f2897c",
         green: "#79bf72",
@@ -178,15 +170,40 @@ const terminalTheme = (isLight: boolean): Record<string, string> => {
         brightCyan: "#60e4e3",
         brightWhite: "#fcfdff",
       };
-  if (useAppStore.getState().appearanceColors[isLight ? "light" : "dark"] === null) return palette;
   const style = getComputedStyle(document.documentElement);
   const color = (token: string) => formatHex8(style.getPropertyValue(token).trim())!;
   return { ...palette, background: color("--surface-base"), foreground: color("--text-primary"),
-    cursor: color("--accent-primary"), selectionBackground: color("--editor-selection") };
+    cursor: color("--text-primary"), selectionBackground: color("--editor-selection") };
 };
 
-export const TerminalPanel = ({ visible = true }: { visible?: boolean } = {}) => {
+export type TerminalTabSummary = { id: string; title: string; active: boolean };
+
+export interface TerminalPanelHandle {
+  create: () => Promise<void>;
+  close: (id: string) => Promise<boolean>;
+  refresh: () => Promise<void>;
+  clear: () => Promise<void>;
+}
+
+export interface TerminalPanelProps {
+  visible?: boolean;
+  tabHosts?: Record<string, HTMLElement>;
+  tabInteractions?: (id: string) => HTMLAttributes<HTMLDivElement>;
+  onTabsChanged?: (tabs: TerminalTabSummary[]) => void;
+  onTabClosed?: (id: string, wasActive: boolean) => void;
+  onLastTabClosed?: () => void;
+  onActivateTab?: () => void;
+  tabIdPrefix?: string;
+  panelId?: string;
+}
+
+export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>(function TerminalPanel({
+  visible = true, tabHosts, tabInteractions, onTabsChanged, onTabClosed, onLastTabClosed,
+  onActivateTab, tabIdPrefix = "terminal-tab", panelId = "terminal-panel",
+}, ref) {
   const { t: tr } = useI18n();
+  const panelRef = useRef<HTMLDivElement>(null);
+  const tabListRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<XtermLike | null>(null);
   const fitRef = useRef<FitAddonLike | null>(null);
@@ -224,13 +241,11 @@ export const TerminalPanel = ({ visible = true }: { visible?: boolean } = {}) =>
   const removalMessage = removalFeedback?.conversationId === conversationId ? removalFeedback.message : "";
   const [terminatingSessionIds, setTerminatingSessionIds] = useState<Set<string>>(() => new Set());
   const terminatingSessionIdsRef = useRef(new Set<string>());
-  const [detectedUrls, setDetectedUrls] = useState<string[]>([]);
   const autoCreateAttemptedRef = useRef(false);
 
   const activeSession = terminalSessions.find((session) => (
     session.id === activeTerminalSessionId && session.conversationId === conversationId
   )) ?? null;
-  const liveUrl = detectedUrls[0];
   const isCurrentConversation = (owner: string) => mountedRef.current
     && useAppStore.getState().conversationId === owner;
 
@@ -301,10 +316,11 @@ export const TerminalPanel = ({ visible = true }: { visible?: boolean } = {}) =>
   // Follow the Appearance-tab code zoom: xterm needs a numeric px, so re-read
   // the scaled token and re-fit the grid.
   const codeTextScale = useAppStore((s) => s.codeTextScale);
+  const codeFontBase = useAppStore((s) => s.codeFontBase);
   useEffect(() => {
     for (const view of terminalViewsRef.current.values()) view.term.options.fontSize = terminalFontSize();
     safeFit();
-  }, [codeTextScale]);
+  }, [codeTextScale, codeFontBase]);
 
   useEffect(() => {
     const resizeObserver = new ResizeObserver(() => {
@@ -389,7 +405,6 @@ export const TerminalPanel = ({ visible = true }: { visible?: boolean } = {}) =>
     webLineRef.current = "";
     delete outputBufferRef.current["web-fallback"];
     disposeTerminalView(`fallback:${conversationId || ""}`);
-    setDetectedUrls([]);
     // restoreWorkbenchState has already projected the target conversation's
     // cached sessions and preferred terminal. Keep them visible until the
     // authoritative list for this owner arrives and reconciles the cache.
@@ -432,8 +447,16 @@ export const TerminalPanel = ({ visible = true }: { visible?: boolean } = {}) =>
   }, []);
 
   useEffect(() => {
-    if (!visible || !terminalReady || booting || autoCreating || loadedConversationId !== conversationId
-      || terminalSessions.length > 0 || autoCreateAttemptedRef.current) return;
+    if (terminalSessions.length > 0) {
+      autoCreateAttemptedRef.current = true;
+      return;
+    }
+    if (!visible) {
+      autoCreateAttemptedRef.current = false;
+      return;
+    }
+    if (!terminalReady || booting || autoCreating || loadedConversationId !== conversationId
+      || autoCreateAttemptedRef.current) return;
     if (!termRef.current) return;
     autoCreateAttemptedRef.current = true;
     void createSession();
@@ -761,10 +784,6 @@ export const TerminalPanel = ({ visible = true }: { visible?: boolean } = {}) =>
           store.addPreviewServer({ port, url, name: `:${port}`, framework: "terminal" });
         }
       }
-      setDetectedUrls((current) => {
-        const next = [...found, ...current.filter((url) => !found.includes(url))];
-        return next.slice(0, 5);
-      });
     }
   };
 
@@ -877,7 +896,7 @@ export const TerminalPanel = ({ visible = true }: { visible?: boolean } = {}) =>
       host.style.width = "100%";
       containerRef.current.appendChild(host);
       const term = new modules.Terminal({
-        fontSize: terminalFontSize(), fontFamily: terminalFontFamily(), lineHeight: 1.12,
+        fontSize: terminalFontSize(), fontFamily: terminalFontFamily(), lineHeight: 1.2, cursorStyle: "bar",
         letterSpacing: 0, cursorBlink: true, convertEol: !sessionId || session?.terminalMode === "pipe",
         allowTransparency: true, scrollback: 8000, theme: terminalTheme(state.resolvedTheme === "light"),
       }) as unknown as XtermWithOptions;
@@ -885,6 +904,9 @@ export const TerminalPanel = ({ visible = true }: { visible?: boolean } = {}) =>
       term.loadAddon(fit);
       term.open(host);
       term.attachCustomKeyEventHandler?.((event: KeyboardEvent) => {
+        if (event.type === "keydown" && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && event.key === "t") {
+          event.preventDefault(); event.stopPropagation(); void createSession(); return false;
+        }
         const isCopy = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c";
         if (isCopy && (event.shiftKey || term.hasSelection?.())) { void copyTerminalSelection(term); return false; }
         return true;
@@ -1132,177 +1154,81 @@ export const TerminalPanel = ({ visible = true }: { visible?: boolean } = {}) =>
     }
   };
 
-  return (
-    <div
-      onMouseDown={() => termRef.current?.focus?.()}
-      onContextMenu={(event) => {
-        if (termRef.current?.hasSelection?.()) {
-          event.preventDefault();
-          void copyTerminalSelection();
-        }
-      }}
-      className="h-full w-full flex flex-col overflow-hidden p-2 gap-2 border-0 rounded-none shadow-none"
-      style={{ background: "var(--surface-base)" }}
-    >
-      <div
-        className="flex items-center gap-1.5 p-0 border-b-0 bg-transparent min-h-7"
-        style={{ fontSize: "var(--text-sm)", color: "var(--text-primary)" }}
-      >
-        <button
-          type="button"
-          onClick={() => void createSession()}
-          className="w-6 h-6 inline-flex items-center justify-center border-0 bg-transparent cursor-pointer p-0"
-          style={{ color: "var(--text-primary)", borderRadius: "var(--radius-sm, 6px)" }}
-          title={tr("新建终端")}
-          aria-label={tr("新建终端")}
-        >
-          <Plus size={14} />
-        </button>
-        {terminalSessions.length > 0 && (
-          <div
-            role="tablist"
-            aria-label={tr("终端会话")}
-            className="flex flex-1 items-center gap-0.5 min-w-0 overflow-x-auto"
-            style={{ scrollbarWidth: "thin" }}
-          >
-            {terminalSessions.map((session, index) => {
-              const selected = session.id === activeTerminalSessionId;
-              const label = terminalSessionLabel(tr, session, index, terminalSessions.length);
-              return (
-                <div
-                  key={session.id}
-                  role="presentation"
-                  onMouseDown={(event) => event.stopPropagation()}
-                  className="group h-7 inline-flex items-center border-0 whitespace-nowrap"
-                  style={{
-                    borderRadius: "var(--radius-sm, 4px)",
-                    background: selected ? "var(--surface-raised)" : "transparent",
-                    boxShadow: selected ? "inset 0 -2px 0 var(--accent-primary)" : "none",
-                  }}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    title={`${label} - ${terminalStatusLabel(tr, session.status)}`}
-                    onClick={() => useAppStore.getState().setActiveTerminalSession(session.id)}
-                    className="h-7 pl-2 pr-1 inline-flex items-center gap-1.5 border-0 bg-transparent cursor-pointer whitespace-nowrap"
-                    style={{
-                      color: selected ? "var(--text-primary)" : "var(--text-muted)",
-                      fontSize: "var(--text-xs)",
-                    }}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{
-                        background: session.status === "exited" ? "var(--text-muted)" : "var(--state-success)",
-                      }}
-                    />
-                    <span>{label}</span>
-                  </button>
-                  <button
-                    type="button"
-                    title={tr("删除终端 {v0}", { v0: label })}
-                    aria-label={tr("删除终端 {v0}", { v0: label })}
-                    disabled={terminatingSessionIds.has(session.id)}
-                    aria-busy={terminatingSessionIds.has(session.id)}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      void killSession(session.id);
-                    }}
-                    className={`mr-0.5 w-5 h-5 inline-flex items-center justify-center border-0 bg-transparent cursor-pointer transition-opacity ${selected ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"}`}
-                    style={{
-                      color: "var(--text-muted)",
-                      borderRadius: "var(--radius-sm, 4px)",
-                    }}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-        {liveUrl && (
-          <button
-            type="button"
-            title={tr("在预览面板中打开 {v0}", { v0: liveUrl })}
-            aria-label={tr("在预览面板中打开 {v0}", { v0: liveUrl })}
-            onClick={() => {
-              openWebInBrowser(liveUrl);
-            }}
-            className="inline-flex items-center gap-1.5 max-w-52 h-7 px-2 cursor-pointer"
-            style={{
-              border: "1px solid var(--border-subtle)",
-              borderRadius: "var(--radius-sm, 4px)",
-              background: "var(--surface-raised)",
-              color: "var(--text-primary)",
-              fontSize: "var(--text-xs)",
-              fontFamily: "var(--font-mono)",
-            }}
-          >
-            <Globe size={14} />
-            <span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">
-              {liveUrl.replace(/^https?:\/\//, "")}
-            </span>
-            <ExternalLink size={14} />
-          </button>
-        )}
-        <IconButton label={tr("刷新终端列表")} onClick={() => { setRemovalFeedback(null); void refreshSessions(); }}>
-          <RotateCcw size={14} />
-        </IconButton>
-        <IconButton label={tr("复制选中的终端文本")} onClick={() => void copyTerminalSelection()}>
-          <Copy size={14} />
-        </IconButton>
-        <IconButton label={tr("清空终端")} onClick={() => void clearActiveTerminal()}>
-          <Square size={14} />
-        </IconButton>
-        {activeSession?.status === "exited" && (
-          <IconButton
-            label={tr("重新启动终端")}
-            onClick={() => void restartSession(activeSession.id)}
-          >
-            <RotateCcw size={14} />
-          </IconButton>
-        )}
-      </div>
-      {(statusMessage || removalMessage) && <div role="status" style={{ color: "var(--text-secondary)", fontSize: "var(--text-xs)" }}>{removalMessage && <span>{removalMessage}</span>}{removalMessage && statusMessage ? " " : null}{statusMessage}</div>}
-      <div
-        ref={containerRef}
-        className="flex-1 w-full min-h-0 p-0.5 overflow-hidden"
-        style={{
-          background: terminalTheme(resolvedTheme === "light").background,
-          border: "1px solid var(--border-subtle)",
-          borderRadius: "var(--radius-sm, 4px)",
-        }}
-      />
-    </div>
-  );
-};
+  const closeSession = async (id: string): Promise<boolean> => {
+    const state = useAppStore.getState();
+    const owner = state.conversationId || "";
+    const wasActive = state.activeTerminalSessionId === id;
+    autoCreateAttemptedRef.current = true;
+    const removed = await killSession(id);
+    if (!removed || !isCurrentConversation(owner)) return removed;
+    onTabClosed?.(id, wasActive);
+    if (!useAppStore.getState().terminalSessions.some(session => session.conversationId === owner && session.id !== id)) onLastTabClosed?.();
+    return true;
+  };
 
-const IconButton = ({
-  children,
-  label,
-  onClick,
-}: {
-  children: React.ReactNode;
-  label: string;
-  onClick: () => void;
-}) => (
-  <button
-    type="button"
-    onClick={onClick}
-    onMouseDown={(event) => event.stopPropagation()}
-    title={label}
-    aria-label={label}
-    className="bg-transparent border border-transparent p-0 min-w-7 h-7 cursor-pointer inline-flex items-center justify-center"
-    style={{
-      borderRadius: "var(--radius-sm, 6px)",
-      fontSize: "var(--text-xs)",
-      color: "var(--text-muted)",
-    }}
-  >
-    {children}
-  </button>
-);
+  useImperativeHandle(ref, () => ({ create: createSession, close: closeSession, refresh: refreshSessions, clear: clearActiveTerminal }));
+
+  useEffect(() => {
+    onTabsChanged?.(terminalSessions.map((session, index) => ({
+      id: session.id, title: terminalSessionLabel(tr, session, index, terminalSessions.length),
+      active: session.id === activeTerminalSessionId,
+    })));
+  }, [terminalSessions, activeTerminalSessionId, onTabsChanged, tr]);
+
+  useEffect(() => {
+    const clear = () => {
+      if (visibleRef.current && panelRef.current?.contains(document.activeElement)) void clearActiveTerminal();
+    };
+    window.addEventListener("clear-active-terminal", clear);
+    return () => window.removeEventListener("clear-active-terminal", clear);
+  }, [clearActiveTerminal]);
+
+  const navigateTabs = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    const buttons = Array.from(tabListRef.current!.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
+    const current = buttons.indexOf((event.target as HTMLElement).closest<HTMLButtonElement>('button[role="tab"]')!);
+    if (current < 0) return;
+    event.preventDefault(); event.stopPropagation();
+    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+      : (current + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[next].click(); buttons[next].focus();
+  };
+
+  const renderTab = (session: TerminalSessionInfo, index: number) => {
+    const selected = visible && session.id === activeTerminalSessionId;
+    const label = terminalSessionLabel(tr, session, index, terminalSessions.length);
+    return <div key={session.id} {...tabInteractions?.(session.id)}
+      className="mc-sidebar-right-tab-frame mc-terminal-tab" data-sidebar-tab-frame="terminal" data-active={selected ? "true" : "false"}>
+      <button type="button" role="tab" id={`${tabIdPrefix}-${session.id}`} aria-controls={panelId}
+        aria-selected={selected} tabIndex={selected ? 0 : -1} className="mc-sidebar-right-tab"
+        title={`${label} - ${terminalStatusLabel(tr, session.status)}`} aria-label={label}
+        onClick={() => { onActivateTab?.(); useAppStore.getState().setActiveTerminalSession(session.id); }}>
+        <TerminalSquare size={16} /><span className="mc-sidebar-tab-label">{label}</span>
+      </button>
+      <button type="button" className="mc-sidebar-right-tab-close mc-icon-button mc-icon-button-compact"
+        title={tr("删除终端 {v0}", { v0: label })} aria-label={tr("删除终端 {v0}", { v0: label })}
+        disabled={terminatingSessionIds.has(session.id)} aria-busy={terminatingSessionIds.has(session.id)}
+        onClick={event => { event.stopPropagation(); void closeSession(session.id); }}><X size={14} /></button>
+    </div>;
+  };
+
+  return <div ref={panelRef} className="mc-terminal-panel"
+    onMouseDown={event => { if (containerRef.current?.contains(event.target as Node)) termRef.current?.focus?.(); }}
+    onContextMenu={event => {
+      if (termRef.current?.hasSelection?.()) { event.preventDefault(); void copyTerminalSelection(); }
+    }}>
+    {tabHosts ? terminalSessions.map((session, index) => tabHosts[session.id]
+      ? createPortal(renderTab(session, index), tabHosts[session.id], session.id) : null)
+      : <div ref={tabListRef} className="mc-terminal-tabs" role="tablist" aria-label={tr("终端会话")} onKeyDown={navigateTabs}>
+        {terminalSessions.map(renderTab)}
+        <button type="button" className="mc-icon-button" title={tr("新建终端")} aria-label={tr("新建终端")} onClick={() => void createSession()}><Plus size={16} /></button>
+      </div>}
+    {(statusMessage || removalMessage || activeSession?.status === "exited") && <div className="mc-terminal-status" role="status">
+      {removalMessage && <span>{removalMessage}</span>}{removalMessage && statusMessage ? " " : null}{statusMessage}
+      {(removalMessage || statusMessage && !booting && loadedConversationId !== conversationId) &&
+        <button type="button" aria-label={tr("刷新终端列表")} onClick={() => { setRemovalFeedback(null); void refreshSessions(); }}>{tr("重新加载")}</button>}
+      {activeSession?.status === "exited" && <button type="button" aria-label={tr("重新启动终端")} onClick={() => void restartSession(activeSession.id)}><RotateCcw size={14} />{tr("重新启动终端")}</button>}
+    </div>}
+    <div className="mc-terminal-output"><div ref={containerRef} className="mc-terminal-canvas" /></div>
+  </div>;
+});

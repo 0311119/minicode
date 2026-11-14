@@ -2,7 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Profiler, useEffect, useState } from "react";
+import { forwardRef, Profiler, useEffect, useImperativeHandle, useState } from "react";
+import type { TerminalPanelHandle, TerminalPanelProps } from "../panels/TerminalPanel";
 import { createPortal } from "react-dom";
 
 const {
@@ -43,6 +44,9 @@ const scrollIntoViewMock = vi.fn();
 let notifyTabResize = () => {};
 let browserFixtureCount = 1;
 let browserFixtureMounts = 0;
+let terminalFixtureCount = 0;
+const terminalCreateMock = vi.fn();
+const terminalCloseMock = vi.fn(async (_id: string) => true);
 
 vi.mock("../desktop/runtime", async load => ({
   ...await load<typeof import("../desktop/runtime")>(),
@@ -96,7 +100,32 @@ vi.mock("../panels/DiffPanel", () => ({
 }));
 
 vi.mock("../panels/TerminalPanel", () => ({
-  TerminalPanel: () => <div>Terminal panel</div>,
+  TerminalPanel: forwardRef<TerminalPanelHandle, TerminalPanelProps>(function TerminalFixture(props, ref) {
+    const [tabs, setTabs] = useState(() => Array.from({ length: terminalFixtureCount }, (_, index) => ({ id: `fixture-terminal-${index + 1}`, title: `终端 ${index + 1}` })));
+    const active = useAppStore(state => state.activeTerminalSessionId);
+    const panel = useAppStore(state => state.rightStackTab);
+    useEffect(() => { props.onTabsChanged?.(tabs.map(tab => ({ ...tab, active: tab.id === active }))); }, [tabs, active, props.onTabsChanged]);
+    const close = async (id: string) => {
+      if (!await terminalCloseMock(id)) return false;
+      const wasActive = useAppStore.getState().activeTerminalSessionId === id;
+      const index = tabs.findIndex(tab => tab.id === id), remaining = tabs.filter(tab => tab.id !== id);
+      setTabs(remaining);
+      if (wasActive) useAppStore.getState().setActiveTerminalSession(remaining[Math.min(index, remaining.length - 1)]?.id ?? null);
+      props.onTabClosed?.(id, wasActive);
+      if (!remaining.length) props.onLastTabClosed?.();
+      return true;
+    };
+    useImperativeHandle(ref, () => ({
+      create: async () => { terminalCreateMock(); const count = ++terminalFixtureCount;
+        const tab = { id: `fixture-terminal-${count}`, title: `终端 ${count}` }; setTabs(current => [...current, tab]); useAppStore.getState().setActiveTerminalSession(tab.id); },
+      close, refresh: async () => {}, clear: async () => {},
+    }));
+    return <><div>Terminal panel<textarea aria-label="terminal fixture reading state" /></div>{tabs.map(tab => props.tabHosts?.[tab.id] ? createPortal(<div {...props.tabInteractions?.(tab.id)} data-sidebar-tab-frame="terminal">
+      <button type="button" role="tab" id={`${props.tabIdPrefix}-${tab.id}`} aria-label={tab.title} aria-selected={tab.id === active && panel === "terminal"}
+        onClick={() => { props.onActivateTab?.(); useAppStore.getState().setActiveTerminalSession(tab.id); }}>{tab.title}</button>
+      <button type="button" aria-label={`关闭 ${tab.title}`} onClick={() => { void close(tab.id); }}>×</button>
+    </div>, props.tabHosts[tab.id], tab.id) : null)}</>;
+  }),
 }));
 vi.mock("../panels/FilesPanel", () => ({ FilesPanel: () => <div>Files panel</div> }));
 
@@ -134,6 +163,9 @@ const chatMessage = (patch: Partial<ChatMessage> & Pick<ChatMessage, "id" | "rol
 const resetSidebarState = () => {
   browserFixtureCount = 1;
   browserFixtureMounts = 0;
+  terminalFixtureCount = 0;
+  terminalCreateMock.mockClear();
+  terminalCloseMock.mockReset().mockResolvedValue(true);
   useMcpAppSurfaces.setState({ entries: [] });
   Object.defineProperty(window, "innerWidth", { configurable: true, value: 1600, writable: true });
   vi.stubGlobal("ResizeObserver", class {
@@ -312,6 +344,67 @@ describe("SidebarRight activity", () => {
       openThreadAutomationEditor(ownerB);
     });
     expect(within(await screen.findByRole("tabpanel")).getByPlaceholderText("要运行的提示词")).toHaveProperty("value", "Unsaved B heartbeat");
+  });
+
+  it("hosts real terminal sessions in the common tab strip and routes new, switch and close actions", async () => {
+    terminalFixtureCount = 2;
+    useAppStore.setState({ rightStackTab: "terminal", appMode: "cowork", activeTerminalSessionId: "fixture-terminal-1", draft: "Keep terminal draft" });
+    render(<SidebarRight />);
+    const first = await screen.findByRole("tab", { name: "终端 1", exact: true });
+    const second = await screen.findByRole("tab", { name: "终端 2", exact: true });
+    expect(first.closest('[role="tablist"]')).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "打开终端", exact: true })).toBeNull();
+    act(() => useAppStore.getState().setRightStackTab("files"));
+    const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
+    fireEvent(window, new Event("next-tab"));
+    await waitFor(() => expect(first.getAttribute("aria-selected")).toBe("true"));
+    fireEvent(window, new Event("next-tab"));
+    await waitFor(() => expect(second.getAttribute("aria-selected")).toBe("true"));
+    fireEvent(window, new Event("close-tab"));
+    await waitFor(() => expect(terminalCloseMock).toHaveBeenCalledExactlyOnceWith("fixture-terminal-2"));
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "终端 2", exact: true })).toBeNull());
+    await waitFor(() => expect(files.getAttribute("aria-selected")).toBe("true"));
+    await waitFor(() => expect(document.activeElement).toBe(files));
+    fireEvent.click(first);
+    fireEvent.click(screen.getByRole("button", { name: "新建终端", exact: true }));
+    expect(await screen.findByRole("tab", { name: "终端 3", exact: true })).toBeTruthy();
+    expect(terminalCreateMock).toHaveBeenCalledOnce();
+    expect(useAppStore.getState()).toMatchObject({ activeTerminalSessionId: "fixture-terminal-3", rightStackTab: "terminal", rightPanelOpen: true, draft: "Keep terminal draft" });
+  });
+
+  it("keeps an unconfirmed terminal close active and returns to the adjacent panel only after success", async () => {
+    terminalFixtureCount = 1;
+    terminalCloseMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    useAppStore.setState({ rightStackTab: "terminal", appMode: "cowork", activeTerminalSessionId: "fixture-terminal-1", draft: "Keep failed close draft" });
+    render(<SidebarRight />);
+    const terminal = await screen.findByRole("tab", { name: "终端 1", exact: true });
+    act(() => useAppStore.getState().setRightStackTab("files"));
+    const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
+    fireEvent.click(terminal);
+    fireEvent(window, new Event("close-tab"));
+    await waitFor(() => expect(terminalCloseMock).toHaveBeenCalledTimes(1));
+    expect(terminal.getAttribute("aria-selected")).toBe("true");
+    expect(useAppStore.getState()).toMatchObject({ rightPanelOpen: true, rightStackTab: "terminal", activeTerminalSessionId: "fixture-terminal-1" });
+    fireEvent(window, new Event("close-tab"));
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "终端 1", exact: true })).toBeNull());
+    await waitFor(() => expect(files.getAttribute("aria-selected")).toBe("true"));
+    expect(useAppStore.getState().draft).toBe("Keep failed close draft");
+  });
+
+  it("preserves terminal tabs rejected by close-other-tabs while retaining the chosen file panel", async () => {
+    terminalFixtureCount = 1;
+    terminalCloseMock.mockResolvedValue(false);
+    useAppStore.setState({ rightStackTab: "terminal", appMode: "cowork", activeTerminalSessionId: "fixture-terminal-1", draft: "Keep close others draft" });
+    render(<SidebarRight />);
+    await screen.findByRole("tab", { name: "终端 1", exact: true });
+    act(() => useAppStore.getState().setRightStackTab("files"));
+    const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
+    fireEvent.contextMenu(files, { clientX: 100, clientY: 80 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "关闭其他标签页" }));
+    await waitFor(() => expect(terminalCloseMock).toHaveBeenCalledExactlyOnceWith("fixture-terminal-1"));
+    expect(screen.getByRole("tab", { name: "终端 1", exact: true })).toBeTruthy();
+    expect(files.getAttribute("aria-selected")).toBe("true");
+    expect(useAppStore.getState()).toMatchObject({ rightStackTab: "files", rightPanelOpen: true, draft: "Keep close others draft" });
   });
 
   it("uses the actual mixed tab order for native next, previous and close actions", async () => {

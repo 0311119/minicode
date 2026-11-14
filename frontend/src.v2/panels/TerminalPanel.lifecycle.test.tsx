@@ -2,9 +2,10 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { readFileSync } from "node:fs";
+import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
-import { TerminalPanel } from "./TerminalPanel";
+import { TerminalPanel, type TerminalPanelHandle } from "./TerminalPanel";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
 import { emptyAppearanceColors, applyAppearanceColors } from "../lib/appearance-colors";
 import { defaultThemePreferences, emptyAppearanceThemes } from "../lib/appearance-themes";
@@ -21,11 +22,11 @@ const mocks = vi.hoisted(() => {
     list: vi.fn(), snapshot: vi.fn(), spawn: vi.fn(), restart: vi.fn(), clearPty: vi.fn(),
     write: vi.fn(), resize: vi.fn(), kill: vi.fn(), ackExit: vi.fn(),
     send: vi.fn(), awaitResult: vi.fn(), clearScreen: vi.fn(), renderOutput: vi.fn(),
-    resetScreen: vi.fn(), terminalOptions: {} as { convertEol?: boolean; fontFamily?: string; fontSize?: number },
+    resetScreen: vi.fn(), terminalOptions: {} as { convertEol?: boolean; fontFamily?: string; fontSize?: number; lineHeight?: number; cursorStyle?: string },
     viewport: { viewportY: 0, baseY: 0 },
     selection: undefined as { start: { x: number; y: number }; end: { x: number; y: number } } | undefined,
     selectText: vi.fn(), scrollToLine: vi.fn(), scrollToBottom: vi.fn(),
-    instances: [] as Array<{ host?: HTMLElement; content: string; disposed: boolean; options: { fontFamily?: string; fontSize?: number; theme?: Record<string, string> }; buffer: { active: { viewportY: number; baseY: number } }; selection?: { start: { x: number; y: number }; end: { x: number; y: number } } }>,
+    instances: [] as Array<{ keyHandler?: (event: KeyboardEvent) => boolean; host?: HTMLElement; content: string; disposed: boolean; options: { fontFamily?: string; fontSize?: number; lineHeight?: number; cursorStyle?: string; theme?: Record<string, string> }; buffer: { active: { viewportY: number; baseY: number } }; selection?: { start: { x: number; y: number }; end: { x: number; y: number } } }>,
   };
 });
 
@@ -53,7 +54,8 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   disposed = false;
   host?: HTMLElement;
   screen?: HTMLPreElement;
-  options: { convertEol?: boolean; fontFamily?: string; fontSize?: number; theme?: Record<string, string> };
+  keyHandler?: (event: KeyboardEvent) => boolean;
+  options: { convertEol?: boolean; fontFamily?: string; fontSize?: number; lineHeight?: number; cursorStyle?: string; theme?: Record<string, string> };
   buffer = { active: { viewportY: 0, baseY: 0 } };
   selection?: { start: { x: number; y: number }; end: { x: number; y: number } };
   constructor(options: { convertEol?: boolean }) { this.options = { ...options }; mocks.terminalOptions = this.options; mocks.instances.push(this); }
@@ -72,10 +74,10 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   writeln(data: string) { this.write(`${data}\r\n`); }
   onData(callback: (data: string) => void) { mocks.input = callback; }
   loadAddon() {}
-  open(host: HTMLElement) { this.host = host; this.screen = document.createElement("pre"); host.appendChild(this.screen); }
+  open(host: HTMLElement) { this.host = host; this.screen = document.createElement("pre"); this.screen.tabIndex = 0; host.appendChild(this.screen); }
   dispose() { this.disposed = true; }
-  focus() { mocks.terminalOptions = this.options; }
-  attachCustomKeyEventHandler() {}
+  focus() { mocks.terminalOptions = this.options; this.screen?.focus(); }
+  attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) { this.keyHandler = handler; }
   getSelectionPosition() { return this.selection; }
   select = mocks.selectText;
   scrollToLine = mocks.scrollToLine;
@@ -103,7 +105,9 @@ const switchOwner = async (owner: string) => {
 };
 
 describe("terminal lifecycle", () => {
+  let removeThemeTokens: () => void;
   beforeEach(() => {
+    removeThemeTokens = installAppThemeTokens();
     vi.resetAllMocks();
     mocks.native = true;
     mocks.input = null;
@@ -132,6 +136,7 @@ describe("terminal lifecycle", () => {
 
   afterEach(() => {
     cleanup();
+    removeThemeTokens();
     vi.unstubAllGlobals();
     document.documentElement.style.removeProperty("--font-mono");
   });
@@ -149,7 +154,6 @@ describe("terminal lifecycle", () => {
   });
 
   it("applies the saved font and palette to every existing terminal without replacing its output or selection", async () => {
-    const removeTokens = installAppThemeTokens();
     localStorage.clear();
     mocks.list.mockResolvedValue([pty("conv-a", "term-a"), pty("conv-a", "term-b")]);
     const view = render(<TerminalPanel />);
@@ -157,7 +161,10 @@ describe("terminal lifecycle", () => {
       await screen.findByRole("tab", { name: "pwsh 1" });
       act(() => useAppStore.getState().setActiveTerminalSession("term-b"));
       await waitFor(() => expect(mocks.instances).toHaveLength(2));
-      expect(mocks.instances.map(instance => instance.options.fontSize)).toEqual([13, 13]);
+      expect(mocks.instances.map(instance => instance.options.fontSize)).toEqual([12, 12]);
+      for (const instance of mocks.instances) {
+        expect(instance.options.theme).toMatchObject({ background: "#181818ff", foreground: "#ecececff", cursor: "#ecececff" });
+      }
       const first = mocks.instances[0];
       const output = first.content;
       first.selection = { start: { x: 1, y: 0 }, end: { x: 5, y: 0 } };
@@ -168,24 +175,30 @@ describe("terminal lifecycle", () => {
       for (const instance of mocks.instances) {
         expect(instance.options.fontFamily).toContain('"Fixture Mono"');
         expect(instance.options.fontFamily).toContain('"MiniCode selected FixtureMono-MediumOblique"');
-        expect(instance.options.theme).toMatchObject({ background: "#101010ff", foreground: "#d0d0d0ff", cursor: "#2468acff" });
+        expect(instance.options.theme).toMatchObject({ background: "#101010ff", foreground: "#d0d0d0ff", cursor: "#d0d0d0ff" });
         expect(instance.disposed).toBe(false);
       }
       expect(first.content).toBe(output);
       expect(first.selection).toEqual({ start: { x: 1, y: 0 }, end: { x: 5, y: 0 } });
       act(() => useAppStore.getState().setCodeTextScale(1.25));
-      expect(mocks.instances.map(instance => instance.options.fontSize)).toEqual([16, 16]);
+      expect(mocks.instances.map(instance => instance.options.fontSize)).toEqual([15, 15]);
+      act(() => useAppStore.setState({ codeFontBase: 14 }));
+      expect(mocks.instances.map(instance => instance.options.fontSize)).toEqual([17.5, 17.5]);
+      expect(mocks.instances.every(instance => instance.options.lineHeight === 1.2 && instance.options.cursorStyle === "bar")).toBe(true);
+      expect(first.content).toBe(output);
+      expect(first.selection).toEqual({ start: { x: 1, y: 0 }, end: { x: 5, y: 0 } });
     } finally {
       view.unmount();
       useAppStore.setState({ appearanceColors: emptyAppearanceColors(), appearanceThemes: emptyAppearanceThemes() });
       applyAppearanceColors("dark", emptyAppearanceColors());
-      localStorage.clear(); removeTokens();
+      localStorage.clear();
     }
   });
 
   it("preserves previously read long output and each real session surface instead of rebuilding from the 80k cache", async () => {
     mocks.list.mockResolvedValue([pty("conv-a", "term-a"), pty("conv-a", "term-b")]);
-    render(<TerminalPanel />);
+    const terminalRef = createRef<TerminalPanelHandle>();
+    render(<TerminalPanel ref={terminalRef} />);
     await screen.findByRole("tab", { name: "pwsh 1" });
     await waitFor(() => expect(mocks.instances.some((instance) => instance.host?.dataset.terminalSession === "term-a")).toBe(true));
     const first = mocks.instances.find((instance) => instance.host?.dataset.terminalSession === "term-a")!;
@@ -215,7 +228,7 @@ describe("terminal lifecycle", () => {
     expect(first.selection).toEqual({ start: { x: 0, y: 101 }, end: { x: 8, y: 101 } });
     const endCursor = 20 + longOutput.length + 12;
     mocks.snapshot.mockImplementation(async (id: string, owner: string) => id === "term-a" ? { ...pty(owner, id), output: first.content.slice(-80_000), outputStartCursor: endCursor - 80_000, outputEndCursor: endCursor } : pty(owner, id));
-    fireEvent.click(screen.getByRole("button", { name: "刷新终端列表" }));
+    await act(async () => terminalRef.current!.refresh());
     await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2));
     expect(first.content).toContain("LOG_0000");
     expect(first.buffer.active.viewportY).toBe(80);
@@ -474,10 +487,12 @@ describe("terminal lifecycle", () => {
     mocks.snapshot.mockResolvedValue(pty("conv-a", "term-a", false));
     mocks.clearPty.mockRejectedValue(new Error("Operation denied"));
     mocks.restart.mockRejectedValue(new Error("Operation denied"));
-    render(<TerminalPanel />);
+    const terminalRef = createRef<TerminalPanelHandle>();
+    render(<TerminalPanel ref={terminalRef} />);
     await screen.findByRole("button", { name: "重新启动终端" });
 
-    fireEvent.click(screen.getByRole("button", { name: label }));
+    if (label === "清空终端") await act(async () => terminalRef.current!.clear());
+    else fireEvent.click(screen.getByRole("button", { name: label }));
 
     expect(await screen.findByText(/Operation denied/)).toBeTruthy();
     expect(useAppStore.getState().activeTerminalSessionId).toBe("term-a");
@@ -613,5 +628,75 @@ describe("terminal lifecycle", () => {
 
     expect(useAppStore.getState().previewServers).toEqual([]);
     expect(screen.queryByText("localhost:3123")).toBeNull();
+  });
+
+  it("publishes real terminal tabs into the shell and creates through the source Meta+T shortcut", async () => {
+    mocks.list.mockResolvedValue([pty()]);
+    const host = document.createElement("div");
+    host.setAttribute("role", "tablist"); document.body.appendChild(host);
+    const onTabsChanged = vi.fn();
+    const view = render(<TerminalPanel tabHosts={{ "term-a": host }} onTabsChanged={onTabsChanged} />);
+    try {
+      const tab = await screen.findByRole("tab", { name: "pwsh", exact: true });
+      expect(host.contains(tab)).toBe(true);
+      expect(view.container.querySelector(".mc-terminal-tabs")).toBeNull();
+      expect(screen.queryByRole("button", { name: "清空终端" })).toBeNull();
+      await waitFor(() => expect(mocks.instances.some(instance => instance.host?.dataset.terminalSession === "term-a" && instance.keyHandler)).toBe(true));
+      const terminal = mocks.instances.find(instance => instance.host?.dataset.terminalSession === "term-a")!;
+      const event = new KeyboardEvent("keydown", { key: "t", metaKey: true, cancelable: true });
+      act(() => expect(terminal.keyHandler!(event)).toBe(false));
+      expect(event.defaultPrevented).toBe(true);
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith("C:/conv-a", "conv-a"));
+      await waitFor(() => expect(onTabsChanged).toHaveBeenLastCalledWith([
+        { id: "term-a", title: "pwsh 1", active: false }, { id: "conv-a-new", title: "pwsh 2", active: true },
+      ]));
+    } finally { view.unmount(); host.remove(); }
+  });
+
+  it("clears only the focused visible terminal and retains the actual clear cursor", async () => {
+    mocks.list.mockResolvedValue([pty()]);
+    mocks.clearPty.mockResolvedValue({ cleared: true, outputCursor: 20 });
+    const view = render(<TerminalPanel />);
+    await screen.findByRole("tab", { name: "pwsh", exact: true });
+    await waitFor(() => expect(mocks.instances.some(instance => instance.host?.dataset.terminalSession === "term-a" && !instance.host.hidden)).toBe(true));
+    const terminal = mocks.instances.find(instance => instance.host?.dataset.terminalSession === "term-a")!;
+    const focus = () => (terminal.host!.querySelector("pre") as HTMLElement).focus();
+    focus();
+    fireEvent(window, new Event("clear-active-terminal"));
+    await waitFor(() => expect(mocks.clearPty).toHaveBeenCalledExactlyOnceWith("term-a", "conv-a"));
+    await waitFor(() => expect(useAppStore.getState().terminalSnapshots["term-a"].outputEndCursor).toBe(20));
+    expect(terminal.content).toBe("");
+    expect(mocks.send).toHaveBeenCalledWith({ type: "terminal.clear", session_id: "term-a", conversation_id: "conv-a", workspace_root: "C:/conv-a" }, { silent: true });
+    view.rerender(<TerminalPanel visible={false} />);
+    focus(); fireEvent(window, new Event("clear-active-terminal"));
+    expect(mocks.clearPty).toHaveBeenCalledTimes(1);
+    view.rerender(<TerminalPanel />);
+    const outside = document.createElement("button"); document.body.appendChild(outside); outside.focus();
+    fireEvent(window, new Event("clear-active-terminal"));
+    expect(mocks.clearPty).toHaveBeenCalledTimes(1);
+    outside.remove();
+    act(() => mocks.output!({ sessionId: "term-a", conversationId: "conv-a", data: "AFTER_CLEAR", startCursor: 20, endCursor: 31 }));
+    expect(terminal.content).toBe("AFTER_CLEAR");
+  });
+
+  it("closes the last confirmed session without recreating it until the panel is reopened", async () => {
+    mocks.list.mockResolvedValue([pty()]);
+    mocks.kill.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const terminalRef = createRef<TerminalPanelHandle>();
+    const onTabClosed = vi.fn(), onLastTabClosed = vi.fn();
+    useAppStore.setState({ draft: "retained terminal draft" });
+    const panel = (visible: boolean) => <TerminalPanel ref={terminalRef} visible={visible} onTabClosed={onTabClosed} onLastTabClosed={onLastTabClosed} />;
+    const view = render(panel(true));
+    await screen.findByRole("tab", { name: "pwsh", exact: true });
+    await act(async () => expect(await terminalRef.current!.close("term-a")).toBe(false));
+    expect(onTabClosed).not.toHaveBeenCalled(); expect(onLastTabClosed).not.toHaveBeenCalled();
+    expect(useAppStore.getState().terminalSessions.map(session => session.id)).toEqual(["term-a"]);
+    await act(async () => expect(await terminalRef.current!.close("term-a")).toBe(true));
+    expect(onTabClosed).toHaveBeenCalledExactlyOnceWith("term-a", true);
+    expect(onLastTabClosed).toHaveBeenCalledOnce();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draft).toBe("retained terminal draft");
+    view.rerender(panel(false)); view.rerender(panel(true));
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith("C:/conv-a", "conv-a"));
   });
 });

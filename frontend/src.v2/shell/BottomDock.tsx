@@ -1,8 +1,9 @@
 import { useI18n } from "../i18n";
-import { Bug, CircleAlert, Gauge, GitBranch, TerminalSquare, X } from "lucide-react";
+import { Bug, CircleAlert, Gauge, GitBranch, Plus, TerminalSquare, X } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useAppStore } from "../stores";
 import { GitPanel } from "../panels/GitPanel";
+import type { TerminalPanelHandle, TerminalTabSummary } from "../panels/TerminalPanel";
 import {
   promptCacheEffectivePromptTokens,
   promptCacheHitRate,
@@ -50,6 +51,58 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
   const terminalVisible = isOpen && visibleTab === "terminal";
   const [terminalVisited, setTerminalVisited] = useState(terminalVisible);
   useEffect(() => { if (terminalVisible) setTerminalVisited(true); }, [terminalVisible]);
+  const dockRef = useRef<HTMLElement>(null);
+  const tabListRef = useRef<HTMLDivElement>(null);
+  const terminalPanelRef = useRef<TerminalPanelHandle>(null);
+  const [terminalTabs, setTerminalTabs] = useState<TerminalTabSummary[]>([]);
+  const [terminalTabHosts, setTerminalTabHosts] = useState<Record<string, HTMLElement>>({});
+  const terminalHostCallbacks = useRef(new Map<string, (node: HTMLDivElement | null) => void>());
+  const terminalHostRef = (id: string) => {
+    if (!terminalHostCallbacks.current.has(id)) terminalHostCallbacks.current.set(id, node => {
+      setTerminalTabHosts(current => {
+        const next = { ...current };
+        if (node) next[id] = node;
+        else delete next[id];
+        return next;
+      });
+    });
+    return terminalHostCallbacks.current.get(id)!;
+  };
+  const terminalTabClosed = (id: string, wasActive: boolean) => {
+    if (!wasActive) return;
+    const index = terminalTabs.findIndex(tab => tab.id === id);
+    const remaining = terminalTabs.filter(tab => tab.id !== id);
+    if (remaining.length) useAppStore.getState().setActiveTerminalSession(remaining[Math.min(index, remaining.length - 1)].id);
+  };
+  const navigateTabs = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    const buttons = Array.from(tabListRef.current!.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
+    const current = buttons.indexOf((event.target as HTMLElement).closest<HTMLButtonElement>('button[role="tab"]')!);
+    if (current < 0) return;
+    event.preventDefault(); event.stopPropagation();
+    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+      : (current + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[next].click();
+    window.setTimeout(() => buttons[next].focus(), 0);
+  };
+  useEffect(() => {
+    const route = (event: Event) => {
+      if (!terminalVisible || !dockRef.current?.contains(document.activeElement)) return;
+      event.stopImmediatePropagation();
+      if (event.type === "close-tab") {
+        const id = useAppStore.getState().activeTerminalSessionId;
+        if (id) void terminalPanelRef.current!.close(id);
+        else closeBottomDock();
+        return;
+      }
+      const buttons = Array.from(tabListRef.current!.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
+      const current = buttons.findIndex(button => button.getAttribute("aria-selected") === "true");
+      const next = (current + (event.type === "next-tab" ? 1 : -1) + buttons.length) % buttons.length;
+      buttons[next].click(); buttons[next].focus();
+    };
+    for (const name of ["close-tab", "previous-tab", "next-tab"]) window.addEventListener(name, route, true);
+    return () => { for (const name of ["close-tab", "previous-tab", "next-tab"]) window.removeEventListener(name, route, true); };
+  }, [terminalVisible, closeBottomDock]);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => () => resizeCleanupRef.current?.(), []);
 
@@ -105,6 +158,7 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
 
   return (
     <section
+      ref={dockRef}
       className="mc-bottom-drawer"
       data-open={isOpen ? "true" : "false"}
       aria-label={tr("底部工具")}
@@ -115,8 +169,11 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
     >
       {isOpen && <div className="mc-bottom-drawer-resize" role="separator" aria-orientation="horizontal" aria-label={tr("调整底部工具高度")} aria-valuemin={180} aria-valuemax={520} aria-valuenow={Math.round(dockHeight)} tabIndex={0} onPointerDown={startResize} onKeyDown={handleResizeKeyDown} />}
       {isOpen && <div className="mc-bottom-drawer-header">
-        <div role="tablist" aria-label={tr("底部工具面板")} style={{ display: "contents" }}>
-        {tabs.map((t, index) => {
+        <div ref={tabListRef} role="tablist" aria-label={tr("底部工具面板")} style={{ display: "contents" }}>
+        {tabs.map((t) => {
+          if (t.id === "terminal" && terminalTabs.length) return <div key={t.id} style={{ display: "contents" }}>
+            {terminalTabs.map(tab => <div key={tab.id} ref={terminalHostRef(tab.id)} className="mc-terminal-tab-host" />)}
+          </div>;
           const Icon = t.icon;
           let badge: string | null = null;
           if (t.id === "budget" && totalBudgetPercent > 0.7) badge = `${Math.round(totalBudgetPercent * 100)}%`;
@@ -133,18 +190,7 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
               aria-label={t.id === "problems" ? badge !== null ? tr("问题 {v0} 个错误", { v0: badge }) : tr("问题") : undefined}
               tabIndex={visibleTab === t.id ? 0 : -1}
               onClick={() => openBottomTab(t.id)}
-              onKeyDown={(event) => {
-                let next = index;
-                if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
-                else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
-                else if (event.key === "Home") next = 0;
-                else if (event.key === "End") next = tabs.length - 1;
-                else return;
-                event.preventDefault();
-                const target = tabs[next];
-                openBottomTab(target.id);
-                window.setTimeout(() => document.getElementById(`bottom-dock-tab-${target.id}`)?.focus(), 0);
-              }}
+              onKeyDown={navigateTabs}
               className="mc-bottom-drawer-tab"
               data-active={visibleTab === t.id ? "true" : "false"}
             >
@@ -157,6 +203,8 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
           );
         })}
         </div>
+        {visibleTab === "terminal" && <button type="button" className="mc-icon-button" aria-label={tr("新建终端")} title={tr("新建终端")}
+          disabled={!terminalPanelRef.current} onClick={() => { void terminalPanelRef.current!.create(); }}><Plus size={16} /></button>}
         <div className="mc-bottom-drawer-spacer" />
         <button type="button" className="mc-icon-button" aria-label={tr("关闭底部工具")} title={tr("关闭底部工具")} onClick={closeBottomDock}>
           <X size={15} />
@@ -166,13 +214,16 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
         className="mc-bottom-drawer-content"
         id={`bottom-dock-panel-${visibleTab}`}
         role="tabpanel"
-        aria-labelledby={`bottom-dock-tab-${visibleTab}`}
+        aria-labelledby={visibleTab === "terminal" && terminalTabs.length ? `bottom-terminal-tab-${terminalTabs.find(tab => tab.active)?.id}` : `bottom-dock-tab-${visibleTab}`}
       >
           {(terminalVisited || terminalVisible) && <div className="h-full" hidden={!terminalVisible} aria-hidden={!terminalVisible}>
             <ChunkErrorBoundary>
               <Suspense fallback={<PanelSkeleton kind="terminal" />}>
                 <SafeBoundary fallback={<PanelErrorFallback panelName={tr("终端")} />}>
-                  <LazyTerminalPanel visible={terminalVisible} />
+                  <LazyTerminalPanel ref={terminalPanelRef} visible={terminalVisible} tabHosts={terminalTabHosts}
+                    tabIdPrefix="bottom-terminal-tab" panelId="bottom-dock-panel-terminal" onTabsChanged={setTerminalTabs}
+                    tabInteractions={() => ({ onKeyDown: navigateTabs })} onActivateTab={() => openBottomTab("terminal")}
+                    onTabClosed={terminalTabClosed} onLastTabClosed={closeBottomDock} />
                 </SafeBoundary>
               </Suspense>
             </ChunkErrorBoundary>

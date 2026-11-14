@@ -40,6 +40,11 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 const gitBranches = (base = "main") => ({ is_git_repo: true, current_branch: "feature", default_base_branch: base, branches: [base, "feature"], commits: [] });
+const openFind = (panel: HTMLElement) => fireEvent.keyDown(panel, { key: "f", ctrlKey: true });
+const toggleRichView = (enabled: boolean) => {
+  fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: enabled ? "启用富文本视图" : "禁用富文本视图" }));
+};
 
 it.each(["active", "ancestor"])("retires file menus on %s hiding and retains reading state and drafts", async (source) => {
   const owner = { scopeId: "home:C:/home", conversationId: null, executionCwd: "C:/home", browserRoot: "C:/home" };
@@ -49,18 +54,16 @@ it.each(["active", "ancestor"])("retires file menus on %s hiding and retains rea
     <FileViewerPanel tabId={id} active={source === "active" ? visible : true} />
   </PanelVisibilityContext.Provider>;
   const view = render(panel(true));
-  const baseline = await screen.findByRole("button", { name: "文件比较基线" });
-  fireEvent.click(baseline);
-  fireEvent.click(screen.getByRole("menuitemradio", { name: "feature" }));
-  await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith(owner, "file.ts", "feature", expect.any(AbortSignal)));
-  fireEvent.click(screen.getByRole("button", { name: "在文件中搜索" }));
+  await screen.findByText("saved file.ts");
+  await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith(owner, "file.ts", "main", expect.any(AbortSignal)));
+  openFind(screen.getByRole("region", { name: "文件查看器：file.ts" }));
   const search = screen.getByRole("textbox", { name: "在文件中搜索" });
   fireEvent.change(search, { target: { value: "saved" } });
   const content = view.container.querySelector<HTMLElement>(".mc-file-viewer-content")!;
   content.scrollTop = 120;
-  const options = screen.getByRole("button", { name: "打开选项菜单" });
+  const options = screen.getByRole("button", { name: "文件查看选项" });
   fireEvent.click(options);
-  expect(screen.getByRole("menu", { name: "打开选项菜单" })).toBeTruthy();
+  expect(screen.getByRole("menu", { name: "文件查看选项" })).toBeTruthy();
   view.rerender(panel(false));
   expect(screen.queryByRole("menu")).toBeNull();
   expect(options.getAttribute("aria-expanded")).toBe("false");
@@ -69,10 +72,10 @@ it.each(["active", "ancestor"])("retires file menus on %s hiding and retains rea
   expect(screen.queryByRole("menu")).toBeNull();
   expect(screen.getByRole("textbox", { name: "在文件中搜索" })).toBe(search);
   expect((search as HTMLInputElement).value).toBe("saved");
-  expect(screen.getByRole("button", { name: "文件比较基线" }).textContent).toBe("feature");
+  expect(mocks.diff).toHaveBeenLastCalledWith(owner, "file.ts", "main", expect.any(AbortSignal));
   expect(content.scrollTop).toBe(120);
   expect(useAppStore.getState().draft).toBe("unsent");
-  fireEvent.click(baseline);
+  fireEvent.click(options);
   view.rerender(panel(false));
   view.rerender(panel(true));
   expect(screen.queryByRole("menu")).toBeNull();
@@ -184,22 +187,20 @@ it("keeps a new execution owner out of the previous owner's branch and patch sta
   expect(mocks.diff).toHaveBeenLastCalledWith(two, "file.ts", "develop", expect.any(AbortSignal));
 });
 
-it("retains the selected execution baseline when only the authoritative browsing root is reconciled", async () => {
+it("retains the execution comparison when only the authoritative browsing root is reconciled", async () => {
   const cwd = "C:/tasks/run";
   const owner = { scopeId: "conversation:a", conversationId: "a", executionCwd: cwd, browserRoot: cwd };
   useAppStore.setState({ conversationId: "a", workingDirectory: cwd, pendingConversationSwitchId: null });
-  mocks.branches.mockImplementation(async () => gitBranches("main"));
+  mocks.branches.mockImplementation(async () => gitBranches("feature"));
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "file.ts");
   render(<FileViewerPanel tabId={id} />);
   await waitFor(() => expect(mocks.diff).toHaveBeenCalledTimes(1));
-  fireEvent.click(screen.getByRole("button", { name: "文件比较基线" }));
-  fireEvent.click(screen.getByRole("menuitemradio", { name: "feature" }));
   await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith(owner, "file.ts", "feature", expect.any(AbortSignal)));
   act(() => useAppStore.setState({ conversations: [{ id: "a", title: "A", updatedAt: "", executionCwd: cwd, projectlessBrowserRoot: "C:/tasks" }] }));
   await waitFor(() => expect(mocks.preview).toHaveBeenLastCalledWith({ ...owner, browserRoot: "C:/tasks" }, "run/file.ts", expect.any(AbortSignal)));
   await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith({ ...owner, browserRoot: "C:/tasks" }, "run/file.ts", "feature", expect.any(AbortSignal)));
   expect(mocks.branches).toHaveBeenCalledTimes(1);
-  expect(screen.getByRole("button", { name: "文件比较基线" }).textContent).toBe("feature");
+  expect(screen.queryByRole("button", { name: "文件比较基线" })).toBeNull();
   expect(workspaceFileAbsolutePath(useAppStore.getState().workspaceFileTabs[0].owner, useAppStore.getState().workspaceFileTabs[0].path)).toBe("C:/tasks/run/file.ts");
 });
 
@@ -210,7 +211,7 @@ it("keeps source coloring dormant for a rendered Markdown preview and a hidden f
   const view = render(<FileViewerPanel tabId={id} />);
   await screen.findByRole("heading", { name: "Report" });
   expect(mocks.colorize.mock.calls.every(([rows]) => rows.length === 0)).toBe(true);
-  fireEvent.click(screen.getByRole("button", { name: "查看源代码" }));
+  toggleRichView(false);
   expect(mocks.colorize.mock.lastCall?.[0]).toEqual([expect.objectContaining({ text: "# Report" })]);
   view.rerender(<FileViewerPanel tabId={id} active={false} />);
   expect(mocks.colorize.mock.lastCall?.[0]).toEqual([]);
@@ -222,7 +223,7 @@ it("keeps two file contents independent and exposes flat installed targets with 
   render(<><FileViewerPanel tabId={a} /><FileViewerPanel tabId={b} /></>);
   await screen.findByText("saved a.ts"); await screen.findByText("saved b.ts");
   const first = screen.getByRole("region", { name: "文件查看器：a.ts" });
-  fireEvent.click(within(first).getByRole("button", { name: "在文件中搜索" }));
+  openFind(first);
   fireEvent.change(within(first).getByRole("textbox", { name: "在文件中搜索" }), { target: { value: "saved" } });
   expect(within(first).getByText("1/1")).toBeTruthy();
   expect(screen.getByText("saved b.ts")).toBeTruthy();
@@ -264,7 +265,8 @@ it("passes the real file owner through rendered Markdown links and resolves rela
     pendingConversationSwitchId: null, workspaceFileTabs: [] });
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "2026-10-25/report/outputs/report.md");
   render(<FileViewerPanel tabId={id} />);
-  fireEvent.click(await screen.findByRole("button", { name: "渲染 Markdown" }));
+  await screen.findByText(`[Linked](<${cwd}/outputs/linked.md#L7>)`);
+  toggleRichView(true);
   fireEvent.click(await screen.findByRole("button", { name: "Linked" }));
   const linked = useAppStore.getState().workspaceFileTabs.at(-1)!;
   expect(linked.owner).toEqual(owner);
@@ -293,15 +295,16 @@ it("opens a Markdown file reference rendered, while retaining source and file-tr
   expect(view.container.querySelector(".mc-file-viewer")?.getAttribute("data-compact-markdown")).toBe("true");
   expect(screen.queryByRole("tree", { name: "captured file tree" })).toBeNull();
   mocks.original.mockResolvedValue({ text: async () => "complete file content" });
-  fireEvent.click(screen.getByRole("button", { name: "复制文件内容" }));
+  fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "复制文件内容" }));
   await waitFor(() => expect(mocks.copy).toHaveBeenCalledWith("complete file content", "文件内容", "文件内容已复制。"));
   expect(mocks.original).toHaveBeenCalledWith(owner, "report.md");
   fireEvent.click(screen.getByRole("button", { name: "在 Cursor 中打开" }));
   await waitFor(() => expect(mocks.external).toHaveBeenCalledWith("C:/project/report.md", undefined,
     { targetId: "cursor", workspaceRoot: "C:/project", persistPreferredTargetPath: "C:/project" }));
-  fireEvent.click(screen.getByRole("button", { name: "查看源代码" }));
+  toggleRichView(false);
   expect(screen.getByText("# Report")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "查看预览" }));
+  toggleRichView(true);
   expect(screen.getByRole("heading", { name: "Report" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "切换文件树" }));
   expect(screen.getByRole("tree", { name: "captured file tree" })).toBeTruthy();
@@ -316,4 +319,68 @@ it("keeps non-Markdown file references in the code viewer", async () => {
   render(<FileViewerPanel tabId={id} />);
   expect(await screen.findByText("# Not a heading")).toBeTruthy();
   expect(screen.queryByRole("heading", { name: "Not a heading" })).toBeNull();
+});
+
+it("shows current source with distinct replacement, addition and deletion gutters", async () => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  mocks.branches.mockResolvedValue(gitBranches());
+  mocks.preview.mockResolvedValue({ path: "source.ts", file_name: "source.ts", content: "head\nnew-one\nnew-two\nkeep\nadded\nlast\n", media_type: "text/plain", kind: "text", truncated: false });
+  mocks.diff.mockResolvedValue({ diff: "--- a/source.ts\n+++ b/source.ts\n@@ -1,5 +1,6 @@\n head\n-old\n+new-one\n+new-two\n keep\n+added\n last\n-deleted\n" });
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
+  const { container } = render(<FileViewerPanel tabId={id} />);
+  await waitFor(() => expect(container.querySelectorAll('[data-file-change-kind="modification"]')).toHaveLength(2));
+  const modifications = Array.from(container.querySelectorAll<HTMLElement>('[data-file-change-kind="modification"]'));
+  expect(modifications.map(marker => marker.parentElement!.textContent)).toEqual(["2", "3"]);
+  expect(modifications[0].hasAttribute("data-file-change-run-start")).toBe(true);
+  expect(modifications[1].hasAttribute("data-file-change-run-end")).toBe(true);
+  expect(container.querySelector('[data-file-change-kind="addition"]')?.parentElement?.textContent).toBe("5");
+  const deletion = container.querySelector('[data-file-change-kind="deletion"]');
+  expect(deletion?.parentElement?.textContent).toBe("6");
+  expect(deletion?.getAttribute("data-file-change-placement")).toBe("after");
+  expect(Array.from(container.querySelectorAll(".mc-file-viewer-line code")).map(line => line.textContent)).toEqual(["head", "new-one", "new-two", "keep", "added", "last"]);
+  expect(screen.queryByRole("button", { name: "文件比较基线" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "切换到拆分差异视图" })).toBeNull();
+  expect(useAppStore.getState().draft).toBe("unsent");
+});
+
+it.each([
+  ["keep\n", "--- a/source.ts\n+++ b/source.ts\n@@ -1,2 +1,1 @@\n-deleted\n keep\n", "before"],
+  ["", "--- a/source.ts\n+++ b/source.ts\n@@ -1,1 +0,0 @@\n-deleted\n", "before"],
+])("retains a pure deletion marker when the current contents are %j", async (content, diff, placement) => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  mocks.branches.mockResolvedValue(gitBranches());
+  mocks.preview.mockResolvedValue({ path: "source.ts", file_name: "source.ts", content, media_type: "text/plain", kind: "text", truncated: false });
+  mocks.diff.mockResolvedValue({ diff });
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
+  const { container } = render(<FileViewerPanel tabId={id} />);
+  await waitFor(() => expect(container.querySelector('[data-file-change-kind="deletion"]')).toBeTruthy());
+  const deletion = container.querySelector('[data-file-change-kind="deletion"]')!;
+  expect(deletion.getAttribute("data-file-change-placement")).toBe(placement);
+  expect(deletion.parentElement?.textContent).toBe("1");
+  expect(screen.queryByText("deleted")).toBeNull();
+});
+
+it("keeps file options separate from installed targets and retains word wrap through searching", async () => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
+  const { container } = render(<FileViewerPanel tabId={id} />);
+  await screen.findByText("saved source.ts");
+  fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
+  expect(screen.getAllByRole("menuitem").map(item => item.textContent?.trim())).toEqual(["复制路径", "复制相对路径", "复制文件内容", "启用自动换行"]);
+  fireEvent.click(screen.getByRole("menuitem", { name: "复制相对路径" }));
+  await waitFor(() => expect(mocks.copy).toHaveBeenCalledWith("source.ts", "文件路径", "文件路径已复制。"));
+  fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "启用自动换行" }));
+  expect(container.querySelector(".mc-file-viewer")?.hasAttribute("data-word-wrap")).toBe(true);
+  const panel = screen.getByRole("region", { name: "文件查看器：source.ts" });
+  fireEvent.mouseDown(screen.getByText("saved source.ts"));
+  expect(document.activeElement).toBe(panel);
+  openFind(panel);
+  fireEvent.change(screen.getByRole("textbox", { name: "在文件中搜索" }), { target: { value: "saved" } });
+  expect(screen.getByText("1/1")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "关闭搜索" }));
+  expect(container.querySelector(".mc-file-viewer")?.hasAttribute("data-word-wrap")).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "打开选项菜单" }));
+  expect(screen.getAllByRole("menuitem").map(item => item.textContent?.trim())).toEqual(["Cursor", "打开所在文件夹", "另存为…"]);
+  expect(useAppStore.getState().draft).toBe("unsent");
 });

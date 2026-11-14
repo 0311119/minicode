@@ -2,6 +2,9 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { forwardRef, useEffect, useImperativeHandle, useState } from "react";
+import { createPortal } from "react-dom";
+import type { TerminalPanelHandle, TerminalPanelProps } from "../panels/TerminalPanel";
 import { useAppStore } from "../stores";
 import { BottomDock } from "./BottomDock";
 
@@ -26,17 +29,49 @@ vi.mock("../panels/GitPanel", () => ({
   GitPanel: () => <div>Git panel</div>,
 }));
 
+let terminalFixtureCount = 0;
+const terminalCreateMock = vi.fn();
+const terminalCloseMock = vi.fn(async (_id: string) => true);
 vi.mock("../panels/TerminalPanel", () => ({
-  TerminalPanel: () => <div>终端面板<textarea aria-label="终端阅读状态" defaultValue="" /></div>,
+  TerminalPanel: forwardRef<TerminalPanelHandle, TerminalPanelProps>(function TerminalFixture(props, ref) {
+    const [tabs, setTabs] = useState(() => Array.from({ length: terminalFixtureCount }, (_, index) => ({ id: `fixture-terminal-${index + 1}`, title: `终端 ${index + 1}` })));
+    const active = useAppStore(state => state.activeTerminalSessionId);
+    const panel = useAppStore(state => state.activeBottomTab);
+    useEffect(() => { props.onTabsChanged?.(tabs.map(tab => ({ ...tab, active: tab.id === active }))); }, [tabs, active, props.onTabsChanged]);
+    const close = async (id: string) => {
+      if (!await terminalCloseMock(id)) return false;
+      const wasActive = useAppStore.getState().activeTerminalSessionId === id;
+      const index = tabs.findIndex(tab => tab.id === id), remaining = tabs.filter(tab => tab.id !== id);
+      setTabs(remaining);
+      if (wasActive) useAppStore.getState().setActiveTerminalSession(remaining[Math.min(index, remaining.length - 1)]?.id ?? null);
+      props.onTabClosed?.(id, wasActive);
+      if (!remaining.length) props.onLastTabClosed?.();
+      return true;
+    };
+    useImperativeHandle(ref, () => ({
+      create: async () => { terminalCreateMock(); const count = ++terminalFixtureCount;
+        const tab = { id: `fixture-terminal-${count}`, title: `终端 ${count}` }; setTabs(current => [...current, tab]); useAppStore.getState().setActiveTerminalSession(tab.id); },
+      close, refresh: async () => {}, clear: async () => {},
+    }));
+    return <><div>终端面板<textarea aria-label="终端阅读状态" defaultValue="" /></div>{tabs.map(tab => props.tabHosts?.[tab.id] ? createPortal(<div {...props.tabInteractions?.(tab.id)}>
+      <button type="button" role="tab" id={`${props.tabIdPrefix}-${tab.id}`} aria-label={tab.title} aria-selected={tab.id === active && panel === "terminal"}
+        onClick={() => { props.onActivateTab?.(); useAppStore.getState().setActiveTerminalSession(tab.id); }}>{tab.title}</button>
+      <button type="button" aria-label={`关闭 ${tab.title}`} onClick={() => { void close(tab.id); }}>×</button>
+    </div>, props.tabHosts[tab.id], tab.id) : null)}</>;
+  }),
 }));
 
 describe("BottomDock", () => {
   beforeEach(() => {
+    terminalFixtureCount = 0;
+    terminalCreateMock.mockClear();
+    terminalCloseMock.mockReset().mockResolvedValue(true);
     useAppStore.setState({
       appMode: "code",
       dockCollapsed: false,
       dockHeight: 220,
       activeBottomTab: "budget",
+      activeTerminalSessionId: null,
       settingsOpen: false,
       skillsMarketplaceOpen: false,
       rightPanelExpanded: false,
@@ -57,6 +92,7 @@ describe("BottomDock", () => {
     expect(screen.getByText("模型用量")).toBeTruthy();
     expect(container.textContent).toContain("普通输入 55 · 缓存读取 20 · 缓存写入 5 · 提示词总量 80 · 命中 25% · 会话提示词 180 / 命中 39% / 3 轮");
     expect(container.textContent).toContain("推理 12 / 会话 24");
+    expect(screen.queryByRole("button", { name: "新建终端" })).toBeNull();
   });
 
   it("shows n/a when prompt usage exists but the provider reports no cache read", () => {
@@ -174,5 +210,49 @@ describe("BottomDock", () => {
     expect(useAppStore.getState().dockHeight).toBe(180);
     fireEvent.keyDown(separator, { key: "End" });
     expect(useAppStore.getState().dockHeight).toBe(520);
+  });
+
+  it("hosts real terminal sessions beside code panels and creates from the shared plus", async () => {
+    terminalFixtureCount = 2;
+    useAppStore.setState({ activeBottomTab: "terminal", activeTerminalSessionId: "fixture-terminal-1", draft: "Keep bottom draft" });
+    render(<BottomDock />);
+    const first = await screen.findByRole("tab", { name: "终端 1", exact: true });
+    const second = await screen.findByRole("tab", { name: "终端 2", exact: true });
+    expect(first.closest('[role="tablist"]')).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "终端", exact: true })).toBeNull();
+    fireEvent.keyDown(first, { key: "ArrowRight" });
+    expect(second.getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "新建终端", exact: true }));
+    expect(await screen.findByRole("tab", { name: "终端 3", exact: true })).toBeTruthy();
+    expect(terminalCreateMock).toHaveBeenCalledOnce();
+    expect(screen.getByRole("tab", { name: "Git", exact: true })).toBeTruthy();
+    expect(useAppStore.getState()).toMatchObject({ activeBottomTab: "terminal", activeTerminalSessionId: "fixture-terminal-3", draft: "Keep bottom draft" });
+  });
+
+  it("routes focused terminal actions before the right panel and closes the drawer only after the last success", async () => {
+    terminalFixtureCount = 2;
+    terminalCloseMock.mockResolvedValueOnce(false).mockResolvedValue(true);
+    useAppStore.setState({ activeBottomTab: "terminal", activeTerminalSessionId: "fixture-terminal-1", draft: "Keep bottom close draft" });
+    render(<BottomDock />);
+    await screen.findByRole("tab", { name: "终端 1", exact: true });
+    const second = await screen.findByRole("tab", { name: "终端 2", exact: true });
+    const surface = await screen.findByRole("textbox", { name: "终端阅读状态" });
+    const otherPanelRoute = vi.fn();
+    window.addEventListener("close-tab", otherPanelRoute);
+    try {
+      surface.focus(); fireEvent(window, new Event("next-tab"));
+      expect(second.getAttribute("aria-selected")).toBe("true");
+      surface.focus(); fireEvent(window, new Event("close-tab"));
+      await waitFor(() => expect(terminalCloseMock).toHaveBeenCalledTimes(1));
+      expect(second.getAttribute("aria-selected")).toBe("true");
+      expect(useAppStore.getState().dockCollapsed).toBe(false);
+      surface.focus(); fireEvent(window, new Event("close-tab"));
+      await waitFor(() => expect(screen.queryByRole("tab", { name: "终端 2", exact: true })).toBeNull());
+      expect(useAppStore.getState().activeTerminalSessionId).toBe("fixture-terminal-1");
+      surface.focus(); fireEvent(window, new Event("close-tab"));
+      await waitFor(() => expect(useAppStore.getState().dockCollapsed).toBe(true));
+      expect(otherPanelRoute).not.toHaveBeenCalled();
+      expect(useAppStore.getState().draft).toBe("Keep bottom close draft");
+    } finally { window.removeEventListener("close-tab", otherPanelRoute); }
   });
 });

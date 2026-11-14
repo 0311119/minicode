@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ClipboardCopy } from "lucide-react";
-import { ChevronDown, ChevronRight, ChevronUp, Columns2, Eye, EyeOff, FileText, FolderTree, LoaderCircle, MoreHorizontal, Search, X } from "../lib/icons";
+import { ChevronDown, ChevronRight, ChevronUp, FolderTree, LoaderCircle, MoreHorizontal, Search, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { useI18n } from "../i18n";
 import { Tip } from "../components/Tooltip";
@@ -20,12 +20,37 @@ import { copyText } from "../lib/clipboard";
 import { pushToast } from "../overlays/ToastContainer";
 import { MarkdownRenderer } from "../chat/messages/MarkdownRenderer";
 import { ConversationFilesTree } from "../shell/tabs/ConversationFilesTree";
-import { fileViewerRows } from "./file-viewer-rows";
+import { fileViewerRows, type FileViewerRow } from "./file-viewer-rows";
 import { PanelVisibilityContext, usePanelVisible } from "../shell/panelVisibility";
 import "./FileViewerPanel.css";
 
 export interface FileViewerPanelProps { tabId: string; active?: boolean }
 const NO_COLORIZED_FILE_ROWS: ReturnType<typeof fileViewerRows> = [];
+type FileViewerChange = { kind: "addition" | "modification" | "deletion"; placement: "line" | "before" | "after" };
+
+function fileViewerSourceChanges(rows: FileViewerRow[]) {
+  const changes = new Map<number, FileViewerChange[]>();
+  const lastLine = rows.reduce((line, row) => row.newLine ?? line, 1);
+  let nextLine = 1, deletions = 0;
+  let additions: FileViewerRow[] = [];
+  const add = (line: number, change: FileViewerChange) => changes.set(line, [...(changes.get(line) ?? []), change]);
+  const finish = () => {
+    if (additions.length) {
+      for (const row of additions) add(row.newLine!, { kind: deletions ? "modification" : "addition", placement: "line" });
+    } else if (deletions) {
+      const before = nextLine <= lastLine || nextLine <= 1;
+      add(Math.max(before ? nextLine : nextLine - 1, 1), { kind: "deletion", placement: before ? "before" : "after" });
+    }
+    deletions = 0; additions = [];
+  };
+  for (const row of rows) {
+    if (row.kind === "context") { finish(); nextLine = row.newLine! + 1; }
+    else if (row.kind === "del") deletions += 1;
+    else { additions.push(row); nextLine = row.newLine! + 1; }
+  }
+  finish();
+  return changes;
+}
 
 export function FileViewerPanel({ tabId, active = true }: FileViewerPanelProps) {
   const tab = useAppStore(state => state.workspaceFileTabs.find(value => value.id === tabId));
@@ -59,13 +84,11 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const [branchState, setBranches] = useState<{ key: string; value?: FileWorkspaceBranches; error?: string }>();
   const [baseSelection, setBaseSelection] = useState<{ key: string; value: string }>();
   const base = baseSelection?.key === gitOwnerKey ? baseSelection.value : "";
-  const setBase = (value: string) => setBaseSelection({ key: gitOwnerKey, value });
   const [patchState, setPatch] = useState<{ key: string; base: string; value: string }>();
   const patch = patchState?.key === fileKey && patchState.base === base ? patchState.value : "";
   const [comparisonLoading, setComparisonLoading] = useState(false);
   const [comparisonFailure, setComparisonError] = useState<{ key: string; base: string; message: string }>();
-  const [changes, setChanges] = useState(true);
-  const [split, setSplit] = useState(false);
+  const [wordWrap, setWordWrap] = useState(false);
   const [treeVisible, setTreeVisible] = useState(!tab.isPreview);
   const [treeRoot, setTreeRoot] = useState(tab.owner.browserRoot);
   const [treeRootSelected, setTreeRootSelected] = useState(false);
@@ -73,7 +96,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const [find, setFind] = useState(false);
   const [query, setQuery] = useState("");
   const [hit, setHit] = useState(0);
-  const [menu, setMenu] = useState<{ kind: "branches" | "open"; x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<{ kind: "viewer" | "open"; x: number; y: number } | null>(null);
   useEffect(() => { setMenu(null); }, [fileKey]);
   const [mediaSource, setMediaUrl] = useState<{ key: string; url: string }>();
   const mediaUrl = mediaSource?.key === refreshKey ? mediaSource.url : "";
@@ -117,7 +140,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   }, [gitOwnerKey, withinExecutionRoot, active, connected, version]);
 
   useEffect(() => {
-    if (!active || !connected || !changes || !isGitRepo || !base) return;
+    if (!active || !connected || !isGitRepo || !base) return;
     const operation = new AbortController();
     setComparisonError({ key: refreshKey, base, message: "" }); setPatch(undefined); setComparisonLoading(true);
     void readFileWorkspaceDiff(tab.owner, tab.path, base, operation.signal).then(value => {
@@ -125,7 +148,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
     }).catch(reason => { if (!operation.signal.aborted) setComparisonError({ key: refreshKey, base, message: reason instanceof Error ? reason.message : String(reason) }); })
       .finally(() => { if (!operation.signal.aborted) setComparisonLoading(false); });
     return () => { operation.abort(); setComparisonLoading(false); };
-  }, [fileKey, active, connected, isGitRepo, base, changes, version]);
+  }, [fileKey, active, connected, isGitRepo, base, version]);
 
   const media = preview?.media_type ?? "";
   const nativeMedia = /^(image\/|audio\/|video\/|application\/pdf)/.test(media);
@@ -143,8 +166,13 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   }, [fileKey, active, connected, media, nativeMedia, version, previewCurrent]);
 
   const previewingMarkdown = renderMarkdown && media === "text/markdown" && !find;
-  const rows = useMemo(() => fileViewerRows(preview?.content ?? "", comparisonError || comparisonLoading ? "" : patch, changes && isGitRepo), [preview?.content, patch, comparisonError, comparisonLoading, changes, isGitRepo]);
-  const showSource = !nativeMedia && preview?.kind !== "binary" && !previewingMarkdown;
+  const rows = useMemo(() => {
+    const source = fileViewerRows(preview?.content ?? "", "", false);
+    return source.length ? source : [{ text: "", kind: "context" as const, oldLine: 1, newLine: 1 }];
+  }, [preview?.content]);
+  const sourceChanges = useMemo(() => fileViewerSourceChanges(fileViewerRows(preview?.content ?? "",
+    comparisonError || comparisonLoading ? "" : patch, isGitRepo)), [preview?.content, patch, comparisonError, comparisonLoading, isGitRepo]);
+  const showSource = preview !== null && !nativeMedia && preview.kind !== "binary" && !previewingMarkdown;
   const syntax = useColorizedLines(active && showSource ? rows : NO_COLORIZED_FILE_ROWS, guessLanguageFromPath(tab.path));
   const hits = useMemo(() => query ? rows.flatMap((row, index) => row.text.toLocaleLowerCase().includes(query.toLocaleLowerCase()) ? [index] : []) : [], [rows, query]);
   useEffect(() => { setHit(0); }, [query]);
@@ -176,7 +204,15 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
     ...visibleTargets.filter(target => target.kind === "fileManager").map(target => ({ label: t("打开所在文件夹"), icon: <FileOpenTargetIcon target={target} />, onClick: () => { void external(target.id); } })),
     { label: t("另存为…"), onClick: () => { void save(); } },
   ];
-  const toggleMenu = (kind: "branches" | "open", button: HTMLButtonElement) => {
+  const copyPath = (relative = false) => copyText(relative ? tab.path : absolutePath, t("文件路径"), t("文件路径已复制。"));
+  const viewerItems: ContextMenuItem[] = [
+    { label: t("复制路径"), icon: <ClipboardCopy size={16} />, onClick: () => { void copyPath(); } },
+    { label: t("复制相对路径"), icon: <ClipboardCopy size={16} />, onClick: () => { void copyPath(true); } },
+    ...(!nativeMedia && preview?.kind !== "binary" ? [{ label: t("复制文件内容"), icon: <ClipboardCopy size={16} />, onClick: () => { void copy(); } }] : []),
+    ...(media === "text/markdown" ? [{ label: t(renderMarkdown ? "禁用富文本视图" : "启用富文本视图"), onClick: () => setRenderMarkdown(value => !value) }] : []),
+    ...(!nativeMedia && preview?.kind !== "binary" ? [{ label: t(wordWrap ? "禁用自动换行" : "启用自动换行"), onClick: () => setWordWrap(value => !value) }] : []),
+  ];
+  const toggleMenu = (kind: "viewer" | "open", button: HTMLButtonElement) => {
     const rect = button.getBoundingClientRect(); setMenu(value => value?.kind === kind ? null : { kind, x: rect.left, y: rect.bottom + 4 });
   };
   const action = (label: string, icon: ReactNode, onClick: () => void, pressed?: boolean) => <Tip content={label}><button type="button" aria-label={label} aria-pressed={pressed} onClick={onClick}>{icon}</button></Tip>;
@@ -188,46 +224,43 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
     while (index >= 0) { values.push(text.slice(from, index), <mark key={index}>{text.slice(index, index + query.length)}</mark>); from = index + query.length; index = text.toLocaleLowerCase().indexOf(query.toLocaleLowerCase(), from); }
     values.push(text.slice(from)); return values;
   };
-  const line = (index: number, side?: "old" | "new") => {
-    const row = rows[index], blank = side === "old" && row.kind === "add" || side === "new" && row.kind === "del";
-    return <div key={index} data-file-row={index} className="mc-file-viewer-line" data-kind={blank ? "context" : row.kind} data-search-hit={hits.length > 0 && hits[hit % hits.length] === index}>
-      <span className="mc-file-viewer-number">{blank ? "" : side === "old" ? row.oldLine : row.newLine ?? row.oldLine}</span>
-      {blank ? <code /> : query ? <code>{highlight(row.text) || " "}</code> : syntax?.[index] ? <code dangerouslySetInnerHTML={{ __html: syntax[index] }} /> : <code>{row.text || " "}</code>}
+  const line = (index: number) => {
+    const row = rows[index], number = row.newLine!;
+    return <div key={index} data-file-row={index} className="mc-file-viewer-line" data-search-hit={hits.length > 0 && hits[hit % hits.length] === index}>
+      <span className="mc-file-viewer-number">{sourceChanges.get(number)?.map((change, changeIndex) => <span key={changeIndex}
+        className="mc-file-viewer-change" aria-hidden="true" data-file-change-kind={change.kind} data-file-change-placement={change.placement}
+        data-file-change-run-start={change.placement === "line" && !sourceChanges.get(number - 1)?.some(value => value.kind === change.kind && value.placement === "line") ? "" : undefined}
+        data-file-change-run-end={change.placement === "line" && !sourceChanges.get(number + 1)?.some(value => value.kind === change.kind && value.placement === "line") ? "" : undefined} />)}{number}</span>
+      {query ? <code>{highlight(row.text) || " "}</code> : syntax?.[index] ? <code dangerouslySetInnerHTML={{ __html: syntax[index] }} /> : <code>{row.text || " "}</code>}
     </div>;
   };
 
-  return <section className="mc-file-viewer" data-compact-markdown={compactMarkdown || undefined} aria-label={t("文件查看器：{v0}", { v0: tab.title })} onKeyDown={event => {
+  return <section className="mc-file-viewer" tabIndex={-1} data-compact-markdown={compactMarkdown || undefined} data-word-wrap={wordWrap || undefined} aria-label={t("文件查看器：{v0}", { v0: tab.title })} onKeyDown={event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") { event.preventDefault(); event.stopPropagation(); setFind(true); }
   }}>
     <div className="mc-file-viewer-header">
-    <nav className="mc-file-viewer-path" aria-label={t("文件路径")}>{compactMarkdown
-      ? <button type="button" title={absolutePath} onClick={() => { setTreeVisible(true); changeTreeRoot(tab.owner.browserRoot); }}>{segments.at(-1)}</button>
-      : segments.map((segment, index) => <span key={index} style={{ display: "contents" }}>
+    <nav className="mc-file-viewer-path" title={absolutePath} aria-label={t("文件路径")}>{segments.map((segment, index) => <span key={index} className="mc-file-viewer-path-segment">
       {index > 0 && <ChevronRight size={12} />}<button type="button" onClick={() => {
         if (index === segments.length - 1) return;
         setTreeVisible(true); changeTreeRoot(index === 0 ? tab.owner.browserRoot : workspaceFileAbsolutePath(tab.owner, segments.slice(1, index + 1).join("/")));
       }}>{segment}</button></span>)}</nav>
     <div className="mc-file-viewer-toolbar">
-      {branches?.is_git_repo && <><button type="button" aria-label={t("文件比较基线")} aria-haspopup="menu" aria-expanded={menu?.kind === "branches"} onClick={event => toggleMenu("branches", event.currentTarget)}>{base}<ChevronDown size={13} /></button>
-        {action(t(changes ? "隐藏更改" : "显示更改"), changes ? <EyeOff size={16} /> : <Eye size={16} />, () => setChanges(value => !value), changes)}</>}
-      <span className="mc-file-viewer-toolbar-spacer" />
-      {media === "text/markdown" && (compactMarkdown
-        ? <button type="button" className="mc-file-viewer-source-toggle" onClick={() => setRenderMarkdown(value => !value)}>{t(renderMarkdown ? "查看源代码" : "查看预览")}</button>
-        : action(t(renderMarkdown ? "查看源代码" : "渲染 Markdown"), <FileText size={16} />, () => setRenderMarkdown(value => !value), renderMarkdown))}
-      {compactMarkdown && action(t("复制文件内容"), <ClipboardCopy size={16} />, () => { void copy(); })}
-      {compactMarkdown && primary && <button type="button" className="mc-file-viewer-open-target" aria-label={t("在 {v0} 中打开", { v0: primary.label })} onClick={() => { void external(primary.id); }}><FileOpenTargetIcon target={primary} />{t("打开")}</button>}
-      {!nativeMedia && preview?.kind !== "binary" && action(t("在文件中搜索"), <Search size={16} />, () => setFind(value => !value), find)}
-      {branches?.is_git_repo && changes && action(t(split ? "切换到统一差异视图" : "切换到拆分差异视图"), <Columns2 size={16} />, () => setSplit(value => !value))}
+      {action(t("复制路径"), <ClipboardCopy size={16} />, () => { void copyPath(); })}
+      <Tip content={t("文件查看选项")}><button type="button" aria-label={t("文件查看选项")} aria-haspopup="menu" aria-expanded={menu?.kind === "viewer"} onClick={event => toggleMenu("viewer", event.currentTarget)}><MoreHorizontal size={17} /></button></Tip>
+      <div className="mc-file-viewer-open">
+        {primary && <Tip content={t("在 {v0} 中打开", { v0: primary.label })}><button type="button" aria-label={t("在 {v0} 中打开", { v0: primary.label })} onClick={() => { void external(primary.id); }}><FileOpenTargetIcon target={primary} />{t("打开")}</button></Tip>}
+        <Tip content={t("打开选项菜单")}><button type="button" aria-label={t("打开选项菜单")} aria-haspopup="menu" aria-expanded={menu?.kind === "open"} onClick={event => toggleMenu("open", event.currentTarget)}>{!primary && t("打开")}<ChevronDown size={14} /></button></Tip>
+      </div>
       {action(t("切换文件树"), <FolderTree size={16} />, () => setTreeVisible(value => !value), treeVisible)}
-      {!compactMarkdown && primary && action(t("在 {v0} 中打开", { v0: primary.label }), <FileOpenTargetIcon target={primary} />, () => { void external(primary.id); })}
-      <button type="button" aria-label={t("打开选项菜单")} aria-haspopup="menu" aria-expanded={menu?.kind === "open"} onClick={event => toggleMenu("open", event.currentTarget)}><MoreHorizontal size={17} /></button>
     </div>
     </div>
     {find && <div className="mc-file-viewer-find"><Search size={14} /><input ref={findInput} aria-label={t("在文件中搜索")} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
       if (event.key === "Escape") { event.stopPropagation(); setFind(false); setQuery(""); }
       if (event.key === "Enter" && hits.length) { event.preventDefault(); setHit(value => (value + (event.shiftKey ? -1 : 1) + hits.length) % hits.length); }
     }} /><span>{hits.length ? `${hit % hits.length + 1}/${hits.length}` : "0/0"}</span><button type="button" aria-label={t("上一个匹配项")} disabled={!hits.length} onClick={() => setHit(value => (value - 1 + hits.length) % hits.length)}><ChevronUp size={14} /></button><button type="button" aria-label={t("下一个匹配项")} disabled={!hits.length} onClick={() => setHit(value => (value + 1) % hits.length)}><ChevronDown size={14} /></button><button type="button" aria-label={t("关闭搜索")} onClick={() => { setFind(false); setQuery(""); }}><X size={14} /></button></div>}
-    <div className="mc-file-viewer-body"><div className="mc-file-viewer-content" ref={codeRoot} aria-busy={comparisonLoading || loading}>
+    <div className="mc-file-viewer-body"><div className="mc-file-viewer-content" ref={codeRoot} aria-busy={comparisonLoading || loading} onMouseDownCapture={event => {
+      if (event.button === 0) event.currentTarget.closest<HTMLElement>(".mc-file-viewer")!.focus({ preventScroll: true });
+    }}>
       {loading && !preview || mediaLoading || nativeMedia && !previewCurrent && !error ? <div className="mc-file-viewer-message" role="status"><LoaderCircle size={18} className="animate-spin" aria-label={t("正在加载文件…")} /></div> : error ? <div className="mc-file-viewer-message" role="alert">{error}</div> : <>
         {comparisonError && <div className="mc-file-viewer-message" role="status">{comparisonError}</div>}
         {preview?.parse_warning && <div className="mc-file-viewer-message">{preview.parse_warning}</div>}
@@ -239,11 +272,11 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
           : mediaUrl && media.startsWith("video/") ? <video className="mc-file-viewer-media" controls src={mediaUrl} />
           : preview?.kind === "binary" ? <div className="mc-file-viewer-message">{t("不支持应用内预览。此文件是二进制文件，无法提取可显示文本。")}</div>
           : previewingMarkdown ? <div className="md-prose mc-file-viewer-markdown"><MarkdownRenderer content={preview?.content ?? ""} workspaceRoot={tab.owner.browserRoot} documentDirectory={absolutePath.replace(/[\\/][^\\/]*$/, "")} conversationId={tab.owner.conversationId ?? undefined} fileOwner={tab.owner} /></div>
-          : <div className="mc-file-viewer-code">{split && changes && branches?.is_git_repo ? <div className="mc-file-viewer-split"><div>{rows.map((_, index) => line(index, "old"))}</div><div>{rows.map((_, index) => line(index, "new"))}</div></div> : rows.map((_, index) => line(index))}</div>}
+          : <div className="mc-file-viewer-code">{rows.map((_, index) => line(index))}</div>}
       </>}
     </div>{treeVisible && <aside className="mc-file-viewer-tree"><ConversationFilesTree key={`${treeOwner.executionCwd}:${treeRoot}`} owner={treeOwner} browserRoot={treeRoot} rootSelected={treeRootSelected} connected={active && connected} version={treeVersion} onRootChange={changeTreeRoot}
       comparison={treeOwner === tab.owner && workspaceRootsEqual(treeRoot, tab.owner.executionCwd) ? branches : undefined}
       comparisonBase={treeOwner === tab.owner && workspaceRootsEqual(treeRoot, tab.owner.executionCwd) ? base : undefined} /></aside>}</div>
-    {menu && <ContextMenu position={menu} onClose={() => setMenu(null)} ariaLabel={t(menu.kind === "open" ? "打开选项菜单" : "文件比较基线")} items={menu.kind === "open" ? openItems : [...new Set(["HEAD", ...(branches?.branches ?? [])])].map(value => ({ label: value, checked: base === value, checkType: "radio", onClick: () => setBase(value) }))} />}
+    {menu && <ContextMenu position={menu} onClose={() => setMenu(null)} ariaLabel={t(menu.kind === "open" ? "打开选项菜单" : "文件查看选项")} items={menu.kind === "open" ? openItems : viewerItems} />}
   </section>;
 }
