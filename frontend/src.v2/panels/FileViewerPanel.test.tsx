@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => {
   Object.defineProperty(window, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
   return { preview: vi.fn(), branches: vi.fn(), diff: vi.fn(), original: vi.fn(), external: vi.fn(), save: vi.fn(), copy: vi.fn(),
-    colorize: vi.fn((_lines: unknown[]) => null), createUrl: vi.fn((_blob: Blob) => ""), revokeUrl: vi.fn((_url: string) => {}) };
+    colorize: vi.fn((_lines: unknown[]): string[] | null => null), createUrl: vi.fn((_blob: Blob) => ""), revokeUrl: vi.fn((_url: string) => {}) };
 });
 vi.mock("../protocol/ws-outbox", () => ({ sendClientCommand: vi.fn() }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: "file-viewer-session" }) }));
@@ -37,7 +37,7 @@ beforeEach(() => {
   useAppStore.setState({ workspaceFileTabs: [], isConnected: true, conversationId: null, workingDirectory: "C:/home", previewArtifact: null,
     fileTreeVersion: 0, fileChanges: [], draft: "unsent", panelSlots: [{ id: "chat", kind: "chat", focused: true }], conversations: [] });
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 const gitBranches = (base = "main") => ({ is_git_repo: true, current_branch: "feature", default_base_branch: base, branches: [base, "feature"], commits: [] });
 const openFind = (panel: HTMLElement) => fireEvent.keyDown(panel, { key: "f", ctrlKey: true });
@@ -45,6 +45,72 @@ const toggleRichView = (enabled: boolean) => {
   fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
   fireEvent.click(screen.getByRole("menuitem", { name: enabled ? "启用富文本视图" : "禁用富文本视图" }));
 };
+
+it.each(["active", "ancestor"])("retains highlighted source nodes and a fresh preview on %s reactivation", async source => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  const markup = ['<span style="color: red">first</span>', '<span style="color: blue">last</span>'];
+  mocks.preview.mockResolvedValue({ path: "source.ts", file_name: "source.ts", content: "first\nlast\n", media_type: "text/plain", kind: "text", truncated: false });
+  mocks.colorize.mockImplementation(rows => rows.length ? markup : null);
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
+  const panel = (visible: boolean) => <PanelVisibilityContext.Provider value={source === "ancestor" ? visible : true}>
+    <FileViewerPanel tabId={id} active={source === "active" ? visible : true} />
+  </PanelVisibilityContext.Provider>;
+  const view = render(panel(true));
+  await screen.findByText("first");
+  const nodes = [...view.container.querySelectorAll(".mc-file-viewer-line code > span")];
+  const expectRetainedNodes = () => {
+    const current = [...view.container.querySelectorAll(".mc-file-viewer-line code > span")];
+    expect(current).toHaveLength(nodes.length);
+    current.forEach((node, index) => expect(node).toBe(nodes[index]));
+  };
+  const content = view.container.querySelector<HTMLElement>(".mc-file-viewer-content")!;
+  content.scrollTop = 120;
+  fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
+  expectRetainedNodes();
+  view.rerender(panel(false));
+  expect(mocks.colorize.mock.lastCall?.[0]).toEqual([]);
+  expectRetainedNodes();
+  view.rerender(panel(true));
+  await act(async () => {});
+  expect(mocks.preview).toHaveBeenCalledTimes(1);
+  expectRetainedNodes();
+  expect(content.scrollTop).toBe(120);
+  expect(useAppStore.getState().draft).toBe("unsent");
+});
+
+it("revalidates the retained preview at the native five-second freshness boundary", async () => {
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
+  const view = render(<FileViewerPanel tabId={id} />);
+  await screen.findByText("saved source.ts");
+  view.rerender(<FileViewerPanel tabId={id} active={false} />);
+  now = 4_999;
+  view.rerender(<FileViewerPanel tabId={id} />);
+  await act(async () => {});
+  expect(mocks.preview).toHaveBeenCalledTimes(1);
+  view.rerender(<FileViewerPanel tabId={id} active={false} />);
+  mocks.preview.mockResolvedValue({ path: "source.ts", file_name: "source.ts", content: "fresh disk bytes", media_type: "text/plain", kind: "text", truncated: false });
+  now = 5_000;
+  view.rerender(<FileViewerPanel tabId={id} />);
+  await screen.findByText("fresh disk bytes");
+  expect(mocks.preview).toHaveBeenCalledTimes(2);
+});
+
+it("revalidates after a reconnect while the file is hidden", async () => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
+  const view = render(<FileViewerPanel tabId={id} />);
+  await screen.findByText("saved source.ts");
+  view.rerender(<FileViewerPanel tabId={id} active={false} />);
+  act(() => useAppStore.setState({ isConnected: false }));
+  act(() => useAppStore.setState({ isConnected: true }));
+  mocks.preview.mockResolvedValue({ path: "source.ts", file_name: "source.ts", content: "changed while disconnected", media_type: "text/plain", kind: "text", truncated: false });
+  view.rerender(<FileViewerPanel tabId={id} />);
+  await screen.findByText("changed while disconnected");
+  expect(mocks.preview).toHaveBeenCalledTimes(2);
+});
 
 it.each(["active", "ancestor"])("retires file menus on %s hiding and retains reading state and drafts", async (source) => {
   const owner = { scopeId: "home:C:/home", conversationId: null, executionCwd: "C:/home", browserRoot: "C:/home" };
