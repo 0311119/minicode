@@ -1,6 +1,6 @@
 /*
  * Tooltips live in a body portal so pane overflow cannot clip them. Pointer
- * hints use a CSS delay; keyboard focus is immediate. The trigger retains
+ * hints use the shared hover delay; keyboard focus is immediate. The trigger retains
  * its accessible label and the bubble is a visual supplement.
  */
 
@@ -26,21 +26,4 @@
   white-space: normal;
   box-shadow: var(--shadow-refined);
   pointer-events: none;
-  animation: mc-tip-enter var(--duration-fast) var(--easing-enter) both;
-  animation-delay: calc(var(--duration-fast) + var(--duration-base));
-}
-
-.mc-tip-bubble[data-focused="true"] {
-  animation-delay: 0ms;
-}
-
-@keyframes mc-tip-enter {
-  from { opacity: 0; transform: translateY(2px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  html:not([data-reduced-motion="false"]) .mc-tip-bubble {
-    animation: none;
-  }
 }

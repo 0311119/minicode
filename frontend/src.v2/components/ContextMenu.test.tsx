@@ -13,7 +13,7 @@ const menuLayout = (width: number, height: number) => {
 };
 
 describe("ContextMenu keyboard navigation", () => {
-  it.each(["pointer", "keyboard"])("opens again with %s while its previous exit is still running", (input) => {
+  it.each(["pointer", "keyboard"])("closes immediately and opens again with %s", (input) => {
     vi.useFakeTimers();
     const Owner = () => {
       const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
@@ -25,16 +25,14 @@ describe("ContextMenu keyboard navigation", () => {
     const trigger = screen.getByRole("button", { name: "Options" });
     trigger.focus(); fireEvent.click(trigger);
     const previous = screen.getByRole("menu");
-    previous.style.animationDuration = "0.1s";
     fireEvent.keyDown(previous, { key: "Escape" });
-    expect(previous.inert).toBe(true);
+    expect(document.body.contains(previous)).toBe(false);
     if (input === "pointer") { fireEvent.pointerDown(trigger); fireEvent.click(trigger); }
     else fireEvent.keyDown(trigger, { key: "ArrowDown" });
     const reopened = screen.getByRole("menu");
     expect(reopened).not.toBe(previous);
     act(() => vi.advanceTimersByTime(100));
     expect(screen.getByRole("menu")).toBe(reopened);
-    expect(reopened.inert).not.toBe(true);
   });
 
   it("retires an open menu and flyout when its retained panel hides without selecting or restoring hidden focus", () => {
@@ -311,17 +309,15 @@ describe("ContextMenu keyboard navigation", () => {
     view.unmount(); trigger.remove(); target.remove();
   });
 
-  it("releases keyboard and pointer input during exit and runs the action exactly once without stealing its focus", () => {
+  it("closes before running the selected action once and preserves the action's focus", () => {
     vi.useFakeTimers();
     const target = document.createElement("input"); document.body.append(target);
     const action = vi.fn(() => target.focus()), close = vi.fn();
     const view = render(<ContextMenu position={{ x: 0, y: 0 }} onClose={close} items={[{ label: "Open", onClick: action }]} />);
-    const menu = screen.getByRole("menu"), item = screen.getByRole("menuitem", { name: "Open" });
-    menu.style.animationDuration = "0.1s";
+    const item = screen.getByRole("menuitem", { name: "Open" });
     fireEvent.click(item);
-    expect(menu.inert).toBe(true);
-    expect(menu.getAttribute("aria-hidden")).toBe("true");
-    expect(close).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(action.mock.invocationCallOrder[0]);
     expect(action).toHaveBeenCalledOnce();
     fireEvent.click(item);
     expect(action).toHaveBeenCalledOnce();
@@ -331,15 +327,15 @@ describe("ContextMenu keyboard navigation", () => {
     view.unmount(); target.remove();
   });
 
-  it("cancels a pending exit when the menu owner unmounts", () => {
+  it("does not schedule another dismissal after the menu owner unmounts", () => {
     vi.useFakeTimers();
     const close = vi.fn();
     const view = render(<ContextMenu position={{ x: 0, y: 0 }} onClose={close} items={[{ label: "Open" }]} />);
-    const menu = screen.getByRole("menu"); menu.style.animationDuration = "0.1s";
+    const menu = screen.getByRole("menu");
     fireEvent.keyDown(menu, { key: "Escape" });
     view.unmount();
     act(() => vi.advanceTimersByTime(200));
-    expect(close).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
   });
   it("keeps a menu on screen after a negative launcher coordinate and a viewport resize", () => {
     menuLayout(200, 180);

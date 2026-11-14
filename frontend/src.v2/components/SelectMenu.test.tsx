@@ -21,7 +21,7 @@ const ControlledSelect = ({ disabled = false }: { disabled?: boolean }) => {
 describe("SelectMenu", () => {
   afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
-  it.each(["", "settings-select"])("restores keyboard navigation when a %s select reopens during its exit", async (className) => {
+  it.each(["", "settings-select"])("closes a %s select immediately and restores keyboard navigation on reopen", async (className) => {
     vi.useFakeTimers();
     const change = vi.fn();
     render(<SelectMenu ariaLabel="Scope" className={className} value="user" onValueChange={change}>
@@ -32,14 +32,13 @@ describe("SelectMenu", () => {
     fireEvent.keyDown(trigger, { key: "ArrowDown" });
     await act(async () => { await Promise.resolve(); });
     const menu = screen.getByRole("listbox");
-    menu.style.animationDuration = "0.1s";
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(document.activeElement).toBe(trigger);
-    expect(menu.inert).toBe(true);
+    expect(document.body.contains(menu)).toBe(false);
     fireEvent.keyDown(trigger, { key: "ArrowDown" });
     await act(async () => { await Promise.resolve(); });
     const reopened = screen.getByRole("listbox");
-    expect(reopened.inert).not.toBe(true);
+    expect(reopened).not.toBe(menu);
     expect(reopened.contains(document.activeElement)).toBe(true);
     act(() => vi.advanceTimersByTime(100));
     expect(screen.getByRole("listbox")).toBe(reopened);
@@ -178,7 +177,7 @@ describe("SelectMenu", () => {
     fireEvent(trigger, new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
     const menu = screen.getByRole("listbox");
     const check = screen.getByRole("option", { name: "User" }).querySelector(".mc-select-check svg");
-    expect(check?.getAttribute("viewBox")).toBe("0 0 16 16");
+    expect(check?.getAttribute("viewBox")).toBe("0 0 24 24");
     expect(check?.getAttribute("width")).toBe("16");
     expect(onOpen).toHaveBeenCalledTimes(1);
     fireEvent.click(trigger, { detail: 1 });
@@ -307,7 +306,7 @@ describe("SelectMenu", () => {
     const { container } = render(<ControlledSelect />);
 
     const trigger = screen.getByRole("button", { name: "推理强度，当前：自动" });
-    expect(trigger.querySelector("svg")?.getAttribute("viewBox")).toBe("0 0 24 24");
+    expect(trigger.querySelector("svg")?.getAttribute("viewBox")).toBe("0 0 16 16");
     expect(trigger.querySelector("svg")?.getAttribute("width")).toBe("15");
     fireEvent.click(trigger);
     fireEvent.click(screen.getByRole("option", { name: "高" }));

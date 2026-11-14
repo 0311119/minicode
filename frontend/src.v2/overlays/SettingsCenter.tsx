@@ -81,7 +81,6 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     });
     return () => {
       cancelAnimationFrame(frame);
-      if (previous.isConnected && (page.contains(document.activeElement) || document.activeElement === document.body)) previous.focus({ preventScroll: true });
     };
   }, [settingsOpen]);
 

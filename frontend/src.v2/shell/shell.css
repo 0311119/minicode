@@ -198,7 +198,7 @@ html[data-theme="dark"] ::selection {
 .mc-sidebar-heading { display: flex; align-items: center; gap: 4px; height: var(--sidebar-navigation-header-height); min-height: var(--sidebar-navigation-header-height); }
 .mc-sidebar-heading-actions { display: flex; gap: 1px; margin-left: auto; }
 .mc-sidebar-mode-toggle { display: inline-flex; align-items: center; min-height: 32px; gap: 5px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
-.mc-sidebar-mode-menu { position: fixed; width: min(280px, calc(100vw - 24px)); padding: 6px; z-index: var(--z-popover); --mc-menu-origin: top left; }
+.mc-sidebar-mode-menu { position: fixed; width: min(280px, calc(100vw - 24px)); padding: 6px; z-index: var(--z-popover); }
 .mc-sidebar-mode-menu > button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 10px; border: 0; background: transparent; color: var(--text-primary); text-align: left; font: inherit; cursor: pointer; }
 .mc-sidebar-mode-menu > button:hover,
 .mc-sidebar-mode-menu > button:focus-visible { background: var(--workbench-hover); }
@@ -752,7 +752,6 @@ html[data-theme="light"] .workbench-home {
   width: min(540px, calc(100% - 24px));
   visibility: visible;
   pointer-events: auto;
-  animation: mc-floating-composer-in var(--duration-fast) var(--easing-enter) both;
 }
 
 #root .workbench-primary[data-floating="true"] .chat-pane .composer-container {
@@ -762,11 +761,6 @@ html[data-theme="light"] .workbench-home {
   box-shadow: var(--shadow-medium) !important;
 }
 .workbench-primary[data-floating="true"] .chat-turn-change-summary { display: none; }
-
-@keyframes mc-floating-composer-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
-}
 
 .mc-sidebar-nav {
   gap: 2px;
@@ -1282,10 +1276,6 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
   transform: none;
 }
 
-.mc-sidebar-panel-view {
-  animation: mc-sidebar-panel-view-in var(--duration-base) var(--easing-enter) both;
-}
-
 .mc-sidebar-panel-view > .panel-content-wrapper {
   animation: none;
 }
@@ -1294,11 +1284,6 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
    its files, diffs and browser toolbar at every intermediate animation width. */
 .mc-sidebar-right[data-embedded="false"][data-expanded="false"] > .mc-sidebar-right-content > :is(.mc-sidebar-right-header, .mc-sidebar-panel-view) {
   width: var(--right-sidebar-width);
-}
-
-.mc-workspace-folder-glyph {
-  transform-origin: 50% 60%;
-  animation: mc-workspace-folder-glyph-in var(--duration-fast) var(--easing-enter) both;
 }
 
 .mc-workspace-group-body {
@@ -1310,43 +1295,6 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
 .mc-workspace-group-body-inner {
   min-height: 0;
   overflow: hidden;
-}
-
-.mc-narrow-drawer-backdrop {
-  animation: mc-shell-backdrop-in var(--duration-base) var(--easing-standard) both;
-}
-
-.mc-narrow-drawer-surface[data-side="left"] {
-  animation: mc-shell-drawer-left-in var(--duration-surface) var(--easing-enter) both;
-}
-
-.mc-narrow-drawer-surface[data-side="right"] {
-  animation: mc-shell-drawer-right-in var(--duration-surface) var(--easing-enter) both;
-}
-
-@keyframes mc-workspace-folder-glyph-in {
-  from { opacity: 0.45; transform: scale(0.9); }
-  to { opacity: 1; transform: scale(1); }
-}
-
-@keyframes mc-sidebar-panel-view-in {
-  from { opacity: 0; transform: translateY(3px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-@keyframes mc-shell-backdrop-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-
-@keyframes mc-shell-drawer-left-in {
-  from { opacity: 0; transform: translateX(-16px); }
-  to { opacity: 1; transform: translateX(0); }
-}
-
-@keyframes mc-shell-drawer-right-in {
-  from { opacity: 0; transform: translateX(16px); }
-  to { opacity: 1; transform: translateX(0); }
 }
 
 @keyframes mc-session-status-spin {

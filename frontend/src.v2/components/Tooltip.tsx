@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 export type TipSide = "top" | "bottom";
@@ -9,21 +9,77 @@ interface TipProps {
   children: ReactNode;
 }
 
-export function Tip({ content, side = "top", children }: TipProps) {
+type HintGroup = { skipUntil: number; close?: () => void };
+const HintContext = createContext<HintGroup | null>(null);
+
+export function TipProvider({ children }: { children: ReactNode }) {
+  const group = useRef<HintGroup>({ skipUntil: 0 });
+  return <HintContext.Provider value={group.current}>{children}</HintContext.Provider>;
+}
+
+export function Tip(props: TipProps) {
+  const group = useContext(HintContext);
+  return group ? <Hint {...props} group={group} /> : <TipProvider><Tip {...props} /></TipProvider>;
+}
+
+function Hint({ content, side = "top", children, group }: TipProps & { group: HintGroup }) {
   const anchor = useRef<HTMLSpanElement>(null);
   const bubble = useRef<HTMLSpanElement>(null);
-  const [hovered, setHovered] = useState(false);
-  const [focused, setFocused] = useState(false);
+  const timer = useRef<number>();
+  const entered = useRef(false);
+  const [open, setOpen] = useState(false);
   const [position, setPosition] = useState({ left: 0, top: 0 });
-  const open = hovered || focused;
+  const close = useCallback(() => {
+    window.clearTimeout(timer.current);
+    timer.current = undefined;
+    if (group.close === close) {
+      group.close = undefined;
+      group.skipUntil = performance.now() + 300;
+    }
+    setOpen(false);
+  }, [group]);
+  const show = () => {
+    window.clearTimeout(timer.current);
+    timer.current = undefined;
+    group.close?.();
+    group.close = close;
+    group.skipUntil = Infinity;
+    setOpen(true);
+  };
+  const hover = (event: React.PointerEvent) => {
+    if (event.pointerType === "touch" || entered.current) return;
+    entered.current = true;
+    if (performance.now() < group.skipUntil) show();
+    else timer.current = window.setTimeout(show, 150);
+  };
+
+  useLayoutEffect(() => () => {
+    window.clearTimeout(timer.current);
+    if (group.close === close) {
+      group.close = undefined;
+      group.skipUntil = performance.now() + 300;
+    }
+  }, [group, close]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    };
+    document.addEventListener("keydown", dismiss, true);
+    return () => document.removeEventListener("keydown", dismiss, true);
+  }, [open, close]);
 
   useLayoutEffect(() => {
     if (!open) return;
     const place = () => {
       const target = anchor.current!.getBoundingClientRect();
       const hint = bubble.current!.getBoundingClientRect();
-      const above = target.top - hint.height - 6;
-      const below = target.bottom + 6;
+      const above = target.top - hint.height - 2;
+      const below = target.bottom + 2;
       const preferred = side === "top" ? above : below;
       const alternate = side === "top" ? below : above;
       const top = preferred < 8 || preferred + hint.height > window.innerHeight - 8 ? alternate : preferred;
@@ -47,18 +103,14 @@ export function Tip({ content, side = "top", children }: TipProps) {
 
   return (
     <span ref={anchor} className="mc-tip"
-      onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}
-      onFocus={() => setFocused(true)} onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
-      }}
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && open) {
-          if (focused) { event.preventDefault(); event.stopPropagation(); }
-          setHovered(false); setFocused(false);
-        }
+      onPointerEnter={hover} onPointerMove={hover}
+      onPointerLeave={() => { entered.current = false; close(); }}
+      onPointerDown={close} onClick={close}
+      onFocus={(event) => { if (event.target.matches(":focus-visible")) show(); }} onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) close();
       }}>
       {children}
-      {open && createPortal(<span ref={bubble} className="mc-tip-bubble" data-focused={focused} style={position} aria-hidden="true">
+      {open && createPortal(<span ref={bubble} className="mc-tip-bubble" style={position} aria-hidden="true">
         {content}
       </span>, document.body)}
     </span>

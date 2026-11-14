@@ -29,69 +29,39 @@ interface AlertOptions {
   confirmLabel?: string;
 }
 
-export function showConfirm(options: ConfirmOptions): Promise<boolean> {
+/**
+ * Each dialog owns a root on the body. Unmounting restores the opener's focus
+ * before the caller receives the result.
+ */
+function mountDialog<Result>(render: (finish: (result: Result) => void) => ReactNode): Promise<Result> {
   return new Promise((resolve) => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
-    const cleanup = () => {
+    const finish = (result: Result) => {
       root.unmount();
       container.remove();
+      resolve(result);
     };
-    root.render(
-      <AppLanguageBridge><ConfirmDialog
-        {...options}
-        onResult={(ok) => { cleanup(); resolve(ok); }}
-      /></AppLanguageBridge>,
-    );
+    root.render(<AppLanguageBridge>{render(finish)}</AppLanguageBridge>);
   });
+}
+
+export function showConfirm(options: ConfirmOptions): Promise<boolean> {
+  return mountDialog<boolean>(finish => <ConfirmDialog {...options} onResult={finish} />);
 }
 
 /** A secondary action is distinct from closing the dialog. */
 export function showChoice(options: ConfirmOptions): Promise<boolean | null> {
-  return new Promise((resolve) => {
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    const finish = (result: boolean | null) => { root.unmount(); container.remove(); resolve(result); };
-    root.render(<AppLanguageBridge><ConfirmDialog {...options} onResult={finish} onDismiss={() => finish(null)} /></AppLanguageBridge>);
-  });
+  return mountDialog<boolean | null>(finish => <ConfirmDialog {...options} onResult={finish} onDismiss={() => finish(null)} />);
 }
 
 export function showAlert(options: AlertOptions): Promise<void> {
-  return new Promise((resolve) => {
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    const cleanup = () => {
-      root.unmount();
-      container.remove();
-    };
-    root.render(
-      <AppLanguageBridge><AlertDialog
-        {...options}
-        onClose={() => { cleanup(); resolve(); }}
-      /></AppLanguageBridge>,
-    );
-  });
+  return mountDialog<void>(finish => <AlertDialog {...options} onClose={() => finish()} />);
 }
 
 export function showPrompt(options: PromptOptions): Promise<string | null> {
-  return new Promise((resolve) => {
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    const cleanup = () => {
-      root.unmount();
-      container.remove();
-    };
-    root.render(
-      <AppLanguageBridge><PromptDialog
-        {...options}
-        onResult={(val) => { cleanup(); resolve(val); }}
-      /></AppLanguageBridge>,
-    );
-  });
+  return mountDialog<string | null>(finish => <PromptDialog {...options} onResult={finish} />);
 }
 
 // --- Dialog Components ---

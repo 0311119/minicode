@@ -406,7 +406,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     expect(screen.getByPlaceholderText("搜索快捷键")).toHaveProperty("value", "终端");
   });
 
-  it("allows nonmodal settings focus to reach the rail and restores only the actual closing trigger", async () => {
+  it("allows nonmodal settings focus to reach the rail and preserves explicit navigation", async () => {
     useAppStore.setState({ settingsOpen: false, draft: "Retained workspace draft" });
     render(<><button onClick={() => useAppStore.getState().toggleSettings()}>Open settings</button>
       <button onClick={() => useAppStore.setState({ settingsOpen: false })}>Rail destination</button><SettingsCenter /></>);
@@ -420,7 +420,6 @@ describe("SettingsCenter reasoning effort visibility", () => {
     rail.dispatchEvent(tab); expect(tab.defaultPrevented).toBe(false);
     search.focus(); fireEvent.keyDown(search, { key: "Escape" });
     expect(useAppStore.getState().settingsOpen).toBe(false);
-    expect(document.activeElement).toBe(opener);
     fireEvent.click(opener);
     await waitFor(() => expect(document.activeElement).toBe(search));
     rail.focus(); fireEvent.click(rail);

@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { Tip } from "./Tooltip";
+import { Tip, TipProvider } from "./Tooltip";
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 it("escapes a clipping pane, stays in the viewport and follows its trigger on resize", () => {
   let x = window.innerWidth - 24;
@@ -18,31 +18,99 @@ it("escapes a clipping pane, stays in the viewport and follows its trigger on re
   const hint = screen.getByText("完整提示");
   expect(hint.parentElement).toBe(document.body);
   expect(Number.parseFloat(hint.style.left) + 140).toBeLessThanOrEqual(window.innerWidth - 8);
-  expect(Number.parseFloat(hint.style.top)).toBe(32);
+  expect(Number.parseFloat(hint.style.top)).toBe(28);
   x = 200;
   fireEvent(window, new Event("resize"));
   expect(Number.parseFloat(hint.style.left)).toBe(142);
-  fireEvent.pointerLeave(trigger.parentElement!);
-  expect(screen.queryByText("完整提示")).not.toBeNull();
   fireEvent.blur(trigger, { relatedTarget: null });
   expect(screen.queryByText("完整提示")).toBeNull();
 });
 
-it("dismisses a pointer hint with Escape without consuming the enclosing surface's key event", () => {
+it("waits for pointer intent and dismisses the open hint before the enclosing surface", () => {
+  vi.useFakeTimers();
   const escape = vi.fn();
   render(<div onKeyDown={escape}><Tip content="关闭提示"><button>操作</button></Tip></div>);
   const trigger = screen.getByRole("button", { name: "操作" });
   fireEvent.pointerEnter(trigger.parentElement!);
+  expect(screen.queryByText("关闭提示")).toBeNull();
+  act(() => vi.advanceTimersByTime(150));
   expect(screen.queryByText("关闭提示")).not.toBeNull();
   fireEvent.keyDown(trigger, { key: "Escape" });
   expect(screen.queryByText("关闭提示")).toBeNull();
+  expect(escape).not.toHaveBeenCalled();
+  fireEvent.keyDown(trigger, { key: "Escape" });
   expect(escape).toHaveBeenCalledOnce();
+});
+
+it("shares the short skip window between neighbouring hints", () => {
+  vi.useFakeTimers();
+  render(<TipProvider><Tip content="First hint"><button>First</button></Tip><Tip content="Second hint"><button>Second</button></Tip></TipProvider>);
+  const first = screen.getByRole("button", { name: "First" }).parentElement!;
+  const second = screen.getByRole("button", { name: "Second" }).parentElement!;
+  fireEvent.pointerEnter(first);
+  act(() => vi.advanceTimersByTime(149));
+  expect(screen.queryByText("First hint")).toBeNull();
+  act(() => vi.advanceTimersByTime(1));
+  expect(screen.getByText("First hint")).toBeTruthy();
+  fireEvent.pointerLeave(first);
+  fireEvent.pointerEnter(second);
+  expect(screen.getByText("Second hint")).toBeTruthy();
+  fireEvent.pointerLeave(second);
+  act(() => vi.advanceTimersByTime(300));
+  fireEvent.pointerEnter(first);
+  expect(screen.queryByText("First hint")).toBeNull();
+  act(() => vi.advanceTimersByTime(150));
+  expect(screen.getByText("First hint")).toBeTruthy();
+});
+
+it("dismisses a pointer hint when Escape comes from another focused control", () => {
+  vi.useFakeTimers();
+  const escape = vi.fn();
+  render(<div onKeyDown={escape}><input aria-label="Draft" /><Tip content="Hint"><button>Action</button></Tip></div>);
+  const draft = screen.getByRole("textbox", { name: "Draft" });
+  act(() => draft.focus());
+  fireEvent.pointerEnter(screen.getByRole("button", { name: "Action" }).parentElement!);
+  act(() => vi.advanceTimersByTime(150));
+  expect(screen.getByText("Hint")).toBeTruthy();
+  fireEvent.keyDown(draft, { key: "Escape" });
+  expect(screen.queryByText("Hint")).toBeNull();
+  expect(document.activeElement).toBe(draft);
+  expect(escape).not.toHaveBeenCalled();
+  fireEvent.keyDown(draft, { key: "Escape" });
+  expect(escape).toHaveBeenCalledOnce();
+});
+
+it("cancels pending pointer hints on press and ignores touch hover", () => {
+  vi.useFakeTimers();
+  render(<Tip content="Hint"><button>Action</button></Tip>);
+  const anchor = screen.getByRole("button", { name: "Action" }).parentElement!;
+  fireEvent.pointerEnter(anchor);
+  fireEvent.pointerDown(anchor);
+  act(() => vi.advanceTimersByTime(200));
+  expect(screen.queryByText("Hint")).toBeNull();
+  fireEvent.pointerLeave(anchor);
+  fireEvent.pointerEnter(anchor, { pointerType: "touch" });
+  act(() => vi.advanceTimersByTime(200));
+  expect(screen.queryByText("Hint")).toBeNull();
+});
+
+it("opens on focus only when the trigger has visible keyboard focus", () => {
+  render(<Tip content="Hint"><button>Action</button></Tip>);
+  const trigger = screen.getByRole("button", { name: "Action" });
+  const matches = vi.spyOn(trigger, "matches").mockReturnValue(false);
+  fireEvent.focus(trigger);
+  expect(screen.queryByText("Hint")).toBeNull();
+  matches.mockReturnValue(true);
+  fireEvent.focus(trigger);
+  expect(screen.getByText("Hint")).toBeTruthy();
 });
 it("dismisses a keyboard hint first while keeping focus and the enclosing drawer open", () => {
   const escape = vi.fn();
   render(<div onKeyDown={escape}><Tip content="Keyboard hint"><button>Action</button></Tip></div>);
   const trigger = screen.getByRole("button", { name: "Action" });
+  vi.spyOn(trigger, "matches").mockReturnValue(true);
   act(() => trigger.focus());
+  expect(screen.getByText("Keyboard hint")).toBeTruthy();
   fireEvent.keyDown(trigger, { key: "Escape" });
   expect(screen.queryByText("Keyboard hint")).toBeNull();
   expect(escape).not.toHaveBeenCalled();

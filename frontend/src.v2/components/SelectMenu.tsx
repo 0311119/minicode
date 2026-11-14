@@ -4,7 +4,6 @@ import type { CSSProperties, KeyboardEvent, OptionHTMLAttributes, ReactElement, 
 import { Check, ChevronDown } from "lucide-react";
 import { MenuControlSourceIcon } from "../lib/menu-control-source-icons";
 import { usePanelVisible } from "../shell/panelVisibility";
-import { usePopupDismiss } from "./usePopupDismiss";
 import "./select-menu.css";
 
 type SelectOption = {
@@ -98,9 +97,8 @@ export const SelectMenu = ({
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const { dismiss, exiting, closing, reset: resetExit } = usePopupDismiss(menuRef, () => setOpen(false));
   const closeMenu = (restoreFocus = false) => {
-    if (!open || !dismiss()) return;
+    setOpen(false);
     if (restoreFocus) triggerRef.current!.focus({ preventScroll: true });
   };
   const openedByKeyboard = useRef(false);
@@ -115,10 +113,9 @@ export const SelectMenu = ({
   useEffect(() => {
     if (disabled || !visible) setOpen(false);
   }, [disabled, visible]);
-  useEffect(() => { if (!open) resetExit(); }, [open]);
 
   useEffect(() => {
-    if (!open || exiting) return undefined;
+    if (!open) return undefined;
     const close = (event: PointerEvent) => {
       const path = event.composedPath();
       if (!path.includes(rootRef.current!) && !path.includes(menuRef.current!)) closeMenu();
@@ -135,7 +132,7 @@ export const SelectMenu = ({
       window.removeEventListener("resize", closeOnViewportChange);
       window.removeEventListener("scroll", closeOnScroll, true);
     };
-  }, [open, settingsSelect, exiting]);
+  }, [open, settingsSelect]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -176,7 +173,7 @@ export const SelectMenu = ({
   }, [open, menuMaxHeight, menuWidth, options, align, settingsSelect]);
 
   useEffect(() => {
-    if (!open || exiting) return;
+    if (!open) return;
     let active = true;
     queueMicrotask(() => {
       if (!active) return;
@@ -186,24 +183,17 @@ export const SelectMenu = ({
       else (selectedOption ?? first)?.focus();
     });
     return () => { active = false; };
-  }, [open, settingsSelect, exiting]);
+  }, [open, settingsSelect]);
 
   const openMenu = (keyboard = false) => {
     if (disabled || !visible) return;
     openedByKeyboard.current = keyboard;
     typeahead.current = { value: "", time: 0 };
-    resetExit();
-    if (menuRef.current) {
-      menuRef.current.inert = false;
-      menuRef.current.removeAttribute("aria-hidden");
-      menuRef.current.dataset.state = "open";
-    }
     setOpen(true);
     if (!open) onOpen?.();
   };
 
   const selectValue = (nextValue: string) => {
-    if (closing.current) return;
     closeMenu(true);
     onValueChange(nextValue);
   };
@@ -218,7 +208,6 @@ export const SelectMenu = ({
   };
 
   const handleOptionKeyDown = (event: KeyboardEvent<HTMLElement>, option?: SelectOption) => {
-    if (closing.current) return;
     if (event.key === "Tab") {
       if (settingsSelect) { event.preventDefault(); return; }
       closeMenu(true); return;
@@ -269,7 +258,7 @@ export const SelectMenu = ({
 
   let previousGroup = "";
   return (
-    <div ref={rootRef} className={`mc-select-menu ${className}`.trim()} style={style} data-open={open && !exiting ? "true" : "false"}
+    <div ref={rootRef} className={`mc-select-menu ${className}`.trim()} style={style} data-open={open ? "true" : "false"}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget) && !menuRef.current?.contains(event.relatedTarget)) closeMenu();
       }}
@@ -294,17 +283,17 @@ export const SelectMenu = ({
         className="mc-select-trigger"
         aria-label={`${ariaLabel}，当前：${selectedText || "未选择"}`}
         aria-describedby={ariaDescribedBy}
-        aria-expanded={open && !exiting}
+        aria-expanded={open}
         aria-haspopup="listbox"
         aria-controls={open ? menuId : undefined}
         title={title || selectedText || ariaLabel}
         disabled={disabled}
         onPointerDown={event => {
           if (!settingsSelect || event.button !== 0 || event.ctrlKey) return;
-          if (open && !exiting) closeMenu(true);
+          if (open) closeMenu(true);
           else { event.preventDefault(); openMenu(); }
         }}
-        onClick={event => { if (!settingsSelect || event.detail === 0) open && !exiting ? closeMenu() : openMenu(); }}
+        onClick={event => { if (!settingsSelect || event.detail === 0) open ? closeMenu() : openMenu(); }}
         onKeyDown={handleTriggerKeyDown}
       >
         <span className="mc-select-trigger-value">
@@ -318,8 +307,6 @@ export const SelectMenu = ({
           ref={menuRef}
           id={menuId}
           role="listbox"
-          data-state={exiting ? "closed" : "open"}
-          aria-hidden={exiting || undefined}
           tabIndex={-1}
           aria-label={ariaLabel}
           onKeyDown={event => { if (event.target === event.currentTarget) handleOptionKeyDown(event); }}

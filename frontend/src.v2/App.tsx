@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { LoaderCircle } from "lucide-react";
 import { WorkbenchShell } from "./shell/WorkbenchShell";
 import { ToastContainer } from "./overlays/ToastContainer";
@@ -11,6 +11,7 @@ import { ChunkErrorBoundary, SafeBoundary } from "./shell/ChunkErrorBoundary";
 import { capabilityFeatureEnabled } from "./protocol/capabilities";
 import { DesktopLanguageProvider, useI18n } from "./i18n";
 import { McpAppSurfaces } from "./chat/mcp-apps/app-surfaces";
+import { TipProvider } from "./components/Tooltip";
 
 const CommandPalette = lazy(() => import("./overlays/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const QuickOpen = lazy(() => import("./overlays/QuickOpen").then((m) => ({ default: m.QuickOpen })));
@@ -63,6 +64,23 @@ const AppContent = () => {
   const agentEditorOpen = useAppStore((s) => s.agentEditorOpen);
   const projectEditTarget = useAppStore(s => s.projectEditTarget);
   const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities);
+  const settingsStageRef = useRef<HTMLDivElement>(null);
+  const settingsReturnFocus = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => useAppStore.subscribe(
+    (state) => state.settingsOpen,
+    (open) => {
+      // Capture before the workbench is hidden, including the first lazy visit.
+      if (open) settingsReturnFocus.current = document.activeElement as HTMLElement;
+    },
+  ), []);
+  useLayoutEffect(() => {
+    if (settingsOpen) return;
+    const previous = settingsReturnFocus.current;
+    settingsReturnFocus.current = null;
+    if (previous?.isConnected && (settingsStageRef.current!.contains(document.activeElement) || document.activeElement === document.body)) {
+      previous.focus({ preventScroll: true });
+    }
+  }, [settingsOpen]);
   const agentEditorEnabled = capabilityFeatureEnabled(runtimeCapabilities, "agent_editor", true);
   const [settingsVisited, setSettingsVisited] = useState(settingsOpen);
   const [agentEditorVisited, setAgentEditorVisited] = useState(agentEditorOpen && agentEditorEnabled);
@@ -89,7 +107,7 @@ const AppContent = () => {
           {projectEditTarget && <ProjectDialogHost />}
         </Suspense>
       </ChunkErrorBoundary>
-      <div hidden={!settingsOpen} style={{ display: settingsOpen ? "contents" : "none" }}>
+      <div ref={settingsStageRef} hidden={!settingsOpen} style={{ display: settingsOpen ? "contents" : "none" }}>
         <ChunkErrorBoundary resetKey={settingsOpen}>
           <Suspense fallback={<RouteLoading settings />}>
             {(settingsVisited || settingsOpen) && <SettingsCenter withGlobalRail />}
@@ -108,4 +126,4 @@ const AppContent = () => {
   );
 };
 
-export const App = () => <DesktopLanguageProvider><AppContent /></DesktopLanguageProvider>;
+export const App = () => <DesktopLanguageProvider><TipProvider><AppContent /></TipProvider></DesktopLanguageProvider>;

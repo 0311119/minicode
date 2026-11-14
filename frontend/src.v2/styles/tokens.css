@@ -233,7 +233,7 @@
   --shadow-strong-overlay: 0 10px 30px oklch(0 0 0 / 0.22);
 
   /* ── Easing ────────────────────────────────────────── */
-  --easing-standard: cubic-bezier(0.2, 0, 0, 1);
+  --easing-standard: ease;
   --easing-css-default: ease;
   --easing-css-out: ease-out;
   /* Entrances decelerate over the whole duration instead of landing in the
@@ -294,7 +294,6 @@
   --z-dropdown: 500;
   --z-panel-popup: 500;
   --z-popover: 550;
-  --z-tooltip: 600;
   --z-drawer: 800;
   --z-overlay: 900;
   --z-overlay-backdrop: 900;
@@ -305,6 +304,7 @@
   --z-dialog: 1200;
   --z-dialog-service: 1200;
   --z-context-menu: 1250;
+  --z-tooltip: 1300;
   --z-loading: 1500;
   --z-debug: 9999;
 

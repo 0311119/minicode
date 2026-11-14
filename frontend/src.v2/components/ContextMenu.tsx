@@ -5,7 +5,6 @@ import { MenuSourceIcon } from "../lib/menu-source-icons";
 import { SidebarSortSourceIcon } from "../lib/sidebar-sort-icons";
 import { Tip } from "./Tooltip";
 import { usePanelVisible } from "../shell/panelVisibility";
-import { usePopupDismiss } from "./usePopupDismiss";
 
 export interface ContextMenuItem {
   label: string;
@@ -48,24 +47,20 @@ export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className
   const visible = usePanelVisible();
   const surfaces = useRef(new Set<HTMLElement>());
   const surfaceRef = useRef<HTMLDivElement>(null);
-  const { dismiss: beginExit, exiting, closing } = usePopupDismiss(surfaceRef, onClose);
+  const closing = useRef(false);
   const triggerRef = useRef(returnFocusTo ?? document.activeElement as HTMLElement);
   const focusListenerRef = useRef<(event: FocusEvent) => void>();
   const closeMenu = () => {
     if (closing.current) return false;
+    closing.current = true;
     window.removeEventListener("focusin", focusListenerRef.current!);
-    const started = beginExit();
-    for (const surface of surfaces.current) {
-      surface.inert = true;
-      surface.setAttribute("aria-hidden", "true");
-      surface.dataset.state = "closed";
-    }
-    return started;
+    onClose();
+    return true;
   };
 
   // Dismiss on outside mousedown or Escape; arrow/Home/End roving focus
   useEffect(() => {
-    if (!visible || exiting) return;
+    if (!visible) return;
     const containsEvent = (event: Event) => (anchor != null && event.composedPath().includes(anchor))
       || [...surfaces.current].some(surface => event.composedPath().includes(surface));
     const handleMouseDown = (e: MouseEvent) => {
@@ -85,13 +80,13 @@ export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className
       window.removeEventListener("mousedown", handleMouseDown);
       window.removeEventListener("focusin", handleFocus);
     };
-  }, [onClose, anchor, visible, exiting]);
+  }, [onClose, anchor, visible]);
   useEffect(() => { if (!visible) onClose(); }, [visible, onClose]);
 
   const dismiss = () => { if (!closeMenu()) return false; triggerRef.current?.focus({ preventScroll: true }); return true; };
   const select = (item: ContextMenuItem) => { if (dismiss()) item.onClick?.(); };
   return visible ? createPortal(<MenuSurface items={items} position={position} surfaces={surfaces.current} onDismiss={dismiss} onSelect={select}
-    id={id} ariaLabel={ariaLabel} className={className} style={style} itemFontSize={itemFontSize} trigger={anchor} side={side} align={align} alignOffset={alignOffset} surfaceRef={surfaceRef} exiting={exiting} />, document.body) : null;
+    id={id} ariaLabel={ariaLabel} className={className} style={style} itemFontSize={itemFontSize} trigger={anchor} side={side} align={align} alignOffset={alignOffset} surfaceRef={surfaceRef} />, document.body) : null;
 };
 
 const surfaceStyle: CSSProperties = {
@@ -110,7 +105,7 @@ const containsPoint = (point: Point, polygon: Point[]) => {
   return inside;
 };
 
-function MenuSurface({ items, position, anchor, trigger, side, align = "end", alignOffset = 0, focusFirst = false, surfaces, onDismiss, onSelect, onBack, id, ariaLabel, className, style, itemFontSize, maxHeight, alignToParentBottom, surfaceRef, exiting = false }: {
+function MenuSurface({ items, position, anchor, trigger, side, align = "end", alignOffset = 0, focusFirst = false, surfaces, onDismiss, onSelect, onBack, id, ariaLabel, className, style, itemFontSize, maxHeight, alignToParentBottom, surfaceRef }: {
   items: ContextMenuItem[];
   position: { x: number; y: number };
   anchor?: HTMLButtonElement;
@@ -131,7 +126,6 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
   itemFontSize?: string;
   alignToParentBottom?: boolean;
   surfaceRef?: RefObject<HTMLDivElement>;
-  exiting?: boolean;
 }) {
   const ownRef = useRef<HTMLDivElement>(null);
   const ref = surfaceRef ?? ownRef;
@@ -145,7 +139,6 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
   const reserveIcon = items.some(item => item.icon !== undefined);
   const clearHover = () => { if (hover.current) window.clearTimeout(hover.current.timer); hover.current = null; };
   const clearGrace = () => { if (grace.current) window.clearTimeout(grace.current.timer); grace.current = null; };
-  useEffect(() => { if (exiting) { clearHover(); clearGrace(); } }, [exiting]);
   const headingToSubmenu = (event: ReactMouseEvent) => grace.current?.side === pointer.current.direction
     && containsPoint({ x: event.clientX, y: event.clientY }, grace.current.area);
   const openSubmenu = (index: number, button: HTMLButtonElement, focusFirst: boolean) => {
@@ -286,8 +279,6 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
       className={className ? `context-menu-surface ${className}` : "context-menu-surface"}
       tabIndex={-1}
       role="menu"
-      data-state={exiting ? "closed" : "open"}
-      aria-hidden={exiting || undefined}
       data-side={anchor ? adjusted.side : side}
       onKeyDown={handleKeyDown}
       onMouseMoveCapture={event => {
@@ -379,7 +370,7 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
     {submenu && !items[submenu.index]?.disabled && items[submenu.index]?.submenu && createPortal(<MenuSurface items={items[submenu.index].submenu!} position={{ x: 0, y: 0 }} anchor={submenu.anchor}
       className={items[submenu.index].submenuClassName}
       ariaLabel={typeof items[submenu.index].label === "string" ? items[submenu.index].label as string : undefined}
-      focusFirst={submenu.focusFirst} surfaces={surfaces} onDismiss={onDismiss} onSelect={onSelect} exiting={exiting}
+      focusFirst={submenu.focusFirst} surfaces={surfaces} onDismiss={onDismiss} onSelect={onSelect}
       itemFontSize={itemFontSize}
       surfaceRef={submenuRef}
       alignToParentBottom={items[submenu.index].alignToParentBottom}

@@ -74,7 +74,7 @@ export const ToastContainer = ({ placement = "top" }: { placement?: "top" | "bot
       setPaused((prev) => { const next = new Set(prev); next.delete(id); return next; });
       setToasts((prev) => prev.filter((t) => t.id !== id));
       setExiting((prev) => { const next = new Set(prev); next.delete(id); return next; });
-    }, 160);
+    }, 200);
     exitTimersRef.current.add(timer);
   }, []);
 

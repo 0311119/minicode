@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const lifecycle = vi.hoisted(() => ({ close: vi.fn(), failSettings: false, failQuickOpen: false, pendingSettings: null as Promise<void> | null }));
 vi.mock("./hooks/useWebSocket", () => ({ useWebSocketConnection: () => {} }));
@@ -27,12 +27,17 @@ vi.mock("./overlays/AgentEditor", () => ({ AgentEditor: () => {
 vi.mock("./overlays/CommandPalette", () => ({ CommandPalette: () => <main>Command palette page</main> }));
 vi.mock("./shell/WorkbenchShell", () => ({ WorkbenchShell: () => {
   const [draft, setDraft] = useState("");
+  const draftRef = useRef<HTMLTextAreaElement>(null);
   const settingsOpen = useAppStore((state) => state.settingsOpen);
+  useLayoutEffect(() => {
+    // Chromium drops focus when the focused workbench subtree becomes hidden.
+    if (settingsOpen && document.activeElement === draftRef.current) draftRef.current!.blur();
+  }, [settingsOpen]);
   useEffect(() => () => lifecycle.close(), []);
   return <>
     <header aria-label="应用标题栏"><button type="button">原生窗口控制</button></header>
     <nav aria-label="应用导航"><button type="button">设置入口</button></nav>
-    <div hidden={settingsOpen} style={{ display: settingsOpen ? "none" : "contents" }}><textarea aria-label="side-chat draft" value={draft} onChange={(event) => setDraft(event.target.value)} /></div>
+    <div hidden={settingsOpen} style={{ display: settingsOpen ? "none" : "contents" }}><textarea ref={draftRef} aria-label="side-chat draft" value={draft} onChange={(event) => setDraft(event.target.value)} /></div>
   </>;
 } }));
 
@@ -104,6 +109,51 @@ it("limits settings loading to its workspace stage while preserving global chrom
   expect(screen.queryByRole("textbox", { name: "side-chat draft" })).toBeNull();
   await act(async () => { lifecycle.pendingSettings = null; complete(); });
   await screen.findByText("Settings page");
+});
+
+it("returns to the actual focused draft after the first delayed settings visit", async () => {
+  let complete!: () => void;
+  lifecycle.pendingSettings = new Promise<void>((resolve) => { complete = resolve; });
+  useAppStore.setState({ settingsOpen: false, commandPaletteOpen: false, quickOpenVisible: false,
+    shortcutsHelpOpen: false, liveArtifactsOpen: false, agentEditorOpen: false, projectEditTarget: null });
+  render(<App />);
+  const input = screen.getByRole("textbox", { name: "side-chat draft" });
+  fireEvent.change(input, { target: { value: "unfinished first visit" } });
+  input.focus();
+  act(() => useAppStore.getState().toggleSettings());
+  await screen.findByRole("status", { name: "正在加载设置" });
+  expect(document.activeElement).toBe(document.body);
+  await act(async () => { lifecycle.pendingSettings = null; complete(); });
+  (await screen.findByRole("textbox", { name: "settings draft" })).focus();
+  act(() => useAppStore.getState().toggleSettings());
+  expect(document.activeElement).toBe(input);
+  expect(input).toHaveProperty("value", "unfinished first visit");
+});
+
+it("returns focus when settings closes before its first page finishes loading", async () => {
+  lifecycle.pendingSettings = new Promise<void>(() => {});
+  useAppStore.setState({ settingsOpen: false, commandPaletteOpen: false, quickOpenVisible: false,
+    shortcutsHelpOpen: false, liveArtifactsOpen: false, agentEditorOpen: false, projectEditTarget: null });
+  render(<App />);
+  const input = screen.getByRole("textbox", { name: "side-chat draft" });
+  input.focus();
+  act(() => useAppStore.getState().toggleSettings());
+  await screen.findByRole("status", { name: "正在加载设置" });
+  act(() => useAppStore.getState().toggleSettings());
+  expect(document.activeElement).toBe(input);
+});
+
+it("keeps explicit rail navigation focus when leaving settings", async () => {
+  useAppStore.setState({ settingsOpen: false, commandPaletteOpen: false, quickOpenVisible: false,
+    shortcutsHelpOpen: false, liveArtifactsOpen: false, agentEditorOpen: false, projectEditTarget: null });
+  render(<App />);
+  screen.getByRole("textbox", { name: "side-chat draft" }).focus();
+  act(() => useAppStore.getState().toggleSettings());
+  (await screen.findByRole("textbox", { name: "settings draft" })).focus();
+  const destination = screen.getByRole("button", { name: "设置入口" });
+  destination.focus();
+  act(() => useAppStore.getState().toggleSettings());
+  expect(document.activeElement).toBe(destination);
 });
 
 it("retains visited settings and Agent drafts through closing and another overlay", async () => {
