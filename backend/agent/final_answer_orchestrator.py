@@ -74,20 +74,6 @@ async def orchestrate_final_answer(
             if process_event is not None:
                 yield process_event
 
-    empty_recovery = await recover_empty_answer(
-        state=state,
-        stream_text=stream_text,
-        turn_usage=turn_usage,
-        finish_reason=finish_reason,
-        provider_raw_done=provider_raw_done,
-        has_non_text_result=has_non_text_result,
-    )
-    for event in empty_recovery.events:
-        yield event
-    if empty_recovery.action in {"retry", "terminate"}:
-        yield FinalAnswerOutcome(empty_recovery.action, degraded_reason)
-        return
-
     candidate_text = stream_text.final_candidate_text
 
     completed_steer = await accept_completed_stream_steer(
@@ -114,6 +100,20 @@ async def orchestrate_final_answer(
         yield event
     if coordination.action == "retry":
         yield FinalAnswerOutcome("retry", degraded_reason)
+        return
+
+    empty_recovery = await recover_empty_answer(
+        state=state,
+        stream_text=stream_text,
+        turn_usage=turn_usage,
+        finish_reason=finish_reason,
+        provider_raw_done=provider_raw_done,
+        has_non_text_result=has_non_text_result,
+    )
+    for event in empty_recovery.events:
+        yield event
+    if empty_recovery.action in {"retry", "terminate"}:
+        yield FinalAnswerOutcome(empty_recovery.action, degraded_reason)
         return
 
     try:
