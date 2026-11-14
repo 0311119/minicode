@@ -14,6 +14,7 @@ from jsonschema.validators import validator_for
 
 if TYPE_CHECKING:
     from backend.tools.contracts import ToolSpec
+    from backend.tools.streamed_input_preview import StreamedInputPreviewConsumer
     from backend.permissions.context import PermissionContext, ToolExecutionContext
 
 
@@ -745,6 +746,17 @@ class BaseTool(ABC):
         Defaults to no validation.
         """
         return ""
+
+    def create_streamed_input_preview_consumer(
+        self,
+        context: Any | None = None,
+    ) -> StreamedInputPreviewConsumer | None:
+        """Create an input consumer for tools that implement the preview hook."""
+        if type(self).streamed_input_preview is BaseTool.streamed_input_preview:
+            return None
+        from backend.tools.streamed_input_preview import StreamedInputPreviewConsumer
+
+        return StreamedInputPreviewConsumer(self.streamed_input_preview, context)
 
     def streamed_input_preview(
         self,

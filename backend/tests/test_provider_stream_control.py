@@ -545,7 +545,7 @@ def test_provider_payload_reset_removes_abandoned_tool_attempt_state() -> None:
         saw_partial_tool_call=True,
         final_tool_batch_received=True,
         partial_tool_names={"old": "read_file"},
-        partial_tool_args={"old": {"file_path": "README.md"}},
+        partial_tool_previews={"old": None},
         provider_activities={
             "hosted-old": ProviderActivityEvent(
                 id="hosted-old",
@@ -563,7 +563,7 @@ def test_provider_payload_reset_removes_abandoned_tool_attempt_state() -> None:
     assert state.saw_partial_tool_call is False
     assert state.final_tool_batch_received is False
     assert state.partial_tool_names == {}
-    assert state.partial_tool_args == {}
+    assert state.partial_tool_previews == {}
     assert state.provider_activities == {}
 
 

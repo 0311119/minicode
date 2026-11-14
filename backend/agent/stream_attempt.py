@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from backend.agent.message import AgentEvent
 from backend.agent.provider_activity import reduce_provider_activity
@@ -15,6 +15,9 @@ from backend.llm.base import (
     ToolCallEvent,
     UsageInfo,
 )
+
+if TYPE_CHECKING:
+    from backend.tools.streamed_input_preview import StreamedInputPreviewConsumer
 
 
 ProcessEventFactory = Callable[..., AgentEvent | None]
@@ -514,7 +517,7 @@ class StreamAttemptState:
     committed_tool_ids: set[str] = field(default_factory=set)
     private_tool_call_ids: set[str] = field(default_factory=set)
     partial_tool_names: dict[str, str] = field(default_factory=dict)
-    partial_tool_args: dict[str, dict[str, Any]] = field(default_factory=dict)
+    partial_tool_previews: dict[str, StreamedInputPreviewConsumer | None] = field(default_factory=dict)
     provider_activities: dict[str, ProviderActivityEvent] = field(
         default_factory=dict
     )
@@ -636,7 +639,7 @@ class StreamAttemptState:
         )
         for tool_id, _ in abandoned:
             self.partial_tool_names.pop(tool_id, None)
-            self.partial_tool_args.pop(tool_id, None)
+            self.partial_tool_previews.pop(tool_id, None)
         return abandoned
 
     def reset_provider_payload(self) -> None:
@@ -656,7 +659,7 @@ class StreamAttemptState:
         self.final_tool_batch_received = False
         self.partial_tool_names.clear()
         self.private_tool_call_ids.clear()
-        self.partial_tool_args.clear()
+        self.partial_tool_previews.clear()
         self.provider_activities.clear()
 
     @property

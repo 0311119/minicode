@@ -8,8 +8,6 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic_core import from_json
-
 from backend.agent.message import AgentEvent
 from backend.agent.stream_attempt import StreamAttemptState, StreamTextState
 from backend.agent.tool_events import tool_call_pending_event
@@ -32,6 +30,32 @@ _PUBLIC_PROVIDER_REASONING_TYPES = frozenset(
         "thinking",  # extension transport thinking deltas
     }
 )
+
+
+def _tool_input_preview_event(
+    call_id: str,
+    tool_name: str,
+    preview: dict[str, Any],
+    iteration_id: str,
+) -> AgentEvent:
+    # Diff counts and private tool state are separate projection channels.
+    public_preview = {
+        key: value
+        for key, value in preview.items()
+        if key != "diff" and not key.startswith("_")
+    }
+    live_diff = preview.get("diff")
+    return AgentEvent.tool_call(
+        id=call_id,
+        name=tool_name,
+        args=public_preview,
+        status="pending",
+        group_id=iteration_id,
+        step_id=call_id,
+        iteration_id=iteration_id,
+        phase="tool",
+        diff=live_diff if isinstance(live_diff, dict) else None,
+    )
 
 
 async def project_non_text_provider_event(
@@ -132,6 +156,11 @@ async def project_non_text_provider_event(
         start = event.tool_call_start
         if start is not None and start.id and start.name:
             stream_state.partial_tool_names[start.id] = start.name
+            tool = tool_registry.get_tool(start.name)
+            stream_state.partial_tool_previews[start.id] = (
+                tool.create_streamed_input_preview_consumer(context=tool_context)
+                if tool is not None else None
+            )
             yield tool_call_pending_event(
                 start,
                 started_at=int(time.time() * 1000),
@@ -143,47 +172,16 @@ async def project_non_text_provider_event(
     if event.type == StreamEventType.TOOL_CALL_DELTA:
         delta = event.tool_call_delta
         if delta is not None and delta.id:
-            tool_name = stream_state.partial_tool_names.get(delta.id, "")
-            tool = tool_registry.get_tool(tool_name) if tool_name else None
-            if tool is not None:
-                try:
-                    parsed = from_json(
-                        delta.partial_arguments.encode("utf-8"),
-                        allow_partial=True,
+            consumer = stream_state.partial_tool_previews.get(delta.id)
+            if consumer is not None:
+                preview = consumer.consume(delta.partial_arguments)
+                if preview is not None:
+                    yield _tool_input_preview_event(
+                        delta.id,
+                        stream_state.partial_tool_names[delta.id],
+                        preview,
+                        stream_text.iteration_id,
                     )
-                except ValueError:
-                    parsed = {}
-                if isinstance(parsed, dict):
-                    preview = tool.streamed_input_preview(
-                        parsed,
-                        context=tool_context,
-                        prior=stream_state.partial_tool_args.get(delta.id),
-                    )
-                    if preview and preview != stream_state.partial_tool_args.get(
-                        delta.id
-                    ):
-                        stream_state.partial_tool_args[delta.id] = preview
-                        # ``diff`` and underscore-prefixed keys are projection
-                        # channels, not public tool arguments: the live line
-                        # counts travel beside args, and the private state is
-                        # handed back to the tool on the next delta only.
-                        public_preview = {
-                            key: value
-                            for key, value in preview.items()
-                            if key != "diff" and not key.startswith("_")
-                        }
-                        live_diff = preview.get("diff")
-                        yield AgentEvent.tool_call(
-                            id=delta.id,
-                            name=tool_name,
-                            args=public_preview,
-                            status="pending",
-                            group_id=stream_text.iteration_id,
-                            step_id=delta.id,
-                            iteration_id=stream_text.iteration_id,
-                            phase="tool",
-                            diff=live_diff if isinstance(live_diff, dict) else None,
-                        )
         yield ProviderProjectionResult(True)
         return
     # The first typed tool frame proves any preceding unphased assistant text
@@ -241,6 +239,16 @@ async def project_non_text_provider_event(
             },
             sdk_only=True,
         )
+
+    if event.tool_calls_committed or event.tool_calls_final:
+        for call in event.tool_calls:
+            consumer = stream_state.partial_tool_previews.pop(call.id, None)
+            if consumer is not None:
+                preview = consumer.finish(call.arguments)
+                if preview is not None:
+                    yield _tool_input_preview_event(
+                        call.id, call.name, preview, stream_text.iteration_id,
+                    )
 
     if event.tool_calls_committed:
         for call in event.tool_calls:
