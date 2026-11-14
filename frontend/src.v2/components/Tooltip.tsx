@@ -28,6 +28,7 @@ function Hint({ content, side = "top", children, group }: TipProps & { group: Hi
   const timer = useRef<number>();
   const entered = useRef(false);
   const [open, setOpen] = useState(false);
+  const visible = open && content != null;
   const [position, setPosition] = useState({ left: 0, top: 0 });
   const close = useCallback(() => {
     window.clearTimeout(timer.current);
@@ -62,7 +63,7 @@ function Hint({ content, side = "top", children, group }: TipProps & { group: Hi
   }, [group, close]);
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!visible) return;
     const dismiss = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -71,10 +72,10 @@ function Hint({ content, side = "top", children, group }: TipProps & { group: Hi
     };
     document.addEventListener("keydown", dismiss, true);
     return () => document.removeEventListener("keydown", dismiss, true);
-  }, [open, close]);
+  }, [visible, close]);
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!visible) return;
     const place = () => {
       const target = anchor.current!.getBoundingClientRect();
       const hint = bubble.current!.getBoundingClientRect();
@@ -99,7 +100,7 @@ function Hint({ content, side = "top", children, group }: TipProps & { group: Hi
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [open, content, side]);
+  }, [visible, content, side]);
 
   return (
     <span ref={anchor} className="mc-tip"
@@ -110,7 +111,7 @@ function Hint({ content, side = "top", children, group }: TipProps & { group: Hi
         if (!event.currentTarget.contains(event.relatedTarget)) close();
       }}>
       {children}
-      {open && createPortal(<span ref={bubble} className="mc-tip-bubble" style={position} aria-hidden="true">
+      {visible && createPortal(<span ref={bubble} className="mc-tip-bubble" style={position} aria-hidden="true">
         {content}
       </span>, document.body)}
     </span>

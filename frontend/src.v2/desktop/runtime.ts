@@ -532,6 +532,7 @@ export interface MiniCodeDesktop {
   saveFile(filename: string, bytes: Uint8Array): Promise<boolean>;
   attachments: {
     pickFiles(pickerTitle: string): Promise<DesktopPickedAttachment[]>;
+    countFolderFiles(folderPath: string): Promise<number | null>;
     importRemoteFile(request: { path: string; sessionId: string; conversationId: string; workspaceRoot: string }): Promise<UploadResponse>;
   };
   platformInfo: { isDesktop: boolean; platform: string; arch: string };

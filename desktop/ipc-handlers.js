@@ -11,6 +11,7 @@ const nativeFileExtensions = require("./native-open-file-extensions.json");
 const notificationSounds = require("./notification-sounds");
 const systemSettings = require("./system-settings");
 const systemFonts = require("./system-fonts");
+const { countFolderFiles } = require("./folder-file-count");
 
 const {
   isHttpUrl,
@@ -627,6 +628,8 @@ function registerIpcHandlers() {
   ipcMain.handle("minicode:attachments:importRemoteFile", withMainSender("minicode:attachments:importRemoteFile", () => {
     throw new Error("Remote attachments require a connected remote host");
   }));
+
+  ipcMain.handle("minicode:attachments:countFolderFiles", withMainSender("minicode:attachments:countFolderFiles", (_event, folderPath) => countFolderFiles(folderPath)));
 
   ipcMain.handle("minicode:attachments:pickFiles", withMainSender("minicode:attachments:pickFiles", async (event, pickerTitle) => {
     const properties = ["openFile"];

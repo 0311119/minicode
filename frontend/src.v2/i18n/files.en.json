@@ -34,5 +34,8 @@
   "文件标签页": "File tabs",
   "关闭{v0}标签页": "Close {v0} tab",
   "标签页操作": "Tab actions",
-  "打开所在文件夹": "Open containing folder"
+  "打开所在文件夹": "Open containing folder",
+  "1 个文件": "1 file",
+  "{count} 个文件": "{count} files",
+  "{count}+ 个文件": "{count}+ files"
 }
