@@ -1,9 +1,13 @@
-"""Project host-admitted input identity into Responses messages."""
+"""Project host-admitted input and tool results into Responses items."""
 from __future__ import annotations
 
-from typing import Any, Literal
+from copy import deepcopy
+import json
+import re
+from typing import Any, Literal, TYPE_CHECKING
 
-from backend.llm.base import LLMMessage
+if TYPE_CHECKING:
+    from backend.llm.base import LLMMessage, ToolCallEvent
 
 
 def agent_message_response_item(*, author: str, recipient: str, content: str = "",
@@ -86,3 +90,112 @@ def prepare_third_party_response_items(items: list[dict[str, Any]]) -> list[dict
             item.pop("encrypted_function_args", None)
         prepared.append(item)
     return prepared
+
+
+_FUNCTION_CALL_RESULT_RE = re.compile(
+    r'^<function_call_result\s+status="(?P<status>[^"]+)"\s+call_id="(?P<call_id>[^"]*)">\n'
+    r"(?P<output>.*)\n</function_call_result>\s*$",
+    re.DOTALL,
+)
+
+
+def _responses_normalize_function_arguments(value: Any) -> str:
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value or "{}")
+        except (TypeError, json.JSONDecodeError):
+            return str(value or "")[:20_000]
+    else:
+        parsed = value if value is not None else {}
+    try:
+        return json.dumps(
+            parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+    except (TypeError, ValueError):
+        return str(value or "")[:20_000]
+
+
+def _responses_function_call_input_item(tc: ToolCallEvent) -> dict[str, Any]:
+    if tc.native_type == "tool_search_call":
+        return {"type": "tool_search_call", "call_id": tc.id, "execution": "client", "arguments": deepcopy(tc.arguments)}
+    return {
+        "type": "function_call",
+        "id": tc.id,
+        "call_id": tc.id,
+        "name": tc.native_name or tc.name,
+        **({"namespace": tc.native_namespace} if tc.native_namespace else {}),
+        **({"encrypted_function_args": list(tc.encrypted_function_args)} if tc.encrypted_function_args is not None else {}),
+        "arguments": _responses_normalize_function_arguments(tc.arguments),
+    }
+
+
+def _responses_function_call_output_item(message: LLMMessage) -> dict[str, Any]:
+    """Convert a tool message to a Responses function_call_output item.
+
+    ContextBuilder keeps status in a provider-neutral XML wrapper for text-only
+    providers. Responses has a native status field, so unwrap that local wrapper
+    before sending the provider payload.
+    """
+    call_id = str(message.tool_call_id or "")
+    if message.tool_search_output is not None:
+        return {"type": "tool_search_output", "call_id": call_id,
+            "status": "completed", "execution": "client", "tools": deepcopy(message.tool_search_output)}
+    if message.native_tool_output is not None:
+        return {"type": "function_call_output", "call_id": call_id,
+            "output": deepcopy(message.native_tool_output)}
+    if message.history_notes_output is not None:
+        return {"type": "function_call_output", "call_id": call_id,
+            "output": deepcopy(message.history_notes_output)}
+    if message.code_mode_output is not None:
+        return {"type": "function_call_output", "call_id": call_id,
+            "output": deepcopy(message.code_mode_output)}
+    if message.mcp_output is not None:
+        return {"type": "function_call_output", "call_id": call_id,
+            "output": deepcopy(message.mcp_output)}
+    output = str(message.content or "")
+    status = ""
+    match = _FUNCTION_CALL_RESULT_RE.match(output)
+    if match:
+        wrapped_call_id = str(match.group("call_id") or "")
+        if not call_id or wrapped_call_id == call_id:
+            output = match.group("output")
+            raw_status = str(match.group("status") or "").strip().lower()
+            if raw_status == "completed":
+                status = "completed"
+            elif raw_status in {"error", "failed", "blocked", "incomplete"}:
+                status = "incomplete"
+            elif raw_status in {"in_progress", "completed", "incomplete"}:
+                status = raw_status
+    image_items: list[dict[str, Any]] = []
+    for image in message.images:
+        data = str(image.get("data") or "")
+        if not data:
+            continue
+        media_type = str(image.get("media_type") or "image/png")
+        image_items.append(
+            {
+                "type": "input_image",
+                "image_url": f"data:{media_type};base64,{data}",
+                "detail": image.get("detail") or "high",
+            }
+        )
+    # Match Pi/Codex Responses encoding: text-only function results stay a
+    # plain string. Structured content is reserved for multimodal results.
+    # This matters for OpenAI-compatible gateways that accept the documented
+    # string form but reject an array containing only ``input_text``.
+    if image_items:
+        output_items: list[dict[str, Any]] = []
+        if output:
+            output_items.append({"type": "input_text", "text": output})
+        output_items.extend(image_items)
+        wire_output: str | list[dict[str, Any]] = output_items
+    else:
+        wire_output = output
+    payload: dict[str, Any] = {
+        "type": "function_call_output",
+        "call_id": call_id,
+        "output": wire_output,
+    }
+    if status:
+        payload["status"] = status
+    return payload

@@ -159,6 +159,66 @@ def test_agent_inputs_retain_tasks_but_not_descendant_progress_or_completions():
     assert retained_input(adapter, messages, max_tokens=1) == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_window", [False, True])
+async def test_agent_retention_uses_visible_ten_thousand_token_and_remaining_boundaries(native_window):
+    from backend.llm.native_compaction import NATIVE_COMPACTION_TYPE
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: pytest.fail("Retention must not make a request"))) as client:
+        adapter = OpenAIAdapter(settings(), http_client=client)
+        try:
+            item = agent_message_response_item(author="/root", recipient="/root/worker", content="", trigger_turn=True)
+            header = item["content"][0]["text"]
+            remaining_bytes = 40000 - len((item["author"] + item["recipient"] + header).encode("utf-8"))
+            # Quotes, backslashes and CJK expose outer JSON accounting at the exact source limit.
+            unit = '中文"\\\n'
+            unit_bytes = len(unit.encode("utf-8"))
+            item["content"][0]["text"] += unit * (remaining_bytes // unit_bytes) + "x" * (remaining_bytes % unit_bytes)
+            item["id"] = "original-agent-item"
+            item["internal_chat_message_metadata_passthrough"] = {"turn_id": "original-turn", "create_time": 42}
+            assert len((item["author"] + item["recipient"] + item["content"][0]["text"]).encode("utf-8")) == 40000
+
+            def carrier(value):
+                if native_window:
+                    return LLMMessage("assistant", provider_items=[{"type": NATIVE_COMPACTION_TYPE,
+                        "origin": adapter.native_context_origin, "output": [value,
+                            {"type": "compaction", "encrypted_content": "checkpoint"}]}])
+                return LLMMessage("user", "", input_origin="agent", provider_items=[value])
+
+            message = carrier(item)
+            original = deepcopy(message.provider_items)
+            assert retained_input(adapter, [message], max_tokens=10000) == [item]
+            assert retained_input(adapter, [message], max_tokens=9999) == []
+
+            tail = LLMMessage("user", "tail", is_user_input=True)
+            tail_item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "tail"}]}
+            assert retained_input(adapter, [message, tail], max_tokens=10001) == [item, tail_item]
+            assert retained_input(adapter, [message, tail], max_tokens=10000) == [tail_item]
+            assert message.provider_items == original
+
+            oversized = deepcopy(item)
+            oversized["content"][0]["text"] += "x"
+            assert retained_input(adapter, [carrier(oversized)], max_tokens=64000) == []
+        finally:
+            await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_encrypted_agent_retention_charges_its_whole_source_visible_body():
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: pytest.fail("Retention must not make a request"))) as client:
+        adapter = OpenAIAdapter(settings(), http_client=client)
+        try:
+            item = agent_message_response_item(author="a", recipient="b", encrypted_content="A" * 12000, trigger_turn=True)
+            original = deepcopy(item)
+            message = LLMMessage("user", "", input_origin="agent", provider_items=[item])
+            # 6,750 encrypted visible bytes + 55 header bytes + 2 attribution bytes = 1,702 tokens.
+            assert retained_input(adapter, [message], max_tokens=1702) == [item]
+            assert retained_input(adapter, [message], max_tokens=1701) == []
+            assert item == original
+        finally:
+            await adapter.aclose()
+
+
 def test_boundary_truncation_preserves_positional_metadata_from_older_native_windows():
     from backend.llm.native_compaction import NATIVE_COMPACTION_TYPE
 

@@ -138,15 +138,19 @@ def mcp_output_visible_bytes(output: str | list[dict[str, Any]]) -> int:
     total = 0
     for item in output:
         kind = item["type"]
-        if kind == "input_text":
+        if kind in {"input_text", "output_text"}:
             total += len(item["text"].encode("utf-8"))
         elif kind == "input_audio":
             total += estimate_audio_tokens(item["audio_url"]) * 4
         elif kind == "encrypted_content":
             total += (len(item["encrypted_content"].encode("utf-8")) * 9 + 15) // 16
         elif kind == "input_image":
-            size = estimate_original_image_bytes(item["image_url"]) if item.get("detail") == "original" else None
-            total += 7373 if size is None else size
+            if "image_url" not in item:
+                # Source file references have no dimensions available here.
+                total += 40_000 if item.get("detail") == "original" else 7373
+            else:
+                size = estimate_original_image_bytes(item["image_url"]) if item.get("detail") == "original" else None
+                total += 7373 if size is None else size
     return total
 
 

@@ -56,7 +56,7 @@ def test_native_items_use_the_same_history_and_request_estimate():
         {"type": "reasoning", "encrypted_content": "x" * 80_000}])
     builder._history_store.append(message)
     assert builder._history_tokens_total == estimate_llm_context_tokens([message])
-    assert builder._history_tokens_total > 20_000
+    assert builder._history_tokens_total == 14838
 
 
 def test_other_conversation_reads_do_not_wait_for_generation_write(tmp_path, monkeypatch):

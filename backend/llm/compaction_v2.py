@@ -5,10 +5,9 @@ from __future__ import annotations
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-import json
 from typing import TYPE_CHECKING
 
-from backend.llm.base import LLMMessage, SideQueryOptions
+from backend.llm.base import LLMMessage, SideQueryOptions, estimate_responses_item_tokens
 from backend.llm.native_compaction import NATIVE_COMPACTION_TYPE, native_compaction_windows, validate_compaction_window
 from backend.mcp.result_projection import _truncate_text
 
@@ -88,7 +87,7 @@ def _retained_agent_item(item: dict) -> bool:
     descendant = item["author"].startswith(item["recipient"] + "/")
     if text.startswith("Message Type: FINAL_ANSWER\n") or descendant and text.startswith(("Message Type: MESSAGE\n", "Message Type: CHANNEL_POST\n")):
         return False
-    return _tokens(json.dumps(item, ensure_ascii=False, separators=(",", ":"))) <= 10_000
+    return estimate_responses_item_tokens(item) <= 10_000
 
 
 def retained_input(adapter, messages: list[LLMMessage], *, max_tokens: int = 64_000, charge_images: bool = True) -> list[dict]:
@@ -120,7 +119,7 @@ def retained_input(adapter, messages: list[LLMMessage], *, max_tokens: int = 64_
             item = {**item, "content": content}
         count = max(1, sum(_part_tokens(part, charge_images=charge_images) for part in content))
         if item.get("type") == "agent_message":
-            count = max(1, _tokens(json.dumps(item, ensure_ascii=False, separators=(",", ":"))))
+            count = max(1, estimate_responses_item_tokens(item))
         if count <= remaining:
             retained.append(item)
             remaining -= count

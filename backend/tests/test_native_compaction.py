@@ -281,7 +281,7 @@ def test_native_budget_counts_model_visible_state_and_not_wrapper_or_base64_expa
     short = carrier(4000, "alpha")
     large = carrier(400000, "model-name-that-is-not-part-of-the-request-input")
     assert estimate_llm_message_tokens(short) == estimate_llm_message_tokens(large)
-    assert 2500 < estimate_llm_message_tokens(short) < 2700
+    assert estimate_llm_message_tokens(short) == 2178
 
 
 def test_runtime_mode_updates_append_after_native_context_without_rewriting_it():

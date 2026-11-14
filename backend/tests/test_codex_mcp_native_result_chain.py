@@ -126,7 +126,9 @@ def test_encrypted_and_image_native_items_survive_without_entering_plain_logs(tm
     assert next(item for item in wire if item["type"] == "input_image")["detail"] == "high"
     assert any("docs://actual" in item.get("text", "") for item in wire)
     assert message.images == []
-    assert estimate_llm_message_tokens(message) == (mcp_output_visible_bytes(wire) + 3) // 4
+    assert estimate_llm_message_tokens(message) == (
+        mcp_output_visible_bytes(wire) + len(message.tool_call_id.encode("utf-8")) + 3
+    ) // 4
     with pytest.raises(ValueError, match="Responses transport"):
         message.to_openai_message()
     cold = _builder(tmp_path)

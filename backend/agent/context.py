@@ -921,27 +921,11 @@ class ContextBuilder:
 
     @staticmethod
     def _window_item_tokens(message: LLMMessage) -> int:
-        if message.native_tool_output is not None:
-            from backend.mcp.result_projection import mcp_output_visible_bytes
-
-            return (mcp_output_visible_bytes(message.native_tool_output) + 3) // 4
-        if message.history_notes_output is not None:
-            from backend.mcp.result_projection import mcp_output_visible_bytes
-
-            return (mcp_output_visible_bytes(message.history_notes_output) + 3) // 4
-        if message.code_mode_output is not None:
-            from backend.mcp.result_projection import mcp_output_visible_bytes
-
-            return (mcp_output_visible_bytes(message.code_mode_output) + 3) // 4
-        if message.mcp_output is not None:
-            from backend.mcp.result_projection import mcp_output_visible_bytes
-
-            return (mcp_output_visible_bytes(message.mcp_output) + 3) // 4
+        if message.role == "tool" or message.provider_items:
+            return estimate_llm_message_tokens(message)
         # context_manager/history.rs counts visible UTF-8 bytes, not transport
         # JSON, with ceiling division. A normal resized image costs 7373 bytes.
         visible = len(str(message.content).encode("utf-8"))
-        if message.role == "tool":
-            visible += len(message.tool_call_id.encode("utf-8"))
         visible += 7_373 * len(message.images)
         # PDFs use the adapter's existing native-document estimate; Source
         # has no same PDF item. Keep this boundary explicit in the audit.

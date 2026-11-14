@@ -40,6 +40,10 @@ from backend.llm.errors import (
 from backend.llm.provider_contracts import ReasoningPolicy
 from backend.llm.model_request_policy import ModelRequestPolicy
 from backend.llm.native_compaction import NATIVE_COMPACTION_TYPE
+from backend.llm.responses_input import (
+    _responses_function_call_input_item,
+    _responses_function_call_output_item,
+)
 
 logger = logging.getLogger(__name__)
 _SideResult = TypeVar("_SideResult")
@@ -874,62 +878,80 @@ def estimate_text_tokens(text: str) -> int:
     return (len(text.encode("utf-8")) + 3) // 4
 
 
-def _estimate_responses_window_tokens(items: list[dict[str, Any]]) -> int:
-    def media_adjustment(value: Any) -> int:
-        if isinstance(value, list):
-            return sum(media_adjustment(item) for item in value)
-        if not isinstance(value, dict):
-            return 0
-        kind = value.get("type")
-        payload = value.get("image_url") if kind == "input_image" else value.get("file_data") if kind == "input_file" else None
-        if isinstance(payload, str) and payload.startswith("data:") and ";base64," in payload:
-            encoded = payload.split(";base64,", 1)[1]
-            return NATIVE_ATTACHMENT_TOKEN_ESTIMATE * 4 - len(encoded.encode("utf-8"))
-        return sum(media_adjustment(item) for item in value.values())
+def _responses_content_visible_bytes(content: str | list[dict[str, Any]]) -> int:
+    from backend.mcp.result_projection import mcp_output_visible_bytes
 
-    total = 0
-    for item in items:
+    if isinstance(content, str):
+        return len(content.encode("utf-8"))
+    # PDF inputs retain the existing native-document estimate. Text, images,
+    # audio and encrypted tool/agent bodies share the source output estimator.
+    return mcp_output_visible_bytes([part for part in content if part["type"] != "input_file"]) + sum(
+        NATIVE_ATTACHMENT_TOKEN_ESTIMATE * 4 for part in content if part["type"] == "input_file"
+    )
+
+
+def estimate_responses_item_tokens(item: dict[str, Any]) -> int:
+    """Codex history.rs model-visible bytes, without transport framing."""
+    kind = item.get("type")
+    if kind == "message" or kind is None and "role" in item:
+        size = _responses_content_visible_bytes(item["content"])
+    elif kind == "agent_message":
+        size = len((item["author"] + item["recipient"]).encode("utf-8")) + _responses_content_visible_bytes(item["content"])
+    elif kind in {"reasoning", "compaction", "context_compaction"}:
         encrypted = item.get("encrypted_content")
-        if item.get("type") in {"reasoning", "compaction", "context_compaction"} and isinstance(encrypted, str):
-            # Codex's estimate_reasoning_length removes Base64 expansion and
-            # 650 bytes of envelope overhead. This is an estimate, not usage.
-            size = max(0, len(encrypted) * 3 // 4 - 650)
-        else:
-            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + media_adjustment(item)
-        total += (max(0, size) + 3) // 4
-    return total
+        encoded_size = len(encrypted.encode("utf-8")) if encrypted is not None else 0
+        # Reasoning and sampled-token compaction caches have distinct envelopes.
+        size = max(0, encoded_size * 3 // 4 - 650) if kind == "reasoning" else (encoded_size + 2) // 3
+    elif kind in {"function_call", "custom_tool_call"}:
+        namespace = item.get("namespace")
+        namespace = "functions" if namespace is None else namespace
+        arguments = item["input" if kind == "custom_tool_call" else "arguments"]
+        size = len((item["name"] + namespace + arguments).encode("utf-8"))
+    elif kind in {"function_call_output", "custom_tool_call_output"}:
+        identity = (item.get("call_id") or "") + (item.get("name") or "")
+        if kind == "function_call_output":
+            identity += item.get("namespace") or ""
+        size = _responses_content_visible_bytes(item["output"]) + len(identity.encode("utf-8"))
+    elif kind in {"additional_tools", "tool_search_output", "tool_search_call", "local_shell_call", "web_search_call"}:
+        field = "tools" if kind in {"additional_tools", "tool_search_output"} else "arguments" if kind == "tool_search_call" else "action"
+        value = item.get(field)
+        size = 0 if value is None else len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    elif kind == "image_generation_call":
+        size = len((item.get("revised_prompt") or "").encode("utf-8")) + (7373 if item.get("result") else 0)
+    else:
+        # Configuration updates, compaction triggers and ResponseItem::Other
+        # have no model-visible replay content in the source history estimate.
+        size = 0
+    return (size + 3) // 4
+
+
+def _estimate_responses_window_tokens(items: list[dict[str, Any]]) -> int:
+    return sum(estimate_responses_item_tokens(item) for item in items)
 
 
 def estimate_llm_message_tokens(message: LLMMessage, content: Any | None = None) -> int:
-    if message.native_tool_output is not None:
-        from backend.mcp.result_projection import mcp_output_visible_bytes
-
-        return (mcp_output_visible_bytes(message.native_tool_output) + 3) // 4
-    if message.history_notes_output is not None:
-        from backend.mcp.result_projection import mcp_output_visible_bytes
-
-        return (mcp_output_visible_bytes(message.history_notes_output) + 3) // 4
-    if message.code_mode_output is not None:
-        from backend.mcp.result_projection import mcp_output_visible_bytes
-
-        return (mcp_output_visible_bytes(message.code_mode_output) + 3) // 4
-    if message.mcp_output is not None:
-        from backend.mcp.result_projection import mcp_output_visible_bytes
-
-        return (mcp_output_visible_bytes(message.mcp_output) + 3) // 4
-    text = str(message.content if content is None else content)
-    if message.tool_calls:
-        text += "".join(call.name + _safe_json_dumps(call.arguments) for call in message.tool_calls)
-    native_tokens = 0
-    if message.provider_items:
-        ordinary_items = []
-        for item in message.provider_items:
-            if item.get("type") == NATIVE_COMPACTION_TYPE:
-                native_tokens += _estimate_responses_window_tokens(item["output"])
-            else:
-                ordinary_items.append(item)
-        if ordinary_items:
-            text += _safe_json_dumps(ordinary_items)
+    windows = [item for item in message.provider_items if item.get("type") == NATIVE_COMPACTION_TYPE]
+    if windows:
+        # The adapter emits each returned window and skips its local carrier.
+        return sum(_estimate_responses_window_tokens(window["output"]) for window in windows)
+    if message.input_origin == "agent" and message.provider_items:
+        return _estimate_responses_window_tokens(message.provider_items)
+    if message.role == "tool":
+        return estimate_responses_item_tokens(_responses_function_call_output_item(message))
+    responses_types = {"reasoning", "function_call", "custom_tool_call", "tool_search_call", "message", "agent_message"}
+    responses_items = [item for item in message.provider_items if item.get("type") in responses_types]
+    native_tokens = _estimate_responses_window_tokens(responses_items)
+    authoritative_text = message.role == "assistant" and any(item["type"] in {"message", "agent_message"} for item in responses_items)
+    text = "" if authoritative_text else str(message.content if content is None else content)
+    call_ids = {str(item.get("call_id") or item.get("id") or "") for item in responses_items
+        if item["type"] in {"function_call", "custom_tool_call", "tool_search_call"}}
+    for call in message.tool_calls or ():
+        if call.id in call_ids:
+            continue
+        native_tokens += estimate_responses_item_tokens(_responses_function_call_input_item(call))
+    ordinary_items = [item for item in message.provider_items if item.get("type") not in responses_types]
+    if ordinary_items:
+        text += _safe_json_dumps(ordinary_items)
     media_count = sum(bool(item.get("data")) for item in [*message.images, *message.documents])
     return estimate_text_tokens(text) + native_tokens + media_count * NATIVE_ATTACHMENT_TOKEN_ESTIMATE
 
