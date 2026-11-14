@@ -929,7 +929,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 
 .settings-page-heading h2 {
   font-size: calc(24px * var(--app-text-scale)) !important;
-  font-weight: var(--fw-medium) !important;
+  font-weight: var(--fw-regular) !important;
   line-height: 1.2;
   letter-spacing: 0 !important;
 }
