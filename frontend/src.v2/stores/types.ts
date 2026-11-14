@@ -654,6 +654,7 @@ export interface TerminalSessionInfo {
   pid?: number;
   shell: string;
   cwd: string;
+  rawShellTitle?: string;
   status?: "running" | "exited";
   createdAt?: number;
   exitCode?: number | null;
@@ -908,6 +909,7 @@ export interface WorkspaceSlice {
   resetPanelLayout: () => void;
   setTerminalSessions: (sessions: TerminalSessionInfo[]) => void;
   upsertTerminalSession: (session: TerminalSessionInfo) => void;
+  setTerminalShellTitle: (conversationId: string, sessionId: string, rawShellTitle: string) => void;
   upsertTerminalSnapshot: (snapshot: TerminalSnapshotInfo) => void;
   removeTerminalSession: (id: string) => void;
   setActiveTerminalSession: (id: string | null) => void;

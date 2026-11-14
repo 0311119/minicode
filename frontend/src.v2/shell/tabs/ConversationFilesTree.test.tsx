@@ -56,6 +56,74 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("read-only conversation Files tree", () => {
+  it("reveals the active file while retaining manual expansion and collapse across refreshes", async () => {
+    const executionOwner = { ...owner, browserRoot: owner.executionCwd };
+    const activeFile = `${executionOwner.browserRoot}/src/styles/global.css`;
+    const pages: Record<string, ConversationBrowserEntry[]> = {
+      ".": [entry("src", true), entry("notes", true)],
+      src: [entry("src/styles", true), entry("src/config.ts")],
+      "src/styles": [entry("src/styles/global.css")],
+      notes: [entry("notes/note.txt")],
+    };
+    mocks.tree.mockImplementation(async (_owner, path) => page(pages[path], executionOwner.browserRoot));
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    const tree = (file: string, version: number) => <ConversationFilesTree owner={executionOwner}
+      browserRoot={executionOwner.browserRoot} activeFilePath={file} connected version={version} />;
+    const { rerender } = render(tree(activeFile, 1));
+    const activeRow = (await screen.findByText("global.css")).closest('[role="treeitem"]');
+    expect(activeRow?.getAttribute("aria-selected")).toBe("true");
+    expect(scroll).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
+    expect(scroll.mock.contexts.at(-1)).toBe(activeRow);
+    expect(mocks.preview).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("notes"));
+    await screen.findByText("note.txt");
+    fireEvent.keyDown(screen.getByText("styles").closest('[role="treeitem"]')!, { key: "ArrowLeft" });
+    expect(screen.queryByText("global.css")).toBeNull();
+    rerender(tree(activeFile, 2));
+    await waitFor(() => expect(mocks.tree).toHaveBeenCalledWith(executionOwner, ".", expect.any(AbortSignal)));
+    expect(screen.getByText("styles").closest('[role="treeitem"]')?.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("notes").closest('[role="treeitem"]')?.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.queryByText("global.css")).toBeNull();
+    const selectedRow = screen.getByText("notes").closest('[role="treeitem"]');
+    const scrollCount = scroll.mock.calls.length;
+    const readCount = mocks.tree.mock.calls.length;
+    rerender(tree("C:/other/outside.ts", 2));
+    expect(selectedRow?.getAttribute("aria-selected")).toBe("true");
+    expect(selectedRow?.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("styles").closest('[role="treeitem"]')?.getAttribute("aria-expanded")).toBe("false");
+    expect(scroll).toHaveBeenCalledTimes(scrollCount);
+    expect(mocks.tree).toHaveBeenCalledTimes(readCount);
+    expect(mocks.preview).not.toHaveBeenCalled();
+    rerender(tree(`${executionOwner.browserRoot}/src/config.ts`, 2));
+    await waitFor(() => expect(screen.getByText("config.ts").closest('[role="treeitem"]')?.getAttribute("aria-selected")).toBe("true"));
+    expect(screen.getByText("notes").closest('[role="treeitem"]')?.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.queryByText("global.css")).toBeNull();
+    fireEvent.keyDown(screen.getByText("styles").closest('[role="treeitem"]')!, { key: "ArrowRight" });
+    fireEvent.click(await screen.findByText("global.css"));
+    expect(mocks.preview).toHaveBeenCalledExactlyOnceWith(executionOwner, "src/styles/global.css", "global.css", undefined, { transient: true });
+  });
+
+  it("maps active-file ancestors into the chosen nested root and keeps an outside file unselected", async () => {
+    const activeFile = `${browserRoot}/src/styles/global.css`;
+    const onRootChange = vi.fn();
+    mocks.tree.mockImplementation(async (_owner, path) => page(path === "src" ? [entry("src/styles", true)]
+      : path === "src/styles" ? [entry("src/styles/global.css")] : [entry("other/keep.md")]));
+    const tree = (root: string) => <ConversationFilesTree key={root} owner={owner} browserRoot={root}
+      activeFilePath={activeFile} onRootChange={onRootChange} connected version={1} />;
+    const { rerender } = render(tree(`${browserRoot}/src`));
+    const activeRow = (await screen.findByText("global.css")).closest('[role="treeitem"]');
+    expect(activeRow?.getAttribute("aria-selected")).toBe("true");
+    expect(mocks.tree).toHaveBeenCalledWith(owner, "src", expect.any(AbortSignal));
+    expect(mocks.tree).toHaveBeenCalledWith(owner, "src/styles", expect.any(AbortSignal));
+    mocks.tree.mockClear();
+    rerender(tree(`${browserRoot}/other`));
+    const row = (await screen.findByText("keep.md")).closest('[role="treeitem"]');
+    expect(row?.getAttribute("aria-selected")).toBe("false");
+    expect(mocks.tree).toHaveBeenCalledExactlyOnceWith(owner, "other", expect.any(AbortSignal));
+    expect(onRootChange).not.toHaveBeenCalled();
+    expect(mocks.preview).not.toHaveBeenCalled();
+  });
+
   it("keeps the task collection filesystem root separate from the actual task Git workspace", async () => {
     const base = "C:/tasks", cwd = `${base}/2026-10-25/report`;
     const taskOwner = { scopeId: "conversation:task", conversationId: "task", executionCwd: cwd, browserRoot: base };

@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   mergeTerminalOutputByCursor,
   terminalExitCodeLabel,
-  terminalSessionLabel,
 } from "./TerminalPanel";
+import { terminalSessionLabel, terminalShellTitle } from "../lib/terminal-session-title";
 import { translate } from "../i18n";
 const tr = (key: Parameters<typeof translate>[1], values?: Parameters<typeof translate>[2]) => translate("zh-CN", key, values);
 
@@ -58,9 +58,23 @@ describe("terminal session labels", () => {
       terminalMode: "pty" as const,
     };
 
-    expect(terminalSessionLabel(tr, session, 0, 1)).toBe("powershell");
-    expect(terminalSessionLabel(tr, session, 1, 2)).toBe("powershell 2");
-    expect(terminalSessionLabel(tr, { ...session, terminalMode: "pipe" }, 0, 2)).toBe("powershell 1（基础）");
+    expect(terminalSessionLabel(tr, session, 0, 1)).toBe("workspace");
+    expect(terminalSessionLabel(tr, session, 1, 2)).toBe("workspace 2");
+    expect(terminalSessionLabel(tr, { ...session, terminalMode: "pipe" }, 0, 2)).toBe("workspace 1");
+    expect(terminalSessionLabel(tr, { ...session, cwd: "" }, 1, 2)).toBe("终端 2");
+    expect(terminalSessionLabel(tr, { ...session, rawShellTitle: "pnpm dev" }, 1, 2)).toBe("pnpm dev");
+  });
+
+  it("derives the parsed shell title against the current directory without storing a stale display title", () => {
+    expect(terminalShellTitle("\u0000  pnpm dev\u007f \n", "C:/workspace")).toBe("pnpm dev");
+    expect(terminalShellTitle("C:/workspace", "C:/workspace")).toBeNull();
+    expect(terminalShellTitle("workspace", "C:/workspace")).toBeNull();
+    for (const separator of [": ", " — ", " - ", " | "]) {
+      expect(terminalShellTitle(`C:/workspace${separator}pnpm dev`, "C:/workspace")).toBe("pnpm dev");
+      expect(terminalShellTitle(`workspace${separator}pnpm dev`, "C:/workspace")).toBe("pnpm dev");
+    }
+    expect(terminalShellTitle("C:/workspace | pnpm dev", "C:/other")).toBe("C:/workspace | pnpm dev");
+    expect(terminalShellTitle("\n\u007f", "C:/workspace")).toBeNull();
   });
 
   it("does not misreport an unknown process status as a successful zero exit", () => {

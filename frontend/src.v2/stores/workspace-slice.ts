@@ -406,7 +406,11 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
       set((s) => {
         const currentConversationId = s.conversationId || "";
         const ownedSessions = currentConversationId
-          ? sessions.filter((session) => session.conversationId === currentConversationId)
+          ? sessions.filter((session) => session.conversationId === currentConversationId).map((session) => ({
+            ...session,
+            rawShellTitle: session.rawShellTitle ?? s.terminalSessions.find((item) =>
+              item.id === session.id && item.conversationId === session.conversationId)?.rawShellTitle,
+          }))
           : [];
         const savedActiveTerminalSessionId = currentConversationId
           ? s.conversationWorkbenchStates?.[currentConversationId]?.activeTerminalSessionId ?? null
@@ -430,6 +434,21 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
         return {
           terminalSessions,
           activeTerminalSessionId: s.activeTerminalSessionId ?? session.id,
+        };
+      }),
+    setTerminalShellTitle: (conversationId, sessionId, rawShellTitle) =>
+      set((s) => {
+        const live = conversationId === s.conversationId;
+        const workbench = s.conversationWorkbenchStates[conversationId];
+        const sessions = live ? s.terminalSessions : workbench?.terminalSessions;
+        const session = sessions?.find((item) => item.id === sessionId && item.conversationId === conversationId);
+        if (!session || session.rawShellTitle === rawShellTitle) return s;
+        const terminalSessions = sessions!.map((item) => item === session ? { ...item, rawShellTitle } : item);
+        return live ? { terminalSessions } : {
+          conversationWorkbenchStates: {
+            ...s.conversationWorkbenchStates,
+            [conversationId]: { ...workbench!, terminalSessions },
+          },
         };
       }),
     upsertTerminalSnapshot: (snapshot) =>

@@ -275,7 +275,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
           : previewingMarkdown ? <div className="md-prose mc-file-viewer-markdown"><MarkdownRenderer content={preview?.content ?? ""} workspaceRoot={tab.owner.browserRoot} documentDirectory={absolutePath.replace(/[\\/][^\\/]*$/, "")} conversationId={tab.owner.conversationId ?? undefined} fileOwner={tab.owner} /></div>
           : <div className="mc-file-viewer-code">{rows.map((_, index) => line(index))}</div>}
       </>}
-    </div>{treeVisible && <aside className="mc-file-viewer-tree"><ConversationFilesTree key={`${treeOwner.executionCwd}:${treeRoot}`} owner={treeOwner} browserRoot={treeRoot} rootSelected={treeRootSelected} connected={active && connected} version={treeVersion} onRootChange={changeTreeRoot}
+    </div>{treeVisible && <aside className="mc-file-viewer-tree"><ConversationFilesTree key={`${treeOwner.executionCwd}:${treeRoot}`} owner={treeOwner} browserRoot={treeRoot} rootSelected={treeRootSelected} activeFilePath={absolutePath} connected={active && connected} version={treeVersion} onRootChange={changeTreeRoot}
       comparison={treeOwner === tab.owner && workspaceRootsEqual(treeRoot, tab.owner.executionCwd) ? branches : undefined}
       comparisonBase={treeOwner === tab.owner && workspaceRootsEqual(treeRoot, tab.owner.executionCwd) ? base : undefined} /></aside>}</div>
     {menu && <ContextMenu position={menu} onClose={() => setMenu(null)} ariaLabel={t(menu.kind === "open" ? "打开选项菜单" : "文件查看选项")} items={menu.kind === "open" ? openItems : viewerItems} />}

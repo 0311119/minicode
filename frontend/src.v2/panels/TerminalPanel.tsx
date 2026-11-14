@@ -11,6 +11,7 @@ import { desktop, isDesktop, ptyAckExit, ptyClear, ptyKill, ptyList, ptyResize, 
 import type { TerminalSessionInfo } from "../stores/types";
 import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { codeFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
+import { terminalSessionLabel } from "../lib/terminal-session-title";
 import "./TerminalPanel.css";
 
 type XtermLike = {
@@ -31,6 +32,7 @@ type XtermLike = {
   attachCustomKeyEventHandler?: (handler: (event: KeyboardEvent) => boolean) => void;
   loadAddon: (addon: unknown) => void;
   onData: (handler: (input: string) => void) => void;
+  onTitleChange: (handler: (title: string) => void) => void;
   open: (element: HTMLElement) => void;
   write: (data: string, onParsed?: () => void) => void;
   writeln: (data: string) => void;
@@ -99,17 +101,6 @@ const portFromUrl = (url: string): number | null => {
   } catch {
     return null;
   }
-};
-
-export const terminalSessionLabel = (
-  tr: Translate,
-  session: TerminalSessionInfo,
-  index: number,
-  sessionCount: number,
-): string => {
-  const name = session.shell?.split(/[/\\]/).pop()?.replace(/\.(exe|cmd|ps1)$/i, "") || "shell";
-  const indexedName = sessionCount > 1 ? `${name} ${index + 1}` : name;
-  return session.terminalMode === "pipe" ? tr("{v0}（基础）", { v0: indexedName }) : indexedName;
 };
 
 export const terminalExitCodeLabel = (exitCode: unknown): string =>
@@ -918,6 +909,11 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       });
       view = { owner, term, fit, host, hydrated: false, output: "" };
       terminalViewsRef.current.set(key, view);
+      if (sessionId) term.onTitleChange((title) => {
+        if (terminalViewsRef.current.get(key)?.term === term) {
+          useAppStore.getState().setTerminalShellTitle(owner, sessionId, title);
+        }
+      });
     }
     for (const [viewKey, existing] of terminalViewsRef.current) existing.host.hidden = viewKey !== key;
     termRef.current = view.term;
