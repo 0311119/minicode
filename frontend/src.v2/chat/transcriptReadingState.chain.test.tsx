@@ -71,22 +71,60 @@ it("retains the reader's process and tool disclosure through unmounts without bo
   expect(screen.getByRole("button", { name: "展开处理步骤" })).toBeTruthy();
 });
 
-it("folds the parent after pre-completion file reading while retaining the child and subsequent parent choices", () => {
+it("retains the explicit open-group and file reading choices when a singleton completes and becomes standalone", () => {
   const live: ChatMessage[] = messages.map((message) => message.role === "assistant" ? { ...message,
     terminalStatus: undefined, isStreaming: true, blocks: message.blocks?.slice(0, 1) } : message);
   let view = render(<ChatTurn turn={projectMessagesToTurns(live, true)[0]} conversationId={owner} />);
+  fireEvent.click(screen.getByRole("button", { name: "正在读取 README.md" }));
   fireEvent.click(screen.getByRole("button", { name: "展开活动详情" }));
   view.unmount();
   view = render(<ChatTurn turn={projectMessagesToTurns(live, true)[0]} conversationId={owner} />);
   expect(screen.getByText("真实文件内容")).toBeTruthy();
   view.rerender(<ChatTurn turn={projectMessagesToTurns(messages, false)[0]} conversationId={owner} />);
-  expect(screen.getByRole("button", { name: "展开处理步骤" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "收起处理步骤" })).toBeTruthy();
+  expect(screen.getByText("真实文件内容")).toBeTruthy();
+  expect(view.container.querySelector(".agent-loop-timeline-group-work")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
   expect(screen.queryByText("真实文件内容")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
   expect(screen.getByText("真实文件内容")).toBeTruthy();
   view.unmount();
   render(<ChatTurn turn={projectMessagesToTurns(messages, false)[0]} conversationId={owner} />);
   expect(screen.getByRole("button", { name: "收起处理步骤" })).toBeTruthy();
+});
+
+it("preserves a singleton's actual stdout and full-command selection across the open-to-standalone boundary and owner switches", () => {
+  const command = "python -c 'print(\"actual singleton output\")'";
+  const tool = { id: "single-command", name: "run_command", args: { command }, commandActions: [{ type: "unknown" as const, command }],
+    status: "running" as const, startedAt: 3, stdoutPreview: "actual singleton output" };
+  const running: ChatMessage[] = [messages[0], { id: "assistant", role: "assistant", content: "", artifacts: [], timestamp: 2,
+    isStreaming: true, blocks: [{ type: "tool_call", record: tool }] }];
+  const settled = [running[0], { ...running[1], blocks: [{ type: "tool_call" as const, record: { ...tool, status: "success" as const, finishedAt: 4, exitCode: 0 } }] }];
+  const completed: ChatMessage[] = [running[0], { ...settled[1], content: "已完成", terminalStatus: "completed", isStreaming: false,
+    blocks: [...settled[1].blocks!, { type: "text", itemId: "answer", content: "已完成", source: "model_final", status: "completed", isStreaming: false }] }];
+  let view = render(<ChatTurn turn={projectMessagesToTurns(running, true)[0]} conversationId={owner} />);
+  fireEvent.click(screen.getByRole("button", { name: `正在运行 ${command}` }));
+  expect(screen.queryByText("actual singleton output")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /展开命令详情/ }));
+  fireEvent.click(screen.getByRole("button", { name: `展开完整命令：${command}` }));
+  expect(view.container.querySelector(".exec-cell-output-command")?.getAttribute("data-expanded")).toBe("true");
+  expect(screen.getByText("actual singleton output")).toBeTruthy();
+  const openGroup = view.container.querySelector(".agent-loop-timeline-group-work");
+  view.rerender(<ChatTurn turn={projectMessagesToTurns(settled, true)[0]} conversationId={owner} />);
+  expect(view.container.querySelector(".agent-loop-timeline-group-work")).toBe(openGroup);
+  view.rerender(<ChatTurn turn={projectMessagesToTurns(completed, false)[0]} conversationId={owner} />);
+  expect(view.container.querySelector(".agent-loop-timeline-group-work")).toBeNull();
+  expect(screen.getByText("actual singleton output")).toBeTruthy();
+  expect(view.container.querySelector(".exec-cell-output-command")?.getAttribute("data-expanded")).toBe("true");
+  view.unmount();
+  view = render(<ChatTurn turn={projectMessagesToTurns(completed, false)[0]} conversationId="reading-other" />);
+  fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
+  fireEvent.click(screen.getByRole("button", { name: /展开命令详情/ }));
+  expect(view.container.querySelector(".exec-cell-output-command")?.getAttribute("data-expanded")).toBe("false");
+  view.unmount();
+  view = render(<ChatTurn turn={projectMessagesToTurns(completed, false)[0]} conversationId={owner} />);
+  expect(screen.getByText("actual singleton output")).toBeTruthy();
+  expect(view.container.querySelector(".exec-cell-output-command")?.getAttribute("data-expanded")).toBe("true");
 });
 
 it("restores scroll and paused follow after a pending switch unmounts the transcript", async () => {

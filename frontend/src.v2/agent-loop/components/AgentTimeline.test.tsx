@@ -6,6 +6,10 @@ import type React from "react";
 import type { AgentLoopProcessCell } from "../projection/project-turn";
 import { AgentTimeline } from "./AgentTimeline";
 import { StatusNoticeCell } from "../../chat/cells/StatusNoticeCell";
+import { ExecCell } from "../../chat/cells/ExecCell";
+import { GuardianReviewCell } from "../../chat/cells/GuardianReviewCell";
+import type { GuardianAssessment } from "../../protocol/guardian-types";
+import type { CommandAction } from "../../protocol/streaming-types";
 import { LanguageProvider } from "../../i18n";
 import { useAppStore } from "../../stores";
 import { projectMessagesToTurns } from "../../chat/chatSurfaceState";
@@ -408,7 +412,7 @@ describe("AgentTimeline", () => {
     expect(container.querySelectorAll(".agent-loop-process-cell")).toHaveLength(3);
   });
 
-  it("keeps completed Read, Search and List rows static while the turn is still running", () => {
+  it("keeps terminal exploration evidence under an active List heading while its slice remains open", () => {
     const { container } = render(
       <AgentTimeline
         isRunning
@@ -423,12 +427,127 @@ describe("AgentTimeline", () => {
       />,
     );
 
-    expect(screen.getByRole("region", { name: "已读取文件" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "正在列出文件" }).getAttribute("data-processing")).toBe("true");
     expect(screen.queryByText("read")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "已读取文件" }));
+    fireEvent.click(screen.getByRole("button", { name: "正在列出文件" }));
     expect(screen.getByText("read")).toBeTruthy();
     expect(screen.getByText("search")).toBeTruthy();
-    expect(container.querySelector(".agent-loop-timeline-group-live-title")).toBeNull();
+    expect(container.querySelector(".agent-loop-timeline-group-live-title")?.textContent).toBe("正在列出文件");
+  });
+
+  it("holds the displayed activity and its icon before Thinking, then completes the same open group immediately", () => {
+    vi.useFakeTimers();
+    const commands = [openExec("one", "npm test"), openExec("latest", "npm run build")];
+    const view = render(<AgentTimeline cells={commands} renderCell={renderCell} isRunning />);
+    fireEvent.click(screen.getByRole("button", { name: "正在运行 npm run build" }));
+    const group = view.container.querySelector(".agent-loop-timeline-group-work");
+    const body = view.container.querySelector(".agent-loop-timeline-group-items");
+    const settled = commands.map(cell => ({ ...cell, status: "success" })) as AgentLoopProcessCell[];
+    view.rerender(<AgentTimeline cells={settled} renderCell={renderCell} isRunning />);
+    expect(screen.getByRole("button", { name: "正在运行 npm run build" }).querySelector('[data-source-icon="terminal-light-16"]')).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByRole("button", { name: "正在思考" }).querySelector(".agent-loop-timeline-group-icon")).toBeNull();
+    expect(group?.getAttribute("data-group-open")).toBe("true");
+    expect(view.container.querySelector(".agent-loop-timeline-group-items")).toBe(body);
+    expect(settled.map(cell => "status" in cell && cell.status)).toEqual(["success", "success"]);
+    const read = { ...activity("read", "fileRead"), status: "running" } as AgentLoopProcessCell;
+    view.rerender(<AgentTimeline cells={[...settled, read]} renderCell={renderCell} isRunning />);
+    expect(screen.getByRole("button", { name: "正在思考" }).querySelector(".agent-loop-timeline-group-icon")).toBeNull();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByRole("button", { name: "正在读取" }).querySelector(".lucide-book-open-text")).toBeTruthy();
+    const completed = [...settled, { ...read, status: "done" }].map(cell => ({ ...cell, segmentClosed: true })) as AgentLoopProcessCell[];
+    view.rerender(<AgentTimeline cells={completed} renderCell={renderCell} />);
+    expect(screen.getByRole("button", { name: "已读取文件运行了命令" }).getAttribute("aria-expanded")).toBe("true");
+    expect(view.container.querySelector(".agent-loop-timeline-group-work")).toBe(group);
+    expect(view.container.querySelector(".agent-loop-timeline-group-items")).toBe(body);
+  });
+
+  it("selects unfinished trailing exploration before its completed successor and respects another actual running operation", () => {
+    vi.useFakeTimers();
+    const command = { ...openExec("command", "npm test"), status: "running" } as AgentLoopProcessCell;
+    const read = { ...activity("read", "fileRead"), status: "running", subtitle: " ./src\\app.ts " } as AgentLoopProcessCell;
+    const search = { ...activity("search", "workspaceSearch"), toolCallRecords: [{ id: "search", name: "grep_files",
+      args: { pattern: "real|query" }, status: "success", startedAt: 1 }] } as AgentLoopProcessCell;
+    const view = render(<AgentTimeline cells={[command, read, search]} renderCell={renderCell} isRunning />);
+    expect(screen.getByRole("button", { name: "正在读取 app.ts" })).toBeTruthy();
+    const readDone = { ...read, status: "done" } as AgentLoopProcessCell;
+    view.rerender(<AgentTimeline cells={[command, readDone, search]} renderCell={renderCell} isRunning />);
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByRole("button", { name: "正在运行 npm test" })).toBeTruthy();
+    view.rerender(<AgentTimeline cells={[{ ...command, status: "success" } as AgentLoopProcessCell, readDone, search]} renderCell={renderCell} isRunning />);
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByRole("button", { name: "正在搜索 real|query" })).toBeTruthy();
+    expect(search).toMatchObject({ status: "done", toolCallRecords: [{ status: "success" }] });
+  });
+
+  it("keeps an older closed group summarized when a later open singleton owns the active heading", () => {
+    render(<AgentTimeline cells={[{ ...exec("old-one", "first"), segment: 1 }, { ...exec("old-two", "second"), segment: 1 },
+      activity("current", "fileRead")]} renderCell={renderCell} isRunning />);
+    expect(screen.getByRole("region", { name: "运行了命令" }).getAttribute("data-processing")).toBe("false");
+    expect(screen.getByRole("region", { name: "正在读取" }).getAttribute("data-processing")).toBe("true");
+  });
+
+  it.each([
+    { action: { type: "read", command: "cat source.ts", name: "", path: " ./src\\source.ts " }, kind: "fileRead", args: { path: " ./src\\source.ts " }, zh: "正在读取 source.ts", en: "Reading source.ts" },
+    { action: { type: "search", command: "rg value src", path: "./src\\nested", query: "ignored|query" }, kind: "workspaceSearch", args: { path: "./src\\nested", pattern: "ignored|query" }, zh: "正在搜索 src/nested 文件夹中的文件", en: "Searching files in src/nested folder" },
+    { action: { type: "search", command: "rg 'value|token'", query: "value|token" }, kind: "workspaceSearch", args: { pattern: "value|token" }, zh: "正在搜索 value|token", en: "Searching for value|token" },
+    { action: { type: "search", command: "rg --files" }, kind: "workspaceSearch", args: {}, zh: "正在搜索文件", en: "Searching files" },
+    { action: { type: "listFiles", command: "ls src", path: "./src\\nested" }, kind: "workspaceList", args: { path: "./src\\nested", directory: "ignored" }, zh: "正在列出 src/nested 文件夹中的文件", en: "Listing files in src/nested folder" },
+    { action: { type: "listFiles", command: "ls" }, kind: "workspaceList", args: {}, zh: "正在列出文件", en: "Listing files" },
+  ])("formats canonical and direct $kind exploration with the native path/query priority in both locales", ({ action, kind, args, zh, en }) => {
+    const direct = { ...activity("direct", kind as "fileRead" | "workspaceSearch" | "workspaceList"), toolCallRecords: [{ id: "direct", name: kind === "fileRead" ? "read_file" : kind === "workspaceSearch" ? "grep_files" : "list_files",
+      args, status: "success", startedAt: 1 }] } as AgentLoopProcessCell;
+    const shell = { ...exec("shell", action.command), commandActions: [action as CommandAction], segmentClosed: false } as AgentLoopProcessCell;
+    for (const [locale, title] of [["zh-CN", zh], ["en-US", en]] as const) {
+      for (const cells of [[direct, shell], [direct]]) {
+        const view = render(<LanguageProvider locale={locale}><AgentTimeline cells={cells} renderCell={renderCell} isRunning /></LanguageProvider>);
+        expect(screen.getByRole("button", { name: title })).toBeTruthy();
+        view.unmount();
+      }
+    }
+    expect(shell).toMatchObject({ status: "success" });
+    expect(direct).toMatchObject({ status: "done", toolCallRecords: [{ status: "success" }] });
+  });
+
+  it("shows Thinking for a real automatic review and retains the review's action and rationale behind disclosure", () => {
+    const review: GuardianAssessment = { id: "review", turn_id: "turn", started_at_ms: 1, status: "in_progress",
+      action: { type: "command", source: "unified_exec", command: "npm test", cwd: "/workspace" }, rationale: "实际审核记录" };
+    const cell: AgentLoopProcessCell = { kind: "guardian_review", id: "review", review, status: "running", createdAt: 1, segment: 2, segmentClosed: false };
+    const view = render(<AgentTimeline cells={[cell]} isRunning renderCell={({ cell, key }) => cell.kind === "guardian_review" ? <GuardianReviewCell key={key} cell={cell} /> : null} />);
+    fireEvent.click(screen.getByRole("button", { name: "正在思考" }));
+    expect(screen.getByRole("button", { name: "npm test" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "npm test" }));
+    fireEvent.click(screen.getByRole("button", { name: "自动审核中" }));
+    expect(screen.getByText("实际审核记录")).toBeTruthy();
+    expect(view.container.querySelector(".agent-loop-timeline-group-title .agent-loop-timeline-group-icon")).toBeNull();
+    cleanup();
+    const pending = { ...exec("reviewed-command", "npm test"), status: "pending", segmentClosed: false, automaticApprovalReviews: [review] } as AgentLoopProcessCell;
+    render(<AgentTimeline cells={[pending]} isRunning renderCell={({ cell, key }) => cell.kind === "exec" ? <ExecCell key={key} cell={cell} /> : null} />);
+    fireEvent.click(screen.getByRole("button", { name: "正在思考" }));
+    fireEvent.click(screen.getByRole("button", { name: /展开命令详情/ }));
+    fireEvent.click(screen.getByRole("button", { name: "自动审核中" }));
+    expect(screen.getByText("实际审核记录")).toBeTruthy();
+    expect(pending).toMatchObject({ status: "pending" });
+  });
+
+  it.each(["pending", "pending_approval"] as const)("retains the real %s waiting caption for an open singleton", status => {
+    const cell = { ...exec("waiting", "npm test"), status, segmentClosed: false } as AgentLoopProcessCell;
+    render(<AgentTimeline cells={[cell]} renderCell={renderCell} isRunning />);
+    const title = status === "pending" ? "准备运行命令" : "等待批准运行命令";
+    fireEvent.click(screen.getByRole("button", { name: title }));
+    expect(screen.getByRole("region", { name: title }).getAttribute("data-processing")).toBe("false");
+    expect(screen.getByText("npm test")).toBeTruthy();
+    expect(cell).toMatchObject({ status });
+  });
+
+  it("keeps a single completed multi-file patch grouped with its actual file count", () => {
+    const patch: AgentLoopProcessCell = { ...fileChange("actual-patch"), kind: "activity", toolCallRecords: [{ id: "actual-patch", name: "apply_patch",
+      args: { patch: "source patch" }, status: "success", startedAt: 1, diff: { plus: 2, minus: 0,
+        files: [{ path: "one.ts", plus: 1, minus: 0 }, { path: "two.ts", plus: 1, minus: 0 }] } }] };
+    const view = render(<LanguageProvider locale="en-US"><AgentTimeline cells={[patch]} renderCell={renderCell} /></LanguageProvider>);
+    fireEvent.click(screen.getByRole("button", { name: "Edited files" }));
+    expect(view.container.querySelector(".agent-loop-timeline-group-items")).toBeTruthy();
+    expect(screen.getByText("activity")).toBeTruthy();
   });
 
   it("keeps the live title separate from the ordered tool rows and lets the group collapse", () => {

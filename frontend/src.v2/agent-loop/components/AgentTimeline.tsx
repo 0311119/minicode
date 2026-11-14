@@ -13,6 +13,7 @@ import {
   fileLabel,
   readableTimelineTitle,
   recordInputTarget,
+  stringArg,
 } from "../../chat/cells/activityCellHelpers";
 import { isProviderReasoningSummary } from "../../lib/provider-reasoning";
 import { useTranscriptSearch } from "../../chat/TranscriptSearchContext";
@@ -103,6 +104,38 @@ const workLabel = (cell: AgentLoopProcessCell): WorkLabel | undefined => {
   return undefined;
 };
 
+const unfinishedWork = (cell: AgentLoopProcessCell): boolean => Boolean(reviewingAction(cell))
+  || cell.kind === "guardian_review" && cell.review.status === "in_progress"
+  || "status" in cell && ["running", "pending", "pending_approval"].includes(cell.status);
+
+const explorationWork = (cell: AgentLoopProcessCell): boolean => ["Read", "List", "Search"].includes(workLabel(cell) || "");
+
+const workFilePaths = (cell: AgentLoopProcessCell): string[] => cell.kind === "diff" ? cell.files.map(file => file.path)
+  : cell.kind === "activity" ? (cell.toolCallRecords ?? []).flatMap(record =>
+    record.diff?.files?.length ? record.diff.files.map(file => file.path) : [recordInputTarget(record)]).filter(Boolean)
+  : [];
+
+const normalizeWorkPath = (path: string): string => path.trim().replace(/^\.\/+/, "").replace(/\\/g, "/");
+
+const activeExplorationTitle = (cell: AgentLoopProcessCell, t: Translate): string | undefined => {
+  const label = workLabel(cell);
+  if (label !== "Read" && label !== "Search" && label !== "List") return undefined;
+  const action = cell.kind === "exec" ? cell.commandActions?.at(-1) : undefined;
+  const record = cell.kind === "activity" ? cell.toolCallRecords?.at(-1) : undefined;
+  if (label === "Read") {
+    const target = action?.type === "read" ? action.name || action.path
+      : record ? recordInputTarget(record) : cell.kind === "activity" ? cell.subtitle || "" : "";
+    return [t("正在读取"), fileLabel(normalizeWorkPath(target))].filter(Boolean).join(" ");
+  }
+  const path = action?.type === "search" || action?.type === "listFiles" ? action.path || ""
+    : stringArg(record?.args.path || record?.args.directory);
+  if (label === "List") return path
+    ? t("正在列出 {folder} 文件夹中的文件", { folder: normalizeWorkPath(path) }) : t("正在列出文件");
+  if (path) return t("正在搜索 {folder} 文件夹中的文件", { folder: normalizeWorkPath(path) });
+  const query = action?.type === "search" ? action.query || "" : stringArg(record?.args.pattern ?? record?.args.query);
+  return query ? t("正在搜索 {query}", { query }) : t("正在搜索文件");
+};
+
 const timelineGroupTitle = (group: TimelineGroup, t: Translate, locale: Locale): string => {
   const labels: WorkLabel[] = [];
   for (const cell of group.cells) {
@@ -128,10 +161,7 @@ const timelineGroupTitle = (group: TimelineGroup, t: Translate, locale: Locale):
     if (statuses.includes("pending")) return t("准备{action}", { action: actionLabel });
     let completed: TranslationKey = index === 0 ? first : following;
     if (label === "Edit") {
-      const files = new Set(operations.flatMap(cell => cell.kind === "diff" ? cell.files.map(file => file.path)
-        : cell.kind === "activity" ? (cell.toolCallRecords ?? []).flatMap(record =>
-          record.diff?.files?.length ? record.diff.files.map(file => file.path) : [recordInputTarget(record)]).filter(Boolean)
-        : []));
+      const files = new Set(operations.flatMap(workFilePaths));
       if (files.size > 0) completed = files.size === 1 ? "编辑了一个文件" : index === 0 ? "编辑了文件" : "编辑了多个文件";
     } else if (label === "Run") {
       const commands = new Set(operations.flatMap(cell => cell.kind === "exec" ? [cell.id]
@@ -163,6 +193,8 @@ const liveWorkTitle = (cell: AgentLoopProcessCell, t: Translate): string => {
   if (cell.kind === "guardian_review") return guardianActionSummary(cell.review, t);
   const review = reviewingAction(cell);
   if (review) return guardianActionSummary(review, t);
+  const explorationTitle = activeExplorationTitle(cell, t);
+  if (explorationTitle) return explorationTitle;
   if (cell.kind === "exec") {
     const kind = commandActionKind(cell.commandActions);
     const action = t(kind === "fileRead" ? "正在读取" : kind === "workspaceSearch" ? "正在搜索" : kind === "workspaceList" ? "正在查看目录" : "正在运行");
@@ -212,17 +244,27 @@ const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups,
   useEffect(() => {
     if (!userToggled.current) setExpanded(defaultExpanded);
   }, [defaultExpanded]);
-  const latestRunning = group.cells.filter((cell) => reviewingAction(cell) || "status" in cell && cell.status === "running").at(-1);
-  const liveGroup = isRunning && Boolean(latestRunning);
-  const currentTitle = liveGroup ? liveWorkTitle(latestRunning!, t) : timelineGroupTitle(group, t, locale);
-  const summary = useActivitySummary(currentTitle, liveGroup ? latestRunning!.id : "summary", liveGroup);
+  const latestUnfinished = group.cells.filter(unfinishedWork).at(-1);
+  let explorationStart = group.cells.length;
+  while (explorationStart > 0 && explorationWork(group.cells[explorationStart - 1])) explorationStart -= 1;
+  const exploration = group.cells.slice(explorationStart);
+  const activeCell = exploration.filter(unfinishedWork).at(-1)
+    ?? (latestUnfinished ? undefined : exploration.at(-1)) ?? latestUnfinished;
+  const automaticReview = activeCell && (reviewingAction(activeCell)
+    || activeCell.kind === "guardian_review" && activeCell.review.status === "in_progress");
+  const waiting = !automaticReview && activeCell && "status" in activeCell
+    && ["pending", "pending_approval"].includes(activeCell.status);
+  const liveGroup = isRunning && !waiting;
+  const thinking = !activeCell || Boolean(automaticReview);
+  const currentTitle = liveGroup ? thinking ? t("正在思考") : liveWorkTitle(activeCell!, t) : timelineGroupTitle(group, t, locale);
+  const summary = useActivitySummary(currentTitle, liveGroup ? thinking ? "thinking" : activeCell!.id : "summary", liveGroup);
   const title = summary.title;
   const summaryIconCell = group.cells.find((cell) => workLabel(cell) === "Edit")
     ?? group.cells.find((cell) => ["Read", "List", "Search"].includes(workLabel(cell) || ""))
     ?? group.cells[0];
   const keyed = useMemo(() => disclosure.mounted ? withStableRenderKeys(group.cells) : [], [disclosure.mounted, group.cells]);
   return (
-    <section className={`agent-loop-timeline-group agent-loop-timeline-group-work${liveGroup ? " agent-loop-open-work-group" : ""}`} data-group-kind="work" data-group-open={liveGroup} data-group-expanded={expanded} data-processing={liveGroup} aria-label={title}>
+    <section className={`agent-loop-timeline-group agent-loop-timeline-group-work${liveGroup ? " agent-loop-open-work-group" : ""}`} data-group-kind="work" data-group-open={isRunning} data-group-expanded={expanded} data-processing={liveGroup} aria-label={title}>
       <button type="button" className="agent-loop-timeline-group-title" data-group-kind="work" aria-expanded={expanded} aria-controls={detailId} onClick={() => {
         userToggled.current = true;
         // Expanding this group's evidence is an explicit reading choice; the
@@ -230,7 +272,7 @@ const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups,
         if (!expansionPreference) protectDetailReading?.();
         setExpanded((value) => !value);
       }}>
-        <span className="agent-loop-timeline-group-icon" aria-hidden="true">{workGlyph(liveGroup && summary.key !== "summary" ? group.cells.find((cell) => cell.id === summary.key) : summaryIconCell)}</span>
+        {summary.key !== "thinking" && <span className="agent-loop-timeline-group-icon" aria-hidden="true">{workGlyph(summary.key === "summary" ? summaryIconCell : group.cells.find((cell) => cell.id === summary.key))}</span>}
         <span className={liveGroup ? "agent-loop-timeline-group-live-title" : "agent-loop-timeline-group-label"} title={title}>{title}</span>
         {liveGroup && <LiveWave />}
         <span className="agent-loop-timeline-group-chevron" aria-hidden="true">
@@ -304,11 +346,11 @@ export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, sh
               : renderCell({ key: cell.id, cell, className: "chat-turn-process-cell agent-loop-process-cell" }));
         }
         if (group.kind === "work") {
-          const activeSingleItem = group.cells.length === 1 && isRunning
-            && "status" in group.cells[0] && group.cells[0].status === "running";
-          if ((group.cells.length > 1 || activeSingleItem) && group.cells.some((cell) => cell.kind === "guardian_review" || workLabel(cell) !== undefined)) {
-            const activeGroup = isRunning && group === groups.at(-1)
-              && group.cells.some((cell) => (cell.kind === "exec" || cell.kind === "activity" || cell.kind === "guardian_review") && cell.segmentClosed !== true);
+          const activeGroup = isRunning && group === groups.at(-1)
+            && group.cells.some((cell) => (cell.kind === "exec" || cell.kind === "activity" || cell.kind === "guardian_review") && cell.segmentClosed !== true);
+          const grouped = group.cells.length > 1 || activeGroup || group.cells.some(unfinishedWork)
+            || group.cells.some(cell => workLabel(cell) === "Edit" && new Set(workFilePaths(cell)).size > 1);
+          if (grouped && group.cells.some((cell) => cell.kind === "guardian_review" || workLabel(cell) !== undefined)) {
             return <WorkGroup key={group.key} group={group} renderCell={renderCell} isRunning={activeGroup} expandWorkGroups={expandWorkGroups || showAllOpenWork} onHistoryStartReached={group === firstWorkGroup ? onHistoryStartReached : undefined} />;
           }
           return withStableRenderKeys(group.cells).map(({ cell, key }) => renderCell({ key, cell, className: "chat-turn-process-cell agent-loop-process-cell" }));

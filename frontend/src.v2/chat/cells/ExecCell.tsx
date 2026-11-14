@@ -63,7 +63,7 @@ export function ExecCell({
   const target = isExploration ? commandActionTarget(cell.commandActions!) : cell.command;
   const executedCommand = cell.originalCommand ?? cell.command;
   const [copied, setCopied] = useState<"command" | "output" | null>(null);
-  const [expandedCommand, setExpandedCommand] = useState<string | null>(null);
+  const [expandedCommand, setExpandedCommand, commandUserToggled] = useTranscriptReadingPreference<string | null>(`exec-command:${cell.id}`, null);
   const previousId = useRef(cell.id);
   const previousRunning = useRef(running);
 
@@ -148,7 +148,7 @@ export function ExecCell({
           <div className="exec-cell-command-line">
             <button type="button" className="exec-cell-output-command" data-expanded={commandFullyExpanded}
               aria-label={t("展开完整命令：{command}", { command: executedCommand })}
-              onClick={() => setExpandedCommand(executedCommand)}>
+              onClick={() => { commandUserToggled.current = true; setExpandedCommand(executedCommand); }}>
               $ {executedCommand}
             </button>
             <button type="button" className="cell-action-btn exec-cell-copy" aria-label={t(copied === "command" ? "已复制命令" : "复制命令")}
