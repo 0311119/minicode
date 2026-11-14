@@ -749,10 +749,18 @@ export const ConversationsTab = memo(function ConversationsTab({
     } finally { setPendingSortMode(current => current === pending ? null : current); }
   };
   const renderSortableThreads = (items: TreeConversation[], scope: "project" | "recent", projectId?: string) => {
+    const projectKey = projectId === undefined ? undefined : workspaceGroupIdentity(projectId);
+    const cursor = projectKey === undefined ? directory?.nextCursor : directory?.projectCursors[projectKey];
+    const ariaLabel = scope === "project" ? tr("项目中的聊天") : tr("最近聊天");
+    if (items.length === 0 && !cursor && loadingDirectory !== (projectKey ?? "recent")) {
+      return <div role="list" aria-label={ariaLabel}>
+        <div role="listitem" style={scope === "project" ? sidebarProjectEmptyRowStyle : sidebarEmptyRowStyle}>{tr("暂无聊天")}</div>
+      </div>;
+    }
     const byId = new Map(items.map(item => [item.id, item]));
     return <SidebarSortableList identifiers={items.map(item => item.id)} scope={scope}
       virtualize retainedIds={menuFor ? [menuFor.slice(menuFor.indexOf(":") + 1)] : []}
-      ariaLabel={scope === "project" ? tr("项目中的聊天") : tr("最近聊天")}
+      ariaLabel={ariaLabel}
       disabled={sidebarSortMode !== "manual" || pendingSortMode !== null} renamingId={renaming}
       renderRow={(identifier, binding) => cloneElement(renderSessionRow(byId.get(identifier)!, scope), binding)}
       renderOverlay={identifier => renderSessionRow(byId.get(identifier)!, `${scope}-overlay`)}
@@ -822,8 +830,6 @@ export const ConversationsTab = memo(function ConversationsTab({
     return [...captured.values()];
   };
   const projectGroupsById = new Map(orderedProjectGroups.map(group => [group.projectKey, group]));
-  const isEmpty = activityView ? filtered.length === 0
-    : !hasPinnedFiles && pinnedConversations.length === 0 && projectGroups.size === 0 && sections.length === 0 && (!showRecent || recentConversations.length === 0);
 
   return (
     <>
@@ -876,9 +882,9 @@ export const ConversationsTab = memo(function ConversationsTab({
           }} onReorder={async (section, moved, before, visible) => (await sectionAction("/sections/reorder", {
             section_id: section?.id ?? null, moved_id: moved, before_id: before, visible_ids: visible,
           })) !== undefined} />}
-        {isEmpty && <EmptyState
+        {activityView && filtered.length === 0 && <EmptyState
           icon={<SquarePen size={22} />}
-          title={activityView ? tr("暂无任务活动") : tr("开始你的第一个任务")}
+          title={tr("暂无任务活动")}
           action={<button type="button" onClick={() => {
             const state = useAppStore.getState();
             startConversationDraft({ appMode: "cowork", bindWorkspace: state.appMode === "code" && Boolean(state.workingDirectory) });
@@ -894,7 +900,9 @@ export const ConversationsTab = memo(function ConversationsTab({
               type: "conversation.pin.reorder", moved_conversation_id: movedId, before_conversation_id: beforeId, visible_conversation_ids: visibleIds,
             }))} />
         </section>}
-        {!activityView && <SidebarSortableList identifiers={orderedProjectGroups.map(item => item.projectKey)} scope="projects" ariaLabel={tr("项目顺序")}
+        {!activityView && (orderedProjectGroups.length === 0
+          ? <div role="list" aria-label={tr("项目顺序")}><div role="listitem" style={sidebarEmptyRowStyle}>{tr("暂无项目")}</div></div>
+          : <SidebarSortableList identifiers={orderedProjectGroups.map(item => item.projectKey)} scope="projects" ariaLabel={tr("项目顺序")}
           onDragStart={() => { setMenuFor(null); setWorkspaceMenu(null); }}
           onReorder={async (movedId, beforeId, visibleIds) => Boolean(await runMenuCommand({ type: "sidebar.project.reorder",
             moved_project_id: projectGroupsById.get(movedId)!.group.path,
@@ -907,7 +915,7 @@ export const ConversationsTab = memo(function ConversationsTab({
           }} renderRow={(identifier, binding) => {
             const { projectKey, group, conversations: orderedConversations } = projectGroupsById.get(identifier)!;
             return renderWorkspaceGroup(projectKey, group, orderedConversations, binding);
-          }} />}
+          }} />)}
 
 
         {activityView && activityGroups.map((group) => <section key={group.key} aria-label={group.label} className="mc-sidebar-activity-group">
@@ -920,7 +928,7 @@ export const ConversationsTab = memo(function ConversationsTab({
           })}
         </section>)}
         {activityView && (filtered.length > recentLimit || directory?.nextCursor) && <button type="button" className="mc-sidebar-more-recents" disabled={loadingDirectory === "recent"} onClick={showMoreRecent}>{tr("显示更多")}</button>}
-        {!activityView && showRecent && recentConversations.length > 0 && <section aria-label={tr("最近")} className="mc-sidebar-recents">
+        {!activityView && showRecent && <section aria-label={tr("最近")} className="mc-sidebar-recents">
           <div className="mc-sidebar-project-heading"><span className="mc-sidebar-project-label">{tr("最近")}</span>
             <SidebarSortMenu section="chats" mode={sidebarSortMode} onSelect={mode => { void selectSortMode(mode); }} onNewSection={() => { void editSection(); }} /></div>
           <div className="mc-sidebar-recent-list">{renderSortableThreads(recentConversations, "recent")}</div>
@@ -960,4 +968,18 @@ const taskSectionBodyStyle: React.CSSProperties = {
   gap: 1,
   minWidth: 0,
   paddingLeft: 0,
+};
+
+const sidebarEmptyRowStyle: React.CSSProperties = {
+  padding: "8px",
+  fontFamily: "var(--font-ui)",
+  fontSize: "var(--text-sm)",
+  lineHeight: 1.5,
+  color: "var(--text-muted)",
+  opacity: 0.5,
+};
+
+const sidebarProjectEmptyRowStyle: React.CSSProperties = {
+  ...sidebarEmptyRowStyle,
+  padding: "4px 32px",
 };
