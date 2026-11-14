@@ -138,9 +138,10 @@
   --command-accent-strong: oklch(0.86 0 0);
   --command-border:        oklch(0.82 0 0 / 0.48);
 
-  /* Bundled Latin UI face with native PingFang when available and an offline CJK fallback. */
+  /* Desktop UI uses the system stack; bundled faces remain available separately. */
   --font-cjk:   "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
-  --font-app:   "Anthropic Sans", var(--font-cjk);
+  --font-app:   -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-brand: "OpenAI Sans", var(--font-app);
   --font-ui:    var(--font-app);
   --font-ui-weight: var(--fw-regular);
   --font-mono:  "SFMono-Regular", Menlo, Consolas, "Liberation Mono", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;

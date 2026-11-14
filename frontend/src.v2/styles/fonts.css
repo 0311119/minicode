@@ -1,5 +1,29 @@
 /* Local-first typography: no runtime font CDN dependency. */
 @font-face {
+  font-family: "OpenAI Sans";
+  src: url("/fonts/openai-sans-regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "OpenAI Sans";
+  src: url("/fonts/openai-sans-medium.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "OpenAI Sans";
+  src: url("/fonts/openai-sans-semibold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+}
+
+@font-face {
   font-family: "Anthropic Sans";
   src: url("/fonts/anthropic-sans-roman.woff2") format("woff2");
   font-style: normal;
