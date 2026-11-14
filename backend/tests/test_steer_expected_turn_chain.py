@@ -8,6 +8,7 @@ import pytest
 
 from backend.agent.message import UserCommand
 from backend.agent.conversation_query_guard import conversation_query_guards
+from backend.agent.run_context import RunContext
 from backend.agent.turn_input import ScheduledInputCommand, TurnInputQueue
 from backend.tests.test_conversation_window_follower import windows
 from backend.ws.stream_state import create_stream_state
@@ -31,6 +32,52 @@ async def next_turn(owner, conversation, old_task):
     owner._conversation_streams[conversation.id] = create_stream_state(conversation.id, "next-assistant", "next-turn")
     owner.run_manager.turn_input_queue(conversation.id).begin_turn("next-turn")
     return task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["direct", "queued"])
+@pytest.mark.parametrize("expected,reason", [
+    ("actual-turn", "active_turn_not_steerable"),
+    ("different-turn", "steer_target_mismatch"),
+    ("", "steer_target_required"),
+])
+async def test_review_steer_preserves_inputs_and_expected_turn_precedence(windows, entry, expected, reason):
+    _, owner, _, conversation, _, start, drain = windows
+    task = start()
+    queue = owner.run_manager.turn_input_queue(conversation.id)
+    context = RunContext(turn_kind="review", turn_input_queue=queue)
+    context.prepare_turn_owner(task)
+    owner._register_agent_run(conversation_id=conversation.id, task=task,
+        task_id="actual-task", cancel_event=owner.run_manager.cancel_events[conversation.id], run_context=context)
+    original = queued(owner, conversation)
+    owner.run_manager.set_user_queue_paused(conversation.id, "stopped")
+    before = owner.run_manager.durable_queue.path.read_bytes()
+    data = {"client_command_id": "review-steer", "conversation_id": conversation.id, "expected_turn_id": expected}
+    if entry == "direct":
+        data.update(content="Retain this review draft", user_message_id="review-draft-user",
+            assistant_message_id="review-draft-answer", streaming_behavior="steer")
+        command = "user_message"
+    else:
+        data["message_id"] = "queued"
+        command = "user_message.queue.steer"
+    await owner.command_dispatcher._dispatch_client_command(UserCommand(command, data), owner.connection_generation)
+    await drain()
+    result = next(item for item in owner.ws.sent
+        if item["type"] == "command.result" and item.get("client_command_id") == "review-steer")
+    assert result["level"] == "error" and result["data"]["reason"] == reason
+    assert result["data"]["admitted"] is result["data"]["queued"] is False
+    assert result["data"]["expected_turn_id"] == expected and result["data"]["active_turn_id"] == "actual-turn"
+    if reason == "active_turn_not_steerable":
+        assert result["data"]["turn_kind"] == "review"
+    assert owner.run_manager.context_for(conversation.id) is context
+    assert owner.run_manager.running_task_for(conversation.id) is task
+    assert not context.turn_terminal_receipt.done()
+    assert queue.snapshot() == ()
+    assert owner.run_manager.queued_user_messages(conversation.id) == [original]
+    assert owner.run_manager.durable_queue.path.read_bytes() == before
+    assert owner.run_manager.user_queue_paused(conversation.id)
+    assert not owner.run_manager._durable_turn_inputs.get(conversation.id)
+    assert not any(item["type"] == "user_message.queue.updated" and item.get("status") == "dequeued" for item in owner.ws.sent)
 
 
 @pytest.mark.asyncio

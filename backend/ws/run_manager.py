@@ -598,10 +598,13 @@ class SessionRunManager:
             reason = "steer_target_unavailable"
         elif expected_turn_id != active_turn_id or expected_turn_id != queue.turn_id:
             reason = "steer_target_mismatch"
+        elif context is not None and context.turn_kind != "regular":
+            reason = "active_turn_not_steerable"
         if reason:
             return {"reason": reason, "error_code": reason, "conversation_id": conversation_id,
                     "expected_turn_id": expected_turn_id, "active_turn_id": active_turn_id,
-                    "admitted": False, "queued": False}
+                    "admitted": False, "queued": False,
+                    **({"turn_kind": context.turn_kind} if reason == "active_turn_not_steerable" else {})}
         return None
 
     def enqueue_turn_steer(
