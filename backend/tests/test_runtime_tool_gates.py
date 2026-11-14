@@ -99,6 +99,8 @@ def test_async_tools_have_independent_source_gates_and_direct_only_execution(sup
         context = ToolExecutionContext(permission=PermissionContext(), metadata={ACTIVE_TOOLSET_POLICY_METADATA_KEY: policy})
         assert (not toolset_policy_guard_reason(ToolCallEvent("async", name, {}), registry, context)) == (name in expected)
         nested = replace(policy, nested_surface=True, code_mode_only=False)
+        catalog_names = {schema["function"]["name"] for schema in registry.get_schemas(toolset_policy=nested)}
+        nested = nested.with_availability_filter(tools=catalog_names)
         context.metadata[ACTIVE_TOOLSET_POLICY_METADATA_KEY] = nested
         assert toolset_policy_guard_reason(ToolCallEvent("nested", name, {}), registry, context)
         assert not registry.get_schema_view(name, toolset_policy=nested).code_mode_available

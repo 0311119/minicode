@@ -113,7 +113,7 @@ class ToolAvailabilityFilter:
 
 @dataclass(frozen=True)
 class ToolsetPolicy:
-    """Decide which registered tools are directly visible this turn.
+    """Decide registered tool eligibility and model exposure this turn.
 
     ToolSpec.exposure is the tool author's default. ToolsetPolicy is the
     session-level capability filter: it can include or exclude toolsets without
@@ -428,7 +428,9 @@ class ToolsetPolicy:
                 "Unknown tool name(s) in enabled_tools: " + ", ".join(unknown_tools) + migration
             )
 
-    def is_available(self, spec: ToolSpec) -> bool:
+    def is_execution_available(self, spec: ToolSpec) -> bool:
+        """Apply capability restrictions independently of model exposure."""
+
         if spec.name in {"end_realtime_voice_call", "capture_screen_context", "transfer_voice_call"} and (self.realtime_service is None
                 or not self.realtime_service.active or not self.realtime_service.started or self.realtime_service.closing):
             return False
@@ -439,8 +441,6 @@ class ToolsetPolicy:
             return False
         if any(name in self.disabled_tools for name in spec.restriction_policy_names) or spec.toolset in self.disabled_toolsets:
             return False
-        if spec.exposure == "hidden":
-            return False
         if not any(name in self.enabled_tools for name in spec.policy_names) and not self._toolset_enabled(spec.toolset):
             return False
         if any(
@@ -449,6 +449,9 @@ class ToolsetPolicy:
         ):
             return False
         return True
+
+    def is_available(self, spec: ToolSpec) -> bool:
+        return spec.exposure != "hidden" and self.is_execution_available(spec)
 
     def is_directly_visible(self, spec: ToolSpec) -> bool:
         spec = self.project_tool_spec(spec)

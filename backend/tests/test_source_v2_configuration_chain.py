@@ -61,12 +61,13 @@ def test_default_v2_namespace_exposure_and_old_executor_identity_stay_separate(t
     assert wait_timeout["type"] == "number" and "maximum" not in wait_timeout
     assert direct["spawn_agent"]["_minicode_output_schema"]["required"] == ["task_name"]
     nested = replace(policy, nested_surface=True, code_mode_only=False)
-    assert not SOURCE_V2_COORDINATION_TOOLS.intersection(
-        schema["function"]["name"] for schema in registry.get_schemas(toolset_policy=nested))
+    catalog_names = {schema["function"]["name"] for schema in registry.get_schemas(toolset_policy=nested)}
+    assert not SOURCE_V2_COORDINATION_TOOLS.intersection(catalog_names)
+    nested = nested.with_availability_filter(tools=catalog_names)
     context = ToolExecutionContext(permission=PermissionContext(mode="confirm"),
         metadata={ACTIVE_TOOLSET_POLICY_METADATA_KEY: nested})
     reason = toolset_policy_guard_reason(ToolCallEvent("nested", "list_agents", {}), registry, context)
-    assert "only as a direct model tool" in reason
+    assert "unavailable under the active execution capability policy" in reason
     assert registry.get_tool_spec("list_agents").exposure == "core"
     assert all("_minicode_namespace" not in schema for schema in registry.get_schemas(toolset_policy=ToolsetPolicy.default()))
 

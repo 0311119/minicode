@@ -1015,13 +1015,12 @@ def toolset_policy_guard_reason(
     tool_registry: ToolRegistry,
     tool_ctx: ToolExecutionContext | None,
 ) -> str:
-    """Enforce the same capability surface at execution as at schema time.
+    """Enforce registered tool eligibility before executing a call.
 
-    A model can fabricate a tool call even when the tool was not in the
-    current schema.  The registry/policy boundary must reject that call before
-    hooks, approvals, batch execution, or tool-owned side effects run.  Deferred
-    tools are intentionally checked with ``is_directly_visible``: discovery
-    must activate them for the next iteration first.
+    Model exposure controls schemas and discovery, not dispatch. Nested code
+    calls carry an additional availability filter for their captured catalog;
+    both routes retain the same capability restrictions before hooks and
+    approvals.
     """
 
     metadata = getattr(tool_ctx, "metadata", None)
@@ -1030,7 +1029,6 @@ def toolset_policy_guard_reason(
     try:
         from backend.tools.toolsets import (
             ACTIVE_TOOLSET_POLICY_METADATA_KEY,
-            CODE_MODE_DIRECT_TOOLS,
             SOURCE_V2_COORDINATION_TOOLS,
             SOURCE_MESSAGE_BOARD_TOOLS,
             ToolsetPolicy,
@@ -1058,25 +1056,14 @@ def toolset_policy_guard_reason(
                 and tc.native_name and tc.native_namespace != (options["tool_namespace"] or "functions")):
             return f"Tool '{tc.name}' is unavailable in namespace '{tc.native_namespace or 'functions'}'."
         spec = policy.project_tool_spec(tool_registry.get_tool_spec(tc.name))
-        if policy.is_directly_visible(spec):
+        if not policy.code_mode_enabled and spec.name in {"tool_exec", "tool_wait"}:
+            return f"{spec.name} is unavailable for a model using direct tool mode."
+        if policy.is_execution_available(spec):
             return ""
-        if policy.is_available(spec):
-            if policy.nested_surface and spec.exposure in {"direct_model_only", "deferred_model_only"}:
-                return f"Tool '{tc.name}' is available only as a direct model tool."
-            if spec.exposure == "deferred_model_only":
-                return f"Tool '{tc.name}' must be activated with tool_search before a direct model call."
-            if not policy.code_mode_enabled and spec.name == "tool_exec":
-                return "tool_exec is unavailable for a model using direct tool mode."
-            if policy.code_mode_only and spec.name not in CODE_MODE_DIRECT_TOOLS:
-                return f"Tool '{tc.name}' is not a direct model tool in code mode. Use tool_exec, and discover deferred tools with tool_search first."
-            return (
-                f"Tool '{tc.name}' is deferred and has not been activated for this turn. "
-                "Use tool_search to activate it, then retry on the next iteration."
-            )
         return f"Tool '{tc.name}' is unavailable under the active execution capability policy."
     except Exception as exc:
         # A policy/spec parsing failure is a security boundary failure.  Do not
-        # fall through to execution when the runtime cannot prove visibility.
+        # fall through to execution when the runtime cannot prove eligibility.
         logger.warning(
             "toolset policy evaluation failed closed for %s: %s", tc.name, exc
         )

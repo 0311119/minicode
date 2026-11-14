@@ -211,20 +211,21 @@ async def test_actual_code_host_discovers_and_calls_strict_mcp_despite_omit_and_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode, expected_calls", [("direct", 1), ("code_mode", 1), ("code_mode_only", 0)])
-async def test_model_mode_override_reaches_direct_dispatch_guard(tmp_path, monkeypatch, mode, expected_calls):
+@pytest.mark.parametrize("mode, visible", [("direct", True), ("code_mode", True), ("code_mode_only", False)])
+async def test_model_mode_changes_exposure_without_blocking_registered_dispatch(tmp_path, monkeypatch, mode, visible):
     monkeypatch.setattr("backend.tests.test_code_execution.AppConfig", partial(AppConfig,
         feature_flags=config().feature_flags))
     client = ClientTool(always_load=True)
     model = ScriptModel("", first_call=ToolCallEvent(id="direct-client", name=client.name, arguments={}))
     model._settings = LLMSettings(api_key="fixture")
     info = ModelDefinition(provider="custom", id="fixture", name="Override fixture", api="openai-responses", base_url="", tool_mode=mode)
-    state, _, _, _, _ = await run_model(tmp_path, model, [client], code_mode_only=True, model_info=info)
-    assert client.calls == expected_calls
-    assert (client.name in model.visible_tool_names[0]) is bool(expected_calls)
-    if not expected_calls:
-        assert all(record.status != "success" for record in state.tool_calls if record.tool_name == client.name)
-        assert "not a direct model tool" in str(model.reports)
+    state, _, journal, _, _ = await run_model(tmp_path, model, [client], code_mode_only=True, model_info=info)
+    assert client.calls == 1
+    assert all((client.name in names) is visible for names in model.visible_tool_names)
+    [record] = [record for record in state.tool_calls if record.tool_name == client.name]
+    assert record.status == "success"
+    assert "Actual client echo" in record.tool_output
+    assert not journal.unresolved_tool_uses()
 
 
 @pytest.mark.parametrize("omitted", [None, [], ["direct", "code_mode"]])

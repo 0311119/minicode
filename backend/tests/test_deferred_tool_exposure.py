@@ -435,7 +435,7 @@ def test_no_workspace_policy_is_shared_by_schema_catalog_and_tool_search(tmp_pat
     assert "request_user_input" in direct_names
 
 
-def test_execution_boundary_rejects_unactivated_deferred_tool() -> None:
+def test_registered_deferred_tool_executes_without_changing_discovery_state() -> None:
     class DeferredCounterTool(BaseTool):
         name = "deferred_counter"
         permission = PermissionLevel.AUTO
@@ -465,7 +465,10 @@ def test_execution_boundary_rejects_unactivated_deferred_tool() -> None:
     registry.register(tool)
     tc = ToolCallEvent(id="call-deferred", name=tool.name, arguments={})
 
-    blocked = asyncio.run(
+    assert tool.name not in {
+        schema["function"]["name"] for schema in registry.get_schemas(toolset_policy=SEARCH_POLICY)
+    }
+    deferred = asyncio.run(
         run_tool(
             tc,
             registry,
@@ -475,10 +478,12 @@ def test_execution_boundary_rejects_unactivated_deferred_tool() -> None:
             ),
         )
     )
-    assert blocked.is_error is True
-    assert blocked.error_kind == "tool_unavailable"
-    assert "has not been activated" in blocked.content
-    assert tool.calls == 0
+    assert deferred.is_error is False
+    assert deferred.content == "executed"
+    assert tool.calls == 1
+    assert tool.name not in {
+        schema["function"]["name"] for schema in registry.get_schemas(toolset_policy=SEARCH_POLICY)
+    }
 
     active = asyncio.run(
         run_tool(
@@ -497,7 +502,7 @@ def test_execution_boundary_rejects_unactivated_deferred_tool() -> None:
     )
     assert active.is_error is False
     assert active.content == "executed"
-    assert tool.calls == 1
+    assert tool.calls == 2
 
 
 def test_availability_filter_mapping_treats_strings_as_single_values() -> None:

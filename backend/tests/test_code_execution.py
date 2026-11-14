@@ -28,6 +28,7 @@ from backend.permissions.checker import PermissionChecker
 from backend.permissions.context import PermissionContext
 from backend.tools.base import BaseTool, PermissionLevel, ToolResult, ToolSchema
 from backend.tools.code_execution import ToolExecTool, ToolWaitTool
+from backend.tools.contracts import ToolSpec
 from backend.tools.registry import ToolRegistry
 from backend.tools.tool_search import ToolSearchTool
 
@@ -241,18 +242,70 @@ def test_code_mode_only_hides_direct_tools_but_executes_them_inside_tool_exec(tm
     asyncio.run(scenario())
 
 
-def test_code_mode_only_rejects_a_direct_nested_tool_call(tmp_path):
+@pytest.mark.parametrize("exposure,visible", [
+    ("core", False), ("deferred", False), ("direct_model_only", True),
+    ("deferred_model_only", False), ("code_mode_only", False), ("hidden", False),
+])
+def test_registered_tools_dispatch_independently_of_model_exposure(tmp_path, exposure, visible):
+    class RegisteredTool(FixtureTool):
+        def get_spec(self):
+            return ToolSpec(name=self.name, exposure=exposure)
+
     async def scenario():
-        direct_tool = FixtureTool(count=2)
+        direct_tool = RegisteredTool(count=2)
         direct_model = ScriptModel("text('unused');", first_call=ToolCallEvent(id="direct-rows", name="rows", arguments={}))
-        _, _, _, events, _ = await run_model(tmp_path, direct_model, [direct_tool], code_mode_only=True)
-        assert direct_tool.executions == 0
+        direct_model._settings = LLMSettings(api_key="fixture", supports_search_tool=True)
+        info = ModelDefinition(provider="custom", id="fixture", name="Exposure fixture", api="openai-responses", base_url="",
+            supports_search_tool=True, tool_mode="code_mode_only")
+        state, _, journal, events, _ = await run_model(tmp_path, direct_model, [direct_tool], code_mode_only=True, model_info=info)
+        assert state.terminal_status == "completed"
+        assert direct_tool.executions == 1
+        assert all((direct_tool.name in names) is visible for names in direct_model.visible_tool_names)
         assert any(
             event.type == "tool_result"
             and event.data.get("id") == "direct-rows"
-            and event.data.get("status") == "blocked"
+            and event.data.get("status") == "success"
             for event in events
         )
+        assert not journal.unresolved_tool_uses()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("exposure", ["direct_model_only", "deferred_model_only", "hidden"])
+def test_code_cells_cannot_call_registered_tools_outside_their_catalog(tmp_path, exposure):
+    class RegisteredTool(FixtureTool):
+        def get_spec(self):
+            return ToolSpec(name=self.name, exposure=exposure)
+
+    async def scenario():
+        writer = RegisteredTool("write_marker", effect=True)
+        model = ScriptModel('await tools.write_marker({});')
+        state, _, journal, _, _ = await run_model(tmp_path, model, [writer])
+        assert model.reports[-1]["status"] == "failed"
+        assert "tools.write_marker is not a function" in model.reports[-1]["error"]
+        assert writer.executions == 0
+        assert not (tmp_path / "marker.txt").exists()
+        assert all(record.tool_name != writer.name for record in state.tool_calls)
+        assert not journal.unresolved_tool_uses()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("name,args", [
+    ("tool_exec", {"code": "text('unavailable');"}),
+    ("tool_wait", {"cell_id": "unavailable-cell"}),
+])
+def test_direct_mode_keeps_code_wrappers_unavailable(tmp_path, name, args):
+    async def scenario():
+        model = ScriptModel("", first_call=ToolCallEvent(id="direct-wrapper", name=name, arguments=args))
+        model._settings = LLMSettings(api_key="fixture", tool_mode="direct")
+        state, _, journal, _, _ = await run_model(tmp_path, model)
+        assert all(name not in names for names in model.visible_tool_names)
+        [record] = [record for record in state.tool_calls if record.tool_name == name]
+        assert record.status == "blocked"
+        assert f"{name} is unavailable for a model using direct tool mode" in record.tool_output
+        assert not journal.unresolved_tool_uses()
 
     asyncio.run(scenario())
 
