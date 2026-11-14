@@ -207,8 +207,8 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
   const followLatest = useCallback(() => {
     if (active && isFollowingRef.current && listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
   }, [active]);
-  useReplyViewport(listRef, followLatest, Boolean(thread));
-  useLayoutEffect(followLatest, [active, thread?.messages, thread?.isStreaming]);
+  const replyViewportHeight = useReplyViewport(listRef, Boolean(thread));
+  useLayoutEffect(followLatest, [active, thread?.messages, thread?.isStreaming, replyViewportHeight]);
 
   useEffect(() => {
     if (active) window.dispatchEvent(new Event(`composer:focus:${id}`));
@@ -371,7 +371,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
           ) : (
             turns.map((turn, index) => <div key={turn.id}
               data-reply-viewport={index === turns.length - 1 && turn.userCell ? "true" : "false"}
-              style={{ flex: "0 0 auto", minHeight: index === turns.length - 1 && turn.userCell ? "var(--reply-viewport-height)" : undefined }}>
+              style={{ flex: "0 0 auto", minHeight: index === turns.length - 1 && turn.userCell ? replyViewportHeight : undefined }}>
               <ChatTurn turn={turn} conversationId={id} workspaceRoot={workingDirectory} />
             </div>)
           )}

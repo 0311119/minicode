@@ -327,7 +327,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   const startLatestTurn = useCallback(() => {
     scheduleBottomScroll("auto", true, true);
   }, [scheduleBottomScroll]);
-  useReplyViewport(ref, followBottom);
+  const replyViewportHeight = useReplyViewport(ref);
 
   useLayoutEffect(() => {
     const el = ref.current!;
@@ -459,7 +459,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
 
   useLayoutEffect(() => {
     followBottom();
-  }, [followBottom, isStreaming, liveScrollSignature]);
+  }, [followBottom, isStreaming, liveScrollSignature, replyViewportHeight]);
 
   useLayoutEffect(() => {
     if (!shouldShowMessages) {
@@ -597,7 +597,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
                   data-reply-viewport={isTail ? reserveLatestReply ? "true" : "false" : undefined}
                   style={{
                     flex: "0 0 auto",
-                    minHeight: isTail && reserveLatestReply ? "var(--reply-viewport-height)" : undefined,
+                    minHeight: isTail && reserveLatestReply ? replyViewportHeight : undefined,
                   }}
                 >
                 <SafeBoundary fallback={<TurnRenderFallback />}>

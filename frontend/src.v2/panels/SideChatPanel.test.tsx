@@ -77,7 +77,8 @@ describe("SideChatPanel server lifecycle", () => {
       .forEach(observer => observer.callback([{ target: scroll,
         contentRect: { height: scroll.clientHeight - 40 } } as ResizeObserverEntry], {} as ResizeObserver)); });
     resize();
-    expect(scroll.style.getPropertyValue("--reply-viewport-height")).toBe("460px");
+    expect(scroll.style.getPropertyValue("--reply-viewport-height")).toBe("");
+    expect(container.querySelector<HTMLElement>('[data-reply-viewport="true"]')!.style.minHeight).toBe("460px");
     expect(container.querySelectorAll('[data-reply-viewport="true"]')).toHaveLength(1);
     expect(container.querySelector('[data-reply-viewport="false"]')?.getAttribute("style")).not.toContain("min-height");
     expect(scroll.scrollTop).toBe(1300);
@@ -85,7 +86,7 @@ describe("SideChatPanel server lifecycle", () => {
     fireEvent.scroll(scroll);
     Object.defineProperty(scroll, "clientHeight", { configurable: true, value: 400 });
     resize();
-    expect(scroll.style.getPropertyValue("--reply-viewport-height")).toBe("360px");
+    expect(container.querySelector<HTMLElement>('[data-reply-viewport="true"]')!.style.minHeight).toBe("360px");
     expect(scroll.scrollTop).toBe(100);
   });
   it("submits side-owned attachments and a precise selection as a follow-up without touching the main composer", async () => {
@@ -399,6 +400,7 @@ describe("SideChatPanel server lifecycle", () => {
     expect(screen.getByText("我先检查现有实现。")).toBeTruthy();
     expect(screen.queryByText("主对话独有内容")).toBeNull();
     expect(screen.queryByText("18 tests passed")).toBeNull();
+    fireEvent.click(view.container.querySelector<HTMLButtonElement>('.agent-loop-timeline-group-title[data-group-kind="work"]')!);
     fireEvent.click(screen.getByRole("button", { name: /展开命令详情.*npm test/ }));
     expect(screen.getByText("18 tests passed")).toBeTruthy();
 

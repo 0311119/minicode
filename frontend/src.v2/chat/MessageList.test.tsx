@@ -694,18 +694,18 @@ describe("MessageList cell UI", () => {
     const resize = (height = scroll.clientHeight - 40) => act(() => { observers.filter(observer => observer.targets.has(scroll))
       .forEach(observer => observer.callback([{ target: scroll, contentRect: { height } } as ResizeObserverEntry], {} as ResizeObserver)); });
     resize();
-    expect(scroll.style.getPropertyValue("--reply-viewport-height")).toBe("600px");
+    expect(scroll.style.getPropertyValue("--reply-viewport-height")).toBe("");
     expect(container.querySelectorAll('[data-reply-viewport="true"]')).toHaveLength(1);
-    expect(screen.getByTestId("latest-turn-tail").style.minHeight).toBe("var(--reply-viewport-height)");
+    expect(screen.getByTestId("latest-turn-tail").style.minHeight).toBe("600px");
     await waitFor(() => expect(scroll.scrollTop).toBe(1400));
 
     fireEvent.wheel(scroll, { deltaY: -120 });
     scroll.scrollTop = 250;
     Object.defineProperty(scroll, "clientHeight", { configurable: true, value: 440 });
     resize();
-    expect(scroll.style.getPropertyValue("--reply-viewport-height")).toBe("400px");
+    expect(screen.getByTestId("latest-turn-tail").style.minHeight).toBe("400px");
     resize(0);
-    expect(scroll.style.getPropertyValue("--reply-viewport-height")).toBe("400px");
+    expect(screen.getByTestId("latest-turn-tail").style.minHeight).toBe("400px");
     resize(400);
     await new Promise(resolve => setTimeout(resolve, 30));
     expect(scroll.scrollTop).toBe(250);
