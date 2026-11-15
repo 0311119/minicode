@@ -105,6 +105,7 @@ def llm_model_updated_payload(
     provider_metadata: dict[str, Any] | None = None,
     settings_data: dict[str, Any] | None = None,
     configured_reasoning_effort: str | None = None,
+    resolved_reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     requested_provider = str(provider or "").strip() or "openai"
     runtime_metadata = provider_metadata if provider_metadata is not None else {}
@@ -192,18 +193,21 @@ def llm_model_updated_payload(
             or ""
         )
     configured_reasoning_effort = configured_reasoning_effort.strip().lower()
-    reasoning_effort_supported = wire_api != "anthropic" and bool(reasoning_levels)
-    effective_reasoning_effort = (
-        normalize_reasoning_effort(
-            selected_model,
-            wire_api,
-            configured_reasoning_effort,
-            reasoning_levels,
-            default_reasoning_effort,
+    reasoning_effort_supported = bool(reasoning_levels)
+    if resolved_reasoning_effort is not None:
+        effective_reasoning_effort = resolved_reasoning_effort
+    else:
+        effective_reasoning_effort = (
+            normalize_reasoning_effort(
+                selected_model,
+                wire_api,
+                configured_reasoning_effort,
+                reasoning_levels,
+                default_reasoning_effort,
+            )
+            if reasoning_effort_supported
+            else ""
         )
-        if reasoning_effort_supported
-        else ""
-    )
     return {
         "type": "llm.model.updated",
         "provider": normalized_provider,
@@ -219,10 +223,14 @@ def llm_model_updated_payload(
         "reasoning_effort": effective_reasoning_effort,
         "configured_reasoning_effort": configured_reasoning_effort,
         "effective_reasoning_effort": effective_reasoning_effort,
-        "wire_reasoning_effort": reasoning_effort_wire_value(selected_model, effective_reasoning_effort),
+        "wire_reasoning_effort": (
+            reasoning_effort_wire_value(selected_model, effective_reasoning_effort)
+            if reasoning_effort_supported and effective_reasoning_effort != "off"
+            and wire_api != "anthropic" else ""
+        ),
         "reasoning_effort_wire_map": reasoning_effort_wire_map(selected_model),
         "reasoning_effort_supported": reasoning_effort_supported,
-        "reasoning_effort_levels": reasoning_levels if wire_api != "anthropic" else [],
+        "reasoning_effort_levels": reasoning_levels,
         "context_window": context_window,
         "context_window_source": context_window_source,
         "context_window_verified": context_window_verified,

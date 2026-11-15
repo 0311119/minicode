@@ -1,0 +1,185 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from backend.config import AppConfig, LLMSettings
+from backend.llm.model_runtime import ModelRuntime
+from backend.llm.model_selection import model_thinking_levels
+from backend.services.llm_config_service import llm_model_updated_payload
+from backend.tests.test_draft_model_selection import disk_snapshot, draft_catalog
+from backend.ws.command_handlers import SessionCommandHandlersMixin
+from backend.ws.handler import WebSocketSession
+
+
+@pytest.fixture
+def declared_anthropic_catalog(tmp_path):
+    settings = {"llm": {"provider": "anthropic", "anthropic": {
+        "model": "declared-model", "available_models": ["declared-model"],
+        "reasoning_effort": "high", "thinking_budget": 2048,
+        "model_metadata": {"declared-model": {
+            "reasoning_effort_levels": ["high"], "default_reasoning_effort": "high",
+        }},
+    }}}
+    catalog = ModelRuntime(settings_snapshot=settings, provider_configs={}, cwd=tmp_path)
+    yield catalog
+    catalog.retire()
+
+
+def selection_projection(catalog, effort, *, resolved_effort=None):
+    model = catalog.get_model("anthropic", "declared-model")
+    payload = llm_model_updated_payload(
+        provider="anthropic", selected_model=model.id, available_models=[model.id],
+        workspace_root=None, provider_metadata=catalog.provider_payload("anthropic", model.id),
+        configured_reasoning_effort=effort,
+        resolved_reasoning_effort=resolved_effort,
+    )
+    payload.update(model_selection_mode="model", default_model_selection=None,
+        available_model_options=[{"model": model.id,
+            "reasoning_effort_levels": list(model_thinking_levels(model)),
+            "default_reasoning_effort": model.default_reasoning_effort}])
+    return payload
+
+
+def runtime_projection(payload):
+    config = AppConfig(llm=LLMSettings(api_key="", provider=payload["provider"], model=payload["model"],
+        wire_api=payload["wire_api"], reasoning_effort=payload["configured_reasoning_effort"],
+        reasoning_effort_levels=tuple(payload["declared_reasoning_effort_levels"]),
+        thinking_budget=payload["thinking_budget"]))
+    host = SimpleNamespace(config=config, provider=payload["provider"])
+    return WebSocketSession._provider_capabilities_payload(host, payload)
+
+
+@pytest.mark.parametrize("effort", ["off", "high"])
+def test_declared_selection_survives_model_event_and_runtime_restore(declared_anthropic_catalog, effort):
+    payload = selection_projection(declared_anthropic_catalog, effort, resolved_effort=effort)
+    restored = runtime_projection(payload)
+
+    assert payload["reasoning_effort"] == effort
+    assert payload["effective_reasoning_effort"] == effort
+    assert payload["configured_reasoning_effort"] == effort
+    assert payload["reasoning_effort_levels"] == ["off", "high"]
+    assert payload["reasoning_effort_supported"] is True
+    assert payload["wire_reasoning_effort"] == ""
+    assert restored["effective_reasoning_effort"] == effort
+    assert restored["configured_reasoning_effort"] == effort
+    assert restored["wire_reasoning_effort"] == ""
+    assert restored["available_model_options"] == payload["available_model_options"]
+
+
+def test_resolved_off_is_distinct_from_retained_high_configuration(declared_anthropic_catalog):
+    payload = selection_projection(declared_anthropic_catalog, "high", resolved_effort="off")
+    restored = runtime_projection(payload)
+
+    assert payload["configured_reasoning_effort"] == "high"
+    assert payload["reasoning_effort"] == "off"
+    assert payload["wire_reasoning_effort"] == ""
+    assert restored["configured_reasoning_effort"] == "high"
+    assert restored["effective_reasoning_effort"] == "off"
+    assert restored["wire_reasoning_effort"] == ""
+
+
+def test_unadvertised_none_is_retained_as_evidence_without_becoming_a_selection(declared_anthropic_catalog):
+    payload = selection_projection(declared_anthropic_catalog, "none")
+    restored = runtime_projection(payload)
+
+    assert payload["configured_reasoning_effort"] == "none"
+    assert payload["effective_reasoning_effort"] == ""
+    assert restored["configured_reasoning_effort"] == "none"
+    assert restored["effective_reasoning_effort"] == ""
+    assert "none" not in payload["reasoning_effort_levels"]
+
+
+def test_model_name_does_not_add_a_reasoning_ladder(tmp_path):
+    settings = {"llm": {"provider": "openai", "openai": {
+        "model": "claude-sonnet-4-6", "available_models": ["claude-sonnet-4-6"],
+        "wire_api": "responses", "reasoning_effort": "high",
+    }}}
+    catalog = ModelRuntime(settings_snapshot=settings, provider_configs={}, cwd=tmp_path)
+    try:
+        model = catalog.get_model("openai", "claude-sonnet-4-6")
+        assert model.api == "openai-responses"
+        assert model.reasoning is False
+        assert model_thinking_levels(model) == ("off",)
+        payload = llm_model_updated_payload(provider="openai", selected_model=model.id,
+            available_models=[model.id], workspace_root=None,
+            provider_metadata=catalog.provider_payload("openai", model.id),
+            configured_reasoning_effort="high", resolved_reasoning_effort="off")
+        assert payload["configured_reasoning_effort"] == "high"
+        assert payload["effective_reasoning_effort"] == "off"
+        assert payload["reasoning_effort_levels"] == []
+        assert payload["reasoning_effort_supported"] is False
+        assert payload["wire_reasoning_effort"] == ""
+    finally:
+        catalog.retire()
+
+
+class ProjectionHost(SessionCommandHandlersMixin):
+    def __init__(self, catalog, config, workspace_root):
+        self.config = config
+        self.provider = config.llm.provider
+        self.selected_model = config.llm.model
+        self.available_models = [model.id for model in catalog.get_models(self.provider)]
+        self.models_source = "configured"
+        self.active_conversation_id = "visible-owner"
+        self._model_override_active = True
+        self._model_runtime_for_conversation = lambda _owner: catalog
+        self.session_lifecycle = SimpleNamespace(workspace_root_for_conversation=lambda *_args: workspace_root)
+        self.conversation_repo = SimpleNamespace(get_conversation_summary=lambda _owner: SimpleNamespace(
+            model_selection={"provider": self.provider, "model": self.selected_model,
+                "reasoning_effort": config.llm.reasoning_effort, "selection_mode": "model"}))
+
+
+@pytest.mark.parametrize("raw_effort", ["high", "none"])
+def test_owner_projection_resolves_off_without_rewriting_configuration(tmp_path, raw_effort):
+    settings = {"llm": {"provider": "openai", "openai": {
+        "model": "claude-sonnet-4-6", "available_models": ["claude-sonnet-4-6"],
+        "wire_api": "responses", "reasoning_effort": raw_effort,
+    }}}
+    catalog = ModelRuntime(settings_snapshot=settings, provider_configs={}, cwd=tmp_path)
+    config = AppConfig(llm=LLMSettings(api_key="", provider="openai", model="claude-sonnet-4-6",
+        wire_api="responses", reasoning_effort=raw_effort))
+    try:
+        host = ProjectionHost(catalog, config, tmp_path)
+        payload = host._llm_selection_payload(config_snapshot=config)
+        restored = runtime_projection(payload)
+
+        assert payload["conversation_id"] == "visible-owner"
+        assert payload["configured_reasoning_effort"] == raw_effort
+        assert payload["reasoning_effort"] == "off"
+        assert payload["effective_reasoning_effort"] == "off"
+        assert payload["reasoning_effort_supported"] is False
+        assert payload["reasoning_effort_levels"] == []
+        assert payload["wire_reasoning_effort"] == ""
+        assert payload["available_model_options"] == [{"model": "claude-sonnet-4-6",
+            "reasoning_effort_levels": ["off"], "default_reasoning_effort": "off"}]
+        assert payload["default_model_selection"]["reasoning_effort"] == "off"
+        assert restored["effective_reasoning_effort"] == "off"
+        assert restored["configured_reasoning_effort"] == raw_effort
+        assert restored["wire_reasoning_effort"] == ""
+        assert config.llm.reasoning_effort == raw_effort
+        assert catalog.provider_payload("openai", "claude-sonnet-4-6")["configured_reasoning_effort"] == raw_effort
+    finally:
+        catalog.retire()
+
+
+@pytest.mark.parametrize("raw_effort", ["high", "none"])
+def test_draft_api_publishes_resolved_off_and_retains_raw_configuration(draft_catalog, raw_effort):
+    settings_file = draft_catalog.root / "state" / "settings.json"
+    settings = json.loads(settings_file.read_text(encoding="utf-8"))
+    settings["llm"]["custom"].update(wire_api="responses", reasoning_effort=raw_effort)
+    settings_file.write_text(json.dumps(settings), encoding="utf-8")
+    before = disk_snapshot(draft_catalog.root)
+
+    response = draft_catalog.client.get("/api/llm/draft-selection",
+        params={"workspace_root": str(draft_catalog.project)})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["configured_reasoning_effort"] == raw_effort
+    assert payload["reasoning_effort"] == "off"
+    assert payload["effective_reasoning_effort"] == "off"
+    assert payload["reasoning_effort_supported"] is False
+    assert payload["reasoning_effort_levels"] == []
+    assert payload["wire_reasoning_effort"] == ""
+    assert payload["default_model_selection"]["reasoning_effort"] == "off"
+    assert disk_snapshot(draft_catalog.root) == before

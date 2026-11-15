@@ -820,7 +820,11 @@ class WebSocketSession(
         # adapter. Its composer describes the selected catalog/config contract;
         # execution snapshots keep the capabilities of their own bound clients.
         selection = model_selection if model_selection is not None else self._llm_selection_payload()
-        model_controls = {key: selection[key] for key in ("default_model_selection", "model_selection_mode", "available_model_options")}
+        # Composer snapshots retain the resolved selection; an adapter may omit
+        # a wire effort for explicit off while the selected level stays off.
+        model_controls = {key: selection[key] for key in (
+            "default_model_selection", "model_selection_mode", "available_model_options", "effective_reasoning_effort",
+        )}
         if selection["models_source"] == "unavailable":
             return {**ProviderCapabilities(
                 provider=selection["provider"], provider_id=selection["provider_id"], model=selection["model"],

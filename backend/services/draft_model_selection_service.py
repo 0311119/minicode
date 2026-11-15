@@ -36,7 +36,8 @@ def draft_model_selection(workspace_root: str, model: str = "", reasoning_effort
             "default_reasoning_effort": default_model_thinking_level(item, levels) or "off"})
     levels = (model_thinking_levels(definition, configured_reasoning_effort=config.llm.reasoning_effort)
         if definition is not None else capabilities_from_settings(config.llm, provider=provider).reasoning_effort_levels or ("off",))
-    effort = reasoning_effort or config.llm.reasoning_effort
+    configured_effort = reasoning_effort or config.llm.reasoning_effort
+    effort = configured_effort
     if reasoning_effort and reasoning_effort not in levels:
         raise ValueError(f"Reasoning effort '{reasoning_effort}' is unavailable for '{selected}'")
     if effort not in levels:
@@ -54,7 +55,8 @@ def draft_model_selection(workspace_root: str, model: str = "", reasoning_effort
         available_models=[item.id for item in definitions], workspace_root=workspace_root,
         models_source="extension" if runtime.get_registered_provider_config(provider) is not None else "configured",
         provider_metadata=runtime.provider_payload(provider, selected), settings_data=settings,
-        configured_reasoning_effort=effort)
+        configured_reasoning_effort=configured_effort,
+        resolved_reasoning_effort=effort if definition is not None else None)
     return {**payload, "model_selection_mode": "model" if model else "default",
         "default_model_selection": defaults, "available_model_options": options,
         "config_version": stack.fingerprint, "config_cwd": scope,

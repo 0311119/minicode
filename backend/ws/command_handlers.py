@@ -446,6 +446,7 @@ class SessionCommandHandlersMixin:
 
     def _llm_selection_payload(self, *, config_snapshot=None) -> dict[str, Any]:
         """Project the selected catalog/config contract without binding a client."""
+        from backend.llm.model_selection import default_model_thinking_level, model_thinking_levels
         from backend.services.llm_config_service import llm_model_updated_payload
 
         workspace_root = self.session_lifecycle.workspace_root_for_conversation()
@@ -460,6 +461,18 @@ class SessionCommandHandlersMixin:
             if self.config.config_layer_stack is not None
             else None
         )
+        available_model_options = []
+        resolved_reasoning_effort = None
+        if model_runtime is not None:
+            for definition in model_runtime.get_models(self.provider):
+                levels = model_thinking_levels(definition, configured_reasoning_effort=self.config.llm.reasoning_effort)
+                default_effort = default_model_thinking_level(definition, levels) or "off"
+                available_model_options.append({"model": definition.id,
+                    "reasoning_effort_levels": list(levels),
+                    "default_reasoning_effort": default_effort})
+                if definition.id == self.selected_model:
+                    configured_effort = self.config.llm.reasoning_effort
+                    resolved_reasoning_effort = configured_effort if configured_effort in levels else default_effort
         payload = llm_model_updated_payload(
             provider=self.provider,
             selected_model=self.selected_model,
@@ -469,17 +482,10 @@ class SessionCommandHandlersMixin:
             provider_metadata=provider_metadata,
             settings_data=settings_data,
             configured_reasoning_effort=self.config.llm.reasoning_effort,
+            resolved_reasoning_effort=resolved_reasoning_effort,
         )
         payload["conversation_id"] = self.active_conversation_id
-        from backend.llm.model_selection import default_model_thinking_level, model_thinking_levels
-
-        payload["available_model_options"] = []
-        if model_runtime is not None:
-            for definition in model_runtime.get_models(self.provider):
-                levels = model_thinking_levels(definition, configured_reasoning_effort=self.config.llm.reasoning_effort)
-                payload["available_model_options"].append({"model": definition.id,
-                    "reasoning_effort_levels": list(levels),
-                    "default_reasoning_effort": default_model_thinking_level(definition, levels) or "off"})
+        payload["available_model_options"] = available_model_options
         _, payload["default_model_selection"] = self.default_model_selection(self.active_conversation_id, config_snapshot=config_snapshot)
         conversation = self.conversation_repo.get_conversation_summary(self.active_conversation_id) if self.active_conversation_id else None
         payload["model_selection_mode"] = (conversation.model_selection.get("selection_mode", "model")
