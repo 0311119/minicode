@@ -140,7 +140,7 @@ export function AppearanceColors({ advanced = false, variant: requestedVariant, 
       pushToast(t("主题更新失败：{v0}", { v0: String(error) }), "error");
     });
   };
-  if (advanced) return <section className="settings-group">{separateModes && <h3 className="settings-group-title">{t("{variant}主题", { variant: variantLabel })}</h3>}<div className="settings-card">
+  if (advanced) return <section className="settings-group">{separateModes && <h3 className="settings-group-title">{t("{variant}主题", { variant: variantLabel })}</h3>}<div className="settings-card settings-appearance-colors-advanced">
       <AppearanceFonts advanced variant={variant} fonts={fonts} onChange={next => patchPreferences(variant, { fonts: next })} active={active} />
       {supportsTranslucency && <div className="settings-row">
         <div className="settings-row-copy"><div className="settings-row-title">{t("半透明侧栏")}</div></div>
@@ -150,9 +150,13 @@ export function AppearanceColors({ advanced = false, variant: requestedVariant, 
       </div>}
       <div className="settings-row">
         <div className="settings-row-copy"><div className="settings-row-title">{t("对比度")}</div></div>
-        <div className="settings-row-control"><input type="range" min={0} max={100} step={1} value={contrast}
-          aria-label={t("{variant}对比度", { variant: variantLabel })}
-          onChange={event => patchTheme({ contrast: Number(event.target.value) })} /></div>
+        <div className="settings-row-control"><div className="appearance-contrast-control">
+          <input className="appearance-contrast-slider cursor-pointer" type="range" min={0} max={100} step={1} value={contrast}
+            aria-label={t("{variant}对比度", { variant: variantLabel })}
+            style={{ background: `linear-gradient(90deg, color-mix(in srgb, ${effective.accent} 35%, ${effective.surface}) 0%, ${effective.accent} 32%, ${effective.accent} 100%)` }}
+            onChange={event => patchTheme({ contrast: Number(event.target.value) })} />
+          <span className="appearance-contrast-value">{contrast}</span>
+        </div></div>
       </div>
   </div></section>;
   return <section className="settings-card settings-appearance-colors" aria-label={t("主题")}>
