@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   searchWorkspaceFiles: vi.fn(),
   fsSearchFiles: vi.fn(),
+  isDesktop: false,
 }));
 
 vi.mock("../protocol/workspace", () => ({
@@ -13,7 +14,7 @@ vi.mock("../protocol/workspace", () => ({
 }));
 vi.mock("../desktop/runtime", () => ({
   desktop: () => undefined,
-  isDesktop: () => false,
+  isDesktop: () => mocks.isDesktop,
   fsSearchFiles: (...args: unknown[]) => mocks.fsSearchFiles(...args),
 }));
 vi.mock("../hooks/useFocusTrap", () => ({
@@ -41,6 +42,7 @@ describe("QuickOpen", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
     mocks.searchWorkspaceFiles.mockReset();
     mocks.fsSearchFiles.mockReset();
+    mocks.isDesktop = false;
     useAppStore.setState({
       quickOpenVisible: true,
       quickOpenResults: [],
@@ -48,6 +50,7 @@ describe("QuickOpen", () => {
       editorTabs: [],
       editorOpenRequests: [],
       workingDirectory: "C:\\workspace-a",
+      conversationId: "conversation-a",
       runtimeCapabilities: {},
     });
   });
@@ -115,6 +118,8 @@ describe("QuickOpen", () => {
       "rea",
       20,
       "file",
+      undefined,
+      expect.any(AbortSignal),
     );
   });
 
@@ -131,7 +136,7 @@ describe("QuickOpen", () => {
 
     expect(useAppStore.getState().quickOpenResults).toEqual([]);
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
-    expect(mocks.searchWorkspaceFiles).toHaveBeenLastCalledWith("C:\\workspace-b", "app", 20, "file");
+    expect(mocks.searchWorkspaceFiles).toHaveBeenLastCalledWith("C:\\workspace-b", "app", 20, "file", undefined, expect.any(AbortSignal));
     expect(screen.getByRole("option", { name: /new-app\.ts/ })).toBeTruthy();
   });
 
@@ -182,5 +187,84 @@ describe("QuickOpen", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(useAppStore.getState().editorOpenRequests.at(-1)?.path).toBe("first.ts");
+  });
+
+  it.each([false, true])("retains the 200 ms input debounce in desktop mode %s", async (desktop) => {
+    mocks.isDesktop = desktop;
+    const request = deferred<Array<{ path: string; name: string }>>();
+    const search = desktop ? mocks.fsSearchFiles : mocks.searchWorkspaceFiles;
+    search.mockReturnValue(request.promise);
+    render(<QuickOpen />);
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "app" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(199); });
+    expect(search).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(search).toHaveBeenCalledTimes(1);
+    const signal = search.mock.calls[0][desktop ? 4 : 5] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    request.resolve([{ path: "app.ts", name: "app.ts" }]);
+    await act(async () => { await request.promise; });
+    expect(screen.getByRole("option", { name: /app\.ts/ })).toBeTruthy();
+  });
+
+  it("aborts the older request without publishing its cancellation error", async () => {
+    const first = deferred<Array<{ path: string; name: string }>>();
+    const second = deferred<Array<{ path: string; name: string }>>();
+    mocks.searchWorkspaceFiles.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    render(<QuickOpen />);
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: "old" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    const original = mocks.searchWorkspaceFiles.mock.calls[0][5] as AbortSignal;
+    original.addEventListener("abort", () => first.reject(original.reason), { once: true });
+    fireEvent.change(input, { target: { value: "latest" } });
+    await act(async () => { await Promise.resolve(); });
+    expect(original.aborted).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(useAppStore.getState().quickOpenLoading).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    second.resolve([{ path: "latest.ts", name: "latest.ts" }]);
+    await act(async () => { await second.promise; });
+    expect(screen.getByRole("option", { name: /latest\.ts/ })).toBeTruthy();
+  });
+
+  it("cancels and replaces the query when another conversation has the same workspace", async () => {
+    const first = deferred<Array<{ path: string; name: string }>>();
+    const second = deferred<Array<{ path: string; name: string }>>();
+    mocks.searchWorkspaceFiles.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    render(<QuickOpen />);
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "app" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    const original = mocks.searchWorkspaceFiles.mock.calls[0][5] as AbortSignal;
+    act(() => useAppStore.setState({ conversationId: "conversation-b" }));
+    expect(original.aborted).toBe(true);
+    first.resolve([{ path: "old-owner.ts", name: "old-owner.ts" }]);
+    await act(async () => { await first.promise; });
+    expect(screen.queryByRole("option")).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(199); });
+    expect(mocks.searchWorkspaceFiles).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    second.resolve([{ path: "new-owner.ts", name: "new-owner.ts" }]);
+    await act(async () => { await second.promise; });
+    expect(screen.getByRole("option", { name: /new-owner\.ts/ })).toBeTruthy();
+  });
+
+  it.each(["clear", "close", "disable", "unmount"])("cancels an already started query on %s", async (action) => {
+    const request = deferred<Array<{ path: string; name: string }>>();
+    mocks.searchWorkspaceFiles.mockReturnValue(request.promise);
+    const view = render(<QuickOpen />);
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: "app" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    const original = mocks.searchWorkspaceFiles.mock.calls[0][5] as AbortSignal;
+    if (action === "clear") fireEvent.change(input, { target: { value: "" } });
+    else if (action === "close") fireEvent.keyDown(input, { key: "Escape" });
+    else if (action === "disable") act(() => useAppStore.setState({ runtimeCapabilities: { feature_flags: { global_search: { enabled: false } } } }));
+    else view.unmount();
+    expect(original.aborted).toBe(true);
+    request.resolve([{ path: "late.ts", name: "late.ts" }]);
+    await act(async () => { await request.promise; });
+    expect(useAppStore.getState().quickOpenResults).toEqual([]);
+    expect(screen.queryByRole("option")).toBeNull();
   });
 });

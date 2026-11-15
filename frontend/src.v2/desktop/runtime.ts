@@ -840,11 +840,12 @@ export const fsSearchFiles = async (
   query: string,
   limit = 20,
   kind: "file" | "folder" | "all" = "file",
+  signal?: AbortSignal,
 ): Promise<FsSearchResult[]> => {
   const owner = workspaceRequestOwner();
   if (owner || workspaceHasConversation()) {
     const { searchWorkspaceFiles } = await import("../protocol/workspace");
-    return await searchWorkspaceFiles(rootPath, query, limit, kind, owner);
+    return await searchWorkspaceFiles(rootPath, query, limit, kind, owner, signal);
   }
   const fs = desktop()?.fs;
   const result = kind !== "all" && fs?.searchFilesByKind

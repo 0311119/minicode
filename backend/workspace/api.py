@@ -293,6 +293,7 @@ def create_workspace_router() -> APIRouter:
 
     @router.get("/search", response_model=WorkspaceSearchResponse)
     async def workspace_search_api(
+        http_request: Request,
         query: str = Query(..., min_length=1),
         limit: int = Query(20, ge=1, le=100),
         include_tests: bool = Query(True),
@@ -301,7 +302,13 @@ def create_workspace_router() -> APIRouter:
         service=Depends(_request_service),
     ) -> WorkspaceSearchResponse:
         if isinstance(service, ExecutorEditorService):
-            return WorkspaceSearchResponse(**(await service.search(query, limit=limit, include_tests=include_tests, kind=kind)))
+            operation = service.search(query, limit=limit, include_tests=include_tests, kind=kind)
+            if service.context.turn_environment.is_remote:
+                payload = await operation
+            else:
+                from .executor_commands import workbench_http_request
+                payload = await workbench_http_request(http_request, operation)
+            return WorkspaceSearchResponse(**payload)
         try:
             payload = await asyncio.to_thread(
                 workspace_search_payload,

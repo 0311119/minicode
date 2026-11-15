@@ -18,6 +18,7 @@ export const QuickOpen = () => {
   const storeLoading = useAppStore((s) => s.quickOpenLoading);
   const editorTabs = useAppStore((s) => s.editorTabs);
   const workingDirectory = useAppStore((s) => s.workingDirectory);
+  const conversationId = useAppStore((s) => s.conversationId);
   const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities);
   const enabled = capabilityFeatureEnabled(runtimeCapabilities, "global_search", true);
   const [query, setQuery] = useState("");
@@ -44,6 +45,7 @@ export const QuickOpen = () => {
     let cancelled = false;
     const isCurrent = () => !cancelled
       && useAppStore.getState().quickOpenVisible
+      && conversationId === useAppStore.getState().conversationId
       && workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory);
     const requestedQuery = query.trim();
     setSearchError("");
@@ -53,10 +55,11 @@ export const QuickOpen = () => {
       return;
     }
     useAppStore.setState({ quickOpenResults: [], quickOpenLoading: true });
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
       const request = isDesktop()
-        ? fsSearchFiles(workingDirectory, requestedQuery, 20, "file")
-        : searchWorkspaceFiles(workingDirectory, requestedQuery, 20, "file");
+        ? fsSearchFiles(workingDirectory, requestedQuery, 20, "file", controller.signal)
+        : searchWorkspaceFiles(workingDirectory, requestedQuery, 20, "file", undefined, controller.signal);
       request.then((results) => {
         if (isCurrent()) {
           useAppStore.setState({ quickOpenResults: results, quickOpenLoading: false });
@@ -70,8 +73,9 @@ export const QuickOpen = () => {
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [query, workingDirectory, visible, enabled]);
+  }, [query, workingDirectory, conversationId, visible, enabled]);
 
   const close = () => {
     useAppStore.setState({ quickOpenVisible: false, quickOpenLoading: false });

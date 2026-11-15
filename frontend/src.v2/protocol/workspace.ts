@@ -317,10 +317,11 @@ export const searchWorkspaceFiles = async (
   limit: number = 20,
   kind: "file" | "folder" | "all" = "file",
   owner?: WorkspaceRequestOwner,
+  signal?: AbortSignal,
 ): Promise<WorkspaceSearchResult[]> => {
   const r = await fetchWithTimeout(
     ws("/search", workspaceRoot, { query, limit, kind }, owner),
-    { headers: authHeaders() },
+    { headers: authHeaders(), signal },
   );
   if (!r.ok) {
     throw new Error(await errorMessageFromWorkspaceResponse(r));
