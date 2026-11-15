@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { useState } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SelectMenu } from "./SelectMenu";
 import { useFocusTrap } from "../hooks/useFocusTrap";
@@ -18,8 +18,153 @@ const ControlledSelect = ({ disabled = false }: { disabled?: boolean }) => {
   );
 };
 
+const SearchableLanguages = ({ onValueChange }: { onValueChange: (value: string) => void }) => (
+  <SelectMenu ariaLabel="Language" className="settings-select" align="end" menuWidth={240}
+    value="zh-CN" onValueChange={onValueChange} search={{ placeholder: "Search languages", actionValue: "auto",
+      matches: (value, query) => value.toLowerCase().includes(query.toLowerCase()) }}>
+    <option value="auto">Auto detect</option><option value="en-US">English</option><option value="zh-CN">简体中文</option>
+  </SelectMenu>
+);
+
 describe("SelectMenu", () => {
   afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
+
+  it.each(["mouse", "keyboard"])("focuses language search and keeps the configured check separate from navigation (%s)", async opening => {
+    const change = vi.fn();
+    render(<SearchableLanguages onValueChange={change} />);
+    const trigger = screen.getByRole("button", { name: "Language，当前：简体中文" });
+    if (opening === "keyboard") fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    else fireEvent.click(trigger);
+    const input = screen.getByRole("combobox", { name: "Search languages" });
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    const list = screen.getByRole("listbox", { name: "Language" });
+    const english = within(list).getByRole("option", { name: "English" });
+    const chinese = within(list).getByRole("option", { name: "简体中文" });
+    expect(within(list).getAllByRole("option")).toHaveLength(2);
+    expect(list.contains(screen.getByRole("option", { name: "Auto detect" }))).toBe(false);
+    expect(input.getAttribute("aria-activedescendant")).toBe(english.id);
+    expect(english.getAttribute("aria-selected")).toBe("true");
+    expect(english.querySelector(".mc-select-check")?.getAttribute("data-visible")).toBe("false");
+    expect(chinese.querySelector(".mc-select-check")?.getAttribute("data-visible")).toBe("true");
+    fireEvent.pointerMove(chinese);
+    expect(input.getAttribute("aria-activedescendant")).toBe(chinese.id);
+    expect(english.getAttribute("aria-selected")).toBe("false");
+    fireEvent.pointerMove(english);
+    expect(input.getAttribute("aria-activedescendant")).toBe(english.id);
+    expect(document.activeElement).toBe(input);
+    fireEvent.keyDown(input, { key: "End" });
+    expect(input.getAttribute("aria-activedescendant")).toBe(chinese.id);
+    fireEvent.keyDown(input, { key: "ArrowUp", metaKey: true });
+    expect(input.getAttribute("aria-activedescendant")).toBe(english.id);
+    fireEvent.keyDown(input, { key: "ArrowDown", metaKey: true });
+    expect(input.getAttribute("aria-activedescendant")).toBe(chinese.id);
+    fireEvent.keyDown(input, { key: "Home" });
+    expect(document.activeElement).toBe(input);
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(change).toHaveBeenCalledExactlyOnceWith("en-US");
+    expect(screen.queryByRole("dialog", { name: "Language" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("keeps Auto detect active after hover and upward navigation until ArrowDown reaches the first language", async () => {
+    const change = vi.fn();
+    render(<SearchableLanguages onValueChange={change} />);
+    fireEvent.click(screen.getByRole("button", { name: "Language，当前：简体中文" }));
+    const input = screen.getByRole("combobox", { name: "Search languages" });
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    const auto = screen.getByRole("option", { name: "Auto detect" });
+    const english = screen.getByRole("option", { name: "English" });
+    const chinese = screen.getByRole("option", { name: "简体中文" });
+    fireEvent.pointerMove(auto);
+    expect(auto.getAttribute("aria-selected")).toBe("true");
+    expect(english.getAttribute("aria-selected")).toBe("false");
+    expect(chinese.getAttribute("aria-selected")).toBe("false");
+    expect(input.hasAttribute("aria-activedescendant")).toBe(false);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(change).not.toHaveBeenCalled();
+    for (const upward of [{ key: "ArrowUp" }, { key: "p", ctrlKey: true }, { key: "k", ctrlKey: true }, { key: "ArrowUp", altKey: true }]) {
+      fireEvent.keyDown(input, upward);
+      expect(auto.getAttribute("aria-selected")).toBe("true");
+      expect(input.hasAttribute("aria-activedescendant")).toBe(false);
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(change).not.toHaveBeenCalled();
+    }
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.getAttribute("aria-activedescendant")).toBe(english.id);
+    expect(auto.getAttribute("aria-selected")).toBe("false");
+    expect(document.activeElement).toBe(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(change).toHaveBeenCalledExactlyOnceWith("en-US");
+  });
+
+  it("retains a hovered Auto detect value when an empty language list has no navigation target", async () => {
+    const change = vi.fn();
+    render(<SearchableLanguages onValueChange={change} />);
+    fireEvent.click(screen.getByRole("button", { name: "Language，当前：简体中文" }));
+    const input = screen.getByRole("combobox", { name: "Search languages" });
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    fireEvent.change(input, { target: { value: "unmatched" } });
+    expect(within(screen.getByRole("listbox", { name: "Language" })).queryAllByRole("option")).toHaveLength(0);
+    const auto = screen.getByRole("option", { name: "Auto detect" });
+    fireEvent.pointerMove(auto);
+    for (const key of ["ArrowDown", "ArrowUp", "Home", "End"]) {
+      fireEvent.keyDown(input, { key });
+      expect(auto.getAttribute("aria-selected")).toBe("true");
+      expect(input.hasAttribute("aria-activedescendant")).toBe(false);
+    }
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.click(auto);
+    expect(change).toHaveBeenCalledExactlyOnceWith("auto");
+  });
+
+  it("ignores composition Enter and retains the local query through Escape and a hidden panel", async () => {
+    const change = vi.fn();
+    const Panel = ({ visible }: { visible: boolean }) => <PanelVisibilityContext.Provider value={visible}>
+      <SearchableLanguages onValueChange={change} />
+    </PanelVisibilityContext.Provider>;
+    const view = render(<Panel visible />);
+    const trigger = screen.getByRole("button", { name: "Language，当前：简体中文" });
+    fireEvent.click(trigger);
+    const input = screen.getByRole("combobox", { name: "Search languages" });
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    fireEvent.change(input, { target: { value: "EN-us" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(document.activeElement).toBe(trigger);
+    fireEvent.click(trigger);
+    expect(screen.getByRole("combobox", { name: "Search languages" })).toHaveProperty("value", "EN-us");
+    view.rerender(<Panel visible={false} />);
+    expect(screen.queryByRole("dialog", { name: "Language" })).toBeNull();
+    view.rerender(<Panel visible />);
+    expect(screen.queryByRole("dialog", { name: "Language" })).toBeNull();
+    fireEvent.click(trigger);
+    const reopened = screen.getByRole("combobox", { name: "Search languages" });
+    await waitFor(() => expect(document.activeElement).toBe(reopened));
+    expect(reopened).toHaveProperty("value", "EN-us");
+    fireEvent.keyDown(reopened, { key: "Enter" });
+    expect(change).toHaveBeenCalledExactlyOnceWith("en-US");
+  });
+
+  it("keeps Tab traversal available and activates the focused Auto detect button separately from the input", async () => {
+    const change = vi.fn();
+    render(<SearchableLanguages onValueChange={change} />);
+    fireEvent.click(screen.getByRole("button", { name: "Language，当前：简体中文" }));
+    const input = screen.getByRole("combobox", { name: "Search languages" });
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
+    const auto = screen.getByRole("option", { name: "Auto detect" });
+    act(() => auto.focus());
+    fireEvent.keyDown(auto, { key: "ArrowDown" });
+    expect(screen.getByRole("option", { name: "简体中文" }).getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(auto);
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.keyDown(auto, { key: "Enter" });
+    expect(change).toHaveBeenCalledExactlyOnceWith("auto");
+  });
 
   it.each(["", "settings-select"])("closes a %s select immediately and restores keyboard navigation on reopen", async (className) => {
     vi.useFakeTimers();

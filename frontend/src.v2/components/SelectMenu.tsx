@@ -1,7 +1,7 @@
 import { Children, isValidElement, useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { CSSProperties, KeyboardEvent, OptionHTMLAttributes, ReactElement, ReactNode } from "react";
-import { Check, ChevronDown } from "lucide-react";
+import { Check, ChevronDown, Search } from "lucide-react";
 import { MenuControlSourceIcon } from "../lib/menu-control-source-icons";
 import { usePanelVisible } from "../shell/panelVisibility";
 import "./select-menu.css";
@@ -35,6 +35,11 @@ type SelectMenuProps = {
   align?: "start" | "end";
   renderOptionIcon?: (value: string) => ReactNode;
   optionDescriptions?: Readonly<Record<string, string>>;
+  search?: {
+    placeholder: string;
+    actionValue: string;
+    matches: (value: string, query: string) => boolean;
+  };
 };
 
 const nodeText = (node: ReactNode): string => Children.toArray(node)
@@ -89,6 +94,7 @@ export const SelectMenu = ({
   align = "start",
   renderOptionIcon,
   optionDescriptions,
+  search,
 }: SelectMenuProps) => {
   const visible = usePanelVisible();
   const [expanded, setOpen] = useState(false);
@@ -97,6 +103,9 @@ export const SelectMenu = ({
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeSearchValue, setActiveSearchValue] = useState<string>();
   const closeMenu = (restoreFocus = false) => {
     setOpen(false);
     if (restoreFocus) triggerRef.current!.focus({ preventScroll: true });
@@ -108,7 +117,12 @@ export const SelectMenu = ({
   const settingsSelect = className.split(/\s+/).includes("settings-select");
   const selected = options.find((option) => option.value === value);
   const selectedText = selectedLabel ?? selected?.label;
-  const enabledOptions = options.filter((option) => !option.disabled);
+  const actionOption = search && options.find(option => option.value === search.actionValue);
+  const menuOptions = search ? options.filter(option => option.value !== search.actionValue && search.matches(option.value, searchQuery)) : options;
+  const enabledOptions = menuOptions.filter((option) => !option.disabled);
+  const activeSearchOption = search && activeSearchValue !== search.actionValue
+    ? enabledOptions.find(option => option.value === activeSearchValue) ?? enabledOptions[0] : undefined;
+  const optionId = (option: SelectOption) => `${menuId}-option-${options.indexOf(option)}`;
 
   useEffect(() => {
     if (disabled || !visible) setOpen(false);
@@ -177,18 +191,20 @@ export const SelectMenu = ({
     let active = true;
     queueMicrotask(() => {
       if (!active) return;
+      if (search) { searchRef.current!.focus({ preventScroll: true }); return; }
       const selectedOption = menuRef.current?.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]:not(:disabled)');
       const first = menuRef.current?.querySelector<HTMLButtonElement>('[role="option"]:not(:disabled)');
       if (settingsSelect) (openedByKeyboard.current ? first ?? menuRef.current : menuRef.current)?.focus({ preventScroll: true });
       else (selectedOption ?? first)?.focus();
     });
     return () => { active = false; };
-  }, [open, settingsSelect]);
+  }, [open, settingsSelect, search]);
 
   const openMenu = (keyboard = false) => {
     if (disabled || !visible) return;
     openedByKeyboard.current = keyboard;
     typeahead.current = { value: "", time: 0 };
+    if (search) setActiveSearchValue(undefined);
     setOpen(true);
     if (!open) onOpen?.();
   };
@@ -208,7 +224,9 @@ export const SelectMenu = ({
   };
 
   const handleOptionKeyDown = (event: KeyboardEvent<HTMLElement>, option?: SelectOption) => {
+    if (search && (event.nativeEvent.isComposing || event.keyCode === 229)) return;
     if (event.key === "Tab") {
+      if (search) return;
       if (settingsSelect) { event.preventDefault(); return; }
       closeMenu(true); return;
     }
@@ -218,13 +236,18 @@ export const SelectMenu = ({
       closeMenu(true);
       return;
     }
-    if (option && (event.key === "Enter" || (event.key === " " && (!typeahead.current.value || Date.now() - typeahead.current.time >= 1000)))) {
+    if (search && event.currentTarget === searchRef.current && event.key === "Enter") {
+      event.preventDefault(); event.stopPropagation();
+      if (option) selectValue(option.value);
+      return;
+    }
+    if (option && (event.key === "Enter" || (event.key === " " && event.currentTarget !== searchRef.current && (!typeahead.current.value || Date.now() - typeahead.current.time >= 1000)))) {
       event.preventDefault();
       event.stopPropagation();
       selectValue(option.value);
       return;
     }
-    if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey && !event.nativeEvent.isComposing) {
+    if (!search && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
       event.stopPropagation();
       const now = Date.now();
@@ -239,24 +262,62 @@ export const SelectMenu = ({
         .find(item => item.dataset.value === match.value)!.focus({ preventScroll: !settingsSelect });
       return;
     }
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const navigationKey = search && event.ctrlKey && ["n", "j"].includes(event.key) ? "ArrowDown"
+      : search && event.ctrlKey && ["p", "k"].includes(event.key) ? "ArrowUp" : event.key;
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(navigationKey)) return;
     event.preventDefault();
     event.stopPropagation();
-    const current = enabledOptions.findIndex((item) => item.value === option?.value);
-    const nextIndex = event.key === "Home"
+    const current = enabledOptions.findIndex((item) => item.value === (search ? activeSearchOption : option)?.value);
+    const nextIndex = navigationKey === "Home" || search && event.metaKey && navigationKey === "ArrowUp"
       ? 0
-      : event.key === "End"
+      : navigationKey === "End" || search && event.metaKey && navigationKey === "ArrowDown"
         ? enabledOptions.length - 1
-        : current === -1 ? event.key === "ArrowUp" ? enabledOptions.length - 1 : 0
-          : settingsSelect ? Math.max(0, Math.min(enabledOptions.length - 1, current + (event.key === "ArrowDown" ? 1 : -1)))
-            : (current + (event.key === "ArrowDown" ? 1 : -1) + enabledOptions.length) % enabledOptions.length;
-    const nextValue = enabledOptions[nextIndex]?.value;
+        : search ? current + (navigationKey === "ArrowDown" ? 1 : -1)
+          : current === -1 ? navigationKey === "ArrowUp" ? enabledOptions.length - 1 : 0
+          : settingsSelect ? Math.max(0, Math.min(enabledOptions.length - 1, current + (navigationKey === "ArrowDown" ? 1 : -1)))
+            : (current + (navigationKey === "ArrowDown" ? 1 : -1) + enabledOptions.length) % enabledOptions.length;
+    const nextOption = enabledOptions[nextIndex];
+    if (search) { if (nextOption) setActiveSearchValue(nextOption.value); return; }
     Array.from(menuRef.current!.querySelectorAll<HTMLButtonElement>('[role="option"]'))
-      .find((item) => item.dataset.value === nextValue)
+      .find((item) => item.dataset.value === nextOption?.value)
       ?.focus();
   };
 
   let previousGroup = "";
+  const renderOption = (option: SelectOption, action = false) => {
+    const showGroup = Boolean(option.group && option.group !== previousGroup);
+    previousGroup = option.group || "";
+    const active = option.value === value;
+    const highlighted = action ? option.value === activeSearchValue : option === activeSearchOption;
+    return <div key={`${option.group || ""}:${option.value}`} className="mc-select-option-wrap">
+      {option.separatorBefore && <div className="mc-select-separator" role="separator"><div /></div>}
+      {showGroup && <div className="mc-select-group">{option.group}</div>}
+      <button
+        id={search ? optionId(option) : undefined}
+        type="button"
+        role="option"
+        tabIndex={action ? 0 : -1}
+        aria-selected={search ? highlighted : active}
+        data-search-active={search && highlighted ? "true" : undefined}
+        data-value={option.value}
+        title={option.title ?? option.label}
+        className="mc-select-option"
+        disabled={option.disabled}
+        onPointerMove={search && !option.disabled ? () => setActiveSearchValue(option.value) : undefined}
+        onMouseMove={search ? undefined : event => { if (!option.disabled) event.currentTarget.focus({ preventScroll: true }); }}
+        onClick={() => selectValue(option.value)}
+        onKeyDown={event => handleOptionKeyDown(event, option)}
+      >
+        <span className="mc-select-check" data-visible={active ? "true" : "false"}>{settingsSelect ? <MenuControlSourceIcon icon="check" /> : <Check size={14} />}</span>
+        <span className="mc-select-option-content">
+          {renderOptionIcon && <span className="mc-select-option-icon" aria-hidden="true">{renderOptionIcon(option.value)}</span>}
+          {optionDescriptions?.[option.value] ? <span className="mc-select-option-copy">
+            <span className="mc-select-option-label">{option.label}</span><small>{optionDescriptions[option.value]}</small>
+          </span> : <span className="mc-select-option-label">{option.label}</span>}
+        </span>
+      </button>
+    </div>;
+  };
   return (
     <div ref={rootRef} className={`mc-select-menu ${className}`.trim()} style={style} data-open={open ? "true" : "false"}
       onBlur={(event) => {
@@ -284,7 +345,7 @@ export const SelectMenu = ({
         aria-label={`${ariaLabel}，当前：${selectedText || "未选择"}`}
         aria-describedby={ariaDescribedBy}
         aria-expanded={open}
-        aria-haspopup="listbox"
+        aria-haspopup={search ? "dialog" : "listbox"}
         aria-controls={open ? menuId : undefined}
         title={title || selectedText || ariaLabel}
         disabled={disabled}
@@ -306,47 +367,30 @@ export const SelectMenu = ({
         <div
           ref={menuRef}
           id={menuId}
-          role="listbox"
+          role={search ? "dialog" : "listbox"}
           tabIndex={-1}
           aria-label={ariaLabel}
-          onKeyDown={event => { if (event.target === event.currentTarget) handleOptionKeyDown(event); }}
+          onKeyDown={event => { if (event.target === event.currentTarget) handleOptionKeyDown(event, activeSearchOption); }}
           className={`mc-select-popover${className.split(/\s+/).includes("mc-select-menu-mono") ? " mc-select-menu-mono" : ""}`}
           data-placement={position.above ? "top" : "bottom"}
           data-settings-select={settingsSelect ? "true" : undefined}
           style={{ left: position.left, top: position.top, minWidth: position.width, width: menuWidth, maxHeight: position.maxHeight }}
         >
-          {options.map((option) => {
-            const showGroup = Boolean(option.group && option.group !== previousGroup);
-            previousGroup = option.group || "";
-            const active = option.value === value;
-            return (
-              <div key={`${option.group || ""}:${option.value}`} className="mc-select-option-wrap">
-                {option.separatorBefore && <div className="mc-select-separator" role="separator"><div /></div>}
-                {showGroup && <div className="mc-select-group">{option.group}</div>}
-                <button
-                  type="button"
-                  role="option"
-                  tabIndex={-1}
-                  aria-selected={active}
-                  data-value={option.value}
-                  title={option.title ?? option.label}
-                  className="mc-select-option"
-                  disabled={option.disabled}
-                  onMouseMove={event => { if (!option.disabled) event.currentTarget.focus({ preventScroll: true }); }}
-                  onClick={() => selectValue(option.value)}
-                  onKeyDown={(event) => handleOptionKeyDown(event, option)}
-                >
-                  <span className="mc-select-check" data-visible={active ? "true" : "false"}>{settingsSelect ? <MenuControlSourceIcon icon="check" /> : <Check size={14} />}</span>
-                  <span className="mc-select-option-content">
-                    {renderOptionIcon && <span className="mc-select-option-icon" aria-hidden="true">{renderOptionIcon(option.value)}</span>}
-                    {optionDescriptions?.[option.value] ? <span className="mc-select-option-copy">
-                      <span className="mc-select-option-label">{option.label}</span><small>{optionDescriptions[option.value]}</small>
-                    </span> : <span className="mc-select-option-label">{option.label}</span>}
-                  </span>
-                </button>
-              </div>
-            );
-          })}
+          {search ? <>
+            <div className="mc-select-search">
+              <Search size={16} aria-hidden="true" />
+              <input ref={searchRef} type="text" role="combobox" aria-label={search.placeholder} aria-expanded="true"
+                aria-autocomplete="list" aria-controls={`${menuId}-list`}
+                aria-activedescendant={activeSearchOption ? optionId(activeSearchOption) : undefined}
+                autoComplete="off" autoCorrect="off" spellCheck={false} placeholder={search.placeholder} value={searchQuery}
+                onChange={event => { setSearchQuery(event.target.value); setActiveSearchValue(undefined); }}
+                onKeyDown={event => handleOptionKeyDown(event, activeSearchOption)} />
+            </div>
+            {actionOption && renderOption(actionOption, true)}
+            <div id={`${menuId}-list`} role="listbox" aria-label={ariaLabel} className="mc-select-search-options">
+              {menuOptions.map(option => renderOption(option))}
+            </div>
+          </> : menuOptions.map(option => renderOption(option))}
           {status}
         </div>, document.body
       )}

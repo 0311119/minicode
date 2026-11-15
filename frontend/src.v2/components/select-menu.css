@@ -147,6 +147,30 @@
   line-height: calc(1.25 / .875);
 }
 
+.mc-select-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  margin-bottom: 4px;
+}
+.mc-select-search > svg { flex-shrink: 0; color: var(--text-tertiary); }
+.mc-select-search > input {
+  width: auto;
+  min-width: 0;
+  flex: 1;
+  appearance: none;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+}
+.mc-select-search > input::placeholder { color: var(--text-tertiary); }
+.mc-select-search-options { max-height: 320px; overflow-y: auto; }
+.mc-select-option[data-search-active="true"] { background: var(--surface-hover); }
+
 .mc-select-option-wrap {
   display: contents;
 }

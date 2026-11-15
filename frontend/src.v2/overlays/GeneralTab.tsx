@@ -1,5 +1,5 @@
 import { useI18n, type TranslationKey } from "../i18n";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { FollowUpBehavior, SendShortcut } from "../stores/types";
 import { desktop, isDesktop } from "../desktop/runtime";
@@ -142,8 +142,24 @@ const SettingsRow = ({ title, description, children }: { title: string; descript
 );
 
 const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean; onOpenLicenses?: () => void }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { preferences, error, update } = useDesktopPreferences();
+  const languagePicker = useMemo(() => {
+    const tags = { "en-US": "en", "zh-CN": "zh-Hans" };
+    const nativeNames = { "en-US": "English", "zh-CN": "简体中文" };
+    const englishNames = new Intl.DisplayNames(["en-US"], { type: "language", languageDisplay: "standard" });
+    const localizedNames = new Intl.DisplayNames([locale], { type: "language", languageDisplay: "standard" });
+    const choices = (["en-US", "zh-CN"] as const).map(id => ({
+      id, label: nativeNames[id],
+      searchLabels: [nativeNames[id], englishNames.of(tags[id])!, localizedNames.of(tags[id])!],
+    })).sort((left, right) => left.label.localeCompare(right.label));
+    const normalize = (text: string) => text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+    return { choices, search: {
+      placeholder: t("搜索语言"), actionValue: "auto",
+      matches: (value: string, query: string) => choices.find(choice => choice.id === value)!.searchLabels
+        .some(label => normalize(label).includes(normalize(query).trim())),
+    } };
+  }, [locale, t]);
   const { targets, error: targetsError } = useDesktopPreferenceTargets(active, preferences?.terminalShell);
   const [fullAccessConfirmation, setFullAccessConfirmation] = useState(false);
   useEffect(() => { if (!active) setFullAccessConfirmation(false); }, [active]);
@@ -191,8 +207,10 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
         </SelectMenu>
       </SettingsRow>
       <SettingsRow title={t("语言")} description={t("应用界面语言。")}>
-        <SelectMenu ariaLabel={t("语言")} className="settings-select settings-select-regular" align="end" disabled={!active} value={preferences.localeOverride ?? "auto"} onValueChange={(value) => void update({ localeOverride: value === "auto" ? null : value as "zh-CN" | "en-US" })}>
-          <option value="auto">{t("自动检测")}</option><option value="zh-CN">简体中文</option><option value="en-US">English</option>
+        <SelectMenu ariaLabel={t("语言")} className="settings-select settings-select-regular" align="end" menuWidth={240} search={languagePicker.search}
+          disabled={!active} value={preferences.localeOverride ?? "auto"} onValueChange={(value) => void update({ localeOverride: value === "auto" ? null : value as "zh-CN" | "en-US" })}>
+          <option value="auto">{t("自动检测")}</option>
+          {languagePicker.choices.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
         </SelectMenu>
       </SettingsRow>
       {desktop()!.platformInfo.platform === "darwin" && <SettingsRow title={t("在菜单栏中显示")} description={t("主窗口关闭后，仍在 macOS 菜单栏中保留 MiniCode。")}>

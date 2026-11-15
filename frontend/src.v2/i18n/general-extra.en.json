@@ -24,5 +24,6 @@
   "已关闭": "Off",
   "打开启动应用": "Open Startup Apps",
   "允许 MiniCode 使用已安装的插件。": "Allow MiniCode to use installed plugins",
-  "重启 MiniCode 以完整应用此更改。": "Restart MiniCode to fully apply this change"
+  "重启 MiniCode 以完整应用此更改。": "Restart MiniCode to fully apply this change",
+  "搜索语言": "Search languages"
 }
