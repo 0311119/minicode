@@ -8,6 +8,7 @@ import { compareWriteWorkspaceFile, listWorkspaceTree, readWorkspaceFile, search
 import { pushToast } from "../overlays/ToastContainer";
 import { useAppStore } from "../stores";
 import { flushEditorDrafts } from "../stores/editor-drafts";
+import * as workspaceOwnerRuntime from "../protocol/workspace-owner";
 import { clearEditorWorkspaceBufferCacheForTests, editorStateForWorkspace, loadPersistedEditorTabs, persistEditorTabs } from "../stores/shared-helpers";
 import { EditorPanel } from "./EditorPanel";
 import type { CodeSelectionRange } from "../stores/types";
@@ -23,6 +24,7 @@ const editorMocks = vi.hoisted(() => ({
   showConfirm: vi.fn(),
   editOperations: [] as string[],
   trigger: vi.fn(),
+  focus: vi.fn(),
 }));
 
 vi.mock("../overlays/DialogService", () => ({ showConfirm: editorMocks.showConfirm }));
@@ -99,7 +101,10 @@ vi.mock("@monaco-editor/react", async () => {
           },
           addAction: (action: { id: string; run: (editor: unknown) => void }) => editorMocks.actions.push(action),
           getAction: (id: string) => ({ run: () => editorMocks.actions.find((action) => action.id === id)!.run(testEditor) }),
-          focus: vi.fn(),
+          focus: () => {
+            editorMocks.focus(propsRef.current.path);
+            mountedInput.focus();
+          },
           pushUndoStop: () => editorMocks.editOperations.push("stop"),
           executeEdits: (source: string, edits: Array<{ range: CodeSelectionRange; text: string }>) => {
             editorMocks.editOperations.push(source);
@@ -113,6 +118,11 @@ vi.mock("@monaco-editor/react", async () => {
             return { startLineNumber: start.lineNumber, startColumn: start.column, endLineNumber: end.lineNumber, endColumn: end.column };
           },
           setSelection: (range: CodeSelectionRange) => inputRef.current!.setSelectionRange(offsetAt(range.startLineNumber, range.startColumn), offsetAt(range.endLineNumber, range.endColumn)),
+          setPosition: (position: { lineNumber: number; column: number }) => {
+            const offset = offsetAt(position.lineNumber, position.column);
+            inputRef.current!.setSelectionRange(offset, offset);
+            listeners.current.selection();
+          },
           getPosition: () => {
             const before = propsRef.current.value.slice(0, mountedInput.selectionEnd).split("\n");
             return { lineNumber: before.length, column: before[before.length - 1].length + 1 };
@@ -227,6 +237,9 @@ vi.mock("../protocol/workspace", () => ({
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: vi.fn() }));
 
 const originalRequestGitChanges = useAppStore.getState().requestGitChanges;
+const settleEditorTimers = () => act(async () => {
+  await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+});
 
 describe("EditorPanel", () => {
   beforeEach(() => {
@@ -243,6 +256,7 @@ describe("EditorPanel", () => {
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
     useAppStore.setState({
       themeMode: "dark",
+      conversationId: null,
       workingDirectory: "C:\\projects\\demo",
       editorOpenRequests: [],
       activeEditorOpenRequestId: null,
@@ -269,6 +283,173 @@ describe("EditorPanel", () => {
     cleanup();
     useAppStore.setState({ requestGitChanges: originalRequestGitChanges });
     vi.clearAllMocks();
+  });
+
+  it.each(["src/focus.ts", "docs/focus.md"])("focuses the requested text surface only after its file loads: %s", async (path) => {
+    const source = "first line\nsecond line";
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(readWorkspaceFile).mockImplementationOnce(async () => {
+      await gate;
+      return { path, content: source, content_hash: "source" };
+    });
+    render(<><button>Sidebar trigger</button><EditorPanel /></>);
+    const trigger = screen.getByRole("button", { name: "Sidebar trigger" });
+    trigger.focus();
+    act(() => useAppStore.getState().openEditorFile(path, undefined, { exact: true }));
+    await waitFor(() => expect(readWorkspaceFile).toHaveBeenCalledTimes(1));
+    expect(document.activeElement).toBe(trigger);
+    expect(editorMocks.focus).not.toHaveBeenCalled();
+    await act(async () => release());
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    await waitFor(() => expect(document.activeElement).toBe(editor));
+    expect([editor.value, editor.selectionStart, editor.selectionEnd]).toEqual([source, 0, 0]);
+    expect(editorMocks.focus).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({ path, content: source, original: source, loading: false });
+  });
+
+  it("focuses loaded files while preserving each model's reading position and unsaved source", async () => {
+    const first = { id: "focus-first", path: "src/first.ts", content: "first draft\nsecond line", original: "first\nsecond line", loading: false };
+    const second = { id: "focus-second", path: "src/second.ts", content: "alpha\nbeta", original: "alpha\nbeta", loading: false };
+    useAppStore.setState({ editorTabs: [first, second], activeTabPath: first.path, activeEditorPath: first.path });
+    render(<><button>Sidebar trigger</button><EditorPanel /></>);
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    const trigger = screen.getByRole("button", { name: "Sidebar trigger" });
+    editor.setSelectionRange(6, 11);
+    fireEvent.select(editor);
+    editor.scrollTop = 90;
+    fireEvent.scroll(editor);
+    trigger.focus();
+    act(() => useAppStore.getState().openEditorFile(second.path, undefined, { exact: true }));
+    await waitFor(() => expect([editor.value, document.activeElement]).toEqual([second.content, editor]));
+    editor.setSelectionRange(6, 10);
+    fireEvent.select(editor);
+    editor.scrollTop = 60;
+    fireEvent.scroll(editor);
+    trigger.focus();
+    act(() => useAppStore.getState().openEditorFile(first.path, undefined, { exact: true }));
+    await waitFor(() => expect([editor.value, document.activeElement]).toEqual([first.content, editor]));
+    expect([editor.selectionStart, editor.selectionEnd, editor.scrollTop]).toEqual([6, 11, 90]);
+    expect(useAppStore.getState().editorTabs.map((tab) => [tab.content, tab.original])).toEqual([[first.content, first.original], [second.content, second.original]]);
+    expect(readWorkspaceFile).not.toHaveBeenCalled();
+    expect(editorMocks.focus).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["src/repeated.ts", "docs/repeated.md"])("focuses repeated requests for the current file without moving its dirty selection: %s", async (path) => {
+    const source = "first draft\nsecond line";
+    useAppStore.setState({ editorTabs: [{ id: "focus-repeat", path, content: source, original: "first\nsecond line", loading: false }], activeTabPath: path, activeEditorPath: path });
+    render(<><button>Sidebar trigger</button><EditorPanel /></>);
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    const trigger = screen.getByRole("button", { name: "Sidebar trigger" });
+    editor.setSelectionRange(6, 11);
+    fireEvent.select(editor);
+    editor.scrollTop = 80;
+    fireEvent.scroll(editor);
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      trigger.focus();
+      act(() => useAppStore.getState().openEditorFile(path, undefined, { exact: true }));
+      await waitFor(() => expect(document.activeElement).toBe(editor));
+      expect([editor.value, editor.selectionStart, editor.selectionEnd, editor.scrollTop]).toEqual([source, 6, 11, 80]);
+      expect(editorMocks.focus).toHaveBeenCalledTimes(attempt);
+      trigger.focus();
+      await settleEditorTimers();
+      expect(document.activeElement).toBe(trigger);
+    }
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({ content: source, original: "first\nsecond line" });
+    expect(readWorkspaceFile).not.toHaveBeenCalled();
+  });
+
+  it.each(["conversation", "workspace", "session"] as const)("cancels a pending text focus when its %s changes", async (scope) => {
+    const path = "src/pending.ts";
+    let sessionId = "focus-session-A";
+    const owner = vi.spyOn(workspaceOwnerRuntime, "workspaceRequestOwner").mockImplementation(() => ({ session_id: sessionId, conversation_id: useAppStore.getState().conversationId ?? "" }));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(readWorkspaceFile).mockImplementationOnce(async () => {
+      await gate;
+      return { path, content: "late source", content_hash: "late" };
+    });
+    useAppStore.setState({ conversationId: "focus-owner-A" });
+    try {
+      render(<><button>Sidebar trigger</button><EditorPanel /></>);
+      const trigger = screen.getByRole("button", { name: "Sidebar trigger" });
+      trigger.focus();
+      act(() => useAppStore.getState().openEditorFile(path, undefined, { exact: true }));
+      await waitFor(() => expect(readWorkspaceFile).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(useAppStore.getState().editorOpenRequests).toEqual([]));
+      act(() => {
+        if (scope === "conversation") useAppStore.setState({ conversationId: "focus-owner-B" });
+        if (scope === "session") sessionId = "focus-session-B";
+        if (scope === "workspace") {
+          useAppStore.getState().setWorkingDirectory("C:/other");
+          useAppStore.setState({ editorTabs: [{ id: "focus-other", path, content: "other workspace draft", original: "other workspace source", loading: false }], activeTabPath: path, activeEditorPath: path });
+        }
+      });
+      await act(async () => release());
+      const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      await settleEditorTimers();
+      expect(document.activeElement).toBe(trigger);
+      expect(editorMocks.focus).not.toHaveBeenCalled();
+      expect(editor.value).toBe(scope === "workspace" ? "other workspace draft" : "late source");
+      if (scope === "workspace") expect(useAppStore.getState().editorTabs[0].original).toBe("other workspace source");
+    } finally {
+      owner.mockRestore();
+    }
+  });
+
+  it("lets old callbacks consume only the latest request for the same file and range", async () => {
+    const path = "src/latest.ts";
+    const source = "first\nsecond\nthird\nfourth";
+    useAppStore.setState({ editorTabs: [{ id: "focus-latest", path, content: source, original: source, loading: false }], activeTabPath: path, activeEditorPath: path });
+    render(<><button>Sidebar trigger</button><EditorPanel /></>);
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    await settleEditorTimers();
+    screen.getByRole("button", { name: "Sidebar trigger" }).focus();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => useAppStore.getState().openEditorFile(path, undefined, { exact: true, line: 2 }));
+      await act(async () => useAppStore.getState().openEditorFile(path, undefined, { exact: true, line: 3, endLine: 4 }));
+      await act(async () => vi.runOnlyPendingTimersAsync());
+      expect(document.activeElement).toBe(editor);
+      expect([editor.selectionStart, editor.selectionEnd]).toEqual([source.indexOf("third"), source.length]);
+      expect(editorMocks.focus).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().editorTabs[0]).toMatchObject({ content: source, original: source });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not focus a superseded file while the newer open request is resolving", async () => {
+    const path = "src/previous.ts";
+    useAppStore.setState({ editorTabs: [{ id: "focus-previous", path, content: "first\nsecond", original: "first\nsecond", loading: false }], activeTabPath: path, activeEditorPath: path });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(searchWorkspaceFiles).mockImplementationOnce(async () => {
+      await gate;
+      return [{ name: "next.ts", path: "src/next.ts", score: 1 }];
+    });
+    vi.mocked(readWorkspaceFile).mockResolvedValue({ path: "src/next.ts", content: "next source", content_hash: "next" });
+    render(<><button>Sidebar trigger</button><EditorPanel /></>);
+    await screen.findByTestId("monaco-editor");
+    await settleEditorTimers();
+    const trigger = screen.getByRole("button", { name: "Sidebar trigger" });
+    trigger.focus();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => useAppStore.getState().openEditorFile(path, undefined, { exact: true, line: 2 }));
+      await act(async () => useAppStore.getState().openEditorFile("next.ts"));
+      await act(async () => vi.runOnlyPendingTimersAsync());
+      expect(searchWorkspaceFiles).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(trigger);
+      expect(editorMocks.focus).not.toHaveBeenCalled();
+      expect(useAppStore.getState().activeTabPath).toBe(path);
+    } finally {
+      vi.useRealTimers();
+    }
+    await act(async () => release());
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    await waitFor(() => expect([editor.value, document.activeElement]).toEqual(["next source", editor]));
+    expect(editorMocks.focus).toHaveBeenCalledTimes(1);
   });
 
   it("isolates chat insertion from neighboring editor input with native undo stops", async () => {
@@ -1223,12 +1404,21 @@ describe("EditorPanel", () => {
     fireEvent.keyDown(tab(0), { key: "ArrowLeft" });
     expect(useAppStore.getState().activeTabPath).toBe(paths[2]);
     expect(document.activeElement).toBe(tab(2));
+    await settleEditorTimers();
+    expect(document.activeElement).toBe(tab(2));
     fireEvent.keyDown(tab(2), { key: "ArrowRight" });
+    expect(document.activeElement).toBe(tab(0));
+    await settleEditorTimers();
     expect(document.activeElement).toBe(tab(0));
     fireEvent.keyDown(tab(0), { key: "End" });
     expect(tab(2).getAttribute("aria-selected")).toBe("true");
+    await settleEditorTimers();
+    expect(document.activeElement).toBe(tab(2));
     fireEvent.keyDown(tab(2), { key: "Home" });
     expect(useAppStore.getState().activeTabPath).toBe(paths[0]);
+    await settleEditorTimers();
+    expect(document.activeElement).toBe(tab(0));
+    expect(editorMocks.focus).not.toHaveBeenCalled();
     expect(useAppStore.getState().editorTabs.map((item) => item.content)).toEqual(paths);
   });
 
@@ -1356,6 +1546,8 @@ describe("EditorPanel", () => {
     act(() => useAppStore.getState().openEditorFile("src/range.ts", "range.ts", { exact: true, line: 2, endLine: 4 }));
     await waitFor(() => expect([editor.selectionStart, editor.selectionEnd]).toEqual([code.indexOf("second"), code.length]));
     expect(code.slice(editor.selectionStart, editor.selectionEnd)).toBe("second\nthird\nfourth");
+    expect(document.activeElement).toBe(editor);
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({ content: code, original: code });
   });
 
   it.each(["src/answer.ts", "docs/readme.md"])("routes Ctrl+K to a draft question without editing or sending: %s", async (path) => {

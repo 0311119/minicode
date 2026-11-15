@@ -84,7 +84,12 @@ const LazyLiveMarkdownEditor = lazy(() => import("./LiveMarkdownEditor").then((m
 type MonacoEditorInstance = EditorTextSurface;
 
 type EditorInsertEvent = CustomEvent<{ text: string; handled?: boolean }>;
-type EditorTarget = Pick<EditorOpenRequest, "path" | "line" | "column" | "endLine" | "endColumn">;
+type EditorTarget = Pick<EditorOpenRequest, "id" | "path" | "line" | "column" | "endLine" | "endColumn">;
+type PendingEditorTarget = EditorTarget & {
+  workspaceRoot: string;
+  conversationId: string | null;
+  sessionId?: string;
+};
 type SaveResult = { path: string; status: "saved" | "conflict" | "failed" | "ignored" };
 
 const guessLanguage = (path: string): string => {
@@ -504,7 +509,11 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const setMinimap = (change: (value: boolean) => boolean) => useAppStore.getState().setWorkbenchPreferences({ minimap: change(minimap) });
   const markdownSessions = useRef(new Map<string, MarkdownEditorSession>());
   const [editorEpoch, setEditorEpoch] = useState(0);
-  const pendingRevealRef = useRef<EditorTarget | null>(null);
+  const pendingRevealRef = useRef<PendingEditorTarget | null>(null);
+  useEffect(() => () => {
+    pendingRevealRef.current = null;
+    navigating.current = false;
+  }, [workingDirectory, conversationId]);
   const loadEpochRef = useRef(new Map<string, number>());
   const loadingTabsRef = useRef(new Map<string, { tab: EditorTab; workspace: string }>());
   const openingRequestsRef = useRef(new WeakSet<EditorOpenRequest>());
@@ -732,30 +741,47 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     }
   };
 
-  const revealEditorTarget = (target: EditorTarget | null = pendingRevealRef.current) => {
-    if (!target?.line || !editorPathsEqual(target.path, activeTabPath, workingDirectory)) return false;
+  const revealEditorTarget = () => {
+    const target = pendingRevealRef.current;
+    if (!target) return false;
     const currentState = useAppStore.getState();
+    if (target.conversationId !== currentState.conversationId
+      || target.sessionId !== workspaceRequestOwner()?.session_id
+      || !workspaceRootsEqual(target.workspaceRoot, currentState.workingDirectory)
+      || !editorPathsEqual(target.path, currentState.activeTabPath, currentState.workingDirectory)
+      || (currentState.activeEditorOpenRequestId !== null && currentState.activeEditorOpenRequestId !== target.id)) {
+      pendingRevealRef.current = null;
+      navigating.current = false;
+      return false;
+    }
     const tab = currentState.editorTabs.find((item) => editorPathsEqual(item.path, target.path, currentState.workingDirectory));
     if (!tab || tab.loading || tab.error || tab.largeFile) return false;
     const editor = editorRef.current;
     if (!editor) return false;
-    const lineNumber = Math.max(1, Math.floor(target.line));
-    const column = Math.max(1, Math.floor(target.column ?? 1));
-    if (target.endLine) {
-      const model = editor.getModel()!;
-      const endLineNumber = Math.min(target.endLine, model.getLineCount());
-      editor.setSelection?.({ startLineNumber: lineNumber, startColumn: column, endLineNumber,
-        endColumn: target.endColumn ?? model.getLineMaxColumn(endLineNumber) });
-    } else editor.setPosition?.({ lineNumber, column });
-    editor.revealPositionInCenter?.({ lineNumber, column });
-    editor.revealLineInCenter?.(lineNumber);
+    const model = editor.getModel();
+    const resource = model?.uri.path;
+    const filePath = resource?.replace(/^\/(?=[A-Za-z]:\/)/, "");
+    // A cached tab can activate before the wrapper switches its native model.
+    if (isMarkdownPath(tab.path) ? resource !== `/${tab.id}`
+      : !editorPathsEqual(filePath, tab.path, currentState.workingDirectory)) return false;
+    if (target.line) {
+      const lineNumber = Math.max(1, Math.floor(target.line));
+      const column = Math.max(1, Math.floor(target.column ?? 1));
+      if (target.endLine) {
+        const endLineNumber = Math.min(target.endLine, model!.getLineCount());
+        editor.setSelection?.({ startLineNumber: lineNumber, startColumn: column, endLineNumber,
+          endColumn: target.endColumn ?? model!.getLineMaxColumn(endLineNumber) });
+      } else editor.setPosition?.({ lineNumber, column });
+      editor.revealPositionInCenter?.({ lineNumber, column });
+      editor.revealLineInCenter?.(lineNumber);
+    }
     editor.focus();
     const position = editor.getPosition();
     if (position) setCursor({ line: position.lineNumber, column: position.column });
-    if (editorPathsEqual(pendingRevealRef.current?.path, target.path, workingDirectory)) {
+    if (pendingRevealRef.current === target) {
       pendingRevealRef.current = null;
+      navigating.current = false;
     }
-    navigating.current = false;
     return true;
   };
 
@@ -769,14 +795,14 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       refreshNavigation((version) => version + 1);
     } else if (!target?.line) {
       navigating.current = false;
-      pendingRevealRef.current = null;
     }
+    const state = useAppStore.getState();
+    pendingRevealRef.current = target ? {
+      ...target, path, workspaceRoot: state.workingDirectory,
+      conversationId: state.conversationId, sessionId: workspaceRequestOwner()?.session_id,
+    } : null;
     setActiveTab(path);
-    if (target?.line) {
-      const column = target.column ?? 1;
-      pendingRevealRef.current = { ...target, path, column };
-      window.setTimeout(() => revealEditorTarget({ ...target, path, column }), 0);
-    }
+    if (target) window.setTimeout(revealEditorTarget, 0);
   };
 
   useEffect(() => {
@@ -785,7 +811,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       revealEditorTarget();
     }, 0);
     return () => window.clearTimeout(id);
-  }, [activeTabPath, activeTab?.loading, activeTab?.error, activeTab?.largeFile]);
+  }, [activeTabPath, activeTab?.loading, activeTab?.error, activeTab?.largeFile, editorEpoch]);
 
   const closeEditorPanel = () => {
     removePanel(editorSlotId);
