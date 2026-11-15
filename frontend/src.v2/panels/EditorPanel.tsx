@@ -1,6 +1,7 @@
 import { useI18n, type Translate } from "../i18n";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { lazy, Suspense } from "react";
+import type { EditorProps as MonacoEditorProps } from "@monaco-editor/react";
 import { ArrowLeft, ArrowRight, Braces, ChevronRight, Circle, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, RefreshCw, Sparkles, X } from "lucide-react";
 import { fileGlyphColor, fileIcon } from "../lib/file-icons";
 import { defaultUrlTransform } from "react-markdown";
@@ -70,7 +71,11 @@ const LazyMonacoEditor = lazy(async () => {
     import("monaco-editor/languages/definitions/yaml/register.js"),
   ]);
   reactMonaco.loader?.config?.({ monaco });
-  return { default: reactMonaco.default };
+  return {
+    default: function PreparedMonacoEditor({ fileLoading, ...props }: MonacoEditorProps & { fileLoading: boolean }) {
+      return fileLoading ? <FileLoading /> : <reactMonaco.default {...props} />;
+    },
+  };
 });
 
 const LazyPdfPreview = lazy(() => import("./PdfAttachmentPreview").then((module) => ({ default: module.PdfAttachmentPreview })));
@@ -1433,10 +1438,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
 
       <div className="flex-1 min-h-0 overflow-hidden flex flex-col" style={{ background: "var(--surface-base)" }}>
         {activeTab ? (
-          activeTab.loading ? (
-            <div className="h-full grid place-items-center" style={{ color: "var(--text-muted)" }}>
-              {tr("正在加载文件...")}</div>
-          ) : activeTab.error ? (
+          activeTab.loading && (isMarkdownPath(activeTab.path) || isPreviewableMediaPath(activeTab.path) || !isEditablePath(activeTab.path)) ? (
+            <FileLoading />
+          ) : !activeTab.loading && activeTab.error ? (
             <FileLoadErrorNotice path={activeTab.path} error={activeTab.error} onClose={() => closeEditorTab(activeTab.path)} onRetry={() => {
               useAppStore.setState((state) => ({
                 editorTabs: state.editorTabs.map((tab) => editorPathsEqual(tab.path, activeTab.path, state.workingDirectory)
@@ -1448,7 +1452,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             <ImageViewer path={activeTab.path} workingDirectory={workingDirectory} />
           ) : isPdfPath(activeTab.path) ? (
             <PdfViewer path={activeTab.path} workingDirectory={workingDirectory} />
-          ) : activeTab.largeFile ? (
+          ) : !activeTab.loading && activeTab.largeFile ? (
             <LargeFileNotice tab={activeTab} />
           ) : canRenderMarkdown ? (
             <div className="agent-edit-editor-host relative flex-1 min-h-0 flex flex-col">
@@ -1484,9 +1488,10 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             </div>
           ) : (
             <div className="agent-edit-editor-host relative flex-1 min-h-0 flex flex-col">
-            <Suspense fallback={<EditorLoading />}>
+            <Suspense fallback={activeTab.loading ? <FileLoading /> : <EditorLoading />}>
               <LazyMonacoEditor
                 key={normalizeWorkspaceRoot(workingDirectory)}
+                fileLoading={activeTab.loading}
                 height="100%"
                 language={language}
                 theme={monacoTheme}
@@ -1563,7 +1568,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                 }}
               />
             </Suspense>
-            <AgentEditReviewBar
+            {!activeTab.loading && <AgentEditReviewBar
               total={agentEditReview.total}
               currentIndex={agentEditReview.currentIndex}
               currentLine={agentEditReview.currentLine}
@@ -1573,7 +1578,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
               onKeep={agentEditReview.keep}
               onUndo={agentEditReview.undo}
               onKeepAll={agentEditReview.keepAll}
-            />
+            />}
             </div>
           )
         ) : (
@@ -1696,6 +1701,14 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         />
       )}
     </div>
+  );
+};
+
+const FileLoading = () => {
+  const { t: tr } = useI18n();
+  return (
+    <div className="h-full grid place-items-center" style={{ color: "var(--text-muted)" }}>
+      {tr("正在加载文件...")}</div>
   );
 };
 
