@@ -671,6 +671,7 @@ class ContextBuilder:
         self._llm_turn_context: Any | None = None
         self._async_compaction = None
         self._async_compaction_execution = None
+        self._async_compaction_non_root_agent = False
         self._hook_manager: Any | None = None
         # Persisted tool-result references are durable data, so their owner is
         # part of the context builder rather than inferred from process-global

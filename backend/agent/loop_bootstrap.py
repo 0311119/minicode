@@ -199,6 +199,10 @@ async def bootstrap_agent_loop(
         llm=request.llm,
     )
     run_context.context_builder = context
+    context._async_compaction_non_root_agent = (
+        run_context.is_subagent or run_context.session_source == "subagent"
+        or resolved_metadata.get("internal_session_source") in {"guardian", "memory_consolidation"}
+    )
     from backend.async_cleanup import to_thread_cancel_safe
 
     shell_owner = run_context.environment_thread_runtime or agent_session or run_context

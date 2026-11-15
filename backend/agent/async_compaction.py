@@ -26,6 +26,8 @@ def threshold_percent(config) -> int:
 
 def enabled(context, execution) -> bool:
     return (execution is not None and execution.config.feature_flags.enabled("async_compaction")
+        and not (execution.config.feature_flags.enabled("async_compaction_root_only")
+            and context._async_compaction_non_root_agent)
         and not context.token_budget_enabled and not context.auto_compaction_disabled
         and execution.llm.remote_compaction_v2)
 
