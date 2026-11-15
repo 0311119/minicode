@@ -20,6 +20,7 @@ from backend.workspace.executor_paths import ExecutorPath
 ZERO_OID = "0000000000000000000000000000000000000000"
 DEV_NULL = "/dev/null"
 REGULAR_FILE_MODE = "100644"
+DIFF_TIMEOUT = 0.1
 
 
 def _normalized_path(value: str) -> str:
@@ -328,6 +329,7 @@ class TurnDiffTracker:
                 right,
                 fromfile=old_label,
                 tofile=new_label,
+                timeout=DIFF_TIMEOUT,
             )
         )
         return "".join(parts)

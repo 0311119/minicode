@@ -6,9 +6,11 @@ import subprocess
 
 import pytest
 
+from backend.agent.turn_diff_tracker import TurnDiffTracker
+from backend.diff import unified
 from backend.diff.unified import count_unified_diff_changes, iter_unified_diff, split_diff_lines
 from backend.permissions.context import PermissionContext, ToolExecutionContext
-from backend.permissions.review import generate_edit_diff_payload
+from backend.permissions.review import build_structured_diff_payload, generate_edit_diff_payload, generate_unified_diff
 from backend.tools.edit_file import EditFileTool
 from backend.tools.file_tools_common import _generate_limited_unified_diff
 
@@ -120,3 +122,74 @@ def test_approval_actual_edit_tool_and_turn_aggregate_share_minimal_repeated_lin
     assert (additions, deletions, truncated) == (1, 1, False)
     assert "-PROJECTION_FILE_PARENT=actual file bytes" in patch
     assert "+PROJECTION_FILE_PARENT=edited file bytes" in patch
+
+
+def _assert_patch_round_trip(tmp_path, old: str, new: str, patch: str, *, zero_context: bool = False):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, capture_output=True)
+    target = tmp_path / "sample.txt"
+    target.write_bytes(old.encode())
+    arguments = ["git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn"]
+    if zero_context:
+        arguments.append("--unidiff-zero")
+    applied = subprocess.run([*arguments, "-"], cwd=tmp_path, input=patch.encode(), capture_output=True)
+    assert applied.returncode == 0, applied.stderr.decode()
+    assert target.read_bytes() == new.encode()
+    reversed_patch = subprocess.run([*arguments, "--reverse", "-"], cwd=tmp_path,
+                                    input=patch.encode(), capture_output=True)
+    assert reversed_patch.returncode == 0, reversed_patch.stderr.decode()
+    assert target.read_bytes() == old.encode()
+
+
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
+@pytest.mark.parametrize("surface", ["approval", "tool_result", "turn"])
+def test_far_apart_changes_in_repeated_lines_stay_minimal_across_diff_surfaces(tmp_path, line_ending, surface):
+    rows = ["same" + line_ending] * 1000
+    changed = rows.copy()
+    changed[12] = "first actual change" + line_ending
+    changed[986] = "second actual change" + line_ending
+    old, new = "".join(rows), "".join(changed)
+    if surface == "approval":
+        payload = build_structured_diff_payload("sample.txt", generate_unified_diff("sample.txt", old, new))
+        assert payload["stats"] == {"files_count": 1, "additions": 2, "deletions": 2}
+        patch = payload["files"][0]["patch"]
+    elif surface == "tool_result":
+        patch, additions, deletions, truncated = _generate_limited_unified_diff(old, new, "sample.txt", max_chars=None)
+        assert (additions, deletions, truncated) == (2, 2, False)
+    else:
+        tracker = TurnDiffTracker()
+        tracker.track_change(old_path="sample.txt", new_path="sample.txt", old_content=old, new_content=new)
+        patch = tracker.get_unified_diff()
+    assert count_unified_diff_changes(patch) == (2, 2)
+    assert sum(line.startswith("@@ ") for line in patch.split("\n")) == 2
+    _assert_patch_round_trip(tmp_path, old, new, patch)
+
+
+@pytest.mark.parametrize("context", [0, 1, 3])
+def test_compacted_empty_side_coordinates_keep_complete_replayable_hunks(tmp_path, context):
+    old, new = "0\n1\n", "1\n1\n"
+    patch = "".join(iter_unified_diff(old, new, fromfile="a/sample.txt", tofile="b/sample.txt",
+                                      context_lines=context))
+    assert count_unified_diff_changes(patch) == (1, 1)
+    headers = [line for line in patch.split("\n") if line.startswith("@@ ")]
+    assert headers == (["@@ -1 +0,0 @@", "@@ -2,0 +2 @@"] if context == 0 else ["@@ -1,2 +1,2 @@"])
+    _assert_patch_round_trip(tmp_path, old, new, patch, zero_context=context == 0)
+
+
+def test_only_turn_aggregate_applies_the_native_relative_deadline(monkeypatch):
+    observed = []
+    original = unified.diff_opcodes
+
+    def capture_timeout(old, new, *, timeout):
+        observed.append(timeout)
+        return original(old, new, timeout=timeout)
+
+    monkeypatch.setattr(unified, "diff_opcodes", capture_timeout)
+    old, new = "same\nold\n", "same\nnew\n"
+    approval = generate_unified_diff("sample.txt", old, new)
+    result, additions, deletions, truncated = _generate_limited_unified_diff(old, new, "sample.txt", max_chars=None)
+    tracker = TurnDiffTracker()
+    tracker.track_change(old_path="sample.txt", new_path="sample.txt", old_content=old, new_content=new)
+    assert count_unified_diff_changes(approval) == (1, 1)
+    assert (additions, deletions, truncated) == (1, 1, False)
+    assert count_unified_diff_changes(result) == count_unified_diff_changes(tracker.get_unified_diff()) == (1, 1)
+    assert observed == [None, None, 0.1]

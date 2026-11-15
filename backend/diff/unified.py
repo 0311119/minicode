@@ -1,8 +1,9 @@
 """Unified text diffs shared by approval previews and committed tool results."""
 from __future__ import annotations
 
-import difflib
 from collections.abc import Iterator
+
+from backend.diff.myers import diff_opcodes
 
 Opcode = tuple[str, int, int, int, int]
 
@@ -20,36 +21,19 @@ def iter_unified_diff(
     fromfile: str,
     tofile: str,
     context_lines: int = 3,
+    timeout: float | None = None,
 ) -> Iterator[str]:
     old_lines = split_diff_lines(old_content)
     new_lines = split_diff_lines(new_content)
-    prefix = 0
-    shared_limit = min(len(old_lines), len(new_lines))
-    while prefix < shared_limit and old_lines[prefix] == new_lines[prefix]:
-        prefix += 1
-    if prefix == len(old_lines) == len(new_lines):
+    opcodes = diff_opcodes(old_lines, new_lines, timeout=timeout)
+    if not opcodes:
         return
-    suffix = 0
-    while suffix < shared_limit - prefix and old_lines[-suffix - 1] == new_lines[-suffix - 1]:
-        suffix += 1
-    old_end, new_end = len(old_lines) - suffix, len(new_lines) - suffix
-    # These equal regions are already known from the actual bytes. Match only
-    # the changed interior: popular-line filtering must not turn a one-line
-    # edit into a whole-file rewrite, nor misalign repeated context at a cropped
-    # window's boundary. Large shared regions stay linear; the existing matcher
-    # handles the actual changed interior.
-    matcher = difflib.SequenceMatcher(None, old_lines[prefix:old_end], new_lines[prefix:new_end])
-    opcodes: list[Opcode] = []
-    if prefix:
-        opcodes.append(("equal", 0, prefix, 0, prefix))
-    opcodes.extend((tag, i1 + prefix, i2 + prefix, j1 + prefix, j2 + prefix)
-                   for tag, i1, i2, j1, j2 in matcher.get_opcodes())
-    if suffix:
-        opcodes.append(("equal", old_end, len(old_lines), new_end, len(new_lines)))
-
-    yield f"--- {fromfile}\n"
-    yield f"+++ {tofile}\n"
+    header_written = False
     for group in _group_opcodes(opcodes, context_lines):
+        if not header_written:
+            yield f"--- {fromfile}\n"
+            yield f"+++ {tofile}\n"
+            header_written = True
         old_range = _format_range(group[0][1], group[-1][2])
         new_range = _format_range(group[0][3], group[-1][4])
         yield f"@@ -{old_range} +{new_range} @@\n"
