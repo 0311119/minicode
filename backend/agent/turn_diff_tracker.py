@@ -13,17 +13,13 @@ import hashlib
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from backend.diff.unified import iter_unified_diff, split_diff_lines
+from backend.diff.unified import iter_unified_diff
 from backend.workspace.executor_paths import ExecutorPath
 
 
 ZERO_OID = "0000000000000000000000000000000000000000"
 DEV_NULL = "/dev/null"
 REGULAR_FILE_MODE = "100644"
-# Codex uses a 100 ms line-diff timeout. Python's stdlib matcher has no timeout,
-# so use a bounded exact-content coarse fallback for pathological rewrites.
-DIFF_COARSE_LINE_THRESHOLD = 20_000
-DIFF_COARSE_CHAR_THRESHOLD = 2_000_000
 
 
 def _normalized_path(value: str) -> str:
@@ -326,45 +322,15 @@ class TurnDiffTracker:
         new_label = DEV_NULL if right_content is None else f"b/{right_path}"
         left = left_content or ""
         right = right_content or ""
-        if (
-            len(left) + len(right) > DIFF_COARSE_CHAR_THRESHOLD
-            or left.count("\n") + right.count("\n") > DIFF_COARSE_LINE_THRESHOLD
-        ):
-            parts.extend(self._coarse_unified_diff(left, right, old_label, new_label))
-        else:
-            parts.extend(
-                iter_unified_diff(
-                    left,
-                    right,
-                    fromfile=old_label,
-                    tofile=new_label,
-                )
+        parts.extend(
+            iter_unified_diff(
+                left,
+                right,
+                fromfile=old_label,
+                tofile=new_label,
             )
+        )
         return "".join(parts)
-
-    @staticmethod
-    def _coarse_unified_diff(
-        left: str,
-        right: str,
-        old_label: str,
-        new_label: str,
-    ) -> list[str]:
-        """Content-exact whole-file fallback for pathological rewrites."""
-
-        left_lines = split_diff_lines(left)
-        right_lines = split_diff_lines(right)
-        old_range = f"-1,{len(left_lines)}" if left_lines else "-0,0"
-        new_range = f"+1,{len(right_lines)}" if right_lines else "+0,0"
-        output = [f"--- {old_label}\n", f"+++ {new_label}\n", f"@@ {old_range} {new_range} @@\n"]
-        for line in left_lines:
-            output.append(f"-{line}")
-            if not line.endswith("\n"):
-                output.append("\n\\ No newline at end of file\n")
-        for line in right_lines:
-            output.append(f"+{line}")
-            if not line.endswith("\n"):
-                output.append("\n\\ No newline at end of file\n")
-        return output
 
 
 __all__ = ["TurnDiffSnapshot", "TurnDiffTracker"]

@@ -19,6 +19,7 @@ from backend.agent.turn_diff_tracker import TurnDiffTracker
 from backend.artifact.store import ArtifactStore
 from backend.config import AgentSettings, AppConfig, LLMSettings, TokenBudget, permission_settings_from_config
 from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
+from backend.diff.unified import count_unified_diff_changes
 from backend.llm.base import LLMAdapter, StreamEvent, StreamEventType, ToolCallEvent
 from backend.permissions.checker import PermissionChecker
 from backend.tools.apply_patch import ApplyPatchTool
@@ -200,6 +201,67 @@ def test_query_without_editing_receipts_does_not_attribute_browser_or_command_fi
     assert (workspace / "command-output.py").exists()
     assert not any(event.type == "turn.diff.updated" for event in emitted + events)
     assert [event.data["status"] for event in events if event.type == "done"] == ["completed"]
+
+
+def test_query_large_partial_edits_keep_exact_turn_stats_and_cached_files(query_fixture):
+    workspace, create = query_fixture
+    fixtures = [("geometry-five-digits.ts", 12_050, 9990, 10021), ("geometry-four-digits.ts", 1300, 1000, 1015)]
+    before, after, patches = {}, {}, {}
+    for name, line_count, start, end in fixtures:
+        old_lines = [f'const row_{line} = "before_{line}";\n' for line in range(1, line_count + 1)]
+        new_lines = list(old_lines)
+        for line in range(start, end + 1):
+            new_lines[line - 1] = f'const row_{line} = "after_{line}";\n'
+        before[name], after[name] = "".join(old_lines), "".join(new_lines)
+        (workspace / name).write_bytes(before[name].encode())
+        patches[name] = (f"*** Begin Patch\n*** Update File: {name}\n@@\n"
+            + "".join(" " + line for line in old_lines[start - 4:start - 1])
+            + "".join("-" + line for line in old_lines[start - 1:end])
+            + "".join("+" + line for line in new_lines[start - 1:end])
+            + "".join(" " + line for line in old_lines[end:end + 3])
+            + "*** End Patch")
+    provider = _ScriptProvider([
+        [ToolCallEvent(id="read-primary", name="read_file", arguments={"file_path": fixtures[0][0], "start_line": 9987, "end_line": 10024}),
+         ToolCallEvent(id="read-secondary", name="read_file", arguments={"file_path": fixtures[1][0], "start_line": 997, "end_line": 1018})],
+        [ToolCallEvent(id="edit-primary", name="apply_patch", arguments={"patch": patches[fixtures[0][0]]})],
+        [ToolCallEvent(id="edit-secondary", name="apply_patch", arguments={"patch": patches[fixtures[1][0]]})],
+        [ToolCallEvent(id="inspect", name="browser_profile_probe", arguments={}),
+         ToolCallEvent(id="command", name="command_write_probe", arguments={})],
+        [],
+    ])
+    registry = ToolRegistry()
+    store = ArtifactStore(storage_dir=workspace.parent / "read-artifacts")
+    for tool in [ReadFileTool(store), ApplyPatchTool(), _BrowserProfileProbe(), _CommandWriteProbe()]:
+        registry.register(tool)
+    submission, emitted, run_context = create(provider, registry)
+
+    async def run():
+        return [event async for event in QueryEngine().submit(submission)]
+
+    events = asyncio.run(run())
+    results = {event.data["id"]: event.data for event in events if event.type == "tool_result"}
+    for call_id, expected in [("edit-primary", 32), ("edit-secondary", 16)]:
+        assert results[call_id]["status"] == "success", results[call_id]
+        assert results[call_id]["diff"]["stats"]["additions"] == expected
+        assert results[call_id]["diff"]["stats"]["deletions"] == expected
+    assert [event.data["status"] for event in events if event.type == "done"] == ["completed"]
+    diffs = [event for event in emitted + events if event.type == "turn.diff.updated"]
+    assert [event.data["revision"] for event in diffs] == [1, 2]
+    assert [count_unified_diff_changes(event.data["diff"]) for event in diffs] == [(32, 32), (48, 48)]
+    final = diffs[-1].data["diff"]
+    assert final == run_context.turn_diff_tracker.get_unified_diff()
+    assert run_context.turn_diff_tracker.rendered_diff_count == 2
+    assert all(path not in final for path in ["chrome-profile", "listdata.json", "backup/", "command-output.py", "user-notes.md", "index.html"])
+    assert {name: (workspace / name).read_bytes() for name in before} == {name: content.encode() for name, content in after.items()}
+
+    replay = workspace.parent / "large-committed-replay"
+    replay.mkdir()
+    subprocess.run(["git", "init", "-q", str(replay)], check=True, capture_output=True)
+    for name, content in before.items():
+        (replay / name).write_bytes(content.encode())
+    applied = subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], input=final.encode(), cwd=replay, capture_output=True)
+    assert applied.returncode == 0, applied.stderr.decode()
+    assert {name: (replay / name).read_bytes() for name in before} == {name: content.encode() for name, content in after.items()}
 
 
 def test_child_committed_diff_projection_keeps_its_own_container_id():

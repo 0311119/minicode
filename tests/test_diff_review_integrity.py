@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 import subprocess
+import time
 
 import pytest
 
@@ -12,6 +13,7 @@ from backend.tools.command_tool import RunCommandTool
 from backend.artifact.store import ArtifactStore
 from backend.agent.turn_diff_tracker import TurnDiffTracker
 from backend.atomic_io import canonical_file_path_key
+from backend.diff.unified import count_unified_diff_changes
 from backend.permissions.context import PermissionContext, ToolExecutionContext
 from backend.permissions.review import build_structured_diff_payload, generate_unified_diff
 from backend.tools.edit_file import EditFileTool
@@ -265,3 +267,60 @@ def test_baseline_read_failure_does_not_overwrite_the_file(tmp_path, monkeypatch
     assert result.is_error
     assert "AUDIT_BASELINE_READ_FAILED" in result.content
     assert read_bytes(target) == b"before"
+
+
+@pytest.mark.parametrize("line_count,changed_rows,line_padding", [
+    (12_050, tuple(range(9990, 10022)), 0),
+    (48_000, (13, 24_000, 47_986), 0),
+    (64, (32,), 20_000),
+], ids=["large-local-edit", "large-dispersed-edits", "long-lines-local-edit"])
+@pytest.mark.parametrize("surface", ["approval", "tool_result", "turn"])
+def test_large_partial_edits_preserve_exact_counts_and_content(tmp_path, line_count, changed_rows, line_padding, surface):
+    padding = "x" * line_padding
+    old_lines = [f'const row_{line} = "{padding}before_{line}";\n' for line in range(1, line_count + 1)]
+    new_lines = list(old_lines)
+    for line in changed_rows:
+        new_lines[line - 1] = f'const row_{line} = "{padding}after_{line}";\n'
+    old, new = "".join(old_lines), "".join(new_lines)
+    expected_count = len(changed_rows)
+    if surface == "approval":
+        payload = build_structured_diff_payload("sample.txt", generate_unified_diff("sample.txt", old, new))
+        patch = payload["files"][0]["patch"]
+        assert payload["stats"]["additions"] == payload["stats"]["deletions"] == expected_count
+    elif surface == "tool_result":
+        patch, additions, deletions, truncated = _generate_limited_unified_diff(old, new, "sample.txt", max_chars=None)
+        assert additions == deletions == expected_count
+        assert not truncated
+    else:
+        tracker = TurnDiffTracker()
+        tracker.track_change(old_path="sample.txt", new_path="sample.txt", old_content=old, new_content=new)
+        patch = tracker.get_unified_diff()
+    assert count_unified_diff_changes(patch) == (expected_count, expected_count)
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, capture_output=True)
+    target = tmp_path / "sample.txt"
+    target.write_bytes(old.encode())
+    numstat = subprocess.run(["git", "apply", "--numstat", "-"], input=patch.encode(), cwd=tmp_path, check=True, capture_output=True)
+    assert numstat.stdout.decode().strip() == f"{expected_count}\t{expected_count}\tsample.txt"
+    applied = subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], input=patch.encode(), cwd=tmp_path, capture_output=True)
+    assert applied.returncode == 0, applied.stderr.decode()
+    assert target.read_bytes() == new.encode()
+
+
+def test_turn_large_rewrite_returns_promptly_and_preserves_exact_content(tmp_path):
+    # Native turn_diff_tracker_tests.rs uses this 48000-line rewrite and a
+    # two-second rendering bound; retain its content and performance contract.
+    old = "".join(f"old line {line:05}\n" for line in range(48_000))
+    new = "".join(f"new line {line:05}\n" for line in range(48_000))
+    tracker = TurnDiffTracker()
+    started = time.monotonic()
+    tracker.track_change(old_path="large.txt", new_path="large.txt", old_content=old, new_content=new)
+    assert time.monotonic() - started < 2
+    patch = tracker.get_unified_diff()
+    assert count_unified_diff_changes(patch) == (48_000, 48_000)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, capture_output=True)
+    target = tmp_path / "large.txt"
+    target.write_bytes(old.encode())
+    applied = subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"], input=patch.encode(), cwd=tmp_path, capture_output=True)
+    assert applied.returncode == 0, applied.stderr.decode()
+    assert target.read_bytes() == new.encode()

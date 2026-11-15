@@ -37,7 +37,7 @@ def iter_unified_diff(
     # the changed interior: popular-line filtering must not turn a one-line
     # edit into a whole-file rewrite, nor misalign repeated context at a cropped
     # window's boundary. Large shared regions stay linear; the existing matcher
-    # and turn-tracker coarse policy still handle actual large rewrites.
+    # handles the actual changed interior.
     matcher = difflib.SequenceMatcher(None, old_lines[prefix:old_end], new_lines[prefix:new_end])
     opcodes: list[Opcode] = []
     if prefix:
