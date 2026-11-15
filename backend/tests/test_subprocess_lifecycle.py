@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import signal
 import subprocess
 import sys
 import time
@@ -15,6 +17,7 @@ from backend.subprocesses import (
     SubprocessTimeoutError,
     communicate,
     process_group_kwargs,
+    signal_process_group,
     spawn_exec,
     terminate_process_tree,
 )
@@ -169,3 +172,61 @@ def test_windows_exit_during_tree_capture_still_reaps_the_owned_child(monkeypatc
         assert process.returncode == 0
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "darwin", reason="Codex macOS denied process-group signal lifecycle")
+async def test_denied_group_signal_still_escalates_and_reaps_the_actual_process_tree(monkeypatch):
+    import backend.subprocesses as subprocesses
+
+    code = (
+        "import json,signal,subprocess,sys,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+        "children=[subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']) for _ in range(2)];"
+        "print(json.dumps([child.pid for child in children]),flush=True);time.sleep(60)"
+    )
+    process = await spawn_exec(sys.executable, "-c", code,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    descendants, signals = [], []
+    try:
+        line = await asyncio.wait_for(process.stdout.readline(), timeout=5)
+        descendants = [psutil.Process(pid) for pid in json.loads(line)]
+
+        def deny_group(group_id, signal_number):
+            assert group_id == process.pid
+            signals.append(signal_number)
+            raise PermissionError(errno.EPERM, "actual macOS group signal denied")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocesses.os, "killpg", deny_group)
+            async with asyncio.timeout(15):
+                assert await terminate_process_tree(process)
+        assert signal.SIGTERM in signals and signal.SIGKILL in signals
+        gone, alive = await asyncio.to_thread(psutil.wait_procs, descendants, timeout=5)
+        assert not alive and len(gone) == len(descendants)
+        assert process.returncode is not None and not psutil.pid_exists(process.pid)
+    finally:
+        await terminate_process_tree(process)
+        for child in descendants:
+            if child.is_running():
+                child.kill()
+                await asyncio.to_thread(child.wait, timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "darwin", reason="Codex macOS denied process-group signal lifecycle")
+async def test_denied_member_signals_preserve_the_actual_permission_error(monkeypatch):
+    import backend.subprocesses as subprocesses
+
+    process = await spawn_exec(sys.executable, "-c", "import time;time.sleep(60)")
+    try:
+        def deny_signal(*_arguments):
+            raise PermissionError(errno.EPERM, "original owned member signal denied")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocesses.os, "killpg", deny_signal)
+            patch.setattr(subprocesses.os, "kill", deny_signal)
+            with pytest.raises(PermissionError, match="owned member signal denied"):
+                signal_process_group(process.pid, signal.SIGKILL)
+        assert process.returncode is None
+    finally:
+        await terminate_process_tree(process)

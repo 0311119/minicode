@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import json
 import os
 from pathlib import Path
 import sys
@@ -206,6 +208,59 @@ async def test_real_exit_precedes_inherited_pipe_close_and_owner_kills_original_
         assert process.closed and not backend.processes
     finally:
         await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "darwin", reason="Codex macOS denied process-group signal lifecycle")
+@pytest.mark.parametrize("leader_exited", [False, True])
+async def test_denied_group_signal_closes_actual_local_owner_and_its_original_descendants(
+    tmp_path, monkeypatch, leader_exited,
+):
+    import backend.subprocesses as subprocesses
+
+    backend = LocalProcessBackend()
+    descendants = []
+    code = (
+        "import json,subprocess,sys,time; "
+        "children=[subprocess.Popen([sys.executable,'-I','-S','-c','import time;time.sleep(60)']) for _ in range(2)]; "
+        "print(json.dumps([child.pid for child in children]),flush=True);time.sleep(60)"
+    )
+    try:
+        process = await backend.start(python("-c", code), tmp_path.as_uri(), sandbox=None)
+        output, after = b"", 0
+        async with asyncio.timeout(15):
+            while b"\n" not in output:
+                result = await process.read(after_seq=after, wait_ms=1000)
+                after = result.next_seq - 1
+                output += b"".join(chunk.chunk for chunk in result.chunks if chunk.stream == "stdout")
+        descendants = [psutil.Process(pid) for pid in json.loads(output.splitlines()[0])]
+        assert all(os.getpgid(child.pid) == process.process.pid for child in descendants)
+        if leader_exited:
+            process.process.kill()
+            async with asyncio.timeout(15):
+                while not (await process.read(after_seq=after, wait_ms=1000)).exited:
+                    pass
+            assert not process.closed
+
+        def deny_group(group_id, signal_number):
+            assert group_id == process.process.pid
+            raise PermissionError(errno.EPERM, "actual macOS group signal denied")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocesses.os, "killpg", deny_group)
+            assert await process.terminate() is (not leader_exited)
+            async with asyncio.timeout(15):
+                receipt = await process.aclose()
+        gone, alive = await asyncio.to_thread(psutil.wait_procs, descendants, timeout=5)
+        assert not alive and len(gone) == len(descendants)
+        assert receipt["closed"] and receipt["failure"] is None
+        assert process.closed and not backend.processes and process.process.returncode is not None
+    finally:
+        await backend.close()
+        for child in descendants:
+            if child.is_running():
+                child.kill()
+                await asyncio.to_thread(child.wait, timeout=5)
 
 
 @pytest.mark.asyncio

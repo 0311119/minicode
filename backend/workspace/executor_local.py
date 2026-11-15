@@ -24,6 +24,7 @@ from backend.environments.process import ProcessOutputChunk, ProcessRead
 from backend.network.policy import NetworkExecutionPolicy
 from backend.sandbox import SandboxRunner
 from backend.sandbox.runner import SandboxUnavailableError
+from backend.subprocesses import signal_process_group
 from backend.runtime_env import default_user_shell
 from backend.terminal.pty_process import spawn_pty
 from backend.workspace.executor_local_fs import LocalExecutorFileSystem
@@ -268,10 +269,7 @@ class LocalExecutorProcess:
         if self.group_owner is not None:
             await self.group_owner.terminate()
         elif self.process is not None and os.name != "nt":
-            try:
-                os.killpg(self.process.pid, os_signal.SIGKILL)
-            except ProcessLookupError:
-                pass  # The captured group already has no processes.
+            signal_process_group(self.process.pid, os_signal.SIGKILL)
         elif self.process is not None and not await self.runner.terminate(self.process):
             raise RuntimeError(f"local process tree {self.process_id} did not exit")
 

@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 from contextlib import suppress
 from typing import Any, Callable
 
@@ -92,6 +93,72 @@ def process_group_kwargs() -> dict[str, Any]:
             )
         }
     return {"start_new_session": True}
+
+
+def _macos_process_group_members(process_group_id: int) -> list[int]:
+    import ctypes
+
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    list_members = libproc.proc_listpgrppids
+    list_members.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
+    list_members.restype = ctypes.c_int
+    capacity = 16
+    while True:
+        members = (ctypes.c_int * capacity)()
+        count = list_members(process_group_id, members, ctypes.sizeof(members))
+        if count < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        if count < capacity:
+            return list(members[:count])
+        capacity *= 2
+
+
+def signal_process_group(process_group_id: int, signal_number: int) -> bool:
+    """Signal the captured group using codex-utils-pty's macOS ownership path."""
+    if not 0 < process_group_id <= 2**31 - 1:
+        raise ValueError("invalid process group ID")
+    try:
+        os.killpg(process_group_id, signal_number)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+
+    # macOS may deny a group signal while allowing signals to its members.
+    # Keep the original PGID after the leader exits and signal descendants first.
+    members = _macos_process_group_members(process_group_id)
+    members.sort(key=lambda process_id: process_id == process_group_id)
+    signalled = False
+    first_error = None
+    for process_id in members:
+        if process_id <= 0:
+            continue
+        try:
+            current_group_id = os.getpgid(process_id)
+        except ProcessLookupError:
+            continue
+        except OSError as error:
+            if first_error is None:
+                first_error = error
+            continue
+        if current_group_id != process_group_id:
+            continue
+        try:
+            os.kill(process_id, signal_number)
+            signalled = True
+        except ProcessLookupError:
+            continue
+        except OSError as error:
+            if first_error is None:
+                first_error = error
+    if signalled:
+        return True
+    if first_error is not None:
+        raise first_error
+    return False
 
 
 class _ExitCallbackProtocol(asyncio.subprocess.SubprocessStreamProtocol):
@@ -210,26 +277,16 @@ async def terminate_process_tree(
             # Pi and Codex give cooperative processes a bounded grace period
             # before forcing the process group down. This lets git, databases,
             # and build tools flush their own transactional state.
-            os.killpg(pid, signal.SIGTERM)
+            signal_process_group(pid, signal.SIGTERM)
             deadline = asyncio.get_running_loop().time() + 3.0
             while asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.05)
-                try:
-                    os.killpg(pid, 0)
-                except ProcessLookupError:
-                    break
-                except PermissionError:
-                    # The group still exists but is not ours to observe.
-                    tree_reaped = False
+                if not signal_process_group(pid, 0):
                     break
             else:
-                os.killpg(pid, signal.SIGKILL)
+                signal_process_group(pid, signal.SIGKILL)
                 await asyncio.sleep(0.05)
-                try:
-                    os.killpg(pid, 0)
-                except ProcessLookupError:
-                    pass
-                else:
+                if signal_process_group(pid, 0):
                     tree_reaped = False
     except ProcessLookupError:
         # The group is already gone; only the direct child still needs reaping.
