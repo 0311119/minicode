@@ -94,7 +94,7 @@ describe("chat surface explicit projection", () => {
     recordStreamingToolUpdate(assistant, completed, 0);
     expect(streamingMessageUpdate(completed)?.changes.get(0)).toBe("tool");
     const completedMessages = [...messages.slice(0, -1), completed];
-    inheritMessageTopology(messages, completedMessages);
+    inheritMessageTopology(messages, completedMessages, messages.length - 1);
     expect(projectRecentMessagesToTurns(completedMessages, true, 1, cache, "images").turns[0].committedCells[0]).toMatchObject({
       artifacts: [{ artifactId: "one" }, { artifactId: "two" }],
     });
@@ -222,7 +222,7 @@ describe("chat surface explicit projection", () => {
       ], {
         artifacts: [{ artifactId: "image-1", kind: "image", summary: "生成图片", mediaType: "image/png" }],
       }),
-    ]);
+    ], false);
 
     expect(turns[0]?.finalAnswerCell).toMatchObject({
       markdownSource: "好的，我来生成这张图片。\n\n图像已经为你生成好了。",
@@ -251,7 +251,7 @@ describe("chat surface explicit projection", () => {
           textOffset: intro.length,
         }],
       }),
-    ]);
+    ], false);
 
     expect(turns[0]?.finalAnswerCell).toMatchObject({
       markdownSource: `${intro}${completion}`,
@@ -289,7 +289,7 @@ describe("chat surface explicit projection", () => {
           mediaType: "image/png",
         }],
       }),
-    ]);
+    ], false);
 
     expect(turns[0]?.finalAnswerCell).toMatchObject({
       markdownSource: `${intro}${completion}`,
@@ -1197,7 +1197,7 @@ describe("chat surface explicit projection", () => {
       }],
     };
 
-    inheritMessageTopology(messages, nextMessages);
+    inheritMessageTopology(messages, nextMessages, messages.length - 1);
     const second = projectRecentMessagesToTurns(nextMessages, true, 40, cache, "conv-long");
 
     expect(second.hiddenTurnCount).toBe(160);

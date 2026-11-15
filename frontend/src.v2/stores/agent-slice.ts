@@ -264,7 +264,7 @@ export const createAgentSlice: StateCreator<AppStore, [], [], AgentSlice> = (set
         if (index < 0 || messages[index].turnDiff === diff) return null;
         const updated = messages.slice();
         updated[index] = { ...messages[index], turnDiff: diff };
-        inheritMessageTopology(messages, updated);
+        inheritMessageTopology(messages, updated, index);
         return updated;
       }) : {}), turnDiffs: next };
     }),

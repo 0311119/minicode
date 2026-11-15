@@ -13,7 +13,7 @@ import { hydrateMessages } from "./transcriptHydration";
 import { applySubagentTranscriptEvents } from "./subagentTranscript";
 import { createRecentTurnProjectionCache, projectMessagesToTurns, projectRecentMessagesToTurns } from "./chatSurfaceState";
 import { inheritMessageTopology, recordStreamingToolUpdate } from "../lib/message-changes";
-import type { ChatMessage } from "../stores/types";
+import type { ChatMessage, PendingToolCallResume } from "../stores/types";
 import { ExecCell } from "./cells/ExecCell";
 import { ActivityCell } from "./cells/ActivityCell";
 import { AgentTimeline } from "../agent-loop/components/AgentTimeline";
@@ -64,7 +64,7 @@ describe("backend parsed command actions across live, history, resume and child 
     const completed: ChatMessage = { ...message, blocks: [{ type: "tool_call", record: { ...record, status: "failed", exitCode: 7, stdoutPreview: "shared final stdout", stderrPreview: "actual command error", durationMs: 2700 } }] };
     recordStreamingToolUpdate(message, completed, 0);
     const nextMessages = [completed];
-    inheritMessageTopology(messages, nextMessages);
+    inheritMessageTopology(messages, nextMessages, 0);
     const second = projectRecentMessagesToTurns(nextMessages, true, 1, cache, "compound").turns[0].committedCells;
     expect(second).toHaveLength(2);
     expect(second.map(cell => cell.id)).toEqual(first.map(cell => cell.id));
@@ -120,7 +120,7 @@ describe("backend parsed command actions across live, history, resume and child 
       blocks: [{ type: "tool_call", record: { ...live, commandActions: undefined, command_actions: actions } }] }] } };
     expect(normalizeInboundServerEvent(JSON.parse(JSON.stringify(historicalWire)))).toBeTruthy();
     const history = hydrateMessages(historicalWire.conversation.transcript)[0].blocks![0];
-    const resumeWire = { type: "stream_resume", conversation_id: "owner", message_id: "answer", tool_calls_pending: [{ id: call.id, name: call.name, args: call.args, status: "running", command_actions: actions }] };
+    const resumeWire = { type: "stream_resume", conversation_id: "owner", message_id: "answer", tool_calls_pending: [{ id: call.id, name: call.name, args: call.args, status: "running", command_actions: actions } satisfies PendingToolCallResume] };
     expect(normalizeInboundServerEvent(resumeWire)).toBeTruthy();
     const resumed = mergeResumeToolCalls([], resumeWire.tool_calls_pending)[0];
     const child = applySubagentTranscriptEvents([], { kind: "events", base_seq: 0, seq: 3, events: [
@@ -216,7 +216,7 @@ describe("source-backed Codex activity disclosure transitions", () => {
   it("uses the backend's broadcast receiver identities without inventing an all-agents identity", () => {
     useAppStore.setState({ conversationId: "broadcast-owner", subagents: [
       { id: "worker-real", agentPath: "/root/worker_real", displayName: "真实工作者", role: "subagent", status: "running" },
-      { id: "worker-second", agentPath: "/root/worker_second", displayName: "第二位工作者", role: "subagent", status: "completed" },
+      { id: "worker-second", agentPath: "/root/worker_second", displayName: "第二位工作者", role: "subagent", status: "done" },
     ] });
     const record: ToolCallRecord = { id: "broadcast", name: "send_message", args: { recipient: "*", message: "内部广播正文" }, recipientIds: ["worker-real", "worker-second"], status: "success", startedAt: 2 };
     const cell = projectMessagesToTurns([{ id: "answer", role: "assistant", content: "", artifacts: [], timestamp: 1, blocks: [{ type: "tool_call", record }] }], false)[0].committedCells[0];

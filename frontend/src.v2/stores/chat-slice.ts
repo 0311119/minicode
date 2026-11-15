@@ -1068,7 +1068,7 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
       }
       next[idx] = { ...msg, isThinkingStreaming: false, blocks };
       recordStreamingTextUpdate(msg, next[idx], blockIndex);
-      inheritMessageTopology(messages, next);
+      inheritMessageTopology(messages, next, idx);
       return next;
     }));
     if (droppedDelta) {
@@ -1177,6 +1177,7 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
         }
         next[idx] = { ...msg, isThinkingStreaming: true, blocks };
         if (fallbackIndex >= 0) recordStreamingThinkingUpdate(msg, next[idx], fallbackIndex);
+        inheritMessageTopology(messages, next, idx);
         return next;
       });
     }),
@@ -1254,7 +1255,7 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
         const message = messages[idx];
         const next = messages.slice();
         next[idx] = mergeProgressBlockIntoAssistant(message, incoming);
-        inheritMessageTopology(messages, next);
+        inheritMessageTopology(messages, next, idx);
         return next;
       });
 
@@ -1381,7 +1382,7 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
         blocks.push({ type: "tool_call", record: tc });
         const baseMsg = stripLegacyContentFields(msg);
         next[idx] = { ...baseMsg, isThinkingStreaming: false, blocks };
-        inheritMessageTopology(messages, next);
+        inheritMessageTopology(messages, next, idx);
         return next;
       });
       const targetId = conversationId || s.conversationId;
@@ -1438,7 +1439,7 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
           blocks,
         };
         recordStreamingToolUpdate(msg, next[idx], blockIndex);
-        inheritMessageTopology(messages, next);
+        inheritMessageTopology(messages, next, idx);
         return next;
       });
     }),

@@ -1,6 +1,6 @@
 import type { ArtifactPreview, ChatMessage, ContentBlock } from "../stores/types";
 import { projectSourceAssistantText } from "../lib/source-assistant-text";
-import { acknowledgeMessageUpdate, messageTopologyKey, streamingMessageUpdate } from "../lib/message-changes";
+import { acknowledgeMessageUpdate, messageCollectionUpdate, messageTopologyKey, streamingMessageUpdate } from "../lib/message-changes";
 import {
   getContentBlocks,
   getPresentedContentBlocks,
@@ -1166,96 +1166,144 @@ const realtimeTranscriptTurn = (message: ChatMessage, workspaceRoot: string): Ch
   };
 };
 
-export function projectMessagesToTurns(
-  messages: ChatMessage[],
-  isStreaming: boolean,
-  workspaceRoot = "",
-): ChatTurnState[] {
-  const turns: ChatTurnState[] = [];
-  const inputMessages = referencedInputMessages(messages);
-  const rows = inputMessages.size ? messages.filter((message) => !inputMessages.has(message.id)) : messages;
+type TurnSource = {
+  kind: "user" | "assistant" | "system" | "realtime";
+  messageIndex: number;
+  assistantIndex?: number;
+  isLatestVisible?: boolean;
+};
+type TurnGrouping = {
+  sources: TurnSource[];
+  turnIndices: Map<number, number>;
+  inputMessages: ReadonlyMap<string, ChatMessage>;
+};
+const turnGroupings = new WeakMap<object, Map<number, TurnGrouping>>();
+const turnWindows = new WeakMap<ChatMessage[], Array<{
+  windowStart: number;
+  isStreaming: boolean;
+  workspaceRoot: string;
+  turns: ChatTurnState[];
+}>>();
+
+function groupingForMessages(messages: ChatMessage[], windowStart: number): TurnGrouping {
+  const topology = messageTopologyKey(messages);
+  const windows = turnGroupings.get(topology) ?? new Map<number, TurnGrouping>();
+  const cached = windows.get(windowStart);
+  if (cached) return cached;
+  const selected = windowStart ? messages.slice(windowStart) : messages;
+  const inputMessages = referencedInputMessages(selected);
+  const rows = selected.map((message, index) => ({ message, index: windowStart + index }))
+    .filter(({ message }) => !inputMessages.has(message.id));
+  const sources: TurnSource[] = [];
+  const turnIndices = new Map<number, number>();
+  const appendSource = (source: TurnSource) => {
+    turnIndices.set(source.messageIndex, sources.length);
+    if (source.assistantIndex !== undefined) turnIndices.set(source.assistantIndex, sources.length);
+    sources.push(source);
+  };
   let latestVisibleIndex = rows.length - 1;
-  while (latestVisibleIndex >= 0 && isHiddenTimelineMessage(rows[latestVisibleIndex])) latestVisibleIndex -= 1;
+  while (latestVisibleIndex >= 0 && isHiddenTimelineMessage(rows[latestVisibleIndex].message)) latestVisibleIndex -= 1;
   let index = 0;
   while (index < rows.length) {
-    const message = rows[index];
+    const { message, index: messageIndex } = rows[index];
     if (isHiddenTimelineMessage(message)) {
       index += 1;
       continue;
     }
     if (message.realtimeItem?.type === "transcriptSegment") {
-      turns.push(realtimeTranscriptTurn(message, workspaceRoot));
+      appendSource({ kind: "realtime", messageIndex });
       index += 1;
       continue;
     }
     if (message.role === "user") {
-      const nextMessage = rows[index + 1];
+      const nextMessage = rows[index + 1]?.message;
       const assistant = nextMessage?.role === "assistant" && !nextMessage.realtimeItem && !isHiddenTimelineMessage(nextMessage)
         ? nextMessage
         : null;
-      const turnOwnsLiveStream = Boolean(
-        isStreaming && (assistant
-          ? assistant.isStreaming || assistant.isThinkingStreaming
-          : index === latestVisibleIndex && !message.queueState && !message.steeredIntoMessageId),
-      );
-      turns.push(buildTurnMemoized(message, assistant, turnOwnsLiveStream, workspaceRoot, inputMessages));
+      appendSource({ kind: "user", messageIndex,
+        assistantIndex: assistant ? rows[index + 1].index : undefined,
+        isLatestVisible: index === latestVisibleIndex });
       index += assistant ? 2 : 1;
       continue;
     }
-    if (message.role === "assistant") {
-      turns.push(buildTurnMemoized(
-        null,
-        message,
-        Boolean(isStreaming && (message.isStreaming || message.isThinkingStreaming)),
-        workspaceRoot,
-        inputMessages,
-      ));
-      index += 1;
-      continue;
-    }
-    if (message.role === "system") {
-      turns.push({
-        id: `notice-${message.id}`,
-        userCell: null,
-        committedCells: [statusNotice(message)],
-        activeCell: null,
-        finalAnswerCell: null,
-        status: "completed",
-        startedAt: message.timestamp,
-      });
+    if (message.role === "assistant" || message.role === "system") {
+      appendSource({ kind: message.role, messageIndex });
     }
     index += 1;
   }
+  const grouping = { sources, turnIndices, inputMessages };
+  windows.set(windowStart, grouping);
+  turnGroupings.set(topology, windows);
+  return grouping;
+}
+
+function projectGroupedTurn(
+  messages: ChatMessage[],
+  source: TurnSource,
+  isStreaming: boolean,
+  workspaceRoot: string,
+  inputMessages: ReadonlyMap<string, ChatMessage>,
+): ChatTurnState {
+  const message = messages[source.messageIndex];
+  if (source.kind === "realtime") return realtimeTranscriptTurn(message, workspaceRoot);
+  if (source.kind === "user") {
+    const assistant = source.assistantIndex === undefined ? null : messages[source.assistantIndex];
+    const turnOwnsLiveStream = Boolean(isStreaming && (assistant
+      ? assistant.isStreaming || assistant.isThinkingStreaming
+      : source.isLatestVisible && !message.queueState && !message.steeredIntoMessageId));
+    return buildTurnMemoized(message, assistant, turnOwnsLiveStream, workspaceRoot, inputMessages);
+  }
+  if (source.kind === "assistant") return buildTurnMemoized(null, message,
+    Boolean(isStreaming && (message.isStreaming || message.isThinkingStreaming)), workspaceRoot, inputMessages);
+  return {
+    id: `notice-${message.id}`, userCell: null, committedCells: [statusNotice(message)],
+    activeCell: null, finalAnswerCell: null, status: "completed", startedAt: message.timestamp,
+  };
+}
+
+function projectMessageWindow(
+  messages: ChatMessage[],
+  windowStart: number,
+  isStreaming: boolean,
+  workspaceRoot: string,
+): ChatTurnState[] {
+  const entries = turnWindows.get(messages) ?? [];
+  const cached = entries.find((entry) => entry.windowStart === windowStart
+    && entry.isStreaming === isStreaming && entry.workspaceRoot === workspaceRoot);
+  if (cached) return cached.turns;
+  const grouping = groupingForMessages(messages, windowStart);
+  const update = messageCollectionUpdate(messages);
+  let turns: ChatTurnState[];
+  if (update) {
+    // Start from this receipt's stable source, never another consumer's latest
+    // result. Skipped and older snapshots therefore keep their exact content.
+    const base = projectMessageWindow(update.base, windowStart, isStreaming, workspaceRoot);
+    turns = base;
+    const affected = new Set<number>();
+    for (const index of update.indices) {
+      const turnIndex = grouping.turnIndices.get(index);
+      if (turnIndex !== undefined) affected.add(turnIndex);
+    }
+    for (const index of affected) {
+      const turn = projectGroupedTurn(messages, grouping.sources[index], isStreaming, workspaceRoot, grouping.inputMessages);
+      if (turn === turns[index]) continue;
+      if (turns === base) turns = base.slice();
+      turns[index] = turn;
+    }
+  } else {
+    turns = grouping.sources.map((source) => projectGroupedTurn(messages, source, isStreaming, workspaceRoot, grouping.inputMessages));
+  }
+  entries.push({ windowStart, isStreaming, workspaceRoot, turns });
+  turnWindows.set(messages, entries);
   return turns;
 }
 
-const projectedTurnStarts = (messages: ChatMessage[]): number[] => {
-  const starts: number[] = [];
-  const inputMessages = referencedInputMessages(messages);
-  const rows = messages.map((message, index) => ({ message, index })).filter((row) => !inputMessages.has(row.message.id));
-  let index = 0;
-  while (index < rows.length) {
-    const message = rows[index].message;
-    if (isHiddenTimelineMessage(message)) {
-      index += 1;
-      continue;
-    }
-    if (message.realtimeItem?.type === "transcriptSegment") {
-      starts.push(rows[index].index);
-      index += 1;
-      continue;
-    }
-    if (message.role === "user") {
-      starts.push(rows[index].index);
-      const nextMessage = rows[index + 1]?.message;
-      index += nextMessage?.role === "assistant" && !nextMessage.realtimeItem && !isHiddenTimelineMessage(nextMessage) ? 2 : 1;
-      continue;
-    }
-    if (message.role === "assistant" || message.role === "system") starts.push(rows[index].index);
-    index += 1;
-  }
-  return starts;
-};
+export function projectMessagesToTurns(messages: ChatMessage[], isStreaming: boolean, workspaceRoot = ""): ChatTurnState[] {
+  return projectMessageWindow(messages, 0, isStreaming, workspaceRoot);
+}
+
+const projectedTurnStarts = (messages: ChatMessage[]): number[] =>
+  groupingForMessages(messages, 0).sources.map((source) => source.messageIndex);
 
 export interface RecentTurnProjectionCache {
   cacheKey: string;
@@ -1315,7 +1363,7 @@ export function projectRecentMessagesToTurns(
     cache.sourceMessages = messages;
     const hiddenTurnCount = cache.totalTurnCount - limit;
     return {
-      turns: projectMessagesToTurns(messages.slice(cache.windowStart), isStreaming, workspaceRoot),
+      turns: projectMessageWindow(messages, cache.windowStart, isStreaming, workspaceRoot),
       hiddenTurnCount,
       totalTurnCount: cache.totalTurnCount,
     };
@@ -1350,7 +1398,7 @@ export function projectRecentMessagesToTurns(
     totalTurnCount,
   });
   return {
-    turns: projectMessagesToTurns(messages.slice(windowStart), isStreaming, workspaceRoot),
+    turns: projectMessageWindow(messages, windowStart, isStreaming, workspaceRoot),
     hiddenTurnCount,
     totalTurnCount,
   };

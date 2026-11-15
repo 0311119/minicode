@@ -3,9 +3,9 @@ import { createStreamBuffer } from "./stream-buffer";
 
 describe("createStreamBuffer", () => {
   it("flushes pending text once before destroy", () => {
-    let callback: FrameRequestCallback | null = null;
+    const frame: { callback: FrameRequestCallback | null } = { callback: null };
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
-      callback = cb;
+      frame.callback = cb;
       return 1;
     });
     vi.stubGlobal("cancelAnimationFrame", vi.fn());
@@ -15,7 +15,7 @@ describe("createStreamBuffer", () => {
     buffer.push("h", "c1");
     buffer.push("ello", "c1");
     buffer.destroy();
-    callback?.(performance.now());
+    frame.callback?.(performance.now());
 
     expect(onFlush).toHaveBeenCalledTimes(2);
     expect(onFlush).toHaveBeenNthCalledWith(1, "h", "c1", undefined, undefined, undefined);
@@ -24,9 +24,9 @@ describe("createStreamBuffer", () => {
   });
 
   it("projects the first chunk synchronously and flushes the buffered continuation once", () => {
-    let callback: FrameRequestCallback | null = null;
+    const frame: { callback: FrameRequestCallback | null } = { callback: null };
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
-      callback = cb;
+      frame.callback = cb;
       return 1;
     });
     vi.stubGlobal("cancelAnimationFrame", vi.fn());
@@ -37,7 +37,7 @@ describe("createStreamBuffer", () => {
     expect(onFlush).toHaveBeenCalledWith("h", "c1", undefined, undefined, undefined);
     buffer.push("ello", "c1");
     buffer.flush();
-    callback?.(performance.now());
+    frame.callback?.(performance.now());
 
     expect(onFlush).toHaveBeenCalledTimes(2);
     expect(onFlush).toHaveBeenNthCalledWith(2, "ello", "c1", undefined, undefined, undefined);

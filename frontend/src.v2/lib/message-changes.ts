@@ -18,8 +18,11 @@ function recordChange(previous: ChatMessage, next: ChatMessage, blockIndex: numb
   inheritToolPositions(previous, next);
 }
 const topologyKeys = new WeakMap<ChatMessage[], object>();
+type MessageCollectionUpdate = { base: ChatMessage[]; indices: ReadonlySet<number> };
+const collectionUpdates = new WeakMap<ChatMessage[], MessageCollectionUpdate>();
 
 export const streamingMessageUpdate = (message: ChatMessage) => textUpdates.get(message);
+export const messageCollectionUpdate = (messages: ChatMessage[]) => collectionUpdates.get(messages);
 export const acknowledgeMessageUpdate = (message: ChatMessage) => textUpdates.delete(message);
 
 export function messageTopologyKey(messages: ChatMessage[]): object {
@@ -84,7 +87,14 @@ export function recordStreamingToolUpdate(previous: ChatMessage, next: ChatMessa
   recordChange(previous, next, blockIndex, "tool");
 }
 
-export function inheritMessageTopology(previous: ChatMessage[], next: ChatMessage[]): void {
+// These writers keep row identities and user-input references unchanged.
+// Every immutable snapshot carries the indices changed since one stable base;
+// consumers never erase another view's pending collection changes.
+export function inheritMessageTopology(previous: ChatMessage[], next: ChatMessage[], changedIndex: number): void {
+  const update = collectionUpdates.get(previous);
+  const indices = new Set(update?.indices);
+  indices.add(changedIndex);
+  collectionUpdates.set(next, { base: update?.base ?? previous, indices });
   topologyKeys.set(next, messageTopologyKey(previous));
   inheritMessagePositions(previous, next);
 }

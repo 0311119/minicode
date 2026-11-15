@@ -22,7 +22,7 @@ const record = (status: ToolCallRecord["status"], id = "wait-receipt"): ToolCall
   outputPreview: ["failed", "blocked", "timeout", "partial", "cancelled"].includes(status) ? "Actual wait handler error" : receipt,
 });
 const message = (records: ToolCallRecord[], streaming = true): ChatMessage => ({
-  id: "wait-message", role: "assistant", content: "", timestamp: 1000, isStreaming: streaming,
+  id: "wait-message", role: "assistant", content: "", artifacts: [], timestamp: 1000, isStreaming: streaming,
   blocks: records.map(record => ({ type: "tool_call", record })),
 });
 
@@ -97,7 +97,7 @@ it.each(["failed", "blocked", "timeout", "partial", "cancelled"] as const)("reta
 it("omits normal standalone wait progress while retaining its real error", () => {
   const blocks: ContentBlock[] = ["running", "completed", "failed"].map((status, index) => ({
     type: "progress", id: `wait-progress-${index}`, stage: "tool", toolName: "wait_agent",
-    status: status as "running" | "completed" | "failed", title: "Wait for agents",
+    status: status as "running" | "completed" | "failed", message: "Wait for agents", timestamp: 1000 + index,
     ...(status === "failed" ? { errorMessage: "Actual wait handler error", visibility: "debug" } : {}),
   }));
   expect(projectTurn(blocks).activityItems.map(item => item.id)).toEqual(["wait-progress-2"]);
@@ -119,7 +119,7 @@ it.each([
   const next = message([record(to)]);
   const after = [next];
   recordStreamingToolUpdate(previous, next, 0);
-  inheritMessageTopology(before, after);
+  inheritMessageTopology(before, after, 0);
   const turn = projectMessagesToTurns(after, true)[0];
   expect(turn.committedCells).toHaveLength(count);
   expect(getToolCallsFromMessage(next)[0].status).toBe(to);
