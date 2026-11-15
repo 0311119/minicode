@@ -233,7 +233,7 @@ class TurnIterationRuntime:
         if run_context.plugin_capabilities_changed:
             run_context.plugin_install_tools = None
             run_context.plugin_capabilities_changed = False
-        mcp_version, mcp_instructions = self.mcp_catalog(self.base_tool_registry)
+        mcp_version, mcp_instructions = await self.mcp_catalog(self.base_tool_registry)
         self.tool_registry = self.base_tool_registry.fork()
         from backend.tools.plugin_install import bind_plugin_install_tools
         await bind_plugin_install_tools(self.tool_registry, self.tool_context)

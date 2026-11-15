@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import pytest
 
+from backend.feature_flags import FeatureFlags
 from backend.mcp.client import MCPCallResult, MCPToolDef
 from backend.mcp.manager import MCPServerConfig
 from backend.mcp.registry import MCPToolProxy, MCPToolRegistry
@@ -74,24 +75,26 @@ async def test_tool_policy_publication_preserves_transport_and_live_call_and_can
 
 
 @pytest.mark.asyncio
-async def test_policy_update_waits_for_catalog_publication_without_republishing_old_raw_tools(tmp_path):
+async def test_policy_update_filters_published_raw_tools_while_notification_capture_is_pending(tmp_path):
     peer = MCPPeer("refresh", [MCPToolDef("old", "old", {"type": "object"})])
     manager = manager_fixture(tmp_path)
+    manager._feature_flags = FeatureFlags({"mcp_tool_list_changed": True})
     manager._create_client = lambda config, **kwargs: peer
     config = MCPServerConfig("server", command="python")
     await manager.start_server(config)
     peer.tools = [MCPToolDef("new", "new", {"type": "object"})]
     peer.list_entered.clear()
     peer.list_release = asyncio.Event()
-    manager._schedule_tool_refresh("server", peer)
+    manager._handle_tool_list_changed("server", peer)
+    capture = asyncio.create_task(manager.capture_tool_catalogs())
     await peer.list_entered.wait()
     manager.load_config = lambda: [replace(config, enabled_tools=["new"])]
-    update = asyncio.create_task(manager.reload_config())
-    await asyncio.sleep(0)
-    assert not update.done()
+    await manager.reload_config()
+    assert not capture.done()
+    assert [tool.name for tool in manager._servers["server"].raw_tools] == ["old"]
     assert manager.get_all_tools() == {}
     peer.list_release.set()
-    await update
+    await capture
     assert peer.closed == 0
     assert [tool.name for tool in manager.get_all_tools()["server"]] == ["new"]
     assert [tool.name for tool in manager._servers["server"].raw_tools] == ["new"]

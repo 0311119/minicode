@@ -36,7 +36,7 @@ from backend.mcp.value_utils import has_nonempty_value as _has_nonempty_config_v
 from backend.mcp.value_utils import resolve_env_placeholders as _resolve_env_placeholders
 from backend.plugins.layout import plugin_manifest_path
 from backend.feature_flags import FeatureFlags, feature_enabled
-from backend.mcp.connections import TOOL_CATALOG_CACHE
+from backend.mcp.connections import MCPToolCatalog, TOOL_CATALOG_CACHE
 from backend.workspace.state import get_explicit_active_workspace_root
 
 logger = logging.getLogger(__name__)
@@ -504,14 +504,6 @@ class MCPServerState:
 
 
 
-def _has_tool_catalog_error(state: MCPServerState) -> bool:
-    return (
-        state.status == ServerStatus.ERROR
-        and "tool_catalog" in state.operation_failures
-        and not state.operation_failures.keys() & {"connect", "reconnect", "cleanup"}
-    )
-
-
 @dataclass
 class _OAuthLoginAttempt:
     state: MCPServerState
@@ -549,7 +541,7 @@ class MCPServerManager:
         self._optional_startup_grace_ms = optional_startup_grace_ms
         self._feature_flags = feature_flags if feature_flags is not None else FeatureFlags(flags={
             name: feature_enabled(name) for name in ("mcp_roots", "mcp_elicitation",
-                "mcp_streamable_http_transport", "mcp_websocket_transport")})
+                "mcp_streamable_http_transport", "mcp_websocket_transport", "mcp_tool_list_changed")})
         self._requires_read_only_tools = requires_read_only_tools
         self._catalog_keys: dict[str, Any] = {}
         self._catalog_contexts: dict[str, Any] = {}
@@ -570,6 +562,8 @@ class MCPServerManager:
         self._reconnect_tasks: dict[str, asyncio.Task[Any]] = {}
         self._tool_refresh_tasks: dict[str, asyncio.Task[Any]] = {}
         self._pending_tool_refreshes: dict[str, MCPClient] = {}
+        self._standalone_tool_catalogs: dict[str, MCPToolCatalog] = {}
+        self._published_tool_catalogs: dict[str, tuple[MCPToolCatalog, int]] = {}
         self._cleanup_reaper_tasks: dict[str, asyncio.Task[Any]] = {}
         self._connection_locks: dict[str, asyncio.Lock] = {}
         self._oauth_operation_locks: dict[str, asyncio.Lock] = {}
@@ -597,7 +591,52 @@ class MCPServerManager:
 
     @property
     def registry_version(self) -> int:
+        self._sync_published_tool_catalogs()
         return self._registry_version
+
+    @staticmethod
+    def _is_companion(config: MCPServerConfig) -> bool:
+        from backend.mcp.node_repl import SOURCE_PREFIX as NODE_SOURCE
+        from backend.mcp.cua_repl import SOURCE_PREFIX as CUA_SOURCE
+
+        return config.source.startswith((NODE_SOURCE, CUA_SOURCE))
+
+    def _tool_list_notifications_enabled(self, config: MCPServerConfig) -> bool:
+        return self._is_companion(config) or (
+            config.name != "codex_apps" and self._feature_flags.enabled("mcp_tool_list_changed"))
+
+    def _tool_catalog(self, name: str) -> MCPToolCatalog | None:
+        view = self._connection_view(name)
+        return view.connection.tool_catalog if view is not None else self._standalone_tool_catalogs.get(name)
+
+    def _sync_published_tool_catalogs(self) -> None:
+        for name, state in self._servers.items():
+            catalog = self._tool_catalog(name)
+            if (catalog is None or catalog.current_result is None or state.client is not catalog.client
+                    or state.status != ServerStatus.CONNECTED):
+                continue
+            publication = (catalog, catalog.revision)
+            if self._published_tool_catalogs.get(name) == publication:
+                continue
+            state.raw_tools = list(catalog.current_result.tools)
+            state.tools = _filter_mcp_tools(state.config, state.raw_tools)
+            self._published_tool_catalogs[name] = publication
+            self._registry_version += 1
+
+    async def capture_tool_catalogs(self) -> None:
+        """Consume notifications before this model step captures its registry."""
+        async def refresh(name, state, catalog):
+            try:
+                await catalog.refresh_after_notifications(_mcp_connection_timeout_seconds(state.config))
+            except Exception:
+                logger.warning("MCP server '%s' tool catalog refresh failed; retaining the previous catalog",
+                    name, exc_info=True)
+            self._sync_published_tool_catalogs()
+
+        await asyncio.gather(*(refresh(name, state, self._tool_catalog(name))
+            for name, state in self._servers.items()
+            if self.get_client(name) is not None and self._tool_list_notifications_enabled(state.config)))
+        self._sync_published_tool_catalogs()
 
     def _client_capability_identity(self, config: MCPServerConfig):
         from backend.mcp.node_repl import SOURCE_PREFIX
@@ -647,10 +686,12 @@ class MCPServerManager:
         async def on_tools_changed(name):
             view = self._shared_connection_views.get(name)
             if view is not None:
-                self._schedule_tool_refresh(name, view.client)
+                self._handle_tool_list_changed(name, view.client)
 
         return runtime.connection_pool.acquire(name=config.name, identity=key, catalog_identity=catalog_key,
-            capture=capture, on_disconnect=on_disconnect, on_tools_changed=on_tools_changed)
+            capture=capture, on_disconnect=on_disconnect, on_tools_changed=on_tools_changed,
+            refresh_tool_list=self._tool_list_notifications_enabled(config),
+            refresh_timeout=_mcp_connection_timeout_seconds(config))
 
     @property
     def workspace_root(self) -> Path | None:
@@ -1377,6 +1418,13 @@ class MCPServerManager:
                     if self.environment_runtime is not None and not config.source.startswith((NODE_SOURCE, CUA_SOURCE)) else None)
                 state.client = self._create_client(config, interactive_oauth=interactive_oauth, execution_binding=binding)
                 view = self._connection_view(config.name)
+                if view is None:
+                    catalog = self._standalone_tool_catalogs.get(config.name)
+                    if catalog is None or catalog.client is not state.client:
+                        self._standalone_tool_catalogs[config.name] = MCPToolCatalog(state.client)
+                elif config.source.startswith((NODE_SOURCE, CUA_SOURCE)):
+                    view.connection_view.refresh_tool_list = True
+                    view.connection_view.refresh_timeout = _mcp_connection_timeout_seconds(config)
         self._capture_catalog_context(config, view=view)
         return view
 
@@ -1392,6 +1440,11 @@ class MCPServerManager:
             view.connection.attach_catalog(TOOL_CATALOG_CACHE, key, context=context)
         self._catalog_keys[config.name] = key
         self._catalog_contexts[config.name] = context
+        catalog = self._tool_catalog(config.name)
+        if catalog is not None:
+            catalog.cache = context
+            if self._tool_list_notifications_enabled(config):
+                catalog.invalidate_notified_cache()
 
     def _cached_startup(self, config, *, fallback=None):
         context = self._catalog_contexts.get(config.name)
@@ -1731,6 +1784,9 @@ class MCPServerManager:
             closed = await view.aclose()
             self._node_companion_views.pop(name)
             return closed
+        catalog = self._standalone_tool_catalogs.get(name)
+        if catalog is not None and catalog.client is client:
+            await catalog.cancel_refresh()
         return await client.close()
 
     async def stop_server(self, name: str) -> bool:
@@ -2015,6 +2071,7 @@ class MCPServerManager:
             await self._notify_status(name, ServerStatus.OFFLINE)
 
     def get_all_tools(self) -> dict[str, list[MCPToolDef]]:
+        self._sync_published_tool_catalogs()
         result: dict[str, list[MCPToolDef]] = {}
         for name, state in self._servers.items():
             cached = (name in self._lazy_servers and self._cached_startup(state.config,
@@ -2246,6 +2303,7 @@ class MCPServerManager:
                     if context is not None and not client.tool_catalog_cacheable:
                         context.disable()
                     raw_tools = await client.list_tools()
+                    self._standalone_tool_catalogs[name].initialize(raw_tools, client.instructions)
                     if context is not None:
                         context.publish(ticket, raw_tools, client.instructions)
             if self._shutting_down:
@@ -2272,6 +2330,8 @@ class MCPServerManager:
                 else stored_auth_status
             )
             state.status = ServerStatus.CONNECTED
+            catalog = self._tool_catalog(name)
+            self._published_tool_catalogs[name] = (catalog, catalog.revision)
             self._lazy_servers.discard(name)
             self._dormant_servers.discard(name)
             state.retry_count = 0
@@ -2473,10 +2533,7 @@ class MCPServerManager:
                 await self._handle_client_disconnect(config.name, client)
 
             async def on_tools_changed(_: str) -> None:
-                context = self._catalog_contexts.get(config.name)
-                if context is not None:
-                    context.invalidate()
-                self._schedule_tool_refresh(config.name, client)
+                self._handle_tool_list_changed(config.name, client)
 
         from backend.mcp.node_repl import SOURCE_PREFIX
         from backend.mcp.cua_repl import SOURCE_PREFIX as CUA_SOURCE
@@ -2525,16 +2582,21 @@ class MCPServerManager:
             oauth_credential_name=config.oauth_credential_name(),
             feature_flags=self._feature_flags, requires_read_only_tools=self._requires_read_only_tools,
         )
+        if connection_events is None:
+            self._standalone_tool_catalogs[config.name] = MCPToolCatalog(client)
         return client
 
-    def _schedule_tool_refresh(self, name: str, client: MCPClient) -> None:
+    def _handle_tool_list_changed(self, name: str, client: MCPClient) -> None:
         state = self._servers.get(name)
         if state is None or state.client is not client:
             return
-        # A notification ends the old schema's authority immediately. Publish
-        # the replacement only after the server has returned its complete list.
-        state.tools = []
-        self._registry_version += 1
+        if self._connection_view(name) is None:
+            self._standalone_tool_catalogs[name].notify_tools_changed(
+                invalidate_cache=self._tool_list_notifications_enabled(state.config))
+        # Companion runtimes keep their dynamic tool discovery. Ordinary MCP
+        # catalogs are consumed by the next model binding, under its view gate.
+        if not self._is_companion(state.config) or state.status != ServerStatus.CONNECTED:
+            return
         self._pending_tool_refreshes[name] = client
         active = self._tool_refresh_tasks.get(name)
         if active is not None and not active.done():
@@ -2547,52 +2609,22 @@ class MCPServerManager:
 
     async def _refresh_server_tools(self, name: str) -> None:
         current_task = asyncio.current_task()
-        lock = self._connection_locks.get(name)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._connection_locks[name] = lock
         try:
-            async with lock:
-                while name in self._pending_tool_refreshes:
-                    client = self._pending_tool_refreshes.pop(name)
-                    state = self._servers.get(name)
-                    if (
-                        state is None
-                        or state.client is not client
-                        or not client.connected
-                        or not (
-                            state.status == ServerStatus.CONNECTED
-                            or _has_tool_catalog_error(state)
-                        )
-                    ):
-                        continue
-                    try:
-                        view = self._shared_connection_views.get(name) or self._node_companion_views.get(name)
-                        if view is not None:
-                            tools = list((await view.connection.refresh_catalog()).tools)
-                        else:
-                            context = self._catalog_contexts.get(name)
-                            ticket = context.begin_fetch() if context is not None else None
-                            tools = await client.list_tools()
-                            if context is not None:
-                                context.publish(ticket, tools, client.instructions)
-                    except Exception as exc:
-                        if state.client is client and client.connected:
-                            state.status = ServerStatus.ERROR
-                            state.tools = []
-                            state.last_exception = exc
-                            state.last_error = f"MCP tool catalog refresh failed: {type(exc).__name__}: {exc}"
-                            _record_operation_failure(state, "tool_catalog", exc, retryable=True)
-                            await self._notify_status(name, ServerStatus.ERROR)
-                        continue
-                    if state.client is not client or not client.connected:
-                        continue
-                    state.status = ServerStatus.CONNECTED
-                    state.raw_tools = tools
-                    state.tools = _filter_mcp_tools(state.config, state.raw_tools)
-                    state.last_error = ""
-                    state.last_exception = None
-                    state.operation_failures.pop("tool_catalog", None)
+            while name in self._pending_tool_refreshes:
+                client = self._pending_tool_refreshes.pop(name)
+                state = self._servers.get(name)
+                if state is None or state.client is not client or not client.connected or state.status != ServerStatus.CONNECTED:
+                    continue
+                catalog = self._tool_catalog(name)
+                revision = catalog.revision
+                try:
+                    await catalog.refresh_after_notifications(_mcp_connection_timeout_seconds(state.config))
+                except Exception:
+                    logger.warning("MCP server '%s' tool catalog refresh failed; retaining the previous catalog",
+                        name, exc_info=True)
+                    continue
+                if state.client is client and client.connected and catalog.revision != revision:
+                    self._sync_published_tool_catalogs()
                     await self._notify_status(name, ServerStatus.CONNECTED)
         finally:
             if self._tool_refresh_tasks.get(name) is current_task:
@@ -2602,10 +2634,13 @@ class MCPServerManager:
     async def _cancel_tool_refresh_task(self, name: str) -> None:
         self._pending_tool_refreshes.pop(name, None)
         task = self._tool_refresh_tasks.pop(name, None)
-        if task is None or task is asyncio.current_task():
-            return
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if self._connection_view(name) is None:
+            catalog = self._standalone_tool_catalogs.get(name)
+            if catalog is not None:
+                await catalog.cancel_refresh()
 
     async def _handle_client_disconnect(
         self,
@@ -2613,9 +2648,7 @@ class MCPServerManager:
         disconnected_client: MCPClient | None = None,
     ) -> None:
         state = self._servers.get(name)
-        if state is None or not (
-            state.status == ServerStatus.CONNECTED or _has_tool_catalog_error(state)
-        ):
+        if state is None or state.status != ServerStatus.CONNECTED:
             return
         if disconnected_client is not None and state.client is not disconnected_client:
             # A previous SDK lifecycle may finish after an explicit restart.

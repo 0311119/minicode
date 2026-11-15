@@ -8,7 +8,8 @@ import pytest
 from mcp import types
 from mcp.shared.exceptions import McpError
 
-from backend.mcp.client import MCPClient, MCPServerCapabilities
+from backend.feature_flags import FeatureFlags
+from backend.mcp.client import MCPClient, MCPServerCapabilities, MCPToolDef
 from backend.mcp.manager import (
     MCPServerConfig,
     MCPServerManager,
@@ -17,17 +18,28 @@ from backend.mcp.manager import (
 )
 
 
-def _runtime(root: Path) -> tuple[MCPServerManager, MCPServerState, MCPClient]:
-    manager = MCPServerManager(root / ".mcp.json", workspace_root=None)
+def _runtime(root: Path, *, enabled: bool = True) -> tuple[MCPServerManager, MCPServerState, MCPClient]:
+    manager = MCPServerManager(root / ".mcp.json", workspace_root=None,
+        feature_flags=FeatureFlags({"mcp_tool_list_changed": enabled}))
     config = MCPServerConfig(
         name="fixture", transport="http", url="https://unused.invalid/mcp"
     )
     client = manager._create_client(config)
     client._connected = True
-    client._server_capabilities = MCPServerCapabilities(tools=True)
+    client._server_capabilities = MCPServerCapabilities(tools=True, resources=True)
     state = MCPServerState(config=config, client=client, status=ServerStatus.CONNECTED)
     manager._servers[config.name] = state
+    _initialize(manager, state, client, ["published_tool"])
     return manager, state, client
+
+
+def _initialize(manager, state, client, names):
+    tools = [MCPToolDef(name, name, {"type": "object"}, annotations={"readOnlyHint": True}) for name in names]
+    client.publish_tools(tools)
+    catalog = manager._standalone_tool_catalogs[state.config.name]
+    catalog.initialize(tools, client.instructions)
+    state.client, state.raw_tools, state.tools = client, tools, list(tools)
+    manager._published_tool_catalogs[state.config.name] = (catalog, catalog.revision)
 
 
 def _catalog(names: list[str]) -> dict:
@@ -69,7 +81,8 @@ def test_refresh_retains_notifications_received_during_request(
 
         monkeypatch.setattr(client, "_request", request)
         await _notify(client)
-        refresh = manager._tool_refresh_tasks["fixture"]
+        assert manager._tool_refresh_tasks == {}
+        refresh = asyncio.create_task(manager.capture_tool_catalogs())
         await started.wait()
         names[:] = ["fresh_tool"]
         for notification_index in range(5):
@@ -89,8 +102,8 @@ def test_refresh_retains_notifications_received_during_request(
     asyncio.run(scenario())
 
 
-def test_catalog_error_recovers_on_later_notification_without_losing_other_diagnostics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_catalog_error_retains_published_tools_and_recovers_after_shared_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
     async def scenario() -> None:
         manager, state, client = _runtime(tmp_path)
@@ -100,6 +113,10 @@ def test_catalog_error_recovers_on_later_notification_without_losing_other_diagn
         requests: list[str] = []
 
         async def request(method, params=None):
+            if method == "resources/list":
+                return {"resources": []}
+            if method == "resources/templates/list":
+                return {"resourceTemplates": []}
             requests.append(method)
             if len(requests) == 1:
                 raise failure
@@ -107,21 +124,30 @@ def test_catalog_error_recovers_on_later_notification_without_losing_other_diagn
 
         monkeypatch.setattr(client, "_request", request)
         await _notify(client)
-        await manager._tool_refresh_tasks["fixture"]
+        await manager.capture_tool_catalogs()
 
         assert requests == ["tools/list"]
-        assert state.status == ServerStatus.ERROR
-        assert state.tools == []
+        assert state.status == ServerStatus.CONNECTED
+        assert [tool.name for tool in state.tools] == ["published_tool"]
         assert state.client is client
         assert client.connected
-        assert state.last_exception is failure
-        assert state.operation_failures["tool_catalog"]["message"] == str(failure)
-        assert "temporary catalog error" in state.to_status_dict()["error"]
-        assert manager.get_all_tools() == {}
+        assert state.last_exception is None
+        assert "temporary catalog error" in caplog.text
+        assert state.operation_failures == {"resource_restore": restore_failure}
+        assert manager.get_client("fixture") is client
+        assert [tool.name for tool in manager.get_all_tools()["fixture"]] == ["published_tool"]
+        assert await client.list_all_resource_items() == []
+        assert await client.list_all_resource_items(templates=True) == []
         assert manager._tool_refresh_tasks == {}
 
+        catalog = manager._standalone_tool_catalogs["fixture"]
+        assert catalog.last_error is failure
+        assert 4.9 <= catalog.retry_after - asyncio.get_running_loop().time() <= 5.0
         await _notify(client)
-        await manager._tool_refresh_tasks["fixture"]
+        await manager.capture_tool_catalogs()
+        assert requests == ["tools/list"]
+        await asyncio.sleep(5.01)
+        await manager.capture_tool_catalogs()
 
         assert requests == ["tools/list", "tools/list"]
         assert state.status == ServerStatus.CONNECTED
@@ -129,7 +155,7 @@ def test_catalog_error_recovers_on_later_notification_without_losing_other_diagn
         assert state.last_exception is None
         assert state.operation_failures == {"resource_restore": restore_failure}
         assert [tool.name for tool in manager.get_all_tools()["fixture"]] == ["fresh_tool"]
-        assert manager._registry_version == 4
+        assert catalog.last_error is None and catalog.revision == 1
 
     asyncio.run(scenario())
 
@@ -151,7 +177,7 @@ def test_catalog_notifications_do_not_recover_lifecycle_failures(
 
         monkeypatch.setattr(client, "_request", request)
         await _notify(client)
-        await manager._tool_refresh_tasks["fixture"]
+        await manager.capture_tool_catalogs()
         await manager._handle_client_disconnect("fixture", client)
 
         assert state.status == ServerStatus.ERROR
@@ -170,9 +196,6 @@ def test_refresh_discards_stale_results_and_services_new_client_notifications(
         manager, state, stale = _runtime(tmp_path)
         started = asyncio.Event()
         release = asyncio.Event()
-        fresh = manager._create_client(state.config)
-        fresh._connected = True
-        fresh._server_capabilities = MCPServerCapabilities(tools=True)
         requests: list[str] = []
 
         async def stale_request(method, params=None):
@@ -188,12 +211,16 @@ def test_refresh_discards_stale_results_and_services_new_client_notifications(
             return _catalog(["fresh_tool"])
 
         monkeypatch.setattr(stale, "_request", stale_request)
-        monkeypatch.setattr(fresh, "_request", fresh_request)
         await _notify(stale)
-        refresh = manager._tool_refresh_tasks["fixture"]
+        refresh = asyncio.create_task(manager.capture_tool_catalogs())
         await started.wait()
-        state.client = fresh
+        fresh = manager._create_client(state.config)
+        fresh._connected = True
+        fresh._server_capabilities = MCPServerCapabilities(tools=True)
+        _initialize(manager, state, fresh, ["fresh_initial"])
+        monkeypatch.setattr(fresh, "_request", fresh_request)
         await _notify(fresh)
+        await manager.capture_tool_catalogs()
         await _notify(stale)
         release.set()
         await refresh
@@ -225,9 +252,12 @@ def test_stop_cancels_inflight_and_queued_catalog_refreshes(
 
         monkeypatch.setattr(client, "_request", request)
         await _notify(client)
+        refresh = asyncio.create_task(manager.capture_tool_catalogs())
         await started.wait()
         await _notify(client)
         assert await manager.stop_server("fixture")
+        result = await asyncio.gather(refresh, return_exceptions=True)
+        assert isinstance(result[0], asyncio.CancelledError)
 
         assert cancelled.is_set()
         assert state.status == ServerStatus.OFFLINE
@@ -257,7 +287,8 @@ def test_disconnect_after_catalog_error_keeps_transport_lifecycle_behavior(
         monkeypatch.setattr(client, "_request", request)
         monkeypatch.setattr(manager, "_try_automatic_remote_reconnect", reconnect)
         await _notify(client)
-        await manager._tool_refresh_tasks["fixture"]
+        await manager.capture_tool_catalogs()
+        assert state.status == ServerStatus.CONNECTED
         client._connected = False
         await client._notify_disconnect()
         if transport == "http":
@@ -272,5 +303,25 @@ def test_disconnect_after_catalog_error_keeps_transport_lifecycle_behavior(
         assert state.tools == []
         assert await manager.stop_server("fixture")
         assert state.client is None
+
+    asyncio.run(scenario())
+
+
+def test_disabled_notification_feature_retains_the_current_catalog_without_listing(tmp_path, monkeypatch):
+    async def scenario():
+        manager, state, client = _runtime(tmp_path, enabled=False)
+        version = manager.registry_version
+
+        async def request(method, params=None):
+            pytest.fail("disabled ordinary notification refresh must not issue a request")
+
+        monkeypatch.setattr(client, "_request", request)
+        await _notify(client)
+        await manager.capture_tool_catalogs()
+        assert manager.registry_version == version
+        assert [tool.name for tool in manager.get_all_tools()["fixture"]] == ["published_tool"]
+        assert client._read_only_tools == {"published_tool"}
+        assert state.status == ServerStatus.CONNECTED
+        assert manager._tool_refresh_tasks == {}
 
     asyncio.run(scenario())

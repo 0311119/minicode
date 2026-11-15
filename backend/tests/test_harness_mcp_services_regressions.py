@@ -18,6 +18,7 @@ from backend.agent.tool_schema_derivation import derive_turn_tool_schema_state
 from backend.agent.prompting import build_tool_runtime_guidance
 from backend.agent.message import AgentEvent
 from backend.config import AppConfig, LLMSettings
+from backend.feature_flags import FeatureFlags
 from backend.commands import catalog, slash_commands
 from backend.commands.registry import CommandRegistry
 from backend.mcp.client import MCPCallResult, MCPClient, MCPToolDef
@@ -59,11 +60,16 @@ class MCPPeer:
         self.connected = False
         return True
 
-    async def list_tools(self):
+    async def list_tools(self, *, publish=True):
         self.list_entered.set()
         if self.list_release is not None:
             await self.list_release.wait()
+        if publish:
+            self.publish_tools(self.tools)
         return self.tools
+
+    def publish_tools(self, tools):
+        self._read_only_tools = {tool.name for tool in tools if bool(tool.annotations.get("readOnlyHint", False))}
 
     async def subscribe_resource(self, uri):
         self.subscriptions.append(uri)
@@ -112,18 +118,27 @@ async def test_prepared_mcp_call_cannot_move_endpoint_and_subscriptions_do_not_c
 
 
 @pytest.mark.asyncio
-async def test_mcp_catalog_notification_invalidates_before_list_completes(tmp_path):
+async def test_mcp_catalog_notification_retains_published_schema_until_sampling_capture(tmp_path):
     manager = manager_fixture(tmp_path)
+    manager._feature_flags = FeatureFlags({"mcp_tool_list_changed": True})
     peer = MCPPeer("same")
     manager._create_client = lambda config, **kwargs: peer
     await manager.start_server(MCPServerConfig("server", command="python"))
     prepared = MCPToolProxy("server", peer.tools[0], peer, manager=manager)
     peer.list_entered.clear()
     peer.list_release = asyncio.Event()
-    manager._schedule_tool_refresh("server", peer)
+    peer.tools = [MCPToolDef("fresh", "fresh", {"type": "object"})]
+    manager._handle_tool_list_changed("server", peer)
+    capture = asyncio.create_task(manager.capture_tool_catalogs())
     await peer.list_entered.wait()
+    assert not (await prepared.execute({})).is_error
+    assert peer.calls == [("act", {})]
+    assert [tool.name for tool in manager.get_all_tools()["server"]] == ["act"]
+    peer.list_release.set()
+    await capture
+    assert [tool.name for tool in manager.get_all_tools()["server"]] == ["fresh"]
     assert (await prepared.execute({})).is_error
-    assert not peer.calls
+    assert peer.calls == [("act", {})]
     await manager.stop_all()
 
 

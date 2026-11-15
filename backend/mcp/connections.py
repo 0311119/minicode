@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from copy import deepcopy
 from dataclasses import dataclass
 import time
@@ -11,12 +12,107 @@ from typing import Any, Awaitable, Callable
 
 from backend.async_cleanup import _consume_task_result
 
+logger = logging.getLogger(__name__)
+NOTIFICATION_REFRESH_COOLDOWN = 5.0
+
 
 @dataclass(frozen=True)
 class MCPStartupResult:
     client: Any
     tools: tuple
     instructions: str
+
+
+class MCPToolCatalog:
+    """The exact client's published catalog and ordinary notification refresh."""
+
+    def __init__(self, client=None) -> None:
+        self.client = client
+        self.current_result: MCPStartupResult | None = None
+        self.cache = None
+        self.revision = 0
+        self.notification_revision = 0
+        self.listed_notification_revision = 0
+        self._invalidated_notification_revision = 0
+        self._refresh_lock = asyncio.Lock()
+        self._refresh_waiters: set[asyncio.Task] = set()
+        self.retry_after: float | None = None
+        self.last_error: BaseException | None = None
+
+    def initialize(self, tools, instructions: str) -> None:
+        self.current_result = MCPStartupResult(self.client, tuple(tools), instructions)
+
+    def notifications_current(self) -> bool:
+        return self.notification_revision == self.listed_notification_revision
+
+    def invalidate_notified_cache(self) -> None:
+        if self.cache is not None and self._invalidated_notification_revision != self.notification_revision:
+            self.cache.invalidate()
+            self._invalidated_notification_revision = self.notification_revision
+
+    def notify_tools_changed(self, *, invalidate_cache: bool) -> None:
+        self.notification_revision += 1
+        if invalidate_cache:
+            self.invalidate_notified_cache()
+
+    async def refresh_after_notifications(self, timeout: float) -> MCPStartupResult:
+        if self.notifications_current():
+            return self.current_result
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        waiter = asyncio.current_task()
+        self._refresh_waiters.add(waiter)
+        attempted = False
+        try:
+            async with asyncio.timeout_at(deadline):
+                async with self._refresh_lock:
+                    if self.notifications_current() or self.retry_after is not None and loop.time() < self.retry_after:
+                        return self.current_result
+                    attempted = True
+                    # Cancellation during fetching keeps this shared bound too.
+                    self.retry_after = deadline + NOTIFICATION_REFRESH_COOLDOWN
+                    self.invalidate_notified_cache()
+                    for _ in range(2):
+                        revision = self.notification_revision
+                        ticket = self.cache.begin_fetch() if self.cache is not None else None
+                        listing_error = None
+                        try:
+                            tools = await self.client.list_tools(publish=False)
+                        except Exception as exc:
+                            listing_error = exc
+                        if revision != self.notification_revision:
+                            continue
+                        if listing_error is not None:
+                            raise listing_error
+                        # No await separates execution authority from its directory.
+                        self.client.publish_tools(tools)
+                        self.current_result = MCPStartupResult(self.client, tuple(tools), self.client.instructions)
+                        self.revision += 1
+                        self.listed_notification_revision = revision
+                        if self.cache is not None:
+                            self.cache.publish(ticket, tools, self.current_result.instructions)
+                        self.retry_after = None
+                        self.last_error = None
+                        return self.current_result
+                    raise ConnectionError("MCP tool list changed during catalog refresh")
+        except asyncio.CancelledError as exc:
+            if attempted:
+                self.last_error = exc
+            raise
+        except Exception as exc:
+            if attempted:
+                self.retry_after = loop.time() + NOTIFICATION_REFRESH_COOLDOWN
+                self.last_error = exc
+            raise
+        finally:
+            self._refresh_waiters.remove(waiter)
+
+    async def cancel_refresh(self) -> None:
+        tasks = tuple(task for task in self._refresh_waiters if task is not asyncio.current_task())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class MCPConnection:
@@ -36,18 +132,25 @@ class MCPConnection:
         self._startup_slot: asyncio.Semaphore | None = None
         self._close_task: asyncio.Task[None] | None = None
         self.catalog_identity = None
-        self.catalog_cache = None
-        self.current_result: MCPStartupResult | None = None
-        self.catalog_error: BaseException | None = None
+        self.tool_catalog = MCPToolCatalog()
         self.startup_error: BaseException | None = None
-        self._catalog_refresh: asyncio.Task[MCPStartupResult] | None = None
-        self._catalog_dirty = False
-        self._catalog_change_revision = 0
         self._client_closed = False
 
-    def acquire(self, *, on_disconnect, on_tools_changed, on_release=None) -> MCPConnectionView:
-        view = MCPConnectionView(self, on_disconnect, on_tools_changed, on_release)
+    @property
+    def current_result(self) -> MCPStartupResult | None:
+        return self.tool_catalog.current_result
+
+    @property
+    def catalog_cache(self):
+        return self.tool_catalog.cache
+
+    def acquire(self, *, on_disconnect, on_tools_changed, on_release=None,
+            refresh_tool_list=True, refresh_timeout=30.0) -> MCPConnectionView:
+        view = MCPConnectionView(self, on_disconnect, on_tools_changed, on_release,
+            refresh_tool_list=refresh_tool_list, refresh_timeout=refresh_timeout)
         self.views.add(view)
+        if refresh_tool_list:
+            self.tool_catalog.invalidate_notified_cache()
         return view
 
     def start(self, *, startup_slot: asyncio.Semaphore | None = None) -> asyncio.Task[MCPStartupResult]:
@@ -74,12 +177,13 @@ class MCPConnection:
         ticket = self.catalog_cache.begin_fetch() if self.catalog_cache is not None else None
         factory, self.factory = self.factory, None
         self.client = await factory(self)
+        self.tool_catalog.client = self.client
         await self.client.connect()
         if self.catalog_cache is not None and not self.client.tool_catalog_cacheable:
             self.catalog_cache.disable()
         tools = await self.client.list_tools()
-        result = MCPStartupResult(self.client, tuple(tools), self.client.instructions)
-        self.current_result = result
+        self.tool_catalog.initialize(tools, self.client.instructions)
+        result = self.current_result
         if self.catalog_cache is not None:
             self.catalog_cache.publish(ticket, result.tools, result.instructions)
         return result
@@ -87,43 +191,17 @@ class MCPConnection:
     def attach_catalog(self, cache, identity, *, context=None) -> None:
         if self.catalog_cache is not None:
             return
-        self.catalog_cache = context if context is not None else cache.context(identity)
+        self.tool_catalog.cache = context if context is not None else cache.context(identity)
         self.catalog_identity = identity
 
     async def ready(self) -> MCPStartupResult:
         result = await asyncio.shield(self.start())
-        while self._catalog_dirty:
-            result = await self.refresh_catalog()
-        if self._catalog_refresh is not None and not self._catalog_refresh.done():
-            result = await asyncio.shield(self._catalog_refresh)
-        if self.catalog_error is not None:
-            raise self.catalog_error
         if not result.client.connected:
             raise ConnectionError("The captured MCP connection is no longer connected")
         return self.current_result or result
 
-    async def refresh_catalog(self) -> MCPStartupResult:
-        if not self._catalog_dirty and self.catalog_error is None:
-            return self.current_result
-        if self._catalog_refresh is None or self._catalog_refresh.done():
-            self._catalog_refresh = asyncio.create_task(self._refresh_catalog(), name="mcp-connection-tool-list")
-            self._catalog_refresh.add_done_callback(_consume_task_result)
-        return await asyncio.shield(self._catalog_refresh)
-
-    async def _refresh_catalog(self) -> MCPStartupResult:
-        ticket = self.catalog_cache.begin_fetch() if self.catalog_cache is not None else None
-        revision = self._catalog_change_revision
-        try:
-            tools = await self.client.list_tools()
-            result = MCPStartupResult(self.client, tuple(tools), self.client.instructions)
-            self.current_result, self.catalog_error = result, None
-            self._catalog_dirty = revision != self._catalog_change_revision
-            if self.catalog_cache is not None:
-                self.catalog_cache.publish(ticket, tools, result.instructions)
-            return result
-        except BaseException as exc:
-            self.catalog_error = exc
-            raise
+    async def refresh_catalog(self, timeout: float) -> MCPStartupResult:
+        return await self.tool_catalog.refresh_after_notifications(timeout)
 
     def startup_deadline(self, grace_ms: int, default_deadline: float) -> float:
         if self._startup_deadline is None or self._startup_deadline[0] != grace_ms:
@@ -136,17 +214,16 @@ class MCPConnection:
                 await view.on_disconnect(server_name)
 
     async def notify_tools_changed(self, server_name: str) -> None:
-        self._catalog_dirty = True
-        self._catalog_change_revision += 1
-        if self.catalog_cache is not None:
-            self.catalog_cache.invalidate()
+        self.tool_catalog.notify_tools_changed(invalidate_cache=any(
+            view.refresh_tool_list for view in self.views if not view.released))
         for view in tuple(self.views):
             if not view.released:
                 await view.on_tools_changed(server_name)
 
     async def _close(self) -> None:
         self.retired = True
-        tasks = [task for task in (self.task, self._catalog_refresh) if task is not None and not task.done()]
+        await self.tool_catalog.cancel_refresh()
+        tasks = [task for task in (self.task,) if task is not None and not task.done()]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -180,13 +257,21 @@ class MCPConnectionView:
     on_tools_changed: Callable[[str], Awaitable[None]]
     on_release: Callable[[MCPConnection], Awaitable[None]] | None = None
     released: bool = False
+    refresh_tool_list: bool = True
+    refresh_timeout: float = 30.0
 
     @property
     def client(self):
         return self.connection.client
 
     async def wait_for_startup(self) -> MCPStartupResult:
-        return await self.connection.ready()
+        result = await self.connection.ready()
+        if self.refresh_tool_list:
+            try:
+                result = await self.connection.refresh_catalog(self.refresh_timeout)
+            except Exception:
+                logger.warning("MCP tool catalog refresh failed; retaining the previous catalog", exc_info=True)
+        return result
 
     async def aclose(self) -> bool:
         if not self.released:
@@ -302,7 +387,8 @@ class MCPConnectionPool:
         self.closed = False
 
     def acquire(self, *, name: str, identity: Any, catalog_identity: Any,
-            capture, on_disconnect, on_tools_changed) -> MCPConnectionView:
+            capture, on_disconnect, on_tools_changed, refresh_tool_list=False,
+            refresh_timeout=30.0) -> MCPConnectionView:
         if self.closed:
             raise RuntimeError("The receiving thread's MCP connection owner is closed")
         previous = self.active.get(name)
@@ -314,7 +400,7 @@ class MCPConnectionPool:
             self.connections[identity] = connection
         self.active[name] = connection
         view = connection.acquire(on_disconnect=on_disconnect, on_tools_changed=on_tools_changed,
-            on_release=self._release)
+            on_release=self._release, refresh_tool_list=refresh_tool_list, refresh_timeout=refresh_timeout)
         if previous is not None and previous is not connection:
             self._retire(previous)
         return view

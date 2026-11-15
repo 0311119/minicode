@@ -1014,7 +1014,7 @@ class MCPClient:
             cursor = next_cursor
         raise ConnectionError(f"MCP server '{self.server_name}' exceeded pagination limit")
 
-    async def list_tools(self) -> list[MCPToolDef]:
+    async def list_tools(self, *, publish: bool = True) -> list[MCPToolDef]:
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.tools:
@@ -1060,12 +1060,16 @@ class MCPClient:
                     ),
                 )
             )
+        if publish:
+            self.publish_tools(tools)
+        if self._requires_read_only_tools:
+            tools = [tool for tool in tools if bool(tool.annotations.get("readOnlyHint", False))]
+        return tools
+
+    def publish_tools(self, tools: list[MCPToolDef]) -> None:
         self._read_only_tools = {
             tool.name for tool in tools if bool(tool.annotations.get("readOnlyHint", False))
         }
-        if self._requires_read_only_tools:
-            tools = [tool for tool in tools if tool.name in self._read_only_tools]
-        return tools
 
     def pending_requests(self) -> tuple[asyncio.Task, ...]:
         """Model-turn borrowers; interactive Apps have their own thread owner."""

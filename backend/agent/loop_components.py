@@ -180,8 +180,11 @@ def build_agent_loop_components(
     )
     tool_context.metadata[ACTIVE_TOOLSET_POLICY_METADATA_KEY] = active_toolset_policy
     bootstrap.run_context.toolset_policy = active_toolset_policy
-    mcp_manager = bootstrap.run_context.mcp_manager
-    def mcp_catalog(registry):
+    async def mcp_catalog(registry):
+        mcp_manager = (registry.mcp_tool_registry._mcp_manager if registry.mcp_tool_registry is not None
+            else bootstrap.run_context.mcp_manager)
+        if mcp_manager is not None:
+            await mcp_manager.capture_tool_catalogs()
         if registry.mcp_tool_registry is not None:
             registry.mcp_tool_registry.sync()
         return (

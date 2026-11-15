@@ -51,6 +51,7 @@ DEFAULT_FEATURE_FLAGS: dict[str, bool] = {
     "mcp_elicitation": True,
     "mcp_websocket_transport": True,
     "mcp_streamable_http_transport": True,
+    "mcp_tool_list_changed": False,
     "global_search": True,
     "agent_editor": True,
     "agent_trace_export_v1": False,

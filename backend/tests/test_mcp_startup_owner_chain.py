@@ -65,12 +65,18 @@ class GatePeer:
             raise self.fail
         self.connected = True
 
-    async def list_tools(self):
+    async def list_tools(self, *, publish=True):
         self.lists += 1
         self.listed.set()
         if self.list_release is not None:
             await self.list_release.wait()
-        return deepcopy(self.tools)
+        tools = deepcopy(self.tools)
+        if publish:
+            self.publish_tools(tools)
+        return tools
+
+    def publish_tools(self, tools):
+        self._read_only_tools = {tool.name for tool in tools if bool(tool.annotations.get("readOnlyHint", False))}
 
     async def close(self):
         self.closes += 1
@@ -355,12 +361,12 @@ async def test_connection_shutdown_cancels_and_drains_shared_catalog_refresh():
     peer.listed.clear()
     peer.list_release = asyncio.Event()
     await connection.notify_tools_changed("refresh")
-    refresh = asyncio.create_task(connection.refresh_catalog())
+    refresh = asyncio.create_task(connection.refresh_catalog(1.0))
     await peer.listed.wait()
     await connection.aclose()
     result = await asyncio.gather(refresh, return_exceptions=True)
     assert isinstance(result[0], asyncio.CancelledError)
-    assert connection._catalog_refresh.done() and peer.closes == 1
+    assert not connection.tool_catalog._refresh_waiters and peer.closes == 1
 
 
 def test_catalog_ttl_generation_revision_opt_out_and_lru_context_ownership(monkeypatch):

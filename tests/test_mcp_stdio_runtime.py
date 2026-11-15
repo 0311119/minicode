@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from backend.mcp.client import MCPClient
+from backend.feature_flags import FeatureFlags
 from backend.mcp.manager import MCPServerConfig, MCPServerManager, ServerStatus
 from backend.services.mcp_service import list_mcp_inventory
 
@@ -184,21 +185,19 @@ for line in sys.stdin:
 
 
 def test_stdio_catalog_notifications_survive_startup_refresh_and_catalog_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
     async def run() -> None:
-        notices = [asyncio.Event(), asyncio.Event()]
+        notices = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
         notifications: list[str] = []
         statuses: list[ServerStatus] = []
-        fresh = asyncio.Event()
 
         async def on_status(name, status):
             statuses.append(status)
-            if [tool.name for tool in manager._servers[name].tools] == ["fresh_tool"]:
-                fresh.set()
 
         manager = MCPServerManager(
-            tmp_path / ".mcp.json", workspace_root=None, on_status_change=on_status
+            tmp_path / ".mcp.json", workspace_root=None, on_status_change=on_status,
+            feature_flags=FeatureFlags({"mcp_tool_list_changed": True}),
         )
         create_client = manager._create_client
 
@@ -224,27 +223,41 @@ def test_stdio_catalog_notifications_survive_startup_refresh_and_catalog_error(
         )
         startup = asyncio.create_task(manager.start_server(config))
         client = None
+        capture = None
         try:
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(15):
                 await notices[0].wait()
                 state = manager._servers[config.name]
                 client = state.client
                 assert state.status == ServerStatus.STARTING
-                state.operation_failures["reconnect"] = {"message": "previous attempt failed"}
                 await client._session.send_ping()
                 await startup
+                assert [tool.name for tool in state.tools] == ["startup_stale"]
+                assert len(notifications) == 1 and manager._tool_refresh_tasks == {}
+                restore_failure = {"operation": "resource_restore", "message": "resource unavailable"}
+                state.operation_failures["resource_restore"] = restore_failure
+                capture = asyncio.create_task(manager.capture_tool_catalogs())
                 await notices[1].wait()
                 assert state.status == ServerStatus.CONNECTED
-                refresh = manager._tool_refresh_tasks[config.name]
+                assert [tool.name for tool in state.tools] == ["startup_stale"]
                 await client._session.send_ping()
-                await fresh.wait()
-                await refresh
+                await capture
+                await notices[2].wait()
+                catalog = manager._standalone_tool_catalogs[config.name]
+                assert catalog.last_error is not None
+                assert [tool.name for tool in state.tools] == ["startup_stale"]
+                assert state.status == ServerStatus.CONNECTED and client.connected
+                assert state.operation_failures == {"resource_restore": restore_failure}
+                await manager.capture_tool_catalogs()
+                assert [tool.name for tool in state.tools] == ["startup_stale"]
+                await asyncio.sleep(5.01)
+                await manager.capture_tool_catalogs()
 
             assert notifications == [config.name] * 3
-            assert ServerStatus.ERROR in statuses
+            assert ServerStatus.ERROR not in statuses
             assert state.status == ServerStatus.CONNECTED
             assert state.last_error == ""
-            assert state.operation_failures == {}
+            assert state.operation_failures == {"resource_restore": restore_failure}
             assert state.client is client
             assert client.connected
             assert [(tool.name, tool.description) for tool in state.tools] == [
@@ -252,7 +265,12 @@ def test_stdio_catalog_notifications_survive_startup_refresh_and_catalog_error(
             ]
             assert manager._tool_refresh_tasks == {}
             assert manager._pending_tool_refreshes == {}
+            assert catalog.last_error is None and catalog.notifications_current()
+            assert "tool catalog refresh failed; retaining the previous catalog" in caplog.text
         finally:
+            if capture is not None and not capture.done():
+                capture.cancel()
+                await asyncio.gather(capture, return_exceptions=True)
             if not startup.done():
                 startup.cancel()
             await asyncio.gather(startup, return_exceptions=True)

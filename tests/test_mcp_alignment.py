@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import pytest
 from mcp import types
 
+from backend.feature_flags import FeatureFlags
 from backend.mcp.client import MCPClient, MCPToolDef, MCPTransport
+from backend.mcp.connections import MCPToolCatalog
 from backend.mcp.manager import (
     MCP_DEFAULT_STARTUP_TIMEOUT_SECONDS,
     MCP_DEFAULT_TOOL_TIMEOUT_SECONDS,
@@ -313,20 +315,36 @@ class _RefreshClient:
         if not block:
             self.release.set()
         self.closed = False
+        self.instructions = ""
 
-    async def list_tools(self) -> list[MCPToolDef]:
+    async def list_tools(self, *, publish=True) -> list[MCPToolDef]:
         self.started.set()
         await self.release.wait()
+        if publish:
+            self.publish_tools(self.tools)
         return self.tools
 
-    async def close(self) -> None:
+    def publish_tools(self, tools):
+        self._read_only_tools = {tool.name for tool in tools if bool(tool.annotations.get("readOnlyHint", False))}
+
+    async def close(self) -> bool:
         self.closed = True
         self.connected = False
+        return True
 
 
-def test_tool_refresh_reapplies_filters_and_fences_stale_client() -> None:
+def _bind_refresh_client(manager, state, client):
+    catalog = MCPToolCatalog(client)
+    catalog.initialize(state.raw_tools, client.instructions)
+    client.publish_tools(state.raw_tools)
+    manager._standalone_tool_catalogs[state.config.name] = catalog
+    state.client = client
+
+
+def test_tool_refresh_reapplies_filters_and_fences_stale_client(tmp_path) -> None:
     async def scenario() -> None:
-        manager = MCPServerManager()
+        manager = MCPServerManager(tmp_path / "mcp.json", workspace_root=None,
+            feature_flags=FeatureFlags({"mcp_tool_list_changed": True}))
         config = MCPServerConfig(
             name="remote",
             transport="http",
@@ -340,30 +358,34 @@ def test_tool_refresh_reapplies_filters_and_fences_stale_client() -> None:
         ])
         state = MCPServerState(config=config, client=fresh, status=ServerStatus.CONNECTED)
         manager._servers["remote"] = state
+        _bind_refresh_client(manager, state, fresh)
 
-        manager._schedule_tool_refresh("remote", fresh)
-        await manager._tool_refresh_tasks["remote"]
+        manager._handle_tool_list_changed("remote", fresh)
+        assert manager._tool_refresh_tasks == {}
+        await manager.capture_tool_catalogs()
         assert [tool.name for tool in state.tools] == ["read"]
 
         stale = _RefreshClient([MCPToolDef(name="stale", description="")], block=True)
-        state.client = stale
-        manager._schedule_tool_refresh("remote", stale)
-        task = manager._tool_refresh_tasks["remote"]
+        _bind_refresh_client(manager, state, stale)
+        manager._handle_tool_list_changed("remote", stale)
+        task = asyncio.create_task(manager.capture_tool_catalogs())
         await stale.started.wait()
-        state.client = fresh
+        _bind_refresh_client(manager, state, fresh)
         stale.release.set()
         await task
-        assert state.tools == []
-        manager._schedule_tool_refresh("remote", fresh)
-        await manager._tool_refresh_tasks["remote"]
         assert [tool.name for tool in state.tools] == ["read"]
+        manager._handle_tool_list_changed("remote", fresh)
+        await manager.capture_tool_catalogs()
+        assert [tool.name for tool in state.tools] == ["read"]
+        assert await manager.stop_server("remote")
 
     asyncio.run(scenario())
 
 
-def test_stopping_server_cancels_pending_tool_refresh() -> None:
+def test_stopping_server_cancels_pending_tool_refresh(tmp_path) -> None:
     async def scenario() -> None:
-        manager = MCPServerManager()
+        manager = MCPServerManager(tmp_path / "mcp.json", workspace_root=None,
+            feature_flags=FeatureFlags({"mcp_tool_list_changed": True}))
         config = MCPServerConfig(
             name="remote",
             transport="http",
@@ -375,11 +397,15 @@ def test_stopping_server_cancels_pending_tool_refresh() -> None:
             client=client,
             status=ServerStatus.CONNECTED,
         )
-        manager._schedule_tool_refresh("remote", client)
+        _bind_refresh_client(manager, manager._servers["remote"], client)
+        manager._handle_tool_list_changed("remote", client)
+        capture = asyncio.create_task(manager.capture_tool_catalogs())
         await client.started.wait()
 
-        await manager.stop_server("remote")
+        assert await manager.stop_server("remote")
+        result = await asyncio.gather(capture, return_exceptions=True)
 
+        assert isinstance(result[0], asyncio.CancelledError)
         assert "remote" not in manager._tool_refresh_tasks
         assert client.closed is True
         assert manager._servers["remote"].tools == []
