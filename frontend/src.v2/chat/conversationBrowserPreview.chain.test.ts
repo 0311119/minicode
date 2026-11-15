@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 import { createElement } from "react";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { openConversationBrowserFilePreview } from "./openAttachmentPreview";
@@ -12,6 +12,8 @@ vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../d
 vi.mock("../shell/tabs/ConversationFilesTree", () => ({ ConversationFilesTree: () => null }));
 vi.mock("../lib/monaco-colorize", () => ({ guessLanguageFromPath: () => "plaintext", useColorizedLines: () => null }));
 vi.mock("../protocol/ws-outbox", () => ({ sendClientCommand: vi.fn(() => true) }));
+const viewerSource = () => document.querySelector(".mc-file-viewer-render-scope")!.shadowRoot!.querySelector<HTMLElement>(".mc-file-viewer-code")!;
+const sourceText = (text: string) => waitFor(() => within(viewerSource()).getByText(text));
 const target = { conversationId: "owner", executionCwd: "C:/base/date/task", path: "date/task/outputs/原始.txt", name: "原始.txt" };
 const preview = { file_name: target.name, path: target.path, media_type: "text/plain", kind: "document", size_bytes: 18,
   summary: "", parse_error: "", content: "原始文本\r\n", content_chars: 6, truncated: false, has_native: false };
@@ -45,7 +47,7 @@ it("reads a browser-owned file through its mounted FileViewer without promoting 
   const tab = useAppStore.getState().workspaceFileTabs[0];
   expect(tab).toMatchObject({ path: target.path, title: target.name, owner: { scopeId: "conversation:owner", conversationId: "owner", executionCwd: target.executionCwd, browserRoot: "C:/base" } });
   render(createElement(FileViewerPanel, { tabId: tab.id }));
-  expect(await screen.findByText("原始文本")).toBeTruthy();
+  expect(await sourceText("原始文本")).toBeTruthy();
   const url = new URL(String(previewRequests()[0][0]));
   expect(Object.fromEntries(url.searchParams)).toMatchObject({ session_id: "browser-session", conversation_id: "owner", execution_cwd: target.executionCwd, path: target.path });
   expect(useAppStore.getState()).toMatchObject({ workingDirectory: target.executionCwd, draft: "Keep original draft", previewArtifact: null, attachments: [{ id: "original" }] });
@@ -98,10 +100,10 @@ it("aborts a retired FileViewer read and keeps its late bytes out of the newly s
   let currentId!: string;
   act(() => { currentId = useAppStore.getState().openWorkspaceFileTab({ scopeId: "conversation:next", conversationId: "next", executionCwd: "C:/base/date/next", browserRoot: "C:/base" }, "date/next/current.txt"); });
   view.rerender(createElement(FileViewerPanel, { tabId: currentId }));
-  expect(await screen.findByText("Current task file")).toBeTruthy();
+  expect(await sourceText("Current task file")).toBeTruthy();
   await act(async () => { finish(jsonResponse(preview)); });
   expect(signal.aborted).toBe(true);
-  expect(screen.queryByText("原始文本")).toBeNull();
+  expect(within(viewerSource()).queryByText("原始文本")).toBeNull();
   expect(useAppStore.getState()).toMatchObject({ conversationId: "next", workingDirectory: "C:/base/date/next", draft: "New task draft", rightStackTab: `file:${currentId}` });
   expect(useAppStore.getState().editorTabs[0].content).toBe("unsaved editor text");
 });

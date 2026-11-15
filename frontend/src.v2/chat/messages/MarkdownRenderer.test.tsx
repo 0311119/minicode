@@ -580,8 +580,8 @@ describe("MarkdownRenderer", () => {
         const tab = useAppStore.getState().workspaceFileTabs[0];
         expect(tab).toMatchObject({ path: "calculator.py", owner: { scopeId: "conversation:side-owner", conversationId: "side-owner", executionCwd: "C:/side-project", browserRoot: "C:/side-project" } });
         expect(fetchMock).not.toHaveBeenCalled();
-        render(<FileViewerPanel tabId={tab.id} />);
-        expect(await screen.findByText("return a + b")).toBeTruthy();
+        const viewer = render(<FileViewerPanel tabId={tab.id} />);
+        await waitFor(() => expect(viewer.container.querySelector(".mc-file-viewer-render-scope")!.shadowRoot!.querySelector("code")!.textContent).toBe("return a + b"));
         const request = fetchMock.mock.calls.find(call => new URL(String(call[0])).pathname.endsWith("browser-preview"))!;
         const url = new URL(String(request[0]));
         expect(Object.fromEntries(url.searchParams)).toMatchObject({ session_id: "session-markdown", conversation_id: "side-owner", execution_cwd: "C:/side-project", path: "calculator.py" });

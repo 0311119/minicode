@@ -1,0 +1,20 @@
+:host { display:block; }
+*, ::before, ::after { box-sizing:border-box; margin:0; padding:0; }
+::selection { background:color-mix(in oklch, var(--brand-ember) 30%, transparent); }
+.mc-file-viewer-code { min-width:100%; width:max-content; padding:8px 0; font-family:var(--font-mono); font-size:var(--code-font-size); line-height:var(--editor-line-height); tab-size:4; }
+.mc-file-viewer-line { display:flex; min-width:100%; white-space:pre; min-height:var(--editor-line-height); }
+.mc-file-viewer-line[data-search-hit=true] { outline:1px solid var(--accent-primary); outline-offset:-1px; background:color-mix(in srgb, var(--accent-primary) 12%, transparent); }
+.mc-file-viewer-number { position:relative; display:inline-block; width:4em; min-width:4em; padding-right:.75em; text-align:right; color:var(--text-muted); user-select:none; }
+.mc-file-viewer-change { position:absolute; left:0; width:4px; }
+.mc-file-viewer-change[data-file-change-placement=line] { top:0; bottom:0; }
+.mc-file-viewer-change[data-file-change-kind=addition] { background:var(--diff-added-foreground); }
+.mc-file-viewer-change[data-file-change-kind=modification] { background:light-dark(#923b0f,#ff8549); }
+.mc-file-viewer-change[data-file-change-run-start] { border-start-start-radius:999px; border-start-end-radius:999px; }
+.mc-file-viewer-change[data-file-change-run-end] { border-end-start-radius:999px; border-end-end-radius:999px; }
+.mc-file-viewer-change[data-file-change-kind=deletion] { width:0; height:0; border-style:solid; border-width:5px 0 5px 6px; border-color:transparent transparent transparent var(--diff-removed-foreground); }
+.mc-file-viewer-change[data-file-change-placement=before] { top:-5px; }
+.mc-file-viewer-change[data-file-change-placement=after] { bottom:-5px; }
+.mc-file-viewer-line code { font:inherit; color:inherit; padding-right:20px; }
+.mc-file-viewer-line mark { background:color-mix(in srgb, #e6bb37 38%, transparent); color:inherit; }
+:host([data-word-wrap]) .mc-file-viewer-code { width:100%; }
+:host([data-word-wrap]) .mc-file-viewer-line code { flex:1; min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; }

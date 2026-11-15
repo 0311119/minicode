@@ -22,6 +22,7 @@ import { pushToast } from "../overlays/ToastContainer";
 import { MarkdownRenderer } from "../chat/messages/MarkdownRenderer";
 import { ConversationFilesTree } from "../shell/tabs/ConversationFilesTree";
 import { fileViewerRows, type FileViewerRow } from "./file-viewer-rows";
+import { FileViewerRenderScope } from "./FileViewerRenderScope";
 import { PanelVisibilityContext, usePanelVisible } from "../shell/panelVisibility";
 import "./FileViewerPanel.css";
 
@@ -56,10 +57,14 @@ function fileViewerSourceChanges(rows: FileViewerRow[]) {
   return changes;
 }
 
-const FileViewerCode = memo(function FileViewerCode({ rows, syntax, query, selectedRow, changes }: {
-  rows: FileViewerRow[]; syntax: string[] | null; query: string; selectedRow: number;
+const FileViewerCode = memo(function FileViewerCode({ rows, syntax, query, selectedRow, revealRow, changes }: {
+  rows: FileViewerRow[]; syntax: string[] | null; query: string; selectedRow: number; revealRow: number;
   changes: ReadonlyMap<number, FileViewerChange[]>;
 }) {
+  const codeRoot = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (revealRow >= 0) codeRoot.current!.querySelector(`[data-file-row="${revealRow}"]`)!.scrollIntoView({ block: "center" });
+  }, [revealRow, rows, query]);
   const normalizedQuery = query.toLocaleLowerCase();
   const highlight = (text: string) => {
     const normalizedText = text.toLocaleLowerCase();
@@ -67,7 +72,7 @@ const FileViewerCode = memo(function FileViewerCode({ rows, syntax, query, selec
     while (index >= 0) { values.push(text.slice(from, index), <mark key={index}>{text.slice(index, index + query.length)}</mark>); from = index + query.length; index = normalizedText.indexOf(normalizedQuery, from); }
     values.push(text.slice(from)); return values;
   };
-  return <div className="mc-file-viewer-code">{rows.map((row, index) => {
+  return <div ref={codeRoot} className="mc-file-viewer-code">{rows.map((row, index) => {
     const number = row.newLine!;
     return <div key={index} data-file-row={index} className="mc-file-viewer-line" data-search-hit={selectedRow === index}>
       <span className="mc-file-viewer-number">{changes.get(number)?.map((change, changeIndex) => <span key={changeIndex}
@@ -131,7 +136,6 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const [mediaLoading, setMediaLoading] = useState(false);
   const [renderMarkdown, setRenderMarkdown] = useState(Boolean(tab.isPreview));
   const findInput = useRef<HTMLInputElement>(null);
-  const codeRoot = useRef<HTMLDivElement>(null);
   const withinExecutionRoot = workspacePathWithin(absolutePath, tab.owner.executionCwd);
   const branches = withinExecutionRoot && branchState?.key === gitOwnerKey ? branchState.value : undefined;
   const isGitRepo = Boolean(branches?.is_git_repo);
@@ -206,17 +210,18 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const sourceChanges = useMemo(() => !patch || !isGitRepo || comparisonError || comparisonLoading ? NO_FILE_CHANGES
     : fileViewerSourceChanges(fileViewerRows(preview?.content ?? "", patch, true)), [preview?.content, patch, comparisonError, comparisonLoading, isGitRepo]);
   const showSource = preview !== null && !nativeMedia && preview.kind !== "binary" && !previewingMarkdown;
-  const syntax = useColorizedLines(active && showSource ? rows : NO_COLORIZED_FILE_ROWS, guessLanguageFromPath(tab.path));
-  const retainedSyntax = useRef<{ rows: FileViewerRow[]; value: string[] | null }>();
-  if (active && showSource) retainedSyntax.current = { rows, value: syntax };
+  const language = guessLanguageFromPath(tab.path);
+  const monacoTokens = useAppStore(state => language !== "plaintext" && !state.appearanceThemes[state.resolvedTheme]);
+  const syntax = useColorizedLines(active && showSource ? rows : NO_COLORIZED_FILE_ROWS, language);
+  const retainedSyntax = useRef<{ rows: FileViewerRow[]; value: string[] | null; monacoTokens: boolean }>();
+  if (active && showSource) retainedSyntax.current = { rows, value: syntax, monacoTokens };
   const sourceSyntax = active ? syntax : retainedSyntax.current?.rows === rows ? retainedSyntax.current.value : null;
+  const sourceMonacoTokens = active ? monacoTokens : retainedSyntax.current?.rows === rows ? retainedSyntax.current.monacoTokens : false;
   const normalizedQuery = query.toLocaleLowerCase();
   const hits = useMemo(() => normalizedQuery ? rows.flatMap((row, index) => row.text.toLocaleLowerCase().includes(normalizedQuery) ? [index] : []) : [], [rows, normalizedQuery]);
   useEffect(() => { setHit(0); }, [query]);
-  useEffect(() => {
-    const row = hits.length ? hits[hit % hits.length] : tab.line ? rows.findIndex(value => value.newLine === tab.line) : -1;
-    if (row >= 0) codeRoot.current?.querySelector(`[data-file-row="${row}"]`)?.scrollIntoView({ block: "center" });
-  }, [hit, hits, tab.line, rows]);
+  const revealRow = useMemo(() => !active ? -1 : hits.length ? hits[hit % hits.length]
+    : tab.line ? rows.findIndex(value => value.newLine === tab.line) : -1, [active, hit, hits, tab.line, rows]);
   useEffect(() => { if (find) findInput.current?.focus(); }, [find]);
 
   const visibleTargets = desktop() && !runtime()?.remoteHost ? (openTargets?.fileOpenTargets ?? []).filter(target => !target.hidden && target.id !== "minicode") : [];
@@ -279,7 +284,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
       if (event.key === "Escape") { event.stopPropagation(); setFind(false); setQuery(""); }
       if (event.key === "Enter" && hits.length) { event.preventDefault(); setHit(value => (value + (event.shiftKey ? -1 : 1) + hits.length) % hits.length); }
     }} /><span>{hits.length ? `${hit % hits.length + 1}/${hits.length}` : "0/0"}</span><button type="button" aria-label={t("上一个匹配项")} disabled={!hits.length} onClick={() => setHit(value => (value - 1 + hits.length) % hits.length)}><ChevronUp size={14} /></button><button type="button" aria-label={t("下一个匹配项")} disabled={!hits.length} onClick={() => setHit(value => (value + 1) % hits.length)}><ChevronDown size={14} /></button><button type="button" aria-label={t("关闭搜索")} onClick={() => { setFind(false); setQuery(""); }}><X size={14} /></button></div>}
-    <div className="mc-file-viewer-body"><div className="mc-file-viewer-content" ref={codeRoot} aria-busy={comparisonLoading || loading} onMouseDownCapture={event => {
+    <div className="mc-file-viewer-body"><div className="mc-file-viewer-content" aria-busy={comparisonLoading || loading} onMouseDownCapture={event => {
       if (event.button === 0) event.currentTarget.closest<HTMLElement>(".mc-file-viewer")!.focus({ preventScroll: true });
     }}>
       {loading && !preview || mediaLoading || nativeMedia && !previewCurrent && !error ? <div className="mc-file-viewer-message" role="status"><LoaderCircle size={18} className="animate-spin" aria-label={t("正在加载文件…")} /></div> : error ? <div className="mc-file-viewer-message" role="alert">{error}</div> : <>
@@ -293,7 +298,8 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
           : mediaUrl && media.startsWith("video/") ? <video className="mc-file-viewer-media" controls src={mediaUrl} />
           : preview?.kind === "binary" ? <div className="mc-file-viewer-message">{t("不支持应用内预览。此文件是二进制文件，无法提取可显示文本。")}</div>
           : previewingMarkdown ? <div className="md-prose mc-file-viewer-markdown"><MarkdownRenderer content={preview?.content ?? ""} workspaceRoot={tab.owner.browserRoot} documentDirectory={absolutePath.replace(/[\\/][^\\/]*$/, "")} conversationId={tab.owner.conversationId ?? undefined} fileOwner={tab.owner} /></div>
-          : <FileViewerCode rows={rows} syntax={sourceSyntax} query={query} selectedRow={hits.length ? hits[hit % hits.length] : -1} changes={sourceChanges} />}
+          : <FileViewerRenderScope wordWrap={wordWrap} monacoTokens={sourceMonacoTokens}><FileViewerCode rows={rows} syntax={sourceSyntax} query={query}
+            selectedRow={hits.length ? hits[hit % hits.length] : -1} revealRow={revealRow} changes={sourceChanges} /></FileViewerRenderScope>}
       </>}
     </div>{treeVisible && <aside className="mc-file-viewer-tree"><ConversationFilesTree key={`${treeOwner.executionCwd}:${treeRoot}`} owner={treeOwner} browserRoot={treeRoot} rootSelected={treeRootSelected} activeFilePath={absolutePath} connected={active && connected} version={treeVersion} onRootChange={changeTreeRoot}
       comparison={treeOwner === tab.owner && workspaceRootsEqual(treeRoot, tab.owner.executionCwd) ? branches : undefined}

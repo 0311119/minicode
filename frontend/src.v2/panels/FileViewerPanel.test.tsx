@@ -1,10 +1,15 @@
 /* @vitest-environment jsdom */
+import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => {
   Object.defineProperty(window, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
   return { preview: vi.fn(), branches: vi.fn(), diff: vi.fn(), original: vi.fn(), external: vi.fn(), save: vi.fn(), copy: vi.fn(),
-    colorize: vi.fn((_lines: unknown[]): string[] | null => null), createUrl: vi.fn((_blob: Blob) => ""), revokeUrl: vi.fn((_url: string) => {}) };
+    colorize: vi.fn((_lines: unknown[], _language: string): string[] | null => null), guessLanguage: vi.fn((_path: string) => "plaintext"),
+    createUrl: vi.fn((_blob: Blob) => ""), revokeUrl: vi.fn((_url: string) => {}),
+    monacoGate: null as Promise<void> | null, monacoImport: vi.fn(), themeServiceGet: vi.fn(),
+    registerTheme: vi.fn((container: HTMLElement) => { const style = document.createElement("style"); style.className = "monaco-colors";
+      style.textContent = ".mtk1 { color:#123456; }"; container.append(style); return { dispose: vi.fn() }; }) };
 });
 vi.mock("../protocol/ws-outbox", () => ({ sendClientCommand: vi.fn() }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: "file-viewer-session" }) }));
@@ -15,13 +20,20 @@ vi.mock("../hooks/useDesktopPreferenceTargets", () => ({ useDesktopPreferenceTar
   { id: "cursor", label: "Cursor", kind: "editor" }, { id: "fileManager", label: "Files", kind: "fileManager" }], terminalShellTargets: [] } }) }));
 vi.mock("../desktop/runtime", async importOriginal => ({ ...await importOriginal<typeof import("../desktop/runtime")>(), desktop: () => ({ openPreferredPath: mocks.external }), runtime: () => ({}) }));
 vi.mock("../shell/tabs/ConversationFilesTree", () => ({ ConversationFilesTree: () => <div role="tree" aria-label="captured file tree" /> }));
-vi.mock("../lib/monaco-colorize", () => ({ guessLanguageFromPath: () => "plaintext", useColorizedLines: mocks.colorize }));
+vi.mock("../lib/monaco-colorize", () => ({ guessLanguageFromPath: mocks.guessLanguage, useColorizedLines: mocks.colorize }));
 vi.mock("../lib/save-blob", () => ({ saveBlobFile: mocks.save }));
 vi.mock("../lib/clipboard", () => ({ copyText: mocks.copy }));
+vi.mock("./monacoRuntime", async () => { mocks.monacoImport(); await mocks.monacoGate; return {}; });
+vi.mock("monaco-editor/editor/standalone/browser/standaloneServices.js", () => ({ StandaloneServices: {
+  get: () => { mocks.themeServiceGet(); return { registerEditorContainer: mocks.registerTheme }; },
+} }));
+vi.mock("monaco-editor/editor/standalone/common/standaloneTheme.js", () => ({ IStandaloneThemeService: Symbol("token-theme-service") }));
 import { useAppStore } from "../stores";
 import { FileViewerPanel } from "./FileViewerPanel";
+import { FileViewerRenderScope } from "./FileViewerRenderScope";
 import { workspaceFileAbsolutePath } from "../protocol/file-workspace";
 import { PanelVisibilityContext } from "../shell/panelVisibility";
+import { defaultThemePreferences } from "../lib/appearance-themes";
 
 beforeEach(() => {
   const BrowserURL = URL;
@@ -31,16 +43,20 @@ beforeEach(() => {
   mocks.branches.mockReset().mockResolvedValue({ is_git_repo: false, current_branch: null, default_base_branch: null, branches: [], commits: [] });
   mocks.diff.mockReset().mockResolvedValue({ diff: "" }); mocks.external.mockReset(); mocks.save.mockReset();
   mocks.original.mockReset().mockResolvedValue(new Blob(["original bytes"])); mocks.copy.mockReset();
-  mocks.colorize.mockReset().mockReturnValue(null);
+  mocks.colorize.mockReset().mockReturnValue(null); mocks.guessLanguage.mockReset().mockReturnValue("plaintext");
   mocks.createUrl.mockReset().mockImplementation(() => `blob:file-viewer-${mocks.createUrl.mock.calls.length}`);
   mocks.revokeUrl.mockClear();
+  mocks.monacoGate = null; mocks.monacoImport.mockClear(); mocks.themeServiceGet.mockClear(); mocks.registerTheme.mockClear();
   useAppStore.setState({ workspaceFileTabs: [], isConnected: true, conversationId: null, workingDirectory: "C:/home", previewArtifact: null,
-    fileTreeVersion: 0, fileChanges: [], draft: "unsent", panelSlots: [{ id: "chat", kind: "chat", focused: true }], conversations: [] });
+    fileTreeVersion: 0, fileChanges: [], draft: "unsent", panelSlots: [{ id: "chat", kind: "chat", focused: true }], conversations: [],
+    resolvedTheme: "light", appearanceThemes: { light: null, dark: null } });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 const gitBranches = (base = "main") => ({ is_git_repo: true, current_branch: "feature", default_base_branch: base, branches: [base, "feature"], commits: [] });
 const openFind = (panel: HTMLElement) => fireEvent.keyDown(panel, { key: "f", ctrlKey: true });
+const fileBody = (root: ParentNode = document) => root.querySelector(".mc-file-viewer-render-scope")!.shadowRoot!.querySelector<HTMLElement>(".mc-file-viewer-code")!;
+const findFileText = (text: string, root: ParentNode = document) => waitFor(() => within(fileBody(root)).getByText(text));
 const toggleRichView = (enabled: boolean) => {
   fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
   fireEvent.click(screen.getByRole("menuitem", { name: enabled ? "启用富文本视图" : "禁用富文本视图" }));
@@ -56,10 +72,10 @@ it.each(["active", "ancestor"])("retains highlighted source nodes and a fresh pr
     <FileViewerPanel tabId={id} active={source === "active" ? visible : true} />
   </PanelVisibilityContext.Provider>;
   const view = render(panel(true));
-  await screen.findByText("first");
-  const nodes = [...view.container.querySelectorAll(".mc-file-viewer-line code > span")];
+  await findFileText("first");
+  const nodes = [...fileBody(view.container).querySelectorAll(".mc-file-viewer-line code > span")];
   const expectRetainedNodes = () => {
-    const current = [...view.container.querySelectorAll(".mc-file-viewer-line code > span")];
+    const current = [...fileBody(view.container).querySelectorAll(".mc-file-viewer-line code > span")];
     expect(current).toHaveLength(nodes.length);
     current.forEach((node, index) => expect(node).toBe(nodes[index]));
   };
@@ -84,7 +100,7 @@ it("revalidates the retained preview at the native five-second freshness boundar
   const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
   const view = render(<FileViewerPanel tabId={id} />);
-  await screen.findByText("saved source.ts");
+  await findFileText("saved source.ts");
   view.rerender(<FileViewerPanel tabId={id} active={false} />);
   now = 4_999;
   view.rerender(<FileViewerPanel tabId={id} />);
@@ -94,7 +110,7 @@ it("revalidates the retained preview at the native five-second freshness boundar
   mocks.preview.mockResolvedValue({ path: "source.ts", file_name: "source.ts", content: "fresh disk bytes", media_type: "text/plain", kind: "text", truncated: false });
   now = 5_000;
   view.rerender(<FileViewerPanel tabId={id} />);
-  await screen.findByText("fresh disk bytes");
+  await findFileText("fresh disk bytes");
   expect(mocks.preview).toHaveBeenCalledTimes(2);
 });
 
@@ -102,13 +118,13 @@ it("revalidates after a reconnect while the file is hidden", async () => {
   const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
   const view = render(<FileViewerPanel tabId={id} />);
-  await screen.findByText("saved source.ts");
+  await findFileText("saved source.ts");
   view.rerender(<FileViewerPanel tabId={id} active={false} />);
   act(() => useAppStore.setState({ isConnected: false }));
   act(() => useAppStore.setState({ isConnected: true }));
   mocks.preview.mockResolvedValue({ path: "source.ts", file_name: "source.ts", content: "changed while disconnected", media_type: "text/plain", kind: "text", truncated: false });
   view.rerender(<FileViewerPanel tabId={id} />);
-  await screen.findByText("changed while disconnected");
+  await findFileText("changed while disconnected");
   expect(mocks.preview).toHaveBeenCalledTimes(2);
 });
 
@@ -120,7 +136,7 @@ it.each(["active", "ancestor"])("retires file menus on %s hiding and retains rea
     <FileViewerPanel tabId={id} active={source === "active" ? visible : true} />
   </PanelVisibilityContext.Provider>;
   const view = render(panel(true));
-  await screen.findByText("saved file.ts");
+  await findFileText("saved file.ts");
   await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith(owner, "file.ts", "main", expect.any(AbortSignal)));
   openFind(screen.getByRole("region", { name: "文件查看器：file.ts" }));
   const search = screen.getByRole("textbox", { name: "在文件中搜索" });
@@ -152,12 +168,12 @@ it("closes old file actions when the same tab changes owner and opens actions fo
   const two = { scopeId: "home:D:/two", conversationId: null, executionCwd: "D:/two", browserRoot: "D:/two" };
   const id = useAppStore.getState().openWorkspaceFileTab(one, "first.ts");
   render(<FileViewerPanel tabId={id} />);
-  await screen.findByText("saved first.ts");
+  await findFileText("saved first.ts");
   fireEvent.click(screen.getByRole("button", { name: "打开选项菜单" }));
   expect(screen.getByRole("menuitem", { name: "Cursor" })).toBeTruthy();
   await act(async () => useAppStore.setState(state => ({ workspaceFileTabs: state.workspaceFileTabs.map(tab => tab.id === id
     ? { ...tab, owner: two, path: "second.ts", title: "second.ts" } : tab) })));
-  await screen.findByText("saved second.ts");
+  await findFileText("saved second.ts");
   expect(screen.queryByRole("menu")).toBeNull();
   expect(mocks.external).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "打开选项菜单" }));
@@ -184,7 +200,7 @@ it("refreshes only the exact file in its owning workspace", async () => {
   const owner = { scopeId: "home:/one", conversationId: null, executionCwd: "/one", browserRoot: "/one" };
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "src/App.ts");
   render(<FileViewerPanel tabId={id} />);
-  await screen.findByText("saved src/App.ts");
+  await findFileText("saved src/App.ts");
   for (const [workspaceRoot, path] of [["/two", "src/App.ts"], ["/one", "src/app.ts"], ["/one", "other/src/App.ts"]]) {
     await act(async () => {
       useAppStore.setState({ workingDirectory: workspaceRoot });
@@ -244,8 +260,8 @@ it("keeps a new execution owner out of the previous owner's branch and patch sta
   render(<FileViewerPanel tabId={id} />);
   await waitFor(() => expect(mocks.diff).toHaveBeenCalledTimes(1));
   await act(async () => useAppStore.setState(state => ({ workspaceFileTabs: state.workspaceFileTabs.map(tab => tab.id === id ? { ...tab, owner: two } : tab) })));
-  await screen.findByText("from-two");
-  expect(screen.queryByText("from-one")).toBeNull();
+  await findFileText("from-two");
+  expect(within(fileBody()).queryByText("from-one")).toBeNull();
   expect(screen.queryByRole("button", { name: "文件比较基线" })).toBeNull();
   expect(mocks.diff).toHaveBeenCalledTimes(1);
   await act(async () => completeBranches(gitBranches("develop")));
@@ -287,12 +303,13 @@ it("keeps two file contents independent and exposes flat installed targets with 
   const owner = { scopeId: "home:C:/home", conversationId: null, executionCwd: "C:/home", browserRoot: "C:/home" };
   const a = useAppStore.getState().openWorkspaceFileTab(owner, "a.ts"), b = useAppStore.getState().openWorkspaceFileTab(owner, "b.ts");
   render(<><FileViewerPanel tabId={a} /><FileViewerPanel tabId={b} /></>);
-  await screen.findByText("saved a.ts"); await screen.findByText("saved b.ts");
   const first = screen.getByRole("region", { name: "文件查看器：a.ts" });
+  const second = screen.getByRole("region", { name: "文件查看器：b.ts" });
+  await findFileText("saved a.ts", first); await findFileText("saved b.ts", second);
   openFind(first);
   fireEvent.change(within(first).getByRole("textbox", { name: "在文件中搜索" }), { target: { value: "saved" } });
   expect(within(first).getByText("1/1")).toBeTruthy();
-  expect(screen.getByText("saved b.ts")).toBeTruthy();
+  expect(within(fileBody(second)).getByText("saved b.ts")).toBeTruthy();
   fireEvent.click(within(first).getByRole("button", { name: "打开选项菜单" }));
   expect(screen.getAllByRole("menuitem").map(item => item.textContent?.trim())).toEqual(["Cursor", "打开所在文件夹", "另存为…"]);
   expect(screen.queryByRole("menuitem", { name: "打开方式" })).toBeNull();
@@ -314,7 +331,7 @@ it("rebuilds a restored projectless file reference from canonical owner metadata
   render(<FileViewerPanel tabId={stored.id} />);
   await waitFor(() => expect(mocks.preview).toHaveBeenCalledTimes(1));
   act(() => useAppStore.setState({ conversations: [{ id: "a", title: "A", updatedAt: "", executionCwd: cwd, projectlessBrowserRoot: "C:/tasks" }] }));
-  await screen.findByText("# 对齐验收");
+  await findFileText("# 对齐验收");
   await act(async () => { rejectOld(new Error("File not found: outputs/alignment-check.md")); });
   expect(screen.queryByRole("alert")).toBeNull();
   expect(mocks.preview).toHaveBeenLastCalledWith({ ...owner, browserRoot: "C:/tasks" }, path, expect.any(AbortSignal));
@@ -331,7 +348,7 @@ it("passes the real file owner through rendered Markdown links and resolves rela
     pendingConversationSwitchId: null, workspaceFileTabs: [] });
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "2026-10-25/report/outputs/report.md");
   render(<FileViewerPanel tabId={id} />);
-  await screen.findByText(`[Linked](<${cwd}/outputs/linked.md#L7>)`);
+  await findFileText(`[Linked](<${cwd}/outputs/linked.md#L7>)`);
   toggleRichView(true);
   fireEvent.click(await screen.findByRole("button", { name: "Linked" }));
   const linked = useAppStore.getState().workspaceFileTabs.at(-1)!;
@@ -369,7 +386,7 @@ it("opens a Markdown file reference rendered, while retaining source and file-tr
   await waitFor(() => expect(mocks.external).toHaveBeenCalledWith("C:/project/report.md", undefined,
     { targetId: "cursor", workspaceRoot: "C:/project", persistPreferredTargetPath: "C:/project" }));
   toggleRichView(false);
-  expect(screen.getByText("# Report")).toBeTruthy();
+  expect(await findFileText("# Report")).toBeTruthy();
   toggleRichView(true);
   expect(screen.getByRole("heading", { name: "Report" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "切换文件树" }));
@@ -383,7 +400,7 @@ it("keeps non-Markdown file references in the code viewer", async () => {
     media_type: "text/plain", kind: "text", truncated: false });
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "note.txt", undefined, undefined, { isPreview: true });
   render(<FileViewerPanel tabId={id} />);
-  expect(await screen.findByText("# Not a heading")).toBeTruthy();
+  expect(await findFileText("# Not a heading")).toBeTruthy();
   expect(screen.queryByRole("heading", { name: "Not a heading" })).toBeNull();
 });
 
@@ -394,16 +411,16 @@ it("shows current source with distinct replacement, addition and deletion gutter
   mocks.diff.mockResolvedValue({ diff: "--- a/source.ts\n+++ b/source.ts\n@@ -1,5 +1,6 @@\n head\n-old\n+new-one\n+new-two\n keep\n+added\n last\n-deleted\n" });
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
   const { container } = render(<FileViewerPanel tabId={id} />);
-  await waitFor(() => expect(container.querySelectorAll('[data-file-change-kind="modification"]')).toHaveLength(2));
-  const modifications = Array.from(container.querySelectorAll<HTMLElement>('[data-file-change-kind="modification"]'));
+  await waitFor(() => expect(fileBody(container).querySelectorAll('[data-file-change-kind="modification"]')).toHaveLength(2));
+  const modifications = Array.from(fileBody(container).querySelectorAll<HTMLElement>('[data-file-change-kind="modification"]'));
   expect(modifications.map(marker => marker.parentElement!.textContent)).toEqual(["2", "3"]);
   expect(modifications[0].hasAttribute("data-file-change-run-start")).toBe(true);
   expect(modifications[1].hasAttribute("data-file-change-run-end")).toBe(true);
-  expect(container.querySelector('[data-file-change-kind="addition"]')?.parentElement?.textContent).toBe("5");
-  const deletion = container.querySelector('[data-file-change-kind="deletion"]');
+  expect(fileBody(container).querySelector('[data-file-change-kind="addition"]')?.parentElement?.textContent).toBe("5");
+  const deletion = fileBody(container).querySelector('[data-file-change-kind="deletion"]');
   expect(deletion?.parentElement?.textContent).toBe("6");
   expect(deletion?.getAttribute("data-file-change-placement")).toBe("after");
-  expect(Array.from(container.querySelectorAll(".mc-file-viewer-line code")).map(line => line.textContent)).toEqual(["head", "new-one", "new-two", "keep", "added", "last"]);
+  expect(Array.from(fileBody(container).querySelectorAll(".mc-file-viewer-line code")).map(line => line.textContent)).toEqual(["head", "new-one", "new-two", "keep", "added", "last"]);
   expect(screen.queryByRole("button", { name: "文件比较基线" })).toBeNull();
   expect(screen.queryByRole("button", { name: "切换到拆分差异视图" })).toBeNull();
   expect(useAppStore.getState().draft).toBe("unsent");
@@ -419,18 +436,18 @@ it.each([
   mocks.diff.mockResolvedValue({ diff });
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
   const { container } = render(<FileViewerPanel tabId={id} />);
-  await waitFor(() => expect(container.querySelector('[data-file-change-kind="deletion"]')).toBeTruthy());
-  const deletion = container.querySelector('[data-file-change-kind="deletion"]')!;
+  await waitFor(() => expect(fileBody(container).querySelector('[data-file-change-kind="deletion"]')).toBeTruthy());
+  const deletion = fileBody(container).querySelector('[data-file-change-kind="deletion"]')!;
   expect(deletion.getAttribute("data-file-change-placement")).toBe(placement);
   expect(deletion.parentElement?.textContent).toBe("1");
-  expect(screen.queryByText("deleted")).toBeNull();
+  expect(within(fileBody(container)).queryByText("deleted")).toBeNull();
 });
 
 it("keeps file options separate from installed targets and retains word wrap through searching", async () => {
   const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
   const { container } = render(<FileViewerPanel tabId={id} />);
-  await screen.findByText("saved source.ts");
+  await findFileText("saved source.ts");
   fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
   expect(screen.getAllByRole("menuitem").map(item => item.textContent?.trim())).toEqual(["复制路径", "复制相对路径", "复制文件内容", "启用自动换行"]);
   fireEvent.click(screen.getByRole("menuitem", { name: "复制相对路径" }));
@@ -438,15 +455,172 @@ it("keeps file options separate from installed targets and retains word wrap thr
   fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "启用自动换行" }));
   expect(container.querySelector(".mc-file-viewer")?.hasAttribute("data-word-wrap")).toBe(true);
+  expect(container.querySelector(".mc-file-viewer-render-scope")?.hasAttribute("data-word-wrap")).toBe(true);
   const panel = screen.getByRole("region", { name: "文件查看器：source.ts" });
-  fireEvent.mouseDown(screen.getByText("saved source.ts"));
+  fireEvent.mouseDown(within(fileBody()).getByText("saved source.ts"), { composed: true });
   expect(document.activeElement).toBe(panel);
   openFind(panel);
   fireEvent.change(screen.getByRole("textbox", { name: "在文件中搜索" }), { target: { value: "saved" } });
   expect(screen.getByText("1/1")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "关闭搜索" }));
   expect(container.querySelector(".mc-file-viewer")?.hasAttribute("data-word-wrap")).toBe(true);
+  expect(container.querySelector(".mc-file-viewer-render-scope")?.hasAttribute("data-word-wrap")).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "打开选项菜单" }));
   expect(screen.getAllByRole("menuitem").map(item => item.textContent?.trim())).toEqual(["Cursor", "打开所在文件夹", "另存为…"]);
   expect(useAppStore.getState().draft).toBe("unsent");
+});
+
+it("reveals an initial file location after its real shadow rows mount", async () => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  const source = Array.from({ length: 80 }, (_, index) => `source line ${index + 1}`).join("\n") + "\n";
+  let complete!: (value: Awaited<ReturnType<typeof mocks.preview>>) => void;
+  mocks.preview.mockImplementation(() => new Promise(resolve => { complete = resolve; }));
+  const observations: { row: string | undefined; connected: boolean; inShadow: boolean; block?: ScrollLogicalPosition }[] = [];
+  vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(function (this: HTMLElement, options) {
+    observations.push({ row: this.dataset.fileRow, connected: this.isConnected, inShadow: this.getRootNode() instanceof ShadowRoot,
+      block: typeof options === "object" ? options.block : undefined });
+  });
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts", "source.ts", 60);
+  const view = render(<FileViewerPanel tabId={id} />);
+  expect(observations).toEqual([]);
+  await act(async () => complete({ path: "source.ts", file_name: "source.ts", content: source, media_type: "text/plain", kind: "text", truncated: false }));
+  await findFileText("source line 60", view.container);
+  expect(fileBody(view.container).querySelectorAll(".mc-file-viewer-line")).toHaveLength(80);
+  expect(observations).toEqual([{ row: "59", connected: true, inShadow: true, block: "center" }]);
+});
+
+it.each(["active", "ancestor"])("respects %s file visibility when revealing a retained source location", async visibility => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  const source = Array.from({ length: 80 }, (_, index) => `source line ${index + 1}`).join("\n") + "\n";
+  mocks.preview.mockResolvedValue({ path: "source.ts", file_name: "source.ts", content: source, media_type: "text/plain", kind: "text", truncated: false });
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts", "source.ts", 60);
+  const panel = (visible: boolean) => <PanelVisibilityContext.Provider value={visibility === "ancestor" ? visible : true}>
+    <FileViewerPanel tabId={id} active={visibility === "active" ? visible : true} />
+  </PanelVisibilityContext.Provider>;
+  const view = render(panel(true));
+  await findFileText("source line 60", view.container);
+  const body = fileBody(view.container), scroll = vi.mocked(HTMLElement.prototype.scrollIntoView);
+  expect(scroll.mock.instances.at(-1)?.getAttribute("data-file-row")).toBe("59");
+  scroll.mockClear();
+  view.rerender(panel(false));
+  act(() => { useAppStore.getState().openWorkspaceFileTab(owner, "source.ts", "source.ts", 70); });
+  expect(fileBody(view.container)).toBe(body);
+  expect(scroll).not.toHaveBeenCalled();
+  view.rerender(panel(true));
+  expect(scroll).toHaveBeenCalledTimes(1);
+  expect(scroll.mock.instances[0].getAttribute("data-file-row")).toBe("69");
+});
+
+it.each(["ctrl", "meta"])("searches complete shadow source with the %s file shortcut and reveals each match", async modifier => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  mocks.preview.mockResolvedValue({ path: "source.ts", file_name: "source.ts", content: "first\nneedle one\nlast needle\nfourth\n", media_type: "text/plain", kind: "text", truncated: false });
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
+  const view = render(<FileViewerPanel tabId={id} />);
+  const first = await findFileText("first", view.container);
+  fireEvent.mouseDown(first, { button: 0, composed: true });
+  expect(document.activeElement).toBe(screen.getByRole("region", { name: "文件查看器：source.ts" }));
+  const shortcut = new KeyboardEvent("keydown", { key: "f", ctrlKey: modifier === "ctrl", metaKey: modifier === "meta", bubbles: true, composed: true, cancelable: true });
+  act(() => first.dispatchEvent(shortcut));
+  expect(shortcut.defaultPrevented).toBe(true);
+  const search = screen.getByRole("textbox", { name: "在文件中搜索" });
+  expect(document.activeElement).toBe(search);
+  fireEvent.change(search, { target: { value: "needle" } });
+  expect(screen.getByText("1/2")).toBeTruthy();
+  const body = fileBody(view.container), scroll = vi.mocked(HTMLElement.prototype.scrollIntoView);
+  expect(body.querySelectorAll("mark")).toHaveLength(2);
+  expect(scroll.mock.instances.at(-1)?.getAttribute("data-file-row")).toBe("1");
+  fireEvent.click(screen.getByRole("button", { name: "下一个匹配项" }));
+  expect(screen.getByText("2/2")).toBeTruthy();
+  expect(body.querySelector('[data-search-hit="true"]')?.getAttribute("data-file-row")).toBe("2");
+  expect(scroll.mock.instances.at(-1)?.getAttribute("data-file-row")).toBe("2");
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(screen.queryByRole("textbox", { name: "在文件中搜索" })).toBeNull();
+  expect(body.querySelectorAll("mark")).toHaveLength(0);
+  expect([...body.querySelectorAll("code")].map(code => code.textContent)).toEqual(["first", "needle one", "last needle", "fourth"]);
+});
+
+it("shares ordinary source styles across StrictMode hosts while retaining their documents", () => {
+  const source = <div data-document="first">first document</div>, second = <div data-document="second">second document</div>;
+  const panels = (wrap: boolean) => <StrictMode>
+    <FileViewerRenderScope wordWrap={wrap} monacoTokens={false}>{source}</FileViewerRenderScope>
+    <FileViewerRenderScope wordWrap={false} monacoTokens={false}>{second}</FileViewerRenderScope>
+  </StrictMode>;
+  const view = render(panels(false));
+  const hosts = [...view.container.querySelectorAll<HTMLElement>(".mc-file-viewer-render-scope")], roots = hosts.map(host => host.shadowRoot!);
+  const first = roots[0].querySelector('[data-document="first"]')!;
+  expect(roots.map(root => root.childElementCount)).toEqual([1, 1]);
+  expect(roots.map(root => root.adoptedStyleSheets.length)).toEqual([1, 1]);
+  expect(roots[0].adoptedStyleSheets[0]).toBe(roots[1].adoptedStyleSheets[0]);
+  expect(roots[0].querySelectorAll("[data-document]")).toHaveLength(1);
+  view.rerender(panels(true));
+  expect(hosts[0].hasAttribute("data-word-wrap")).toBe(true);
+  expect(roots[0].querySelector('[data-document="first"]')).toBe(first);
+  expect(mocks.monacoImport).not.toHaveBeenCalled();
+  expect(mocks.registerTheme).not.toHaveBeenCalled();
+  view.unmount();
+  expect(first.isConnected).toBe(false);
+});
+
+it.each(["plaintext", "shiki"])("keeps a %s source out of the Monaco runtime", async kind => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  const selection = { ...defaultThemePreferences("light"), codeThemeId: "github" as const };
+  if (kind === "shiki") {
+    mocks.guessLanguage.mockReturnValue("typescript");
+    useAppStore.setState({ appearanceThemes: { light: selection, dark: null } });
+    mocks.colorize.mockImplementation(rows => rows.length ? ['<span style="color: #123456">saved source.ts</span>'] : null);
+  }
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
+  const view = render(<FileViewerPanel tabId={id} />);
+  await findFileText("saved source.ts", view.container);
+  expect(mocks.monacoImport).not.toHaveBeenCalled();
+  expect(mocks.themeServiceGet).not.toHaveBeenCalled();
+  expect(mocks.registerTheme).not.toHaveBeenCalled();
+  expect(fileBody(view.container).getRootNode()).toBe(view.container.querySelector(".mc-file-viewer-render-scope")!.shadowRoot);
+});
+
+it("does not register a removed source after its asynchronous Monaco import resolves", async () => {
+  let release!: () => void;
+  mocks.monacoGate = new Promise(resolve => { release = resolve; });
+  const view = render(<FileViewerRenderScope wordWrap={false} monacoTokens><div data-document="removed">removed document</div></FileViewerRenderScope>);
+  const root = view.container.querySelector(".mc-file-viewer-render-scope")!.shadowRoot!;
+  await waitFor(() => expect(mocks.monacoImport).toHaveBeenCalledTimes(1));
+  expect(root.querySelectorAll("style.monaco-colors")).toHaveLength(0);
+  view.unmount();
+  await act(async () => release());
+  await waitFor(() => expect(mocks.themeServiceGet).toHaveBeenCalledTimes(1));
+  expect(mocks.registerTheme).not.toHaveBeenCalled();
+  expect(root.querySelectorAll("style.monaco-colors")).toHaveLength(0);
+});
+
+it("retains a hidden Monaco source registration and removes its local styles when the actual token branch changes", async () => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  const legacy = ['<span class="mtk1">saved source.ts</span>'], shiki = ['<span style="color: #234567">saved source.ts</span>'];
+  mocks.guessLanguage.mockReturnValue("typescript");
+  mocks.colorize.mockImplementation(rows => !rows.length ? null : useAppStore.getState().appearanceThemes.light ? shiki : legacy);
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
+  const view = render(<FileViewerPanel tabId={id} />);
+  await findFileText("saved source.ts", view.container);
+  await waitFor(() => expect(mocks.registerTheme).toHaveBeenCalledTimes(1));
+  const host = view.container.querySelector(".mc-file-viewer-render-scope")!, root = host.shadowRoot!, body = fileBody(view.container);
+  const style = root.querySelector("style.monaco-colors")!, firstRegistration = mocks.registerTheme.mock.results[0].value;
+  expect(style.isConnected).toBe(true);
+  view.rerender(<FileViewerPanel tabId={id} active={false} />);
+  act(() => useAppStore.setState({ appearanceThemes: { light: { ...defaultThemePreferences("light"), codeThemeId: "github" }, dark: null } }));
+  expect(fileBody(view.container)).toBe(body);
+  expect(root.querySelector("style.monaco-colors")).toBe(style);
+  expect(firstRegistration.dispose).not.toHaveBeenCalled();
+  view.rerender(<FileViewerPanel tabId={id} />);
+  expect(fileBody(view.container)).toBe(body);
+  expect(root.querySelectorAll("style.monaco-colors")).toHaveLength(0);
+  expect(style.isConnected).toBe(false);
+  expect(firstRegistration.dispose).toHaveBeenCalledTimes(1);
+  act(() => useAppStore.setState({ appearanceThemes: { light: null, dark: null } }));
+  expect(mocks.registerTheme).toHaveBeenCalledTimes(2);
+  expect(mocks.monacoImport).not.toHaveBeenCalled();
+  expect(root.querySelectorAll("style.monaco-colors")).toHaveLength(1);
+  expect(fileBody(view.container)).toBe(body);
+  const lastStyle = root.querySelector("style.monaco-colors")!, lastRegistration = mocks.registerTheme.mock.results[1].value;
+  view.unmount();
+  expect(lastRegistration.dispose).toHaveBeenCalledTimes(1);
+  expect(lastStyle.isConnected).toBe(false);
 });
