@@ -17,6 +17,28 @@ function fixture() {
   return { directory, file };
 }
 
+test("Dock and font smoothing preserve committed defaults, restart values and rejected writes", (t) => {
+  const { directory, file } = fixture();
+  t.after(() => fs.rmSync(directory, { recursive: true }));
+  assert.equal(preferences.getPreferences().dockIconPreference, "app-default");
+  assert.equal(preferences.getPreferences().useFontSmoothing, true);
+  preferences.setPreferences({ dockIconPreference: "minicode-system", useFontSmoothing: false, showBottomPanel: false });
+  preferences.init(file);
+  assert.equal(preferences.getPreferences().dockIconPreference, "minicode-system");
+  assert.equal(preferences.getPreferences().useFontSmoothing, false);
+  assert.equal(preferences.getPreferences().showBottomPanel, false);
+  const before = fs.readFileSync(file, "utf8");
+  for (const patch of [{ dockIconPreference: "space-system" }, { dockIconPreference: "codex-dark" }, { useFontSmoothing: "true" }]) {
+    assert.throws(() => preferences.setPreferences(patch), /Unsupported desktop preference/);
+  }
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  t.mock.method(fs, "renameSync", () => { throw new Error("Actual appearance preference disk error"); });
+  assert.throws(() => preferences.setPreferences({ dockIconPreference: "app-default", useFontSmoothing: true }), /Actual appearance preference disk error/);
+  assert.equal(preferences.getPreferences().dockIconPreference, "minicode-system");
+  assert.equal(preferences.getPreferences().useFontSmoothing, false);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
 test("reasoning effort visibility follows Source defaults and persists without changing model settings", () => {
   const { file } = fixture();
   assert.deepEqual(preferences.getPreferences().enabledReasoningEfforts, ["low", "medium", "high", "xhigh", "ultra", "persistent"]);
@@ -25,6 +47,21 @@ test("reasoning effort visibility follows Source defaults and persists without c
   assert.deepEqual(preferences.getPreferences().enabledReasoningEfforts, ["low", "medium", "high", "xhigh", "max"]);
   assert.equal(preferences.getPreferences().defaultPermissionMode, "confirm");
   assert.equal("reasoning_effort_levels" in JSON.parse(fs.readFileSync(file, "utf8")), false);
+});
+
+test("all actual reasoning visibility levels survive restart and none is rejected before durable publication", () => {
+  const { file } = fixture();
+  const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+  preferences.setPreferences({ enabledReasoningEfforts: levels, defaultPermissionMode: "confirm", defaultTerminalLocation: "right" });
+  preferences.init(file);
+  assert.deepEqual(preferences.getPreferences().enabledReasoningEfforts, levels);
+  assert.equal(preferences.getPreferences().defaultPermissionMode, "confirm");
+  assert.equal(preferences.getPreferences().defaultTerminalLocation, "right");
+  const before = fs.readFileSync(file, "utf8");
+  assert.throws(() => preferences.setPreferences({ enabledReasoningEfforts: ["none", "high"], defaultPermissionMode: "bypass" }), /Unsupported desktop preference: enabledReasoningEfforts/);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  assert.deepEqual(preferences.getPreferences().enabledReasoningEfforts, levels);
+  assert.equal(preferences.getPreferences().defaultPermissionMode, "confirm");
 });
 
 test("Source General view, Popout and Toys defaults are off and durable without changing authored legacy preferences", () => {

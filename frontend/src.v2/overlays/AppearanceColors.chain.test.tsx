@@ -88,6 +88,8 @@ it("retires theme and accent menus when the retained appearance page becomes ina
 
 it("uses a real accessible react-colorful popover with immediate keyboard edits and Escape focus restoration", () => {
   render(<AppearanceColors />);
+  fireEvent.click(screen.getByRole("button", { name: "浅色强调色" }));
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "自定义" }));
   fireEvent.change(screen.getByRole("textbox", { name: "浅色强调色" }), { target: { value: "#2468AC" } });
   const trigger = screen.getByRole("button", { name: "选择浅色强调色" });
   fireEvent.click(trigger);
@@ -115,14 +117,19 @@ it("uses a real accessible react-colorful popover with immediate keyboard edits 
 it("keeps account accent choices unavailable while Custom edits the real local variant", () => {
   render(<AppearanceColors />);
   const trigger = screen.getByRole("button", { name: "浅色强调色" });
+  expect(trigger.textContent).toContain("默认");
+  expect(screen.queryByRole("textbox", { name: "浅色强调色" })).toBeNull();
   fireEvent.click(trigger);
   const menu = screen.getByRole("menu", { name: "浅色强调色" });
   const accountOptions = [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]')].filter(option => option.textContent !== "自定义");
   expect(accountOptions).toHaveLength(8);
   expect(accountOptions.every(option => option.disabled)).toBe(true);
+  expect(accountOptions[0].getAttribute("aria-checked")).toBe("true");
+  expect(screen.getByRole("menuitemradio", { name: "自定义" }).getAttribute("aria-checked")).toBe("false");
   fireEvent.click(accountOptions[0]);
   expect(localStorage.getItem(LS.appearanceLight)).toBeNull();
   fireEvent.click(screen.getByRole("menuitemradio", { name: "自定义" }));
+  expect(trigger.textContent).toContain("自定义");
   fireEvent.change(screen.getByRole("textbox", { name: "浅色强调色" }), { target: { value: "#123ABC" } });
   expect(initialAppearanceColors()).toMatchObject({ light: { accent: "#123abc" }, dark: null });
   expect(document.documentElement.style.getPropertyValue("--accent-primary")).toBe("#123abc");
@@ -160,8 +167,26 @@ it("copies the actual default, selected and edited accent identities from the ap
   await act(async () => { await useAppStore.getState().setCodeThemeId("light", "codex"); });
   fireEvent.change(screen.getByRole("textbox", { name: "浅色背景颜色" }), { target: { value: "#F3E8D7" } });
   expect(copy().theme.accentSource).toBe("chatgpt");
+  fireEvent.click(screen.getByRole("button", { name: "浅色强调色" }));
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "自定义" }));
   fireEvent.change(screen.getByRole("textbox", { name: "浅色强调色" }), { target: { value: "#2468AC" } });
   const edited = copy();
   expect(edited.theme.accentSource).toBe("custom");
   expect(edited.theme.accent).toBe("#2468ac");
+});
+
+it("shows and shares native raw white ink while the default dark page renders gray prose", () => {
+  act(() => useAppStore.getState().setThemeMode("dark"));
+  render(<AppearanceColors />);
+  const ink = screen.getByRole("textbox", { name: "深色前景颜色" });
+  expect(ink).toHaveProperty("value", "#FFFFFF");
+  expect(getComputedStyle(document.documentElement).getPropertyValue("--text-primary")).toBe("#dfdfdf");
+  fireEvent.click(screen.getByRole("button", { name: "复制深色主题" }));
+  expect(parseThemeString(vi.mocked(copyText).mock.lastCall![0], "dark").theme.ink).toBe("#ffffff");
+  fireEvent.change(screen.getByRole("textbox", { name: "深色背景颜色" }), { target: { value: "#101317" } });
+  expect(ink).toHaveProperty("value", "#FFFFFF");
+  expect(initialAppearanceColors().dark).toEqual({ accent: "#339cff", surface: "#101317", ink: "#ffffff" });
+  expect(document.documentElement.style.getPropertyValue("--text-primary")).toBe("#ffffff");
+  fireEvent.click(screen.getByRole("button", { name: "复制深色主题" }));
+  expect(parseThemeString(vi.mocked(copyText).mock.lastCall![0], "dark").theme.ink).toBe("#ffffff");
 });

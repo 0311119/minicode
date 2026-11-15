@@ -135,13 +135,8 @@
   box-sizing: border-box;
   border: 0;
   border-radius: var(--radius-full);
-  background: color-mix(in oklch, var(--surface-soft) 70%, var(--surface-sidebar));
-  color: var(--text-muted);
-}
-
-.settings-workspace .settings-search:focus-within {
-  border-color: var(--border-focus);
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  background: var(--codex-background-secondary-soft-alpha);
+  color: var(--text-secondary);
 }
 
 .settings-search input {
@@ -152,10 +147,12 @@
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: var(--text-sm);
-  font-weight: var(--fw-regular);
+  font-size: var(--text-base);
+  font-weight: inherit;
   line-height: 18px;
 }
+
+.settings-search input::placeholder { color: var(--text-muted); opacity: 1; }
 
 .settings-search-clear { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 20px; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-muted); }
 .settings-search-clear:hover { background: var(--surface-hover); color: var(--text-primary); }
@@ -212,11 +209,6 @@
 .settings-center-tab[aria-current="page"] {
   color: var(--text-primary);
   font-weight: var(--fw-regular);
-}
-
-/* 选中项图标跟随文字色，不额外上强调色——导航保持安静。 */
-.settings-center .settings-center-tab[aria-current="page"] .settings-center-tab-icon {
-  color: inherit;
 }
 
 .settings-center-tab:focus-visible,
@@ -485,7 +477,7 @@
   padding: 0;
   border: 0;
   border-radius: var(--radius-full);
-  background: var(--surface-active);
+  background: color-mix(in oklab, var(--text-primary) 10%, transparent);
   cursor: pointer;
   transition: background-color var(--duration-base) var(--easing-standard);
 }
@@ -498,12 +490,12 @@
   height: 16px;
   border-radius: var(--radius-full);
   background: var(--text-on-accent);
-  box-shadow: 0 1px 3px color-mix(in oklch, black 24%, transparent);
+  box-shadow: 0 1px 2px -1px #00000014;
   transition: transform var(--duration-base) var(--easing-enter);
 }
 
 .settings-toggle[data-active="true"] {
-  background: var(--text-info);
+  background: var(--codex-switch-track-checked);
 }
 
 .settings-toggle[data-active="true"]:disabled { opacity: .6; }
@@ -666,7 +658,7 @@
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
 }
-.settings-mode-row { min-height: 80px; }
+.settings-mode-row { min-height: 40px; gap: 12px; padding-block: 8px; }
 .settings-theme-card {
   min-width: 0;
   padding: 0;
@@ -1075,7 +1067,7 @@
 .settings-appearance-advanced-trigger::-webkit-details-marker { display: none; }
 .settings-appearance-advanced-trigger > svg { transform: rotate(-90deg); transition: transform var(--transition-fast); }
 .settings-appearance-advanced[open] > .settings-appearance-advanced-trigger > svg { transform: rotate(0); }
-.settings-appearance-advanced-body { display: grid; gap: 28px; padding-top: 16px; }
+.settings-appearance-advanced-body { display: grid; gap: 16px; padding-top: 16px; }
 
 .settings-shortcut-search {
   flex: 1;

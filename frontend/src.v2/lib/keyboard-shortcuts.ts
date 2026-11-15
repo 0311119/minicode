@@ -1,57 +1,59 @@
+import { numberedShortcut, type PrimaryNumberShortcutTarget } from "./shortcut-navigation";
+
 export const SHORTCUT_DEFINITIONS = [
-  { id: "undoAppAction", label: "撤销", description: "撤销最近的应用操作", action: "Undo", defaultBinding: "Mod+Z" },
-  { id: "redoAppAction", label: "重做", description: "重做最近的应用操作", action: "Redo", defaultBinding: "Mod+Y" },
-  { id: "commandPalette", label: "命令面板", description: "查找并运行应用命令。", action: "Command Palette", defaultBinding: "Mod+K" },
-  { id: "settings", label: "设置", description: "打开或关闭设置页面。", action: "Settings", defaultBinding: "Mod+Comma" },
-  { id: "shortcutHelp", label: "快捷键", description: "查看当前快捷键与消息发送方式。", action: "Keyboard Shortcuts", defaultBinding: "Mod+Slash" },
+  { id: "undoAppAction", group: "app", label: "撤销上一操作", description: "撤销最近的应用操作", action: "Undo last action", defaultBinding: "Mod+Z" },
+  { id: "redoAppAction", group: "app", label: "重做上一操作", description: "重做最近的应用操作", action: "Redo last action", defaultBinding: "Mod+Y" },
+  { id: "commandPalette", nativeId: "openCommandMenu", label: "命令面板", description: "查找并运行应用命令。", action: "Command Palette", defaultBinding: "Mod+K" },
+  { id: "settings", group: "app", label: "设置", description: "打开或关闭设置页面。", action: "Settings", defaultBinding: "Mod+Comma" },
+  { id: "shortcutHelp", nativeId: "showKeyboardShortcuts", label: "快捷键", description: "查看当前快捷键与消息发送方式。", action: "Keyboard Shortcuts", defaultBinding: "Mod+Slash" },
   { id: "promptHistory", label: "提示词历史", description: "在输入框中查找历史提示词。", action: "Prompt history", defaultBinding: "", codeOnly: true },
-  { id: "newConversation", label: "新建任务", description: "按当前模式新建任务，绑定所选项目。", action: "New conversation", defaultBinding: "Mod+N" },
-  { id: "renameThread", label: "重命名聊天", description: "重命名聊天", action: "Rename chat", defaultBinding: "Mod+Alt+R" },
-  { id: "toggleThreadPin", label: "切换聊天固定状态", description: "切换聊天固定状态", action: "Toggle chat pin", defaultBinding: "Mod+Alt+P" },
-  { id: "archiveThread", label: "快捷键归档聊天", description: "快捷键归档聊天", action: "Archive chat", defaultBinding: "Mod+Shift+A" },
-  { id: "copyDeeplink", label: "复制深度链接", description: "复制深度链接", action: "Copy deeplink", defaultBinding: "Mod+Alt+L" },
-  { id: "copyWorkingDirectory", label: "复制工作目录", description: "复制工作目录", action: "Copy working directory", defaultBinding: "Mod+Shift+C" },
-  { id: "openSideChat", label: "打开侧边聊天", description: "打开侧边聊天", action: "Open side chat", defaultBinding: "Mod+Alt+S" },
+  { id: "newConversation", group: "thread", nativeId: "newTask", label: "新聊天", description: "开始新聊天", action: "New chat", defaultBinding: "Mod+N" },
+  { id: "renameThread", label: "重命名聊天", description: "重命名当前聊天", action: "Rename chat", defaultBinding: "Mod+Alt+R" },
+  { id: "toggleThreadPin", group: "thread", label: "切换置顶状态", description: "置顶或取消置顶当前聊天", action: "Toggle pin", defaultBinding: "Mod+Alt+P" },
+  { id: "archiveThread", group: "thread", label: "快捷键归档聊天", description: "归档当前聊天", action: "Archive chat", defaultBinding: "Mod+Shift+A" },
+  { id: "copyDeeplink", label: "复制深度链接", description: "复制当前聊天的深度链接", action: "Copy deeplink", defaultBinding: "Mod+Alt+L" },
+  { id: "copyWorkingDirectory", label: "复制工作目录", description: "复制当前聊天的工作目录", action: "Copy working directory", defaultBinding: "Mod+Shift+C" },
+  { id: "openSideChat", group: "thread", label: "打开侧边聊天", description: "在侧边聊天中打开当前聊天", action: "Open side chat", defaultBinding: "Mod+Alt+S" },
   { id: "clearComposer", label: "清空输入框", description: "清空当前草稿并聚焦输入框。", action: "Clear composer", defaultBinding: "", codeOnly: true },
   { id: "processDetail", label: "切换过程详情", description: "依次切换普通、详细与摘要显示。", action: "Cycle process detail", defaultBinding: "", codeOnly: true },
-  { id: "globalSearch", label: "全局搜索", description: "在当前工作区快速查找并打开文件。", action: "Global search", defaultBinding: "Mod+P" },
+  { id: "globalSearch", nativeId: "searchFiles", label: "全局搜索", description: "在当前工作区快速查找并打开文件。", action: "Global search", defaultBinding: "Mod+P" },
   { id: "workspaceSearch", label: "搜索项目内容", description: "搜索当前工作区中的文本内容。", action: "Search project text", defaultBinding: "Mod+Shift+F", codeOnly: true },
   { id: "toggleDiff", label: "切换差异面板", description: "打开或收起代码变更审阅。", action: "Toggle diff panel", defaultBinding: "Mod+Shift+D", codeOnly: true },
   { id: "openPreview", label: "打开预览", description: "切换到代码工作区并显示预览。", action: "Open preview", defaultBinding: "", codeOnly: true },
   { id: "permissionMenu", label: "权限菜单", description: "在当前对话中打开权限选项。", action: "Permission menu", defaultBinding: "" },
   { id: "modelMenu", label: "模型菜单", description: "在当前对话中打开模型选项。", action: "Model menu", defaultBinding: "" },
   { id: "openGeneralSettings", label: "打开常规设置", description: "直接进入设置的常规页面。", action: "Open general settings", defaultBinding: "", codeOnly: true },
-  { id: "terminal", label: "打开终端", description: "打开终端", action: "Open terminal", defaultBinding: "Ctrl+Backquote" },
+  { id: "terminal", group: "panels", nativeId: "toggleTerminal", label: "打开终端", description: "打开终端", action: "Open terminal", defaultBinding: "Ctrl+Backquote" },
   { id: "closePanel", label: "关闭当前面板", description: "关闭当前聚焦的面板，保留最后一个面板。", action: "Close focused panel", defaultBinding: "", codeOnly: true },
-  { id: "leftSidebar", label: "切换左侧栏", description: "收起侧栏或恢复上次展开的宽度。", action: "Toggle left sidebar", defaultBinding: "Mod+Shift+S" },
+  { id: "leftSidebar", group: "panels", nativeId: "toggleSidebar", label: "切换侧栏", description: "显示或隐藏侧栏", action: "Toggle sidebar", defaultBinding: "Mod+Shift+S" },
   { id: "sideChat", label: "切换侧聊", description: "打开或收起右侧聊天。", action: "Toggle side chat", defaultBinding: "", codeOnly: true },
   { id: "saveFile", label: "保存文件", description: "保存当前编辑器文件。", action: "Save editor file", defaultBinding: "Mod+S", codeOnly: true },
   { id: "saveAllFiles", label: "保存全部文件", description: "保存所有已修改的编辑器文件。", action: "Save all editor files", defaultBinding: "Mod+Shift+S", codeOnly: true },
   { id: "closeEditor", label: "关闭编辑器标签", description: "关闭当前编辑器标签。", action: "Close editor tab", defaultBinding: "", codeOnly: true },
-  { id: "nextConversation", label: "切换下一个任务", description: "切换下一个任务", action: "Next conversation", defaultBinding: "Mod+Alt+BracketRight" },
+  { id: "nextConversation", group: "navigation", nativeId: "nextThread", label: "下一个侧栏项目", description: "切换到下一个侧栏项目", action: "Next sidebar item", defaultBinding: "Mod+Alt+BracketRight" },
   { id: "newWindow", label: "新建窗口", description: "新建窗口", action: "New Window", defaultBinding: "" },
-  { id: "newProject", label: "创建项目", description: "创建项目", action: "New Project", defaultBinding: "" },
-  { id: "openFolder", label: "打开文件夹", description: "打开文件夹", action: "Open Folder", defaultBinding: "Mod+O" },
+  { id: "newProject", group: "workspace", label: "新建项目", description: "创建一个项目", action: "New project", defaultBinding: "" },
+  { id: "openFolder", group: "workspace", label: "打开文件夹", description: "向 MiniCode 添加本地项目", action: "Open folder", defaultBinding: "Mod+O" },
   { id: "closeTab", label: "关闭标签页", description: "关闭标签页", action: "Close Tab", defaultBinding: "Mod+W" },
   { id: "quit", label: "退出", description: "退出", action: "Quit", defaultBinding: "Mod+Q" },
-  { id: "bottomPanel", label: "切换底部面板", description: "切换底部面板", action: "Toggle Bottom Panel", defaultBinding: "Mod+J", codeOnly: true },
-  { id: "pinnedSummary", label: "切换摘要", description: "切换摘要", action: "Toggle Pinned Summary", defaultBinding: "" },
-  { id: "fileTree", label: "切换文件树", description: "切换文件树", action: "Toggle File Tree", defaultBinding: "Mod+Shift+E" },
-  { id: "sidePanel", label: "切换右侧栏", description: "切换右侧栏", action: "Toggle Changes Panel", defaultBinding: "Mod+Alt+B" },
-  { id: "browserTab", label: "打开浏览器标签页", description: "打开浏览器标签页", action: "Open Browser Tab", defaultBinding: "Mod+T" },
-  { id: "browserAddress", label: "聚焦浏览器地址栏", description: "聚焦浏览器地址栏", action: "Focus Browser Address Bar", defaultBinding: "Mod+L" },
-  { id: "browserReload", label: "重新加载浏览器页面", description: "重新加载浏览器页面", action: "Reload Browser Page", defaultBinding: "Mod+R" },
-  { id: "browserHardReload", label: "强制重新加载浏览器页面", description: "强制重新加载浏览器页面", action: "Force Reload Browser Page", defaultBinding: "Mod+Shift+R" },
+  { id: "bottomPanel", group: "panels", nativeId: "toggleBottomPanel", label: "切换底部面板", description: "显示或隐藏底部面板", action: "Toggle bottom panel", defaultBinding: "Mod+J", codeOnly: true },
+  { id: "pinnedSummary", group: "panels", nativeId: "togglePinnedSummary", label: "切换摘要", description: "切换摘要", action: "Toggle Pinned Summary", defaultBinding: "" },
+  { id: "fileTree", group: "panels", nativeId: "toggleFileTreePanel", label: "切换导航面板", description: "显示或隐藏页面导航或代码查看器文件树", action: "Toggle navigation panel", defaultBinding: "Mod+Shift+E" },
+  { id: "sidePanel", group: "panels", nativeId: "toggleSidePanel", label: "切换右侧栏", description: "切换右侧栏", action: "Toggle Changes Panel", defaultBinding: "Mod+Alt+B" },
+  { id: "browserTab", group: "panels", nativeId: "newTab", label: "新建标签页", description: "打开新标签页", action: "New tab", defaultBinding: "Mod+T" },
+  { id: "browserAddress", group: "navigation", nativeId: "focusBrowserAddressBar", label: "聚焦浏览器地址栏", description: "聚焦应用内浏览器地址栏", action: "Focus browser address bar", defaultBinding: "Mod+L" },
+  { id: "browserReload", nativeId: "reloadBrowserPage", label: "重新加载浏览器页面", description: "重新加载浏览器页面", action: "Reload Browser Page", defaultBinding: "Mod+R" },
+  { id: "browserHardReload", nativeId: "hardReloadBrowserPage", label: "强制重新加载浏览器页面", description: "强制重新加载浏览器页面", action: "Force Reload Browser Page", defaultBinding: "Mod+Shift+R" },
   { id: "browserBack", label: "浏览器后退", description: "浏览器后退", action: "Browser Back", defaultBinding: "Alt+ArrowLeft" },
   { id: "browserForward", label: "浏览器前进", description: "浏览器前进", action: "Browser Forward", defaultBinding: "Alt+ArrowRight" },
   { id: "find", label: "查找", description: "查找", action: "Find", defaultBinding: "Mod+F" },
   { id: "findNext", label: "下一个匹配项", description: "下一个匹配项", action: "Find Next", defaultBinding: "Mod+G" },
   { id: "findPrevious", label: "上一个匹配项", description: "上一个匹配项", action: "Find Previous", defaultBinding: "Shift+F3" },
-  { id: "navigateBack", label: "返回", description: "返回", action: "Back", defaultBinding: "Mod+BracketLeft" },
-  { id: "navigateForward", label: "前进", description: "前进", action: "Forward", defaultBinding: "" },
-  { id: "previousConversation", label: "切换上一个任务", description: "切换上一个任务", action: "Previous conversation", defaultBinding: "Mod+Alt+BracketLeft" },
-  { id: "previousTab", label: "上一个标签页", description: "上一个标签页", action: "Previous Tab", defaultBinding: "Mod+Shift+BracketLeft" },
-  { id: "nextTab", label: "下一个标签页", description: "下一个标签页", action: "Next Tab", defaultBinding: "Mod+Shift+BracketRight" },
+  { id: "navigateBack", group: "navigation", label: "返回", description: "返回导航历史中的上一项", action: "Back", defaultBinding: "Mod+BracketLeft" },
+  { id: "navigateForward", group: "navigation", label: "前进", description: "前进到导航历史中的下一项", action: "Forward", defaultBinding: "" },
+  { id: "previousConversation", group: "navigation", nativeId: "previousThread", label: "上一个侧栏项目", description: "切换到上一个侧栏项目", action: "Previous sidebar item", defaultBinding: "Mod+Alt+BracketLeft" },
+  { id: "previousTab", group: "navigation", label: "上一个标签页", description: "切换到上一个标签页", action: "Previous tab", defaultBinding: "Mod+Shift+BracketLeft" },
+  { id: "nextTab", group: "navigation", label: "下一个标签页", description: "切换到下一个标签页", action: "Next tab", defaultBinding: "Mod+Shift+BracketRight" },
   { id: "zoomIn", label: "放大", description: "放大", action: "Zoom In", defaultBinding: "Mod+Shift+Equal" },
   { id: "zoomOut", label: "缩小", description: "缩小", action: "Zoom Out", defaultBinding: "Mod+Minus" },
   { id: "zoomReset", label: "实际大小", description: "实际大小", action: "Actual Size", defaultBinding: "Mod+Digit0" },
@@ -60,6 +62,23 @@ export const SHORTCUT_DEFINITIONS = [
 
 export type ShortcutActionId = typeof SHORTCUT_DEFINITIONS[number]["id"];
 export type ShortcutBindings = Record<ShortcutActionId, string[]>;
+
+
+const SHORTCUT_GROUPS = ["thread", "navigation", "panels", "workspace", "skills", "configure", "app"] as const;
+const SHORTCUT_PRIORITIES = ["newTask", "temporaryChat", "archiveThread", "newProjectlessTask", "openSideChat"];
+type ShortcutOrdering = { id: string; group?: typeof SHORTCUT_GROUPS[number]; nativeId?: string };
+const shortcutGroupRank = (definition: ShortcutOrdering) => definition.group === undefined
+  ? SHORTCUT_GROUPS.length : SHORTCUT_GROUPS.indexOf(definition.group);
+const shortcutPriority = (id: string) => {
+  const priority = SHORTCUT_PRIORITIES.indexOf(id);
+  return priority === -1 ? SHORTCUT_PRIORITIES.length : priority;
+};
+export const SETTINGS_SHORTCUT_DEFINITIONS = [...SHORTCUT_DEFINITIONS].sort((left: ShortcutOrdering, right: ShortcutOrdering) => {
+  const group = shortcutGroupRank(left) - shortcutGroupRank(right);
+  if (group) return group;
+  const leftId = left.nativeId ?? left.id, rightId = right.nativeId ?? right.id;
+  return shortcutPriority(leftId) - shortcutPriority(rightId) || leftId.localeCompare(rightId);
+});
 
 const SECONDARY_SHORTCUTS: Partial<Record<ShortcutActionId, string[]>> = {
   newConversation: ["Mod+Shift+O"], leftSidebar: ["Mod+B"], closeTab: ["Mod+F4"],
@@ -99,6 +118,22 @@ export const nativeMenuBindings = (bindings: ShortcutBindings): Record<ShortcutA
 
 export const nativeShortcutOverrides = (bindings: ShortcutBindings): ShortcutActionId[] =>
   SHORTCUT_DEFINITIONS.filter(definition => JSON.stringify(bindings[definition.id]) !== JSON.stringify(DEFAULT_SHORTCUT_BINDINGS[definition.id])).map(definition => definition.id);
+
+export const hasNumberShortcutConflicts = (bindings: ShortcutBindings, primaryTarget: PrimaryNumberShortcutTarget, codeMode: boolean): boolean => {
+  const customBindings = nativeShortcutOverrides(bindings)
+    .filter(action => codeMode || !isCodeShortcut(action))
+    .flatMap(action => bindings[action]);
+  const modifiers = [
+    { ctrlKey: true, metaKey: false, altKey: false },
+    { ctrlKey: false, metaKey: true, altKey: false },
+    { ctrlKey: false, metaKey: false, altKey: true },
+  ];
+  return Array.from({ length: 9 }, (_, index) => String(index + 1)).some(key => modifiers.some(modifier => {
+    const event = { key, code: `Digit${key}`, shiftKey: false, ...modifier };
+    return numberedShortcut(event, primaryTarget) !== null
+      && customBindings.some(binding => shortcutsEqual(binding, shortcutFromEvent(event)!));
+  }));
+};
 
 export const NATIVE_MENU_SHORTCUT_ACTIONS: readonly ShortcutActionId[] = [
   "undoAppAction", "redoAppAction",
@@ -153,7 +188,8 @@ export const shortcutFromEvent = (
 
 const resolvedShortcut = (binding: string): string => [...new Set(binding
   .split("+")
-  .map(token => token === "Mod" ? navigator.platform.startsWith("Mac") ? "Command" : "Ctrl" : token))]
+  .map(token => token === "Mod" ? navigator.platform.startsWith("Mac") ? "Command" : "Ctrl"
+    : /^\d$/.test(token) ? `Digit${token}` : token))]
   .sort()
   .join("+");
 
@@ -208,6 +244,31 @@ export const formatShortcut = (binding: string | readonly string[]): string => {
         : token === "Command" ? (navigator.platform.startsWith("Mac") ? "⌘" : navigator.platform.startsWith("Linux") ? "Super" : "Win")
           : token.startsWith("Digit") ? token.slice(5) : KEY_LABELS[token] ?? token)
     .join(" + ");
+};
+
+export const formatShortcutForDisplay = (binding: string | readonly string[]): string => {
+  if (typeof binding !== "string") return binding.map(formatShortcutForDisplay).join(" / ");
+  const mac = navigator.platform.startsWith("Mac");
+  const command = mac ? "Command" : navigator.platform.startsWith("Linux") ? "Super" : "Win";
+  const modifiers = new Set<string>();
+  const keys: string[] = [];
+  for (const token of binding.split("+").filter(Boolean)) {
+    if (token === "Mod") modifiers.add(mac ? "Command" : "Ctrl");
+    else if (["Command", "Cmd", "Super"].includes(token)) modifiers.add(command);
+    else if (["Ctrl", "Control"].includes(token)) modifiers.add("Ctrl");
+    else if (["Alt", "Option"].includes(token)) modifiers.add("Alt");
+    else if (token === "Shift") modifiers.add("Shift");
+    else keys.push(/^Digit\d$/.test(token) ? token.slice(5)
+      : token === "Enter" ? "⏎" : token === "Escape" ? "Esc" : KEY_LABELS[token] ?? token);
+  }
+  if (mac && keys.length === 1 && keys[0] === "/" && modifiers.has("Shift")) {
+    modifiers.delete("Shift"); keys[0] = "?";
+  }
+  if (mac) {
+    const glyphs: Record<string, string> = { Ctrl: "⌃", Alt: "⌥", Shift: "⇧", Command: "⌘" };
+    return ["Ctrl", "Alt", "Shift", "Command"].filter(token => modifiers.has(token)).map(token => glyphs[token]).join("") + keys.join("+");
+  }
+  return [...["Ctrl", "Alt", "Shift", "Super", "Win"].filter(token => modifiers.has(token)), ...keys].join("+");
 };
 
 export const findShortcutConflict = (

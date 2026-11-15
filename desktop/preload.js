@@ -139,6 +139,7 @@ const runtimeConfig = {
       chooseTaskDirectory: () => ipcRenderer.invoke("minicode:preferences:chooseTaskDirectory"),
       get: () => ipcRenderer.invoke("minicode:preferences:get"),
       getTargets: () => ipcRenderer.invoke("minicode:preferences:getTargets"),
+      getDockIconPreviews: () => ipcRenderer.invoke("minicode:preferences:getDockIconPreviews"),
       set: (patch) => ipcRenderer.invoke("minicode:preferences:set", patch),
       onChanged: (callback) => {
         const listener = (_event, value) => callback(value);

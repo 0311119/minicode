@@ -32,7 +32,7 @@
   "字体更新失败：{v0}": "Could not update font: {v0}",
   "字体": "Font",
   "内容字体": "Content font",
-  "跟随界面字体": "Same as UI font",
+  "与界面字体相同": "Same as UI font",
   "代码字体": "Code font",
   "目标": "Goal",
   "已暂停": "Paused",

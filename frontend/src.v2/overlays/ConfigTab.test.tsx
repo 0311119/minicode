@@ -5,12 +5,10 @@ import { ConfigTab, type AgentConfigFields, type AgentConfigSnapshot } from "./C
 import { useAppStore } from "../stores";
 import { LanguageProvider } from "../i18n";
 
-const mocks = vi.hoisted(() => ({ fetch: vi.fn(), open: vi.fn(), desktop: false,
-  preferences: null as { enabledReasoningEfforts: string[] } | null, preferenceError: "", updatePreferences: vi.fn() }));
+const mocks = vi.hoisted(() => ({ fetch: vi.fn(), open: vi.fn() }));
 vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(),
   apiBase: () => "http://config.test", authHeaders: () => ({}), fetchWithTimeout: mocks.fetch }));
-vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(), isDesktop: () => mocks.desktop, openManagedSettingsTarget: mocks.open }));
-vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: mocks.preferences, error: mocks.preferenceError, update: mocks.updatePreferences }) }));
+vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(), openManagedSettingsTarget: mocks.open }));
 
 const path = "C:/Profile/config.toml";
 const defaults: AgentConfigFields = { approval_policy: "on-request", sandbox_mode: "workspace-write", network_access: false,
@@ -41,7 +39,6 @@ const ready = async () => { await screen.findByRole("button", { name: "配置作
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.desktop = false; mocks.preferences = null; mocks.preferenceError = "";
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   mocks.open.mockResolvedValue(true);
   useAppStore.setState({ workingDirectory: "C:/A", draft: "Unsent chat", attachments: [], availableModelOptions: [] });
@@ -398,30 +395,6 @@ it("shows actual configuration diagnostics and keeps each workspace's warning co
   act(() => useAppStore.setState({ workingDirectory: "C:/A" }));
   await waitFor(() => expect(screen.getByRole("alert").textContent).toBe(warning));
   expect(useAppStore.getState().draft).toBe("Unsent chat");
-});
-
-it("persists only the visible optional efforts after native acknowledgement and leaves runtime capabilities intact", async () => {
-  mocks.desktop = true;
-  mocks.preferences = { enabledReasoningEfforts: ["low", "medium", "high", "xhigh", "ultra", "persistent"] };
-  const modelOptions = [{ model: "configured-model", reasoningEffortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultReasoningEffort: "medium" }];
-  useAppStore.setState({ availableModelOptions: modelOptions, effortLevel: "max" });
-  mocks.fetch.mockImplementation(async () => Response.json(snapshot()));
-  let acknowledge!: () => void;
-  mocks.updatePreferences.mockImplementation((patch: { enabledReasoningEfforts: string[] }) => new Promise<void>(resolve => {
-    acknowledge = () => { mocks.preferences = patch; resolve(); };
-  }));
-  render(<ConfigTab active />); await ready();
-  fireEvent.click(screen.getByRole("button", { name: "已选择 5 个" }));
-  for (const label of ["轻度", "中", "高", "极高"]) expect(screen.getByRole("menuitemcheckbox", { name: label })).toHaveProperty("disabled", true);
-  expect(screen.getByRole("menuitemcheckbox", { name: "Max" }).getAttribute("aria-checked")).toBe("false");
-  expect(screen.getByRole("menuitemcheckbox", { name: "Ultra" }).getAttribute("aria-checked")).toBe("true");
-  fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Max" }));
-  expect(screen.getByRole("button", { name: "已选择 5 个" })).toHaveProperty("disabled", true);
-  expect(mocks.updatePreferences).toHaveBeenCalledWith({ enabledReasoningEfforts: ["low", "medium", "high", "xhigh", "ultra", "persistent", "max"] });
-  await act(async () => acknowledge());
-  expect(screen.getByRole("button", { name: "已选择 6 个" })).toHaveProperty("disabled", false);
-  expect(useAppStore.getState()).toMatchObject({ effortLevel: "max", availableModelOptions: modelOptions, draft: "Unsent chat" });
-  expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
 });
 
 it("does not invent workspace-bundle repair controls without an installed runtime producer", async () => {

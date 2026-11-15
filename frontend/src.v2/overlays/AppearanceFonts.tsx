@@ -8,6 +8,7 @@ import { pushToast } from "./ToastContainer";
 import type { AppearanceVariant } from "../lib/appearance-colors";
 import { cssFontFamily, firstFontFamily, type SystemFontFamily, type ThemeFonts } from "../lib/theme-fonts";
 import { isSettingsNavigationTarget } from "./settingsControlOwner";
+import { MenuControlSourceIcon } from "../lib/menu-control-source-icons";
 
 const FontCatalog = createContext<{ families: SystemFontFamily[] | null; loading: boolean }>({ families: null, loading: false });
 export function AppearanceFontCatalogProvider({ children }: { children: ReactNode }) {
@@ -81,7 +82,11 @@ function CustomFontFamily({ label, value, defaultLabel, onChange, active }: { la
         if (event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); }
       }}>
-      <button type="button" role="menuitem" onClick={() => commit(null)}>{defaultLabel}</button>
+      <button type="button" role="menuitemcheckbox" aria-checked={!value} className="mc-select-option" onClick={() => commit(null)}>
+        <span className="mc-select-check" data-visible={!value ? "true" : "false"}><MenuControlSourceIcon icon="check" /></span>
+        <span className="mc-select-option-content">{defaultLabel}</span>
+      </button>
+      <div className="mc-select-separator" role="separator"><div /></div>
       <input ref={input} aria-label={t("{font}自定义值", { font: label })} value={draft} spellCheck={false} onChange={event => setDraft(event.target.value)}
         onKeyDown={event => {
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -111,16 +116,17 @@ export function AppearanceFonts({ variant, fonts, onChange, advanced = false, ac
     const label = key === "ui" ? t(advanced ? "界面字体样式" : "字体") : t(key === "content" ? "内容字体" : "代码字体");
     const familyAria = t("{variant}{font}", { variant: variantLabel, font: key === "ui" ? t("界面字体") : label });
     const styleAria = t("{variant}{font}样式", { variant: variantLabel, font: key === "ui" ? t("界面字体") : label });
-    const defaultLabel = t(key === "content" ? "跟随界面字体" : key === "ui" ? "默认" : "系统");
-    return <div className="settings-row" key={key}><div className="settings-row-copy"><div className="settings-row-title">{label}</div></div>
+    const defaultLabel = t(key === "content" ? "与界面字体相同" : "系统");
+    return <div className="settings-row settings-row-compact" key={key} data-font-variant={variant}><div className="settings-row-copy"><div className="settings-row-title">{label}</div></div>
       <div className="appearance-font-controls">
         {loading ? <span role="status" aria-label={t("正在读取字体…")}><LoaderCircle className="settings-spin" size={13} aria-hidden="true" /></span> : <>
           {!(advanced && key === "ui") && (families?.length ? <SelectMenu className="settings-select appearance-font-picker" value={firstFamily ? cssFontFamily(firstFamily) : value || ""}
-            ariaLabel={familyAria} align="end" disabled={!active} onValueChange={family => update(key, family || null)}>
+            ariaLabel={familyAria} align="end" menuWidth={240} menuMaxHeight={350} disabled={!active} onValueChange={family => update(key, family || null)}>
             <option value="">{defaultLabel}</option>
+            <hr />
             {families.filter(allowed).map(family => <option key={family.family} value={cssFontFamily(family.family)}>{family.family}</option>)}
           </SelectMenu> : <CustomFontFamily label={familyAria} defaultLabel={defaultLabel} value={value} onChange={family => update(key, family)} active={active} />)}
-          {advanced && <SelectMenu className="settings-select appearance-font-style-picker" value={selectedFace?.postscriptName || ""} ariaLabel={styleAria} align="end"
+          {advanced && <SelectMenu className="settings-select appearance-font-style-picker" value={selectedFace?.postscriptName || ""} ariaLabel={styleAria} align="end" menuWidth={208} menuMaxHeight={350}
             disabled={!active || !selected || !allowed(selected)} onValueChange={postscriptName => {
               const face = selected!.faces.find(face => face.postscriptName === postscriptName)!;
               update(key, cssFontFamily(selected!.family), face === selected!.faces[0] ? undefined : { family: selected!.family, fullName: face.fullName, postscriptName: face.postscriptName });
@@ -132,5 +138,5 @@ export function AppearanceFonts({ variant, fonts, onChange, advanced = false, ac
       </div>
     </div>;
   };
-  return <div data-font-variant={variant}>{advanced ? <>{control("ui")}{control("content")}{control("code")}</> : control("ui")}</div>;
+  return <>{advanced ? <>{control("ui")}{control("content")}{control("code")}</> : control("ui")}</>;
 }

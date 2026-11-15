@@ -6,7 +6,7 @@ import { useAppStore } from "../stores";
 import { SelectMenu } from "../components/SelectMenu";
 import { defaultWorkbenchPreferences, type CodeSnippet } from "../lib/workbench-preferences";
 
-export function EditorPreferencesSettings({ children, canReset = false, onReset }: { children: ReactNode; canReset?: boolean; onReset?: () => void }) {
+export function EditorPreferencesSettings({ children, canReset = false, resetting = false, onReset }: { children: ReactNode; canReset?: boolean; resetting?: boolean; onReset?: () => void | Promise<void> }) {
   const { t } = useI18n();
   const preferences = useAppStore((state) => state.workbenchPreferences);
   const update = useAppStore((state) => state.setWorkbenchPreferences);
@@ -15,7 +15,7 @@ export function EditorPreferencesSettings({ children, canReset = false, onReset 
   const [snippet, setSnippet] = useState<CodeSnippet>({ id: "", language: "typescript", prefix: "", body: "", description: "" });
   return <details className="settings-appearance-advanced">
     <summary className="settings-appearance-advanced-trigger"><span>{t("高级")}<ChevronDown size={15} aria-hidden="true" /></span>
-      {canReset && <button type="button" className="appearance-reset-advanced" onClick={event => { event.preventDefault(); event.stopPropagation(); onReset?.(); }}>{t("恢复默认")}</button>}
+      {canReset && <button type="button" className="appearance-reset-advanced" disabled={resetting} onClick={event => { event.preventDefault(); event.stopPropagation(); onReset?.(); }}>{t("重置为默认设置")}</button>}
     </summary>
     <div className="settings-appearance-advanced-body">
     {children}

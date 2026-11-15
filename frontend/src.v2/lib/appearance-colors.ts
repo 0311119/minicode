@@ -1,6 +1,6 @@
 import { formatHex } from "culori";
 import { z } from "zod";
-import type { AppearanceThemeSelection, AppearanceThemes } from "./appearance-themes";
+import { defaultThemePreferences, type AppearanceThemeSelection, type AppearanceThemes } from "./appearance-themes";
 import { fontStack, prepareThemeFonts } from "./theme-fonts";
 
 export type AppearanceVariant = "light" | "dark";
@@ -54,18 +54,32 @@ const onAccent = (color: RGB) => {
  */
 export function appearanceColorTokens(colors: AppearanceColorValues, variant: AppearanceVariant, theme?: AppearanceThemeSelection | null): Record<string, string> {
   const light = variant === "light";
-  const baseline = light ? 45 : 60;
-  const authoredContrast = theme?.contrast ?? baseline;
+  const defaults = defaultThemePreferences(variant);
+  const original = defaultAppearanceColors[variant];
+  const preferences = { ...defaults, ...theme };
+  const baseline = defaults.contrast;
+  const authoredContrast = preferences.contrast;
   const strength = authoredContrast / 100 + (authoredContrast - baseline) / 60 * .7;
   const contrast = authoredContrast <= baseline ? strength : baseline / 100 + (strength - baseline / 100) * 2;
   const surface = rgb(colors.surface), ink = rgb(colors.ink), accent = rgb(colors.accent);
+  const fonts = preferences.fonts;
+  const defaultDark = !light && colors.accent === original.accent && colors.surface === original.surface && colors.ink === original.ink
+    && authoredContrast === baseline && preferences.opaqueWindows === defaults.opaqueWindows
+    && fonts?.code == null && fonts?.codeFace == null && fonts?.ui == null && fonts?.uiFace == null
+    && fonts?.content == null && fonts?.contentFace == null
+    && preferences.semanticColors.diffAdded === defaults.semanticColors.diffAdded
+    && preferences.semanticColors.diffRemoved === defaults.semanticColors.diffRemoved;
+  // The native default keeps white as the authored ink while rendering prose
+  // with gray-fixed-150. Theme identity and skill color do not enter this check.
+  const foregroundColor = defaultDark ? "#dfdfdf" : colors.ink;
+  const foreground = rgb(foregroundColor);
   const under = solid(mix(surface, light ? ink : black, (light ? .04 : .16) + (authoredContrast - baseline) * (light ? .0012 : .0015)));
   const control = solid(mix(surface, light ? white : ink, light ? .09 + contrast * .04 : .06 + contrast * .05));
   const elevated = solid(mix(surface, light ? white : ink, light ? .16 + contrast * .12 : .08 + contrast * .08));
   // Soft actions and segmented state use foreground alpha, independently of
   // the elevated secondary surface (which can be pure white).
-  const soft = alpha(ink, .025);
-  const selected = alpha(ink, .05);
+  const soft = alpha(foreground, .025);
+  const selected = alpha(foreground, .05);
   const hover = alpha(ink, light ? .08 + contrast * .04 : .05 + contrast * .03);
   const active = alpha(ink, light ? .16 + contrast * .08 : .07 + contrast * .05);
   const accentText = light ? colors.accent : solid(mix(accent, white, .3 + contrast * .15));
@@ -78,6 +92,9 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
   const muted = alpha(ink, light ? .45 + contrast * .1 : .42 + contrast * .13);
   const semantic = theme?.semanticColors;
   return {
+    "--codex-base-accent": colors.accent,
+    "--codex-base-surface": colors.surface,
+    "--codex-base-ink": colors.ink,
     "--desktop-shell-background": under,
     "--desktop-frame-border": border,
     "--surface-sunken": under,
@@ -86,6 +103,7 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
     "--surface-page": colors.surface,
     "--surface-soft": soft,
     "--surface-selected": selected,
+    "--codex-background-secondary-soft-alpha": alpha(ink, light ? .04 + contrast * .03 : .06 + contrast * .03),
     "--surface-panel": solid(mix(surface, light ? white : ink, light ? .18 + contrast * .008 : .03 + contrast * .03)),
     "--surface-raised": elevated,
     "--surface-hover": hover,
@@ -96,11 +114,12 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
     "--workbench-hover": hover,
     "--workbench-active": active,
     "--app-color-simple-scrim": alpha(light ? black : ink, .08 + .04 * contrast),
-    "--text-primary": colors.ink,
-    "--text-secondary": alpha(ink, .65 + contrast * .1),
+    "--text-primary": foregroundColor,
+    "--text-secondary": alpha(foreground, .65),
     "--text-muted": muted,
     "--text-disabled": alpha(ink, light ? .45 + contrast * .1 : .42 + contrast * .13),
     "--text-on-accent": onAccent(accent),
+    "--codex-switch-track-checked": theme?.codeThemeId && theme.codeThemeId !== "codex" ? colors.accent : "#0285ff",
     "--text-info": accentText,
     "--border-subtle": border,
     "--border-soft": borderLight,
@@ -153,7 +172,7 @@ const ownedTokens = Object.keys(appearanceColorTokens({ accent: "#000000", surfa
   codeThemeId: "vscode-plus", contrast: 60, opaqueWindows: false,
   semanticColors: { diffAdded: "#000000", diffRemoved: "#000000", skill: "#000000" },
 }));
-const baseTokens: Record<AppearanceColorRole, string> = { accent: "--accent-primary", surface: "--surface-base", ink: "--text-primary" };
+const baseTokens: Record<AppearanceColorRole, string> = { accent: "--codex-base-accent", surface: "--codex-base-surface", ink: "--codex-base-ink" };
 
 export const effectiveAppearanceColors = (): AppearanceColorValues => {
   const style = getComputedStyle(document.documentElement);
@@ -162,7 +181,8 @@ export const effectiveAppearanceColors = (): AppearanceColorValues => {
 
 export function applyAppearanceColors(variant: AppearanceVariant, saved: AppearanceColors, themes?: AppearanceThemes) {
   const root = document.documentElement;
-  const fonts = themes?.[variant]?.fonts;
+  const theme = themes?.[variant];
+  const fonts = theme?.fonts;
   for (const [property, key, base] of [
     ["--font-ui", "ui", "var(--font-app)"], ["--font-prose", "content", "var(--font-app)"],
     ["--font-mono", "code", '"SFMono-Regular", Menlo, Consolas, monospace'],
@@ -173,14 +193,19 @@ export function applyAppearanceColors(variant: AppearanceVariant, saved: Appeara
   }
   void prepareThemeFonts(fonts);
   if (!fonts?.content && fonts?.ui) root.style.setProperty("--font-prose", "var(--font-ui)");
-  if (themes?.[variant]) root.dataset.codeTheme = themes[variant].codeThemeId;
+  if (theme) root.dataset.codeTheme = theme.codeThemeId;
   else delete root.dataset.codeTheme;
   if (appliedRoots.has(root)) {
     for (const token of ownedTokens) root.style.removeProperty(token);
     appliedRoots.delete(root);
   }
   const colors = saved[variant];
-  if (colors === null) return;
-  for (const [token, value] of Object.entries(appearanceColorTokens(colors, variant, themes?.[variant]))) root.style.setProperty(token, value);
+  if (colors === null && !theme) return;
+  for (const [token, value] of Object.entries(appearanceColorTokens(colors ?? defaultAppearanceColors[variant], variant, theme))) {
+    // Font and window preferences repaint chrome; authored colors retain the
+    // existing ownership of the Cursor editor palette.
+    if (colors === null && token.startsWith("--editor-")) continue;
+    root.style.setProperty(token, value);
+  }
   appliedRoots.add(root);
 }

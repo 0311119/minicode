@@ -1,8 +1,8 @@
 /* @vitest-environment jsdom */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
-import { applyAppearanceColors, effectiveAppearanceColors, emptyAppearanceColors } from "../lib/appearance-colors";
-import { emptyAppearanceThemes } from "../lib/appearance-themes";
+import { applyAppearanceColors, defaultAppearanceColors, effectiveAppearanceColors, emptyAppearanceColors } from "../lib/appearance-colors";
+import { emptyAppearanceThemes, type AppearanceThemeSelection } from "../lib/appearance-themes";
 import { loadCodeTheme } from "../lib/code-themes";
 import { readAppearanceStorage, readAppearanceVariant } from "../lib/appearance-storage";
 import { exportThemeString, parseThemeString } from "../lib/theme-sharing";
@@ -138,8 +138,58 @@ it.each(["light", "dark"] as const)("retains the %s ChatGPT accent identity thro
 });
 
 it("keeps the default ChatGPT identity when the first local edit changes only the surface", () => {
+  expect(getComputedStyle(document.documentElement).getPropertyValue("--text-primary")).toBe("#dfdfdf");
   useAppStore.getState().setAppearanceColor("dark", "surface", "#101317");
-  expect(readAppearanceVariant("dark").theme).toMatchObject({ codeThemeId: "codex", accentSource: "chatgpt" });
+  const saved = readAppearanceVariant("dark");
+  expect(saved.theme).toMatchObject({ codeThemeId: "codex", accentSource: "chatgpt" });
+  expect(saved.colors).toEqual({ ...defaultAppearanceColors.dark, surface: "#101317" });
+  expect(document.documentElement.style.getPropertyValue("--text-primary")).toBe("#ffffff");
+});
+
+it("captures raw white ink when contrast is the first local edit of the native dark default", async () => {
+  await useAppStore.getState().patchAppearanceTheme("dark", { contrast: 65 });
+  const saved = readAppearanceVariant("dark");
+  expect(saved.colors).toEqual(defaultAppearanceColors.dark);
+  expect(document.documentElement.style.getPropertyValue("--codex-base-ink")).toBe("#ffffff");
+  expect(document.documentElement.style.getPropertyValue("--text-primary")).toBe("#ffffff");
+  const shared = exportThemeString({ codeThemeId: "codex", theme: { ...saved.theme!, ...saved.colors! } }, "dark");
+  expect(parseThemeString(shared, "dark").theme.ink).toBe("#ffffff");
+});
+
+const defaultThemeChanges: { change: string; patch: Partial<AppearanceThemeSelection>; reset: Partial<AppearanceThemeSelection> }[] = [
+  { change: "font", patch: { fonts: { code: null, ui: "Fixture UI", content: null } }, reset: { fonts: { code: null, ui: null, content: null } } },
+  { change: "window opacity", patch: { opaqueWindows: true }, reset: { opaqueWindows: false } },
+];
+it.each(defaultThemeChanges)("repaints the complete chrome after a $change edit, mode switch and reload without persisting derived ink or changing drafts", async ({ patch, reset }) => {
+  const state = useAppStore.getState();
+  const root = document.documentElement;
+  const editor = { background: getComputedStyle(root).getPropertyValue("--editor-background"),
+    foreground: getComputedStyle(root).getPropertyValue("--editor-foreground") };
+  await state.patchAppearanceTheme("dark", patch);
+  expect(readAppearanceVariant("dark").colors).toBeNull();
+  expect(readAppearanceVariant("dark").theme).toMatchObject(patch);
+  expect(effectiveAppearanceColors()).toEqual(defaultAppearanceColors.dark);
+  expect(root.style.getPropertyValue("--text-primary")).toBe("#ffffff");
+  expect(getComputedStyle(root).getPropertyValue("--editor-background")).toBe(editor.background);
+  expect(getComputedStyle(root).getPropertyValue("--editor-foreground")).toBe(editor.foreground);
+  state.setThemeMode("light");
+  expect(effectiveAppearanceColors()).toEqual(defaultAppearanceColors.light);
+  state.setThemeMode("dark");
+  applyTheme("dark", readAppearanceStorage());
+  expect(effectiveAppearanceColors()).toEqual(defaultAppearanceColors.dark);
+  expect(root.style.getPropertyValue("--text-primary")).toBe("#ffffff");
+  expect(readAppearanceVariant("dark").colors).toBeNull();
+  await state.patchAppearanceTheme("dark", reset);
+  expect(root.style.getPropertyValue("--text-primary")).toBe("#dfdfdf");
+  expect(effectiveAppearanceColors().ink).toBe("#ffffff");
+  await state.setCodeThemeId("dark", "codex");
+  expect(readAppearanceVariant("dark")).toEqual({ colors: null, theme: null });
+  expect(root.style.getPropertyValue("--codex-base-ink")).toBe("");
+  expect(getComputedStyle(root).getPropertyValue("--text-primary")).toBe("#dfdfdf");
+  expect(effectiveAppearanceColors()).toEqual(defaultAppearanceColors.dark);
+  for (const key of ["draft", "attachments", "workspaceComposerDrafts", "editorTabs", "conversationWorkbenchStates"] as const) {
+    expect(useAppStore.getState()[key]).toBe(state[key]);
+  }
 });
 
 

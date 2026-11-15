@@ -4,6 +4,8 @@ import {
   DEFAULT_SHORTCUT_BINDINGS,
   findShortcutConflict,
   formatShortcut,
+  formatShortcutForDisplay,
+  hasNumberShortcutConflicts,
   matchesShortcut,
   matchesShiftedShortcutVariant,
   nativeMenuBindings,
@@ -106,5 +108,44 @@ describe("platform modifiers and the native shortcut contract", () => {
     expect(saved.terminal).toEqual(["Mod+Backquote"]);
     expect(nativeShortcutAction(new KeyboardEvent("keydown", { key: "`", code: "Backquote", metaKey: true }), saved, false)).toBe("terminal");
     expect(nativeShortcutAction(new KeyboardEvent("keydown", { key: "`", code: "Backquote", ctrlKey: true }), saved, false)).toBeUndefined();
+  });
+
+  it("formats settings keycaps with native macOS ordering and keeps the dispatch formatter unchanged", () => {
+    platform("MacIntel");
+    expect(formatShortcutForDisplay("Mod+Shift+Alt+Ctrl+Digit2")).toBe("⌃⌥⇧⌘2");
+    expect(formatShortcutForDisplay("Mod+Enter")).toBe("⌘⏎");
+    expect(formatShortcutForDisplay("Mod+Shift+Slash")).toBe("⌘?");
+    expect(formatShortcutForDisplay(["Mod+Enter", "Mod+Shift+Digit2"])).toBe("⌘⏎ / ⇧⌘2");
+    expect(formatShortcut("Ctrl+P")).toBe("⌃ + P");
+  });
+
+  it.each(["Win32", "Linux x86_64"])("formats settings keycaps without spaces on %s", value => {
+    platform(value);
+    expect(formatShortcutForDisplay("Mod+Shift+Enter")).toBe("Ctrl+Shift+⏎");
+    expect(formatShortcutForDisplay("Alt+Digit2")).toBe("Alt+2");
+  });
+
+  it.each([
+    { platform: "MacIntel", binding: "Ctrl+Digit2", conflict: true },
+    { platform: "MacIntel", binding: "Ctrl+2", conflict: true },
+    { platform: "MacIntel", binding: "Mod+Digit2", conflict: true },
+    { platform: "MacIntel", binding: "Alt+Digit2", conflict: false },
+    { platform: "MacIntel", binding: "Ctrl+Alt+Digit2", conflict: false },
+    { platform: "Win32", binding: "Ctrl+Digit2", conflict: true },
+    { platform: "Win32", binding: "Alt+Digit2", conflict: true },
+    { platform: "Win32", binding: "Command+Digit2", conflict: false },
+  ])("reports only actual numbered routing conflicts for $binding on $platform", ({ platform: value, binding, conflict }) => {
+    platform(value);
+    const bindings = { ...DEFAULT_SHORTCUT_BINDINGS, commandPalette: [binding] };
+    expect(hasNumberShortcutConflicts(bindings, "tabs", false)).toBe(conflict);
+    expect(hasNumberShortcutConflicts(bindings, "sidebar", false)).toBe(conflict);
+  });
+
+  it("ignores default and inactive code bindings when reporting numbered shortcut conflicts", () => {
+    platform("MacIntel");
+    expect(hasNumberShortcutConflicts(DEFAULT_SHORTCUT_BINDINGS, "tabs", true)).toBe(false);
+    const bindings = { ...DEFAULT_SHORTCUT_BINDINGS, clearComposer: ["Ctrl+Digit2"] };
+    expect(hasNumberShortcutConflicts(bindings, "tabs", false)).toBe(false);
+    expect(hasNumberShortcutConflicts(bindings, "tabs", true)).toBe(true);
   });
 });

@@ -15,10 +15,17 @@ type SelectOption = {
   separatorBefore?: boolean;
 };
 
-type SelectMenuProps = {
+type SelectMenuProps = ({
+  multiple?: false;
   value: string;
-  selectedLabel?: string;
   onValueChange: (value: string) => void;
+} | {
+  multiple: true;
+  value: readonly string[];
+  onValueChange: (value: string[]) => void;
+}) & {
+  selectedLabel?: string;
+  optionActions?: Readonly<Record<string, () => void>>;
   onOpen?: () => void;
   /** Non-option messages rendered after the actual menu options. */
   status?: ReactNode;
@@ -75,27 +82,29 @@ const optionsFromChildren = (children: ReactNode, group?: string, groupDisabled 
   return options;
 };
 
-export const SelectMenu = ({
-  value,
-  selectedLabel,
-  onValueChange,
-  onOpen,
-  status,
-  children,
-  ariaLabel,
-  ariaDescribedBy,
-  id,
-  title,
-  disabled = false,
-  className = "",
-  style,
-  menuMaxHeight = 280,
-  menuWidth,
-  align = "start",
-  renderOptionIcon,
-  optionDescriptions,
-  search,
-}: SelectMenuProps) => {
+export const SelectMenu = (props: SelectMenuProps) => {
+  const {
+    value,
+    multiple = false,
+    selectedLabel,
+    optionActions,
+    onOpen,
+    status,
+    children,
+    ariaLabel,
+    ariaDescribedBy,
+    id,
+    title,
+    disabled = false,
+    className = "",
+    style,
+    menuMaxHeight = 280,
+    menuWidth,
+    align = "start",
+    renderOptionIcon,
+    optionDescriptions,
+    search,
+  } = props;
   const visible = usePanelVisible();
   const [expanded, setOpen] = useState(false);
   const open = expanded && visible;
@@ -115,8 +124,9 @@ export const SelectMenu = ({
   const menuId = useId();
   const options = useMemo(() => optionsFromChildren(children), [children]);
   const settingsSelect = className.split(/\s+/).includes("settings-select");
-  const selected = options.find((option) => option.value === value);
+  const selected = typeof value === "string" ? options.find((option) => option.value === value) : undefined;
   const selectedText = selectedLabel ?? selected?.label;
+  const optionSelector = multiple ? '[role^="menuitem"]' : '[role="option"]';
   const actionOption = search && options.find(option => option.value === search.actionValue);
   const menuOptions = search ? options.filter(option => option.value !== search.actionValue && search.matches(option.value, searchQuery)) : options;
   const enabledOptions = menuOptions.filter((option) => !option.disabled);
@@ -192,13 +202,13 @@ export const SelectMenu = ({
     queueMicrotask(() => {
       if (!active) return;
       if (search) { searchRef.current!.focus({ preventScroll: true }); return; }
-      const selectedOption = menuRef.current?.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]:not(:disabled)');
-      const first = menuRef.current?.querySelector<HTMLButtonElement>('[role="option"]:not(:disabled)');
+      const selectedOption = menuRef.current?.querySelector<HTMLButtonElement>(`${optionSelector}[${multiple ? "aria-checked" : "aria-selected"}="true"]:not(:disabled)`);
+      const first = menuRef.current?.querySelector<HTMLButtonElement>(`${optionSelector}:not(:disabled)`);
       if (settingsSelect) (openedByKeyboard.current ? first ?? menuRef.current : menuRef.current)?.focus({ preventScroll: true });
       else (selectedOption ?? first)?.focus();
     });
     return () => { active = false; };
-  }, [open, settingsSelect, search]);
+  }, [open, settingsSelect, search, multiple]);
 
   const openMenu = (keyboard = false) => {
     if (disabled || !visible) return;
@@ -210,8 +220,15 @@ export const SelectMenu = ({
   };
 
   const selectValue = (nextValue: string) => {
-    closeMenu(true);
-    onValueChange(nextValue);
+    const action = optionActions?.[nextValue];
+    if (action) { closeMenu(true); action(); return; }
+    if (props.multiple) {
+      props.onValueChange(props.value.includes(nextValue)
+        ? props.value.filter(item => item !== nextValue) : [...props.value, nextValue]);
+    } else {
+      closeMenu(true);
+      props.onValueChange(nextValue);
+    }
   };
 
   const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
@@ -258,7 +275,7 @@ export const SelectMenu = ({
       const start = query.length === 1 ? current + 1 : Math.max(0, current);
       const ordered = [...enabledOptions.slice(start), ...enabledOptions.slice(0, start)];
       const match = ordered.find(item => item.label.toLocaleLowerCase().startsWith(query));
-      if (match) Array.from(menuRef.current!.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+      if (match) Array.from(menuRef.current!.querySelectorAll<HTMLButtonElement>(optionSelector))
         .find(item => item.dataset.value === match.value)!.focus({ preventScroll: !settingsSelect });
       return;
     }
@@ -278,7 +295,7 @@ export const SelectMenu = ({
             : (current + (navigationKey === "ArrowDown" ? 1 : -1) + enabledOptions.length) % enabledOptions.length;
     const nextOption = enabledOptions[nextIndex];
     if (search) { if (nextOption) setActiveSearchValue(nextOption.value); return; }
-    Array.from(menuRef.current!.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+    Array.from(menuRef.current!.querySelectorAll<HTMLButtonElement>(optionSelector))
       .find((item) => item.dataset.value === nextOption?.value)
       ?.focus();
   };
@@ -287,7 +304,8 @@ export const SelectMenu = ({
   const renderOption = (option: SelectOption, action = false) => {
     const showGroup = Boolean(option.group && option.group !== previousGroup);
     previousGroup = option.group || "";
-    const active = option.value === value;
+    const actionItem = Boolean(optionActions?.[option.value]);
+    const active = !actionItem && (typeof value === "string" ? option.value === value : value.includes(option.value));
     const highlighted = action ? option.value === activeSearchValue : option === activeSearchOption;
     return <div key={`${option.group || ""}:${option.value}`} className="mc-select-option-wrap">
       {option.separatorBefore && <div className="mc-select-separator" role="separator"><div /></div>}
@@ -295,9 +313,10 @@ export const SelectMenu = ({
       <button
         id={search ? optionId(option) : undefined}
         type="button"
-        role="option"
+        role={multiple ? actionItem ? "menuitem" : "menuitemcheckbox" : "option"}
         tabIndex={action ? 0 : -1}
-        aria-selected={search ? highlighted : active}
+        aria-selected={multiple ? undefined : search ? highlighted : active}
+        aria-checked={multiple && !actionItem ? active : undefined}
         data-search-active={search && highlighted ? "true" : undefined}
         data-value={option.value}
         title={option.title ?? option.label}
@@ -329,12 +348,20 @@ export const SelectMenu = ({
         aria-describedby={ariaDescribedBy}
         aria-hidden="true"
         tabIndex={-1}
+        multiple={multiple}
         value={value}
         disabled={disabled}
-        onChange={(event) => onValueChange(event.target.value)}
+        onChange={(event) => {
+          if (props.multiple) {
+            const next = Array.from(event.target.selectedOptions, option => option.value);
+            const action = next.find(value => optionActions?.[value]);
+            if (action !== undefined) selectValue(action);
+            else props.onValueChange(next);
+          } else selectValue(event.target.value);
+        }}
         className="mc-select-native-proxy"
       >
-        {!selected && selectedLabel !== undefined && <option value={value}>{selectedLabel}</option>}
+        {!multiple && typeof value === "string" && !selected && selectedLabel !== undefined && <option value={value}>{selectedLabel}</option>}
         {options.map(option => <option key={`${option.group || ""}:${option.value}`} value={option.value} disabled={option.disabled} title={option.title}>{option.label}</option>)}
       </select>
       <button
@@ -345,7 +372,7 @@ export const SelectMenu = ({
         aria-label={`${ariaLabel}，当前：${selectedText || "未选择"}`}
         aria-describedby={ariaDescribedBy}
         aria-expanded={open}
-        aria-haspopup={search ? "dialog" : "listbox"}
+        aria-haspopup={search ? "dialog" : multiple ? "menu" : "listbox"}
         aria-controls={open ? menuId : undefined}
         title={title || selectedText || ariaLabel}
         disabled={disabled}
@@ -367,7 +394,7 @@ export const SelectMenu = ({
         <div
           ref={menuRef}
           id={menuId}
-          role={search ? "dialog" : "listbox"}
+          role={search ? "dialog" : multiple ? "menu" : "listbox"}
           tabIndex={-1}
           aria-label={ariaLabel}
           onKeyDown={event => { if (event.target === event.currentTarget) handleOptionKeyDown(event, activeSearchOption); }}

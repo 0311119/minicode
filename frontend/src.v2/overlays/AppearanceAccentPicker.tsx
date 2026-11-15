@@ -17,13 +17,15 @@ const accountAccents = [
   { id: "black", label: "黑色", color: "neutral" },
 ] as const;
 
-export function AppearanceAccentPicker({ variant, onCustomSelect, active = true }: { variant: AppearanceVariant; onCustomSelect: () => void; active?: boolean }) {
+export function AppearanceAccentPicker({ variant, accentSource, onCustomSelect, active = true }: { variant: AppearanceVariant; accentSource: "chatgpt" | "custom" | undefined; onCustomSelect: () => void; active?: boolean }) {
   const { t } = useI18n();
   const trigger = useRef<HTMLButtonElement>(null);
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
   useEffect(() => { if (!active) setPosition(null); }, [active]);
   const variantLabel = t(variant === "light" ? "浅色" : "深色");
   const ariaLabel = t("{variant}强调色", { variant: variantLabel });
+  const selectedId = accentSource === "chatgpt" ? "default" : "custom";
+  const neutralSwatch = variant === "dark" ? "#ffffff" : "#000000";
   const open = () => {
     const bounds = trigger.current!.getBoundingClientRect();
     setPosition({ x: bounds.right - 180, y: bounds.bottom + 4 });
@@ -32,17 +34,20 @@ export function AppearanceAccentPicker({ variant, onCustomSelect, active = true 
     <button ref={trigger} type="button" className="mc-select-trigger" aria-label={ariaLabel}
       aria-haspopup="menu" aria-expanded={Boolean(position)} onClick={() => position ? setPosition(null) : open()}
       onKeyDown={event => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); open(); } }}>
-      <span className="mc-select-trigger-value"><span className="mc-select-trigger-label">{t("自定义")}</span></span>
+      <span className="mc-select-trigger-value">
+        {selectedId === "default" && <span aria-hidden="true" className="appearance-accent-menu-swatch" style={{ background: neutralSwatch }} />}
+        <span className="mc-select-trigger-label">{t(selectedId === "default" ? "默认" : "自定义")}</span>
+      </span>
       <SettingsSourceIcon icon="chevronDown" size={14} />
     </button>
     {active && position && <ContextMenu position={position} anchor={trigger.current!} className="appearance-accent-menu" ariaLabel={ariaLabel} onClose={() => setPosition(null)} returnFocusTo={trigger.current!}
       items={[
         ...accountAccents.map(accent => ({
           label: t(accent.id === "black" && variant === "dark" ? "白色" : accent.label),
-          icon: <span className="appearance-accent-menu-swatch" style={{ background: accent.color === "neutral" ? variant === "dark" ? "#ffffff" : "#000000" : accent.color }} />,
-          disabled: true, checked: false, checkType: "radio" as const,
+          icon: <span className="appearance-accent-menu-swatch" style={{ background: accent.color === "neutral" ? neutralSwatch : accent.color }} />,
+          disabled: true, checked: selectedId === accent.id, checkType: "radio" as const,
         })),
-        { label: t("自定义"), checked: true, checkType: "radio", onClick: onCustomSelect },
+        { label: t("自定义"), checked: selectedId === "custom", checkType: "radio", onClick: onCustomSelect },
       ]} />}
   </div>;
 }

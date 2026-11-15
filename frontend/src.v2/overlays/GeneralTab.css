@@ -55,7 +55,30 @@
   gap: 4px;
 }
 
+.settings-general-task-path {
+  display: block;
+  flex: 0 1 192px;
+  width: 192px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: clip;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 16px;
+}
+
 .settings-popout-shortcut { display: flex; align-items: center; gap: 8px; }
 .settings-popout-shortcut > span { color: var(--text-secondary); }
+.settings-popout-shortcut .settings-icon-button {
+  width: 26px;
+  height: 26px;
+  padding: 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-tertiary);
+}
 .settings-popout-error { display: block; margin-top: 4px; color: var(--text-primary); }
 .settings-action-button.settings-general-task-reset { border-color: transparent; background: transparent; font-weight: var(--fw-regular); }

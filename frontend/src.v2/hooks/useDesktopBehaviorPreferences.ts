@@ -1,11 +1,18 @@
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
 import { useDesktopPreferences } from "./useDesktopPreferences";
 import { useAppStore } from "../stores";
-import { isDesktop } from "../desktop/runtime";
+import { desktop, isDesktop } from "../desktop/runtime";
 import { mirrorDictationPreferences } from "../lib/dictation-preferences";
 
 export function useDesktopBehaviorPreferences() {
   const { preferences } = useDesktopPreferences();
+  const platform = desktop()?.platformInfo.platform;
+  useLayoutEffect(() => {
+    for (const element of [document.documentElement, document.body]) {
+      if (platform === "darwin" && preferences?.useFontSmoothing) element.style.setProperty("-webkit-font-smoothing", "antialiased");
+      else element.style.removeProperty("-webkit-font-smoothing");
+    }
+  }, [platform, preferences?.useFontSmoothing]);
   useEffect(() => {
     if (preferences) {
       const state = useAppStore.getState();

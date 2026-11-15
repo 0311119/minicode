@@ -19,9 +19,10 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function bindNative() {
+function bindNative(platform = "linux") {
   const initial = { ...defaultWorkbenchPreferences, fileOpenTarget: "minicode", fileOpenTargetPerPath: {}, showBottomPanel: true,
-    defaultTerminalLocation: "bottom", composerPlainTextMode: false, primaryNumberShortcutTarget: "tabs" } as DesktopPreferences;
+    defaultTerminalLocation: "bottom", composerPlainTextMode: false, primaryNumberShortcutTarget: "tabs",
+    dockIconPreference: "app-default", useFontSmoothing: true } as DesktopPreferences;
   const listeners = new Set<(value: DesktopPreferences) => void>();
   const stop = vi.fn();
   const onChanged = vi.fn((listener: (value: DesktopPreferences) => void) => {
@@ -29,11 +30,14 @@ function bindNative() {
   });
   const get = vi.fn(async () => initial), set = vi.fn(async () => initial);
   const getTargets = vi.fn(async (): Promise<DesktopPreferenceTargets> => ({ fileOpenTargets: [], terminalShellTargets: [] }));
-  window.__MINICODE_RUNTIME__ = { desktop: { preferences: { get, set, getTargets, onChanged } } } as never;
+  window.__MINICODE_RUNTIME__ = { desktop: { preferences: { get, set, getTargets, onChanged }, platformInfo: { isDesktop: true, platform, arch: "arm64" } } } as never;
   return { initial, get, set, getTargets, onChanged, stop, listeners, emit: (value: DesktopPreferences) => listeners.forEach(listener => listener(value)) };
 }
 
-afterEach(() => { cleanup(); delete window.__MINICODE_RUNTIME__; vi.clearAllMocks(); });
+afterEach(() => {
+  cleanup(); delete window.__MINICODE_RUNTIME__; vi.clearAllMocks(); vi.restoreAllMocks();
+  for (const element of [document.documentElement, document.body]) element.style.removeProperty("-webkit-font-smoothing");
+});
 
 it("shares one native read and subscription across StrictMode consumers and keeps a live change over a late snapshot", async () => {
   const native = bindNative(), initial = deferred<DesktopPreferences>();
@@ -66,6 +70,53 @@ it("retains the real committed values when an overlapping write fails", async ()
   await act(async () => { second.reject(new Error("Actual disk error")); await b; });
   expect(view.result.current.preferences).toBe(saved);
   expect(pushToast).toHaveBeenCalledWith("Actual disk error", "error");
+});
+
+it("applies committed macOS smoothing to html and body while failed saves retain styles and drafts", async () => {
+  const native = bindNative("darwin");
+  // jsdom does not store this WebKit declaration. Verify the real browser
+  // style commands at their native boundary and retain the committed-save chain.
+  const styles = [document.documentElement, document.body].map(element => ({
+    set: vi.spyOn(element.style, "setProperty"), remove: vi.spyOn(element.style, "removeProperty"),
+  }));
+  useAppStore.setState({ draft: "Keep this unsent appearance draft" });
+  const view = renderHook(() => { useDesktopBehaviorPreferences(); return useDesktopPreferences(); });
+  await waitFor(() => expect(view.result.current.preferences).toBe(native.initial));
+  await act(async () => { await flushComposerDrafts(); });
+  const authored = useAppStore.getState();
+  for (const style of styles) expect(style.set).toHaveBeenCalledExactlyOnceWith("-webkit-font-smoothing", "antialiased");
+  const saving = deferred<DesktopPreferences>(); native.set.mockReturnValueOnce(saving.promise);
+  let saved!: Promise<void>;
+  act(() => { saved = view.result.current.update({ useFontSmoothing: false }); });
+  for (const style of styles) {
+    expect(style.set).toHaveBeenCalledTimes(1);
+    style.remove.mockClear();
+  }
+  const off = { ...native.initial, useFontSmoothing: false };
+  await act(async () => { native.emit(off); saving.resolve(off); await saved; });
+  for (const style of styles) {
+    expect(style.remove).toHaveBeenCalledExactlyOnceWith("-webkit-font-smoothing");
+    style.set.mockClear(); style.remove.mockClear();
+  }
+  native.set.mockRejectedValueOnce(new Error("Actual font smoothing disk error"));
+  await act(async () => { await view.result.current.update({ useFontSmoothing: true }); });
+  expect(view.result.current.preferences).toBe(off);
+  expect(pushToast).toHaveBeenCalledWith("Actual font smoothing disk error", "error");
+  for (const style of styles) {
+    expect(style.set).not.toHaveBeenCalled();
+    expect(style.remove).not.toHaveBeenCalled();
+  }
+  expect(useAppStore.getState()).toBe(authored);
+  expect(useAppStore.getState().draft).toBe("Keep this unsent appearance draft");
+  expect("useFontSmoothing" in authored.workbenchPreferences).toBe(false);
+});
+
+it("removes the inline smoothing declaration outside macOS without writing auto", async () => {
+  bindNative("linux");
+  for (const element of [document.documentElement, document.body]) element.style.setProperty("-webkit-font-smoothing", "antialiased");
+  const view = renderHook(() => { useDesktopBehaviorPreferences(); return useDesktopPreferences(); });
+  await waitFor(() => expect(view.result.current.preferences?.useFontSmoothing).toBe(true));
+  for (const element of [document.documentElement, document.body]) expect(element.style.getPropertyValue("-webkit-font-smoothing")).toBe("");
 });
 
 it("clears an initial read error when a real native change arrives", async () => {

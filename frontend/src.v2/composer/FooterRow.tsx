@@ -9,6 +9,7 @@ import { sendClientCommand } from "../protocol/ws-outbox";
 import { addPickedComposerAttachments, uploadComposerFiles, uploadComposerRemoteFiles } from "./uploads";
 import type { EffortLevel, PermissionMode } from "../stores/types";
 import { formatModelLabel } from "../lib/model-label";
+import { reasoningEffortLabel } from "../lib/reasoning-effort-label";
 import { UsageRing } from "../shell/UsageRing";
 import { openSettings } from "../lib/settings-navigation";
 import { selectableModelsForProvider } from "../lib/provider-models";
@@ -54,15 +55,9 @@ type EffortOption = {
   description: string;
 };
 
-const KNOWN_EFFORT_OPTIONS: Record<string, { label: TranslationKey | "Ultra"; description: TranslationKey }> = {
-  none: { label: "关闭", description: "关闭模型推理" },
-  minimal: { label: "最低", description: "最低推理强度" },
-  low: { label: "低", description: "低推理强度" },
-  medium: { label: "中", description: "中等推理强度" },
-  high: { label: "高", description: "高推理强度" },
-  xhigh: { label: "极高", description: "极高推理强度" },
-  max: { label: "最大", description: "最大推理强度" },
-  ultra: { label: "Ultra", description: "Ultra 推理强度" },
+const KNOWN_EFFORT_DESCRIPTIONS: Record<string, TranslationKey> = {
+  off: "关闭模型推理", minimal: "最低推理强度", low: "低推理强度", medium: "中等推理强度",
+  high: "高推理强度", xhigh: "极高推理强度", max: "最大推理强度", ultra: "Ultra 推理强度", persistent: "持久推理强度",
 };
 
 export const FooterRow = memo(({ sendState, isStopping = false, submitting = false, onSend, onStop, compact = false, minimal = false }: Props) => {
@@ -341,8 +336,8 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     const selectedLevels = selectedOption
       ? normalizeCapabilityEffortLevels(selectedOption.reasoningEffortLevels)
       : normalizeCapabilityEffortLevels(capabilities?.reasoning_effort_levels);
-    const visibleLevels = selectedLevels.filter(level => level !== "max" && level !== "ultra"
-      || preferences?.enabledReasoningEfforts === undefined || preferences.enabledReasoningEfforts.includes(level));
+    const visibleLevels = selectedLevels.filter(level => preferences?.enabledReasoningEfforts === undefined
+      || preferences.enabledReasoningEfforts.includes(level));
     const hasEffort = (capabilities?.model === undefined || capabilities.model === current.currentModel)
       && capabilityBool(capabilities?.reasoning_effort_supported ?? capabilities?.reasoning_effort)
       && visibleLevels.length > 1 && selectedLevels.includes(current.effortLevel);
@@ -464,8 +459,8 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     providerCapabilities?.reasoning_effort_supported ?? providerCapabilities?.reasoning_effort,
   ) && modelEffortLevels.length > 0;
   const visibleReasoningEfforts = preferences?.enabledReasoningEfforts;
-  const composerEffortLevels = modelEffortLevels.filter(level => level !== "max" && level !== "ultra"
-    || visibleReasoningEfforts === undefined || visibleReasoningEfforts.includes(level));
+  const composerEffortLevels = modelEffortLevels.filter(level => visibleReasoningEfforts === undefined
+    || visibleReasoningEfforts.includes(level));
   const effortOptions = supportsReasoningEffort
     ? composerEffortLevels.map((level) => {
       const option = effortOption(level, tr);
@@ -872,8 +867,8 @@ const MenuChoice = ({
 
 const effortOption = (level: EffortLevel, tr: Translate): EffortOption => {
   const normalized = String(level || "").trim().toLowerCase() as EffortLevel;
-  const known = KNOWN_EFFORT_OPTIONS[normalized];
-  if (known) return { id: normalized, label: known.label === "Ultra" ? "Ultra" : tr(known.label), description: tr(known.description) };
+  const known = KNOWN_EFFORT_DESCRIPTIONS[normalized];
+  if (known) return { id: normalized, label: reasoningEffortLabel(normalized, tr), description: tr(known) };
   return {
     id: normalized,
     label: normalized,

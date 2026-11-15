@@ -29,7 +29,7 @@ function bindDesktopLanguage(systemLocale = "en-US") {
     terminalShell: "system", confirmBeforeClose: "keyboardOnly", turnCompletionNotifications: "never",
     permissionNotifications: false, questionNotifications: false, autoArchiveAfterDays: 0,
     localHistoryCompression: false, notificationSound: "none", urlOpenTarget: "external-browser",
-    localUrlOpenTarget: "in-app-browser", showFullUrl: false, annotationScreenshotsMode: "always",
+    localUrlOpenTarget: "in-app-browser", showFullUrl: false, annotationScreenshotsMode: "always", dockIconPreference: "app-default", useFontSmoothing: true,
   };
   let current = initial;
   const listeners = new Set<(value: DesktopPreferences) => void>();

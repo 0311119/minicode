@@ -59,6 +59,28 @@ it("uses Source's manual CSS-family entry only when native enumeration is unavai
   expect(screen.getByRole("button", { name: /^浅色界面字体样式，当前/ })).toHaveProperty("disabled", true);
 });
 
+it("marks the actual default in a manual font menu and restores it after a custom family", async () => {
+  native.families.mockResolvedValue(null);
+  render(<Harness />);
+  const trigger = await screen.findByRole("button", { name: "浅色界面字体", exact: true });
+  fireEvent.click(trigger);
+  const initial = screen.getByRole("menuitemcheckbox", { name: "系统", exact: true });
+  expect(initial.getAttribute("aria-checked")).toBe("true");
+  expect(initial.querySelector('.mc-select-check[data-visible="true"] svg')).toBeTruthy();
+  fireEvent.change(screen.getByRole("textbox", { name: "浅色界面字体自定义值" }), { target: { value: "Native Family" } });
+  fireEvent.click(screen.getByRole("menuitem", { name: "使用自定义字体值" }));
+  await waitFor(() => expect(trigger.textContent).toContain("Native Family"));
+  fireEvent.click(trigger);
+  const reset = screen.getByRole("menuitemcheckbox", { name: "系统", exact: true });
+  expect(reset.getAttribute("aria-checked")).toBe("false");
+  expect(reset.querySelector('.mc-select-check[data-visible="true"]')).toBeNull();
+  fireEvent.click(reset);
+  await waitFor(() => expect(native.changed).toHaveBeenLastCalledWith(expect.objectContaining({ ui: null, uiFace: undefined })));
+  fireEvent.click(trigger);
+  expect(screen.getByRole("menuitemcheckbox", { name: "系统", exact: true }).getAttribute("aria-checked")).toBe("true");
+  expect(native.families).toHaveBeenCalledTimes(1);
+});
+
 it("retires hidden font menus and keeps their uncommitted manual value until explicit cancellation", async () => {
   native.families.mockResolvedValue(null);
   const view = render(<Harness />);

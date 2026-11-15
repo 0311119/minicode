@@ -156,8 +156,8 @@ it("detects compatible local sources and sends only selected detected identities
   fireEvent.click(within(dialog).getByRole("checkbox", { name: "项目", exact: true }));
   fireEvent.click(within(dialog).getByRole("checkbox", { name: "聊天会话", exact: true }));
   expect(within(dialog).getByRole("checkbox", { name: "Hook", exact: true })).toHaveProperty("disabled", true);
-  fireEvent.focus(within(dialog).getByRole("button", { name: "将导入的内容 技能" }));
-  expect(document.querySelector(".settings-import-tooltip")?.textContent).toContain("C:/source/.claude/source-skill → C:/target/source-skill");
+  fireEvent.pointerEnter(within(dialog).getByRole("button", { name: "将导入的内容 技能" }), { pointerType: "mouse" });
+  await waitFor(() => expect(document.querySelector(".settings-import-tooltip")?.textContent).toContain("C:/source/.claude/source-skill → C:/target/source-skill"));
   fireEvent.click(within(dialog).getByRole("button", { name: "导入", exact: true }));
   await waitFor(() => expect(selection).toEqual(["source-skill"]));
   const completed = await screen.findByRole("dialog", { name: "已导入外部智能体配置" });
@@ -183,7 +183,7 @@ it("projects detected provider identity below automatic sync and keeps its real 
   const syncHeading = screen.getByRole("heading", { name: "自动同步" });
   const importHeading = screen.getByRole("heading", { name: "从其他 AI 应用导入" });
   expect(syncHeading.compareDocumentPosition(importHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  expect(screen.getByText("同步已暂停，内容选择会保留")).toBeTruthy();
+  expect(screen.getByText("同步已暂停。你选择的内容已保存")).toBeTruthy();
   const row = importAction.closest(".settings-row")!;
   expect(row.querySelector('[data-provider="claude"] svg')?.getAttribute("width")).toBe("40");
   expect(within(row as HTMLElement).getByText("Claude Code")).toBeTruthy();
@@ -205,8 +205,8 @@ it("keeps sync unavailable before a successful import and persists its actual co
   fireEvent.click(screen.getByRole("switch", { name: "保持导入同步" }));
   await waitFor(() => expect(screen.getByRole("switch", { name: "保持导入同步" }).getAttribute("aria-checked")).toBe("true"));
   fireEvent.click(screen.getByRole("button", { name: "自定义" }));
-  fireEvent.click(within(screen.getByRole("dialog", { name: "同步的内容" })).getByRole("checkbox", { name: "指令" }));
-  fireEvent.click(within(screen.getByRole("dialog", { name: "同步的内容" })).getByRole("button", { name: "保存" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "要同步的内容" })).getByRole("checkbox", { name: "指令" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "要同步的内容" })).getByRole("button", { name: "保存" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   const request = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/sync")).at(-1)!;
   expect(JSON.parse(request[1]!.body as string)).toEqual({ enabled: true, item_types: ["skills", "instructions"] });

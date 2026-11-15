@@ -1,5 +1,5 @@
 /* @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) }));
 vi.mock("../protocol/ws-outbox", () => ({ sendClientCommand: vi.fn(() => true) }));
@@ -40,26 +40,60 @@ it("persists keyboard-selected theme and Source numeric sizes without modifying 
   expect(document.documentElement.getAttribute("data-theme")).toBe("light");
   expect(localStorage.getItem(LS.theme)).toBe("light");
   expect(within(theme).getAllByRole("radio").filter((node) => node.tabIndex === 0)).toHaveLength(1);
-  expect(screen.getByRole("spinbutton", { name: "代码字号" }).closest("details")).toHaveProperty("open", false);
+  expect(screen.getByRole("spinbutton", { name: "代码字体大小" }).closest("details")).toHaveProperty("open", false);
   fireEvent.click(screen.getByText("高级").closest("summary")!);
   expect(screen.getAllByRole("spinbutton")).toHaveLength(2);
   fireEvent.change(screen.getByRole("spinbutton", { name: "界面字号" }), { target: { value: "16" } });
+  expect(useAppStore.getState().textScale).toBe(1);
+  fireEvent.blur(screen.getByRole("spinbutton", { name: "界面字号" }));
   expect(document.documentElement.style.getPropertyValue("--app-text-scale")).toBe(String(16 / 14));
   expect(localStorage.getItem(LS.textScale)).toBe(String(16 / 14));
   expect(screen.queryByRole("spinbutton", { name: "正文字号" })).toBeNull();
   expect(useAppStore.getState().workbenchPreferences.proseSize).toBe(defaultWorkbenchPreferences.proseSize);
-  fireEvent.change(screen.getByRole("spinbutton", { name: "代码字号" }), { target: { value: "18" } });
+  fireEvent.change(screen.getByRole("spinbutton", { name: "代码字体大小" }), { target: { value: "18" } });
+  expect(useAppStore.getState().codeTextScale).toBe(1);
+  fireEvent.keyDown(screen.getByRole("spinbutton", { name: "代码字体大小" }), { key: "Enter" });
   expect(document.documentElement.style.getPropertyValue("--code-text-scale")).toBe(String(18 / 12));
   expect(localStorage.getItem(LS.codeTextScale)).toBe(String(18 / 12));
   expect(screen.getByRole("button", { name: /^浅色界面字体样式/ })).toHaveProperty("disabled", true);
   expect(screen.queryByLabelText("字体连字")).toBeNull();
   expect(screen.queryByRole("radiogroup", { name: "界面字号" })).toBeNull();
-  expect(screen.queryByRole("radiogroup", { name: "代码字号" })).toBeNull();
-  fireEvent.click(within(screen.getByRole("radiogroup", { name: "减少动态效果" })).getByRole("radio", { name: "开" }));
+  expect(screen.queryByRole("radiogroup", { name: "代码字体大小" })).toBeNull();
+  fireEvent.click(within(screen.getByRole("radiogroup", { name: "减少动态效果" })).getByRole("radio", { name: "开启" }));
   expect(document.documentElement.getAttribute("data-reduced-motion")).toBe("true");
 });
 
-it("resets sizes separately from editing behavior and retains custom code snippets", () => {
+it("commits native font-size drafts on blur, Enter and spinner release while retaining saved values during IME", () => {
+  render(<AppearanceTab />);
+  fireEvent.click(screen.getByText("高级").closest("summary")!);
+  const input = screen.getByRole("spinbutton", { name: "界面字号" });
+  expect(input).toHaveProperty("step", "1");
+  fireEvent.change(input, { target: { value: "1" } });
+  expect(input).toHaveProperty("value", "1");
+  expect(localStorage.getItem(LS.textScale)).toBeNull();
+  fireEvent.blur(input);
+  expect(input).toHaveProperty("value", "14");
+  fireEvent.change(input, { target: { value: "15" } });
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+  expect(useAppStore.getState().textScale).toBe(1);
+  expect(input).toHaveProperty("value", "15");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(localStorage.getItem(LS.textScale)).toBe(String(15 / 14));
+  fireEvent.pointerDown(input);
+  fireEvent.change(input, { target: { value: "16" } });
+  expect(useAppStore.getState().textScale).toBe(15 / 14);
+  fireEvent.pointerUp(input);
+  expect(useAppStore.getState().textScale).toBe(16 / 14);
+  fireEvent.change(input, { target: { value: "13.5" } });
+  fireEvent.blur(input);
+  expect(useAppStore.getState().textScale).toBe(13.5 / 14);
+  fireEvent.change(input, { target: { value: "12" } });
+  act(() => useAppStore.getState().setTextScale(1));
+  expect(input).toHaveProperty("value", "14");
+});
+
+it("resets sizes separately from editing behavior and retains custom code snippets", async () => {
   const snippet = { id: "saved", language: "typescript", prefix: "log", body: "console.log($1)", description: "log" };
   useAppStore.setState({ textScale: 16 / 14, codeTextScale: 18 / 14,
     workbenchPreferences: { ...defaultWorkbenchPreferences, proseSize: 17, tabSize: 2, wordWrap: false, formatOnSave: true,
@@ -68,7 +102,7 @@ it("resets sizes separately from editing behavior and retains custom code snippe
 
   fireEvent.click(screen.getByText("高级").closest("summary")!);
 
-  fireEvent.click(screen.getByRole("button", { name: "恢复默认", exact: true }));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重置为默认设置", exact: true })); });
 
   expect(useAppStore.getState()).toMatchObject({ textScale: 1, codeTextScale: 1,
     workbenchPreferences: { proseSize: 17, tabSize: 2, wordWrap: false, formatOnSave: true, aiEnabled: true, aiModel: "saved-model", snippets: [snippet] } });
@@ -80,13 +114,13 @@ it("resets sizes separately from editing behavior and retains custom code snippe
 
 it("retains the unfinished code template when advanced settings are collapsed and reopened", () => {
   render(<AppearanceTab />);
-  expect(screen.getByRole("spinbutton", { name: "代码字号" }).closest("details")).toHaveProperty("open", false);
+  expect(screen.getByRole("spinbutton", { name: "代码字体大小" }).closest("details")).toHaveProperty("open", false);
   const advanced = screen.getByText("高级").closest("summary")!;
   const disclosure = advanced.closest("details") as HTMLDetailsElement;
   expect(disclosure.open).toBe(false);
   fireEvent.click(advanced);
   expect(disclosure.open).toBe(true);
-  expect(screen.getByRole("spinbutton", { name: "代码字号" })).toBeTruthy();
+  expect(screen.getByRole("spinbutton", { name: "代码字体大小" })).toBeTruthy();
   expect(screen.getByRole("switch", { name: "AI 行内预测" })).toBeTruthy();
   fireEvent.click(screen.getByText("自定义代码模板 · 0"));
   fireEvent.change(screen.getByRole("textbox", { name: "模板前缀" }), { target: { value: "draft" } });
@@ -125,18 +159,18 @@ it("captures a search chord without starting a chat, and edits or cancels each b
   fireEvent.click(screen.getByRole("button", { name: "按键搜索" }));
   const search = screen.getByRole("textbox", { name: "请按快捷键搜索" });
   fireEvent.keyDown(search, { key: "n", code: "KeyN", ctrlKey: true });
-  expect(search).toHaveProperty("value", "Ctrl + N");
+  expect(search).toHaveProperty("value", "Ctrl+N");
   expect(screen.queryByText("命令面板")).toBeNull();
   expect(useAppStore.getState()).toMatchObject({ conversationId: "preserved-owner", draft: "preserved draft" });
   fireEvent.click(screen.getByRole("button", { name: "按键搜索" }));
   expect(screen.getByRole("textbox", { name: "搜索快捷键" })).toHaveProperty("value", "");
-  fireEvent.click(screen.getAllByRole("button", { name: "编辑 新建任务" })[1]);
+  fireEvent.click(screen.getAllByRole("button", { name: "编辑 新聊天" })[1]);
   fireEvent.click(screen.getByRole("button", { name: "取消" }));
   expect(useAppStore.getState().shortcutBindings.newConversation).toEqual(["Mod+N", "Mod+Shift+O"]);
-  fireEvent.click(screen.getAllByRole("button", { name: "编辑 新建任务" })[1]);
-  fireEvent.keyDown(screen.getByRole("textbox", { name: "编辑 新建任务" }), { key: "y", code: "KeyY", ctrlKey: true, shiftKey: true });
+  fireEvent.click(screen.getAllByRole("button", { name: "编辑 新聊天" })[1]);
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "编辑 新聊天" }), { key: "y", code: "KeyY", ctrlKey: true, shiftKey: true });
   expect(useAppStore.getState().shortcutBindings.newConversation).toEqual(["Mod+N", "Mod+Shift+Y"]);
-  fireEvent.click(screen.getAllByRole("button", { name: "删除 新建任务 快捷键" })[0]);
+  fireEvent.click(screen.getAllByRole("button", { name: "删除 新聊天 快捷键" })[0]);
   expect(useAppStore.getState().shortcutBindings.newConversation).toEqual(["Mod+Shift+Y"]);
   expect(JSON.parse(localStorage.getItem(LS.shortcutBindings)!)).toMatchObject({ newConversation: ["Mod+Shift+Y"] });
 });

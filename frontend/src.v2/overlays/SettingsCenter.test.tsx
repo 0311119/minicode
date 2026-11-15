@@ -291,7 +291,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
   it("does not fetch provider settings while General is open", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
     render(<SettingsCenter />);
-    expect(screen.getByRole("heading", { name: "常规", level: 2 })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "常规", level: 1 })).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(500); });
     expect(fetchLLMSettingsMock).not.toHaveBeenCalled();
 
@@ -431,11 +431,11 @@ describe("SettingsCenter reasoning effort visibility", () => {
     useAppStore.setState({ settingsTab: "shortcuts", draft: "Retained chat draft" });
     useAppStore.getState().setShortcutBinding("commandPalette", "");
     render(<SettingsCenter />);
-    fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
-    const dialog = await screen.findByRole("dialog", { name: "恢复默认" });
+    fireEvent.click(screen.getByRole("button", { name: "全部恢复默认" }));
+    const dialog = await screen.findByRole("dialog", { name: "重置所有键盘快捷键？" });
     const cancel = within(dialog).getByRole("button", { name: "取消" });
     cancel.focus(); fireEvent.keyDown(cancel, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "恢复默认" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "重置所有键盘快捷键？" })).toBeNull());
     expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, draft: "Retained chat draft" });
     const search = screen.getByRole("searchbox", { name: "搜索设置" });
     search.focus(); fireEvent.keyDown(search, { key: "Escape" });
@@ -506,7 +506,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
   it("uses the desktop page heading without adding a subtitle or composer permission controls", () => {
     render(<SettingsCenter />);
 
-    expect(screen.getByRole("heading", { name: "常规", level: 2 })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "常规", level: 1 })).toBeTruthy();
     expect(screen.queryByText("设置工作方式、消息跟进、过程展示与内容加载。")).toBeNull();
     expect(screen.queryByRole("radiogroup", { name: "默认运行权限" })).toBeNull();
     expect(screen.queryByText("当前模型")).toBeNull();
@@ -590,7 +590,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
 
     expect(screen.getByText("打开终端")).toBeTruthy();
     expect(screen.queryByText("发送消息")).toBeNull();
-    expect(screen.getByRole("button", { name: "编辑 打开终端" }).textContent).toContain("Ctrl+`");
+    expect(within(screen.getByText("打开终端").closest(".settings-shortcut-row") as HTMLElement).getByText("Ctrl+`")).toBeTruthy();
     fireEvent.change(search, { target: { value: "Ctrl+`" } });
     expect(screen.getByRole("button", { name: "编辑 打开终端" })).toBeTruthy();
     fireEvent.change(search, { target: { value: "工作区" } });
@@ -604,8 +604,9 @@ describe("SettingsCenter reasoning effort visibility", () => {
     fireEvent.click(screen.getByRole("button", { name: "外观" }));
     fireEvent.click(document.querySelector<HTMLElement>('[data-settings-tab="appearance"] .settings-appearance-advanced-trigger')!);
 
-    fireEvent.change(screen.getByRole("spinbutton", { name: "代码字号" }), { target: { value: "16" } });
-    fireEvent.click(within(screen.getByRole("radiogroup", { name: "减少动态效果" })).getByRole("radio", { name: "开" }));
+    fireEvent.change(screen.getByRole("spinbutton", { name: "代码字体大小" }), { target: { value: "16" } });
+    fireEvent.blur(screen.getByRole("spinbutton", { name: "代码字体大小" }));
+    fireEvent.click(within(screen.getByRole("radiogroup", { name: "减少动态效果" })).getByRole("radio", { name: "开启" }));
 
     expect(useAppStore.getState().codeTextScale).toBe(16 / 12);
     expect(document.documentElement.style.getPropertyValue("--code-text-scale")).toBe(String(16 / 12));
@@ -617,17 +618,17 @@ describe("SettingsCenter reasoning effort visibility", () => {
     render(<SettingsCenter />);
 
     fireEvent.click(screen.getByRole("button", { name: /^发送快捷键，当前：/ }));
-    fireEvent.click(screen.getByRole("option", { name: "总是使用 ^ + Enter" }));
+    fireEvent.click(screen.getByRole("option", { name: "总是使用 Ctrl + Enter" }));
     fireEvent.click(screen.getByRole("radio", { name: "引导" }));
 
     expect(useAppStore.getState().sendShortcut).toBe("mod-enter");
     expect(useAppStore.getState().followUpBehavior).toBe("steer");
   });
 
-  it("records shortcut edits, rejects conflicts, deletes bindings, and confirms restoring defaults", async () => {
+  it("records shortcut edits, rejects conflicts, deletes bindings, and restores the actual defaults", async () => {
     render(<SettingsCenter />);
     fireEvent.click(screen.getByRole("button", { name: "键盘快捷键" }));
-    expect(screen.queryByRole("button", { name: "恢复默认" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "全部恢复默认" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "编辑 命令面板" }));
     const commandCapture = screen.getByRole("textbox", { name: "编辑 命令面板" });
@@ -645,13 +646,13 @@ describe("SettingsCenter reasoning effort visibility", () => {
     fireEvent.click(screen.getByRole("button", { name: "删除 命令面板 快捷键" }));
     expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual([]);
     expect(screen.queryByRole("button", { name: "删除 命令面板 快捷键" })).toBeNull();
-    expect(screen.getByRole("button", { name: "编辑 命令面板" }).textContent).toContain("未设置");
-    fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
-    const confirmation = await screen.findByRole("dialog", { name: "恢复默认" });
+    expect(within(screen.getByText("命令面板").closest(".settings-shortcut-row") as HTMLElement).getByText("未分配")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "全部恢复默认" }));
+    const confirmation = await screen.findByRole("dialog", { name: "重置所有键盘快捷键？" });
     expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual([]);
-    fireEvent.click(within(confirmation).getByRole("button", { name: "恢复默认" }));
+    fireEvent.click(within(confirmation).getByRole("button", { name: "重置全部" }));
     await waitFor(() => expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(["Mod+K"]));
-    expect(screen.queryByRole("button", { name: "恢复默认" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "全部恢复默认" })).toBeNull();
   });
 
   it("closes settings with Escape after a disabled control releases focus to the document", () => {
@@ -671,10 +672,10 @@ describe("SettingsCenter reasoning effort visibility", () => {
 
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "下载" } });
 
-    expect(screen.getByRole("heading", { name: "常规", level: 2 })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "常规", level: 1 })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "下载, 浏览器" }));
 
-    expect(screen.getByRole("heading", { name: "浏览器", level: 2 })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "浏览器", level: 1 })).toBeTruthy();
     expect(document.querySelectorAll("[data-settings-panel]")).toHaveLength(0);
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "" } });
     expect(screen.getByRole("button", { name: "浏览器" })).toBeTruthy();
@@ -789,7 +790,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     render(<SettingsCenter />);
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "减少动画" } });
     fireEvent.click(screen.getByRole("button", { name: "减少动画, 外观" }));
-    expect(screen.getByRole("heading", { name: "外观", level: 2 })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "外观", level: 1 })).toBeTruthy();
     await waitFor(() => expect(document.activeElement).toBe(within(screen.getByRole("radiogroup", { name: "减少动态效果" })).getByRole("radio", { name: "系统" })));
   });
 
@@ -808,7 +809,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     const destination = within(navigation).getByRole("button", { name: "字号, 外观", exact: true });
     expect(within(navigation).getAllByRole("button")).toHaveLength(1);
     expect(destination.querySelector(".settings-search-result-panel")?.textContent).toBe("外观");
-    expect(within(navigation).queryByText("调整应用界面的基础字号")).toBeNull();
+    expect(within(navigation).queryByText("调整 MiniCode 的基础字号")).toBeNull();
     fireEvent.click(destination);
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("spinbutton", { name: "界面字号" })));
     expect(search).toHaveProperty("value", "字号");
@@ -890,14 +891,14 @@ describe("SettingsCenter reasoning effort visibility", () => {
   it("searches the actual advanced typography and pointer controls without stale size entries", async () => {
     render(<SettingsCenter />);
     const search = screen.getByRole("searchbox", { name: "搜索设置" });
-    fireEvent.change(search, { target: { value: "代码字号" } });
+    fireEvent.change(search, { target: { value: "代码字体大小" } });
     expect(screen.queryByRole("button", { name: /正文字号.*外观/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /编辑器字号.*外观/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "代码字号, 外观" }));
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("spinbutton", { name: "代码字号" })));
+    fireEvent.click(screen.getByRole("button", { name: "代码字体大小, 外观" }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("spinbutton", { name: "代码字体大小" })));
     fireEvent.change(search, { target: { value: "pointer" } });
     fireEvent.click(screen.getByRole("button", { name: "pointer, 外观" }));
-    const pointer = screen.getByRole("switch", { name: "使用手形指针" });
+    const pointer = screen.getByRole("switch", { name: "使用指针光标" });
     await waitFor(() => expect(document.activeElement).toBe(pointer));
     fireEvent.click(pointer);
     expect(useAppStore.getState().pointerCursors).toBe(true);
@@ -917,14 +918,14 @@ describe("SettingsCenter reasoning effort visibility", () => {
     const { container } = render(<SettingsCenter />);
     const page = container.querySelector<HTMLElement>(".settings-center-main")!;
     page.scrollTop = 210; fireEvent.scroll(page);
-    const row = screen.getByText("开源许可证").closest(".settings-row")!;
+    const row = screen.getByText("打开源许可证").closest(".settings-row")!;
     fireEvent.click(within(row as HTMLElement).getByRole("button", { name: "查看" }));
     expect(await screen.findByText("MIT license fixture")).toBeTruthy();
     expect(within(page).getAllByRole("heading", { level: 2 })).toHaveLength(1);
     expect(screen.getByRole("heading", { name: "开源许可证", level: 2 })).toBeTruthy();
     expect(page.scrollTop).toBe(0);
     fireEvent.click(within(page).getByRole("button", { name: "常规", exact: true }));
-    expect(screen.getByRole("heading", { name: "常规", level: 2 })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "常规", level: 1 })).toBeTruthy();
     expect(page.scrollTop).toBe(210);
     expect(useAppStore.getState().draft).toBe("Original unsent draft");
   });
@@ -1032,7 +1033,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
       return true;
     }, async () => {
       render(<SettingsCenter />);
-      expect(screen.getByRole("heading", { name: "插件", level: 2 })).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "插件", level: 1 })).toBeTruthy();
       expect(screen.queryByRole("button", { name: "技能管理", exact: true })).toBeNull();
       expect(screen.queryByText("插件是能力包；技能是工作流；MCP 是外部工具服务。")).toBeNull();
       const toggle = await screen.findByRole("switch", { name: "停用 代码审查" });
@@ -1192,7 +1193,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
   it("omits redundant navigation and section subtitles", async () => {
     render(<SettingsCenter />);
 
-    expect(await screen.findByRole("heading", { name: "常规", level: 2 })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "常规", level: 1 })).toBeTruthy();
     expect(fetchLLMSettingsMock).not.toHaveBeenCalled();
     expect(screen.queryByText("Approvals and status")).toBeNull();
     expect(screen.queryByText("Control how tools and edits are approved")).toBeNull();
@@ -1229,7 +1230,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
   it("renders as a standalone settings page and returns to the workspace", async () => {
     const { container } = render(<SettingsCenter />);
 
-    expect(await screen.findByRole("heading", { name: "常规", level: 2 })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "常规", level: 1 })).toBeTruthy();
     expect(fetchLLMSettingsMock).not.toHaveBeenCalled();
 
     expect(screen.getByRole("main", { name: "设置" })).toBeTruthy();

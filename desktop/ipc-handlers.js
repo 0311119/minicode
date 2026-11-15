@@ -464,6 +464,7 @@ function registerIpcHandlers() {
   }));
   ipcMain.handle("minicode:taskPresence:clear", withMainSender("minicode:taskPresence:clear", event => ctx.taskPresence.releaseOwner(event.sender.id)));
   ipcMain.handle("minicode:preferences:getTargets", withMainSender("minicode:preferences:getTargets", () => preferenceTargets()));
+  ipcMain.handle("minicode:preferences:getDockIconPreviews", withMainSender("minicode:preferences:getDockIconPreviews", () => ctx.dockIcon.getPreviews()));
   ipcMain.handle("minicode:dictation:get", withMainSender("minicode:dictation:get", () => ctx.dictationHotkeys.get()));
   ipcMain.handle("minicode:dictation:getLocalRuntime", withMainSender("minicode:dictation:getLocalRuntime", () => {
     const { apiBaseUrl, runtimeToken, revision } = ctx.getBackendRuntimeConfig();
@@ -519,6 +520,7 @@ function registerIpcHandlers() {
   ipcMain.handle("minicode:preferences:set", withMainSender("minicode:preferences:set", async (_event, patch) => {
     if ("popoutWindowShortcut" in patch) ctx.popoutWindow.update(patch);
     else ctx.desktopPreferences.setPreferences(patch);
+    if ("dockIconPreference" in patch) ctx.dockIcon.sync();
     if ("localeOverride" in patch) ctx.onLocaleChanged();
     if ("macMenuBarEnabled" in patch || "preventSleepWhileRunning" in patch) ctx.taskPresence.syncPreferences();
     const snapshot = await preferencesSnapshot();

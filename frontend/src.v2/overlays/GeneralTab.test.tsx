@@ -11,6 +11,7 @@ const fixture = vi.hoisted(() => ({ update: vi.fn(), updates: vi.fn(), platform:
   localeOverride: "zh-CN", confirmBeforeClose: "keyboardOnly", showFullAccess: true, showBottomPanel: true,
   autoArchiveAfterDays: 0, localHistoryCompression: false, notificationSound: "none", turnCompletionNotifications: "never",
   permissionNotifications: false, questionNotifications: false, showContextWindowUsage: false,
+  enabledReasoningEfforts: ["low", "medium", "high", "xhigh", "ultra", "persistent"],
   defaultWorkspaceFullView: false, popoutWindowShortcut: null as string | null, popoutWindowProjectlessDefault: false, confettiEnabled: false,
   defaultTerminalLocation: "bottom", macMenuBarEnabled: true, preventSleepWhileRunning: false,
 }, targets: null as DesktopPreferenceTargets | null, targetsError: "" }));
@@ -29,7 +30,7 @@ beforeEach(() => {
   fixture.preferences.macMenuBarEnabled = true;
   fixture.preferences.preventSleepWhileRunning = false;
   fixture.preferences.defaultWorkspaceFullView = false; fixture.preferences.popoutWindowProjectlessDefault = false; fixture.preferences.confettiEnabled = false;
-  useAppStore.setState({ draft: "Original unsent draft", attachments: [], composerPlainTextMode: false, sendShortcut: "enter", followUpBehavior: "queue" });
+  useAppStore.setState({ draft: "Original unsent draft", attachments: [], availableModelOptions: [], composerPlainTextMode: false, sendShortcut: "enter", followUpBehavior: "queue" });
 });
 afterEach(cleanup);
 
@@ -66,21 +67,21 @@ it("renders native task power on supported platforms and menu bar availability o
   fixture.platform = "darwin";
   const view = render(<GeneralTab />);
   fireEvent.click(screen.getByRole("switch", { name: "在菜单栏中显示 MiniCode" }));
-  fireEvent.click(screen.getByRole("switch", { name: "任务运行时防止睡眠" }));
+  fireEvent.click(screen.getByRole("switch", { name: "运行时防止系统休眠" }));
   expect(fixture.update.mock.calls).toEqual([[{ macMenuBarEnabled: false }], [{ preventSleepWhileRunning: true }]]);
   fixture.platform = "win32";
   view.rerender(<GeneralTab />);
   expect(screen.queryByRole("switch", { name: "在菜单栏中显示 MiniCode" })).toBeNull();
-  expect(screen.queryByRole("switch", { name: "任务运行时防止睡眠" })).toBeNull();
+  expect(screen.queryByRole("switch", { name: "运行时防止系统休眠" })).toBeNull();
   expect(useAppStore.getState().draft).toBe("Original unsent draft");
 });
 
 it("describes the actual inverse follow-up shortcut for the selected send behavior", () => {
   const view = render(<GeneralTab />);
-  expect(screen.getByText(/按 Ctrl \+ Enter 可对单条消息执行相反行为/)).toBeTruthy();
+  expect(screen.getByText(/按 Ctrl\+⏎ 可对单条消息执行相反行为/)).toBeTruthy();
   act(() => useAppStore.setState({ sendShortcut: "mod-enter" }));
   view.rerender(<GeneralTab />);
-  expect(screen.getByText(/按 Ctrl \+ Shift \+ Enter 可对单条消息执行相反行为/)).toBeTruthy();
+  expect(screen.getByText(/按 Ctrl\+Shift\+⏎ 可对单条消息执行相反行为/)).toBeTruthy();
   expect(screen.getByText("在新聊天中以完整视图打开内容标签页。")).toBeTruthy();
 });
 

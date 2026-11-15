@@ -382,6 +382,8 @@ export interface DesktopPreferences extends DictationPreferences {
   composerPlainTextMode: boolean;
   primaryNumberShortcutTarget: "tabs" | "sidebar";
   externalBrowserLinkShortcut: "unassigned" | "primary" | "alt" | "primaryShift";
+  dockIconPreference: "app-default" | "minicode-system";
+  useFontSmoothing: boolean;
   localeOverride: "zh-CN" | "en-US" | null;
   systemLocale: string;
   fileOpenTarget: FileOpenTargetId;
@@ -403,6 +405,7 @@ export interface DesktopPreferenceTargets {
   fileOpenTargets: FileOpenTarget[];
   terminalShellTargets: Array<{ id: DesktopPreferences["terminalShell"]; label: string }>;
 }
+export interface DockIconPreviews { appDefault: string; minicodeLight: string; minicodeDark: string; }
 export interface DesktopTrayThread {
   conversationId: string;
   title: string;
@@ -525,6 +528,7 @@ export interface MiniCodeDesktop {
     chooseTaskDirectory(): Promise<DesktopPreferences | null>;
     get(): Promise<DesktopPreferences>;
     getTargets(): Promise<DesktopPreferenceTargets>;
+    getDockIconPreviews(): Promise<DockIconPreviews | null>;
     set(patch: DesktopPreferencesPatch): Promise<DesktopPreferences>;
     onChanged(callback: (preferences: DesktopPreferences) => void): () => void;
   };

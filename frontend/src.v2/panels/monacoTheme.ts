@@ -3,6 +3,7 @@ import type { editor } from "monaco-editor";
 import type { ResolvedTheme } from "../stores/types";
 import type * as Monaco from "monaco-editor";
 import type { CodeThemeId } from "../lib/code-themes";
+import { effectiveAppearanceColors } from "../lib/appearance-colors";
 import { createDiffPalette, loadDiffCodeColors, monacoDiffPaletteColors } from "../lib/diff-palette";
 
 export const miniCodeMonacoThemeName = (theme: ResolvedTheme) => `minicode-${theme}`;
@@ -101,7 +102,7 @@ export function defineMiniCodeMonacoTheme(monaco: { editor: { defineTheme: (name
       "diffEditorGutter.removedLineBackground": color("--diff-removed-background"),
     },
   };
-  const chrome = { accent: color("--accent-primary"), surface: color("--surface-base"), ink: color("--text-primary") };
+  const chrome = effectiveAppearanceColors();
   const semantic = { diffAdded: color("--diff-added-foreground"), diffRemoved: color("--diff-removed-foreground") };
   Object.assign(data.colors!, monacoDiffPaletteColors(createDiffPalette(theme,
     { fg: color("--editor-foreground"), bg: color("--editor-background") }, chrome, semantic)));

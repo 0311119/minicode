@@ -142,13 +142,13 @@ export function AppearanceColors({ advanced = false, variant: requestedVariant, 
   };
   if (advanced) return <section className="settings-group">{separateModes && <h3 className="settings-group-title">{t("{variant}主题", { variant: variantLabel })}</h3>}<div className="settings-card settings-appearance-colors-advanced">
       <AppearanceFonts advanced variant={variant} fonts={fonts} onChange={next => patchPreferences(variant, { fonts: next })} active={active} />
-      {supportsTranslucency && <div className="settings-row">
+      {supportsTranslucency && <div className="settings-row settings-row-compact">
         <div className="settings-row-copy"><div className="settings-row-title">{t("半透明侧栏")}</div></div>
         <div className="settings-row-control"><button type="button" className="settings-toggle" role="switch"
           aria-label={t("{variant}半透明侧栏", { variant: variantLabel })} aria-checked={!opaqueWindows}
           data-active={String(!opaqueWindows)} onClick={() => patchTheme({ opaqueWindows: !opaqueWindows })}><span /></button></div>
       </div>}
-      <div className="settings-row">
+      <div className="settings-row settings-row-compact">
         <div className="settings-row-copy"><div className="settings-row-title">{t("对比度")}</div></div>
         <div className="settings-row-control"><div className="appearance-contrast-control">
           <input className="appearance-contrast-slider cursor-pointer" type="range" min={0} max={100} step={1} value={contrast}
@@ -160,16 +160,16 @@ export function AppearanceColors({ advanced = false, variant: requestedVariant, 
       </div>
   </div></section>;
   return <section className="settings-card settings-appearance-colors" aria-label={t("主题")}>
-    <div className="settings-row appearance-theme-heading"><h4 className="settings-row-title">{separateModes ? t("{variant}主题", { variant: variantLabel }) : t("主题")}</h4><div className="appearance-theme-heading-controls">
+    <div className="settings-row settings-row-compact appearance-theme-heading"><h4 className="settings-row-title">{separateModes ? t("{variant}主题", { variant: variantLabel }) : t("主题")}</h4><div className="appearance-theme-heading-controls">
       <AppearanceThemeSharing key={variant} variant={variant} snapshot={snapshot} onImport={importTheme} active={active} />
       <AppearanceCodeThemePicker variant={variant} colors={effective} value={codeThemeId} onSelect={id => setCodeThemeId(variant, id)} active={active} />
     </div></div>
-    {roles.map(({ role, label, input }) => <div className="settings-row" key={role}>
+    {roles.map(({ role, label, input }) => <div className="settings-row settings-row-compact" key={role}>
       <div className="settings-row-copy"><div className="settings-row-title">{t(label)}</div></div>
       <div className="settings-row-control">
-        {role === "accent" && <AppearanceAccentPicker variant={variant} onCustomSelect={() => setColor(variant, "accent", effective.accent)} active={active} />}
-        <ColorControl key={`${variant}:${role}`} label={t(input, { variant: variantLabel })}
-          value={effective[role]} onChange={value => setColor(variant, role, value)} active={active} />
+        {role === "accent" && <AppearanceAccentPicker variant={variant} accentSource={accentSource} onCustomSelect={() => setColor(variant, "accent", effective.accent)} active={active} />}
+        {(role !== "accent" || accentSource !== "chatgpt") && <ColorControl key={`${variant}:${role}`} label={t(input, { variant: variantLabel })}
+          value={effective[role]} onChange={value => setColor(variant, role, value)} active={active} />}
       </div>
     </div>)}
     <AppearanceFonts variant={variant} fonts={fonts} onChange={next => patchPreferences(variant, { fonts: next })} active={active} />

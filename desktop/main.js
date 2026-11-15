@@ -1,4 +1,4 @@
-const { app, BrowserWindow, crashReporter, dialog, globalShortcut, Menu, nativeImage, Notification, powerMonitor, powerSaveBlocker, protocol, safeStorage, session, shell, Tray, webContents } = require("electron");
+const { app, BrowserWindow, crashReporter, dialog, globalShortcut, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, protocol, safeStorage, session, shell, Tray, webContents } = require("electron");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
@@ -35,6 +35,7 @@ const { createPetActionBridge } = require("./pet-action-bridge");
 const { createDictationHotkeys } = require("./dictation-hotkeys");
 const { createPopoutWindow } = require("./popout-window");
 const { createTaskPresence } = require("./task-presence");
+const { createDockIcon } = require("./dock-icon");
 const { RemoteDesktop } = require("./remote-desktop");
 let remoteDesktop = null;
 let petManager = null;
@@ -50,6 +51,7 @@ const popoutWindow = createPopoutWindow({ globalShortcut, preferences: desktopPr
   getWindowMenuState: window => applicationMenuStates.get(window),
   getWindowRecord: windowManager.getWindowRecord, focusMainWindow: windowManager.focusMainWindow,
   onError: error => dialog.showErrorBox("Popout Window", error.message) });
+const dockIcon = createDockIcon({ app, nativeTheme, nativeImage, getPreferences: desktopPreferences.getPreferences });
 app.on("browser-window-focus", (_event, window) => {
   dictationHotkeys.noteFocusedWindow(window);
   if (windowManager.getMainWindows().includes(window)) popoutWindow.noteFocusedWindow(window);
@@ -1297,6 +1299,7 @@ ipcHandlers.init({
   completePetAction: (ownerId, result) => petActionBridge.complete(ownerId, result),
   getRemoteDesktop,
   desktopPreferences,
+  dockIcon,
   taskPresence,
   onLocaleChanged: () => { buildApplicationMenu(); taskPresence.syncPreferences(); },
   popoutWindow,
@@ -1472,6 +1475,7 @@ let rollbackPreparationInProgress = false;
 
 async function drainDesktopResources() {
   try {
+    dockIcon.dispose();
     popoutWindow.dispose();
     taskPresence.dispose();
     await dictationHotkeys.dispose();
@@ -1568,6 +1572,7 @@ app.on("child-process-gone", (_event, details) => {
 
 app.whenReady().then(async () => {
   app.setAppUserModelId("MiniCode.Desktop");
+  dockIcon.initialize();
   mcpAppSandbox = createMcpAppSandbox({ session });
   installRendererCspHeaders();
   if (process.defaultApp && process.argv.length >= 2) {

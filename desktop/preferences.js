@@ -6,6 +6,7 @@ const os = require("node:os");
 const { atomicWriteTextSync } = require("./utils");
 const { FILE_OPEN_TARGET_IDS, fileOpenTarget, fileOpenTargets } = require("./open-targets");
 const { isNotificationSound } = require("./notification-sounds");
+const reasoningEffortOptions = require("./reasoning-effort-options.json");
 
 const DEFAULT_PREFERENCES = Object.freeze({
   fileOpenTarget: "minicode",
@@ -14,7 +15,7 @@ const DEFAULT_PREFERENCES = Object.freeze({
   defaultPermissionMode: "confirm",
   showFullAccess: true,
   showContextWindowUsage: false,
-  enabledReasoningEfforts: ["low", "medium", "high", "xhigh", "ultra", "persistent"],
+  enabledReasoningEfforts: reasoningEffortOptions.default,
   localeOverride: null,
   terminalShell: process.platform === "win32" ? "powershell" : "system",
   confirmBeforeClose: "keyboardOnly",
@@ -40,6 +41,8 @@ const DEFAULT_PREFERENCES = Object.freeze({
   annotationScreenshotsMode: "always",
   primaryNumberShortcutTarget: "tabs",
   externalBrowserLinkShortcut: "primary",
+  dockIconPreference: "app-default",
+  useFontSmoothing: true,
   speechEnabled: false,
   speechProvider: "",
   speechModel: "",
@@ -78,6 +81,8 @@ const OPTIONS = {
   annotationScreenshotsMode: ["always", "necessary"],
   primaryNumberShortcutTarget: ["tabs", "sidebar"],
   externalBrowserLinkShortcut: ["unassigned", "primary", "alt", "primaryShift"],
+  dockIconPreference: ["app-default", "minicode-system"],
+  useFontSmoothing: [true, false],
   speechEnabled: [true, false],
   speechProvider: ["", "openai", "anthropic", "custom"],
 };
@@ -108,7 +113,7 @@ function setPreferences(patch) {
     if (key === "defaultTaskDirectory" && (value === null || typeof value === "string" && path.isAbsolute(value))) continue;
     if (key === "notificationSound" && isNotificationSound(value)) continue;
     if (key === "enabledReasoningEfforts" && Array.isArray(value)
-      && value.every(level => ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"].includes(level))) continue;
+      && value.every(level => reasoningEffortOptions.levels.includes(level))) continue;
     if (DICTATION_KEYS.includes(key) && isDictationValue(key, value)) continue;
     if (!OPTIONS[key]?.includes(value)) throw new Error(`Unsupported desktop preference: ${key}`);
   }

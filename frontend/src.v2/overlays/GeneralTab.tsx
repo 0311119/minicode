@@ -1,5 +1,5 @@
 import { useI18n, type TranslationKey } from "../i18n";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { FollowUpBehavior, SendShortcut } from "../stores/types";
 import { desktop, isDesktop } from "../desktop/runtime";
@@ -10,8 +10,12 @@ import { FileOpenTargetIcon } from "../components/FileOpenTargetIcon";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { useDesktopPreferenceTargets } from "../hooks/useDesktopPreferenceTargets";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import { Pencil, ShieldAlert, X } from "lucide-react";
-import { formatShortcut, shortcutFromEvent, toElectronAccelerator } from "../lib/keyboard-shortcuts";
+import { ShieldAlert, X } from "lucide-react";
+import { SettingsHotkeySourceIcon } from "./SettingsHotkeySourceIcon";
+import { formatShortcutForDisplay, shortcutFromEvent, toElectronAccelerator } from "../lib/keyboard-shortcuts";
+import { apiBase, authHeaders, errorMessageFromResponseText, fetchDraftModelSelection, fetchWithTimeout } from "../protocol/api";
+import reasoningEffortOptions from "../../../desktop/reasoning-effort-options.json";
+import { reasoningEffortLabel } from "../lib/reasoning-effort-label";
 import { notificationSoundWav } from "./notificationSoundImport";
 import "./GeneralTab.css";
 import { setPluginsFeatureEnabled, usePluginsFeature } from "../hooks/usePluginsFeature";
@@ -70,22 +74,22 @@ export const GeneralTab = ({
   const setSendShortcut = useAppStore((s) => s.setSendShortcut);
   const followUpBehavior = useAppStore((s) => s.followUpBehavior);
   const setFollowUpBehavior = useAppStore((s) => s.setFollowUpBehavior);
-  const modifierSymbol = navigator.platform.startsWith("Mac") ? "⌘" : "^";
-  const invertFollowUpShortcutLabel = formatShortcut(sendShortcut === "enter" ? "Mod+Enter" : "Mod+Shift+Enter");
+  const modifierSymbol = navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl";
+  const invertFollowUpShortcutLabel = formatShortcutForDisplay(sendShortcut === "enter" ? "Mod+Enter" : "Mod+Shift+Enter");
   return (
     <div className="settings-general-groups">
       {isDesktop() && <DesktopGeneralPreferences active={active} onOpenLicenses={onOpenLicenses} />}
-      <SettingsGroup title={t("输入框")}>
+      <SettingsGroup title={t("编辑器")}>
         <PlainTextComposerPreference />
         {isDesktop() && <ComposerContextUsagePreference />}
-        <SettingsRow title={t("发送快捷键")} description={t("选择按 Enter 时是发送提示还是插入新行")}>
+        <SettingsRow title={t("发送快捷键")} description={t("选择按 Enter 时是发送提示词还是换行")}>
           <SelectMenu ariaLabel={t("发送快捷键")} className="settings-select settings-select-regular" align="end" value={sendShortcut}
             disabled={!active} onValueChange={(value) => setSendShortcut(value as SendShortcut)}>
             {SEND_SHORTCUT_CHOICES.map(choice => <option key={choice.id} value={choice.id} title={t(choice.title)}>{t(choice.label, { modifierSymbol })}</option>)}
           </SelectMenu>
         </SettingsRow>
-        <SettingsRow title={t("跟进行为")} description={t("MiniCode 运行时将后续消息排队，或引导当前任务。按 {invertFollowUpShortcutLabel} 可对单条消息执行相反行为。", { invertFollowUpShortcutLabel })}>
-          <SegmentedPreference label={t("跟进行为")} value={followUpBehavior} choices={FOLLOW_UP_CHOICES}
+        <SettingsRow title={t("后续消息处理方式")} description={t("MiniCode 运行时将后续消息排队，或引导当前任务。按 {invertFollowUpShortcutLabel} 可对单条消息执行相反行为。", { invertFollowUpShortcutLabel })}>
+          <SegmentedPreference label={t("后续消息处理方式")} value={followUpBehavior} choices={FOLLOW_UP_CHOICES}
             onSelect={setFollowUpBehavior} disabled={!active} />
         </SettingsRow>
       </SettingsGroup>
@@ -108,8 +112,8 @@ const ComposerContextUsagePreference = () => {
   const { t } = useI18n();
   const { preferences, update } = useDesktopPreferences();
   if (!preferences) return null;
-  return <SettingsRow title={t("在输入框中显示上下文用量")} description="">
-    <button type="button" className="settings-toggle" role="switch" aria-label={t("在输入框中显示上下文用量")}
+  return <SettingsRow title={t("显示上下文窗口使用情况")} description="">
+    <button type="button" className="settings-toggle" role="switch" aria-label={t("显示上下文窗口使用情况")}
       aria-checked={preferences.showContextWindowUsage} data-active={preferences.showContextWindowUsage}
       onClick={() => void update({ showContextWindowUsage: !preferences.showContextWindowUsage })}><span /></button>
   </SettingsRow>;
@@ -120,8 +124,8 @@ const PlainTextComposerPreference = () => {
   const plain = useAppStore(state => state.composerPlainTextMode);
   const setPlain = useAppStore(state => state.setComposerPlainTextMode);
   const [saving, setSaving] = useState(false);
-  return <SettingsRow title={t("纯文本输入")} description={t("编写消息时，将代码、Markdown 和链接保留为字面文本。")}>
-    <button type="button" className="settings-toggle" role="switch" aria-label={t("纯文本输入")}
+  return <SettingsRow title={t("纯文本编辑器")} description={t("编写消息时，将代码、Markdown 和链接保留为纯文本")}>
+    <button type="button" className="settings-toggle" role="switch" aria-label={t("纯文本编辑器")}
       aria-checked={plain} data-active={plain} disabled={saving} onClick={async () => {
         setSaving(true);
         try { await setPlain(!plain); }
@@ -140,6 +144,82 @@ const SettingsRow = ({ title, description, children }: { title: string; descript
     <div className="settings-row-control">{children}</div>
   </div>
 );
+
+let taskPathCanvas: CanvasRenderingContext2D;
+
+const TaskDirectoryPath = ({ text }: { text: string }) => {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [displayed, setDisplayed] = useState(text);
+  useLayoutEffect(() => {
+    const element = ref.current!;
+    const measure = () => {
+      const width = Math.floor(element.clientWidth);
+      if (width <= 0) return;
+      const style = window.getComputedStyle(element);
+      taskPathCanvas ??= document.createElement("canvas").getContext("2d")!;
+      taskPathCanvas.font = [style.fontStyle || "normal", style.fontVariant || "normal", style.fontWeight || "400", style.fontSize, style.fontFamily].join(" ");
+      if (!text || taskPathCanvas.measureText(text).width <= width) { setDisplayed(text); return; }
+      const characters = Array.from(text);
+      let start = 0, end = characters.length - 1, result = "…";
+      while (start <= end) {
+        const count = Math.floor((start + end) / 2);
+        const suffix = Math.floor(count / 2);
+        const candidate = `${characters.slice(0, count - suffix).join("")}…${characters.slice(characters.length - suffix).join("")}`;
+        if (taskPathCanvas.measureText(candidate).width <= width) { result = candidate; start = count + 1; }
+        else end = count - 1;
+      }
+      setDisplayed(result);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [text]);
+  return <span ref={ref} className="settings-general-task-path" title={displayed !== text ? text : undefined}>{displayed}</span>;
+};
+
+const resetHiddenGlobalEffort = async (level: string) => {
+  const global = await fetchDraftModelSelection("");
+  if (global.configured_reasoning_effort !== level) return;
+  const defaults = global.default_model_selection;
+  const model = global.available_model_options?.find(option => option.model === defaults?.model);
+  if (!defaults || !model || !reasoningEffortOptions.levels.includes(model.default_reasoning_effort)) return;
+  if (defaults.provider !== "openai" && defaults.provider !== "custom") throw new Error("The configured provider cannot save a global reasoning effort through settings.");
+  const response = await fetchWithTimeout(new URL("/api/llm/settings", apiBase()), {
+    method: "PUT", headers: authHeaders({ "content-type": "application/json" }),
+    body: JSON.stringify({ confirm_sensitive_change: true, [defaults.provider]: { reasoning_effort: model.default_reasoning_effort } }),
+  });
+  if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+};
+
+const ReasoningEffortVisibility = ({ active }: { active: boolean }) => {
+  const { t } = useI18n();
+  const models = useAppStore(state => state.availableModelOptions);
+  const { preferences, update } = useDesktopPreferences();
+  const [saving, setSaving] = useState(false);
+  const supported = new Set(models.flatMap(model => model.reasoningEffortLevels));
+  const available = reasoningEffortOptions.levels.filter(level => supported.has(level));
+  if (!preferences || available.length === 0) return null;
+  const enabled = preferences.enabledReasoningEfforts;
+  const save = async (next: string[], reset = false) => {
+    setSaving(true);
+    try {
+      if (!reset) for (const level of ["max", "ultra"]) {
+        if (enabled.includes(level) && !next.includes(level)) await resetHiddenGlobalEffort(level);
+      }
+      await update({ enabledReasoningEfforts: next });
+    } catch (reason) { pushToast(reason instanceof Error ? reason.message : String(reason), "error"); }
+    finally { setSaving(false); }
+  };
+  return <SettingsRow title={t("可用推理强度")} description={t("选择在模型控件中显示哪些推理强度级别。可用性因模型而异。")}>
+    <SelectMenu multiple ariaLabel={t("可用推理强度")} className="settings-select settings-select-regular" align="end" menuWidth={240}
+      disabled={!active || saving} value={enabled} selectedLabel={t("已选择 {count} 个", { count: available.filter(level => enabled.includes(level)).length })}
+      onValueChange={next => void save(next)} optionActions={{ default: () => void save([...reasoningEffortOptions.default], true) }}>
+      <option value="default" disabled={saving}>{t("默认")}</option>
+      {available.map(level => <option key={level} value={level} disabled={saving || level === "persistent"}>{reasoningEffortLabel(level, t)}</option>)}
+    </SelectMenu>
+  </SettingsRow>;
+};
 
 const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean; onOpenLicenses?: () => void }) => {
   const { t, locale } = useI18n();
@@ -179,8 +259,8 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
       </SettingsRow>
     </SettingsGroup>
     <SettingsGroup title={t("常规")}>
-      <SettingsRow title={t("无项目任务文件夹")} description={t("在项目外启动的任务默认存储数据的位置。")}>
-        <code className="settings-general-task-path" title={preferences.defaultTaskDirectory}>{preferences.defaultTaskDirectory}</code>
+      <SettingsRow title={t("项目外聊天文件夹")} description={t("在项目外发起的聊天，其数据的默认存储位置。")}>
+        <TaskDirectoryPath text={preferences.defaultTaskDirectory} />
         <div className="settings-general-task-actions">
           <button type="button" className="settings-action-button" disabled={changingTaskDirectory} aria-busy={changingTaskDirectory} onClick={() => {
             setChangingTaskDirectory(true);
@@ -200,12 +280,12 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
         </SelectMenu>
         {targetsError && <p role="alert">{targetsError}</p>}
       </SettingsRow>
-      <SettingsRow title={t("集成终端 Shell")} description={t("选择要在集成终端中打开的 Shell。")}>
+      {desktop()!.platformInfo.platform === "win32" && <SettingsRow title={t("集成终端 Shell")} description={t("选择要在集成终端中打开的 Shell。")}>
         <SelectMenu ariaLabel={t("集成终端 Shell")} className="settings-select settings-select-regular" align="end" disabled={!active || !targets} selectedLabel={!targets ? t("正在读取桌面设置…") : undefined}
           value={preferences.terminalShell} onValueChange={(value) => void update({ terminalShell: value as typeof preferences.terminalShell })}>
           {targets?.terminalShellTargets.map((target) => <option key={target.id} value={target.id}>{target.label}</option>)}
         </SelectMenu>
-      </SettingsRow>
+      </SettingsRow>}
       <SettingsRow title={t("语言")} description={t("应用界面语言。")}>
         <SelectMenu ariaLabel={t("语言")} className="settings-select settings-select-regular" align="end" menuWidth={240} search={languagePicker.search}
           disabled={!active} value={preferences.localeOverride ?? "auto"} onValueChange={(value) => void update({ localeOverride: value === "auto" ? null : value as "zh-CN" | "en-US" })}>
@@ -228,38 +308,34 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
           aria-checked={preferences.defaultWorkspaceFullView} data-active={preferences.defaultWorkspaceFullView}
           onClick={() => void update({ defaultWorkspaceFullView: !preferences.defaultWorkspaceFullView })}><span /></button>
       </SettingsRow>
-      <SettingsRow title={t("自动下载更新")} description={t("发现新版本时自动下载；安装前仍会确认并检查未保存的工作。关闭后可在“帮助”菜单手动下载。")}>
-        <button type="button" className="settings-toggle" role="switch" aria-label={t("自动下载更新")}
-          aria-checked={preferences.autoDownloadUpdates} data-active={preferences.autoDownloadUpdates}
-          onClick={() => void update({ autoDownloadUpdates: !preferences.autoDownloadUpdates })}><span /></button>
-      </SettingsRow>
       {desktop()!.platformInfo.platform === "win32" && <StartupAppsPreference active={active} />}
       <SettingsRow title={t("底部面板")} description={t("在应用顶部显示底部面板入口。") }>
         <button type="button" className="settings-toggle" role="switch" aria-label={t("底部面板")}
           aria-checked={preferences.showBottomPanel} data-active={preferences.showBottomPanel}
           onClick={() => void update({ showBottomPanel: !preferences.showBottomPanel })}><span /></button>
       </SettingsRow>
-      <SettingsRow title={t("默认终端位置")} description={t("选择终端快捷键和环境动作打开终端标签页的位置。")}>
+      {preferences.showBottomPanel && <SettingsRow title={t("默认终端位置")} description={t("选择终端快捷键和环境动作打开终端标签页的位置。")}>
         <SegmentedPreference label={t("默认终端位置")} value={preferences.defaultTerminalLocation} choices={TERMINAL_LOCATION_CHOICES}
           onSelect={location => void update({ defaultTerminalLocation: location })} disabled={!active} />
-      </SettingsRow>
-      {desktop()!.platformInfo.platform !== "win32" && <SettingsRow title={t("任务运行时防止睡眠")} description={t("MiniCode 执行任务时保持电脑唤醒。")}>
-        <button type="button" className="settings-toggle" role="switch" aria-label={t("任务运行时防止睡眠")}
+      </SettingsRow>}
+      {desktop()!.platformInfo.platform !== "win32" && <SettingsRow title={t("运行时防止系统休眠")} description={t("MiniCode 执行任务时保持电脑唤醒。")}>
+        <button type="button" className="settings-toggle" role="switch" aria-label={t("运行时防止系统休眠")}
           aria-checked={preferences.preventSleepWhileRunning} data-active={preferences.preventSleepWhileRunning}
           onClick={() => void update({ preventSleepWhileRunning: !preferences.preventSleepWhileRunning })}><span /></button>
       </SettingsRow>}
-      <SettingsRow title={t("自动归档闲置聊天")} description={t("在一段时间没有活动后归档本地聊天。") }>
-        <SelectMenu ariaLabel={t("自动归档闲置聊天")} className="settings-select settings-select-regular" align="end" disabled={!active}
+      <SettingsRow title={t("自动归档不活跃的聊天")} description={t("将一段时间未活动的本地聊天归档") }>
+        <SelectMenu ariaLabel={t("自动归档不活跃的聊天")} className="settings-select settings-select-regular" align="end" disabled={!active}
           value={String(preferences.autoArchiveAfterDays)} onValueChange={value => void update({ autoArchiveAfterDays: Number(value) as typeof preferences.autoArchiveAfterDays })}>
           {[0, 1, 7, 14, 30, 90].map(days => <option key={days} value={days}>{days === 0 ? t("从不") : t("{count} 天", { count: days })}</option>)}
         </SelectMenu>
       </SettingsRow>
-      <SettingsRow title={t("压缩本地聊天历史")} description={t("压缩较早的本地聊天历史以节省磁盘空间。重启 MiniCode 后生效。") }>
-        <button type="button" className="settings-toggle" role="switch" aria-label={t("压缩本地聊天历史")}
+      <SettingsRow title={t("压缩本地保存的聊天历史记录")} description={t("压缩较早的本地聊天历史以节省磁盘空间。重启 MiniCode 后生效。") }>
+        <button type="button" className="settings-toggle" role="switch" aria-label={t("压缩本地保存的聊天历史记录")}
           aria-checked={preferences.localHistoryCompression} data-active={preferences.localHistoryCompression}
           onClick={() => void update({ localHistoryCompression: !preferences.localHistoryCompression })}><span /></button>
       </SettingsRow>
-      <SettingsRow title={t("开源许可证")} description={t("已打包依赖的第三方声明。") }>
+      <ReasoningEffortVisibility active={active} />
+      <SettingsRow title={t("打开源许可证")} description={t("已打包依赖的第三方声明。") }>
         <button type="button" className="settings-action-button" onClick={onOpenLicenses}>{t("查看")}</button>
       </SettingsRow>
       <PluginsFeaturePreference />
@@ -304,9 +380,9 @@ const PopoutWindowPreferences = ({ active }: { active: boolean }) => {
   return <SettingsGroup title={t("弹出窗口")}>
     <SettingsRow title={t("弹出窗口快捷键")} description={<>{t("为弹出窗口设置全局快捷键。不设置则保持关闭。")}{(error || captureError) && <span className="settings-popout-error" role="alert">{error || captureError}</span>}</>}>
       <div className="settings-popout-shortcut" data-shortcut-recording={capturing || undefined}>
-        <span>{capturing ? t("按下快捷键…") : preferences.popoutWindowShortcut ? formatShortcut(preferences.popoutWindowShortcut.replace("CommandOrControl", "Mod")) : t("关闭")}</span>
-        <button type="button" className="settings-icon-button" aria-label={t("为“弹出窗口快捷键”设置快捷键")} disabled={saving} onClick={() => { setCaptureError(""); setCapturing(!capturing); }}><Pencil size={14} /></button>
-        {preferences.popoutWindowShortcut && <button type="button" className="settings-icon-button" aria-label={t("清除弹出窗口快捷键")} disabled={saving} onClick={() => void save(null)}><X size={14} /></button>}
+        <span>{capturing ? t("按下快捷键…") : preferences.popoutWindowShortcut ? formatShortcutForDisplay(preferences.popoutWindowShortcut.replace("CommandOrControl", "Mod")) : t("关闭")}</span>
+        <button type="button" className="settings-icon-button" aria-label={t("为“弹出窗口快捷键”设置快捷键")} disabled={saving} onClick={() => { setCaptureError(""); setCapturing(!capturing); }}><SettingsHotkeySourceIcon icon="pencil" /></button>
+        {preferences.popoutWindowShortcut && <button type="button" className="settings-icon-button" aria-label={t("清除弹出窗口快捷键")} disabled={saving} onClick={() => void save(null)}><SettingsHotkeySourceIcon icon="trash" /></button>}
       </div>
     </SettingsRow>
     <SettingsRow title={t("默认使用独立聊天")} description={t("在任何项目外开始新聊天")}>
@@ -404,16 +480,16 @@ const DesktopNotificationPreferences = ({ active }: { active: boolean }) => {
   if (!preferences) return null;
   return (
     <SettingsGroup title={t("通知")}>
-      <SettingsRow title={t("任务完成通知")} description={t("任务或回复完成时提醒。")}>
-        <SelectMenu ariaLabel={t("任务完成通知")} className="settings-select settings-select-regular" align="end" disabled={!active} value={preferences.turnCompletionNotifications} onValueChange={(value) => void update({ turnCompletionNotifications: value as typeof preferences.turnCompletionNotifications })}>
+      <SettingsRow title={t("轮次完成通知")} description={t("设置 MiniCode 完成后何时提醒你")}>
+        <SelectMenu ariaLabel={t("轮次完成通知")} className="settings-select settings-select-regular" align="end" disabled={!active} value={preferences.turnCompletionNotifications} onValueChange={(value) => void update({ turnCompletionNotifications: value as typeof preferences.turnCompletionNotifications })}>
           <option value="never">{t("从不")}</option><option value="onlyWhenUnfocused">{t("仅在应用未聚焦时")}</option><option value="always">{t("始终")}</option>
         </SelectMenu>
       </SettingsRow>
-      {([['permissionNotifications', t("权限请求通知")], ['questionNotifications', t("问题通知")]] as const).map(([key, label]) => <SettingsRow key={key} title={label} description={key === 'permissionNotifications' ? t("需要批准访问权限时提醒。") : t("需要你回答问题时提醒。")}>
+      {([['permissionNotifications', t("启用权限通知")], ['questionNotifications', t("启用问题通知")]] as const).map(([key, label]) => <SettingsRow key={key} title={label} description={key === 'permissionNotifications' ? t("当对话中需要你批准时显示提醒") : t("当对话中有人提问时显示提醒")}>
         <button type="button" className="settings-toggle" role="switch" aria-label={label} aria-checked={preferences[key]} data-active={preferences[key]} onClick={() => void update({ [key]: !preferences[key] })}><span /></button>
       </SettingsRow>)}
-      <SettingsRow title={t("通知声音")} description={t("任务完成、权限请求和提问时播放的声音。") }>
-        <SelectMenu ariaLabel={t("通知声音")} className="settings-select settings-select-regular" align="end" disabled={!active || soundImporting}
+      <SettingsRow title={t("通知提示音")} description={t("任务完成、请求权限和提问时的提示音") }>
+        <SelectMenu ariaLabel={t("通知提示音")} className="settings-select settings-select-regular" align="end" disabled={!active || soundImporting}
           value={typeof preferences.notificationSound === "object" ? "custom" : preferences.notificationSound}
           onValueChange={value => void setNotificationSound(value)}>
           <option value="default">{t("默认")}</option><option value="classic">{t("经典")}</option><option value="none">{t("无")}</option>

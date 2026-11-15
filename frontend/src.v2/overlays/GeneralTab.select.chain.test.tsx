@@ -31,11 +31,12 @@ beforeEach(() => {
   native.preferences = {
     fileOpenTarget: "vscode", fileOpenTargetPerPath: { "C:/original-owner": "cursor" }, terminalShell: "powershell",
     defaultTaskDirectory: "C:/QA/long-real-original-task-directory", taskDirectoryOverride: null, defaultPermissionMode: "confirm", showFullAccess: true,
+    enabledReasoningEfforts: ["low", "medium", "high", "xhigh", "ultra", "persistent"],
     localeOverride: "zh-CN", systemLocale: "en-US", confirmBeforeClose: "keyboardOnly", turnCompletionNotifications: "onlyWhenUnfocused",
     permissionNotifications: true, questionNotifications: true, autoArchiveAfterDays: 0, localHistoryCompression: false, notificationSound: "default", showBottomPanel: true,
     defaultWorkspaceFullView: false, popoutWindowShortcut: null, popoutWindowProjectlessDefault: false, confettiEnabled: false,
     urlOpenTarget: "external-browser", localUrlOpenTarget: "in-app-browser",
-    showFullUrl: false, annotationScreenshotsMode: "always",
+    showFullUrl: false, annotationScreenshotsMode: "always", dockIconPreference: "app-default", useFontSmoothing: true,
   };
   native.update.mockReset();
   native.openExternal.mockReset();
@@ -46,11 +47,11 @@ beforeEach(() => {
   native.openStartupSettings.mockReset().mockResolvedValue(undefined);
   pluginsFeature.state = { enabled: true, locked: false, error: "" };
   pluginsFeature.set.mockReset().mockResolvedValue(undefined);
-  useAppStore.setState({ draft: "ORIGINAL UNSENT DRAFT", allowedRemoteImageDomains: [], permissionMode: "confirm", sendShortcut: "enter", followUpBehavior: "queue" });
+  useAppStore.setState({ draft: "ORIGINAL UNSENT DRAFT", availableModelOptions: [], allowedRemoteImageDomains: [], permissionMode: "confirm", sendShortcut: "enter", followUpBehavior: "queue" });
 });
 afterEach(cleanup);
 
-it.each(["发送快捷键", "默认文件打开位置", "集成终端 Shell", "语言", "关闭窗口前确认", "自动归档闲置聊天", "任务完成通知", "通知声音"])(
+it.each(["发送快捷键", "默认文件打开位置", "集成终端 Shell", "语言", "关闭窗口前确认", "自动归档不活跃的聊天", "轮次完成通知", "通知提示音"])(
   "retires the %s dropdown with its page without changing the saved preference or draft", async label => {
     const view = render(<GeneralTab active />);
     await act(async () => {});
@@ -131,7 +132,7 @@ it("publishes the actual available shell id and retains complete preference labe
   fireEvent.click(screen.getByRole("button", { name: "集成终端 Shell，当前：PowerShell" }));
   fireEvent.click(screen.getByRole("option", { name: "Command Prompt" }));
   expect(native.update).toHaveBeenCalledExactlyOnceWith({ terminalShell: "cmd" });
-  const completion = screen.getByRole("button", { name: "任务完成通知，当前：仅在应用未聚焦时" });
+  const completion = screen.getByRole("button", { name: "轮次完成通知，当前：仅在应用未聚焦时" });
   expect(completion.closest(".mc-select-menu")?.classList.contains("settings-select")).toBe(true);
   fireEvent.click(completion);
   fireEvent.click(screen.getByRole("option", { name: "始终" }));
@@ -139,16 +140,16 @@ it("publishes the actual available shell id and retains complete preference labe
   expect(useAppStore.getState().draft).toBe("ORIGINAL UNSENT DRAFT");
 });
 
-it("keeps every General preference on the shared menu and preserves the real task path title", () => {
+it("keeps every General preference on the shared menu and shows the full untruncated task path", () => {
   const view = render(<GeneralTab />);
   const menus = [...view.container.querySelectorAll(".settings-row-control > .mc-select-menu.settings-select")];
   expect(menus.map(menu => menu.querySelector("button")!.getAttribute("aria-label")!.split("，当前：")[0])).toEqual([
-    "默认文件打开位置", "集成终端 Shell", "语言", "关闭窗口前确认", "自动归档闲置聊天", "发送快捷键", "任务完成通知", "通知声音",
+    "默认文件打开位置", "集成终端 Shell", "语言", "关闭窗口前确认", "自动归档不活跃的聊天", "发送快捷键", "轮次完成通知", "通知提示音",
   ]);
   expect(view.container.querySelectorAll(".settings-row-control > select:not(.mc-select-native-proxy)")).toHaveLength(0);
   const taskPath = view.container.querySelector(".settings-general-task-path")!;
   expect(taskPath.textContent).toBe(native.preferences!.defaultTaskDirectory);
-  expect(taskPath.getAttribute("title")).toBe(native.preferences!.defaultTaskDirectory);
+  expect(taskPath.hasAttribute("title")).toBe(false);
   expect(screen.queryByRole("button", { name: /智能体环境/ })).toBeNull();
 });
 
@@ -156,7 +157,7 @@ it("changes the actual composer choices and keeps unrelated stored media prefere
   useAppStore.setState({ remoteImagePolicy: "block", allowedRemoteImageDomains: ["images.example.com"] });
   render(<GeneralTab />);
   fireEvent.click(screen.getByRole("button", { name: "发送快捷键，当前：按 Enter 键" }));
-  fireEvent.click(screen.getByRole("option", { name: "总是使用 ^ + Enter" }));
+  fireEvent.click(screen.getByRole("option", { name: "总是使用 Ctrl + Enter" }));
   expect(useAppStore.getState().sendShortcut).toBe("mod-enter");
   fireEvent.click(screen.getByRole("radio", { name: "引导" }));
   expect(useAppStore.getState().followUpBehavior).toBe("steer");
@@ -184,13 +185,13 @@ it("keeps Queue and Steer as one keyboard-accessible segmented preference", () =
 it("persists real maintenance choices and a native sound selection while retaining the original draft", async () => {
   native.previewNotificationSound.mockResolvedValue(undefined);
   render(<GeneralTab />);
-  fireEvent.click(screen.getByRole("button", { name: "自动归档闲置聊天，当前：从不" }));
+  fireEvent.click(screen.getByRole("button", { name: "自动归档不活跃的聊天，当前：从不" }));
   expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["从不", "1 天", "7 天", "14 天", "30 天", "90 天"]);
   fireEvent.click(screen.getByRole("option", { name: "14 天" }));
   expect(native.update).toHaveBeenLastCalledWith({ autoArchiveAfterDays: 14 });
-  fireEvent.click(screen.getByRole("switch", { name: "压缩本地聊天历史" }));
+  fireEvent.click(screen.getByRole("switch", { name: "压缩本地保存的聊天历史记录" }));
   expect(native.update).toHaveBeenLastCalledWith({ localHistoryCompression: true });
-  fireEvent.click(screen.getByRole("button", { name: "通知声音，当前：默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "通知提示音，当前：默认" }));
   expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["默认", "经典", "无", "选择自定义声音…"]);
   fireEvent.click(screen.getByRole("option", { name: "经典" }));
   await vi.waitFor(() => expect(native.previewNotificationSound).toHaveBeenCalledExactlyOnceWith("classic"));
@@ -201,7 +202,7 @@ it("persists real maintenance choices and a native sound selection while retaini
 it("canceling the native custom sound picker retains the saved sound", async () => {
   native.pickNotificationSound.mockResolvedValue(null);
   render(<GeneralTab />);
-  fireEvent.click(screen.getByRole("button", { name: "通知声音，当前：默认" }));
+  fireEvent.click(screen.getByRole("button", { name: "通知提示音，当前：默认" }));
   fireEvent.click(screen.getByRole("option", { name: "选择自定义声音…" }));
   await vi.waitFor(() => expect(native.pickNotificationSound).toHaveBeenCalledOnce());
   expect(native.importNotificationSound).not.toHaveBeenCalled();
@@ -239,10 +240,10 @@ it("selects Source's multiline Enter mode and restores that exact preference wit
   render(<GeneralTab />);
   fireEvent.click(screen.getByRole("button", { name: "发送快捷键，当前：按 Enter 键" }));
   expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual([
-    "按 Enter 键", "^ + Enter 用于多行提示", "总是使用 ^ + Enter",
+    "按 Enter 键", "Ctrl + Enter 用于多行提示", "总是使用 Ctrl + Enter",
   ]);
-  fireEvent.click(screen.getByRole("option", { name: "^ + Enter 用于多行提示" }));
-  expect(screen.getByRole("button", { name: "发送快捷键，当前：^ + Enter 用于多行提示" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("option", { name: "Ctrl + Enter 用于多行提示" }));
+  expect(screen.getByRole("button", { name: "发送快捷键，当前：Ctrl + Enter 用于多行提示" })).toBeTruthy();
   expect(initialSendShortcut()).toBe("cmdIfMultiline");
   expect(useAppStore.getState()).toMatchObject({ draft: "ORIGINAL UNSENT DRAFT", followUpBehavior: "queue", permissionMode: "confirm" });
 });

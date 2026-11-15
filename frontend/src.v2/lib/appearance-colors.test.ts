@@ -1,8 +1,12 @@
 /* @vitest-environment jsdom */
 
-import { afterEach, describe, expect, it } from "vitest";
-import { appearanceColorTokens, applyAppearanceColors, colorInputDraft, completeColorInput, emptyAppearanceColors, parseAppearanceColors } from "./appearance-colors";
-import { defaultThemePreferences } from "./appearance-themes";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { installAppThemeTokens } from "../../test/app-theme-tokens";
+import { appearanceColorTokens, applyAppearanceColors, colorInputDraft, completeColorInput, defaultAppearanceColors, effectiveAppearanceColors, emptyAppearanceColors, parseAppearanceColors, type AppearanceColorValues } from "./appearance-colors";
+import { defaultThemePreferences, type AppearanceThemeSelection } from "./appearance-themes";
+
+const darkDefaults = { codeThemeId: "codex" as const, ...defaultThemePreferences("dark"),
+  fonts: { code: null, ui: null, content: null } };
 
 describe("Codex chrome color contracts", () => {
   it("keeps partial hex drafts separate from the six-digit committed value", () => {
@@ -21,7 +25,8 @@ describe("Codex chrome color contracts", () => {
     expect(tokens["--workbench-tool"]).toBe("rgb(33, 33, 33)");
     expect(tokens["--editor-background"]).toBe("rgb(29, 29, 29)");
     expect(tokens["--editor-selection"]).toBe("rgb(11, 30, 50)");
-    expect(tokens["--text-secondary"]).toBe("rgba(208, 208, 208, 0.71)");
+    expect(tokens["--codex-background-secondary-soft-alpha"]).toBe("rgba(208, 208, 208, 0.078)");
+    expect(tokens["--text-secondary"]).toBe("rgba(208, 208, 208, 0.65)");
     expect(tokens["--text-on-accent"]).toBe("rgb(255, 255, 255)");
     expect(tokens["--text-info"]).toBe("rgb(121, 163, 204)");
   });
@@ -33,8 +38,62 @@ describe("Codex chrome color contracts", () => {
     expect(tokens["--editor-background"]).toBe("rgb(229, 229, 230)");
     expect(tokens["--text-primary"]).toBe("#202122");
     expect(tokens["--accent-primary"]).toBe("#2468ac");
+    expect(tokens["--codex-background-secondary-soft-alpha"]).toBe("rgba(32, 33, 34, 0.053)");
     expect(tokens["--text-info"]).toBe("#2468ac");
     expect(Object.keys(tokens).some(key => /font|--fs-|--fw-|line-height|syntax/.test(key))).toBe(false);
+  });
+
+  it("keeps native white raw ink separate from the default dark foreground and its alpha roles", () => {
+    const tokens = appearanceColorTokens(defaultAppearanceColors.dark, "dark", darkDefaults);
+    expect(tokens["--codex-base-accent"]).toBe("#339cff");
+    expect(tokens["--codex-base-surface"]).toBe("#181818");
+    expect(tokens["--codex-base-ink"]).toBe("#ffffff");
+    expect(tokens["--text-primary"]).toBe("#dfdfdf");
+    expect(tokens["--text-secondary"]).toBe("rgba(223, 223, 223, 0.65)");
+    expect(tokens["--surface-selected"]).toBe("rgba(223, 223, 223, 0.05)");
+    expect(tokens["--codex-background-secondary-soft-alpha"]).toBe("rgba(255, 255, 255, 0.078)");
+    expect(tokens["--app-color-simple-scrim"]).toBe("rgba(255, 255, 255, 0.104)");
+    expect(tokens["--editor-foreground"]).toBe("#ffffff");
+  });
+
+  it("keeps ChatGPT switch blue separate from authored accent and applies the actual named preset accent", () => {
+    const colors = { ...defaultAppearanceColors.dark, accent: "#2468ac" };
+    expect(appearanceColorTokens(colors, "dark", darkDefaults)["--codex-switch-track-checked"]).toBe("#0285ff");
+    expect(appearanceColorTokens(colors, "dark", { ...darkDefaults, accentSource: "custom" })["--codex-switch-track-checked"]).toBe("#0285ff");
+    expect(appearanceColorTokens(colors, "dark", { ...darkDefaults, codeThemeId: "github" })["--codex-switch-track-checked"]).toBe("#2468ac");
+  });
+
+  const face = { family: "Fixture", fullName: "Fixture Medium", postscriptName: "Fixture-Medium" };
+  const changedDefaults: { change: string; colors?: Partial<AppearanceColorValues>; theme?: Partial<AppearanceThemeSelection> }[] = [
+    { change: "accent", colors: { accent: "#2468ac" } },
+    { change: "surface", colors: { surface: "#101317" } },
+    { change: "ink", colors: { ink: "#eeeeee" } },
+    { change: "contrast", theme: { contrast: 61 } },
+    { change: "opaque windows", theme: { opaqueWindows: true } },
+    { change: "UI font", theme: { fonts: { ...darkDefaults.fonts, ui: "Fixture" } } },
+    { change: "code font", theme: { fonts: { ...darkDefaults.fonts, code: "Fixture" } } },
+    { change: "content font", theme: { fonts: { ...darkDefaults.fonts, content: "Fixture" } } },
+    { change: "UI face", theme: { fonts: { ...darkDefaults.fonts, uiFace: face } } },
+    { change: "code face", theme: { fonts: { ...darkDefaults.fonts, codeFace: face } } },
+    { change: "content face", theme: { fonts: { ...darkDefaults.fonts, contentFace: face } } },
+    { change: "added diff color", theme: { semanticColors: { ...darkDefaults.semanticColors, diffAdded: "#123456" } } },
+    { change: "removed diff color", theme: { semanticColors: { ...darkDefaults.semanticColors, diffRemoved: "#654321" } } },
+  ];
+  it.each(changedDefaults)("uses authored ink when the native default's $change changes", ({ colors: patch, theme }) => {
+    const colors = { ...defaultAppearanceColors.dark, ...patch };
+    const tokens = appearanceColorTokens(colors, "dark", { ...darkDefaults, ...theme });
+    expect(tokens["--text-primary"]).toBe(colors.ink);
+    expect(tokens["--codex-base-ink"]).toBe(colors.ink);
+  });
+
+  it("does not use accent source, code preset identity or skill color to identify the native default", () => {
+    const tokens = appearanceColorTokens(defaultAppearanceColors.dark, "dark", {
+      ...darkDefaults, codeThemeId: "github", accentSource: "custom",
+      semanticColors: { ...darkDefaults.semanticColors, skill: "#654321" },
+    });
+    expect(tokens["--text-primary"]).toBe("#dfdfdf");
+    expect(tokens["--codex-base-ink"]).toBe("#ffffff");
+    expect(appearanceColorTokens(defaultAppearanceColors.dark, "dark")["--text-primary"]).toBe("#dfdfdf");
   });
 
   it.each([
@@ -59,8 +118,8 @@ describe("Codex chrome color contracts", () => {
   });
 
   it.each([
-    { variant: "dark", contrast: 85, info: "rgb(157, 187, 218)", sidebar: "rgb(13, 13, 13)", panel: "rgb(31, 31, 31)", control: "rgb(44, 44, 44)", secondary: "rgba(208, 208, 208, 0.818)" },
-    { variant: "light", contrast: 30, info: "#2468ac", sidebar: "rgb(20, 20, 20)", panel: "rgb(59, 59, 59)", control: "rgb(39, 39, 39)", secondary: "rgba(208, 208, 208, 0.662)" },
+    { variant: "dark", contrast: 85, info: "rgb(157, 187, 218)", sidebar: "rgb(13, 13, 13)", panel: "rgb(31, 31, 31)", control: "rgb(44, 44, 44)", secondary: "rgba(208, 208, 208, 0.65)" },
+    { variant: "light", contrast: 30, info: "#2468ac", sidebar: "rgb(20, 20, 20)", panel: "rgb(59, 59, 59)", control: "rgb(39, 39, 39)", secondary: "rgba(208, 208, 208, 0.65)" },
   ] as const)("uses Source ess/tss/nss and custom textAccent at $variant contrast $contrast", ({ variant, contrast, info, sidebar, panel, control, secondary }) => {
     const tokens = appearanceColorTokens({ accent: "#2468ac", surface: "#101010", ink: "#d0d0d0" }, variant,
       { codeThemeId: "codex", ...defaultThemePreferences(variant), contrast });
@@ -73,9 +132,40 @@ describe("Codex chrome color contracts", () => {
 });
 
 describe("applied custom chrome colors", () => {
+  let removeTokens: () => void;
+  beforeEach(() => {
+    removeTokens = installAppThemeTokens();
+    document.documentElement.dataset.theme = "dark";
+  });
   afterEach(() => {
     applyAppearanceColors("dark", emptyAppearanceColors());
     document.documentElement.style.removeProperty("--app-color-accent-purple");
+    removeTokens();
+  });
+
+  it.each([
+    { change: "fonts", theme: { ...darkDefaults, fonts: { ...darkDefaults.fonts, ui: "Fixture UI" } } },
+    { change: "opaque windows", theme: { ...darkDefaults, opaqueWindows: true } },
+  ])("recomputes chrome for $change with null saved colors while preserving the default Cursor editor palette", ({ theme }) => {
+    const root = document.documentElement;
+    const editor = { background: getComputedStyle(root).getPropertyValue("--editor-background"),
+      foreground: getComputedStyle(root).getPropertyValue("--editor-foreground") };
+    applyAppearanceColors("dark", emptyAppearanceColors(), { light: null, dark: theme });
+    expect(effectiveAppearanceColors()).toEqual(defaultAppearanceColors.dark);
+    expect(root.style.getPropertyValue("--text-primary")).toBe("#ffffff");
+    expect(root.style.getPropertyValue("--app-color-simple-scrim")).toBe("rgba(255, 255, 255, 0.104)");
+    expect(root.style.getPropertyValue("--editor-background")).toBe("");
+    expect(root.style.getPropertyValue("--editor-foreground")).toBe("");
+    expect(getComputedStyle(root).getPropertyValue("--editor-background")).toBe(editor.background);
+    expect(getComputedStyle(root).getPropertyValue("--editor-foreground")).toBe(editor.foreground);
+    applyAppearanceColors("dark", emptyAppearanceColors(), { light: null, dark: darkDefaults });
+    expect(root.style.getPropertyValue("--text-primary")).toBe("#dfdfdf");
+    expect(effectiveAppearanceColors().ink).toBe("#ffffff");
+    applyAppearanceColors("dark", emptyAppearanceColors());
+    expect(root.style.getPropertyValue("--codex-base-ink")).toBe("");
+    expect(root.style.getPropertyValue("--text-primary")).toBe("");
+    expect(effectiveAppearanceColors().ink).toBe("#ffffff");
+    expect(getComputedStyle(root).getPropertyValue("--text-primary")).toBe("#dfdfdf");
   });
 
   it("replaces and resets the derived scrim while retaining the separate purple token owner", () => {

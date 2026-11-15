@@ -21,6 +21,10 @@
 
 :root {
   color-scheme: dark;
+  --codex-base-accent: #339cff;
+  --codex-base-surface: #181818;
+  --codex-base-ink: #ffffff;
+  --codex-background-secondary-soft-alpha: rgb(from var(--codex-base-ink) r g b / .078);
   --desktop-shell-background: #202020;
   --desktop-frame-border: #ffffff0d;
   --desktop-edge-glow: none;
@@ -88,8 +92,8 @@
   /* ── Text (4) — Pillar 1.2
      WCAG invariant (P1.3): primary/secondary ≥ 4.5:1 vs any surface,
      muted ≥ 3.0:1 (large text only). ────────────────────── */
-  --text-primary:   #ffffff;
-  --text-secondary: oklch(0.783 0 0);
+  --text-primary:   #dfdfdf;
+  --text-secondary: color-mix(in srgb, var(--text-primary) 65%, transparent);
   --text-muted:     oklch(0.706 0 0);
   --text-disabled:  oklch(0.943 0 0 / 0.40);
   --text-on-accent: oklch(0.18 0 0);
@@ -131,7 +135,7 @@
   --app-color-accent-green: #40c977;
   --app-color-accent-yellow: #ffd240;
   --app-color-accent-purple: #924ff7;
-  --app-color-simple-scrim: rgb(from var(--text-primary) r g b / .104);
+  --app-color-simple-scrim: rgb(from var(--codex-base-ink) r g b / .104);
   /* Agent identity colors remain independent of execution state. */
   --agent-identity-teal:   oklch(0.76 0.10 183);
   --agent-identity-blue:   oklch(0.75 0.10 242);
@@ -149,6 +153,7 @@
   --font-brand: "OpenAI Sans", var(--font-app);
   --font-ui:    var(--font-app);
   --font-ui-weight: var(--fw-regular);
+  --codex-switch-track-checked: #0285ff;
   --font-mono:  "SFMono-Regular", Menlo, Consolas, "Liberation Mono", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;
   --editor-font-family: var(--font-mono);
   --font-prose: var(--font-app);
@@ -411,6 +416,10 @@
    ════════════════════════════════════════════════════════ */
 [data-theme="light"] {
   color-scheme: light;
+  --codex-base-accent: #339cff;
+  --codex-base-surface: #ffffff;
+  --codex-base-ink: #1a1c1f;
+  --codex-background-secondary-soft-alpha: rgb(from var(--codex-base-ink) r g b / .053);
   --desktop-shell-background: #f5f5f5;
   --desktop-frame-border: #e5e5e5;
   --desktop-edge-glow: none;
@@ -482,7 +491,7 @@
 
   /* Separate reading text, secondary controls, and quiet process evidence. */
   --text-primary:   #1a1c1f;
-  --text-secondary: oklch(0.475 0 0);
+  --text-secondary: color-mix(in srgb, var(--text-primary) 65%, transparent);
   --text-muted:     oklch(0.517 0 0);
   --text-disabled:  oklch(0.300 0 0 / 0.48);
   --text-on-accent: oklch(0.985 0.005 250);

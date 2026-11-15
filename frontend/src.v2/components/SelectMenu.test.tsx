@@ -26,8 +26,127 @@ const SearchableLanguages = ({ onValueChange }: { onValueChange: (value: string)
   </SelectMenu>
 );
 
+const ControlledEfforts = ({ disabled = false, onChange, onDefault }: {
+  disabled?: boolean;
+  onChange: (value: string[]) => void;
+  onDefault?: () => void;
+}) => {
+  const [value, setValue] = useState(["low", "high"]);
+  return <SelectMenu multiple ariaLabel="Available efforts" className="settings-select" value={value}
+    selectedLabel={`${value.length} selected`} disabled={disabled}
+    onValueChange={next => { onChange(next); setValue(next); }}
+    optionActions={{ default: () => { onDefault?.(); setValue(["low", "high"]); } }}>
+    <option value="low">Light</option><option value="minimal">Minimal</option><option value="high">High</option>
+    <option value="persistent" disabled>Persistent</option><hr /><option value="default">Default</option>
+  </SelectMenu>;
+};
+
 describe("SelectMenu", () => {
   afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
+
+  it("keeps checkbox toggles open and skips disabled Persistent during keyboard navigation", async () => {
+    const change = vi.fn();
+    render(<ControlledEfforts onChange={change} />);
+    const trigger = screen.getByRole("button", { name: "Available efforts，当前：2 selected" });
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Available efforts" });
+    await waitFor(() => expect(document.activeElement).toBe(menu));
+    const light = screen.getByRole("menuitemcheckbox", { name: "Light" });
+    fireEvent.click(light);
+    expect(change).toHaveBeenLastCalledWith(["high"]);
+    expect(light.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("menu", { name: "Available efforts" })).toBe(menu);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.keyDown(menu, { key: "Home" });
+    expect(document.activeElement).toBe(light);
+    fireEvent.keyDown(light, { key: "ArrowDown" });
+    const minimal = screen.getByRole("menuitemcheckbox", { name: "Minimal" });
+    expect(document.activeElement).toBe(minimal);
+    fireEvent.keyDown(minimal, { key: " " });
+    expect(change).toHaveBeenLastCalledWith(["high", "minimal"]);
+    expect(minimal.getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("menu", { name: "Available efforts" })).toBe(menu);
+    fireEvent.keyDown(minimal, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByRole("menuitemcheckbox", { name: "High" }));
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Default" }));
+    expect((screen.getByRole("menuitemcheckbox", { name: "Persistent" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(change.mock.calls).toEqual([[["high"]], [["high", "minimal"]]]);
+  });
+
+  it.each(["mouse", "keyboard"])("executes Default as an ordinary closing action without saving its value (%s)", async opening => {
+    const change = vi.fn(), reset = vi.fn();
+    render(<ControlledEfforts onChange={change} onDefault={reset} />);
+    const trigger = screen.getByRole("button", { name: "Available efforts，当前：2 selected" });
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Available efforts" });
+    await waitFor(() => expect(document.activeElement).toBe(menu));
+    const action = screen.getByRole("menuitem", { name: "Default" });
+    expect(action.hasAttribute("aria-checked")).toBe(false);
+    expect(action.querySelector(".mc-select-check")?.getAttribute("data-visible")).toBe("false");
+    if (opening === "keyboard") {
+      fireEvent.keyDown(menu, { key: "End" });
+      expect(document.activeElement).toBe(action);
+      fireEvent.keyDown(action, { key: "Enter" });
+    } else fireEvent.click(action);
+    expect(reset).toHaveBeenCalledOnce();
+    expect(change).not.toHaveBeenCalled();
+    expect(screen.queryByRole("menu", { name: "Available efforts" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menuitem", { name: "Default" }).hasAttribute("aria-checked")).toBe(false);
+    expect(screen.getByRole("menuitemcheckbox", { name: "Light" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("menuitemcheckbox", { name: "High" }).getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("routes hidden native multiple selection through the same Default action", async () => {
+    const change = vi.fn(), reset = vi.fn();
+    const view = render(<ControlledEfforts onChange={change} onDefault={reset} />);
+    const trigger = screen.getByRole("button", { name: "Available efforts，当前：2 selected" });
+    fireEvent.click(trigger);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("menu", { name: "Available efforts" })));
+    const proxy = view.container.querySelector("select") as HTMLSelectElement;
+    expect(proxy.multiple).toBe(true);
+    Array.from(proxy.options).find(option => option.value === "default")!.selected = true;
+    fireEvent.change(proxy);
+    expect(reset).toHaveBeenCalledOnce();
+    expect(change).not.toHaveBeenCalled();
+    expect(Array.from(proxy.selectedOptions, option => option.value)).toEqual(["low", "high"]);
+    expect(screen.queryByRole("menu", { name: "Available efforts" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    Array.from(proxy.options).find(option => option.value === "minimal")!.selected = true;
+    fireEvent.change(proxy);
+    expect(change).toHaveBeenCalledExactlyOnceWith(["low", "minimal", "high"]);
+    expect(reset).toHaveBeenCalledOnce();
+  });
+
+  it("retires a multiple menu during saving and panel hiding while retaining acknowledged selections", async () => {
+    const change = vi.fn();
+    const Panel = ({ visible, saving = false }: { visible: boolean; saving?: boolean }) =>
+      <PanelVisibilityContext.Provider value={visible}><ControlledEfforts disabled={saving} onChange={change} /></PanelVisibilityContext.Provider>;
+    const view = render(<Panel visible />);
+    const trigger = screen.getByRole("button", { name: "Available efforts，当前：2 selected" });
+    fireEvent.click(trigger);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("menu", { name: "Available efforts" })));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Minimal" }));
+    expect(change).toHaveBeenCalledExactlyOnceWith(["low", "high", "minimal"]);
+    view.rerender(<Panel visible saving />);
+    expect(screen.queryByRole("menu", { name: "Available efforts" })).toBeNull();
+    expect(trigger).toHaveProperty("disabled", true);
+    view.rerender(<Panel visible />);
+    expect(screen.getByRole("button", { name: "Available efforts，当前：3 selected" })).toBe(trigger);
+    expect(screen.queryByRole("menu", { name: "Available efforts" })).toBeNull();
+    fireEvent.click(trigger);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("menu", { name: "Available efforts" })));
+    expect(screen.getByRole("menuitemcheckbox", { name: "Minimal" }).getAttribute("aria-checked")).toBe("true");
+    const focus = vi.spyOn(trigger, "focus");
+    view.rerender(<Panel visible={false} />);
+    expect(screen.queryByRole("menu", { name: "Available efforts" })).toBeNull();
+    expect(focus).not.toHaveBeenCalled();
+    view.rerender(<Panel visible />);
+    expect(screen.queryByRole("menu", { name: "Available efforts" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Available efforts，当前：3 selected" })).toBe(trigger);
+  });
 
   it.each(["mouse", "keyboard"])("focuses language search and keeps the configured check separate from navigation (%s)", async opening => {
     const change = vi.fn();

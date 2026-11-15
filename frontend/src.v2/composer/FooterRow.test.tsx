@@ -85,7 +85,7 @@ describe("FooterRow permission picker", () => {
       });
       render(<FooterRow sendState="idle" onSend={() => {}} />);
       receive({ type: "conversation.switched", conversation_id: low.id, conversation: low, session: snapshot("low") });
-      expect(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，低" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，轻度" })).toBeTruthy();
       receive({ type: "conversation.switched", conversation_id: high.id, conversation: high, session: snapshot("high") });
       expect(screen.getByRole("button", { name: "模型与推理强度：6 Luna，高" })).toBeTruthy();
       if (source !== "conversation.switched") receive({ type: "conversation.switched", conversation_id: low.id, conversation: low });
@@ -98,10 +98,10 @@ describe("FooterRow permission picker", () => {
       else receive({ type: source, active_conversation_id: low.id, active_conversation: low, conversation: low, session: snapshot("low") });
       expect(useAppStore.getState()).toMatchObject({ currentModel: "gpt-6.1-sol", currentProvider: "custom", currentProviderId: "low-provider",
         currentProviderBaseUrl: "https://low.invalid/v1", currentWireApi: "responses", effortLevel: "low" });
-      expect(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，低" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，轻度" })).toBeTruthy();
       receive({ type: "task.update", conversation_id: high.id, session: snapshot("high") });
       receive({ type: "runtime.capabilities", conversation_id: low.id, workspace_root: "C:/other", capabilities: snapshot("high").capabilities });
-      expect(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，低" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，轻度" })).toBeTruthy();
     },
   );
   it("shows a GitHub connection failure while retaining the last PR and retries in its owner scope", () => {
@@ -552,7 +552,7 @@ describe("FooterRow permission picker", () => {
     // value out of the trigger instead of presenting an unsupported control.
     const trigger = screen.getByTitle("gpt-5");
     expect(trigger.querySelector(".composer-model-trigger-effort")).toBeNull();
-    expect(screen.queryByText("最大（不支持）")).toBeNull();
+    expect(screen.queryByText("Max（不支持）")).toBeNull();
   });
 
   it("does not show fake thinking controls for unsupported chat models", () => {
@@ -608,6 +608,7 @@ describe("FooterRow permission picker", () => {
   });
 
   it("shows only runtime-supported reasoning effort levels", () => {
+    reasoningPreference.enabled = ["low", "focused", "ultra"];
     useAppStore.setState({
       effortLevel: "focused",
       runtimeCapabilities: {
@@ -623,7 +624,7 @@ describe("FooterRow permission picker", () => {
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
     const slider = screen.getByRole("slider");
     expect(slider.getAttribute("max")).toBe("2");
-    for (const [index, label] of ["低", "focused", "Ultra"].entries()) {
+    for (const [index, label] of ["轻度", "focused", "Ultra"].entries()) {
       fireEvent.change(slider, { target: { value: String(index) } });
       expect(slider.getAttribute("aria-valuetext")).toBe(label);
     }
@@ -676,7 +677,7 @@ describe("FooterRow permission picker", () => {
     fireEvent.change(slider, { target: { value: "4" } });
     fireEvent.pointerUp(slider);
     expect(screen.getByRole("slider")).toBe(slider);
-    expect(slider.getAttribute("aria-valuetext")).toBe("最大");
+    expect(slider.getAttribute("aria-valuetext")).toBe("Max");
     fireEvent.change(slider, { target: { value: "5" } });
     fireEvent.pointerUp(slider);
     expect(slider.getAttribute("aria-valuetext")).toBe("Ultra");
@@ -696,15 +697,17 @@ describe("FooterRow permission picker", () => {
     expect(screen.getByRole("slider").getAttribute("max")).toBe("5");
   });
 
-  it("applies optional effort visibility while preserving the current model, effort and declared capability data", () => {
+  it("filters every declared level through visibility preferences while preserving the real current effort and capability data", () => {
     const capability = { model: "gpt-6.1-sol", reasoning_effort_supported: true, reasoning_effort_levels: ["low", "focused", "high", "max", "ultra"] };
     reasoningPreference.enabled = ["low", "medium", "high", "xhigh"];
     useAppStore.setState({ currentModel: "gpt-6.1-sol", effortLevel: "max", draft: "Keep the current input", runtimeCapabilities: { provider_capabilities: capability } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，最大" }));
+    fireEvent.click(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，Max" }));
     expect(screen.queryByRole("slider")).toBeNull();
-    expect(screen.getByRole("option", { name: "focused" })).toBeTruthy();
-    expect(screen.queryByRole("option", { name: "最大" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "focused" })).toBeNull();
+    expect(screen.getByRole("option", { name: "轻度" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "高" })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: "Max" })).toBeNull();
     expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
     expect(useAppStore.getState()).toMatchObject({ currentModel: "gpt-6.1-sol", effortLevel: "max", draft: "Keep the current input" });
     expect(useAppStore.getState().runtimeCapabilities?.provider_capabilities).toBe(capability);
@@ -723,6 +726,25 @@ describe("FooterRow permission picker", () => {
     expect(screen.getByRole("slider").getAttribute("max")).toBe("3");
     expect(screen.getByRole("slider").getAttribute("aria-valuetext")).toBe("高");
     expect(useAppStore.getState().effortLevel).toBe("high");
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+  });
+
+  it("filters Off, Minimal and ordinary levels by the same preference as Max and Ultra", () => {
+    const capability = { model: "gpt-6.1-sol", reasoning_effort_supported: true,
+      reasoning_effort_levels: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "focused"] };
+    reasoningPreference.enabled = ["off", "minimal", "high"];
+    useAppStore.setState({ currentModel: "gpt-6.1-sol", effortLevel: "minimal", draft: "Keep all-level input",
+      runtimeCapabilities: { provider_capabilities: capability } });
+    render(<FooterRow sendState="idle" onSend={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，最低" }));
+    const slider = screen.getByRole("slider");
+    expect(slider.getAttribute("max")).toBe("2");
+    for (const [index, label] of ["无", "最低", "高"].entries()) {
+      fireEvent.change(slider, { target: { value: String(index) } });
+      expect(slider.getAttribute("aria-valuetext")).toBe(label);
+    }
+    expect(useAppStore.getState()).toMatchObject({ currentModel: "gpt-6.1-sol", effortLevel: "minimal", draft: "Keep all-level input" });
+    expect(useAppStore.getState().runtimeCapabilities?.provider_capabilities).toBe(capability);
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   });
 
@@ -759,6 +781,7 @@ describe("FooterRow permission picker", () => {
   // checkmark on medium — a value the user never chose, and `minimal` could not
   // be reselected.
   it("shows and keeps a declared minimal reasoning level selectable", () => {
+    reasoningPreference.enabled = ["minimal", "low", "medium", "high"];
     useAppStore.setState({
       effortLevel: "minimal",
       runtimeCapabilities: {
@@ -839,9 +862,12 @@ describe("FooterRow permission picker", () => {
   });
 
   it.each([
-    { model: "gpt-5.5", label: "5.5", levels: ["low", "medium", "high"], effort: "high" },
-    { model: "catalog-fixed", label: "catalog-fixed", levels: [], effort: "off" },
-  ])("selects $model from the combined menu and follows its acknowledged effort ladder", async ({ model, label, levels, effort }) => {
+    { model: "gpt-5.5", label: "5.5", levels: ["low", "medium", "high"], effort: "high", enabled: ["low", "medium", "high"] },
+    { model: "filtered-many", label: "filtered-many", levels: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"], effort: "high", enabled: ["low", "high"] },
+    { model: "filtered-single", label: "filtered-single", levels: ["minimal", "high", "max", "ultra"], effort: "high", enabled: ["low", "high"] },
+    { model: "catalog-fixed", label: "catalog-fixed", levels: [], effort: "off", enabled: ["low", "medium", "high"] },
+  ])("selects $model from the combined menu and follows its acknowledged effort ladder", async ({ model, label, levels, effort, enabled }) => {
+    reasoningPreference.enabled = enabled;
     const buffers = { textStreamBuffer: { destroy: vi.fn() }, thinkingStreamBuffer: { destroy: vi.fn() } } as Parameters<typeof handleSessionEvent>[1];
     useAppStore.setState({
       availableModels: ["gpt-5", model],
@@ -878,7 +904,8 @@ describe("FooterRow permission picker", () => {
     fireEvent.click(screen.getByRole("option", { name: label, exact: true }));
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({ type: "llm.model.set", model, selection_mode: "model", conversation_id: "conv-footer" }, "model.set"));
     expect(useAppStore.getState()).toMatchObject({ currentModel: model, effortLevel: effort, modelSelectionMode: "model" });
-    if (levels.length > 1) {
+    if (levels.filter(level => enabled.includes(level)).length > 1) {
+      expect(screen.getByRole("slider").getAttribute("max")).toBe(String(levels.filter(level => enabled.includes(level)).length - 1));
       expect(screen.getByRole("dialog", { name: "模型与推理强度" })).toBe(dialog);
       expect(screen.getByRole("listbox", { name: "选择模型" })).toBe(modelList);
       expect(screen.getByRole("option", { name: label, exact: true }).getAttribute("aria-selected")).toBe("true");
@@ -1058,7 +1085,7 @@ describe("FooterRow permission picker", () => {
     fireEvent.click(trigger);
     expect(screen.queryByRole("slider")).toBeNull();
     expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
-    expect(screen.queryByText("最大（不支持）")).toBeNull();
+    expect(screen.queryByText("Max（不支持）")).toBeNull();
   });
 
   it("keeps the picker and latest selection stable while earlier effort replies arrive", async () => {
@@ -1074,7 +1101,7 @@ describe("FooterRow permission picker", () => {
     const slider = screen.getByRole("slider");
     fireEvent.change(slider, { target: { value: "0" } });
     fireEvent.pointerUp(slider);
-    expect(screen.getByRole("button", { name: /模型与推理强度：.*，低/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /模型与推理强度：.*，轻度/ })).toBeTruthy();
     fireEvent.change(slider, { target: { value: "2" } });
     fireEvent.pointerUp(slider);
     expect(screen.getByRole("button", { name: /模型与推理强度：.*，高/ })).toBeTruthy();

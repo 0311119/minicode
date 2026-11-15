@@ -38,7 +38,7 @@ function bindNative(initialOverride: string | null = null) {
     defaultTerminalLocation: "bottom", composerPlainTextMode: false, localeOverride: "zh-CN", systemLocale: "zh-CN",
     confirmBeforeClose: "keyboardOnly", turnCompletionNotifications: "onlyWhenUnfocused", permissionNotifications: true, questionNotifications: true,
     autoArchiveAfterDays: 0, localHistoryCompression: false, notificationSound: "default", urlOpenTarget: "external-browser", localUrlOpenTarget: "in-app-browser",
-    showFullUrl: false, annotationScreenshotsMode: "always",
+    showFullUrl: false, annotationScreenshotsMode: "always", dockIconPreference: "app-default", useFontSmoothing: true,
   };
   const listeners = new Set<(preferences: DesktopPreferences) => void>();
   const publish = (override: string | null) => {
@@ -61,11 +61,13 @@ function bindNative(initialOverride: string | null = null) {
   } } as never;
   return { get, set, chooseTaskDirectory, publish };
 }
-const taskRow = () => within(screen.getByText("无项目任务文件夹").closest<HTMLElement>(".settings-row")!);
+const taskRow = () => within(screen.getByText("项目外聊天文件夹").closest<HTMLElement>(".settings-row")!);
 const renderGeneral = () => render(<GeneralTab />);
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ font: "", measureText: (text: string) => ({ width: Array.from(text).length * 8 }) } as unknown as CanvasRenderingContext2D);
   mocks.listeners.clear(); mocks.command.mockReset(); mocks.send.mockReset();
   mocks.command.mockImplementation(async (command, expected) => {
     if (command.type === "conversation.switch") throw new Error("Switch success is a canonical notification, not command.result");
@@ -77,7 +79,7 @@ beforeEach(() => {
     pendingConversationCreateId: null, pendingConversationSwitchId: null,
     settingsOpen: true, settingsTab: "general", appMode: "cowork", isConnected: true, isStreaming: false, permissionMode: "confirm", runtimeSession: null });
 });
-afterEach(() => { cleanup(); useAppStore.setState({ isConnected: false }); delete window.__MINICODE_RUNTIME__; });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); useAppStore.setState({ isConnected: false }); delete window.__MINICODE_RUNTIME__; });
 
 it.each(["files", "browser"] as const)("initializes only a new workspace's full view and retains it on its first %s tab", async (target) => {
   const native = bindNative();
@@ -154,16 +156,16 @@ it("matches Source's override-only Reset and restores the effective default for 
   const native = bindNative();
   native.chooseTaskDirectory.mockImplementation(async () => native.publish(selectedFolder));
   renderGeneral();
-  await screen.findByText("无项目任务文件夹");
+  await screen.findByText("项目外聊天文件夹");
   expect(taskRow().queryByRole("button", { name: "重置" })).toBeNull();
-  expect(taskRow().getByTitle(runtimeDefault).textContent).toBe(runtimeDefault);
+  expect(taskRow().getByText(runtimeDefault).textContent).toBe(runtimeDefault);
   fireEvent.click(taskRow().getByRole("button", { name: "更改" }));
   const reset = await taskRow().findByRole("button", { name: "重置" });
-  expect(taskRow().getByTitle(selectedFolder).textContent).toBe(selectedFolder);
+  expect(taskRow().getByText(selectedFolder).textContent).toBe(selectedFolder);
   fireEvent.click(reset);
   await waitFor(() => expect(taskRow().queryByRole("button", { name: "重置" })).toBeNull());
   expect(native.set).toHaveBeenCalledExactlyOnceWith({ defaultTaskDirectory: null });
-  expect(taskRow().getByTitle(runtimeDefault).textContent).toBe(runtimeDefault);
+  expect(taskRow().getByText(runtimeDefault).textContent).toBe(runtimeDefault);
   expect(useAppStore.getState()).toMatchObject({ draft: "保留未发送草稿", attachments: [{ id: "keep-image" }], workingDirectory: "C:/ExistingWorkspace", conversationId: "existing-chat" });
   await act(async () => { expect(await useAppStore.getState().createConversation({ bindWorkspace: false })).toBe(true); });
   expect(mocks.command.mock.calls[0][0]).toMatchObject({ type: "conversation.create", projectless_base: runtimeDefault, workspace_root: undefined });
@@ -174,7 +176,7 @@ it("keeps the original selection and draft when the pending native chooser is ca
   let finish!: (value: DesktopPreferences | null) => void;
   native.chooseTaskDirectory.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
   renderGeneral();
-  await screen.findByText("无项目任务文件夹");
+  await screen.findByText("项目外聊天文件夹");
   const change = taskRow().getByRole("button", { name: "更改" });
   fireEvent.click(change);
   expect(change).toHaveProperty("disabled", true);
@@ -183,7 +185,7 @@ it("keeps the original selection and draft when the pending native chooser is ca
   expect(native.chooseTaskDirectory).toHaveBeenCalledTimes(1);
   await act(async () => finish(null));
   expect(change).toHaveProperty("disabled", false);
-  expect(taskRow().getByTitle(selectedFolder).textContent).toBe(selectedFolder);
+  expect(taskRow().getByText(selectedFolder).textContent).toBe(selectedFolder);
   expect(taskRow().getByRole("button", { name: "重置" })).toBeTruthy();
   expect(native.set).not.toHaveBeenCalled();
   expect(useAppStore.getState().draft).toBe("保留未发送草稿");
@@ -194,10 +196,10 @@ it.each(["重置", "更改"])("retains the displayed path and reports the actual
   native.set.mockRejectedValueOnce(new Error("preference disk failure"));
   native.chooseTaskDirectory.mockRejectedValueOnce(new Error("native chooser failure"));
   renderGeneral();
-  await screen.findByText("无项目任务文件夹");
+  await screen.findByText("项目外聊天文件夹");
   fireEvent.click(taskRow().getByRole("button", { name: button }));
   await waitFor(() => expect(mocks.toast).toHaveBeenCalledExactlyOnceWith(button === "重置" ? "preference disk failure" : "native chooser failure", "error"));
-  expect(taskRow().getByTitle(selectedFolder).textContent).toBe(selectedFolder);
+  expect(taskRow().getByText(selectedFolder).textContent).toBe(selectedFolder);
   expect(taskRow().getByRole("button", { name: "重置" })).toBeTruthy();
   expect(taskRow().getByRole("button", { name: "更改" })).toHaveProperty("disabled", false);
   expect(useAppStore.getState()).toMatchObject({ draft: "保留未发送草稿", attachments: [{ id: "keep-image" }], workingDirectory: "C:/ExistingWorkspace", conversationId: "existing-chat" });

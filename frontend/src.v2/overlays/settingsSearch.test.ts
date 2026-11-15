@@ -22,8 +22,8 @@ describe("Native Settings search destinations", () => {
     const broad = rankSettingsSearchResults(panels, catalog, "字号");
     expect(broad).toHaveLength(1);
     expect(broad[0]).toMatchObject({ tab: "appearance", target: { sourceTitle: "界面字号" } });
-    expect(rankSettingsSearchResults(panels, catalog, "代码字号")).toEqual([
-      { tab: "appearance", panelTab: "appearance", panelLabel: "外观", label: "代码字号", target: { title: "代码字号", sourceTitle: "代码字号" } },
+    expect(rankSettingsSearchResults(panels, catalog, "代码字体大小")).toEqual([
+      { tab: "appearance", panelTab: "appearance", panelLabel: "外观", label: "代码字体大小", target: { title: "代码字体大小", sourceTitle: "代码字体大小" } },
     ]);
   });
 

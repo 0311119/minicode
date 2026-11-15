@@ -1,4 +1,5 @@
-import { useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { z } from "zod";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { EditorPreferencesSettings } from "./EditorPreferencesSettings";
@@ -6,8 +7,10 @@ import { AppearanceColors, AppearanceWindowCapabilitiesProvider, useAppearanceTr
 import { AppearanceFontCatalogProvider } from "./AppearanceFonts";
 import { AppearanceModePreview } from "./AppearanceModePreview";
 import { defaultThemePreferences } from "../lib/appearance-themes";
-import { NumberInput } from "../components/NumberInput";
 import { pushToast } from "./ToastContainer";
+import { desktop, type DesktopPreferencesPatch, type DockIconPreviews } from "../desktop/runtime";
+import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
+import "./AppearancePlatform.css";
 
 const onRadioGroupKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
   if (!["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp", "Home", "End"].includes(event.key)) return;
@@ -20,6 +23,32 @@ const onRadioGroupKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
 };
 const THEMES = [{ id: "system", label: "系统" }, { id: "light", label: "浅色" }, { id: "dark", label: "深色" }] as const;
 
+function AppearanceFontSizeInput({ value, min, max, label, onCommit }: {
+  value: number; min: number; max: number; label: string; onCommit: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState<{ savedValue: number; value: string } | null>(null);
+  const pointerValue = useRef<string | null>(null);
+  if (draft !== null && draft.savedValue !== value) setDraft(null);
+  const commit = (input: HTMLInputElement) => {
+    setDraft(null);
+    const parsed = z.number().min(min).max(max).safeParse(Number.parseFloat(input.value));
+    if (parsed.success && parsed.data !== value) onCommit(parsed.data);
+  };
+  return <input className="appearance-font-size-input" type="number" min={min} max={max} step={1}
+    aria-label={label} value={draft?.value ?? String(value)}
+    onChange={event => setDraft({ savedValue: value, value: event.currentTarget.value })}
+    onPointerDown={event => { pointerValue.current = event.currentTarget.value; }}
+    onPointerUp={event => {
+      if (pointerValue.current !== null && pointerValue.current !== event.currentTarget.value) commit(event.currentTarget);
+      pointerValue.current = null;
+    }}
+    onBlur={event => commit(event.currentTarget)}
+    onKeyDown={event => {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+      if (event.key === "Enter") { event.preventDefault(); commit(event.currentTarget); }
+    }} />;
+}
+
 function AppearanceSettings({ active }: { active: boolean }) {
   const { t } = useI18n();
   const themeMode = useAppStore(state => state.themeMode), resolved = useAppStore(state => state.resolvedTheme);
@@ -27,6 +56,20 @@ function AppearanceSettings({ active }: { active: boolean }) {
   const textScale = useAppStore(state => state.textScale), codeScale = useAppStore(state => state.codeTextScale), codeBase = useAppStore(state => state.codeFontBase);
   const motion = useAppStore(state => state.reducedMotionPreference), pointer = useAppStore(state => state.pointerCursors), markers = useAppStore(state => state.diffMarkerStyle);
   const supportsTranslucency = useAppearanceTranslucency();
+  const api = desktop(), macOS = api?.platformInfo.platform === "darwin";
+  const { preferences, update } = useDesktopPreferences();
+  const [dockIconPreviews, setDockIconPreviews] = useState<DockIconPreviews | null>(null);
+  const [resetting, setResetting] = useState(false);
+  useEffect(() => {
+    if (!api || !macOS) return;
+    let current = true;
+    void api.preferences.getDockIconPreviews().then(previews => {
+      if (current) setDockIconPreviews(previews);
+    }, error => {
+      if (current) pushToast(t("Dock 图标读取失败：{error}", { error: error instanceof Error ? error.message : String(error) }), "error");
+    });
+    return () => { current = false; };
+  }, [api, macOS, t]);
   const [separateModes, setSeparateModes] = useState(false);
   const variants = separateModes ? ["light", "dark"] as const : [resolved];
   const advancedThemeChanged = (["light", "dark"] as const).some(variant => {
@@ -35,10 +78,23 @@ function AppearanceSettings({ active }: { active: boolean }) {
     return theme.contrast !== defaults.contrast || supportsTranslucency && theme.opaqueWindows !== defaults.opaqueWindows
       || Boolean(theme.fonts?.uiFace || theme.fonts?.contentFace || theme.fonts?.codeFace || theme.fonts?.content || theme.fonts?.code);
   });
-  const canReset = separateModes || textScale !== 1 || codeScale * codeBase !== 12 || motion !== "system" || pointer || markers !== "color" || advancedThemeChanged;
-  const reset = () => {
-    try { useAppStore.getState().resetAdvancedAppearance(supportsTranslucency); setSeparateModes(false); }
-    catch (error) { pushToast(t("部分外观设置未能恢复。请重试：{error}", { error: error instanceof Error ? error.message : String(error) }), "error"); }
+  const platformReset: DesktopPreferencesPatch = macOS && preferences ? {
+    ...(dockIconPreviews && preferences.dockIconPreference !== "app-default" ? { dockIconPreference: "app-default" } : {}),
+    ...(!preferences.useFontSmoothing ? { useFontSmoothing: true } : {}),
+  } : {};
+  const platformChanged = Object.keys(platformReset).length > 0;
+  const canReset = separateModes || textScale !== 1 || codeScale * codeBase !== 12 || motion !== "system" || pointer || markers !== "color" || advancedThemeChanged || platformChanged;
+  const reset = async () => {
+    setResetting(true);
+    const localReset = async () => { useAppStore.getState().resetAdvancedAppearance(supportsTranslucency); setSeparateModes(false); };
+    try {
+      const results = await Promise.allSettled([localReset(), ...(platformChanged ? [update(platformReset)] : [])]);
+      for (const result of results) {
+        if (result.status === "rejected") pushToast(t("部分外观设置未能恢复。请重试：{error}", {
+          error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+        }), "error");
+      }
+    } finally { setResetting(false); }
   };
   return <>
     <section className="settings-group settings-appearance-theme">
@@ -55,21 +111,21 @@ function AppearanceSettings({ active }: { active: boolean }) {
       </div></div>
       {variants.map(variant => <AppearanceColors key={variant} variant={variant} separateModes={separateModes} active={active} />)}
     </section>
-    <EditorPreferencesSettings canReset={canReset} onReset={reset}>
+    <EditorPreferencesSettings canReset={canReset} resetting={resetting} onReset={reset}>
       <section className="settings-group"><div className="settings-card">
-        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("界面字号")}</div><div className="settings-row-description">{t("调整应用界面的基础字号")}</div></div>
-          <span className="settings-row-control"><NumberInput aria-label={t("界面字号")} min={11} max={16} step="any" value={14 * textScale} onCommit={value => useAppStore.getState().setTextScale(value / 14)} /> px</span></div>
-        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("代码字号")}</div><div className="settings-row-description">{t("调整聊天和差异中代码的基础字号")}</div></div>
-          <span className="settings-row-control"><NumberInput aria-label={t("代码字号")} min={8} max={24} step="any" value={codeBase * codeScale} onCommit={value => useAppStore.getState().setCodeTextScale(value / codeBase)} /> px</span></div>
+        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("界面字号")}</div><div className="settings-row-description">{t("调整 MiniCode 的基础字号")}</div></div>
+          <span className="settings-row-control"><AppearanceFontSizeInput label={t("界面字号")} min={11} max={16} value={14 * textScale} onCommit={value => useAppStore.getState().setTextScale(value / 14)} /><span className="appearance-font-size-unit">px</span></span></div>
+        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("代码字体大小")}</div><div className="settings-row-description">{t("调整聊天和差异视图中代码使用的基础字号")}</div></div>
+          <span className="settings-row-control"><AppearanceFontSizeInput label={t("代码字体大小")} min={8} max={24} value={codeBase * codeScale} onCommit={value => useAppStore.getState().setCodeTextScale(value / codeBase)} /><span className="appearance-font-size-unit">px</span></span></div>
       </div></section>
       <section className="settings-group"><div className="settings-card">
-        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("减少动态效果")}</div><div className="settings-row-description">{t("减少动画，或跟随系统设置")}</div></div>
+        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("减少动态效果")}</div><div className="settings-row-description">{t("减少动画效果或匹配系统设置")}</div></div>
           <div className="appearance-segmented" role="radiogroup" aria-label={t("减少动态效果")} onKeyDown={onRadioGroupKeyDown}>
-            {([{ id: "system", label: t("系统") }, { id: "on", label: t("动效开启") }, { id: "off", label: t("动效关闭") }] as const).map(item => <button type="button" key={item.id} role="radio" aria-checked={motion === item.id}
+            {([{ id: "system", label: t("系统") }, { id: "on", label: t("减少动态效果开启") }, { id: "off", label: t("减少动态效果关闭") }] as const).map(item => <button type="button" key={item.id} role="radio" aria-checked={motion === item.id}
               tabIndex={motion === item.id ? 0 : -1} onClick={() => useAppStore.getState().setReducedMotionPreference(item.id)}>{item.label}</button>)}
           </div>
         </div>
-        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("分别设置浅色和深色模式")}</div><div className="settings-row-description">{t("为每种模式选择主题、颜色和字体")}</div></div>
+        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("分别设置浅色和深色模式")}</div><div className="settings-row-description">{t("分别选择各自的主题、颜色和字体")}</div></div>
           <button type="button" className="settings-toggle" role="switch" aria-label={t("分别设置浅色和深色模式")} aria-checked={separateModes} data-active={separateModes} onClick={() => setSeparateModes(!separateModes)}><span /></button>
         </div>
       </div></section>
@@ -81,9 +137,21 @@ function AppearanceSettings({ active }: { active: boolean }) {
               onClick={() => useAppStore.getState().setDiffMarkerStyle(item.id)}>{item.label}</button>)}
           </div>
         </div>
-        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("使用手形指针")}</div><div className="settings-row-description">{t("悬停在可交互元素上时显示手形指针")}</div></div>
-          <button type="button" className="settings-toggle" role="switch" aria-label={t("使用手形指针")} aria-checked={pointer} data-active={pointer} onClick={() => useAppStore.getState().setPointerCursors(!pointer)}><span /></button>
+        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("使用指针光标")}</div><div className="settings-row-description">{t("悬停交互元素时切换为指针光标")}</div></div>
+          <button type="button" className="settings-toggle" role="switch" aria-label={t("使用指针光标")} aria-checked={pointer} data-active={pointer} onClick={() => useAppStore.getState().setPointerCursors(!pointer)}><span /></button>
         </div>
+        {macOS && preferences && dockIconPreviews && <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("Dock 图标")}</div><div className="settings-row-description">{t("选择应用在 Dock 中使用的图标")}</div></div>
+          <div className="appearance-dock-icons" role="radiogroup" aria-label={t("Dock 图标")}>
+            <label className="appearance-dock-icon"><input type="radio" name="dock-icon" aria-label={t("使用 MiniCode 默认 Dock 图标")} checked={preferences.dockIconPreference === "app-default"}
+              onChange={() => { void update({ dockIconPreference: "app-default" }); }} /><span aria-hidden="true"><img alt="" src={dockIconPreviews.appDefault} /></span></label>
+            <label className="appearance-dock-icon"><input type="radio" name="dock-icon" aria-label={t("使用 MiniCode 系统 Dock 图标")} checked={preferences.dockIconPreference === "minicode-system"}
+              onChange={() => { void update({ dockIconPreference: "minicode-system" }); }} /><span aria-hidden="true"><picture><source media="(prefers-color-scheme: dark)" srcSet={dockIconPreviews.minicodeDark} /><img alt="" src={dockIconPreviews.minicodeLight} /></picture></span></label>
+          </div>
+        </div>}
+        {macOS && preferences && <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("字体平滑")}</div><div className="settings-row-description">{t("使用 macOS 原生字体抗锯齿")}</div></div>
+          <button type="button" className="settings-toggle" role="switch" aria-label={t("字体平滑")} aria-checked={preferences.useFontSmoothing} data-active={preferences.useFontSmoothing}
+            onClick={() => { void update({ useFontSmoothing: !preferences.useFontSmoothing }); }}><span /></button>
+        </div>}
       </div></section>
     </EditorPreferencesSettings>
   </>;
