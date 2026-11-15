@@ -334,7 +334,7 @@ def test_terminal_snapshot_request_returns_bounded_output(monkeypatch, tmp_path)
             cwd=str(tmp_path),
             conversation_id=session.active_conversation_id,
         )
-        terminal._output_buffer = ["alpha\n", "beta\n", "gamma\n"]
+        terminal.append_external_output("alpha\nbeta\ngamma\n")
         session.terminal_manager._sessions[terminal.session_id] = terminal
         await session.command_dispatcher._handle_command(
             UserCommand(
@@ -351,6 +351,8 @@ def test_terminal_snapshot_request_returns_bounded_output(monkeypatch, tmp_path)
     assert active_terminal_id == snapshot["session_id"]
     assert snapshot["output"] == "beta\ngamma\n"
     assert snapshot["truncated"] is True
+    assert snapshot["output_start_cursor"] == len("alpha\n")
+    assert snapshot["output_end_cursor"] == len("alpha\nbeta\ngamma\n")
 
 
 def test_terminal_clear_updates_reconnectable_snapshot(monkeypatch, tmp_path) -> None:
@@ -377,7 +379,7 @@ def test_terminal_clear_updates_reconnectable_snapshot(monkeypatch, tmp_path) ->
             cwd=str(tmp_path),
             conversation_id=conversation.id,
         )
-        terminal._output_buffer = ["secret output\n"]
+        terminal.append_external_output("secret output\n")
         session.terminal_manager._sessions[terminal.session_id] = terminal
         await session.command_dispatcher._handle_command(UserCommand(
             type="terminal.clear",
@@ -392,7 +394,7 @@ def test_terminal_clear_updates_reconnectable_snapshot(monkeypatch, tmp_path) ->
     snapshot = next(payload for payload in sent if payload.get("type") == "terminal.snapshot")
     assert snapshot["session_id"] == "term_clear"
     assert snapshot["output"] == ""
-    assert snapshot["total_output_chars"] == 0
+    assert snapshot["total_output_chars"] == len("secret output\n")
     result = next(
         payload
         for payload in sent

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Coroutine
 
@@ -78,7 +79,8 @@ class TerminalSession:
         self._shell_cmd: list[str] = []
         self._requested_shell = shell
         self._started_at = 0.0
-        self._output_buffer: list[str] = []
+        self._output_buffer: deque[str] = deque()
+        self._output_buffer_chars = 0
         self._output_cursor = 0
         self._MAX_OUTPUT_BUFFER_CHARS = TERMINAL_OUTPUT_MAX_CHARS
         self._stdout_reader_task: asyncio.Task[None] | None = None
@@ -195,7 +197,8 @@ class TerminalSession:
     def set_external_snapshot(self, output: str, end_cursor: int) -> None:
         if end_cursor < self._output_cursor:
             return
-        self._output_buffer = [output] if output else []
+        self._output_buffer = deque([output]) if output else deque()
+        self._output_buffer_chars = len(output)
         self._output_cursor = end_cursor
         self._trim_output_buffer()
 
@@ -208,13 +211,14 @@ class TerminalSession:
             if start_cursor < self._output_cursor:
                 data = data.encode("utf-16-le", "surrogatepass")[(self._output_cursor - start_cursor) * 2:].decode("utf-16-le", "surrogatepass")
             elif start_cursor > self._output_cursor:
-                self._output_buffer.clear()
+                self.clear_output()
                 self._output_cursor = start_cursor
         self._append_output(str(data))
 
     def clear_output(self) -> None:
         """Forget reconnectable scrollback without stopping the shell."""
         self._output_buffer.clear()
+        self._output_buffer_chars = 0
 
     async def start(self) -> None:
         if self.is_alive:
@@ -252,7 +256,7 @@ class TerminalSession:
             env=sanitized_subprocess_env({**vault_subprocess_env("run_command"), "TERM": "dumb", "NO_COLOR": "1"}),
         )
         self._started_at = time.time()
-        self._output_buffer.clear()
+        self.clear_output()
         self._output_cursor = 0
         self._exit_notified = False
         self._stdout_reader_task = asyncio.create_task(self._read_stdout())
@@ -399,13 +403,17 @@ class TerminalSession:
             await self._notify_exit_once()
 
     def _trim_output_buffer(self) -> None:
-        excess = sum(len(s) for s in self._output_buffer) - self._MAX_OUTPUT_BUFFER_CHARS
+        excess = self._output_buffer_chars - self._MAX_OUTPUT_BUFFER_CHARS
         while excess > 0:
             first = self._output_buffer[0]
-            if len(first) <= excess:
-                excess -= len(self._output_buffer.pop(0))
+            first_chars = len(first)
+            if first_chars <= excess:
+                self._output_buffer.popleft()
+                self._output_buffer_chars -= first_chars
+                excess -= first_chars
             else:
                 self._output_buffer[0] = first[excess:]
+                self._output_buffer_chars -= excess
                 break
 
     def _append_output(self, data: str) -> tuple[int, int]:
@@ -413,6 +421,7 @@ class TerminalSession:
         # Match Electron/JavaScript string offsets, including non-BMP output.
         self._output_cursor += len(data.encode("utf-16-le", "surrogatepass")) // 2
         self._output_buffer.append(data)
+        self._output_buffer_chars += len(data)
         self._trim_output_buffer()
         return start_cursor, self._output_cursor
 
