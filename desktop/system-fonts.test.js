@@ -4,7 +4,59 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { tmpdir } = require("node:os");
+const vm = require("node:vm");
 const { parseFontFaces, groupFontFamilies, readFontFaces } = require("./system-fonts");
+
+async function nativeCatalog(platform, execFile) {
+  const source = await fs.readFile(path.join(__dirname, "system-fonts.js"), "utf8");
+  const module = { exports: {} };
+  vm.runInNewContext(source, { module, Buffer, TextDecoder, process: { platform }, require: name =>
+    name === "node:child_process" ? { execFile } : require(name) }, { filename: "system-fonts.js" });
+  return module.exports.listFontFamilies();
+}
+
+test("macOS catalog uses registered AppKit members, real names and native fixed-pitch traits", async () => {
+  const members = {
+    "Native Family": [["Native-Narrow", "Narrow", 5, 0], ["Native-Book", "Book", 5, 0], ["Native-BookItalic", "Book Italic", 5, 1]],
+    "Name without mono": [["RealFixed-Heavy", "Heavy", 12, 1024], ["RealFixed-Medium", "Medium", 6, 1024]],
+    "Fake Mono": [["FakeMono-Display", "Display", 5, 0]],
+  };
+  const fullNames = { "Native-Book": "Native Family Book", "Native-Narrow": "Native Family Narrow",
+    "Native-BookItalic": "Native Family Book Italic", "RealFixed-Heavy": "Real Fixed Heavy",
+    "RealFixed-Medium": "Real Fixed Medium", "FakeMono-Display": "Fake Mono Display" };
+  const readMembers = [];
+  const result = await nativeCatalog("darwin", (command, args, options, done) => {
+    assert.equal(command, "/usr/bin/osascript");
+    assert.deepEqual(Array.from(args.slice(0, 3)), ["-l", "JavaScript", "-e"]);
+    assert.equal(options.encoding, "utf8");
+    const output = vm.runInNewContext(args[3], {
+      ObjC: { import() {}, deepUnwrap: value => value, unwrap: value => value },
+      $: { NSFontManager: { sharedFontManager: { availableFontFamilies: Object.keys(members),
+        availableMembersOfFontFamily(family) { readMembers.push(family); return members[family]; } } },
+      NSFont: { fontWithNameSize: (fontName, size) => { assert.equal(size, 0); return { fontName, displayName: fullNames[fontName] }; } },
+      NSItalicFontMask: 1, NSFixedPitchFontMask: 1024 },
+    });
+    done(null, output);
+  });
+  assert.deepEqual(readMembers, Object.keys(members));
+  const families = JSON.parse(JSON.stringify(result));
+  const family = families.find(item => item.family === "Native Family");
+  assert.deepEqual(family.faces.map(face => face.styleName), ["Book", "Narrow", "Book Italic"]);
+  assert.deepEqual(family.faces[0], { family: "Native Family", fullName: "Native Family Book", postscriptName: "Native-Book",
+    styleName: "Book", weight: 5, style: "normal", isMonospaced: false });
+  assert.equal(family.faces[2].style, "italic");
+  const fixed = families.find(item => item.family === "Name without mono");
+  assert.deepEqual(fixed.faces.map(face => face.postscriptName), ["RealFixed-Medium", "RealFixed-Heavy"]);
+  assert(fixed.faces.every(face => face.isMonospaced));
+  assert.equal(families.find(item => item.family === "Fake Mono").faces[0].isMonospaced, false);
+});
+
+test("native font enumeration and output errors propagate instead of returning an invented catalog", async () => {
+  const error = new Error("Actual AppKit catalog error");
+  await assert.rejects(nativeCatalog("darwin", (_command, _args, _options, done) => done(error)), error);
+  await assert.rejects(nativeCatalog("darwin", (_command, _args, _options, done) => done(null, "not JSON")), /Unexpected token/);
+  assert.equal(await nativeCatalog("linux", () => { throw new Error("Unsupported host must not invoke AppKit"); }), null);
+});
 
 function sfnt({ family = "Fixture Family", style = "Regular", postscriptName = "Fixture-Regular", weight = 400, italic = false, fixed = false, widths = [600, 300] } = {}, base = 0) {
   const values = new Map([[1, family], [2, style], [4, `${family} ${style}`], [6, postscriptName], [16, family], [17, style]]);

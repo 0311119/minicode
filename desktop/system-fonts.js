@@ -1,7 +1,30 @@
 "use strict";
 
 const fs = require("node:fs/promises");
-const { execFile } = require("node:child_process");
+const childProcess = require("node:child_process");
+
+// NSFontManager returns the installed families and their actual members, using
+// the same names, weights and traits as the macOS font panel.
+const macFontFacesScript = `
+ObjC.import("AppKit")
+const manager = $.NSFontManager.sharedFontManager
+const faces = []
+for (const family of ObjC.deepUnwrap(manager.availableFontFamilies)) {
+  for (const member of ObjC.deepUnwrap(manager.availableMembersOfFontFamily(family))) {
+    const font = $.NSFont.fontWithNameSize(member[0], 0)
+    faces.push({
+      family,
+      fullName: ObjC.unwrap(font.displayName),
+      postscriptName: ObjC.unwrap(font.fontName),
+      styleName: member[1],
+      weight: member[2],
+      style: member[3] & $.NSItalicFontMask ? "italic" : "normal",
+      isMonospaced: Boolean(member[3] & $.NSFixedPitchFontMask)
+    })
+  }
+}
+JSON.stringify(faces)
+`;
 
 // Enumerate registered font files, not synthesized Drawing.FontStyle variants.
 const registeredFilesScript = `
@@ -147,7 +170,7 @@ async function readFontFaces(file) {
   }
 }
 
-function groupFontFamilies(faces) {
+function groupFontFamilies(faces, regularWeight = 400) {
   const grouped = new Map();
   for (const face of faces) {
     const key = face.family.toLocaleLowerCase("en-US");
@@ -158,18 +181,31 @@ function groupFontFamilies(faces) {
   for (const family of grouped.values()) family.faces.sort((left, right) =>
     (left.style !== "normal") - (right.style !== "normal")
       || Number(/^(regular|normal|roman|book)$/i.test(right.styleName)) - Number(/^(regular|normal|roman|book)$/i.test(left.styleName))
-      || Math.abs(left.weight - 400) - Math.abs(right.weight - 400)
+      || Math.abs(left.weight - regularWeight) - Math.abs(right.weight - regularWeight)
       || left.weight - right.weight || left.styleName.localeCompare(right.styleName));
   return [...grouped.values()].sort((left, right) => left.family.localeCompare(right.family));
 }
 
 async function listFontFamilies() {
+  if (process.platform === "darwin") {
+    const faces = await readNativeCatalog("/usr/bin/osascript", ["-l", "JavaScript", "-e", macFontFacesScript],
+      { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+    // NSFontManager's registered weight scale uses 5 for regular, while SFNT
+    // OS/2 tables use 400. Both catalogs retain their native numeric metadata.
+    return groupFontFamilies(faces, 5);
+  }
   if (process.platform !== "win32") return null;
-  const files = await new Promise((resolve, reject) => execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", registeredFilesScript],
-    { windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => error ? reject(error) : resolve(JSON.parse(stdout))));
+  const files = await readNativeCatalog("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", registeredFilesScript],
+    { windowsHide: true, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
   const faces = [];
   for (const file of files) faces.push(...await readFontFaces(file));
   return groupFontFamilies(faces);
+}
+
+async function readNativeCatalog(command, args, options) {
+  const output = await new Promise((resolve, reject) => childProcess.execFile(command, args, options,
+    (error, stdout) => error ? reject(error) : resolve(stdout)));
+  return JSON.parse(output);
 }
 
 module.exports = { listFontFamilies, parseFontFaces, groupFontFamilies, readFontFaces };
