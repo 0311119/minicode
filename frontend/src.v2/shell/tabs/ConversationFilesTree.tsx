@@ -1,29 +1,27 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, LoaderCircle, FileDiff, Search } from "../../lib/icons";
+import { useEffect, useState } from "react";
+import { ChevronDown, LoaderCircle, FileDiff, Search } from "../../lib/icons";
 import { ContextMenu } from "../../components/ContextMenu";
 import { uploadComposerFiles } from "../../composer/uploads";
 import { useDesktopPreferences } from "../../hooks/useDesktopPreferences";
-import { useFileChangeRevision } from "../../hooks/useFileChangeRevision";
 import { useDesktopPreferenceTargets } from "../../hooks/useDesktopPreferenceTargets";
 import { desktop, pickWorkspaceDirectory, type FileOpenTargetId } from "../../desktop/runtime";
 import { FileOpenTargetIcon } from "../../components/FileOpenTargetIcon";
 import { isNativeExternalFile, preferredFileTargetForWorkspace } from "../../lib/open-preferred-target";
 import { useI18n } from "../../i18n";
 import { copyText } from "../../lib/clipboard";
-import { fileIcon, folderIcon } from "../../lib/file-icons";
+import { folderIcon } from "../../lib/file-icons";
 import { workspacePathWithin, workspaceRootsEqual } from "../../lib/workspace-path";
 import { isTextMediaType } from "../../lib/media-types";
 import { saveBlobFile } from "../../lib/save-blob";
 import { pushToast } from "../../overlays/ToastContainer";
 import {
-  type ConversationBrowserEntry, type ConversationBrowserTree,
+  type ConversationBrowserEntry,
 } from "../../protocol/conversation-browser";
-import { readFileWorkspaceBranches, readFileWorkspaceOriginal, readFileWorkspaceTree, searchFileWorkspace, workspaceFileAbsolutePath, type FileWorkspaceBranches } from "../../protocol/file-workspace";
-import { workspaceRequestPath } from "../../protocol/workspace-request-path";
+import { readFileWorkspaceBranches, readFileWorkspaceOriginal, searchFileWorkspace, workspaceFileAbsolutePath, type FileWorkspaceBranches } from "../../protocol/file-workspace";
 import type { WorkspaceFileOwner } from "../../stores/types";
 import { openWorkspaceSourceFile } from "../../workspace/openWorkspaceFolder";
 import { useAppStore } from "../../stores";
-import { ROW_HEIGHT } from "../fileTreeTypes";
+import { ConversationFilesTreeBody, useConversationFilesTree } from "./ConversationFilesTreeBody";
 import "./ConversationFilesTree.css";
 
 export function ConversationFilesTree({ owner, browserRoot, connected, version, onRootChange, comparison, comparisonBase, rootSelected = false, activeFilePath }: {
@@ -31,32 +29,11 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
   comparison?: FileWorkspaceBranches | null; comparisonBase?: string; rootSelected?: boolean; activeFilePath?: string;
 }) {
   const { t } = useI18n();
-  const basePath = workspaceRequestPath(browserRoot, owner.browserRoot);
-  const activeRelativePath = activeFilePath && workspacePathWithin(activeFilePath, browserRoot)
-    ? workspaceRequestPath(activeFilePath, browserRoot).replaceAll("\\", "/") : null;
-  const activePath = activeRelativePath === null ? null : basePath === "." ? activeRelativePath : `${basePath}/${activeRelativePath}`;
-  const activeAncestors = useMemo(() => {
-    if (!activeRelativePath) return [];
-    const segments = activeRelativePath.split("/");
-    return segments.slice(0, -1).map((_, index) => {
-      const path = segments.slice(0, index + 1).join("/");
-      return basePath === "." ? path : `${basePath}/${path}`;
-    });
-  }, [activeRelativePath, basePath]);
-  const fileRevision = useFileChangeRevision(owner.executionCwd);
   const { preferences } = useDesktopPreferences();
-  const [directories, setDirectories] = useState<Record<string, ConversationBrowserTree>>({});
-  const [expanded, setExpanded] = useState(() => new Set(activeAncestors));
-  const expandedRef = useRef(expanded);
-  expandedRef.current = expanded;
-  const treeRef = useRef<HTMLDivElement>(null);
-  const revealedPathRef = useRef<string | null>(null);
-  const [loading, setLoading] = useState(new Set<string>());
-  const [error, setError] = useState<{ path: string; message: string } | null>(null);
-  const [selected, setSelected] = useState<string | null>(activePath);
+  const tree = useConversationFilesTree({ owner, browserRoot, connected, version, activeFilePath });
+  const { basePath, fileRevision, directories, loading, error, setError, loadDirectory, controller, toggle } = tree;
   const [menu, setMenu] = useState<{ entry: ConversationBrowserEntry; x: number; y: number } | null>(null);
   const { targets: openTargets } = useDesktopPreferenceTargets(Boolean(menu));
-  const controller = useRef<AbortController | null>(null);
   const [filter, setFilter] = useState("");
   const [matches, setMatches] = useState<ConversationBrowserEntry[]>([]);
   const [filtering, setFiltering] = useState(false);
@@ -73,46 +50,7 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
     && !workspaceRootsEqual(browserRoot, owner.executionCwd) && workspacePathWithin(owner.executionCwd, browserRoot));
   const projectRoots = [...new Set(projects.map(value => value.executionCwd || value.worktreePath || value.workspaceRoot).filter((value): value is string => Boolean(value)))];
 
-  const loadDirectory = async (path: string, signal: AbortSignal) => {
-    setLoading((current) => new Set(current).add(path));
-    setError(null);
-    try {
-      const page = await readFileWorkspaceTree(owner, path, signal);
-      if (!signal.aborted) setDirectories((current) => ({ ...current, [path]: page }));
-    } catch (reason) {
-      if (!signal.aborted) setError({ path, message: reason instanceof Error ? reason.message : String(reason) });
-    } finally {
-      if (!signal.aborted) setLoading((current) => { const next = new Set(current); next.delete(path); return next; });
-    }
-  };
-
-  useEffect(() => {
-    if (!connected || !owner.browserRoot) { setMenu(null); return; }
-    const operation = new AbortController();
-    controller.current = operation;
-    void Promise.all([...new Set([basePath, ...expandedRef.current])].map((path) => loadDirectory(path, operation.signal)));
-    return () => { operation.abort(); controller.current = null; };
-  }, [owner.conversationId, owner.executionCwd, owner.browserRoot, basePath, connected, version, fileRevision]);
-
-  useEffect(() => {
-    if (!activePath) return;
-    revealedPathRef.current = null;
-    setSelected(activePath);
-    const opening = activeAncestors.filter((path) => !expandedRef.current.has(path));
-    if (opening.length) {
-      setExpanded((current) => new Set([...current, ...opening]));
-      const signal = controller.current?.signal;
-      if (signal) for (const path of opening) if (!directories[path]) void loadDirectory(path, signal);
-    }
-  }, [activePath, activeAncestors]);
-
-  useEffect(() => {
-    if (!connected || !activePath || revealedPathRef.current === activePath) return;
-    const row = treeRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
-    if (row?.dataset.browserPath !== activePath) return;
-    row.scrollIntoView({ block: "nearest", inline: "nearest" });
-    revealedPathRef.current = activePath;
-  }, [activePath, connected, directories, matches, filter, selected]);
+  useEffect(() => { if (!connected || !owner.browserRoot) setMenu(null); }, [connected, owner.browserRoot]);
 
   useEffect(() => {
     if (!filter.trim() || !connected || !owner.browserRoot) { setMatches([]); setFiltering(false); return; }
@@ -153,11 +91,6 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
   // Single click browses in the scope's transient tab; double click keeps the file as its own tab.
   const openFile = (entry: ConversationBrowserEntry, keep = false) =>
     useAppStore.getState().openWorkspaceFileTab(owner, entry.path, entry.name.split("/").at(-1), undefined, { transient: !keep });
-  const toggle = (entry: ConversationBrowserEntry) => {
-    const opening = !expanded.has(entry.path);
-    setExpanded((current) => { const next = new Set(current); opening ? next.add(entry.path) : next.delete(entry.path); return next; });
-    if (opening && !directories[entry.path]) void loadDirectory(entry.path, controller.current!.signal);
-  };
   const runFileAction = async (entry: ConversationBrowserEntry, action: "open-in" | "save" | "attach", targetId?: FileOpenTargetId) => {
     const signal = controller.current!.signal;
     try {
@@ -190,31 +123,6 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
     }
   };
 
-  const renderEntries = (entries: ConversationBrowserEntry[], depth = 0): React.ReactNode => entries.map((entry) => {
-    const open = expanded.has(entry.path);
-    return <div key={entry.path}>
-      <div role="treeitem" tabIndex={connected ? 0 : -1} aria-level={depth + 1} aria-expanded={entry.is_dir ? open : undefined}
-        aria-selected={selected === entry.path} aria-disabled={!connected} className="tree-node-hover" data-browser-path={entry.path}
-        title={absolutePath(entry)} onClick={() => { if (connected) { setSelected(entry.path); entry.is_dir ? toggle(entry) : openFile(entry); } }}
-        onDoubleClick={() => { if (connected && !entry.is_dir) openFile(entry, true); }}
-        onKeyDown={(event) => {
-          if (!connected) return;
-          if (["Enter", " "].includes(event.key)) { event.preventDefault(); setSelected(entry.path); entry.is_dir ? toggle(entry) : openFile(entry); }
-          if (entry.is_dir && (event.key === "ArrowRight" && !open || event.key === "ArrowLeft" && open)) { event.preventDefault(); toggle(entry); }
-        }}
-        onContextMenu={(event) => { event.preventDefault(); if (connected) setMenu({ entry, x: event.clientX, y: event.clientY }); }}
-        style={{ display: "flex", alignItems: "center", gap: 6, height: ROW_HEIGHT.compact, margin: "1px 7px", padding: "0 8px", paddingLeft: 8 + depth * 15,
-          cursor: "pointer", color: "var(--text-primary)", background: selected === entry.path ? "var(--surface-active)" : "transparent", borderRadius: 8 }}>
-        {entry.is_dir
-          ? <ChevronRight size={14} aria-hidden="true" style={{ transform: open ? "rotate(90deg)" : undefined, transition: "transform var(--transition-fast)" }} />
-          : <span aria-hidden="true">{fileIcon(entry.name, { size: 18 })}</span>}
-        <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontFamily: "var(--font-ui)", fontSize: "var(--text-sm)", lineHeight: "20px" }}>{entry.name}</span>
-        {loading.has(entry.path) && <LoaderCircle size={14} className="animate-spin" aria-label={t("正在加载 {v0}", { v0: entry.name })} />}
-      </div>
-      {entry.is_dir && open && <div role="group">{renderEntries(directories[entry.path]?.entries ?? [], depth + 1)}</div>}
-    </div>;
-  });
-
   return <section aria-label={t("文件资源管理器")}>
     <button type="button" className="mc-file-tree-root" title={browserRoot} aria-label={t("选择文件树根目录")} aria-haspopup="menu" aria-expanded={Boolean(rootMenu)} onClick={event => {
       const rect = event.currentTarget.getBoundingClientRect(); setRootMenu({ x: rect.left, y: rect.bottom + 4 });
@@ -227,7 +135,9 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
         source: baseBranch && baseBranch !== "HEAD" ? "branch" : "uncommitted", baseBranch, fileOwner: comparisonOwner });
     }}><FileDiff size={16} />{t("全部更改")}</button>}
     {(filtering || loading.has(basePath) && !directories[basePath]) && <div role="status" aria-label={t("正在加载文件…")}><LoaderCircle size={16} className="animate-spin" /></div>}
-    <div ref={treeRef} role="tree" aria-label={t("文件")}>{renderEntries(filter.trim() ? matches : directories[basePath]?.entries ?? [])}</div>
+    <ConversationFilesTreeBody owner={owner} connected={connected} tree={tree} entries={filter.trim() ? matches : directories[basePath]?.entries}
+      onSelectFile={entry => openFile(entry)} onKeepFile={entry => openFile(entry, true)}
+      onContextMenu={(entry, event) => setMenu({ entry, x: event.clientX, y: event.clientY })} />
     {!filtering && (filter.trim() ? matches.length === 0 : directories[basePath]?.entries.length === 0) && <p style={{ margin: "4px 14px", color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>{t("未找到文件。")}</p>}
     {rootMenu && <ContextMenu ariaLabel={t("选择文件树根目录")} position={rootMenu} onClose={() => setRootMenu(null)} items={[
       ...[...new Set([owner.browserRoot, browserRoot, ...projectRoots, ...(directories["."]?.entries ?? []).filter(entry => entry.is_dir).map(absolutePath)])].filter(Boolean).map(path => ({

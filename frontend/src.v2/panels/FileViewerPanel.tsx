@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ClipboardCopy } from "lucide-react";
 import { DisableRichView, DisableWordWrap, EnableRichView, EnableWordWrap } from "../lib/icons";
-import { ChevronDown, ChevronRight, ChevronUp, FolderTree, LoaderCircle, MoreHorizontal, Search, X } from "../lib/icons";
+import { ChevronDown, ChevronUp, FolderTree, LoaderCircle, MoreHorizontal, Search, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { useI18n } from "../i18n";
 import { Tip } from "../components/Tooltip";
@@ -23,6 +23,7 @@ import { MarkdownRenderer } from "../chat/messages/MarkdownRenderer";
 import { ConversationFilesTree } from "../shell/tabs/ConversationFilesTree";
 import { fileViewerRows, type FileViewerRow } from "./file-viewer-rows";
 import { FileViewerRenderScope } from "./FileViewerRenderScope";
+import { FileViewerBreadcrumbs } from "./FileViewerBreadcrumbs";
 import { PanelVisibilityContext, usePanelVisible } from "../shell/panelVisibility";
 import "./FileViewerPanel.css";
 
@@ -258,18 +259,13 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
     const rect = button.getBoundingClientRect(); setMenu(value => value?.kind === kind ? null : { kind, x: rect.left, y: rect.bottom + 4 });
   };
   const action = (label: string, icon: ReactNode, onClick: () => void, pressed?: boolean) => <Tip content={label}><button type="button" aria-label={label} aria-pressed={pressed} onClick={onClick}>{icon}</button></Tip>;
-  const segments = [tab.owner.browserRoot.split(/[\\/]/).filter(Boolean).at(-1)!, ...tab.path.split("/")];
   const compactMarkdown = Boolean(tab.isPreview) && media === "text/markdown" && !treeVisible;
 
   return <section className="mc-file-viewer" tabIndex={-1} data-compact-markdown={compactMarkdown || undefined} data-word-wrap={wordWrap || undefined} aria-label={t("文件查看器：{v0}", { v0: tab.title })} onKeyDown={event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") { event.preventDefault(); event.stopPropagation(); setFind(true); }
   }}>
     <div className="mc-file-viewer-header">
-    <nav className="mc-file-viewer-path" title={absolutePath} aria-label={t("文件路径")}>{segments.map((segment, index) => <span key={index} className="mc-file-viewer-path-segment">
-      {index > 0 && <ChevronRight size={12} />}<button type="button" onClick={() => {
-        if (index === segments.length - 1) return;
-        setTreeVisible(true); changeTreeRoot(index === 0 ? tab.owner.browserRoot : workspaceFileAbsolutePath(tab.owner, segments.slice(1, index + 1).join("/")));
-      }}>{segment}</button></span>)}</nav>
+    <FileViewerBreadcrumbs owner={tab.owner} path={tab.path} connected={active && connected} version={treeVersion} />
     <div className="mc-file-viewer-toolbar">
       {action(t("复制路径"), <ClipboardCopy size={16} />, () => { void copyPath(); })}
       <Tip content={t("文件查看选项")}><button type="button" aria-label={t("文件查看选项")} aria-haspopup="menu" aria-expanded={menu?.kind === "viewer"} onClick={event => toggleMenu("viewer", event.currentTarget)}><MoreHorizontal size={17} /></button></Tip>
