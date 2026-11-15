@@ -1,10 +1,10 @@
 /* @vitest-environment jsdom */
-import { StrictMode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => {
   Object.defineProperty(window, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
-  return { preview: vi.fn(), branches: vi.fn(), diff: vi.fn(), original: vi.fn(), external: vi.fn(), save: vi.fn(), copy: vi.fn(),
+  return { preview: vi.fn(), branches: vi.fn(), diff: vi.fn(), original: vi.fn(), comparisonPreview: vi.fn(), comparisonOriginal: vi.fn(), comparisonDiff: vi.fn(), external: vi.fn(), save: vi.fn(), copy: vi.fn(),
     colorize: vi.fn((_lines: unknown[], _language: string): string[] | null => null), guessLanguage: vi.fn((_path: string) => "plaintext"),
     createUrl: vi.fn((_blob: Blob) => ""), revokeUrl: vi.fn((_url: string) => {}),
     monacoGate: null as Promise<void> | null, monacoImport: vi.fn(), themeServiceGet: vi.fn(),
@@ -14,12 +14,16 @@ const mocks = vi.hoisted(() => {
 vi.mock("../protocol/ws-outbox", () => ({ sendClientCommand: vi.fn() }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: "file-viewer-session" }) }));
 vi.mock("../protocol/file-workspace", async importOriginal => ({ ...await importOriginal<typeof import("../protocol/file-workspace")>(),
-  readFileWorkspacePreview: mocks.preview, readFileWorkspaceBranches: mocks.branches, readFileWorkspaceDiff: mocks.diff, readFileWorkspaceOriginal: mocks.original }));
+  readFileWorkspacePreview: mocks.preview, readFileWorkspaceBranches: mocks.branches, readFileWorkspaceDiff: mocks.diff, readFileWorkspaceOriginal: mocks.original,
+  readFileWorkspaceComparisonPreview: mocks.comparisonPreview, readFileWorkspaceComparisonOriginal: mocks.comparisonOriginal, readFileWorkspaceComparisonDiff: mocks.comparisonDiff }));
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: { fileOpenTarget: "cursor", fileOpenTargetPerPath: {} } }) }));
 vi.mock("../hooks/useDesktopPreferenceTargets", () => ({ useDesktopPreferenceTargets: () => ({ targets: { fileOpenTargets: [
   { id: "cursor", label: "Cursor", kind: "editor" }, { id: "fileManager", label: "Files", kind: "fileManager" }], terminalShellTargets: [] } }) }));
 vi.mock("../desktop/runtime", async importOriginal => ({ ...await importOriginal<typeof import("../desktop/runtime")>(), desktop: () => ({ openPreferredPath: mocks.external }), runtime: () => ({}) }));
-vi.mock("../shell/tabs/ConversationFilesTree", () => ({ ConversationFilesTree: () => <div role="tree" aria-label="captured file tree" /> }));
+vi.mock("../shell/tabs/ConversationFilesTree", () => ({ ConversationFilesTree: ({ renderFrame }: { renderFrame?: (tree: ReactNode, navigation: ReactNode) => ReactNode }) => {
+  const tree = <div role="tree" aria-label="captured file tree" />;
+  return renderFrame ? renderFrame(tree, null) : tree;
+} }));
 vi.mock("../lib/monaco-colorize", () => ({ guessLanguageFromPath: mocks.guessLanguage, useColorizedLines: mocks.colorize }));
 vi.mock("../lib/save-blob", () => ({ saveBlobFile: mocks.save }));
 vi.mock("../lib/clipboard", () => ({ copyText: mocks.copy }));
@@ -34,8 +38,10 @@ import { FileViewerRenderScope } from "./FileViewerRenderScope";
 import { workspaceFileAbsolutePath } from "../protocol/file-workspace";
 import { PanelVisibilityContext } from "../shell/panelVisibility";
 import { defaultThemePreferences } from "../lib/appearance-themes";
+import { useFileBrowserShell } from "./file-browser-state";
 
 beforeEach(() => {
+  useFileBrowserShell.setState({ treeVisible: false, treeWidth: 250, animateTree: false });
   const BrowserURL = URL;
   vi.stubGlobal("URL", class extends BrowserURL { static createObjectURL = mocks.createUrl; static revokeObjectURL = mocks.revokeUrl; });
   Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
@@ -43,6 +49,8 @@ beforeEach(() => {
   mocks.branches.mockReset().mockResolvedValue({ is_git_repo: false, current_branch: null, default_base_branch: null, branches: [], commits: [] });
   mocks.diff.mockReset().mockResolvedValue({ diff: "" }); mocks.external.mockReset(); mocks.save.mockReset();
   mocks.original.mockReset().mockResolvedValue(new Blob(["original bytes"])); mocks.copy.mockReset();
+  mocks.comparisonPreview.mockReset(); mocks.comparisonOriginal.mockReset().mockResolvedValue(new Blob(["selected original\r\n"]));
+  mocks.comparisonDiff.mockReset().mockResolvedValue("");
   mocks.colorize.mockReset().mockReturnValue(null); mocks.guessLanguage.mockReset().mockReturnValue("plaintext");
   mocks.createUrl.mockReset().mockImplementation(() => `blob:file-viewer-${mocks.createUrl.mock.calls.length}`);
   mocks.revokeUrl.mockClear();
@@ -137,7 +145,7 @@ it.each(["active", "ancestor"])("retires file menus on %s hiding and retains rea
   </PanelVisibilityContext.Provider>;
   const view = render(panel(true));
   await findFileText("saved file.ts");
-  await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith(owner, "file.ts", "main", expect.any(AbortSignal)));
+  await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith(owner, workspaceFileAbsolutePath(owner, "file.ts"), "main", expect.any(AbortSignal), owner.executionCwd));
   openFind(screen.getByRole("region", { name: "文件查看器：file.ts" }));
   const search = screen.getByRole("textbox", { name: "在文件中搜索" });
   fireEvent.change(search, { target: { value: "saved" } });
@@ -154,7 +162,7 @@ it.each(["active", "ancestor"])("retires file menus on %s hiding and retains rea
   expect(screen.queryByRole("menu")).toBeNull();
   expect(screen.getByRole("textbox", { name: "在文件中搜索" })).toBe(search);
   expect((search as HTMLInputElement).value).toBe("saved");
-  expect(mocks.diff).toHaveBeenLastCalledWith(owner, "file.ts", "main", expect.any(AbortSignal));
+  expect(mocks.diff).toHaveBeenLastCalledWith(owner, workspaceFileAbsolutePath(owner, "file.ts"), "main", expect.any(AbortSignal), owner.executionCwd);
   expect(content.scrollTop).toBe(120);
   expect(useAppStore.getState().draft).toBe("unsent");
   fireEvent.click(options);
@@ -192,7 +200,7 @@ it("requests one comparison per file refresh even when the refreshed branches ar
   await waitFor(() => expect(mocks.preview).toHaveBeenCalledTimes(2));
   expect(mocks.branches).toHaveBeenCalledTimes(2);
   expect(mocks.diff).toHaveBeenCalledTimes(2);
-  expect(mocks.diff).toHaveBeenLastCalledWith(owner, "file.ts", "main", expect.any(AbortSignal));
+  expect(mocks.diff).toHaveBeenLastCalledWith(owner, workspaceFileAbsolutePath(owner, "file.ts"), "main", expect.any(AbortSignal), owner.executionCwd);
   expect(useAppStore.getState().draft).toBe("unsent");
 });
 
@@ -266,7 +274,7 @@ it("keeps a new execution owner out of the previous owner's branch and patch sta
   expect(mocks.diff).toHaveBeenCalledTimes(1);
   await act(async () => completeBranches(gitBranches("develop")));
   await waitFor(() => expect(mocks.diff).toHaveBeenCalledTimes(2));
-  expect(mocks.diff).toHaveBeenLastCalledWith(two, "file.ts", "develop", expect.any(AbortSignal));
+  expect(mocks.diff).toHaveBeenLastCalledWith(two, workspaceFileAbsolutePath(two, "file.ts"), "develop", expect.any(AbortSignal), two.executionCwd);
 });
 
 it("retains the execution comparison when only the authoritative browsing root is reconciled", async () => {
@@ -277,10 +285,10 @@ it("retains the execution comparison when only the authoritative browsing root i
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "file.ts");
   render(<FileViewerPanel tabId={id} />);
   await waitFor(() => expect(mocks.diff).toHaveBeenCalledTimes(1));
-  await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith(owner, "file.ts", "feature", expect.any(AbortSignal)));
+  await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith(owner, workspaceFileAbsolutePath(owner, "file.ts"), "feature", expect.any(AbortSignal), owner.executionCwd));
   act(() => useAppStore.setState({ conversations: [{ id: "a", title: "A", updatedAt: "", executionCwd: cwd, projectlessBrowserRoot: "C:/tasks" }] }));
   await waitFor(() => expect(mocks.preview).toHaveBeenLastCalledWith({ ...owner, browserRoot: "C:/tasks" }, "run/file.ts", expect.any(AbortSignal)));
-  await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith({ ...owner, browserRoot: "C:/tasks" }, "run/file.ts", "feature", expect.any(AbortSignal)));
+  await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith({ ...owner, browserRoot: "C:/tasks" }, workspaceFileAbsolutePath(owner, "file.ts"), "feature", expect.any(AbortSignal), owner.executionCwd));
   expect(mocks.branches).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole("button", { name: "文件比较基线" })).toBeNull();
   expect(workspaceFileAbsolutePath(useAppStore.getState().workspaceFileTabs[0].owner, useAppStore.getState().workspaceFileTabs[0].path)).toBe("C:/tasks/run/file.ts");
@@ -314,7 +322,7 @@ it("keeps two file contents independent and exposes flat installed targets with 
   expect(screen.getAllByRole("menuitem").map(item => item.textContent?.trim())).toEqual(["Cursor", "打开所在文件夹", "另存为…"]);
   expect(screen.queryByRole("menuitem", { name: "打开方式" })).toBeNull();
   fireEvent.click(screen.getByRole("menuitem", { name: "另存为…" }));
-  await waitFor(() => expect(mocks.original).toHaveBeenCalledWith(owner, "a.ts"));
+  await waitFor(() => expect(mocks.original).toHaveBeenCalledWith(owner, "a.ts", undefined));
   expect(mocks.save).toHaveBeenCalledWith(await mocks.original.mock.results[0].value, "a.ts");
   expect(useAppStore.getState()).toMatchObject({ previewArtifact: null, conversationId: null, workingDirectory: "C:/home", draft: "unsent" });
 });
@@ -381,7 +389,7 @@ it("opens a Markdown file reference rendered, while retaining source and file-tr
   fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "复制文件内容" }));
   await waitFor(() => expect(mocks.copy).toHaveBeenCalledWith("complete file content", "文件内容", "文件内容已复制。"));
-  expect(mocks.original).toHaveBeenCalledWith(owner, "report.md");
+  expect(mocks.original).toHaveBeenCalledWith(owner, "report.md", undefined);
   fireEvent.click(screen.getByRole("button", { name: "在 Cursor 中打开" }));
   await waitFor(() => expect(mocks.external).toHaveBeenCalledWith("C:/project/report.md", undefined,
     { targetId: "cursor", workspaceRoot: "C:/project", persistPreferredTargetPath: "C:/project" }));
@@ -389,9 +397,52 @@ it("opens a Markdown file reference rendered, while retaining source and file-tr
   expect(await findFileText("# Report")).toBeTruthy();
   toggleRichView(true);
   expect(screen.getByRole("heading", { name: "Report" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "切换文件树" }));
+  fireEvent.click(screen.getByRole("button", { name: "显示文件" }));
   expect(screen.getByRole("tree", { name: "captured file tree" })).toBeTruthy();
   expect(useAppStore.getState().draft).toBe("unsent");
+});
+
+it.each([
+  { selection: { source: "staged" as const }, isDeleted: false },
+  { selection: { source: "commit" as const, commitSha: "historical" }, isDeleted: false },
+  { selection: { source: "unstaged" as const }, isDeleted: true },
+])("previews and saves the selected $selection.source version with deletion=$isDeleted", async ({ selection, isDeleted }) => {
+  const owner = { scopeId: "home:/selected-repo", conversationId: null, executionCwd: "/selected-repo", browserRoot: "/selected-repo" };
+  const root = "/selected-repo/nested";
+  const side = isDeleted ? "old" : "new";
+  mocks.branches.mockResolvedValue(gitBranches());
+  mocks.comparisonPreview.mockResolvedValue({ path: "file.txt", file_name: "file.txt", content: `selected ${side}`, media_type: "text/plain", kind: "text", truncated: false });
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "nested/file.txt", undefined, undefined,
+    { workspaceRoot: root, comparisonTarget: selection, isDeleted, transient: true });
+  render(<FileViewerPanel tabId={id} />);
+  await findFileText(`selected ${side}`);
+  expect(mocks.comparisonPreview).toHaveBeenCalledWith(owner, "nested/file.txt", selection, side, expect.any(AbortSignal), root);
+  expect(mocks.preview).not.toHaveBeenCalled();
+  await waitFor(() => expect(mocks.comparisonDiff).toHaveBeenCalledWith(owner, "nested/file.txt", selection, expect.any(AbortSignal), root));
+  fireEvent.click(screen.getByRole("button", { name: "打开选项菜单" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "另存为…" }));
+  await waitFor(() => expect(mocks.comparisonOriginal).toHaveBeenCalledWith(owner, "nested/file.txt", selection, side, undefined, root));
+  expect(mocks.save).toHaveBeenCalledWith(await mocks.comparisonOriginal.mock.results[0].value, "file.txt");
+  expect(mocks.original).not.toHaveBeenCalled();
+  expect(useAppStore.getState().draft).toBe("unsent");
+});
+
+it("revalidates a retained same-path tab when its selected comparison changes", async () => {
+  const owner = { scopeId: "home:/comparison-revalidation", conversationId: null, executionCwd: "/comparison-revalidation", browserRoot: "/comparison-revalidation" };
+  mocks.comparisonPreview.mockImplementation(async (_owner, _path, selection) => ({ path: "file.txt", file_name: "file.txt", content: selection.source, media_type: "text/plain", kind: "text", truncated: false }));
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "file.txt", undefined, undefined, { comparisonTarget: { source: "staged" }, transient: true });
+  render(<FileViewerPanel tabId={id} />);
+  await findFileText("staged");
+  const signal = mocks.comparisonPreview.mock.calls[0][4] as AbortSignal;
+  act(() => useAppStore.getState().openWorkspaceFileTab(owner, "file.txt", undefined, undefined, { comparisonTarget: { source: "commit", commitSha: "previous" }, transient: true }));
+  await findFileText("commit");
+  expect(signal.aborted).toBe(true);
+  expect(useAppStore.getState().workspaceFileTabs).toHaveLength(1);
+  expect(useAppStore.getState().workspaceFileTabs[0].id).toBe(id);
+  expect(mocks.comparisonPreview).toHaveBeenCalledTimes(2);
+  act(() => useAppStore.getState().openWorkspaceFileTab(owner, "file.txt", undefined, undefined, { transient: true }));
+  await findFileText("saved file.txt");
+  expect(useAppStore.getState().workspaceFileTabs[0].comparisonTarget).toBeUndefined();
 });
 
 it("keeps non-Markdown file references in the code viewer", async () => {

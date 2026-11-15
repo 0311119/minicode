@@ -92,12 +92,14 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
         endColumn: options?.endColumn, locationRequestId: uniqueMessageId("file-location") } : {};
       const previewMode = options?.isPreview === undefined ? {} : { isPreview: current?.isPreview === false || current?.pinned ? false : options.isPreview };
       const transientMode = options?.transient === undefined ? {} : { transient: current ? current.transient === true && options.transient : options.transient };
+      const navigation = { workspaceRoot: options?.workspaceRoot ?? current?.workspaceRoot,
+        comparisonTarget: options?.comparisonTarget, isDeleted: options?.isDeleted };
       set(state => ({ workspaceFileTabs: saveFiles(current
-        ? state.workspaceFileTabs.map(tab => tab.id === id ? { ...tab, open: true, ...location, ...previewMode, ...transientMode } : tab)
+        ? state.workspaceFileTabs.map(tab => tab.id === id ? { ...tab, open: true, ...location, ...previewMode, ...transientMode, ...navigation } : tab)
         : transientHost
           ? state.workspaceFileTabs.map(tab => tab.id === id ? { ...tab, owner, path: relativePath, title: resolvedTitle, open: true,
-            line: undefined, column: undefined, endLine: undefined, endColumn: undefined, locationRequestId: undefined, ...location, ...previewMode, transient: true } : tab)
-          : [...state.workspaceFileTabs, { id, owner, path: relativePath, title: resolvedTitle, open: true, pinned: false, pane: "right", ...location, ...previewMode, ...transientMode }]) }));
+            line: undefined, column: undefined, endLine: undefined, endColumn: undefined, locationRequestId: undefined, ...location, ...previewMode, ...navigation, transient: true } : tab)
+          : [...state.workspaceFileTabs, { id, owner, path: relativePath, title: resolvedTitle, open: true, pinned: false, pane: "right", ...location, ...previewMode, ...transientMode, ...navigation }]) }));
       get().activateWorkspaceFileTab(id);
       return id;
     },

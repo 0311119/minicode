@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { Fragment, useEffect, useState, useSyncExternalStore } from "react";
+import { Fragment, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useAppStore } from "../stores";
 import { LEFT_SIDEBAR_DEFAULT_WIDTH } from "../stores/shared-helpers";
 import { sendClientCommand } from "../protocol/ws-outbox";
@@ -18,6 +18,9 @@ import { useConversationSearch } from "../hooks/useConversationSearch";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { searchResultConversation } from "../protocol/conversation-search";
 import { revealConversationMessage } from "../chat/revealConversationMessage";
+import { WorkspaceSearchPanel } from "../panels/WorkspaceSearchPanel";
+import { fileWorkspaceScope } from "../protocol/file-workspace";
+import type { WorkspaceFileSearchTarget } from "../stores/types";
 
 const EMPTY_CONVERSATIONS: never[] = [];
 
@@ -49,7 +52,35 @@ const highlightMatch = (label: string, query: string): React.ReactNode => {
   );
 };
 
+function CommandMenuSurface({ label, close, children }: { label: string; close: () => void; children: ReactNode }) {
+  const dialogRef = useFocusTrap(true);
+  return <div className="overlay-backdrop" onClick={close} style={{ position: "fixed", inset: 0, background: "var(--backdrop-overlay)",
+    display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "12vh 16px 16px", zIndex: "var(--z-modal)", pointerEvents: "auto" }}>
+    <div ref={dialogRef} className="modal-content command-palette-surface" role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
+      onClick={event => event.stopPropagation()} onKeyDown={event => {
+        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        event.preventDefault(); event.stopPropagation(); close();
+      }} style={{ width: "min(560px, 100%)", background: "var(--surface-raised)", border: "1px solid var(--border-subtle)",
+        borderRadius: "var(--radius-lg)", boxShadow: "var(--shadow-strong-overlay)", overflow: "hidden", display: "flex", flexDirection: "column", pointerEvents: "auto" }}>
+      {children}
+    </div>
+  </div>;
+}
+
+function FileContentCommandMenu({ target }: { target: WorkspaceFileSearchTarget }) {
+  const { t } = useI18n();
+  const scope = useAppStore(state => fileWorkspaceScope(state));
+  const close = () => useAppStore.getState().closeWorkspaceSearch();
+  useEffect(() => { if (scope !== target.owner.scopeId) close(); }, [scope, target.owner.scopeId]);
+  return <CommandMenuSurface label={t("在文件中搜索")} close={close}><WorkspaceSearchPanel target={target} onNavigate={close} /></CommandMenuSurface>;
+}
+
 export const CommandPalette = () => {
+  const target = useAppStore(state => state.workspaceSearchTarget);
+  return target ? <FileContentCommandMenu target={target} /> : <CommandPaletteActions />;
+};
+
+const CommandPaletteActions = () => {
   const { t: tr } = useI18n();
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
   const appMode = useAppStore((s) => s.appMode);
@@ -78,7 +109,6 @@ export const CommandPalette = () => {
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const bodySearch = useConversationSearch({ query, enabled: commandPaletteOpen && globalSearchEnabled });
-  const dialogRef = useFocusTrap(commandPaletteOpen);
   // Closing the palette never dismisses a pending approval; the approval lives
   // in the composer. Esc and outside clicks must return to it.
   const closePaletteIfIdle = () => {
@@ -444,47 +474,7 @@ export const CommandPalette = () => {
   };
 
   return (
-    <div
-      className="overlay-backdrop"
-      onClick={closePaletteIfIdle}
-      style={{
-        position: "fixed",
-        inset: 0,
-        background: "var(--backdrop-overlay)",
-        display: "flex",
-        alignItems: "flex-start",
-        justifyContent: "center",
-        padding: "12vh 16px 16px",
-        zIndex: "var(--z-modal)",
-        pointerEvents: "auto",
-      }}
-    >
-      <div
-        ref={dialogRef}
-        className="modal-content command-palette-surface"
-        role="dialog"
-        aria-modal="true"
-        aria-label={tr("命令面板")}
-        tabIndex={-1}
-        onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
-          e.preventDefault();
-          e.stopPropagation();
-          closePaletteIfIdle();
-        }}
-        style={{
-          width: "min(560px, 100%)",
-          background: "var(--surface-raised)",
-          border: "1px solid var(--border-subtle)",
-          borderRadius: "var(--radius-lg)",
-          boxShadow: "var(--shadow-strong-overlay)",
-          overflow: "hidden",
-          display: "flex",
-          flexDirection: "column",
-          pointerEvents: "auto",
-        }}
-      >
+    <CommandMenuSurface label={tr("命令面板")} close={closePaletteIfIdle}>
         <input
           className="command-palette-input"
           role="combobox"
@@ -618,7 +608,6 @@ export const CommandPalette = () => {
           <span><kbd className="mc-kbd">↵</kbd> {tr("选择")}</span>
           <span><kbd className="mc-kbd">Esc</kbd> {tr("关闭")}</span>
         </div>
-      </div>
-    </div>
+    </CommandMenuSurface>
   );
 };

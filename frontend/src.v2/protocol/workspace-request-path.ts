@@ -4,5 +4,5 @@ export function workspaceRequestPath(path: string, root: string): string {
   const windows = /^[A-Za-z]:/.test(base) || base.startsWith("//");
   const value = windows ? normalized.toLowerCase() : normalized;
   const prefix = windows ? base.toLowerCase() : base;
-  return value === prefix ? "." : value.startsWith(prefix + "/") ? normalized.slice(base.length + 1) : path;
+  return value.replace(/\/+$/, "") === prefix ? "." : value.startsWith(prefix + "/") ? normalized.slice(base.length + 1) : path;
 }

@@ -2,6 +2,8 @@ import { appendWorkspaceOwner, workspaceRequestPath } from "./workspace-owner";
 import { apiBase, authHeaders, fetchWithTimeout, errorMessageFromResponseText } from "./api";
 import type { WorkspaceBufferEdit } from "../panels/applyWorkspaceBufferEdits";
 import { applyOffsetEdits } from "../panels/applyWorkspaceBufferEdits";
+import { fileWorkspaceRequestOwner } from "./file-workspace";
+import type { WorkspaceFileOwner } from "../stores/types";
 
 export interface WorkspaceSearchOptions { query: string; regex: boolean; caseSensitive: boolean; wholeWord: boolean; include: string; exclude: string; }
 export interface WorkspaceSearchCapture { offset: number; length: number; }
@@ -28,10 +30,15 @@ export function splitSearchGlobs(value: string): string[] {
   return patterns;
 }
 
-export async function searchWorkspaceText(workspaceRoot: string, options: WorkspaceSearchOptions, buffers: WorkspaceSearchBuffer[], signal?: AbortSignal): Promise<WorkspaceSearchResult> {
-  const url = new URL(`${apiBase()}/api/workspace/search-content`);
-  url.searchParams.set("workspace_root", workspaceRoot);
-  appendWorkspaceOwner(url);
+export async function searchWorkspaceText(workspaceRoot: string, options: WorkspaceSearchOptions, buffers: WorkspaceSearchBuffer[], signal?: AbortSignal, owner?: WorkspaceFileOwner): Promise<WorkspaceSearchResult> {
+  const url = new URL(`${apiBase()}/api/workspace/${owner?.conversationId ? "browser-search-content" : "search-content"}`);
+  url.searchParams.set("workspace_root", owner?.conversationId ? owner.executionCwd : workspaceRoot);
+  if (owner?.conversationId && workspaceRoot !== owner.executionCwd) url.searchParams.set("path", workspaceRoot);
+  if (owner === undefined) appendWorkspaceOwner(url);
+  else {
+    const requestOwner = fileWorkspaceRequestOwner(owner);
+    if (requestOwner) appendWorkspaceOwner(url, requestOwner);
+  }
   const response = await fetchWithTimeout(url, { method: "POST", headers: authHeaders({ "content-type": "application/json" }), signal,
     body: JSON.stringify({ query: options.query, regex: options.regex, case_sensitive: options.caseSensitive, whole_word: options.wholeWord,
       include: splitSearchGlobs(options.include), exclude: splitSearchGlobs(options.exclude), buffers: buffers.map(buffer => ({ ...buffer, path: workspaceRequestPath(buffer.path, workspaceRoot) })) }) });

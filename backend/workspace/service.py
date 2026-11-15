@@ -14,8 +14,8 @@ from fastapi.responses import FileResponse
 
 from backend.atomic_io import atomic_write_bytes, file_mutation_locks
 from backend.security.sensitive_files import is_protected_write_path
-from backend.documents.service import parse_document_preview
 from backend.media_types import media_type_for_path
+from .file_preview import workspace_file_preview_payload
 
 from .models import (
     WorkspaceDeleteResponse,
@@ -258,30 +258,7 @@ class WorkspaceService:
         except OSError as exc:
             raise HTTPException(status_code=500, detail=f"Failed to read file: {exc}") from exc
 
-        try:
-            parsed = parse_document_preview(target.name, raw_content)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        content = str(parsed.get("full_text") or "")
-        # Match uploaded-attachment preview bounds so a large workspace file
-        # cannot flood the right rail or the clipboard.
-        visible_content = content[: 2 * 1024 * 1024]
-        media_type = str(parsed.get("media_type") or media_type_for_path(target))
-        kind = str(parsed.get("kind") or "document")
-        return {
-            "file_name": target.name,
-            "path": self.to_workspace_relative(target),
-            "media_type": media_type,
-            "kind": kind,
-            "size_bytes": len(raw_content),
-            "summary": str(parsed.get("summary") or ""),
-            "parse_error": str(parsed.get("parse_error") or ""),
-            "parse_warning": str(parsed.get("parse_warning") or ""),
-            "content": visible_content,
-            "content_chars": len(content),
-            "truncated": len(visible_content) < len(content),
-            "has_native": media_type.startswith("image/") or media_type == "application/pdf",
-        }
+        return workspace_file_preview_payload(target.name, self.to_workspace_relative(target), raw_content)
 
     def write_file(self, path: str, content: str) -> WorkspaceFileResponse:
         self.ensure_write_allowed(self.resolve_workspace_path(path, follow_final_symlink=False))

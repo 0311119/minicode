@@ -1,11 +1,12 @@
 import { getWebSocket } from "../hooks/useWebSocket";
 import type { AppStore, GitChangeFile, GitComparisonState, GitReviewSelection, WorkspaceFileOwner, WorkspaceFileTab } from "../stores/types";
 import type { GitReviewOptions } from "../chat/diff/git-review-options";
-import { normalizeWorkspacePath, workspaceRootsEqual } from "../lib/workspace-path";
+import { normalizeWorkspacePath, workspacePathWithin, workspaceRootsEqual } from "../lib/workspace-path";
 import { ApiError, apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "./api";
 import { workspaceRequestPath } from "./workspace-request-path";
 import type { ConversationBrowserTree } from "./conversation-browser";
 import type { WorkspaceFilePreviewResponse, WorkspaceGitStatusResponse } from "./workspace";
+import type { WorkspaceRequestOwner } from "./workspace-owner";
 
 export function fileWorkspaceScope(state: Pick<AppStore, "conversationId" | "workingDirectory">): string {
   return state.conversationId ? `conversation:${state.conversationId}` : `home:${normalizeWorkspacePath(state.workingDirectory)}`;
@@ -37,6 +38,11 @@ export function workspaceFileAbsolutePath(owner: WorkspaceFileOwner, path: strin
   return normalizeWorkspacePath(`${root}/${value}`);
 }
 
+export function fileWorkspaceComparisonOwner(owner: WorkspaceFileOwner, root: string): WorkspaceFileOwner {
+  return workspacePathWithin(root, owner.executionCwd) ? owner
+    : { ...owner, conversationId: null, executionCwd: root, browserRoot: root };
+}
+
 /** Refresh only an authoritative browser root, retaining the exact execution owner and file. */
 export function reconcileWorkspaceFileReference(owner: WorkspaceFileOwner, path: string,
   state: Pick<AppStore, "conversations" | "workingDirectory">): { owner: WorkspaceFileOwner; path: string } {
@@ -55,15 +61,21 @@ export function reconcileWorkspaceFileTab(tab: WorkspaceFileTab, state: Pick<App
   return reference.owner === tab.owner ? tab : { ...tab, ...reference };
 }
 
+export function fileWorkspaceRequestOwner(owner: WorkspaceFileOwner): WorkspaceRequestOwner | null {
+  if (!owner.conversationId) return null;
+  const sessionId = getWebSocket()?.sessionId;
+  if (!sessionId) throw new Error("文件工作区需要已连接的会话。");
+  return { session_id: sessionId, conversation_id: owner.conversationId, environment_id: owner.environmentId };
+}
+
 function fileUrl(owner: WorkspaceFileOwner, method: string, path?: string, params: Record<string, string> = {}) {
   const browserMethod = ["tree", "preview", "raw", "search"].includes(method) && owner.conversationId;
   const url = new URL(`${apiBase()}/api/workspace/${browserMethod ? `browser-${method}` : method}`);
   if (owner.conversationId) {
-    const sessionId = getWebSocket()?.sessionId;
-    if (!sessionId) throw new Error("文件工作区需要已连接的会话。");
-    url.searchParams.set("session_id", sessionId);
-    url.searchParams.set("conversation_id", owner.conversationId);
-    if (owner.environmentId) url.searchParams.set("environment_id", owner.environmentId);
+    const requestOwner = fileWorkspaceRequestOwner(owner)!;
+    url.searchParams.set("session_id", requestOwner.session_id);
+    url.searchParams.set("conversation_id", requestOwner.conversation_id);
+    if (requestOwner.environment_id) url.searchParams.set("environment_id", requestOwner.environment_id);
   }
   url.searchParams.set(browserMethod ? "execution_cwd" : "workspace_root", owner.conversationId ? owner.executionCwd : owner.browserRoot);
   if (path !== undefined) url.searchParams.set("path", workspaceRequestPath(path, owner.browserRoot));
@@ -99,9 +111,11 @@ export async function readFileWorkspaceBranches(owner: WorkspaceFileOwner, signa
 export async function readFileWorkspaceGitStatus(owner: WorkspaceFileOwner, signal?: AbortSignal): Promise<WorkspaceGitStatusResponse> {
   return (await response(owner, "git/status", undefined, signal)).json();
 }
-export async function readFileWorkspaceDiff(owner: WorkspaceFileOwner, path: string, baseRef: string, signal?: AbortSignal): Promise<{ diff: string; is_git_repo?: boolean; error?: string }> {
-  const file = workspaceRequestPath(workspaceFileAbsolutePath(owner, path), owner.executionCwd);
-  const value = await (await response(owner, "git/diff", undefined, signal, { file, base_ref: baseRef })).json();
+export async function readFileWorkspaceDiff(owner: WorkspaceFileOwner, path: string, baseRef: string, signal?: AbortSignal, comparisonRoot = owner.executionCwd): Promise<{ diff: string; is_git_repo?: boolean; error?: string }> {
+  const file = workspaceRequestPath(workspaceFileAbsolutePath(owner, path), comparisonRoot);
+  const params: Record<string, string> = { file, base_ref: baseRef };
+  if (comparisonRoot !== owner.executionCwd) params.path = comparisonRoot;
+  const value = await (await response(owner, "git/diff", undefined, signal, params)).json();
   if (value.error) throw new Error(value.error);
   return value;
 }
@@ -119,6 +133,34 @@ export async function readFileWorkspaceChanges(owner: WorkspaceFileOwner, select
       ...file, oldPath: file.old_path, isBinary: file.is_binary, oldMode: file.old_mode, newMode: file.new_mode,
       oldOid: file.old_oid, newOid: file.new_oid,
     })) };
+}
+
+function comparisonFileResponse(owner: WorkspaceFileOwner, path: string, selection: GitReviewSelection, side: "old" | "new",
+  format: "preview" | "raw", signal?: AbortSignal, root = owner.executionCwd) {
+  const comparisonOwner = fileWorkspaceComparisonOwner(owner, root);
+  const params: Record<string, string> = { file: workspaceRequestPath(workspaceFileAbsolutePath(owner, path), root), source: selection.source, side, format };
+  if (root !== comparisonOwner.executionCwd) params.path = root;
+  if (selection.baseBranch) params.base_branch = selection.baseBranch;
+  if (selection.commitSha) params.commit_sha = selection.commitSha;
+  return response(comparisonOwner, "git/file", undefined, signal, params);
+}
+
+export async function readFileWorkspaceComparisonPreview(owner: WorkspaceFileOwner, path: string, selection: GitReviewSelection,
+  side: "old" | "new", signal?: AbortSignal, root = owner.executionCwd): Promise<WorkspaceFilePreviewResponse> {
+  return (await comparisonFileResponse(owner, path, selection, side, "preview", signal, root)).json();
+}
+
+export async function readFileWorkspaceComparisonOriginal(owner: WorkspaceFileOwner, path: string, selection: GitReviewSelection,
+  side: "old" | "new", signal?: AbortSignal, root = owner.executionCwd): Promise<Blob> {
+  return (await comparisonFileResponse(owner, path, selection, side, "raw", signal, root)).blob();
+}
+
+export async function readFileWorkspaceComparisonDiff(owner: WorkspaceFileOwner, path: string, selection: GitReviewSelection,
+  signal?: AbortSignal, root = owner.executionCwd): Promise<string> {
+  const comparison = await readFileWorkspaceChanges(fileWorkspaceComparisonOwner(owner, root), selection, false, signal, root);
+  if (comparison.reason) throw new Error(comparison.reason);
+  const relative = workspaceRequestPath(workspaceFileAbsolutePath(owner, path), root);
+  return comparison.files.find(file => file.path === relative)?.patch ?? "";
 }
 
 export async function readFileWorkspaceApplyPatch(owner: WorkspaceFileOwner, selection: GitReviewSelection, comparisonRoot = owner.executionCwd): Promise<string> {

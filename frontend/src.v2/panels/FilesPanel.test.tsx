@@ -1,23 +1,26 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ tree: vi.fn() }));
+const mocks = vi.hoisted(() => ({ tree: vi.fn(), search: vi.fn() }));
 vi.mock("../protocol/file-workspace", async load => ({ ...await load<typeof import("../protocol/file-workspace")>(),
-  readFileWorkspaceTree: mocks.tree, readFileWorkspaceBranches: vi.fn(async () => ({ is_git_repo: false, branches: [], commits: [] })) }));
+  readFileWorkspaceTree: mocks.tree, searchFileWorkspace: mocks.search, readFileWorkspaceBranches: vi.fn(async () => ({ is_git_repo: false, branches: [], commits: [] })) }));
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: null }) }));
 vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(), desktop: () => null }));
 vi.mock("../protocol/ws-outbox", () => ({ sendClientCommand: vi.fn() }));
 import { useAppStore } from "../stores";
 import { FilesPanel } from "./FilesPanel";
+import { useFileBrowserShell } from "./file-browser-state";
 
 const page = (name: string, workspaceRoot = "D:/browse") => ({ workspace_root: workspaceRoot, requested_path: ".", entries: [{ name, path: name, is_dir: false, size_bytes: 1, modified_at: "", has_children: false }] });
 beforeEach(() => {
   vi.clearAllMocks();
+  useFileBrowserShell.setState({ treeVisible: false, treeWidth: 250, animateTree: false });
   useAppStore.setState({ conversationId: "A", conversations: [{ id: "A", title: "A", updatedAt: "", executionCwd: "C:/task/A", projectlessBrowserRoot: "D:/browse" }],
     workingDirectory: "C:/different-editor", pendingConversationSwitchId: null, isConnected: true, fileTreeVersion: 1,
     fileBrowserRoots: {}, workspaceFileTabs: [], pendingWorkspaceFileTabId: null, panelSlots: [{ id: "chat", kind: "chat", focused: true }],
     quickOpenVisible: false, draft: "keep my draft", attachments: [{ id: "keep", name: "keep.txt", type: "text/plain", size: 1, status: "ready" }] });
   mocks.tree.mockImplementation(async (owner: { browserRoot: string }) => page("note.txt", owner.browserRoot));
+  mocks.search.mockResolvedValue({ results: [{ path: "note.txt" }] });
 });
 afterEach(cleanup);
 
@@ -64,4 +67,34 @@ it("reads Home's selected directory without retaining a previous conversation ow
   expect(mocks.tree).toHaveBeenCalledWith({ scopeId: "home:C:/different-editor", conversationId: null,
     executionCwd: "C:/different-editor", browserRoot: "C:/different-editor" }, ".", expect.any(AbortSignal));
   expect(useAppStore.getState()).toMatchObject({ conversationId: null, workingDirectory: "C:/different-editor", draft: "keep my draft" });
+});
+
+it("keeps an absent root distinct from a real filesystem root", async () => {
+  useAppStore.setState({ conversationId: null, conversations: [], workingDirectory: "" });
+  const view = render(<FilesPanel />);
+  expect(screen.getByRole("heading", { name: "打开文件" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "选择文件树根目录" }).textContent).toBe("选择文件夹");
+  expect(mocks.tree).not.toHaveBeenCalled();
+  act(() => useAppStore.setState({ workingDirectory: "/" }));
+  await screen.findByText("note.txt");
+  expect(screen.getByRole("button", { name: "选择文件树根目录" }).textContent).toBe("/");
+  expect(mocks.tree).toHaveBeenLastCalledWith({ scopeId: "home:/", conversationId: null, executionCwd: "/", browserRoot: "/" }, ".", expect.any(AbortSignal));
+  view.unmount();
+});
+
+it("cancels a collapsed tree and retains its root, filter and drafts when reopened", async () => {
+  render(<FilesPanel />);
+  await screen.findByText("note.txt");
+  const signal = mocks.tree.mock.calls[0][2] as AbortSignal;
+  fireEvent.change(screen.getByRole("textbox", { name: "筛选文件" }), { target: { value: "note" } });
+  await waitFor(() => expect(mocks.search).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByRole("button", { name: "隐藏文件" }));
+  expect(signal.aborted).toBe(true);
+  act(() => useAppStore.setState({ fileTreeVersion: 2 }));
+  expect(mocks.tree).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "显示文件" }));
+  await waitFor(() => expect(mocks.tree).toHaveBeenCalledTimes(2));
+  expect((screen.getByRole("textbox", { name: "筛选文件" }) as HTMLInputElement).value).toBe("note");
+  expect(screen.getByRole("button", { name: "选择文件树根目录" }).title).toBe("D:/browse");
+  expect(useAppStore.getState()).toMatchObject({ workingDirectory: "C:/different-editor", draft: "keep my draft", attachments: [{ name: "keep.txt" }] });
 });

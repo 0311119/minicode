@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
-from backend.documents.service import parse_document_preview
+from .file_preview import workspace_file_preview_payload
 from backend.media_types import media_type_for_path
 from backend.security.sensitive_files import _is_dangerous_path
 from backend.sandbox.policy import AdditionalPermissionProfile, FileSystemAccessMode, FileSystemPath, FileSystemPermissions, FileSystemSandboxEntry
@@ -274,17 +274,8 @@ class ExecutorEditorService(ExecutorWorkspaceService):
         if info["size"] > WORKSPACE_MAX_PREVIEW_BYTES:
             raise HTTPException(413, "File exceeds the 50 MB preview limit.")
         raw = await self.read_bytes(path, limit=WORKSPACE_MAX_PREVIEW_BYTES)
-        try:
-            parsed = await asyncio.to_thread(parse_document_preview, path.name, raw)
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from error
-        text = str(parsed.get("full_text") or "")
-        media = str(parsed.get("media_type") or media_type_for_path(path.name))
-        return {"file_name": path.name, "path": self.display(path), "media_type": media,
-            "kind": str(parsed.get("kind") or "document"), "size_bytes": len(raw), "summary": str(parsed.get("summary") or ""),
-            "parse_error": str(parsed.get("parse_error") or ""), "parse_warning": str(parsed.get("parse_warning") or ""),
-            "content": text[:WORKSPACE_MAX_FILE_BYTES], "content_chars": len(text), "truncated": len(text) > WORKSPACE_MAX_FILE_BYTES,
-            "has_native": media.startswith("image/") or media == "application/pdf", **self.identity(path)}
+        preview = await asyncio.to_thread(workspace_file_preview_payload, path.name, self.display(path), raw)
+        return {**preview, **self.identity(path)}
 
     async def search(self, query, limit=20, include_tests=True, kind="file"):
         from backend.workspace.fuzzy_search import FuzzySearchEngine

@@ -76,7 +76,9 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
     editorExplorerOpen: true,
     setEditorExplorerOpen: (open) => set({ editorExplorerOpen: open }),
     workspaceSearchOpen: false,
-    openWorkspaceSearch: () => set((state) => {
+    workspaceSearchTarget: null,
+    openWorkspaceSearch: (target) => set((state) => {
+      if (target) return { workspaceSearchTarget: target, commandPaletteOpen: true, settingsOpen: false, skillsMarketplaceOpen: false };
       const panelSlots = ensureCodePanelSlots(state.panelSlots).map((slot) => ({ ...slot, focused: slot.kind === "editor" }));
       persistPanelSlots(panelSlots);
       return {
@@ -84,12 +86,14 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
         panelSlots,
         editorExplorerOpen: true,
         workspaceSearchOpen: true,
+        workspaceSearchTarget: null,
         rightPanelExpanded: false,
         settingsOpen: false,
         skillsMarketplaceOpen: false,
       };
     }),
-    closeWorkspaceSearch: () => set({ workspaceSearchOpen: false }),
+    closeWorkspaceSearch: () => set(state => ({ workspaceSearchOpen: false, workspaceSearchTarget: null,
+      ...(state.workspaceSearchTarget ? { commandPaletteOpen: false } : {}) })),
     queueEditorBufferTransaction: (path, transaction, original, contentHash, workspaceRoot) => updateWorkspace(workspaceRoot, (state) => {
       const existing = state.editorTabs.find((tab) => editorPathsEqual(tab.path, path, workspaceRoot));
       const tab = existing ?? { id: uniqueMessageId("editor"), path, content: transaction.before, original, contentHash, loading: false, error: null };

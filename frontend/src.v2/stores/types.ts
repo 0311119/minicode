@@ -826,6 +826,12 @@ export interface WorkspaceFileOwner {
   environmentId?: string;
 }
 
+export interface WorkspaceFileSearchTarget {
+  owner: WorkspaceFileOwner;
+  root: string;
+  initialQuery?: string;
+}
+
 export interface WorkspaceFileTab {
   id: string;
   owner: WorkspaceFileOwner;
@@ -842,6 +848,9 @@ export interface WorkspaceFileTab {
   // Opened by a single click while browsing: the next single click in the
   // same scope replaces it in place. A double click or pin keeps the tab.
   transient?: boolean;
+  workspaceRoot?: string;
+  comparisonTarget?: GitReviewSelection;
+  isDeleted?: boolean;
   locationRequestId?: string;
 }
 
@@ -851,6 +860,9 @@ export interface WorkspaceFileOpenOptions {
   endColumn?: number;
   isPreview?: boolean;
   transient?: boolean;
+  workspaceRoot?: string;
+  comparisonTarget?: GitReviewSelection;
+  isDeleted?: boolean;
 }
 
 export interface WorkspaceSlice {
@@ -2366,7 +2378,8 @@ export interface EditorSlice {
   editorExplorerOpen: boolean;
   setEditorExplorerOpen: (open: boolean) => void;
   workspaceSearchOpen: boolean;
-  openWorkspaceSearch: () => void;
+  workspaceSearchTarget: WorkspaceFileSearchTarget | null;
+  openWorkspaceSearch: (target?: WorkspaceFileSearchTarget) => void;
   closeWorkspaceSearch: () => void;
   queueEditorBufferTransaction: (path: string, transaction: import("../panels/applyWorkspaceBufferEdits").WorkspaceBufferTransaction, original: string, contentHash: string, workspaceRoot: string) => void;
   consumeEditorBufferTransactions: (path: string, workspaceRoot: string) => void;

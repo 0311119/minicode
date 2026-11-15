@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .models import (
@@ -323,15 +323,21 @@ def create_workspace_router() -> APIRouter:
         return WorkspaceSearchResponse(**payload)
 
     @router.post("/search-content")
+    @router.post("/browser-search-content")
     async def workspace_text_search_api(
         request: WorkspaceTextSearchRequest,
         http_request: Request,
         workspace_root: str = Query(..., min_length=1),
+        path: str = Query(""),
         service=Depends(_request_service),
     ) -> dict:
         if isinstance(service, ExecutorEditorService):
             from .executor_commands import workbench_http_request
+            if path:
+                service.cwd = await service.allowed(path)
             return await workbench_http_request(http_request, service.search_content(request))
+        if path:
+            service = _service(str(service.resolve_workspace_path(path)))
         return await asyncio.to_thread(search_workspace_text, service, request)
 
     @router.post("/language")
@@ -640,6 +646,41 @@ def create_workspace_router() -> APIRouter:
         if file and not is_path_within((root / file).resolve(), root):
             raise HTTPException(status_code=400, detail="Git file is outside workspace root.")
         return await asyncio.to_thread(workspace_git_diff_payload, root, file, workspace_root=owner_root, base_ref=base_ref)
+
+    @router.get("/git/file")
+    async def git_file_api(
+        file: str = Query(..., min_length=1),
+        source: Literal["uncommitted", "unstaged", "staged", "branch", "commit"] = Query(...),
+        side: Literal["old", "new"] = Query("new"),
+        format: Literal["preview", "raw"] = Query("preview"),
+        path: str = Query(""),
+        base_branch: str | None = Query(None),
+        commit_sha: str | None = Query(None),
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ):
+        from .file_review import file_review_contents
+        from .file_preview import workspace_file_preview_payload
+        from backend.media_types import media_type_for_path
+        from urllib.parse import quote
+
+        if isinstance(service, ExecutorEditorService):
+            service.cwd = await service.allowed(path or ".")
+            target = await service.allowed(file)
+            root = service.workspace_root_value
+            identity = service.identity(target)
+            name, contents = await file_review_contents(root, service, file=file, source=source,
+                side=side, base_branch=base_branch, commit_sha=commit_sha)
+        else:
+            root, _ = await asyncio.to_thread(_resolve_git_root, path, workspace_root)
+            service.ensure_not_sensitive_file(service.resolve_workspace_path(str(root / file), follow_final_symlink=False))
+            identity = {}
+            name, contents = await file_review_contents(root, file=file, source=source,
+                side=side, base_branch=base_branch, commit_sha=commit_sha)
+        if format == "raw":
+            return Response(contents, media_type=media_type_for_path(name), headers={"Cache-Control": "no-cache",
+                "Content-Disposition": "inline; filename*=UTF-8''" + quote(Path(name).name)})
+        return {**await asyncio.to_thread(workspace_file_preview_payload, Path(name).name, file, contents), **identity}
 
     @router.get("/git/worktree", response_model=WorkspaceGitWorktreeResponse)
     async def git_worktree_api(

@@ -3,8 +3,10 @@ import { LoaderCircle } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { ConversationFilesTree } from "../shell/tabs/ConversationFilesTree";
 import { currentFileWorkspaceOwner, fileWorkspaceScope } from "../protocol/file-workspace";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { workspacePathWithin } from "../lib/workspace-path";
+import { FileBrowserControls, FileBrowserFrame, OpenFileEmptyState } from "./FileBrowserFrame";
+import { useFileBrowserShell } from "./file-browser-state";
 
 /** Home uses its selected directory; chat files keep their fixed execution owner. */
 export function FilesPanel({ active = true }: { active?: boolean }) {
@@ -22,14 +24,19 @@ export function FilesPanel({ active = true }: { active?: boolean }) {
       ? { ...value, conversationId: null, executionCwd: selectedRoot, browserRoot: selectedRoot } : value;
   }, [conversationId, conversation, directory, selectedRoot]);
   const browserRoot = selectedRoot || owner.browserRoot;
+  const treeVisible = useFileBrowserShell(state => state.treeVisible);
+  useEffect(() => { useFileBrowserShell.getState().setTreeVisible(true, { animate: false }); }, []);
 
-  return <div className="mc-files-panel" style={{ height: "100%", minHeight: 0, overflow: "auto", paddingBlock: 8 }}>
-    {pendingSwitch ? <div role="status" aria-label={t("正在加载文件…")} style={{ display: "grid", placeItems: "center", minHeight: 160 }}><LoaderCircle size={18} className="animate-spin" /></div>
+  return <div className="mc-files-panel">
+    {pendingSwitch ? <div className="mc-files-panel-loading" role="status" aria-label={t("正在加载文件…")}><LoaderCircle size={18} className="animate-spin" /></div>
       : null}
-    <div hidden={Boolean(pendingSwitch)}>
+    <div className="mc-files-panel-content" hidden={Boolean(pendingSwitch)}>
       <ConversationFilesTree key={`${owner.scopeId}:${owner.executionCwd}:${browserRoot}`}
         owner={owner} browserRoot={browserRoot} rootSelected={Boolean(selectedRoot)} onRootChange={path => useAppStore.getState().setFileBrowserRoot(owner.scopeId, path)}
-        connected={active && connected && !pendingSwitch} version={version} />
+        connected={active && connected && !pendingSwitch && treeVisible} version={version} navigationPosition="header"
+        renderFrame={(tree, navigation) => <FileBrowserFrame navigation={navigation} tree={tree} treeAvailable={Boolean(browserRoot)}
+          controls={<FileBrowserControls onSearch={() => useAppStore.getState().openWorkspaceSearch({ owner, root: browserRoot,
+            initialQuery: window.getSelection()?.toString() || undefined })} />}><OpenFileEmptyState /></FileBrowserFrame>} />
     </div>
   </div>;
 }

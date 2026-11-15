@@ -583,7 +583,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   toggleCommandPalette: () =>
     set((s) => {
       if (s.commandPaletteOpen) {
-        return { commandPaletteOpen: false };
+        return { commandPaletteOpen: false, workspaceSearchTarget: null };
       }
       // Close all other modals when opening command palette
       return {

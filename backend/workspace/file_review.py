@@ -7,6 +7,8 @@ from backend.diff.git_integration import (
     get_untracked_file_diffs, get_untracked_files, get_working_tree_diff, is_git_worktree,
 )
 from backend.services.diff_service import diff_file_payload
+from fastapi import HTTPException
+from backend.diff.review import ContentTooLarge, MAX_CONTENT_BYTES, _disk_bytes, _object_bytes
 
 
 async def file_review_options(root, service=None, *, base_branch=None):
@@ -43,3 +45,31 @@ async def file_review_diff(root, service=None, *, source, base_branch=None, comm
             result.files = [file for file in result.files if service.scope.resolve_access(service.cwd.joinpath(file.path).uri).can_read]
     return {"is_git_repo": is_repo, "source": source, "status": status, "reason": reason, "comparison": comparison,
         "files": [diff_file_payload(file) for file in result.files], "diff": "".join(file.patch for file in result.files)}
+
+
+async def file_review_contents(root, service=None, *, file, source, side, base_branch=None, commit_sha=None):
+    comparison = await file_review_diff(root, service, source=source, base_branch=base_branch, commit_sha=commit_sha)
+    if comparison["status"] != "success":
+        raise HTTPException(409, comparison["reason"])
+    row = next((row for row in comparison["files"] if row["path"] == file), None)
+    if row is None:
+        raise HTTPException(404, f"File is not part of the selected comparison: {file}")
+    name = (row.get("old_path") or file) if side == "old" else file
+    absent = row["status"] == "A" and side == "old" or row["status"] == "D" and side == "new"
+    try:
+        if absent:
+            contents = b""
+        elif side == "new" and source in {"unstaged", "uncommitted", "branch"}:
+            contents = await _disk_bytes(root, file, service, MAX_CONTENT_BYTES)
+        else:
+            oid = row.get("old_oid" if side == "old" else "new_oid")
+            contents = await _object_bytes(root, oid, service, MAX_CONTENT_BYTES) if oid else None
+    except ContentTooLarge as error:
+        raise HTTPException(413, str(error)) from error
+    except PermissionError as error:
+        raise HTTPException(403, f"Permission denied: {file}") from error
+    except (FileNotFoundError, IsADirectoryError) as error:
+        raise HTTPException(404, f"Selected Git content is unavailable: {file}") from error
+    if contents is None:
+        raise HTTPException(404, f"Selected Git content is unavailable: {file}")
+    return name, contents

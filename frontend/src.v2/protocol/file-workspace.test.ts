@@ -5,6 +5,7 @@ vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => mocks.sessionId ? 
 vi.mock("./api", () => ({ apiBase: () => "http://127.0.0.1:8000", authHeaders: () => ({ "X-MiniCode-Token": "secret" }), fetchWithTimeout: mocks.fetch,
   ApiError: class extends Error { constructor(public status: number, message: string) { super(message); } }, errorMessageFromResponseText: (body: string) => JSON.parse(body).detail }));
 import { fileWorkspaceOwner, readFileWorkspaceApplyPatch, readFileWorkspaceBranches, readFileWorkspaceChanges, readFileWorkspaceDiff,
+  readFileWorkspaceComparisonDiff, readFileWorkspaceComparisonOriginal, readFileWorkspaceComparisonPreview,
   readFileWorkspaceOriginal, readFileWorkspacePreview, readFileWorkspaceTree, reconcileWorkspaceFileTab, searchFileWorkspace, workspaceFileAbsolutePath } from "./file-workspace";
 import type { WorkspaceFileOwner, WorkspaceFileTab } from "../stores/types";
 
@@ -30,6 +31,11 @@ describe("captured file workspace HTTP ownership", () => {
     expect(urlAt(2).searchParams.get("query")).toBe("deep child");
   });
 
+  it.each(["/", "C:/"])("uses a non-empty relative request for the real %s filesystem root", async root => {
+    await readFileWorkspaceTree({ scopeId: `home:${root}`, conversationId: null, executionCwd: root, browserRoot: root }, root);
+    expect(Object.fromEntries(urlAt(0).searchParams)).toEqual({ workspace_root: root, path: "." });
+  });
+
   it("keeps browser reads and comparisons with the captured executor", async () => {
     await readFileWorkspaceTree(chat);
     await readFileWorkspaceBranches(chat, undefined, "origin/main");
@@ -52,6 +58,48 @@ describe("captured file workspace HTTP ownership", () => {
     await readFileWorkspaceChanges(chat, { source: "staged" }, false, undefined, "C:/tasks/a/nested");
     expect(urlAt(0).searchParams.get("path")).toBe("C:/tasks/a/nested");
     expect(Object.fromEntries(urlAt(1).searchParams)).toMatchObject({ workspace_root: chat.executionCwd, conversation_id: "a", path: "C:/tasks/a/nested", source: "staged" });
+  });
+
+  it("reads selected historical bytes and a per-file patch from the captured child checkout", async () => {
+    const root = `${chat.executionCwd}/nested 用户 % #`;
+    const path = `${root}/notes/a # 100%.md`;
+    const selection = { source: "commit" as const, commitSha: "historical-commit" };
+    const controller = new AbortController();
+    mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ kind: "text", content: "historical content" })))
+      .mockResolvedValueOnce(new Response(new Uint8Array([0, 255, 13, 10])))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ is_git_repo: true, status: "success", diff: "all patches", files: [
+        { path: "another.md", patch: "another patch" }, { path: "notes/a # 100%.md", patch: "selected patch" },
+      ] })));
+    expect(await readFileWorkspaceComparisonPreview(chat, path, selection, "old", controller.signal, root)).toMatchObject({ content: "historical content" });
+    const original = await readFileWorkspaceComparisonOriginal(chat, path, selection, "new", controller.signal, root);
+    expect(Array.from(new Uint8Array(await original.arrayBuffer()))).toEqual([0, 255, 13, 10]);
+    expect(await readFileWorkspaceComparisonDiff(chat, path, selection, controller.signal, root)).toBe("selected patch");
+    for (let index = 0; index < 3; index++) {
+      expect(Object.fromEntries(urlAt(index).searchParams)).toMatchObject({ workspace_root: chat.executionCwd, path: root,
+        session_id: "session-a", conversation_id: "a", environment_id: "local-a", source: "commit", commit_sha: selection.commitSha });
+      expect(mocks.fetch.mock.calls[index][1].signal).toBe(controller.signal);
+    }
+    expect(urlAt(0).pathname).toBe("/api/workspace/git/file");
+    expect(Object.fromEntries(urlAt(0).searchParams)).toMatchObject({ file: "notes/a # 100%.md", side: "old", format: "preview" });
+    expect(Object.fromEntries(urlAt(1).searchParams)).toMatchObject({ file: "notes/a # 100%.md", side: "new", format: "raw" });
+  });
+
+  it("keeps an independently chosen browser repository detached from the current conversation", async () => {
+    await readFileWorkspaceComparisonOriginal(chat, "deleted.txt", { source: "staged" }, "old", undefined, chat.browserRoot);
+    const params = urlAt(0).searchParams;
+    expect(urlAt(0).pathname).toBe("/api/workspace/git/file");
+    expect(Object.fromEntries(params)).toEqual({ workspace_root: chat.browserRoot, file: "deleted.txt", source: "staged", side: "old", format: "raw" });
+    expect(params.has("session_id")).toBe(false);
+    expect(params.has("environment_id")).toBe(false);
+  });
+
+  it("preserves actual selected-content errors without reading the working file", async () => {
+    mocks.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ detail: "Selected Git content is unavailable: gone.txt" }), { status: 404 }));
+    await expect(readFileWorkspaceComparisonPreview(home, "gone.txt", { source: "unstaged" }, "new")).rejects.toMatchObject({
+      status: 404, message: "Selected Git content is unavailable: gone.txt",
+    });
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    expect(urlAt(0).pathname).toBe("/api/workspace/git/file");
   });
 
   it("uses the projectless browser namespace for FS and the original cwd for the same file's Git diff", async () => {

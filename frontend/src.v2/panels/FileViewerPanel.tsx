@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ClipboardCopy } from "lucide-react";
 import { DisableRichView, DisableWordWrap, EnableRichView, EnableWordWrap } from "../lib/icons";
-import { ChevronDown, ChevronUp, FolderTree, LoaderCircle, MoreHorizontal, Search, X } from "../lib/icons";
+import { ChevronDown, ChevronUp, LoaderCircle, MoreHorizontal, Search, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { useI18n } from "../i18n";
 import { Tip } from "../components/Tooltip";
@@ -14,7 +14,8 @@ import { desktop, runtime, type FileOpenTargetId } from "../desktop/runtime";
 import { preferredFileTargetForWorkspace } from "../lib/open-preferred-target";
 import { workspacePathWithin, workspaceRootsEqual } from "../lib/workspace-path";
 import { guessLanguageFromPath, useColorizedLines } from "../lib/monaco-colorize";
-import { readFileWorkspaceBranches, readFileWorkspaceDiff, readFileWorkspaceOriginal, readFileWorkspacePreview, reconcileWorkspaceFileTab, workspaceFileAbsolutePath, type FileWorkspaceBranches } from "../protocol/file-workspace";
+import { fileWorkspaceComparisonOwner, readFileWorkspaceBranches, readFileWorkspaceComparisonDiff, readFileWorkspaceComparisonOriginal, readFileWorkspaceComparisonPreview,
+  readFileWorkspaceDiff, readFileWorkspaceOriginal, readFileWorkspacePreview, reconcileWorkspaceFileTab, workspaceFileAbsolutePath, type FileWorkspaceBranches } from "../protocol/file-workspace";
 import type { WorkspaceFilePreviewResponse } from "../protocol/workspace";
 import { saveBlobFile } from "../lib/save-blob";
 import { copyText } from "../lib/clipboard";
@@ -24,6 +25,8 @@ import { ConversationFilesTree } from "../shell/tabs/ConversationFilesTree";
 import { fileViewerRows, type FileViewerRow } from "./file-viewer-rows";
 import { FileViewerRenderScope } from "./FileViewerRenderScope";
 import { FileViewerBreadcrumbs } from "./FileViewerBreadcrumbs";
+import { FileBrowserFrame } from "./FileBrowserFrame";
+import { useFileBrowserShell } from "./file-browser-state";
 import { PanelVisibilityContext, usePanelVisible } from "../shell/panelVisibility";
 import "./FileViewerPanel.css";
 
@@ -99,14 +102,16 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const connected = useAppStore(state => state.isConnected);
   const treeVersion = useAppStore(state => state.fileTreeVersion);
   const absolutePath = workspaceFileAbsolutePath(tab.owner, tab.path);
+  const comparisonRoot = tab.workspaceRoot ?? tab.owner.executionCwd;
+  const comparisonOwner = useMemo(() => fileWorkspaceComparisonOwner(tab.owner, comparisonRoot), [tab.owner, comparisonRoot]);
   const fileRevision = useFileChangeRevision(tab.owner.executionCwd, absolutePath);
   const version = `${treeVersion}:${fileRevision}`;
   const { preferences } = useDesktopPreferences();
   const { targets: openTargets } = useDesktopPreferenceTargets(active);
   const ownerKey = JSON.stringify([tab.owner.scopeId, tab.owner.conversationId, tab.owner.executionCwd, tab.owner.browserRoot, tab.owner.environmentId]);
-  const gitOwnerKey = JSON.stringify([tab.owner.scopeId, tab.owner.conversationId, tab.owner.environmentId,
-    tab.owner.conversationId ? tab.owner.executionCwd : tab.owner.browserRoot]);
-  const fileKey = JSON.stringify([ownerKey, tab.path]);
+  const gitOwnerKey = JSON.stringify([comparisonOwner.scopeId, comparisonOwner.conversationId,
+    comparisonOwner.environmentId, comparisonOwner.executionCwd, comparisonRoot]);
+  const fileKey = JSON.stringify([ownerKey, tab.path, comparisonRoot, tab.comparisonTarget, tab.isDeleted]);
   const refreshKey = JSON.stringify([fileKey, version]);
   const [previewState, setPreview] = useState<{ key: string; version: string; loadedAt: number; value: WorkspaceFilePreviewResponse }>();
   const previewCheckedAfterConnection = useRef(false);
@@ -123,10 +128,11 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const [comparisonLoading, setComparisonLoading] = useState(false);
   const [comparisonFailure, setComparisonError] = useState<{ key: string; base: string; message: string }>();
   const [wordWrap, setWordWrap] = useState(false);
-  const [treeVisible, setTreeVisible] = useState(!tab.isPreview);
-  const [treeRoot, setTreeRoot] = useState(tab.owner.browserRoot);
-  const [treeRootSelected, setTreeRootSelected] = useState(false);
+  const treeVisible = useFileBrowserShell(state => state.treeVisible);
+  const [treeRoot, setTreeRoot] = useState(tab.workspaceRoot ?? tab.owner.browserRoot);
+  const [treeRootSelected, setTreeRootSelected] = useState(Boolean(tab.workspaceRoot));
   const changeTreeRoot = (path: string) => { setTreeRootSelected(true); setTreeRoot(path); };
+  useEffect(() => { setTreeRoot(tab.workspaceRoot ?? tab.owner.browserRoot); setTreeRootSelected(Boolean(tab.workspaceRoot)); }, [tab.workspaceRoot, tab.owner.browserRoot]);
   const [find, setFind] = useState(false);
   const [query, setQuery] = useState("");
   const [hit, setHit] = useState(0);
@@ -137,13 +143,16 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const [mediaLoading, setMediaLoading] = useState(false);
   const [renderMarkdown, setRenderMarkdown] = useState(Boolean(tab.isPreview));
   const findInput = useRef<HTMLInputElement>(null);
-  const withinExecutionRoot = workspacePathWithin(absolutePath, tab.owner.executionCwd);
-  const branches = withinExecutionRoot && branchState?.key === gitOwnerKey ? branchState.value : undefined;
+  const withinComparisonRoot = workspacePathWithin(absolutePath, comparisonRoot);
+  const branches = withinComparisonRoot && branchState?.key === gitOwnerKey ? branchState.value : undefined;
   const isGitRepo = Boolean(branches?.is_git_repo);
-  const comparisonError = (withinExecutionRoot && branchState?.key === gitOwnerKey ? branchState.error : undefined)
+  const comparisonError = (withinComparisonRoot && branchState?.key === gitOwnerKey ? branchState.error : undefined)
     || (comparisonFailure?.key === refreshKey && comparisonFailure.base === base ? comparisonFailure.message : "");
   const treeOwner = useMemo(() => !workspacePathWithin(treeRoot, tab.owner.browserRoot)
     ? { ...tab.owner, conversationId: null, executionCwd: treeRoot, browserRoot: treeRoot } : tab.owner, [tab.owner, treeRoot]);
+  const readOriginal = (signal?: AbortSignal) => tab.comparisonTarget
+    ? readFileWorkspaceComparisonOriginal(tab.owner, tab.path, tab.comparisonTarget, tab.isDeleted ? "old" : "new", signal, comparisonRoot)
+    : readFileWorkspaceOriginal(tab.owner, tab.path, signal);
 
   useEffect(() => { useAppStore.getState().reconcileWorkspaceFileTabs(); }, [storedTab, conversation]);
 
@@ -153,7 +162,10 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
       && performance.now() - previewState.loadedAt < FILE_PREVIEW_FRESHNESS_MS) return;
     const operation = new AbortController();
     setLoading(true); setError({ key: refreshKey, message: "" });
-    void readFileWorkspacePreview(tab.owner, tab.path, operation.signal).then(value => {
+    const pending = tab.comparisonTarget
+      ? readFileWorkspaceComparisonPreview(tab.owner, tab.path, tab.comparisonTarget, tab.isDeleted ? "old" : "new", operation.signal, comparisonRoot)
+      : readFileWorkspacePreview(tab.owner, tab.path, operation.signal);
+    void pending.then(value => {
       if (!operation.signal.aborted) {
         previewCheckedAfterConnection.current = true;
         setPreview({ key: fileKey, version, loadedAt: performance.now(), value });
@@ -164,9 +176,9 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   }, [fileKey, active, connected, version]);
 
   useEffect(() => {
-    if (!active || !connected || !withinExecutionRoot) return;
+    if (!active || !connected || !withinComparisonRoot) return;
     const operation = new AbortController();
-    void readFileWorkspaceBranches(tab.owner, operation.signal).then(value => {
+    void readFileWorkspaceBranches(comparisonOwner, operation.signal, undefined, comparisonRoot).then(value => {
       if (operation.signal.aborted) return;
       setBranches({ key: gitOwnerKey, value });
       setBaseSelection(current => current?.key === gitOwnerKey ? current : { key: gitOwnerKey, value: value.default_base_branch || "HEAD" });
@@ -175,14 +187,17 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
         value: current?.key === gitOwnerKey ? current.value : undefined, error: reason instanceof Error ? reason.message : String(reason) }));
     });
     return () => operation.abort();
-  }, [gitOwnerKey, withinExecutionRoot, active, connected, version]);
+  }, [gitOwnerKey, withinComparisonRoot, active, connected, version]);
 
   useEffect(() => {
-    if (!active || !connected || !isGitRepo || !base) return;
+    if (!active || !connected || !isGitRepo || !base && !tab.comparisonTarget) return;
     const operation = new AbortController();
     setComparisonError({ key: refreshKey, base, message: "" }); setPatch(undefined); setComparisonLoading(true);
-    void readFileWorkspaceDiff(tab.owner, tab.path, base, operation.signal).then(value => {
-      if (!operation.signal.aborted) setPatch({ key: fileKey, base, value: value.diff });
+    const pending = tab.comparisonTarget
+      ? readFileWorkspaceComparisonDiff(tab.owner, tab.path, tab.comparisonTarget, operation.signal, comparisonRoot)
+      : readFileWorkspaceDiff(comparisonOwner, absolutePath, base, operation.signal, comparisonRoot).then(value => value.diff);
+    void pending.then(value => {
+      if (!operation.signal.aborted) setPatch({ key: fileKey, base, value });
     }).catch(reason => { if (!operation.signal.aborted) setComparisonError({ key: refreshKey, base, message: reason instanceof Error ? reason.message : String(reason) }); })
       .finally(() => { if (!operation.signal.aborted) setComparisonLoading(false); });
     return () => { operation.abort(); setComparisonLoading(false); };
@@ -195,7 +210,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
     const operation = new AbortController();
     let url = "";
     setMediaLoading(true);
-    void readFileWorkspaceOriginal(tab.owner, tab.path, operation.signal).then(blob => {
+    void readOriginal(operation.signal).then(blob => {
       if (operation.signal.aborted) return;
       url = URL.createObjectURL(blob); setMediaUrl({ key: refreshKey, url });
     }).catch(reason => { if (!operation.signal.aborted) setError({ key: refreshKey, message: reason instanceof Error ? reason.message : String(reason) }); })
@@ -234,11 +249,11 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
     catch (reason) { pushToast(reason instanceof Error ? reason.message : String(reason), "error"); }
   };
   const save = async () => {
-    try { await saveBlobFile(await readFileWorkspaceOriginal(tab.owner, tab.path), tab.title); }
+    try { await saveBlobFile(await readOriginal(), tab.title); }
     catch (reason) { pushToast(reason instanceof Error ? reason.message : String(reason), "error"); }
   };
   const copy = async () => {
-    try { await copyText(await (await readFileWorkspaceOriginal(tab.owner, tab.path)).text(), t("文件内容"), t("文件内容已复制。")); }
+    try { await copyText(await (await readOriginal()).text(), t("文件内容"), t("文件内容已复制。")); }
     catch (reason) { pushToast(reason instanceof Error ? reason.message : String(reason), "error"); }
   };
   const openItems: ContextMenuItem[] = [
@@ -264,23 +279,25 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   return <section className="mc-file-viewer" tabIndex={-1} data-compact-markdown={compactMarkdown || undefined} data-word-wrap={wordWrap || undefined} aria-label={t("文件查看器：{v0}", { v0: tab.title })} onKeyDown={event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") { event.preventDefault(); event.stopPropagation(); setFind(true); }
   }}>
-    <div className="mc-file-viewer-header">
-    <FileViewerBreadcrumbs owner={tab.owner} path={tab.path} connected={active && connected} version={treeVersion} />
-    <div className="mc-file-viewer-toolbar">
+    <ConversationFilesTree key={`${treeOwner.executionCwd}:${treeRoot}`} owner={treeOwner} browserRoot={treeRoot} rootSelected={treeRootSelected} activeFilePath={absolutePath} connected={active && connected && treeVisible} version={treeVersion} onRootChange={changeTreeRoot}
+      comparison={workspaceRootsEqual(treeRoot, comparisonRoot) ? branches ?? null : undefined}
+      comparisonBase={workspaceRootsEqual(treeRoot, comparisonRoot) ? base : undefined}
+      comparisonTarget={workspaceRootsEqual(treeRoot, comparisonRoot) ? tab.comparisonTarget : undefined}
+      renderFrame={tree => <FileBrowserFrame tree={tree}
+        navigation={<FileViewerBreadcrumbs owner={tab.owner} path={tab.path} connected={active && connected} version={treeVersion} />}
+        actions={<div className="mc-file-viewer-toolbar">
       {action(t("复制路径"), <ClipboardCopy size={16} />, () => { void copyPath(); })}
       <Tip content={t("文件查看选项")}><button type="button" aria-label={t("文件查看选项")} aria-haspopup="menu" aria-expanded={menu?.kind === "viewer"} onClick={event => toggleMenu("viewer", event.currentTarget)}><MoreHorizontal size={17} /></button></Tip>
       <div className="mc-file-viewer-open">
         {primary && <Tip content={t("在 {v0} 中打开", { v0: primary.label })}><button type="button" aria-label={t("在 {v0} 中打开", { v0: primary.label })} onClick={() => { void external(primary.id); }}><FileOpenTargetIcon target={primary} />{t("打开")}</button></Tip>}
         <Tip content={t("打开选项菜单")}><button type="button" aria-label={t("打开选项菜单")} aria-haspopup="menu" aria-expanded={menu?.kind === "open"} onClick={event => toggleMenu("open", event.currentTarget)}>{!primary && t("打开")}<ChevronDown size={14} /></button></Tip>
       </div>
-      {action(t("切换文件树"), <FolderTree size={16} />, () => setTreeVisible(value => !value), treeVisible)}
-    </div>
-    </div>
-    {find && <div className="mc-file-viewer-find"><Search size={14} /><input ref={findInput} aria-label={t("在文件中搜索")} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+    </div>}
+    beforeContent={find && <div className="mc-file-viewer-find"><Search size={14} /><input ref={findInput} aria-label={t("在文件中搜索")} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
       if (event.key === "Escape") { event.stopPropagation(); setFind(false); setQuery(""); }
       if (event.key === "Enter" && hits.length) { event.preventDefault(); setHit(value => (value + (event.shiftKey ? -1 : 1) + hits.length) % hits.length); }
     }} /><span>{hits.length ? `${hit % hits.length + 1}/${hits.length}` : "0/0"}</span><button type="button" aria-label={t("上一个匹配项")} disabled={!hits.length} onClick={() => setHit(value => (value - 1 + hits.length) % hits.length)}><ChevronUp size={14} /></button><button type="button" aria-label={t("下一个匹配项")} disabled={!hits.length} onClick={() => setHit(value => (value + 1) % hits.length)}><ChevronDown size={14} /></button><button type="button" aria-label={t("关闭搜索")} onClick={() => { setFind(false); setQuery(""); }}><X size={14} /></button></div>}
-    <div className="mc-file-viewer-body"><div className="mc-file-viewer-content" aria-busy={comparisonLoading || loading} onMouseDownCapture={event => {
+    ><div className="mc-file-viewer-content" aria-busy={comparisonLoading || loading} onMouseDownCapture={event => {
       if (event.button === 0) event.currentTarget.closest<HTMLElement>(".mc-file-viewer")!.focus({ preventScroll: true });
     }}>
       {loading && !preview || mediaLoading || nativeMedia && !previewCurrent && !error ? <div className="mc-file-viewer-message" role="status"><LoaderCircle size={18} className="animate-spin" aria-label={t("正在加载文件…")} /></div> : error ? <div className="mc-file-viewer-message" role="alert">{error}</div> : <>
@@ -297,9 +314,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
           : <FileViewerRenderScope wordWrap={wordWrap} monacoTokens={sourceMonacoTokens}><FileViewerCode rows={rows} syntax={sourceSyntax} query={query}
             selectedRow={hits.length ? hits[hit % hits.length] : -1} revealRow={revealRow} changes={sourceChanges} /></FileViewerRenderScope>}
       </>}
-    </div>{treeVisible && <aside className="mc-file-viewer-tree"><ConversationFilesTree key={`${treeOwner.executionCwd}:${treeRoot}`} owner={treeOwner} browserRoot={treeRoot} rootSelected={treeRootSelected} activeFilePath={absolutePath} connected={active && connected} version={treeVersion} onRootChange={changeTreeRoot}
-      comparison={treeOwner === tab.owner && workspaceRootsEqual(treeRoot, tab.owner.executionCwd) ? branches : undefined}
-      comparisonBase={treeOwner === tab.owner && workspaceRootsEqual(treeRoot, tab.owner.executionCwd) ? base : undefined} /></aside>}</div>
+    </div></FileBrowserFrame>} />
     {menu && <ContextMenu position={menu} onClose={() => setMenu(null)} ariaLabel={t(menu.kind === "open" ? "打开选项菜单" : "文件查看选项")} items={menu.kind === "open" ? openItems : viewerItems} />}
   </section>;
 }
