@@ -21,7 +21,7 @@ export const SHORTCUT_DEFINITIONS = [
   { id: "permissionMenu", label: "权限菜单", description: "在当前对话中打开权限选项。", action: "Permission menu", defaultBinding: "" },
   { id: "modelMenu", label: "模型菜单", description: "在当前对话中打开模型选项。", action: "Model menu", defaultBinding: "" },
   { id: "openGeneralSettings", label: "打开常规设置", description: "直接进入设置的常规页面。", action: "Open general settings", defaultBinding: "", codeOnly: true },
-  { id: "terminal", label: "打开终端", description: "打开终端", action: "Open terminal", defaultBinding: "Mod+Backquote" },
+  { id: "terminal", label: "打开终端", description: "打开终端", action: "Open terminal", defaultBinding: "Ctrl+Backquote" },
   { id: "closePanel", label: "关闭当前面板", description: "关闭当前聚焦的面板，保留最后一个面板。", action: "Close focused panel", defaultBinding: "", codeOnly: true },
   { id: "leftSidebar", label: "切换左侧栏", description: "收起侧栏或恢复上次展开的宽度。", action: "Toggle left sidebar", defaultBinding: "Mod+Shift+S" },
   { id: "sideChat", label: "切换侧聊", description: "打开或收起右侧聊天。", action: "Toggle side chat", defaultBinding: "", codeOnly: true },
@@ -141,31 +141,43 @@ export const shortcutFromEvent = (
   const key = keyTokenFromEvent(event);
   if (!key) return null;
   const includeShift = event.shiftKey && !(key === "Equal" && event.key === "+");
+  const mac = navigator.platform.startsWith("Mac");
   const modifiers = [
-    event.ctrlKey || event.metaKey ? "Mod" : "",
+    event.ctrlKey ? mac ? "Ctrl" : "Mod" : "",
+    event.metaKey ? mac ? "Mod" : "Command" : "",
     event.altKey ? "Alt" : "",
     includeShift ? "Shift" : "",
   ].filter(Boolean);
   return [...modifiers, key].join("+");
 };
 
+const resolvedShortcut = (binding: string): string => [...new Set(binding
+  .split("+")
+  .map(token => token === "Mod" ? navigator.platform.startsWith("Mac") ? "Command" : "Ctrl" : token))]
+  .sort()
+  .join("+");
+
+export const shortcutsEqual = (left: string, right: string): boolean => resolvedShortcut(left) === resolvedShortcut(right);
+
 export const matchesShortcut = (event: KeyboardEvent, binding: string | readonly string[]): boolean => {
   if (typeof binding !== "string") return binding.some(chord => matchesShortcut(event, chord));
   if (!binding) return false;
-  return shortcutFromEvent(event) === binding;
+  const chord = shortcutFromEvent(event);
+  return chord !== null && shortcutsEqual(chord, binding);
 };
 
 export const matchesShiftedShortcutVariant = (event: KeyboardEvent, binding: string | readonly string[]): boolean => {
   if (typeof binding !== "string") return binding.some(chord => matchesShiftedShortcutVariant(event, chord));
   if (!binding || !event.shiftKey || binding.split("+").includes("Shift")) return false;
-  return shortcutFromEvent({
+  const chord = shortcutFromEvent({
     code: event.code,
     key: event.key,
     ctrlKey: event.ctrlKey,
     metaKey: event.metaKey,
     altKey: event.altKey,
     shiftKey: false,
-  }) === binding;
+  });
+  return chord !== null && shortcutsEqual(chord, binding);
 };
 
 const KEY_LABELS: Record<string, string> = {
@@ -191,7 +203,10 @@ export const formatShortcut = (binding: string | readonly string[]): string => {
   if (!binding) return "";
   return binding
     .split("+")
-    .map((token) => token === "Mod" ? (navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl") : token.startsWith("Digit") ? token.slice(5) : KEY_LABELS[token] ?? token)
+    .map((token) => token === "Mod" ? (navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl")
+      : token === "Ctrl" ? (navigator.platform.startsWith("Mac") ? "⌃" : "Ctrl")
+        : token === "Command" ? (navigator.platform.startsWith("Mac") ? "⌘" : navigator.platform.startsWith("Linux") ? "Super" : "Win")
+          : token.startsWith("Digit") ? token.slice(5) : KEY_LABELS[token] ?? token)
     .join(" + ");
 };
 
@@ -200,6 +215,6 @@ export const findShortcutConflict = (
   actionId: ShortcutActionId,
   candidate: string,
 ): typeof SHORTCUT_DEFINITIONS[number] | null => (
-  SHORTCUT_DEFINITIONS.find((definition) => definition.id !== actionId && bindings[definition.id].includes(candidate)
+  SHORTCUT_DEFINITIONS.find((definition) => definition.id !== actionId && bindings[definition.id].some(binding => shortcutsEqual(binding, candidate))
     && !([actionId, definition.id].includes("leftSidebar") && [actionId, definition.id].includes("saveAllFiles"))) ?? null
 );

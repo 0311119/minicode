@@ -9,7 +9,7 @@ afterEach(() => localStorage.removeItem(LS.shortcutBindings));
 describe("Source shortcut settings and native accelerator contract", () => {
   it("reserves the Source browser and folder keys without clearing or rerouting the user's draft", () => {
     expect(DEFAULT_SHORTCUT_BINDINGS).toMatchObject({ browserAddress: ["Mod+L"], browserReload: ["Mod+R"], openFolder: ["Mod+O"],
-      terminal: ["Mod+Backquote"], leftSidebar: ["Mod+Shift+S", "Mod+B"], promptHistory: [], clearComposer: [], processDetail: [] });
+      terminal: ["Ctrl+Backquote"], leftSidebar: ["Mod+Shift+S", "Mod+B"], promptHistory: [], clearComposer: [], processDetail: [] });
     expect(isCodeShortcut("clearComposer")).toBe(true);
     expect(isCodeShortcut("saveAllFiles")).toBe(true);
     expect(isCodeShortcut("browserReload")).toBe(false);

@@ -1,0 +1,110 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_SHORTCUT_BINDINGS,
+  findShortcutConflict,
+  formatShortcut,
+  matchesShortcut,
+  matchesShiftedShortcutVariant,
+  nativeMenuBindings,
+  nativeShortcutAction,
+  shortcutFromEvent,
+  toElectronAccelerator,
+} from "./keyboard-shortcuts";
+import { initialShortcutBindings, LS } from "../stores/shared-helpers";
+
+const platform = (value: string) => vi.spyOn(navigator, "platform", "get").mockReturnValue(value);
+const fileKey = (modifiers: KeyboardEventInit) => new KeyboardEvent("keydown", {
+  key: "p", code: "KeyP", ...modifiers,
+});
+
+afterEach(() => {
+  localStorage.removeItem(LS.shortcutBindings);
+  vi.restoreAllMocks();
+});
+
+describe("platform modifiers and the native shortcut contract", () => {
+  it("reserves the macOS file command for Command and preserves Control for list navigation", () => {
+    platform("MacIntel");
+    expect(nativeShortcutAction(fileKey({ metaKey: true }), DEFAULT_SHORTCUT_BINDINGS, false)).toBe("globalSearch");
+    expect(nativeShortcutAction(fileKey({ ctrlKey: true }), DEFAULT_SHORTCUT_BINDINGS, false)).toBeUndefined();
+    expect(nativeShortcutAction(fileKey({ ctrlKey: true, metaKey: true }), DEFAULT_SHORTCUT_BINDINGS, false)).toBeUndefined();
+    expect(matchesShortcut(fileKey({ metaKey: true, altKey: true }), "Mod+P")).toBe(false);
+  });
+
+  it.each(["Win32", "Linux x86_64"])("reserves the %s file command for Control", value => {
+    platform(value);
+    expect(nativeShortcutAction(fileKey({ ctrlKey: true }), DEFAULT_SHORTCUT_BINDINGS, false)).toBe("globalSearch");
+    expect(nativeShortcutAction(fileKey({ metaKey: true }), DEFAULT_SHORTCUT_BINDINGS, false)).toBeUndefined();
+    expect(nativeShortcutAction(fileKey({ ctrlKey: true, metaKey: true }), DEFAULT_SHORTCUT_BINDINGS, false)).toBeUndefined();
+  });
+
+  it("uses the same modifier rule for shifted command variants", () => {
+    platform("MacIntel");
+    expect(matchesShiftedShortcutVariant(fileKey({ metaKey: true, shiftKey: true }), "Mod+P")).toBe(true);
+    expect(matchesShiftedShortcutVariant(fileKey({ ctrlKey: true, shiftKey: true }), "Mod+P")).toBe(false);
+    expect(matchesShiftedShortcutVariant(fileKey({ ctrlKey: true, metaKey: true, shiftKey: true }), "Mod+P")).toBe(false);
+  });
+
+  it("records macOS Control separately and exports both real modifiers in a saved combination", () => {
+    platform("MacIntel");
+    const control = shortcutFromEvent(fileKey({ ctrlKey: true }));
+    expect(control).toBe("Ctrl+P");
+    expect(toElectronAccelerator(control!)).toBe("Ctrl+P");
+    expect(formatShortcut(control!)).toBe("⌃ + P");
+    const both = shortcutFromEvent(fileKey({ ctrlKey: true, metaKey: true }));
+    expect(both).toBe("Ctrl+Mod+P");
+    const saved = { ...DEFAULT_SHORTCUT_BINDINGS, globalSearch: [both!] };
+    expect(nativeMenuBindings(saved).globalSearch).toEqual(["Ctrl+CommandOrControl+P"]);
+    expect(nativeShortcutAction(fileKey({ ctrlKey: true, metaKey: true }), saved, false)).toBe("globalSearch");
+    expect(nativeShortcutAction(fileKey({ metaKey: true }), saved, false)).toBeUndefined();
+    expect(matchesShortcut(fileKey({ ctrlKey: true, metaKey: true }), "Mod+Ctrl+P")).toBe(true);
+  });
+
+  it("records the nonprimary Meta key explicitly outside macOS", () => {
+    platform("Win32");
+    const chord = shortcutFromEvent(fileKey({ metaKey: true }));
+    expect(chord).toBe("Command+P");
+    expect(toElectronAccelerator(chord!)).toBe("Command+P");
+    expect(formatShortcut(chord!)).toBe("Win + P");
+    expect(matchesShortcut(fileKey({ metaKey: true }), chord!)).toBe(true);
+    expect(matchesShortcut(fileKey({ ctrlKey: true }), chord!)).toBe(false);
+  });
+
+  it.each(["MacIntel", "Win32"])("opens the default terminal with actual Control on %s", value => {
+    platform(value);
+    const terminalKey = (modifiers: KeyboardEventInit) => new KeyboardEvent("keydown", {
+      key: "`", code: "Backquote", ...modifiers,
+    });
+    expect(DEFAULT_SHORTCUT_BINDINGS.terminal).toEqual(["Ctrl+Backquote"]);
+    expect(nativeMenuBindings(DEFAULT_SHORTCUT_BINDINGS).terminal).toEqual(["Ctrl+`"]);
+    expect(nativeShortcutAction(terminalKey({ ctrlKey: true }), DEFAULT_SHORTCUT_BINDINGS, false)).toBe("terminal");
+    expect(nativeShortcutAction(terminalKey({ metaKey: true }), DEFAULT_SHORTCUT_BINDINGS, false)).toBeUndefined();
+  });
+
+  it("detects an equivalent Control/Mod terminal conflict outside macOS", () => {
+    platform("Win32");
+    expect(findShortcutConflict(DEFAULT_SHORTCUT_BINDINGS, "modelMenu", "Mod+Backquote")?.id).toBe("terminal");
+  });
+
+  it.each([
+    ["Win32", []],
+    ["MacIntel", ["Ctrl+Backquote"]],
+  ] as const)("preserves a saved Mod terminal chord and resolves defaults using the real %s key", (value, terminal) => {
+    platform(value);
+    localStorage.setItem(LS.shortcutBindings, JSON.stringify({ modelMenu: ["Mod+Backquote"] }));
+    const saved = initialShortcutBindings();
+    expect(saved.modelMenu).toEqual(["Mod+Backquote"]);
+    expect(saved.terminal).toEqual(terminal);
+    expect(nativeMenuBindings(saved).modelMenu).toEqual(["CommandOrControl+`"]);
+  });
+
+  it("retains an explicitly saved macOS Command terminal binding", () => {
+    platform("MacIntel");
+    localStorage.setItem(LS.shortcutBindings, JSON.stringify({ terminal: ["Mod+Backquote"] }));
+    const saved = initialShortcutBindings();
+    expect(saved.terminal).toEqual(["Mod+Backquote"]);
+    expect(nativeShortcutAction(new KeyboardEvent("keydown", { key: "`", code: "Backquote", metaKey: true }), saved, false)).toBe("terminal");
+    expect(nativeShortcutAction(new KeyboardEvent("keydown", { key: "`", code: "Backquote", ctrlKey: true }), saved, false)).toBeUndefined();
+  });
+});

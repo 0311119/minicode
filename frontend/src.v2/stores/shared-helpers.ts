@@ -26,7 +26,7 @@ import {
   isTerminalToolCallStatus,
   type ToolCallRecord,
 } from "../lib/tool-call-reducer";
-import { DEFAULT_SHORTCUT_BINDINGS, SHORTCUT_DEFINITIONS, type ShortcutActionId, type ShortcutBindings } from "../lib/keyboard-shortcuts";
+import { DEFAULT_SHORTCUT_BINDINGS, SHORTCUT_DEFINITIONS, shortcutsEqual, type ShortcutActionId, type ShortcutBindings } from "../lib/keyboard-shortcuts";
 import {
   normalizeWorkspacePath,
   normalizeWorkspaceRoot,
@@ -813,7 +813,7 @@ export const initialShortcutBindings = (): ShortcutBindings => {
   }
   for (const definition of SHORTCUT_DEFINITIONS) {
     if (!customized.has(definition.id)) bindings[definition.id] = bindings[definition.id]
-      .filter(chord => ![...customized].some(action => bindings[action].includes(chord)));
+      .filter(chord => ![...customized].some(action => bindings[action].some(saved => shortcutsEqual(saved, chord))));
   }
   return bindings;
 };

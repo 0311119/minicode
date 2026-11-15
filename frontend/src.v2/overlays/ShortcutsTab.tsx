@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Pencil, RotateCcw, Search, Trash2, X } from "lucide-react";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import "./ShortcutsTab.css";
-import { findShortcutConflict, formatShortcut, isCodeShortcut, nativeShortcutOverrides, shortcutFromEvent, SHORTCUT_DEFINITIONS, type ShortcutActionId } from "../lib/keyboard-shortcuts";
+import { findShortcutConflict, formatShortcut, isCodeShortcut, nativeShortcutOverrides, shortcutFromEvent, shortcutsEqual, SHORTCUT_DEFINITIONS, type ShortcutActionId } from "../lib/keyboard-shortcuts";
 import { useAppStore } from "../stores";
 import { showConfirm } from "./DialogService";
 import { SelectMenu } from "../components/SelectMenu";
@@ -50,7 +50,7 @@ export const ShortcutsTab = ({ searchTarget, active = true }: { searchTarget?: s
     .filter(shortcut => appMode === "code" || !isCodeShortcut(shortcut.id))
     .map(shortcut => ({ ...shortcut, label: tr(shortcut.label), description: tr(shortcut.description) }))
     .filter(shortcut => !normalizedQuery || (byKeystrokes
-      ? bindings[shortcut.id].some(binding => binding === query)
+      ? bindings[shortcut.id].some(binding => shortcutsEqual(binding, query))
       : `${shortcut.label} ${shortcut.description} ${shortcut.action} ${formatShortcut(bindings[shortcut.id])} ${formatShortcut(bindings[shortcut.id]).replaceAll(" + ", "+")}`.toLowerCase().includes(normalizedQuery))),
   [appMode, bindings, byKeystrokes, normalizedQuery, query, tr]);
 
@@ -67,7 +67,7 @@ export const ShortcutsTab = ({ searchTarget, active = true }: { searchTarget?: s
       }
       const binding = shortcutFromEvent(event);
       if (!binding) return;
-      if (!binding.includes("Mod") && !binding.includes("Alt") && !/^F\d+$/.test(event.key)) {
+      if (!binding.split("+").some(token => ["Mod", "Ctrl", "Command", "Alt"].includes(token)) && !/^F\d+$/.test(event.key)) {
         setError(tr("快捷键需要 Ctrl/Cmd、Alt 或功能键。")); return;
       }
       const conflict = findShortcutConflict(bindings, recording.action, binding);
