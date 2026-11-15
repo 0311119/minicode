@@ -314,6 +314,6 @@ const SidebarAction = ({
     onClick={onClick}
   >
     <span className="mc-sidebar-action-icon" aria-hidden="true">{icon}</span>
-    <span>{label}</span>
+    <span className="truncate">{label}</span>
   </button>
 );

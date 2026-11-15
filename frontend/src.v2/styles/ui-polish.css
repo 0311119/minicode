@@ -226,7 +226,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 }
 
 .mc-sidebar-primary-actions {
-  padding: 4px 8px 10px;
+  padding: 4px 0 10px;
 }
 
 .mc-sidebar-action-icon,
