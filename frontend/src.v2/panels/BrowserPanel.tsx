@@ -30,6 +30,7 @@ import {
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { ContextMenu } from "../components/ContextMenu";
+import { usePanelVisible } from "../shell/panelVisibility";
 import {
   embeddedBrowserActivate,
   embeddedBrowserCapture,
@@ -202,14 +203,16 @@ export const BrowserPanel = ({ tabHosts, tabInteractions, onTabsChanged, onTabCl
   const shortcutBindings = useAppStore((state) => state.shortcutBindings);
   const [terminalMenuAnchor, setTerminalMenuAnchor] = useState<HTMLButtonElement | null>(null);
   const rightStackTab = useAppStore((state) => state.rightStackTab);
-  const browserVisible = useAppStore((state) => state.rightPanelOpen && state.rightStackTab === "browser");
+  const browserVisible = usePanelVisible();
+  const browserVisibleRef = useRef(browserVisible);
+  browserVisibleRef.current = browserVisible;
   const floatingComposerVisible = useAppStore((state) => state.rightPanelExpanded && state.rightPanelOpen);
   const addBrowserAnnotation = useAppStore((state) => state.addBrowserAnnotation);
   const addSelectedMention = useAppStore((state) => state.addSelectedMention);
   // Feedback controls only need the live stream state while this panel is the
   // visible browser surface. Hidden browser tabs must not rerender on every
   // assistant delta.
-  const isStreaming = useAppStore((state) => state.rightPanelOpen && state.rightStackTab === "browser" ? state.isStreaming : false);
+  const isStreaming = useAppStore((state) => browserVisible ? state.isStreaming : false);
   const isConnected = useAppStore((state) => state.isConnected);
   const [tabs, setRenderedTabs] = useState<BrowserTab[]>(() => [blankTab()]);
   const [activeId, setActiveId] = useState(() => tabs[0].id);
@@ -431,6 +434,12 @@ export const BrowserPanel = ({ tabHosts, tabInteractions, onTabsChanged, onTabCl
     const id = activeIdRef.current;
     const owner = ownerRef.current;
     if (!owner || !element || !id || !createdIdsRef.current.has(id) || !visibleIdsRef.current.has(id)) return;
+    if (!browserVisibleRef.current) {
+      occlusion.current = null;
+      setOccludedSnapshot(null);
+      void embeddedBrowserSetBounds({ id, conversationId: owner, x: 0, y: 0, width: 0, height: 0 });
+      return;
+    }
     const rect = element.getBoundingClientRect();
     const trackedElements = Array.from(overlaysRef.current);
     const composer = trackedElements.find((item) => item.matches('.workbench-primary[data-floating="true"] .chat-pane-composer-region'));
@@ -492,6 +501,7 @@ export const BrowserPanel = ({ tabHosts, tabInteractions, onTabsChanged, onTabCl
       viewport: viewportRef.current && device ? { ...viewportRef.current, scale: device.scale } : null,
     });
   }, []);
+  useLayoutEffect(() => { syncBounds(); }, [browserVisible, syncBounds]);
   useEffect(() => { syncBounds(); }, [viewport, floatingComposerVisible, syncBounds]);
   const setDeviceResizeActive = useCallback((active: boolean) => { deviceResizeActive.current = active; syncBounds(); }, [syncBounds]);
 

@@ -111,7 +111,7 @@ export const sessionTitleStyle: React.CSSProperties = {
   minWidth: 0,
   fontSize: "var(--text-sm)",
   fontFamily: "var(--font-ui)",
-  fontWeight: "var(--fw-medium)",
+  fontWeight: "var(--font-ui-weight)",
   lineHeight: 1.35,
   color: "var(--text-primary)",
   overflow: "hidden",

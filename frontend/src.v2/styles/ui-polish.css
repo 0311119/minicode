@@ -271,7 +271,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   min-height: var(--mc-sidebar-row-height) !important;
   border-radius: 10px !important;
   color: var(--text-secondary) !important;
-  font-weight: var(--fw-regular) !important;
+  font-weight: var(--font-ui-weight) !important;
 }
 
 :is(.mc-sidebar-left, .mc-sidebar-sort-overlay) :where(.mc-workspace-group-toggle, section[aria-label] > button):hover {
@@ -286,7 +286,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   white-space: nowrap;
   font-family: var(--font-ui) !important;
   font-size: var(--text-sm) !important;
-  font-weight: var(--fw-regular) !important;
+  font-weight: var(--font-ui-weight) !important;
 }
 
 :is(.mc-sidebar-left, .mc-pinned-drag-overlay, .mc-sidebar-sort-overlay) :where(.session-meta-line, time, small) {

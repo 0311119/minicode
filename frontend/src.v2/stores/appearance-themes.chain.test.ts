@@ -1,10 +1,10 @@
 /* @vitest-environment jsdom */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
-import { applyAppearanceColors, emptyAppearanceColors } from "../lib/appearance-colors";
+import { applyAppearanceColors, effectiveAppearanceColors, emptyAppearanceColors } from "../lib/appearance-colors";
 import { emptyAppearanceThemes } from "../lib/appearance-themes";
 import { loadCodeTheme } from "../lib/code-themes";
-import { readAppearanceStorage } from "../lib/appearance-storage";
+import { readAppearanceStorage, readAppearanceVariant } from "../lib/appearance-storage";
 import { exportThemeString, parseThemeString } from "../lib/theme-sharing";
 import { LS, initialAppearanceColors, initialAppearanceThemes, applyTheme } from "./shared-helpers";
 import { useAppStore } from ".";
@@ -95,4 +95,92 @@ it("lets content follow a chosen UI font, retains an explicit content face, and 
   expect(document.documentElement.style.getPropertyValue("--font-prose")).toBe("");
   expect(document.documentElement.style.getPropertyValue("--font-mono")).toBe("");
   expect(useAppStore.getState()).toMatchObject({ draft, editorTabs: tabs });
+});
+
+
+it.each(["light", "dark"] as const)("retains the %s ChatGPT accent identity through non-accent edits, sharing, import and reload", async variant => {
+  const state = useAppStore.getState();
+  const peer = variant === "light" ? "dark" : "light";
+  const authoredDraft = "尚未发送的主题切换草稿";
+  const previousDraft = state.draft;
+  const hidden = state.workspaceComposerDrafts, tabs = state.editorTabs, attachments = state.attachments;
+  useAppStore.setState({ draft: authoredDraft });
+  try {
+    await state.setCodeThemeId(variant, "codex");
+    expect(readAppearanceVariant(variant)).toEqual({ colors: null, theme: null });
+    state.setAppearanceColor(variant, "surface", variant === "light" ? "#f3e8d7" : "#101317");
+    state.setAppearanceColor(variant, "ink", variant === "light" ? "#21272c" : "#e2e8f0");
+    await state.patchAppearanceTheme(variant, { contrast: 55 });
+    const saved = readAppearanceVariant(variant);
+    const snapshot = { codeThemeId: saved.theme!.codeThemeId, theme: { ...saved.theme!, ...saved.colors! } };
+    const shared = exportThemeString(snapshot, variant);
+    expect(parseThemeString(shared, variant).theme.accentSource).toBe("chatgpt");
+    expect(await state.importAppearanceTheme(variant, parseThemeString(shared, variant))).toBe(true);
+    expect(initialAppearanceThemes()[variant]!.accentSource).toBe("chatgpt");
+    state.setThemeMode(peer);
+    state.setThemeMode(variant);
+    applyTheme(variant, readAppearanceStorage());
+    expect(useAppStore.getState().appearanceThemes[variant]!.accentSource).toBe("chatgpt");
+    expect(document.documentElement.style.getPropertyValue("--surface-base")).toBe(saved.colors!.surface);
+    expect(useAppStore.getState().draft).toBe(authoredDraft);
+    expect(useAppStore.getState().workspaceComposerDrafts).toBe(hidden);
+    expect(useAppStore.getState().editorTabs).toBe(tabs);
+    expect(useAppStore.getState().attachments).toBe(attachments);
+    await state.setCodeThemeId(variant, "github");
+    expect(readAppearanceVariant(variant).theme!.accentSource).toBe("custom");
+    await state.setCodeThemeId(variant, "codex");
+    expect(readAppearanceVariant(variant)).toEqual({ colors: null, theme: null });
+    state.setAppearanceColor(variant, "accent", "#2468ac");
+    expect(readAppearanceVariant(variant).theme!.accentSource).toBe("custom");
+    const custom = readAppearanceVariant(variant);
+    expect(parseThemeString(exportThemeString({ codeThemeId: "codex", theme: { ...custom.theme!, ...custom.colors! } }, variant), variant).theme.accentSource).toBe("custom");
+  } finally { useAppStore.setState({ draft: previousDraft }); }
+});
+
+it("keeps the default ChatGPT identity when the first local edit changes only the surface", () => {
+  useAppStore.getState().setAppearanceColor("dark", "surface", "#101317");
+  expect(readAppearanceVariant("dark").theme).toMatchObject({ codeThemeId: "codex", accentSource: "chatgpt" });
+});
+
+
+it.each(["light", "dark"] as const)("restores the %s Codex defaults after an authored theme and preserves the opposite variant and drafts", async variant => {
+  const state = useAppStore.getState();
+  const peer = variant === "light" ? "dark" : "light";
+  const before = useAppStore.getState();
+  const authored = { contrast: 85, opaqueWindows: true,
+    fonts: { ui: "Fixture UI", content: "Fixture Content", code: "Fixture Mono" } };
+  for (const mode of [peer, variant]) {
+    const { chromeSeed } = await loadCodeTheme("github", mode);
+    expect(await state.importAppearanceTheme(mode, { codeThemeId: "github", theme: { ...chromeSeed, ...authored } })).toBe(true);
+  }
+  state.setThemeMode(variant);
+  expect(document.documentElement.style.getPropertyValue("--font-ui")).toContain('"Fixture UI"');
+  expect(document.documentElement.style.getPropertyValue("--font-prose")).toContain('"Fixture Content"');
+  expect(document.documentElement.style.getPropertyValue("--font-mono")).toContain('"Fixture Mono"');
+  const savedPeer = readAppearanceVariant(peer);
+  await state.setCodeThemeId(variant, "one");
+  expect(readAppearanceVariant(variant).theme).toMatchObject({ ...authored, codeThemeId: "one", accentSource: "custom" });
+  await state.setCodeThemeId(variant, "codex");
+  expect(readAppearanceVariant(variant)).toEqual({ colors: null, theme: null });
+  expect(readAppearanceVariant(peer)).toEqual(savedPeer);
+  expect(initialAppearanceColors()[variant]).toBeNull();
+  expect(initialAppearanceThemes()[variant]).toBeNull();
+  const defaults = variant === "light"
+    ? { accent: "#339cff", surface: "#ffffff", ink: "#1a1c1f" }
+    : { accent: "#339cff", surface: "#181818", ink: "#ffffff" };
+  expect(effectiveAppearanceColors()).toEqual(defaults);
+  for (const token of ["--font-ui", "--font-prose", "--font-mono"]) {
+    expect(document.documentElement.style.getPropertyValue(token)).toBe("");
+  }
+  expect(document.documentElement.dataset.codeTheme).toBeUndefined();
+  for (const key of ["draft", "attachments", "workspaceComposerDrafts", "editorTabs", "conversationWorkbenchStates"] as const) {
+    expect(useAppStore.getState()[key]).toBe(before[key]);
+  }
+  state.setThemeMode(peer);
+  expect(document.documentElement.dataset.codeTheme).toBe("github");
+  state.setThemeMode(variant);
+  applyTheme(variant, readAppearanceStorage());
+  expect(effectiveAppearanceColors()).toEqual(defaults);
+  expect(document.documentElement.dataset.codeTheme).toBeUndefined();
+  expect(readAppearanceVariant(peer)).toEqual(savedPeer);
 });

@@ -5,7 +5,7 @@ export type CodeThemeChromeSeed = {
   contrast?: number;
   opaqueWindows?: boolean;
   accent: string;
-  accentSource: "custom";
+  accentSource: "chatgpt" | "custom";
   ink: string;
   surface: string;
   semanticColors: { diffAdded: string; diffRemoved: string; skill: string };
@@ -22,6 +22,12 @@ const defaults = {
   light: { surface: "#ffffff", ink: "#1a1c1f", accent: "#339cff",
     semanticColors: { diffAdded: "#00a240", diffRemoved: "#ba2623", skill: "#924ff7" } },
 };
+
+// Codex has no per-variant chrome preset: the desktop default retains the
+// ChatGPT accent identity independently of the bundled syntax registration.
+export const codexChromeSeed = (variant: CodeThemeVariant): CodeThemeChromeSeed => ({
+  ...defaults[variant], accentSource: "chatgpt",
+});
 
 const surfaceKeys = ["editor.background", "sideBar.background", "editorGroupHeader.tabsBackground", "panel.background", "activityBar.background"];
 const inkKeys = ["editor.foreground", "sideBarTitle.foreground", "sideBar.foreground", "foreground"];

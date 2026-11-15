@@ -53,7 +53,8 @@ import { defaultThemePreferences } from "../lib/appearance-themes";
 import { prepareThemeFonts } from "../lib/theme-fonts";
 import { formatDiffCommentsPrompt, type DiffComment } from "../lib/diff-comments";
 import { APPEARANCE_STORAGE_KEYS, readAppearanceStorage, readAppearanceVariant, writeAppearanceVariant, type SavedAppearanceVariant } from "../lib/appearance-storage";
-import { loadCodeTheme } from "../lib/code-themes";
+import { loadCodeTheme, type CodeThemeId } from "../lib/code-themes";
+import type { ChromeThemeColors } from "../lib/theme-sharing";
 import { clamp } from "../lib/clamp";
 import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
 import { workspaceRootsEqual } from "../lib/workspace-path";
@@ -289,20 +290,23 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
     const resolvedTheme = applyTheme(mode, appearance);
     set({ ...appearance, themeMode: mode, resolvedTheme });
   };
-  const saveAppearanceTheme = async (variant: AppearanceVariant, snapshot: Parameters<UISlice["importAppearanceTheme"]>[1],
+  const saveAppearanceTheme = async (variant: AppearanceVariant, snapshot: { codeThemeId: CodeThemeId; theme?: ChromeThemeColors },
     revision: number, previous: SavedAppearanceVariant) => {
     const { prepareCodeHighlighting } = await import("../lib/code-highlighting");
     await prepareCodeHighlighting(snapshot.codeThemeId, variant);
-    const fonts = snapshot.theme.fonts ?? previous.theme?.fonts;
+    const theme = snapshot.theme;
+    const fonts = theme === undefined ? undefined : theme.fonts ?? previous.theme?.fonts;
     await prepareThemeFonts(fonts);
     // A newer local edit or another window owns the latest value while the
     // highlighter is loading; its configuration must not be overwritten.
     if (revision !== themeEditRevision[variant]
       || JSON.stringify(previous) !== JSON.stringify(readAppearanceVariant(variant))) return false;
-    const { accent, surface, ink, contrast, opaqueWindows, semanticColors } = snapshot.theme;
-    applySavedAppearance(writeAppearanceVariant(variant, { colors: { accent, surface, ink }, theme: {
-      codeThemeId: snapshot.codeThemeId, contrast, opaqueWindows, semanticColors, fonts,
-    } }));
+    const saved: SavedAppearanceVariant = theme === undefined ? { colors: null, theme: null } : {
+      colors: { accent: theme.accent, surface: theme.surface, ink: theme.ink },
+      theme: { codeThemeId: snapshot.codeThemeId, accentSource: theme.accentSource, contrast: theme.contrast,
+        opaqueWindows: theme.opaqueWindows, semanticColors: theme.semanticColors, fonts },
+    };
+    applySavedAppearance(writeAppearanceVariant(variant, saved));
     return true;
   };
   const commitAppearanceTheme: UISlice["importAppearanceTheme"] = async (variant, snapshot) => {
@@ -427,16 +431,19 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   setAppearanceColor: (variant, role, value) => {
     ++themeEditRevision[variant];
     const current = readAppearanceVariant(variant);
-    applySavedAppearance(writeAppearanceVariant(variant, { ...current,
+    const theme = { codeThemeId: "codex" as const, ...defaultThemePreferences(variant), ...current.theme,
+      ...(role === "accent" ? { accentSource: "custom" as const } : {}) };
+    applySavedAppearance(writeAppearanceVariant(variant, { ...current, theme,
       colors: { ...(current.colors ?? (get().resolvedTheme === variant ? effectiveAppearanceColors() : defaultAppearanceColors[variant])), [role]: value } }));
   },
   setCodeThemeId: async (variant, codeThemeId) => {
     const revision = ++themeEditRevision[variant];
     const previous = readAppearanceVariant(variant);
-    const { chromeSeed } = await loadCodeTheme(codeThemeId, variant);
+    const theme = codeThemeId === "codex" ? undefined : {
+      ...(previous.theme ?? defaultThemePreferences(variant)), ...(await loadCodeTheme(codeThemeId, variant)).chromeSeed,
+    };
     if (revision !== themeEditRevision[variant]) return;
-    const preferences = previous.theme ?? defaultThemePreferences(variant);
-    await saveAppearanceTheme(variant, { codeThemeId, theme: { ...preferences, ...chromeSeed, accentSource: "custom" } }, revision, previous);
+    await saveAppearanceTheme(variant, { codeThemeId, theme }, revision, previous);
   },
   importAppearanceTheme: commitAppearanceTheme,
   patchAppearanceTheme: async (variant, patch) => {

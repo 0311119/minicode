@@ -1,6 +1,7 @@
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
-import { ArrowUp, Check, ChevronRight, Folder, Globe, Hand, ListChecks, RotateCcw, ShieldAlert, Square, TerminalSquare, X } from "../lib/icons";
+import { ArrowUp, Check, Folder, Globe, Hand, ListChecks, ShieldAlert, Square, TerminalSquare, X } from "../lib/icons";
 import { memo, useEffect, useId, useRef, useState } from "react";
+import { motion } from "motion/react";
 import type { SendButtonState } from "../lib/send-state";
 import { useAppStore } from "../stores";
 import { RealtimeComposerActions } from "./RealtimeComposerActions";
@@ -115,12 +116,11 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
   const remoteHost = window.__MINICODE_RUNTIME__?.remoteHost;
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionOpen, setPermissionOpen] = useState(false);
-  const [effortOpen, setEffortOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const footerRef = useRef<HTMLDivElement>(null);
-  useEffect(() => { setAddOpen(false); setModelOpen(false); setEffortOpen(false); setPermissionOpen(false); }, [conversationId, activeDraftId, workingDirectory, pendingConversationSwitchId]);
+  useEffect(() => { setAddOpen(false); setModelOpen(false); setPermissionOpen(false); }, [conversationId, activeDraftId, workingDirectory, pendingConversationSwitchId]);
   useEffect(() => {
-    const openAddMenu = () => { window.dispatchEvent(new Event("composer:focus")); setAddOpen(true); setModelOpen(false); setEffortOpen(false); setPermissionOpen(false); };
+    const openAddMenu = () => { window.dispatchEvent(new Event("composer:focus")); setAddOpen(true); setModelOpen(false); setPermissionOpen(false); };
     window.addEventListener("composer:open-add-menu", openAddMenu);
     return () => window.removeEventListener("composer:open-add-menu", openAddMenu);
   }, []);
@@ -139,29 +139,27 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
   useEffect(() => {
     const close = (e: MouseEvent) => {
       if (addOpen && !footerRef.current!.contains(e.target as Node)) setAddOpen(false);
-      if ((modelOpen || effortOpen) && dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+      if (modelOpen && dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
         setModelOpen(false);
-        setEffortOpen(false);
       }
       if (permissionOpen && permissionRef.current && !permissionRef.current.contains(e.target as Node)) setPermissionOpen(false);
     };
     document.addEventListener("mousedown", close);
     return () => document.removeEventListener("mousedown", close);
-  }, [modelOpen, permissionOpen, effortOpen, addOpen]);
+  }, [modelOpen, permissionOpen, addOpen]);
 
   useEffect(() => {
-    const root = modelOpen || effortOpen
+    const root = modelOpen
       ? dropdownRef.current
       : permissionOpen
         ? permissionRef.current
         : null;
     if (!root) return;
     const trigger = root.querySelector<HTMLButtonElement>(':scope > button[aria-expanded]');
-    const options = () => Array.from(root.querySelectorAll<HTMLElement>('[role="option"]:not(:disabled), .composer-effort-model-toggle:not(:disabled), .composer-effort-reset:not(:disabled), input[type="range"]'));
+    const options = () => Array.from(root.querySelectorAll<HTMLElement>('[role="option"]:not(:disabled), input[type="range"]'));
     queueMicrotask(() => {
       const items = options();
-      const selected = root.querySelector<HTMLInputElement>('input[type="range"]')
-        ?? items.find((item) => item.getAttribute("aria-selected") === "true") ?? items[0];
+      const selected = items.find((item) => item.getAttribute("aria-selected") === "true") ?? items[0];
       selected?.focus({ preventScroll: true });
       if (modelOpen) selected?.scrollIntoView({ block: "nearest" });
     });
@@ -172,7 +170,6 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
         event.stopPropagation();
         setModelOpen(false);
         setPermissionOpen(false);
-        setEffortOpen(false);
         queueMicrotask(() => trigger?.focus({ preventScroll: true }));
         return;
       }
@@ -182,25 +179,25 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
       const slider = event.target instanceof HTMLInputElement && event.target.type === "range";
       if (event.key === "Enter" && slider) {
         event.preventDefault(); event.stopPropagation();
-        setEffortOpen(false);
+        (event.target as HTMLInputElement).blur();
+        setModelOpen(false);
         queueMicrotask(() => trigger?.focus({ preventScroll: true }));
         return;
       }
       if (event.key === "Tab") {
         event.preventDefault(); event.stopPropagation();
-        // The open menu owns Tab: it steps like the arrows (the reasoning dialog
-        // cycles, the lists clamp) instead of leaving focus pinned in place.
+        // The model menu keeps the model list and reasoning control in one focus sequence.
         const step = event.shiftKey ? -1 : 1;
-        const next = effortOpen ? (current + step + items.length) % items.length
+        const next = modelOpen ? (current + step + items.length) % items.length
           : current < 0 ? (step > 0 ? 0 : items.length - 1) : Math.max(0, Math.min(items.length - 1, current + step));
         items[next].focus();
         return;
       }
-      if (slider && !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+      if (slider) return;
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         event.stopPropagation();
-        const next = effortOpen ? (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length
+        const next = modelOpen ? (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length
           : current < 0 ? event.key === "ArrowDown" ? 0 : items.length - 1
           : Math.max(0, Math.min(items.length - 1, current + (event.key === "ArrowDown" ? 1 : -1)));
         items[next].focus();
@@ -212,17 +209,16 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     };
     root.addEventListener("keydown", handleMenuKeyDown);
     return () => root.removeEventListener("keydown", handleMenuKeyDown);
-  }, [modelOpen, permissionOpen, effortOpen]);
+  }, [modelOpen, permissionOpen]);
 
   useEffect(() => {
     const openModelMenu = () => {
+      setAddOpen(false);
       setPermissionOpen(false);
-      setEffortOpen(false);
       setModelOpen(true);
     };
     const openPermissionMenu = () => {
       setModelOpen(false);
-      setEffortOpen(false);
       setPermissionOpen(true);
     };
     document.addEventListener("open-model-menu", openModelMenu);
@@ -340,7 +336,6 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     if (!await setModelSelection(selection)) return;
     const current = useAppStore.getState();
     if (current.conversationId !== owner.conversationId || current.activeConversationDraftId !== owner.activeConversationDraftId || !workspaceRootsEqual(current.workingDirectory, owner.workingDirectory)) return;
-    setModelOpen(false);
     const capabilities = current.runtimeCapabilities?.provider_capabilities;
     const selectedOption = current.availableModelOptions.find(option => option.model === current.currentModel);
     const selectedLevels = selectedOption
@@ -351,8 +346,12 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     const hasEffort = (capabilities?.model === undefined || capabilities.model === current.currentModel)
       && capabilityBool(capabilities?.reasoning_effort_supported ?? capabilities?.reasoning_effort)
       && visibleLevels.length > 1 && selectedLevels.includes(current.effortLevel);
-    setEffortOpen(hasEffort);
-    if (!hasEffort) queueMicrotask(() => dropdownRef.current?.querySelector<HTMLButtonElement>(':scope > button')?.focus());
+    setModelOpen(hasEffort);
+    queueMicrotask(() => {
+      const target = hasEffort ? dropdownRef.current?.querySelector<HTMLInputElement>('input[type="range"]')
+        : dropdownRef.current?.querySelector<HTMLButtonElement>(':scope > button');
+      target?.focus({ preventScroll: true });
+    });
   };
 
   const switchEffort = async (level: EffortLevel) => {
@@ -565,7 +564,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
             aria-expanded={addOpen}
             disabled={Boolean(pendingConversationSwitchId)}
             onMouseDown={event => event.preventDefault()}
-            onClick={() => { window.dispatchEvent(new Event("composer:focus")); setAddOpen(value => !value); setModelOpen(false); setEffortOpen(false); setPermissionOpen(false); }}
+            onClick={() => { window.dispatchEvent(new Event("composer:focus")); setAddOpen(value => !value); setModelOpen(false); setPermissionOpen(false); }}
           >
             <PromptSourceIcon icon="plus" />
           </button>
@@ -576,7 +575,6 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
             setOpen={(open) => {
               if (open) {
                 setModelOpen(false);
-                setEffortOpen(false);
               }
               setPermissionOpen(open);
             }}
@@ -613,46 +611,55 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
 
         {!minimal && (!isDesktop() || preferences?.showContextWindowUsage) && <ContextUsageRing />}
 
-        <div className="composer-model-controls" role="group" aria-label={tr("模型与推理强度")}>
-        <div ref={dropdownRef} className="composer-model-picker relative" onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget)) { setModelOpen(false); setEffortOpen(false); }
+        <div ref={dropdownRef} className="composer-model-controls composer-model-picker" role="group" aria-label={tr("模型与推理强度")} onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setModelOpen(false);
         }}>
           <button
             type="button"
             onClick={() => {
+              setAddOpen(false);
               setPermissionOpen(false);
-              const open = modelOpen || effortOpen;
-              setModelOpen(!open && !showReasoningEffort);
-              setEffortOpen(!open && showReasoningEffort);
+              setModelOpen(!modelOpen);
             }}
             className="composer-model-select"
             data-reasoning-supported={showReasoningEffort}
             aria-label={showReasoningEffort ? tr("模型与推理强度：{model}，{effort}", { model: modelLabel, effort: effortLabel }) : undefined}
-            aria-expanded={modelOpen || effortOpen}
+            aria-expanded={modelOpen}
             disabled={Boolean(pendingConversationSwitchId) || draftControlsBusy}
-            aria-haspopup={showReasoningEffort ? "dialog" : "listbox"}
-            style={pill}
+            aria-haspopup="dialog"
             title={showReasoningEffort ? effortTitle : currentModel || tr("选择模型")}
           >
-            <span className="composer-model-trigger-label">{modelLabel}</span>
-            {showReasoningEffort && <span className="composer-model-trigger-effort" data-effort={displayedEffort}>{effortLabel}</span>}
+            <span className="composer-model-trigger-copy">
+              <span className="composer-model-trigger-label">{modelLabel}</span>
+              {showReasoningEffort && <span className="composer-model-trigger-effort" data-effort={displayedEffort}>{effortLabel}</span>}
+            </span>
             <PromptSourceIcon icon="model-chevron-down" />
           </button>
           {modelOpen && (
-            <div className="mc-dropdown-menu composer-picker-menu composer-model-menu" role="listbox" aria-label={tr("选择模型")} style={{ ...dropdownStyle("right"), overflow: "hidden" }}>
-              <div className="composer-menu-heading">{tr("选择模型")}</div>
-              <div className="composer-model-options">
-              {selectableModels.length === 0 && <div className="composer-menu-empty">{tr("尚未配置模型")}</div>}
-               {defaultModelSelection && <button type="button" role="option" aria-selected={modelSelectionMode === "default"} className="composer-model-option composer-model-default" onClick={() => { void switchModel({ mode: "default" }); }} style={dropdownItem}>
-                 <span><span>{tr("默认")}</span><small>{tr("项目配置的模型与强度")}</small></span><Check size={14} style={{ visibility: modelSelectionMode === "default" ? "visible" : "hidden" }} aria-hidden="true" />
-               </button>}
-               {selectableModels.map((m) => (
-                   <button key={m} type="button" role="option" aria-selected={m === currentModel && modelSelectionMode !== "default"} className="composer-model-option" onClick={() => { void switchModel({ mode: "model", model: m }); }} style={{ ...dropdownItem, display: "grid", gridTemplateColumns: "minmax(0, 1fr) 16px" }}>
-                  <span className="composer-model-option-label" title={m}>{formatModelLabel(availableModelLabels[m] || m)}</span>
-                   <Check size={14} aria-hidden="true" style={{ visibility: m === currentModel && modelSelectionMode !== "default" ? "visible" : "hidden" }} />
-                </button>
-              ))}
+            <div
+              className="mc-dropdown-menu composer-picker-menu composer-model-menu"
+              role="dialog"
+              aria-label={tr("模型与推理强度")}
+            >
+              <div className="composer-model-options" role="listbox" aria-label={tr("选择模型")}>
+                {selectableModels.length === 0 && <div className="composer-menu-empty">{tr("尚未配置模型")}</div>}
+                {defaultModelSelection && <button type="button" role="option" aria-selected={modelSelectionMode === "default"} className="composer-model-option" onClick={() => { void switchModel({ mode: "default" }); }}>
+                  <span className="composer-model-option-label">{tr("默认")}</span>
+                  <Check size={14} style={{ visibility: modelSelectionMode === "default" ? "visible" : "hidden" }} aria-hidden="true" />
+                </button>}
+                {selectableModels.map((model) => (
+                  <button key={model} type="button" role="option" aria-selected={model === currentModel && modelSelectionMode !== "default"} className="composer-model-option" onClick={() => { void switchModel({ mode: "model", model }); }}>
+                    <span className="composer-model-option-label" title={model}>{formatModelLabel(availableModelLabels[model] || model)}</span>
+                    <Check size={14} aria-hidden="true" style={{ visibility: model === currentModel && modelSelectionMode !== "default" ? "visible" : "hidden" }} />
+                  </button>
+                ))}
               </div>
+              {showReasoningEffort && <EffortControl
+                key={`${currentModel}:${composerOwnerId}:${composerEffortLevels.join(",")}`}
+                options={effortOptions}
+                selected={selectedEffort}
+                onSelect={switchEffort}
+              />}
               {selectableModels.length === 0 && <div className="composer-model-menu-footer">
                 <button
                   type="button"
@@ -668,23 +675,6 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
               </div>}
             </div>
           )}
-        {showReasoningEffort && effortOpen && (
-          <div className="mc-dropdown-menu composer-picker-menu composer-reasoning-menu" role="dialog" aria-label={tr("模型与推理强度")} style={dropdownStyle("right")}>
-            <EffortControl
-              key={`${currentModel}:${composerOwnerId}:${composerEffortLevels.join(",")}`}
-              options={effortOptions}
-              selected={selectedEffort}
-              modelLabel={modelLabel}
-              onSelect={switchEffort}
-              onReset={defaultModelSelection && modelSelectionMode === "model" ? () => { void switchModel({ mode: "default" }); } : undefined}
-              onChooseModel={() => {
-                setEffortOpen(false);
-                setModelOpen(true);
-              }}
-            />
-          </div>
-        )}
-        </div>
         </div>
 
         {sendState === "queue" && onStop ? (
@@ -759,36 +749,32 @@ const Picker = ({
   </div>
 );
 
-function EffortControl({ options, selected, modelLabel, onSelect, onChooseModel, onReset }: {
+function EffortControl({ options, selected, onSelect }: {
   options: EffortOption[];
   selected: EffortOption;
-  modelLabel: string;
   onSelect: (level: EffortLevel) => void;
-  onChooseModel: () => void;
-  onReset?: () => void;
 }) {
   const { t: tr } = useI18n();
+  const reducedMotion = useAppStore((state) => state.reducedMotion);
   const selectedIndex = options.findIndex((option) => option.id === selected.id);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const index = dragIndex ?? Math.max(0, selectedIndex);
   const [dragging, setDragging] = useState(false);
+  const [pointerDown, setPointerDown] = useState(false);
+  const [thumbHovered, setThumbHovered] = useState(false);
+  const thumbActive = pointerDown || thumbHovered;
   const canSlide = selectedIndex >= 0 && options.length > 1;
   const current = canSlide ? options[index] : selected;
   const commit = () => {
     if (options[index].id !== selected.id) onSelect(options[index].id);
     setDragIndex(null);
     setDragging(false);
+    setPointerDown(false);
+    setThumbHovered(false);
   };
   return <div className="composer-effort-control">
     <div className="composer-effort-heading">
-      <div className="composer-effort-selection">
-        <span className="composer-effort-value">{current.label}</span>
-        <button type="button" className="composer-effort-model-toggle" aria-label={tr("选择模型")} title={modelLabel} aria-haspopup="listbox" onClick={onChooseModel}>
-          <span className="composer-effort-model">{modelLabel}</span>
-          <ChevronRight size={14} aria-hidden="true" />
-        </button>
-      </div>
-      {onReset && <button type="button" className="composer-effort-reset" title={tr("重置为默认")} aria-label={tr("重置为默认")} onClick={onReset}><RotateCcw size={16} /></button>}
+      <span className="composer-effort-value" data-effort={current.id}>{current.label}</span>
     </div>
     {canSlide && <div
       className="composer-effort-slider"
@@ -801,17 +787,31 @@ function EffortControl({ options, selected, modelLabel, onSelect, onChooseModel,
       </div>
       <div className="composer-effort-rail" aria-hidden="true">
         {options.map((option, step) => <span key={option.id} className="composer-effort-dot" data-active={step <= index} style={{ left: `${step / (options.length - 1) * 100}%` }} />)}
-        <span className="composer-effort-thumb" />
+        <span className="composer-effort-thumb">
+          <motion.span className="composer-effort-thumb-surface" initial={false}
+            animate={{ scale: !reducedMotion && thumbActive ? 32 / 28 : 1 }}
+            transition={reducedMotion ? { duration: 0 } : thumbActive
+              ? { type: "spring", stiffness: 420, damping: 38, mass: 1 }
+              : { type: "spring", stiffness: 220, damping: 26, mass: 1 }} />
+        </span>
       </div>
       <input
         className="composer-effort-input"
         type="range" min={0} max={options.length - 1} step={1} value={index}
         aria-label={tr("推理强度")} aria-valuetext={current.label}
         onChange={(event) => setDragIndex(Number(event.target.value))}
-        onPointerDown={(event) => event.currentTarget.setPointerCapture(event.pointerId)}
-        onPointerMove={(event) => { if (event.buttons === 1) setDragging(true); }}
+        onPointerDown={(event) => { setPointerDown(true); event.currentTarget.setPointerCapture(event.pointerId); }}
+        onPointerMove={(event) => {
+          if (event.buttons === 1) setDragging(true);
+          else {
+            const bounds = event.currentTarget.getBoundingClientRect();
+            const center = 14 + (bounds.width - 28) * index / (options.length - 1);
+            setThumbHovered(Math.abs(event.clientX - bounds.left - center) <= 14);
+          }
+        }}
+        onPointerLeave={() => setThumbHovered(false)}
         onPointerUp={commit}
-        onPointerCancel={() => { setDragIndex(null); setDragging(false); }}
+        onPointerCancel={() => { setDragIndex(null); setDragging(false); setPointerDown(false); setThumbHovered(false); }}
         onBlur={commit}
         onKeyUp={(event) => {
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;

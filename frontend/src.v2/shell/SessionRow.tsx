@@ -160,7 +160,7 @@ const SessionRowComponent = ({
           <div style={{ flex: 1, minWidth: 0 }}>
             <div
               onDoubleClick={(e) => { e.stopPropagation(); onStartRename(c.id, c.title, presentationId); }}
-              style={{ ...sessionTitleStyle, fontWeight: 400 }}
+              style={sessionTitleStyle}
             >
               {c.title}
               {c.branchKind === "context_fork" && (

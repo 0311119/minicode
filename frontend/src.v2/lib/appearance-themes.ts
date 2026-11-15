@@ -11,6 +11,7 @@ export const semanticThemeColorsSchema = z.object({
 });
 export const appearanceThemeSelectionSchema = z.object({
   codeThemeId: z.custom<CodeThemeId>(value => CODE_THEME_CATALOG.some(theme => theme.id === value)),
+  accentSource: z.enum(["chatgpt", "custom"]).optional(),
   contrast: z.number().int().min(0).max(100),
   opaqueWindows: z.boolean(),
   semanticColors: semanticThemeColorsSchema,
@@ -27,6 +28,7 @@ export const parseAppearanceThemes = (raw: string | null): AppearanceThemes =>
 // Default theme preferences. Colors are captured separately so enabling the
 // picker does not replace an existing MiniCode palette on startup.
 export const defaultThemePreferences = (variant: AppearanceVariant) => ({
+  accentSource: "chatgpt" as const,
   contrast: variant === "light" ? 45 : 60,
   opaqueWindows: false,
   semanticColors: variant === "light"

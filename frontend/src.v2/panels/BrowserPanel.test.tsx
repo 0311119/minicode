@@ -9,6 +9,7 @@ import type { EmbeddedBrowserState, EmbeddedBrowserSettingsSnapshot } from "../d
 import { BrowserPanel, normalizeBrowserInput } from "./BrowserPanel";
 import { useDesktopEvents } from "../hooks/useDesktopEvents";
 import { ContextMenu } from "../components/ContextMenu";
+import { PanelVisibilityContext } from "../shell/panelVisibility";
 import { hydrateMessages } from "../chat/transcriptHydration";
 import { __resetOpenWebInBrowserForTests, focusBrowserAddressBar, openWebInBrowser, refreshWebInBrowser, returnToBrowserPage } from "../chat/openWebInBrowser";
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: null, error: "", update: vi.fn() }) }));
@@ -630,6 +631,69 @@ describe("BrowserPanel", () => {
     expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
     expect(runtimeMocks.capture).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ conversationId: "conv-browser", expectedUrl: "https://example.com/" }));
     expect(runtimeMocks.navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides a collapsed native surface with retained geometry and restores its page, device viewport and drafts", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(700, 150, 600, 700));
+    useAppStore.setState({ rightPanelOpen: true, rightStackTab: "browser", draft: "Keep the conversation draft" });
+    runtimeMocks.list.mockResolvedValueOnce([
+      page("collapse-page", "Retained native page", "https://example.com/submitted", true),
+      page("background-page", "Retained background page", "https://example.com/background"),
+    ]);
+    runtimeMocks.getSettings.mockResolvedValueOnce({ browserEnabled: true, deviceToolbarAlwaysOnNewTabs: true,
+      downloadPolicy: "block", origin: "https://example.com", permissions: [] });
+    const view = render(<PanelVisibilityContext.Provider value={true}><BrowserPanel /></PanelVisibilityContext.Provider>);
+    const address = await screen.findByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    fireEvent.change(address, { target: { value: "https://unsent.example/draft" } });
+    await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: "collapse-page", x: 843, y: 150, width: 314, height: 680,
+      viewport: expect.objectContaining({ width: 390, height: 844, scale: 680 / 844 }),
+    })));
+    runtimeMocks.activate.mockClear();
+    const overlay = render(<div role="dialog" aria-modal="true">Overlapping overlay</div>);
+    await loadOccludedSnapshot();
+    view.rerender(<PanelVisibilityContext.Provider value={false}><BrowserPanel /></PanelVisibilityContext.Provider>);
+    await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith({
+      id: "collapse-page", conversationId: "conv-browser", x: 0, y: 0, width: 0, height: 0,
+    }));
+    expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
+    expect(runtimeMocks.close).not.toHaveBeenCalled();
+    overlay.unmount();
+    fireEvent(window, new Event("resize"));
+    expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ width: 0, height: 0 }));
+    view.rerender(<PanelVisibilityContext.Provider value={true}><BrowserPanel /></PanelVisibilityContext.Provider>);
+    await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: "collapse-page", x: 843, y: 150, width: 314, height: 680,
+      viewport: expect.objectContaining({ width: 390, height: 844, scale: 680 / 844 }),
+    })));
+    expect(screen.getByRole("tab", { name: "Retained native page" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: "Retained background page" })).toBeTruthy();
+    expect(address.value).toBe("https://unsent.example/draft");
+    expect(useAppStore.getState().draft).toBe("Keep the conversation draft");
+    expect(runtimeMocks.navigate).not.toHaveBeenCalled();
+    expect(runtimeMocks.create).not.toHaveBeenCalled();
+    expect(runtimeMocks.activate).not.toHaveBeenCalled();
+    expect(runtimeMocks.close).not.toHaveBeenCalled();
+  });
+
+  it("discards an in-flight occlusion capture when the retained browser surface closes", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(700, 150, 300, 600));
+    runtimeMocks.list.mockResolvedValueOnce([page("pending-collapse", "Pending capture page", "https://example.com/", true)]);
+    const frame = pending<Awaited<ReturnType<typeof runtimeMocks.capture>>>();
+    runtimeMocks.capture.mockReturnValueOnce(frame.promise);
+    const view = render(<PanelVisibilityContext.Provider value={true}><BrowserPanel /></PanelVisibilityContext.Provider>);
+    await screen.findByRole("tab", { name: "Pending capture page" });
+    const overlay = render(<div role="dialog" aria-modal="true">Overlapping overlay</div>);
+    await waitFor(() => expect(runtimeMocks.capture).toHaveBeenCalledOnce());
+    view.rerender(<PanelVisibilityContext.Provider value={false}><BrowserPanel /></PanelVisibilityContext.Provider>);
+    await act(async () => frame.resolve({ mimeType: "image/png", data: "captured-page", width: 300, height: 600, url: "https://example.com/" }));
+    expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
+    expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ id: "pending-collapse", width: 0, height: 0 }));
+    overlay.unmount();
+    view.rerender(<PanelVisibilityContext.Provider value={true}><BrowserPanel /></PanelVisibilityContext.Provider>);
+    await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ id: "pending-collapse", width: 300, height: 600 })));
+    expect(runtimeMocks.navigate).not.toHaveBeenCalled();
+    expect(runtimeMocks.close).not.toHaveBeenCalled();
   });
 
   it("centres the actual device frame, keeps grips only on responsive presets, and restores the full pane on exit", async () => {

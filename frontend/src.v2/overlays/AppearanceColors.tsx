@@ -130,9 +130,9 @@ export function AppearanceColors({ advanced = false, variant: requestedVariant, 
   const patchPreferences = useAppStore(state => state.patchAppearanceTheme);
   const effective = colors[variant] ?? (variant === resolved ? effectiveAppearanceColors() : defaultAppearanceColors[variant]);
   const codeThemeId = selection?.codeThemeId ?? "codex";
-  const { contrast, opaqueWindows, semanticColors } = selection ?? defaultThemePreferences(variant);
+  const { accentSource, contrast, opaqueWindows, semanticColors } = selection ?? defaultThemePreferences(variant);
   const fonts = selection?.fonts;
-  const snapshot = { codeThemeId, theme: { contrast, opaqueWindows, semanticColors, fonts, ...effective, accentSource: "custom" as const } };
+  const snapshot = { codeThemeId, theme: { accentSource, contrast, opaqueWindows, semanticColors, fonts, ...effective } };
   const variantLabel = t(variant === "light" ? "浅色" : "深色");
   const supportsTranslucency = useAppearanceTranslucency();
   const patchTheme = (patch: { contrast?: number; opaqueWindows?: boolean }) => {

@@ -3,6 +3,13 @@ import { createHash } from "node:crypto";
 import reference from "./code-themes-reference-seeds.json";
 import { CODE_THEME_CATALOG, codeThemesForVariant, isCodeThemeIdForVariant, loadCodeTheme } from "./code-themes";
 
+const nativeCodexDefaults = {
+  light: { accent: "#339cff", accentSource: "chatgpt", surface: "#ffffff", ink: "#1a1c1f",
+    semanticColors: { diffAdded: "#00a240", diffRemoved: "#ba2623", skill: "#924ff7" } },
+  dark: { accent: "#339cff", accentSource: "chatgpt", surface: "#181818", ink: "#ffffff",
+    semanticColors: { diffAdded: "#40c977", diffRemoved: "#fa423e", skill: "#ad7bf9" } },
+};
+
 const variants = CODE_THEME_CATALOG.flatMap(theme => theme.variants.map(variant => ({ id: theme.id, variant })));
 const ordered = (value: unknown): unknown => Array.isArray(value) ? value.map(ordered)
   : value !== null && typeof value === "object"
@@ -34,7 +41,7 @@ describe("actual Source code theme catalog", () => {
     expect(createHash("sha256").update(JSON.stringify(ordered(loaded.theme))).digest("hex")).toBe(expected.completeThemeSha256);
     expect((loaded.theme.tokenColors ?? loaded.theme.settings).length).toBe(expected.tokenRuleCount);
     expect(Object.keys(loaded.theme.semanticTokenColors ?? {})).toHaveLength(expected.semanticTokenCount);
-    expect(loaded.chromeSeed).toEqual(expected.seed);
+    expect(loaded.chromeSeed).toEqual(id === "codex" ? nativeCodexDefaults[variant] : expected.seed);
     expect(loaded.chromeSeed).not.toHaveProperty("fonts");
     expect(loaded.source).toEqual(expected.source);
   });

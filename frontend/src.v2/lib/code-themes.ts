@@ -1,5 +1,5 @@
 import type { ThemeRegistrationRaw } from "@shikijs/core";
-import { codeThemeChromeSeed, type CodeThemeChromeSeed } from "./code-themes-seed";
+import { codexChromeSeed, codeThemeChromeSeed, type CodeThemeChromeSeed } from "./code-themes-seed";
 
 export type CodeThemeVariant = "light" | "dark";
 
@@ -88,7 +88,7 @@ export function loadCodeTheme(id: CodeThemeId, variant: CodeThemeVariant): Promi
     const load = (registrations[id].variants as Partial<Record<CodeThemeVariant, ThemeLoader>>)[variant]!;
     loadedThemes.set(key, load().then(({ default: theme }): LoadedCodeTheme => ({
       id, variant, registrationName: theme.name!, theme,
-      chromeSeed: codeThemeChromeSeed(theme, variant),
+      chromeSeed: id === "codex" ? codexChromeSeed(variant) : codeThemeChromeSeed(theme, variant),
       source: ["absolutely", "codex", "linear", "lobster", "matrix", "notion", "og", "oscurange", "proof", "raycast", "sentry", "temple", "vercel", "xcode"].includes(id)
         ? { package: "Codex desktop reference", version: "app-initial-b8e1c8014bb4" }
         : { package: "@shikijs/themes", version: "3.23.0", license: "MIT" },

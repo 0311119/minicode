@@ -838,29 +838,57 @@ describe("FooterRow permission picker", () => {
     expect(screen.getByRole("dialog", { name: "模型与推理强度" })).toBeTruthy();
   });
 
-  it("opens the model list from the effort chevron and switches the conversation model", async () => {
+  it.each([
+    { model: "gpt-5.5", label: "5.5", levels: ["low", "medium", "high"], effort: "high" },
+    { model: "catalog-fixed", label: "catalog-fixed", levels: [], effort: "off" },
+  ])("selects $model from the combined menu and follows its acknowledged effort ladder", async ({ model, label, levels, effort }) => {
+    const buffers = { textStreamBuffer: { destroy: vi.fn() }, thinkingStreamBuffer: { destroy: vi.fn() } } as Parameters<typeof handleSessionEvent>[1];
     useAppStore.setState({
-      availableModels: ["gpt-5", "gpt-5.5"],
+      availableModels: ["gpt-5", model],
+      availableModelOptions: [
+        { model: "gpt-5", reasoningEffortLevels: ["low", "medium", "high"], defaultReasoningEffort: "high" },
+        { model, reasoningEffortLevels: levels, defaultReasoningEffort: effort },
+      ],
       runtimeCapabilities: { provider_capabilities: {
         reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high"],
       } },
+    });
+    vi.mocked(sendClientCommandAwaitResult).mockImplementationOnce(async () => {
+      handleSessionEvent({ type: "llm.model.updated", conversation_id: "conv-footer", current_model: model,
+        effective_reasoning_effort: effort, model_selection_mode: "model", provider: "openai", models_source: "live",
+        available_models: ["gpt-5", model], available_model_options: [
+          { model: "gpt-5", reasoning_effort_levels: ["low", "medium", "high"], default_reasoning_effort: "high" },
+          { model, reasoning_effort_levels: levels, default_reasoning_effort: effort },
+        ],
+      }, buffers);
+      return { type: "command.result", command: "model.set", level: "success", message: "", data: {} };
     });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     expect(screen.queryByRole("button", { name: "高", exact: true })).toBeNull();
     const trigger = screen.getByRole("button", { name: "模型与推理强度：5，高" });
     fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "模型与推理强度" });
+    const modelList = screen.getByRole("listbox", { name: "选择模型" });
+    expect(dialog.contains(modelList)).toBe(true);
+    expect(dialog.contains(screen.getByRole("slider", { name: "推理强度" }))).toBe(true);
     expect(screen.queryByRole("button", { name: "高", exact: true })).toBeNull();
     expect(document.querySelector('.composer-effort-value')?.tagName).toBe("SPAN");
-    expect(screen.getByRole("button", { name: "选择模型" }).textContent).toContain("5");
-    fireEvent.click(screen.getByRole("button", { name: "选择模型" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByRole("listbox", { name: "推理档位" })).toBeNull();
-    expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("option", { name: "5", exact: true })));
-    fireEvent.click(screen.getByRole("option", { name: "5.5", exact: true }));
-    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({ type: "llm.model.set", model: "gpt-5.5", selection_mode: "model", conversation_id: "conv-footer" }, "model.set"));
-    expect(screen.queryByRole("listbox")).toBeNull();
-    await waitFor(() => expect(screen.getByRole("slider")).toBe(document.activeElement));
+    fireEvent.click(screen.getByRole("option", { name: label, exact: true }));
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({ type: "llm.model.set", model, selection_mode: "model", conversation_id: "conv-footer" }, "model.set"));
+    expect(useAppStore.getState()).toMatchObject({ currentModel: model, effortLevel: effort, modelSelectionMode: "model" });
+    if (levels.length > 1) {
+      expect(screen.getByRole("dialog", { name: "模型与推理强度" })).toBe(dialog);
+      expect(screen.getByRole("listbox", { name: "选择模型" })).toBe(modelList);
+      expect(screen.getByRole("option", { name: label, exact: true }).getAttribute("aria-selected")).toBe("true");
+      await waitFor(() => expect(screen.getByRole("slider")).toBe(document.activeElement));
+    } else {
+      await waitFor(() => expect(document.activeElement).toBe(trigger));
+      expect(screen.queryByRole("dialog", { name: "模型与推理强度" })).toBeNull();
+      expect(screen.queryByRole("slider")).toBeNull();
+      expect(trigger.querySelector(".composer-model-trigger-effort")).toBeNull();
+    }
   });
 
   it("uses one trigger for the model and reasoning picker and restores its focus", async () => {
@@ -871,18 +899,19 @@ describe("FooterRow permission picker", () => {
     const trigger = screen.getByRole("button", { name: "模型与推理强度：5，高" });
     expect(screen.getByRole("group", { name: "模型与推理强度" }).querySelectorAll('button')).toHaveLength(1);
     fireEvent.click(trigger);
-    expect(screen.queryByRole("listbox", { name: "选择模型" })).toBeNull();
+    expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
     expect(screen.getByRole("dialog", { name: "模型与推理强度" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "选择模型" }).textContent).toContain("5");
-    const slider = screen.getByRole("slider", { name: "推理强度" });
-    await waitFor(() => expect(document.activeElement).toBe(slider));
-    fireEvent.keyDown(slider, { key: "Escape" });
+    expect(screen.getByRole("slider", { name: "推理强度" })).toBeTruthy();
+    const selectedModel = screen.getByRole("option", { name: "5", exact: true });
+    await waitFor(() => expect(document.activeElement).toBe(selectedModel));
+    fireEvent.keyDown(selectedModel, { key: "Escape" });
     await waitFor(() => expect(document.activeElement).toBe(trigger));
     expect(screen.queryByRole("slider")).toBeNull();
+    expect(screen.queryByRole("listbox", { name: "选择模型" })).toBeNull();
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   });
 
-  it("keeps the model list non-looping with Tab stepping like the arrows while leaving the reasoning dialog's traversal separate", async () => {
+  it("wraps model-menu arrows and Tab while Home and End reach the list endpoints", async () => {
     useAppStore.setState({ availableModels: ["gpt-5", "gpt-5.5"],
       runtimeCapabilities: { provider_capabilities: { reasoning_effort: false, reasoning_effort_levels: [] } } });
     const view = render(<FooterRow sendState="idle" onSend={() => {}} />);
@@ -892,20 +921,19 @@ describe("FooterRow permission picker", () => {
     const last = screen.getByRole("option", { name: "5.5", exact: true });
     await waitFor(() => expect(document.activeElement).toBe(first));
     fireEvent.keyDown(first, { key: "ArrowUp" });
-    expect(document.activeElement).toBe(first);
-    fireEvent.keyDown(first, { key: "End" });
     expect(document.activeElement).toBe(last);
     for (const event of [{ key: "ArrowDown" }, { key: "Tab" }]) {
       expect(fireEvent.keyDown(last, event)).toBe(false);
+      expect(document.activeElement).toBe(first);
+      expect(fireEvent.keyDown(first, { key: "Tab", shiftKey: true })).toBe(false);
       expect(document.activeElement).toBe(last);
       expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
     }
-    expect(fireEvent.keyDown(last, { key: "Tab", shiftKey: true })).toBe(false);
+    fireEvent.keyDown(last, { key: "Home" });
     expect(document.activeElement).toBe(first);
-    expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
-    expect(fireEvent.keyDown(first, { key: "Tab", shiftKey: true })).toBe(false);
-    expect(document.activeElement).toBe(first);
-    fireEvent.keyDown(first, { key: "Escape" });
+    fireEvent.keyDown(first, { key: "End" });
+    expect(document.activeElement).toBe(last);
+    fireEvent.keyDown(last, { key: "Escape" });
     await waitFor(() => expect(document.activeElement).toBe(trigger));
     expect(screen.queryByRole("listbox")).toBeNull();
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
@@ -937,7 +965,8 @@ describe("FooterRow permission picker", () => {
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度/ }));
     const slider = screen.getByRole("slider");
-    await waitFor(() => expect(document.activeElement).toBe(slider));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("option", { name: "5", exact: true })));
+    act(() => slider.focus());
     fireEvent.change(slider, { target: { value: "2" } });
     fireEvent.keyUp(slider, { key: "ArrowRight", isComposing: true });
     fireEvent.keyUp(slider, { key: "Home", keyCode: 229 });
@@ -950,17 +979,24 @@ describe("FooterRow permission picker", () => {
     expect(slider.getAttribute("aria-valuetext")).toBe("中");
   });
 
-  it("keeps model-menu Tab navigation inside its controls and confirms the current effort with Enter", async () => {
+  it("wraps model-menu Tab through the model and slider without intercepting native range navigation", async () => {
     useAppStore.setState({ runtimeCapabilities: { provider_capabilities: { reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high"] } } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     const trigger = screen.getByRole("button", { name: /模型与推理强度/ });
     fireEvent.click(trigger);
     const slider = screen.getByRole("slider");
-    await waitFor(() => expect(document.activeElement).toBe(slider));
-    fireEvent.keyDown(slider, { key: "Tab", shiftKey: true });
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "选择模型" }));
-    fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+    const model = screen.getByRole("option", { name: "5", exact: true });
+    await waitFor(() => expect(document.activeElement).toBe(model));
+    fireEvent.keyDown(model, { key: "Tab" });
     expect(document.activeElement).toBe(slider);
+    fireEvent.keyDown(slider, { key: "Tab" });
+    expect(document.activeElement).toBe(model);
+    fireEvent.keyDown(model, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(slider);
+    for (const key of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]) {
+      expect(fireEvent.keyDown(slider, { key })).toBe(true);
+      expect(document.activeElement).toBe(slider);
+    }
     fireEvent.keyDown(slider, { key: "Enter" });
     await waitFor(() => expect(document.activeElement).toBe(trigger));
     expect(screen.queryByRole("slider")).toBeNull();
@@ -1075,12 +1111,12 @@ describe("FooterRow permission picker", () => {
     expect(screen.queryByRole("button", { name: "查看会话用量详情" })).toBeNull();
   });
 
-  it("does not offer a reset when no real project default selection is available", () => {
+  it("does not offer Default when no real project default selection is available", () => {
     useAppStore.setState({ effortLevel: "high", runtimeCapabilities: { provider_capabilities: { reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high"] } } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：.*，高/ }));
-    expect(screen.queryByRole("button", { name: "恢复中等推理强度" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "重置为默认" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "默认", exact: true })).toBeNull();
+    expect(screen.getByRole("slider", { name: "推理强度" })).toBeTruthy();
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   });
 
@@ -1162,13 +1198,14 @@ describe("FooterRow permission picker", () => {
     });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
-    fireEvent.click(screen.getByRole("button", { name: "重置为默认" }));
+    fireEvent.click(screen.getByRole("option", { name: "默认", exact: true }));
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({ type: "llm.model.set", selection_mode: "default", conversation_id: "conv-footer" }, "model.set"));
     await waitFor(() => expect(useAppStore.getState()).toMatchObject({ currentModel: "model-a", effortLevel: "low", modelSelectionMode: "default", draft: "unsaved draft" }));
-    expect(screen.queryByRole("button", { name: "重置为默认" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "选择模型" }));
-    expect(screen.getByRole("option", { name: /默认/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "默认", exact: true }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getByRole("option", { name: "model-b", exact: true })).toBeTruthy();
+    expect(useAppStore.getState()).toMatchObject({ availableModels: ["model-a", "model-b"], modelsSource });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("slider", { name: "推理强度" })));
     expect(screen.queryByText("推荐模型集")).toBeNull();
   });
 

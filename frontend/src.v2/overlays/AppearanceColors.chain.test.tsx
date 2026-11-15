@@ -1,11 +1,15 @@
 /* @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
 import { emptyAppearanceColors, applyAppearanceColors } from "../lib/appearance-colors";
 import { syncSystemTheme, useAppStore } from "../stores";
 import { LS, initialAppearanceColors } from "../stores/shared-helpers";
 import { AppearanceColors } from "./AppearanceColors";
+import { copyText } from "../lib/clipboard";
+import { parseThemeString } from "../lib/theme-sharing";
+
+vi.mock("../lib/clipboard", () => ({ copyText: vi.fn().mockResolvedValue(undefined) }));
 
 let removeTokens: () => void;
 beforeEach(() => {
@@ -18,7 +22,7 @@ afterEach(() => {
   cleanup();
   applyAppearanceColors("light", emptyAppearanceColors());
   useAppStore.setState({ appearanceColors: emptyAppearanceColors() });
-  localStorage.clear(); removeTokens();
+  localStorage.clear(); removeTokens(); vi.clearAllMocks();
 });
 
 it("leaves default colors and typography alone, commits complete hex and restores incomplete drafts", () => {
@@ -140,7 +144,24 @@ it("keeps both variants and follows system changes without leaking the old varia
     light = true; act(syncSystemTheme);
     expect(useAppStore.getState().resolvedTheme).toBe("light");
     expect(document.documentElement.style.getPropertyValue("--surface-base")).toBe("#f3e8d7");
-    expect(document.documentElement.style.getPropertyValue("--text-primary")).toBe("#202020");
+    expect(document.documentElement.style.getPropertyValue("--text-primary")).toBe("#1a1c1f");
     expect(initialAppearanceColors()).toMatchObject({ light: { surface: "#f3e8d7" }, dark: { ink: "#bbddee" } });
   } finally { window.matchMedia = previous; }
+});
+
+
+it("copies the actual default, selected and edited accent identities from the appearance page", async () => {
+  render(<AppearanceColors />);
+  const copy = () => {
+    fireEvent.click(screen.getByRole("button", { name: "复制浅色主题" }));
+    return parseThemeString(vi.mocked(copyText).mock.lastCall![0], "light");
+  };
+  expect(copy().theme.accentSource).toBe("chatgpt");
+  await act(async () => { await useAppStore.getState().setCodeThemeId("light", "codex"); });
+  fireEvent.change(screen.getByRole("textbox", { name: "浅色背景颜色" }), { target: { value: "#F3E8D7" } });
+  expect(copy().theme.accentSource).toBe("chatgpt");
+  fireEvent.change(screen.getByRole("textbox", { name: "浅色强调色" }), { target: { value: "#2468AC" } });
+  const edited = copy();
+  expect(edited.theme.accentSource).toBe("custom");
+  expect(edited.theme.accent).toBe("#2468ac");
 });

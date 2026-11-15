@@ -13,11 +13,10 @@ export const appearanceColorValuesSchema = z.object({ accent: hexColor, surface:
 const colorValues = appearanceColorValuesSchema;
 const savedColors = z.object({ light: colorValues.nullable(), dark: colorValues.nullable() });
 export const emptyAppearanceColors = (): AppearanceColors => ({ light: null, dark: null });
-// Inactive variants cannot read the currently painted variant's computed style.
-// These are the authored base values in styles/tokens.css, not a theme preset.
+// Codex desktop's normalized base colors also back inactive variants.
 export const defaultAppearanceColors: Record<AppearanceVariant, AppearanceColorValues> = {
-  light: { accent: formatHex("oklch(0.38 0 0)")!, surface: "#ffffff", ink: "#202020" },
-  dark: { accent: formatHex("oklch(0.82 0 0)")!, surface: formatHex("oklch(0.209 0 0)")!, ink: formatHex("oklch(0.943 0 0)")! },
+  light: { accent: "#339cff", surface: "#ffffff", ink: "#1a1c1f" },
+  dark: { accent: "#339cff", surface: "#181818", ink: "#ffffff" },
 };
 export const parseAppearanceColors = (raw: string | null): AppearanceColors =>
   raw === null ? emptyAppearanceColors() : savedColors.parse(JSON.parse(raw));

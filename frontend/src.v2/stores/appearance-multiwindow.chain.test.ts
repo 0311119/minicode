@@ -42,8 +42,10 @@ it("patches the latest persisted colors and retains the other window's matching 
   writeAppearanceVariant("light", { colors, theme });
   writeAppearanceVariant("dark", { colors: { ...colors, surface: "#101010" }, theme: { ...theme, codeThemeId: "dracula" } });
   useAppStore.getState().setAppearanceColor("light", "accent", "#445566");
-  expect(readAppearanceVariant("light")).toEqual({ colors: { ...colors, accent: "#445566" }, theme });
-  expect(useAppStore.getState().appearanceThemes.dark?.codeThemeId).toBe("dracula");
+  expect(readAppearanceVariant("light")).toEqual({ colors: { ...colors, accent: "#445566" },
+    theme: { ...theme, accentSource: "custom" } });
+  expect(readAppearanceVariant("dark")).toEqual({ colors: { ...colors, surface: "#101010" },
+    theme: { ...theme, codeThemeId: "dracula" } });
   expect(useAppStore.getState().appearanceColors).toEqual(readAppearanceStorage().appearanceColors);
 });
 
@@ -67,9 +69,13 @@ it("keeps a later local color edit when an earlier import finishes", async () =>
     theme: { ...colors, ...theme, accentSource: "custom" } });
   await vi.waitFor(() => expect(highlighting.prepare).toHaveBeenCalled());
   useAppStore.getState().setAppearanceColor("light", "accent", "#998877");
+  const edited = readAppearanceVariant("light");
+  expect(edited.colors?.accent).toBe("#998877");
   finish(); expect(await importing).toBe(false);
-  expect(readAppearanceVariant("light").colors?.accent).toBe("#998877");
-  expect(readAppearanceVariant("light").theme).toBeNull();
+  expect(readAppearanceVariant("light")).toEqual(edited);
+  expect(useAppStore.getState().appearanceColors.light).toEqual(edited.colors);
+  expect(useAppStore.getState().appearanceThemes.light).toEqual(edited.theme);
+  expect(document.documentElement.dataset.codeTheme).toBe(edited.theme?.codeThemeId);
 });
 
 it("uses the latest storage snapshot on clear and ignores other storage areas and unrelated keys", () => {
