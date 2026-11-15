@@ -1162,10 +1162,8 @@
   white-space: nowrap;
 }
 
-.activity-cell-change-card .inline-diff {
-  max-height: min(360px, 42vh);
-  overflow: auto;
-  padding: 4px 0;
+.activity-cell[data-activity-kind="fileChange"]:is([data-status="pending"], [data-status="pending_approval"]) .inline-diff {
+  max-height: 100px;
 }
 
 .activity-cell-browser-detail-card {
@@ -2236,11 +2234,12 @@ button.diff-cell-file-path:hover {
 }
 
 .inline-diff {
-  overflow-x: auto;
-  padding: 5px 0;
+  max-height: 240px;
+  overflow: auto;
   font-family: var(--font-mono);
-  font-size: var(--text-base);
-  line-height: 1.55;
+  font-size: var(--code-font-size);
+  line-height: 1.8;
+  tab-size: 2;
 }
 
 .inline-diff-truncated {

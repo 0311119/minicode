@@ -13,7 +13,7 @@ import "./guardian-review.css";
 
 /** Pending review: the real file plus the review accessory; unexecuted diffs never count. */
 export function GuardianPatchCell({ cell, workspaceRoot }: { cell: ActivityCellState; workspaceRoot: string }) {
-  return <div className="activity-cell guardian-patch-cell" data-activity-kind="fileChange" data-guardian-status={cell.automaticApprovalReviews?.at(-1)?.status}>
+  return <div className="activity-cell guardian-patch-cell" data-activity-kind="fileChange" data-status={cell.status} data-guardian-status={cell.automaticApprovalReviews?.at(-1)?.status}>
     {cell.guardianPatchFiles!.map(path => <GuardianPatchFile key={path} cell={cell} path={path} workspaceRoot={workspaceRoot} />)}
   </div>;
 }

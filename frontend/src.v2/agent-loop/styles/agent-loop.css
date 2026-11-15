@@ -417,8 +417,7 @@
   .activity-cell-error-pre,
   .exec-cell-expanded-heading,
   .exec-cell-shell-label,
-  .exec-cell-output-pre,
-  .inline-diff
+  .exec-cell-output-pre
 ) {
   font-size: var(--text-sm);
 }

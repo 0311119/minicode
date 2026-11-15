@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { useAppStore } from "../../stores";
 import { DiffCell } from "./DiffCell";
@@ -20,6 +20,11 @@ const cell: DiffCellState = {
   createdAt: 1,
 };
 
+function diffText(text: string): HTMLElement[] {
+  return [...document.querySelectorAll(".inline-diff-render-scope")]
+    .flatMap(host => within(host.shadowRoot!.firstElementChild as HTMLElement).queryAllByText(text));
+}
+
 describe("DiffCell", () => {
   beforeEach(() => useAppStore.setState({ workingDirectory: "", activeEditorPath: null, diffReview: null }));
   afterEach(cleanup);
@@ -28,9 +33,9 @@ describe("DiffCell", () => {
     const { container } = render(<DiffCell cell={cell} />);
     expect(screen.getByText("已编辑 2 个文件")).toBeTruthy();
     expect(container.querySelectorAll(".diff-file-section")).toHaveLength(2);
-    expect(screen.queryByText("oldA")).toBeNull();
-    expect(screen.queryByText("newA")).toBeNull();
-    expect(screen.queryByText("newB")).toBeNull();
+    expect(diffText("oldA")).toHaveLength(0);
+    expect(diffText("newA")).toHaveLength(0);
+    expect(diffText("newB")).toHaveLength(0);
     expect(screen.getByRole("button", { name: "查看变更" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "撤销" })).toBeTruthy();
     expect(container.querySelectorAll('.diff-file-toggle[aria-expanded="false"]')).toHaveLength(2);
@@ -59,19 +64,19 @@ describe("DiffCell", () => {
   it("expands each file independently without opening review", () => {
     render(<DiffCell cell={cell} />);
     expect(screen.getByText("src/a.ts")).toBeTruthy();
-    expect(screen.queryByText("oldA")).toBeNull();
-    expect(screen.queryByText("newA")).toBeNull();
+    expect(diffText("oldA")).toHaveLength(0);
+    expect(diffText("newA")).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "展开 src/a.ts 的差异" }));
-    expect(screen.getByText("oldA")).toBeTruthy();
-    expect(screen.getByText("newA")).toBeTruthy();
-    expect(screen.queryByText("newB")).toBeNull();
+    expect(diffText("oldA")).toHaveLength(1);
+    expect(diffText("newA")).toHaveLength(1);
+    expect(diffText("newB")).toHaveLength(0);
     expect(useAppStore.getState().diffReview).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "展开 src/b.ts 的差异" }));
-    expect(screen.getByText("newB")).toBeTruthy();
+    expect(diffText("newB")).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "收起 src/a.ts 的差异" }));
-    expect(screen.queryByText("oldA")).toBeNull();
-    expect(screen.queryByText("newA")).toBeNull();
-    expect(screen.getByText("newB")).toBeTruthy();
+    expect(diffText("oldA")).toHaveLength(0);
+    expect(diffText("newA")).toHaveLength(0);
+    expect(diffText("newB")).toHaveLength(1);
   });
 
   it("retains file disclosure after a virtual row remount without borrowing another transcript's choice", () => {
@@ -83,11 +88,11 @@ describe("DiffCell", () => {
     fireEvent.click(screen.getByRole("button", { name: "展开 src/b.ts 的差异" }));
     view.unmount();
     view = mount(new Map());
-    expect(screen.queryByText("newB")).toBeNull();
+    expect(diffText("newB")).toHaveLength(0);
     view.unmount();
     mount();
-    expect(screen.getByText("newB")).toBeTruthy();
-    expect(screen.queryByText("newA")).toBeNull();
+    expect(diffText("newB")).toHaveLength(1);
+    expect(diffText("newA")).toHaveLength(0);
   });
 
   it("allows disclosure in a read-only transcript without review or revert actions", () => {
@@ -95,7 +100,7 @@ describe("DiffCell", () => {
     expect(screen.queryByRole("button", { name: "查看变更" })).toBeNull();
     expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "展开 src/a.ts 的差异" }));
-    expect(screen.getByText("newA")).toBeTruthy();
+    expect(diffText("newA")).toHaveLength(1);
   });
 
   it("shows three files by default and can fold the remaining file rows again", () => {

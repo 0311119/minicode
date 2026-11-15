@@ -1,17 +1,43 @@
-.inline-diff-line {
-  border-left: 2px solid transparent;
-  display: flex;
+.inline-diff-file {
+  display: grid;
+  grid-template-columns: minmax(min-content, max-content) auto minmax(0, 1fr);
   min-width: max-content;
+}
+
+.inline-diff-line {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  min-width: max-content;
+  position: relative;
   color: var(--text-secondary);
 }
 
-.inline-diff-number { flex: 0 0 40px; min-width: 0; padding: 0 7px; color: var(--text-muted); text-align: right; user-select: none; }
-.inline-diff-marker { flex: 0 0 18px; text-align: center; user-select: none; }
-.inline-diff-text { flex: 1 0 auto; padding-right: 12px; white-space: pre; }
+.inline-diff-number {
+  grid-column: 1;
+  box-sizing: content-box;
+  min-width: 4ch;
+  padding-inline: 2ch 1ch;
+  border-right: 2px solid var(--diff-view-background);
+  color: var(--text-muted);
+  text-align: right;
+  user-select: none;
+}
+.inline-diff-marker { grid-column: 2; width: 1ch; text-align: center; user-select: none; }
+.inline-diff-text { grid-column: 3; padding-inline: 1ch; white-space: pre; }
+.inline-diff-context-section { display: contents; }
+.inline-diff-context-toggle,
+.inline-diff-context-gap { grid-column: 1 / -1; }
 html[data-diff-marker-style="color"] .inline-diff-marker,
-:host([data-diff-marker-style="color"]) .inline-diff-marker { visibility: hidden; }
-html[data-diff-marker-style="symbols"] .inline-diff-line,
-:host([data-diff-marker-style="symbols"]) .inline-diff-line { border-left-color: transparent; }
+:host([data-diff-marker-style="color"]) .inline-diff-marker { display: none; }
+html[data-diff-marker-style="color"] :is(.inline-diff-line-added, .inline-diff-line-removed)::before,
+:host([data-diff-marker-style="color"]) :is(.inline-diff-line-added, .inline-diff-line-removed)::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 4px;
+  background: var(--inline-diff-marker-color);
+}
 
 .inline-diff[data-diff-palette], :host { background: var(--diff-view-background); color: var(--diff-view-foreground); }
 .inline-diff[data-diff-palette] .inline-diff-line, :host .inline-diff-line { color: var(--diff-view-foreground); }
@@ -19,13 +45,13 @@ html[data-diff-marker-style="symbols"] .inline-diff-line,
 .inline-diff[data-diff-palette] .inline-diff-line-removed .inline-diff-number, :host .inline-diff-line-removed .inline-diff-number { background: var(--diff-removed-gutter-background); color: var(--diff-removed-foreground); }
 
 .inline-diff-line-added {
-  border-left-color: var(--diff-added-foreground);
+  --inline-diff-marker-color: var(--diff-added-foreground);
   background: var(--diff-added-background);
   color: var(--text-secondary);
 }
 
 .inline-diff-line-removed {
-  border-left-color: var(--diff-removed-foreground);
+  --inline-diff-marker-color: var(--diff-removed-foreground);
   background: var(--diff-removed-background);
   color: var(--text-secondary);
 }

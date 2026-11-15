@@ -41,6 +41,7 @@ describe("Guardian Source projection", () => {
     expect(turns[0].committedCells).toHaveLength(1);
     expect(turns[0].committedCells[0]).toMatchObject({ kind: "activity", automaticApprovalReviews: [{ id: "patch-review-live" }] });
     const { container, rerender } = render(<ChatTurn turn={turns[0]} conversationId="patch-live-owner" workspaceRoot="C:/workspace" />);
+    fireEvent.click(screen.getByRole("button", { name: "正在思考", expanded: false }));
     expect(screen.getByText("pending.txt")).toBeTruthy();
     expect(container.querySelector(".guardian-patch-header .guardian-review-glyph")).toBeTruthy();
     expect(container.querySelector(".activity-cell-file-change-stats")).toBeNull();
@@ -69,12 +70,14 @@ describe("Guardian Source projection", () => {
       status: "pending", transition: "waiting_approval", waitingOn: "approval", startedAt: 1000 } };
     const live = applyGuardianEvent([message([read, patch])], event({ id: "patch-group-review", target_item_id: "patch-group", action: { type: "apply_patch", cwd: "C:/workspace", files: ["C:/workspace/grouped.txt"] } }))!;
     const { container } = render(<ChatTurn turn={projectMessagesToTurns(live, true)[0]} conversationId="patch-group-owner" workspaceRoot="C:/workspace" />);
-    expect(screen.queryByText(/等待批准/)).toBeNull();
-    const group = screen.getByRole("button", { name: "正在编辑 C:/workspace/grouped.txt" });
-    expect(group.querySelector(".guardian-review-glyph")).toBeTruthy();
+    const group = screen.getByRole("button", { name: "正在思考", expanded: false });
+    expect(group.querySelector(".guardian-review-glyph")).toBeNull();
     fireEvent.click(group);
+    expect(screen.queryByText(/等待批准/)).toBeNull();
     expect(screen.getByText("grouped.txt")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "展开 C:/workspace/grouped.txt 的修改" }));
+    const fileReview = screen.getByRole("button", { name: "展开 C:/workspace/grouped.txt 的修改", expanded: false });
+    expect(fileReview.querySelector(".guardian-review-glyph")).toBeTruthy();
+    fireEvent.click(fileReview);
     expect(container.querySelector(".guardian-review-details")).toBeTruthy();
     expect(screen.getByRole("button", { name: "自动审核中" }).getAttribute("aria-expanded")).toBe("false");
   });
@@ -86,6 +89,7 @@ describe("Guardian Source projection", () => {
     expect(applyGuardianEvent([owner], review)).toBeNull();
     const live = applyGuardianEvent([owner], { ...review, turn_id: "run-canonical" })!;
     render(<ChatTurn turn={projectMessagesToTurns(live, true)[0]} conversationId="canonical-owner" workspaceRoot="C:/workspace" />);
+    fireEvent.click(screen.getByRole("button", { name: "正在思考", expanded: false }));
     expect(screen.getByText("target.txt")).toBeTruthy();
     expect(screen.queryByText(/等待批准/)).toBeNull();
   });
