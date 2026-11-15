@@ -19,7 +19,6 @@ type XtermLike = {
   rows: number;
   clear: () => void;
   reset: () => void;
-  clearSelection?: () => void;
   dispose: () => void;
   focus?: () => void;
   getSelection?: () => string;
@@ -34,6 +33,7 @@ type XtermLike = {
   onData: (handler: (input: string) => void) => void;
   onTitleChange: (handler: (title: string) => void) => void;
   open: (element: HTMLElement) => void;
+  paste: (data: string) => void;
   write: (data: string, onParsed?: () => void) => void;
   writeln: (data: string) => void;
 };
@@ -122,49 +122,30 @@ const terminalFontSize = (): number => {
   return codeFontBase * codeTextScale;
 };
 
-const terminalTheme = (isLight: boolean): Record<string, string> => {
-  // Resolve chrome colors from the shared surface and keep the default ANSI palette.
-  const palette = isLight
-    ? {
-        black: "#121416",
-        red: "#b33830",
-        green: "#207e18",
-        yellow: "#995800",
-        blue: "#0070ba",
-        magenta: "#7f4bb1",
-        cyan: "#008285",
-        white: "#737577",
-        brightBlack: "#595b5e",
-        brightRed: "#941d19",
-        brightGreen: "#006400",
-        brightYellow: "#7e4000",
-        brightBlue: "#00569c",
-        brightMagenta: "#663294",
-        brightCyan: "#00686b",
-        brightWhite: "#040405",
-      }
-    : {
-        black: "#030304",
-        red: "#f2897c",
-        green: "#79bf72",
-        yellow: "#d7a03d",
-        blue: "#52b5f4",
-        magenta: "#be95ec",
-        cyan: "#00c4c4",
-        white: "#bcbec0",
-        brightBlack: "#83868a",
-        brightRed: "#ffafa2",
-        brightGreen: "#a1df99",
-        brightYellow: "#f5c372",
-        brightBlue: "#82d6ff",
-        brightMagenta: "#ddb9ff",
-        brightCyan: "#60e4e3",
-        brightWhite: "#fcfdff",
-      };
+const terminalTheme = (): Record<string, string> => {
   const style = getComputedStyle(document.documentElement);
-  const color = (token: string) => formatHex8(style.getPropertyValue(token).trim())!;
-  return { ...palette, background: color("--surface-base"), foreground: color("--text-primary"),
-    cursor: color("--text-primary"), selectionBackground: color("--editor-selection") };
+  const resolver = document.createElement("div");
+  resolver.hidden = true;
+  document.body.appendChild(resolver);
+  const color = (token: string) => {
+    resolver.style.color = style.getPropertyValue(token).trim();
+    return formatHex8(getComputedStyle(resolver).color)!;
+  };
+  const background = color("--surface-base"), foreground = color("--text-primary");
+  const selection = color("--app-color-simple-scrim");
+  const black = color("--text-muted"), brightBlack = color("--text-secondary");
+  const red = color("--app-color-accent-red"), green = color("--app-color-accent-green");
+  const yellow = color("--app-color-accent-yellow"), magenta = color("--app-color-accent-purple");
+  const accent = color("--accent-primary");
+  resolver.remove();
+  return {
+    background, foreground, cursor: foreground,
+    selectionBackground: selection, selectionInactiveBackground: selection,
+    black, brightBlack, white: foreground, brightWhite: foreground,
+    red, brightRed: red, green, brightGreen: green, yellow, brightYellow: yellow,
+    blue: accent, brightBlue: accent, cyan: accent, brightCyan: accent,
+    magenta, brightMagenta: magenta,
+  };
 };
 
 export type TerminalTabSummary = { id: string; title: string; active: boolean };
@@ -296,7 +277,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     let current = true;
     const apply = () => {
       if (!current) return;
-      const theme = terminalTheme(resolvedTheme === "light");
+      const theme = terminalTheme();
       for (const view of terminalViewsRef.current.values()) { view.term.options.theme = theme; view.term.options.fontFamily = terminalFontFamily(); }
       void redrawActiveSession(); safeFit();
     };
@@ -889,24 +870,59 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       const term = new modules.Terminal({
         fontSize: terminalFontSize(), fontFamily: terminalFontFamily(), lineHeight: 1.2, cursorStyle: "bar",
         letterSpacing: 0, cursorBlink: true, convertEol: !sessionId || session?.terminalMode === "pipe",
-        allowTransparency: true, scrollback: 8000, theme: terminalTheme(state.resolvedTheme === "light"),
+        allowTransparency: true, scrollback: 8000, theme: terminalTheme(),
       }) as unknown as XtermWithOptions;
       const fit = new modules.FitAddon() as FitAddonLike;
       term.loadAddon(fit);
       term.open(host);
-      term.attachCustomKeyEventHandler?.((event: KeyboardEvent) => {
-        if (event.type === "keydown" && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && event.key === "t") {
-          event.preventDefault(); event.stopPropagation(); void createSession(); return false;
-        }
-        const isCopy = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c";
-        if (isCopy && (event.shiftKey || term.hasSelection?.())) { void copyTerminalSelection(term); return false; }
-        return true;
-      });
-      term.onData((input) => {
+      const writeInput = (input: string) => {
         if (!isCurrentConversation(owner)) return;
         if (sessionId) writeToSession(sessionId, input);
         else if (outputBufferRef.current["web-fallback"] !== undefined) writeWebFallbackInput(input);
+      };
+      const desktopPlatform = isDesktop() ? desktop()!.platformInfo.platform : null;
+      const isMacOS = desktopPlatform !== null ? desktopPlatform === "darwin" : navigator.platform.startsWith("Mac");
+      const pasteOnCtrlV = desktopPlatform !== null ? desktopPlatform === "win32" : navigator.platform.startsWith("Win");
+      term.attachCustomKeyEventHandler?.((event: KeyboardEvent) => {
+        if (event.type !== "keydown") return true;
+        const commandKey = event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+        if (commandKey && event.key === "t") {
+          event.preventDefault(); event.stopPropagation(); void createSession(); return false;
+        }
+        if (!isMacOS) {
+          const key = event.key.toLowerCase();
+          const controlKey = event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey;
+          const controlShiftKey = event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey;
+          const copy = controlKey && key === "c" && term.hasSelection?.()
+            || controlShiftKey && key === "c" || controlKey && key === "insert";
+          if (copy) {
+            event.preventDefault(); event.stopPropagation(); void copyTerminalSelection(term); return false;
+          }
+          const paste = pasteOnCtrlV && controlKey && key === "v"
+            || controlShiftKey && key === "v"
+            || !event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && key === "insert";
+          if (paste) {
+            event.preventDefault(); event.stopPropagation();
+            void navigator.clipboard.readText().then((text) => {
+              if (!isCurrentConversation(owner)) return;
+              if (text.length > 0) term.paste(text);
+            }).catch((error) => {
+              if (isCurrentConversation(owner)) setStatusMessage(`粘贴终端文本失败：${String(error)}`);
+            });
+            return false;
+          }
+        }
+        const input = !commandKey ? null
+          : event.key === "ArrowLeft" || event.key === "ArrowUp" ? "\x01"
+          : event.key === "ArrowRight" || event.key === "ArrowDown" ? "\x05"
+          : event.key === "Backspace" ? "\x15"
+          : event.key === "Delete" ? "\x0b" : null;
+        if (input !== null) {
+          event.preventDefault(); event.stopPropagation(); writeInput(input); return false;
+        }
+        return true;
       });
+      term.onData(writeInput);
       view = { owner, term, fit, host, hydrated: false, output: "" };
       terminalViewsRef.current.set(key, view);
       if (sessionId) term.onTitleChange((title) => {
@@ -1040,9 +1056,6 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     const owner = useAppStore.getState().conversationId || "";
     try {
       await navigator.clipboard.writeText(text);
-      if (!isCurrentConversation(owner)) return;
-      term?.clearSelection?.();
-      term?.focus?.();
     } catch (error) {
       if (isCurrentConversation(owner)) setStatusMessage(`复制终端文本失败：${String(error)}`);
     }

@@ -127,6 +127,11 @@
   --text-info:          oklch(0.77 0.106 259); /* Links and keyboard focus. */
   --sidebar-pin-drop-info: #63a8f8;
   --state-info-soft:    oklch(0.76 0 0 / 0.12);
+  --app-color-accent-red: #ff6764;
+  --app-color-accent-green: #40c977;
+  --app-color-accent-yellow: #ffd240;
+  --app-color-accent-purple: #924ff7;
+  --app-color-simple-scrim: rgb(from var(--text-primary) r g b / .104);
   /* Agent identity colors remain independent of execution state. */
   --agent-identity-teal:   oklch(0.76 0.10 183);
   --agent-identity-blue:   oklch(0.75 0.10 242);
@@ -512,6 +517,11 @@
   --text-info:          #075fc6;
   --sidebar-pin-drop-info: #3a83f7;
   --state-info-soft:    oklch(0.48 0 0 / 0.12);
+  --app-color-accent-red: #e02e2a;
+  --app-color-accent-green: #00a240;
+  --app-color-accent-yellow: #ffc300;
+  --app-color-accent-purple: #924ff7;
+  --app-color-simple-scrim: rgb(0 0 0 / .098);
   --agent-identity-teal:   oklch(0.55 0.10 183);
   --agent-identity-blue:   oklch(0.55 0.11 242);
   --agent-identity-violet: oklch(0.56 0.12 300);
@@ -559,4 +569,36 @@
   --ai-accent-strong-rgb: 48, 48, 48;
   --ai-accent-deep-rgb:   36, 36, 36;
   --accent-rgb:           82, 82, 82;
+}
+
+/* Desktop semantic accents follow the selected appearance preset. */
+:root[data-code-theme="catppuccin"] {
+  --app-color-accent-red: light-dark(#d20f39, #f38ba8);
+  --app-color-accent-green: light-dark(#40a02b, #a6e3a1);
+  --app-color-accent-yellow: light-dark(#df8e1d, #f9e2af);
+  --app-color-accent-purple: light-dark(#8839ef, #cba6f7);
+}
+:root[data-code-theme="everforest"] {
+  --app-color-accent-red: light-dark(#f85552, #e67e80);
+  --app-color-accent-green: light-dark(#8da101, #a7c080);
+  --app-color-accent-yellow: light-dark(#dfa000, #dbbc7f);
+  --app-color-accent-purple: light-dark(#df69ba, #d699b6);
+}
+:root[data-code-theme="nord"] {
+  --app-color-accent-red: #bf616a;
+  --app-color-accent-green: #a3be8c;
+  --app-color-accent-yellow: #ebcb8b;
+  --app-color-accent-purple: #b48ead;
+}
+:root[data-code-theme="rose-pine"] {
+  --app-color-accent-red: light-dark(#b4637a, #eb6f92);
+  --app-color-accent-green: light-dark(#286983, #3e8fb0);
+  --app-color-accent-yellow: light-dark(#ea9d34, #f6c177);
+  --app-color-accent-purple: light-dark(#907aa9, #c4a7e7);
+}
+:root[data-code-theme="tokyo-night"] {
+  --app-color-accent-red: #f7768e;
+  --app-color-accent-green: #41a6b5;
+  --app-color-accent-yellow: #e0af68;
+  --app-color-accent-purple: #9d7cd8;
 }

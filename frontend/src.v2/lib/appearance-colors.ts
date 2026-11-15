@@ -96,6 +96,7 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
     "--menu-surface": control,
     "--workbench-hover": hover,
     "--workbench-active": active,
+    "--app-color-simple-scrim": alpha(light ? black : ink, .08 + .04 * contrast),
     "--text-primary": colors.ink,
     "--text-secondary": alpha(ink, .65 + contrast * .1),
     "--text-muted": muted,
@@ -144,7 +145,6 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
       "--diff-del-text": semantic.diffRemoved,
       "--diff-add-bg": alpha(rgb(semantic.diffAdded), light ? .15 : .23),
       "--diff-del-bg": alpha(rgb(semantic.diffRemoved), light ? .15 : .23),
-      "--app-color-accent-purple": semantic.skill,
     } : {}),
   };
 }

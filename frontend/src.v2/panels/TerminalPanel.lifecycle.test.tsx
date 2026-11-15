@@ -17,6 +17,8 @@ const mocks = vi.hoisted(() => {
   });
   return {
     native: true,
+    platform: "darwin",
+    clipboardRead: vi.fn(), clipboardWrite: vi.fn(),
     input: null as ((data: string) => void) | null,
     output: null as ((event: { sessionId: string; conversationId: string; data: string; startCursor?: number; endCursor?: number }) => void) | null,
     list: vi.fn(), snapshot: vi.fn(), spawn: vi.fn(), restart: vi.fn(), clearPty: vi.fn(),
@@ -26,7 +28,7 @@ const mocks = vi.hoisted(() => {
     viewport: { viewportY: 0, baseY: 0 },
     selection: undefined as { start: { x: number; y: number }; end: { x: number; y: number } } | undefined,
     selectText: vi.fn(), scrollToLine: vi.fn(), scrollToBottom: vi.fn(),
-    instances: [] as Array<{ titleChanged?: (title: string) => void; keyHandler?: (event: KeyboardEvent) => boolean; host?: HTMLElement; content: string; disposed: boolean; options: { fontFamily?: string; fontSize?: number; lineHeight?: number; cursorStyle?: string; theme?: Record<string, string> }; buffer: { active: { viewportY: number; baseY: number } }; selection?: { start: { x: number; y: number }; end: { x: number; y: number } } }>,
+    instances: [] as Array<{ input?: (data: string) => void; paste: ReturnType<typeof vi.fn>; clearSelection: ReturnType<typeof vi.fn>; focusCalls: number; selectionText: string; titleChanged?: (title: string) => void; keyHandler?: (event: KeyboardEvent) => boolean; host?: HTMLElement; content: string; disposed: boolean; options: { fontFamily?: string; fontSize?: number; lineHeight?: number; cursorStyle?: string; theme?: Record<string, string> }; buffer: { active: { viewportY: number; baseY: number } }; selection?: { start: { x: number; y: number }; end: { x: number; y: number } } }>,
   };
 });
 
@@ -34,7 +36,7 @@ vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ subscribe: () =
 vi.mock("../desktop/runtime", async (importOriginal) => ({
   ...await importOriginal<typeof import("../desktop/runtime")>(),
   isDesktop: () => mocks.native,
-  desktop: () => ({ pty: {
+  desktop: () => ({ platformInfo: { isDesktop: true, platform: mocks.platform, arch: "x64" }, pty: {
     onData: (callback: typeof mocks.output) => { mocks.output = callback; return () => {}; },
     onExit: () => () => {},
   } }),
@@ -56,12 +58,17 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   screen?: HTMLPreElement;
   titleChanged?: (title: string) => void;
   keyHandler?: (event: KeyboardEvent) => boolean;
+  input?: (data: string) => void;
+  focusCalls = 0;
+  selectionText = "";
+  paste = vi.fn();
+  clearSelection = vi.fn(() => { this.selectionText = ""; this.selection = undefined; });
   options: { convertEol?: boolean; fontFamily?: string; fontSize?: number; lineHeight?: number; cursorStyle?: string; theme?: Record<string, string> };
   buffer = { active: { viewportY: 0, baseY: 0 } };
   selection?: { start: { x: number; y: number }; end: { x: number; y: number } };
   constructor(options: { convertEol?: boolean }) { this.options = { ...options }; mocks.terminalOptions = this.options; mocks.instances.push(this); }
   clear() { this.content = ""; this.screen!.textContent = ""; mocks.clearScreen(); }
-  reset() { this.content = ""; this.screen!.textContent = ""; this.buffer.active = { viewportY: 0, baseY: 0 }; this.selection = undefined; mocks.resetScreen(); }
+  reset() { this.content = ""; this.screen!.textContent = ""; this.buffer.active = { viewportY: 0, baseY: 0 }; this.selection = undefined; this.selectionText = ""; mocks.resetScreen(); }
   write(data: string, onParsed?: () => void) {
     const following = this.buffer.active.viewportY >= this.buffer.active.baseY;
     this.content += data;
@@ -73,14 +80,16 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
     onParsed?.();
   }
   writeln(data: string) { this.write(`${data}\r\n`); }
-  onData(callback: (data: string) => void) { mocks.input = callback; }
+  onData(callback: (data: string) => void) { this.input = callback; mocks.input = callback; }
   onTitleChange(callback: (title: string) => void) { this.titleChanged = callback; }
   loadAddon() {}
   open(host: HTMLElement) { this.host = host; this.screen = document.createElement("pre"); this.screen.tabIndex = 0; host.appendChild(this.screen); }
   dispose() { this.disposed = true; }
-  focus() { mocks.terminalOptions = this.options; this.screen?.focus(); }
+  focus() { this.focusCalls += 1; mocks.terminalOptions = this.options; this.screen?.focus(); }
   attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) { this.keyHandler = handler; }
   getSelectionPosition() { return this.selection; }
+  getSelection() { return this.selectionText; }
+  hasSelection() { return this.selectionText.length > 0; }
   select = mocks.selectText;
   scrollToLine = mocks.scrollToLine;
   scrollToBottom = mocks.scrollToBottom;
@@ -106,12 +115,33 @@ const switchOwner = async (owner: string) => {
   }));
 };
 
+const terminalFor = async (id: string) => {
+  await waitFor(() => expect(mocks.instances.some(instance => instance.host?.dataset.terminalSession === id && instance.keyHandler && instance.input)).toBe(true));
+  return mocks.instances.find(instance => instance.host?.dataset.terminalSession === id)!;
+};
+
+const terminalKey = (terminal: typeof mocks.instances[number], init: KeyboardEventInit, type = "keydown") => {
+  const event = new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init });
+  const stopPropagation = vi.spyOn(event, "stopPropagation");
+  let result: boolean | undefined;
+  act(() => { result = terminal.keyHandler!(event); });
+  return { event, result, stopPropagation };
+};
+
 describe("terminal lifecycle", () => {
   let removeThemeTokens: () => void;
+  let clipboardDescriptor: PropertyDescriptor | undefined;
   beforeEach(() => {
     removeThemeTokens = installAppThemeTokens();
     vi.resetAllMocks();
     mocks.native = true;
+    mocks.platform = "darwin";
+    clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true, value: { readText: mocks.clipboardRead, writeText: mocks.clipboardWrite },
+    });
+    mocks.clipboardRead.mockResolvedValue("");
+    mocks.clipboardWrite.mockResolvedValue(undefined);
     mocks.input = null;
     mocks.output = null;
     mocks.terminalOptions = {};
@@ -138,6 +168,8 @@ describe("terminal lifecycle", () => {
 
   afterEach(() => {
     cleanup();
+    if (clipboardDescriptor) Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
+    else Reflect.deleteProperty(navigator, "clipboard");
     removeThemeTokens();
     vi.unstubAllGlobals();
     document.documentElement.style.removeProperty("--font-mono");
@@ -720,6 +752,15 @@ describe("terminal lifecycle", () => {
       expect(screen.queryByRole("button", { name: "清空终端" })).toBeNull();
       await waitFor(() => expect(mocks.instances.some(instance => instance.host?.dataset.terminalSession === "term-a" && instance.keyHandler)).toBe(true));
       const terminal = mocks.instances.find(instance => instance.host?.dataset.terminalSession === "term-a")!;
+      for (const type of ["keyup", "keypress"]) {
+        const released = terminalKey(terminal, { key: "t", metaKey: true }, type);
+        expect(released.result).toBe(true); expect(released.event.defaultPrevented).toBe(false);
+      }
+      for (const extra of [{ ctrlKey: true }, { altKey: true }, { shiftKey: true }]) {
+        const modified = terminalKey(terminal, { key: "t", metaKey: true, ...extra });
+        expect(modified.result).toBe(true); expect(modified.event.defaultPrevented).toBe(false);
+      }
+      expect(mocks.spawn).not.toHaveBeenCalled();
       const event = new KeyboardEvent("keydown", { key: "t", metaKey: true, cancelable: true });
       act(() => expect(terminal.keyHandler!(event)).toBe(false));
       expect(event.defaultPrevented).toBe(true);
@@ -728,6 +769,225 @@ describe("terminal lifecycle", () => {
         { id: "term-a", title: "conv-a 1", active: false }, { id: "conv-a-new", title: "conv-a 2", active: true },
       ]));
     } finally { view.unmount(); host.remove(); }
+  });
+
+  it("writes Cmd line editing bytes only on keydown with exact modifiers", async () => {
+    mocks.list.mockResolvedValue([pty()]);
+    render(<TerminalPanel />);
+    const terminal = await terminalFor("term-a");
+    const keys = ["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown", "Backspace", "Delete"];
+    for (const key of keys) {
+      const handled = terminalKey(terminal, { key, metaKey: true });
+      expect(handled.result).toBe(false); expect(handled.event.defaultPrevented).toBe(true);
+      expect(handled.stopPropagation).toHaveBeenCalledOnce();
+    }
+    expect(mocks.write.mock.calls).toEqual([
+      ["term-a", "\x01", "conv-a"], ["term-a", "\x01", "conv-a"],
+      ["term-a", "\x05", "conv-a"], ["term-a", "\x05", "conv-a"],
+      ["term-a", "\x15", "conv-a"], ["term-a", "\x0b", "conv-a"],
+    ]);
+    for (const key of keys) {
+      for (const type of ["keyup", "keypress"]) {
+        const released = terminalKey(terminal, { key, metaKey: true }, type);
+        expect(released.result).toBe(true); expect(released.event.defaultPrevented).toBe(false);
+      }
+      for (const extra of [{ ctrlKey: true }, { altKey: true }, { shiftKey: true }]) {
+        const modified = terminalKey(terminal, { key, metaKey: true, ...extra });
+        expect(modified.result).toBe(true); expect(modified.event.defaultPrevented).toBe(false);
+        expect(modified.stopPropagation).not.toHaveBeenCalled();
+      }
+    }
+    expect(mocks.write).toHaveBeenCalledTimes(6);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(mocks.send.mock.calls.some(([command]) => command.type === "terminal.input")).toBe(false);
+  });
+
+  it("keeps keyboard and onData input bound to each captured session and conversation", async () => {
+    mocks.list.mockImplementation(async (owner: string) => owner === "conv-a"
+      ? [pty(owner, "term-a"), pty(owner, "term-a-second")] : [pty(owner, "term-b")]);
+    useAppStore.setState({ conversations: ["conv-a", "conv-b"].map(id => ({ id, title: id, updatedAt: "" })) });
+    render(<TerminalPanel />);
+    const first = await terminalFor("term-a");
+    act(() => useAppStore.getState().setActiveTerminalSession("term-a-second"));
+    const second = await terminalFor("term-a-second");
+    await waitFor(() => expect(second.host!.hidden).toBe(false));
+    act(() => { first.input!("first input\r"); second.input!("second input\r"); });
+    terminalKey(first, { key: "Delete", metaKey: true });
+    terminalKey(second, { key: "ArrowRight", metaKey: true });
+    expect(mocks.write.mock.calls).toEqual([
+      ["term-a", "first input\r", "conv-a"], ["term-a-second", "second input\r", "conv-a"],
+      ["term-a", "\x0b", "conv-a"], ["term-a-second", "\x05", "conv-a"],
+    ]);
+    await switchOwner("conv-b");
+    const current = await terminalFor("term-b");
+    await waitFor(() => expect(current.host!.hidden).toBe(false));
+    expect(first.disposed).toBe(false); expect(first.host!.hidden).toBe(true);
+    act(() => useAppStore.setState({ draft: "B current draft", attachments: [] }));
+    const selectedState = useAppStore.getState();
+    act(() => { first.input!("old A input\r"); second.input!("old A second input\r"); });
+    terminalKey(first, { key: "ArrowLeft", metaKey: true });
+    terminalKey(second, { key: "Backspace", metaKey: true });
+    expect(mocks.write).toHaveBeenCalledTimes(4);
+    expect(useAppStore.getState()).toBe(selectedState);
+    act(() => current.input!("B input\r"));
+    terminalKey(current, { key: "ArrowUp", metaKey: true });
+    expect(mocks.write.mock.calls.slice(4)).toEqual([
+      ["term-b", "B input\r", "conv-b"], ["term-b", "\x01", "conv-b"],
+    ]);
+  });
+
+  it("leaves Mac copy and paste to the default terminal DOM path", async () => {
+    mocks.list.mockResolvedValue([pty()]);
+    render(<TerminalPanel />);
+    const terminal = await terminalFor("term-a");
+    terminal.selectionText = "selected output";
+    for (const key of ["c", "v"]) {
+      const delegated = terminalKey(terminal, { key, metaKey: true });
+      expect(delegated.result).toBe(true); expect(delegated.event.defaultPrevented).toBe(false);
+      expect(delegated.stopPropagation).not.toHaveBeenCalled();
+    }
+    expect(mocks.clipboardRead).not.toHaveBeenCalled(); expect(mocks.clipboardWrite).not.toHaveBeenCalled();
+    expect(terminal.paste).not.toHaveBeenCalled(); expect(terminal.clearSelection).not.toHaveBeenCalled();
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it.each(["win32", "linux"])("copies precise %s shortcuts without clearing selection or restoring terminal focus", async platform => {
+    mocks.platform = platform; mocks.list.mockResolvedValue([pty()]);
+    const copy = pending<void>(); mocks.clipboardWrite.mockReturnValueOnce(copy.promise);
+    render(<TerminalPanel />);
+    const terminal = await terminalFor("term-a");
+    await waitFor(() => expect(document.activeElement).toBe(terminal.host!.querySelector("pre")));
+    const selection = { start: { x: 1, y: 2 }, end: { x: 8, y: 2 } };
+    terminal.selection = selection; terminal.selectionText = "selected output";
+    const outside = document.createElement("button"); document.body.appendChild(outside); outside.focus();
+    const focusCalls = terminal.focusCalls;
+    try {
+      const handled = terminalKey(terminal, { key: "c", ctrlKey: true });
+      expect(handled.result).toBe(false); expect(handled.event.defaultPrevented).toBe(true);
+      expect(handled.stopPropagation).toHaveBeenCalledOnce();
+      expect(mocks.clipboardWrite).toHaveBeenCalledExactlyOnceWith("selected output");
+      await act(async () => copy.resolve());
+      expect(terminal.selection).toBe(selection); expect(terminal.selectionText).toBe("selected output");
+      expect(terminal.clearSelection).not.toHaveBeenCalled(); expect(terminal.focusCalls).toBe(focusCalls);
+      expect(document.activeElement).toBe(outside);
+      for (const init of [{ key: "C", ctrlKey: true, shiftKey: true }, { key: "Insert", ctrlKey: true }]) {
+        const copied = terminalKey(terminal, init);
+        expect(copied.result).toBe(false); expect(copied.event.defaultPrevented).toBe(true);
+        expect(copied.stopPropagation).toHaveBeenCalledOnce();
+      }
+      await waitFor(() => expect(mocks.clipboardWrite).toHaveBeenCalledTimes(3));
+      expect(mocks.clipboardWrite.mock.calls).toEqual([["selected output"], ["selected output"], ["selected output"]]);
+      for (const type of ["keyup", "keypress"]) {
+        const released = terminalKey(terminal, { key: "c", ctrlKey: true, shiftKey: true }, type);
+        expect(released.result).toBe(true); expect(released.event.defaultPrevented).toBe(false);
+      }
+      for (const init of [
+        { key: "c", ctrlKey: true, altKey: true }, { key: "c", ctrlKey: true, metaKey: true },
+        { key: "C", ctrlKey: true, shiftKey: true, altKey: true }, { key: "Insert", ctrlKey: true, shiftKey: true },
+      ]) {
+        const delegated = terminalKey(terminal, init);
+        expect(delegated.result).toBe(true); expect(delegated.event.defaultPrevented).toBe(false);
+        expect(delegated.stopPropagation).not.toHaveBeenCalled();
+      }
+      terminal.selectionText = ""; terminal.selection = undefined;
+      const interrupt = terminalKey(terminal, { key: "c", ctrlKey: true });
+      expect(interrupt.result).toBe(true); expect(interrupt.event.defaultPrevented).toBe(false);
+      expect(mocks.clipboardWrite).toHaveBeenCalledTimes(3);
+      expect(mocks.clipboardRead).not.toHaveBeenCalled(); expect(mocks.write).not.toHaveBeenCalled();
+    } finally { outside.remove(); }
+  });
+
+  it.each(["win32", "linux"])("passes complete clipboard payloads to xterm for the precise %s paste shortcuts", async platform => {
+    mocks.platform = platform; mocks.list.mockResolvedValue([pty()]);
+    const payload = "first\r\nsecond\nthird\rfourth"; mocks.clipboardRead.mockResolvedValue(payload);
+    render(<TerminalPanel />);
+    const terminal = await terminalFor("term-a");
+    const controlV = terminalKey(terminal, { key: "v", ctrlKey: true });
+    expect(controlV.result).toBe(platform !== "win32");
+    expect(controlV.event.defaultPrevented).toBe(platform === "win32");
+    const nativeControlCount = platform === "win32" ? 1 : 0;
+    await act(async () => {});
+    expect(mocks.clipboardRead).toHaveBeenCalledTimes(nativeControlCount);
+    expect(terminal.paste).toHaveBeenCalledTimes(nativeControlCount);
+    for (const init of [{ key: "V", ctrlKey: true, shiftKey: true }, { key: "Insert", shiftKey: true }]) {
+      const handled = terminalKey(terminal, init);
+      expect(handled.result).toBe(false); expect(handled.event.defaultPrevented).toBe(true);
+      expect(handled.stopPropagation).toHaveBeenCalledOnce();
+    }
+    await waitFor(() => expect(terminal.paste).toHaveBeenCalledTimes(nativeControlCount + 2));
+    expect(terminal.paste.mock.calls).toEqual(Array.from({ length: nativeControlCount + 2 }, () => [payload]));
+    for (const type of ["keyup", "keypress"]) {
+      const released = terminalKey(terminal, { key: "v", ctrlKey: true, shiftKey: true }, type);
+      expect(released.result).toBe(true); expect(released.event.defaultPrevented).toBe(false);
+    }
+    for (const init of [
+      { key: "v", ctrlKey: true, altKey: true }, { key: "v", ctrlKey: true, metaKey: true },
+      { key: "V", ctrlKey: true, shiftKey: true, altKey: true }, { key: "Insert", shiftKey: true, altKey: true },
+      { key: "Insert", shiftKey: true, metaKey: true }, { key: "Insert", ctrlKey: true, shiftKey: true },
+    ]) {
+      const delegated = terminalKey(terminal, init);
+      expect(delegated.result).toBe(true); expect(delegated.event.defaultPrevented).toBe(false);
+      expect(delegated.stopPropagation).not.toHaveBeenCalled();
+    }
+    expect(mocks.clipboardRead).toHaveBeenCalledTimes(nativeControlCount + 2);
+    expect(terminal.paste).toHaveBeenCalledTimes(nativeControlCount + 2);
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("pastes into the captured terminal when selection moves within the same conversation", async () => {
+    mocks.platform = "win32"; mocks.list.mockResolvedValue([pty(), pty("conv-a", "term-a-second")]);
+    const clipboard = pending<string>(); mocks.clipboardRead.mockReturnValueOnce(clipboard.promise);
+    render(<TerminalPanel />);
+    const first = await terminalFor("term-a");
+    terminalKey(first, { key: "v", ctrlKey: true });
+    act(() => useAppStore.getState().setActiveTerminalSession("term-a-second"));
+    const second = await terminalFor("term-a-second");
+    await waitFor(() => expect(second.host!.hidden).toBe(false));
+    await act(async () => clipboard.resolve("captured\r\nclipboard\n"));
+    expect(first.paste).toHaveBeenCalledExactlyOnceWith("captured\r\nclipboard\n");
+    expect(second.paste).not.toHaveBeenCalled(); expect(mocks.write).not.toHaveBeenCalled();
+    expect(useAppStore.getState().activeTerminalSessionId).toBe("term-a-second");
+  });
+
+  it("does not paste into either conversation when the clipboard resolves after an owner switch", async () => {
+    mocks.platform = "win32";
+    mocks.list.mockImplementation(async (owner: string) => [pty(owner, owner === "conv-a" ? "term-a" : "term-b")]);
+    useAppStore.setState({ conversations: ["conv-a", "conv-b"].map(id => ({ id, title: id, updatedAt: "" })) });
+    const clipboard = pending<string>(); mocks.clipboardRead.mockReturnValueOnce(clipboard.promise);
+    render(<TerminalPanel />);
+    const first = await terminalFor("term-a");
+    terminalKey(first, { key: "V", ctrlKey: true, shiftKey: true });
+    expect(mocks.clipboardRead).toHaveBeenCalledOnce();
+    await switchOwner("conv-b");
+    const second = await terminalFor("term-b");
+    await waitFor(() => expect(second.host!.hidden).toBe(false));
+    expect(first.disposed).toBe(false);
+    act(() => useAppStore.setState({ draft: "B clipboard draft", attachments: [] }));
+    const selectedState = useAppStore.getState();
+    await act(async () => clipboard.resolve("old A clipboard\r\n"));
+    expect(first.paste).not.toHaveBeenCalled(); expect(second.paste).not.toHaveBeenCalled();
+    expect(mocks.write).not.toHaveBeenCalled(); expect(useAppStore.getState()).toBe(selectedState);
+    expect(screen.queryByText(/粘贴终端文本失败/)).toBeNull();
+  });
+
+  it.each(["copy", "paste"])("keeps the real %s rejection visible without changing the selected session", async operation => {
+    mocks.platform = "win32"; mocks.list.mockResolvedValue([pty()]);
+    const rejection = new Error("Clipboard permission denied");
+    if (operation === "copy") mocks.clipboardWrite.mockRejectedValueOnce(rejection);
+    else mocks.clipboardRead.mockRejectedValueOnce(rejection);
+    useAppStore.setState({ draft: "clipboard failure draft", attachments: [] });
+    render(<TerminalPanel />);
+    const terminal = await terminalFor("term-a");
+    const selection = { start: { x: 1, y: 0 }, end: { x: 5, y: 0 } };
+    terminal.selection = selection; terminal.selectionText = "selected output";
+    const handled = terminalKey(terminal, { key: operation === "copy" ? "c" : "v", ctrlKey: true });
+    expect(handled.result).toBe(false); expect(handled.event.defaultPrevented).toBe(true);
+    const message = operation === "copy" ? /复制终端文本失败：.*Clipboard permission denied/ : /粘贴终端文本失败：.*Clipboard permission denied/;
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "conv-a", activeTerminalSessionId: "term-a", draft: "clipboard failure draft", attachments: [] });
+    expect(terminal.selection).toBe(selection); expect(terminal.selectionText).toBe("selected output");
+    expect(terminal.clearSelection).not.toHaveBeenCalled(); expect(terminal.paste).not.toHaveBeenCalled();
+    expect(mocks.write).not.toHaveBeenCalled();
   });
 
   it("clears only the focused visible terminal and retains the actual clear cursor", async () => {

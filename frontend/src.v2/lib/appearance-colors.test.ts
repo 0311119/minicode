@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
-import { appearanceColorTokens, colorInputDraft, completeColorInput, parseAppearanceColors } from "./appearance-colors";
+/* @vitest-environment jsdom */
+
+import { afterEach, describe, expect, it } from "vitest";
+import { appearanceColorTokens, applyAppearanceColors, colorInputDraft, completeColorInput, emptyAppearanceColors, parseAppearanceColors } from "./appearance-colors";
 import { defaultThemePreferences } from "./appearance-themes";
 
 describe("Codex chrome color contracts", () => {
@@ -35,6 +37,17 @@ describe("Codex chrome color contracts", () => {
     expect(Object.keys(tokens).some(key => /font|--fs-|--fw-|line-height|syntax/.test(key))).toBe(false);
   });
 
+  it.each([
+    { variant: "dark", contrast: 60, scrim: "rgba(208, 208, 208, 0.104)" },
+    { variant: "dark", contrast: 85, scrim: "rgba(208, 208, 208, 0.147)" },
+    { variant: "light", contrast: 45, scrim: "rgba(0, 0, 0, 0.098)" },
+    { variant: "light", contrast: 30, scrim: "rgba(0, 0, 0, 0.085)" },
+  ] as const)("derives the Source simple scrim for $variant contrast $contrast", ({ variant, contrast, scrim }) => {
+    const tokens = appearanceColorTokens({ accent: "#2468ac", surface: "#101010", ink: "#d0d0d0" }, variant,
+      { codeThemeId: "codex", ...defaultThemePreferences(variant), contrast });
+    expect(tokens["--app-color-simple-scrim"]).toBe(scrim);
+  });
+
   it("uses Source foreground alpha roles on the saved white light palette", () => {
     const tokens = appearanceColorTokens({ accent: "#0169cc", surface: "#ffffff", ink: "#0d0d0d" }, "light");
     expect(tokens["--surface-soft"]).toBe("rgba(13, 13, 13, 0.025)");
@@ -56,5 +69,29 @@ describe("Codex chrome color contracts", () => {
     expect(tokens["--surface-panel"]).toBe(panel);
     expect(tokens["--workbench-tool"]).toBe(control);
     expect(tokens["--text-secondary"]).toBe(secondary);
+  });
+});
+
+describe("applied custom chrome colors", () => {
+  afterEach(() => {
+    applyAppearanceColors("dark", emptyAppearanceColors());
+    document.documentElement.style.removeProperty("--app-color-accent-purple");
+  });
+
+  it("replaces and resets the derived scrim while retaining the separate purple token owner", () => {
+    const root = document.documentElement;
+    root.style.setProperty("--app-color-accent-purple", "#123456");
+    const colors = { accent: "#2468ac", surface: "#101010", ink: "#d0d0d0" };
+    const dark = { codeThemeId: "codex" as const, ...defaultThemePreferences("dark"),
+      semanticColors: { ...defaultThemePreferences("dark").semanticColors, skill: "#654321" } };
+    applyAppearanceColors("dark", { light: null, dark: colors }, { light: null, dark });
+    expect(root.style.getPropertyValue("--app-color-simple-scrim")).toBe("rgba(208, 208, 208, 0.104)");
+    expect(root.style.getPropertyValue("--app-color-accent-purple")).toBe("#123456");
+    applyAppearanceColors("light", { light: colors, dark: colors });
+    expect(root.style.getPropertyValue("--app-color-simple-scrim")).toBe("rgba(0, 0, 0, 0.098)");
+    expect(root.style.getPropertyValue("--app-color-accent-purple")).toBe("#123456");
+    applyAppearanceColors("light", emptyAppearanceColors());
+    expect(root.style.getPropertyValue("--app-color-simple-scrim")).toBe("");
+    expect(root.style.getPropertyValue("--app-color-accent-purple")).toBe("#123456");
   });
 });
