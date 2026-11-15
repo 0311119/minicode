@@ -585,7 +585,7 @@ export function recordOutcomeMeta(record: ActivityToolRecord): string {
 }
 
 export function hasOutputPreview(records?: NonNullable<ActivityCellState["toolCallRecords"]>): boolean {
-  return Boolean(records?.some((record) => getRecordOutputText(record)));
+  return Boolean(records?.some((record) => getRecordOutputPreview(record).trim()));
 }
 
 /** Return the bounded output belonging to exactly one tool record. */
@@ -613,13 +613,6 @@ export function getRecordOutputPreview(record: ActivityToolRecord): string {
   // must not silently discard its first lines or a useful failure context.
   recordOutputPreviewCache.set(record, output);
   return output;
-}
-
-export function getOutputPreview(records?: NonNullable<ActivityCellState["toolCallRecords"]>): string {
-  const outputs = (records ?? [])
-    .map(getRecordOutputPreview)
-    .filter(Boolean);
-  return outputs.join("\n\n");
 }
 
 export function isLongRunning(startedAt: number | undefined): boolean {

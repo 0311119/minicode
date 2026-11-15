@@ -12,7 +12,7 @@ import {
   readableTimelineTitle,
   describeRecordDetail,
   describeRecordDetails,
-  getOutputPreview,
+  hasOutputPreview,
   getRecordOutputPreview,
   getRecordOutputText,
   isHttpUrl,
@@ -84,8 +84,7 @@ export const ActivityCell = memo(function ActivityCell({
 }) {
   const { t } = useI18n();
   const developerMode = useAppStore((s) => s.viewMode === "verbose");
-  const activeWorkspace = useAppStore((s) => s.workingDirectory);
-  const workingDirectory = workspaceRoot ?? activeWorkspace;
+  const workingDirectory = useAppStore((s) => workspaceRoot ?? s.workingDirectory);
   const ownerConversationId = String(conversationId || "").trim();
   const records = useMemo(() => cell.toolCallRecords ?? [], [cell.toolCallRecords]);
   const hasRecords = records.length > 0;
@@ -155,10 +154,10 @@ export const ActivityCell = memo(function ActivityCell({
     : presentationStatus === "interrupted" ? t("已中断")
     : records.some((record) => record.status === "cancelled") ? t("已中断") : "";
   const recordDetails = useMemo(
-    () => hasRecords && cell.outputText === undefined
+    () => !isFileChange && !isInlineAction && hasRecords && cell.outputText === undefined
       ? describeRecordDetails(records.filter(record => record.name !== "update_plan" && !isUserQuestionRecord(record) && (!isBrowserRecord(record) || records.length > 1)), developerMode)
       : [],
-    [records, developerMode, hasRecords, cell.outputText],
+    [records, developerMode, hasRecords, cell.outputText, isFileChange, isInlineAction],
   );
   const imageArtifacts = useMemo(() => {
     const images = new Map<string, ArtifactPreview>(records.filter(isImageArtifactRecord).map((record) => [record.artifactId!, {
@@ -171,13 +170,13 @@ export const ActivityCell = memo(function ActivityCell({
     }
     return [...images.values()];
   }, [records, cell.artifacts]);
-  const outputPreview = cell.outputText ?? getOutputPreview(nonPlanRecords);
   const showOutputPreview = !isInlineAction
     && !isFileChange
     && !isFailed
     && !isPartial
     && !isRunning
-    && Boolean(outputPreview.trim());
+    && cell.outputText === undefined
+    && hasOutputPreview(nonPlanRecords);
   const inlineDisclosureRecords = useMemo(() => {
     if (!isInlineAction) return [];
     const showTargets = records.length > 1;

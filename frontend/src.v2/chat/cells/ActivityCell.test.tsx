@@ -90,6 +90,27 @@ describe("ActivityCell", () => {
     expect(screen.getByText("const result = 1;").tagName).toBe("PRE");
   });
 
+  it("keeps blank typed streams folded and discloses generic outputs in record order", () => {
+    const cell: ActivityCellState = { kind: "activity", id: "generic-output-boundary", activityKind: "genericTool", title: "custom_tool",
+      status: "done", collapsed: true, toolCallRecords: [{ id: "first", name: "custom_tool", args: {}, status: "success", startedAt: 1,
+        stdoutPreview: " \n\t", stderrPreview: "\r\n " }] };
+    const view = render(<ActivityCell cell={cell} />);
+    expect(screen.queryByRole("button", { name: "展开活动详情" })).toBeNull();
+    expect(view.container.querySelector(".activity-cell-main-button")?.hasAttribute("disabled")).toBe(true);
+    expect(view.container.querySelector(".activity-cell-expanded")).toBeNull();
+
+    view.rerender(<ActivityCell cell={{ ...cell, toolCallRecords: [
+      { ...cell.toolCallRecords![0], stdoutPreview: "first stdout", stderrPreview: "first stderr" },
+      { id: "second", name: "custom_tool", args: {}, status: "success", startedAt: 2, stdoutPreview: "second stdout", stderrPreview: "" },
+    ] }} />);
+    const disclosure = screen.getByRole("button", { name: "展开活动详情" });
+    expect(disclosure.getAttribute("aria-expanded")).toBe("false");
+    expect(view.container.querySelector(".activity-cell-output-pre")).toBeNull();
+    fireEvent.click(disclosure);
+    expect([...view.container.querySelectorAll(".activity-cell-output-pre")].map(node => node.textContent))
+      .toEqual(["first stdout\nfirst stderr", "second stdout"]);
+  });
+
   it("keeps skill identity in the short row and only discloses actual instructions on request", () => {
     render(<ActivityCell cell={{ kind: "activity", id: "skill-read", activityKind: "skill", title: "skill",
       status: "done", collapsed: true, startedAt: 1,
@@ -409,8 +430,9 @@ describe("ActivityCell", () => {
     expect(screen.getByText("fuzzy-match.ts").getAttribute("title")).toMatch(/frontend[\\/]src\.v2[\\/]lib[\\/]fuzzy-match\.ts/);
     expect(screen.getAllByText(/frontend[\\/]src\.v2[\\/]lib[\\/]fuzzy-match\.ts/)).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: /展开 .*fuzzy-match\.ts 的修改/ }));
-    expect(container.querySelector(".inline-diff-line-added .inline-diff-text")?.textContent).toBe("new value");
-    expect(screen.queryByText("其余上下文已折叠")).toBeNull();
+    const diff = container.querySelector(".inline-diff-render-scope")!.shadowRoot!;
+    expect(diff.querySelector(".inline-diff-line-added .inline-diff-text")?.textContent).toBe("new value");
+    expect(diff.textContent).not.toContain("其余上下文已折叠");
   });
 
   it("keeps consecutive edits to the same file as ordered mutation cards", () => {
@@ -457,14 +479,14 @@ describe("ActivityCell", () => {
     const cards = container.querySelectorAll(".activity-cell-change-card");
     expect(cards).toHaveLength(2);
     fireEvent.click(screen.getAllByRole("button", { name: /展开 .*fuzzy-match\.ts 的修改/ })[0]);
-    expect(cards[1]?.textContent).not.toContain("new two");
+    expect(cards[1].querySelector(".inline-diff-render-scope")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /展开 .*fuzzy-match\.ts 的修改/ }));
     expect(cards[0]?.textContent).toContain("+1");
     expect(cards[0]?.textContent).toContain("-1");
-    expect(cards[0]?.textContent).toContain("new one");
+    expect(cards[0].querySelector(".inline-diff-render-scope")!.shadowRoot!.textContent).toContain("new one");
     expect(cards[1]?.textContent).toContain("+6");
     expect(cards[1]?.textContent).toContain("-3");
-    expect(cards[1]?.textContent).toContain("new two");
+    expect(cards[1].querySelector(".inline-diff-render-scope")!.shadowRoot!.textContent).toContain("new two");
   });
 
   it("uses the same disclosure surface for ordered search records", () => {
