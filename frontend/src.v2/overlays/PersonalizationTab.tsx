@@ -138,13 +138,16 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
   const enabled = payload?.feature_enabled === true && payload.memories.generate_memories && payload.memories.use_memories;
   const busy = memory.loading || memory.pending || memory.resetting;
   return <div className="personalization-tab">
-    <Section title={tr("MiniCode 记忆")} description={tr("配置 MiniCode 在 {v0} 上管理记忆的方式。", { v0: selectedHost.displayName })}>
-      <div className="personalization-memory-heading-actions">
+    <section className="settings-section personalization-memory-section">
+      <header className="settings-section-heading-row personalization-memory-heading">
+        <div className="personalization-memory-heading-copy">
+          <div className="settings-section-title">{tr("MiniCode 记忆")}</div>
+          <p className="settings-section-description">{tr("配置 MiniCode 在 {v0} 上管理记忆的方式。", { v0: selectedHost.displayName })}{" "}<a className="personalization-memory-learn-more" href="https://developers.openai.com/codex/memories" target="_blank" rel="noreferrer">{tr("了解更多")}</a></p>
+        </div>
         <button ref={hostButton} type="button" className="settings-action-button personalization-host-selector" aria-label={tr("选择记忆主机")} aria-haspopup="menu" aria-expanded={hostMenu} onClick={() => { void loadHosts(); setHostMenu(value => !value); }}>
           {selectedHost.kind === "local" ? <Monitor size={15} /> : <Server size={15} />}{selectedHost.kind === "local" ? tr("本地主机") : selectedHost.displayName}<ChevronDown size={14} />
         </button>
-        <a href="https://developers.openai.com/codex/memories" target="_blank" rel="noreferrer">{tr("了解更多")}</a>
-      </div>
+      </header>
       {active && hostMenu && <ContextMenu anchor={hostButton.current!} position={{ x: 0, y: 0 }} onClose={() => setHostMenu(false)} items={hosts.map(host => ({ label: host.kind === "local" ? tr("本地主机") : host.displayName, checked: host.id === hostId, checkType: "radio", onClick: () => setSelectedHost(host) }))} />}
       {hostError && <p role="alert" className="personalization-inline-error">{hostError}</p>}
       {!payload && memory.loading && <div className="personalization-loading" role="status"><LoaderCircle className="settings-spin" aria-hidden="true" />{tr("正在读取记忆设置…")}</div>}
@@ -157,7 +160,7 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
           <button type="button" className="settings-toggle" role="switch" aria-label={tr("允许从使用工具的聊天中生成记忆")} aria-checked={!payload.memories.disable_on_external_context} data-active={!payload.memories.disable_on_external_context} disabled={busy || !payload.feature_enabled || payload.locked_fields.includes("disable_on_external_context")} onClick={() => void updateMemory({ disable_on_external_context: !payload.memories.disable_on_external_context })}><span /></button></div>
         <div className="personalization-memory-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("删除 MiniCode 记忆")}</div><div className="settings-row-description">{tr("删除 {v0} 上的全部 MiniCode 记忆", { v0: selectedHost.displayName })}</div></div><button type="button" className="settings-action-button" data-danger="true" disabled={busy} onClick={() => void resetMemory()}>{memory.resetting && <LoaderCircle className="settings-spin" aria-hidden="true" />}{tr("删除")}</button></div>
       </div>}
-    </Section>
+    </section>
     <Section title={tr("自定义指令")}><button type="button" className="personalization-instructions-entry" aria-label={tr("编辑所选主机指令")} onClick={() => { setEditingInstructions(true); patchInstructions(hostId, { saveError: "" }); void loadInstructions(hostId); }}><span className="settings-row-copy"><span className="settings-row-title">{tr("MiniCode 指令")}</span><span className="settings-row-description">{tr("编辑所选电脑上的自定义指令，项目指令也可能适用。")}</span></span><ChevronRight aria-hidden="true" /></button></Section>
   </div>;
 };
