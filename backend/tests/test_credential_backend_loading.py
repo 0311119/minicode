@@ -84,7 +84,7 @@ async def test_sdk_backend_initialization_runs_in_the_credential_worker(monkeypa
         return backend, (RuntimeError,), LookupError
 
     monkeypatch.setattr(oauth, "load_credential_backend", load)
-    storage = oauth.SDKTokenStorage("fixture", "server", tmp_path / "tokens.json")
+    storage = oauth.TokenStore(tmp_path / "tokens.json").sdk_storage("server")
     assert await storage._get("tokens") == "stored-token"
     assert workers and all(worker != caller for worker in workers)
 
@@ -103,7 +103,8 @@ async def test_sdk_cancellation_drains_backend_initialization_and_write(monkeypa
         return backend, (RuntimeError,), LookupError
 
     monkeypatch.setattr(oauth, "load_credential_backend", load)
-    storage = oauth.SDKTokenStorage("fixture", "server", tmp_path / "tokens.json")
+    tokens = oauth.TokenStore(tmp_path / "tokens.json")
+    storage = tokens.sdk_storage("server")
     write = asyncio.create_task(storage._set("tokens", "new-token"))
     try:
         assert await asyncio.to_thread(entered.wait, 5)
@@ -114,4 +115,4 @@ async def test_sdk_cancellation_drains_backend_initialization_and_write(monkeypa
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await write
-    assert writes == [("fixture", "server:tokens", "new-token")]
+    assert writes == [(tokens._service, "server:tokens", "new-token")]

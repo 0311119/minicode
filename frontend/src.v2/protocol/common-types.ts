@@ -25,6 +25,7 @@ import type {
 export type CommonServerEventType =
   // MCP
   | "mcp_status"
+  | "mcp.oauth.login.completed"
   | "mcp.lifecycle"
   | "mcp.progress"
   // Scheduler
@@ -230,6 +231,15 @@ export interface McpInventoryPayload {
 // ──────────────────────────────────────────────────────────────────
 // Server event payload types
 // ──────────────────────────────────────────────────────────────────
+
+export interface McpOAuthLoginCompletedEvent {
+  type: "mcp.oauth.login.completed";
+  workspace_root: string;
+  name: string;
+  login_id: string;
+  success: boolean;
+  error: string | null;
+}
 
 export interface McpStatusEvent {
   type: "mcp_status";

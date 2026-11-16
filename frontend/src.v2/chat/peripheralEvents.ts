@@ -280,6 +280,9 @@ export const handlePeripheralEvent = (e: ServerEvent): boolean => {
       }
       return true;
     }
+    case "mcp.oauth.login.completed":
+      // The MCP settings subscriber reconciles its actual login URL by login_id.
+      return true;
     case "mcp_status": {
       if (!mcpProjectionMatches(e, s.conversationId, s.workingDirectory)) return true;
       const ev = e as unknown as {

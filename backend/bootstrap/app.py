@@ -50,6 +50,7 @@ class AppBootstrap:
         create_session_llm: Callable[..., Any],
         ws_manager: Any,
         on_mcp_status_change: Callable[[str, Any], Awaitable[None]],
+        on_mcp_oauth_login_completed: Callable[[Any, dict[str, Any]], Awaitable[None]] | None = None,
         status_cache_ttl_seconds: float = 5.0,
     ) -> None:
         self._build_tool_registry = build_tool_registry
@@ -57,6 +58,7 @@ class AppBootstrap:
         self._create_session_llm = create_session_llm
         self.ws_manager = ws_manager
         self._on_mcp_status_change = on_mcp_status_change
+        self._on_mcp_oauth_login_completed = on_mcp_oauth_login_completed
         callback_parameters = signature(on_mcp_status_change).parameters.values()
         self._mcp_status_accepts_owner = any(
             parameter.kind == Parameter.VAR_POSITIONAL for parameter in callback_parameters
@@ -498,9 +500,14 @@ class AppBootstrap:
         async def on_status_change(server_name: str, status: Any) -> None:
             await self._handle_scoped_mcp_status_change(manager, server_name, status)
 
+        async def on_oauth_login_completed(payload: dict[str, Any]) -> None:
+            if self._on_mcp_oauth_login_completed is not None:
+                await self._on_mcp_oauth_login_completed(manager, payload)
+
         config = load_config(cwd=workspace_root, resolve_credentials=False)
         manager = MCPServerManager(
             on_status_change=on_status_change,
+            on_oauth_login_completed=on_oauth_login_completed,
             elicitation_handler=self._handle_mcp_elicitation,
             workspace_root=workspace_root,
             optional_startup_grace_ms=config.mcp_optional_startup_grace_ms, feature_flags=config.feature_flags,

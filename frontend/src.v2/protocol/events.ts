@@ -256,6 +256,7 @@ export type {
   McpInventoryCancelCommand,
   McpInventoryPayload,
   McpStatusEvent,
+  McpOAuthLoginCompletedEvent,
   McpLifecycleEvent,
   McpProgressEvent,
   SchedulerListEvent,
@@ -415,6 +416,7 @@ export interface UntypedServerEvent {
     | "artifact.preview"
     | "inspector.update"
     | "mcp_status"
+    | "mcp.oauth.login.completed"
     | "mcp.lifecycle"
     | "mcp.progress"
     | "env.list"
@@ -727,6 +729,7 @@ import type {
 
 import type {
   McpStatusEvent,
+  McpOAuthLoginCompletedEvent,
   McpLifecycleEvent,
   McpProgressEvent,
   SchedulerListEvent,
@@ -809,6 +812,7 @@ type ServerEventPayload =
   | ArtifactPreviewEvent
   | InspectorUpdateEvent
   | McpStatusEvent
+  | McpOAuthLoginCompletedEvent
   | McpLifecycleEvent
   | McpProgressEvent
   | EnvListEvent
@@ -1231,6 +1235,7 @@ export const SERVER_EVENT_TYPES: ReadonlySet<ServerEventType> = new Set<ServerEv
   "permission.rules.updated",
   // Common / infrastructure
   "mcp_status",
+  "mcp.oauth.login.completed",
   "mcp.lifecycle",
   "mcp.progress",
   "scheduler.heartbeat.renderer_state.request",

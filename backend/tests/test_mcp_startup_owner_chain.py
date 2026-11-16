@@ -47,6 +47,7 @@ class GatePeer:
     def __init__(self, *, fail=None, cacheable=True, tools=None, ready=False):
         self.entered, self.release, self.listed = asyncio.Event(), asyncio.Event(), asyncio.Event()
         self.list_release = None
+        self.oauth_flow = None
         if ready:
             self.release.set()
         self.connected = False
@@ -60,10 +61,14 @@ class GatePeer:
     async def connect(self):
         self.starts += 1
         self.entered.set()
+        if self.oauth_flow is not None:
+            self.oauth_flow.authorization_url.set_result("https://authorization.invalid/controlled-sdk-url")
         await self.release.wait()
         if self.fail is not None:
             raise self.fail
         self.connected = True
+        if self.oauth_flow is not None:
+            self.oauth_flow.authenticated.set_result(None)
 
     async def list_tools(self, *, publish=True):
         self.lists += 1
@@ -113,6 +118,7 @@ async def owners(tmp_path, monkeypatch):
     def create(manager, config, **kwargs):
         peer = plans[config.name].popleft()
         constructed.append((config.name, peer, kwargs))
+        peer.oauth_flow = kwargs.get("oauth_login")
         return peer
 
     monkeypatch.setattr(MCPServerManager, "_create_client", create)
@@ -345,10 +351,12 @@ async def test_explicit_restart_or_oauth_replaces_failed_attempt_owner(tmp_path,
         if operation == "restart":
             await manager.restart_server(config.name)
         else:
-            await manager.oauth_login(config.name)
+            login = await manager.oauth_login(config.name)
+            await login._runtime
+            assert (await login.wait())["success"] is True
         assert original.closed and manager.get_client(config.name) is replacement
         assert len(host.constructed) == 2 and replacement.starts == 1
-        assert host.constructed[-1][2]["interactive_oauth"] is (operation == "oauth")
+        assert (host.constructed[-1][2]["oauth_login"] is not None) is (operation == "oauth")
 
 
 @pytest.mark.asyncio

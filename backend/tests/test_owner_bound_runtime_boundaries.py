@@ -275,20 +275,19 @@ async def test_restart_reports_the_servers_settled_state(tmp_path, settled, leve
 
 
 @pytest.mark.asyncio
-async def test_login_that_settles_in_error_is_reported_as_a_failure(tmp_path, monkeypatch):
+async def test_login_start_failure_is_reported_before_any_authorization_url(tmp_path, monkeypatch):
     manager, session = _mcp_session(tmp_path)
     monkeypatch.setattr(mcp_handlers, "_command_mcp_manager", lambda _session, _data: manager)
 
     async def login(_manager, name):
-        return [{"name": name, "status": "error", "error": "MCPAuthenticationError: authorization did not complete",
-                 "project_workspace": str(tmp_path)}]
+        raise mcp_handlers.MCPServiceError("MCPAuthenticationError: authorization did not start")
 
     monkeypatch.setattr(mcp_handlers, "login_mcp_server", login)
     await mcp_handlers.handle_mcp_oauth_login(session, {"type": "mcp.oauth.login", "name": "shared"})
     result = session.send_event.await_args.args[0]
     assert result.data["level"] == "error"
-    assert result.data["message"] == "MCP login failed: MCPAuthenticationError: authorization did not complete"
-    assert result.data["data"]["connection_status"] == "error"
+    assert "MCPAuthenticationError: authorization did not start" in result.data["message"]
+    assert "authorization_url" not in result.data.get("data", {})
 
 
 # ---------------------------------------------------------------- H-C01

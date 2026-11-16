@@ -21,10 +21,10 @@ vi.hoisted(() => {
 
 const awaitCommandResult = vi.hoisted(() => vi.fn());
 const pushToastMock = vi.hoisted(() => vi.fn());
-const nativeSandbox = vi.hoisted(() => ({ desktop: vi.fn(), clearData: vi.fn() }));
+const nativeSandbox = vi.hoisted(() => ({ desktop: vi.fn(), clearData: vi.fn(), openExternal: vi.fn(), listeners: new Set<(data: unknown) => void>() }));
 
 vi.mock("../desktop/runtime", async original => ({
-  ...await original<typeof import("../desktop/runtime")>(), desktop: nativeSandbox.desktop,
+  ...await original<typeof import("../desktop/runtime")>(), desktop: nativeSandbox.desktop, openExternal: nativeSandbox.openExternal,
 }));
 
 vi.mock("../protocol/ws-outbox", () => ({
@@ -34,12 +34,30 @@ vi.mock("../protocol/ws-outbox", () => ({
   LONG_COMMAND_RESULT_TIMEOUT_MS: 300_000,
 }));
 
+vi.mock("../hooks/useWebSocket", () => ({ subscribeWebSocketEvents: (listener: (data: unknown) => void) => {
+  nativeSandbox.listeners.add(listener);
+  return () => { nativeSandbox.listeners.delete(listener); };
+} }));
+
+const oauthReceipt = (loginId: string, authorizationUrl = `http://127.0.0.1:38731/authorize?login=${loginId}`) => ({
+  type: "command.result", command: "mcp.oauth.login", level: "info", message: "",
+  data: { authorization_url: authorizationUrl, login_id: loginId, workspace_root: "C:/mcp-test-workspace" },
+});
+const deliverCompletion = (overrides: Record<string, unknown> = {}) => {
+  const event = normalizeInboundServerEvent({ type: "mcp.oauth.login.completed", workspace_root: "C:/mcp-test-workspace",
+    name: "needs-login", login_id: "login-current", success: true, error: null, ...overrides });
+  expect(event).toBeTruthy();
+  expect(handlePeripheralEvent(event!)).toBe(true);
+  for (const listener of nativeSandbox.listeners) listener(event);
+};
+
 vi.mock("./ToastContainer", () => ({ pushToast: pushToastMock }));
 
 describe("ConnectorsTab MCP lifecycle states", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     nativeSandbox.desktop.mockReturnValue(undefined);
+    nativeSandbox.openExternal.mockReset().mockResolvedValue(true);
     awaitCommandResult.mockResolvedValue({ type: "command.result", command: "mcp.add", level: "info", message: "", data: {} });
     useAppStore.setState({
       conversationId: "mcp-test-owner",
@@ -140,7 +158,7 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     expect(screen.queryByRole("button", { name: "清除所有应用数据" })).toBeNull();
   });
 
-  it("starts OAuth only from the explicit login action and waits for completion", async () => {
+  it("starts OAuth only from the explicit login action and waits for its URL request receipt", async () => {
     let finish!: (value: unknown) => void;
     awaitCommandResult.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     render(<ConnectorsTab />);
@@ -204,6 +222,116 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     expect(screen.getByRole("textbox", { name: "服务名称" })).toHaveProperty("value", "unfinished");
     expect(onEditorChange.mock.calls.map(([open]) => open)).toEqual([false, true, false, true]);
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+  });
+
+  it("opens the actual authorization URL immediately and reopens it while awaiting completion", async () => {
+    let finish!: (value: unknown) => void;
+    let finishOpen!: (opened: boolean) => void;
+    nativeSandbox.openExternal.mockReturnValueOnce(new Promise(resolve => { finishOpen = resolve; }));
+    awaitCommandResult.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    render(<ConnectorsTab />);
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    expect(screen.getByText("正在开始…")).toBeTruthy();
+    const receipt = oauthReceipt("login-current");
+    await act(async () => finish(receipt));
+    await waitFor(() => expect(nativeSandbox.openExternal).toHaveBeenCalledWith(receipt.data.authorization_url));
+    expect(screen.queryByText("正在开始…")).toBeNull();
+    expect(screen.getByRole("button", { name: "登录 needs-login" })).toHaveProperty("disabled", false);
+    expect(pushToastMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    await waitFor(() => expect(nativeSandbox.openExternal).toHaveBeenCalledTimes(2));
+    expect(awaitCommandResult).toHaveBeenCalledTimes(1);
+    await act(async () => finishOpen(true));
+    act(() => deliverCompletion());
+    act(() => useAppStore.setState({ mcpServers: [{ name: "needs-login", status: "connected", authStatus: "oauth" }] }));
+    expect(screen.queryByRole("button", { name: "登录 needs-login" })).toBeNull();
+    expect(pushToastMock).not.toHaveBeenCalled();
+  });
+
+  it("clears only the completed login URL after a real authorization failure and starts a new request", async () => {
+    awaitCommandResult.mockResolvedValueOnce(oauthReceipt("login-current"));
+    render(<ConnectorsTab />);
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    await waitFor(() => expect(nativeSandbox.openExternal).toHaveBeenCalledTimes(1));
+    act(() => deliverCompletion({ success: false, error: "Local MCP fixture denied authorization" }));
+    const projection = normalizeInboundServerEvent({ type: "mcp_status", conversation_id: "mcp-test-owner", workspace_root: "C:/mcp-test-workspace",
+      servers: [{ name: "needs-login", status: "error", auth_status: "not_logged_in", error: "Local MCP fixture denied authorization" }] });
+    act(() => { handlePeripheralEvent(projection!); });
+    expect(useAppStore.getState().mcpServers[0].lastError).toBe("Local MCP fixture denied authorization");
+    const retry = oauthReceipt("login-retry");
+    awaitCommandResult.mockResolvedValueOnce(retry);
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    await waitFor(() => expect(awaitCommandResult).toHaveBeenCalledTimes(2));
+    expect(nativeSandbox.openExternal).toHaveBeenLastCalledWith(retry.data.authorization_url);
+  });
+
+  it("ignores another workspace or earlier login completion when reopening the current URL", async () => {
+    const receipt = oauthReceipt("login-current");
+    awaitCommandResult.mockResolvedValueOnce(receipt);
+    render(<ConnectorsTab />);
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    await waitFor(() => expect(nativeSandbox.openExternal).toHaveBeenCalledTimes(1));
+    act(() => {
+      deliverCompletion({ workspace_root: "C:/another-workspace" });
+      deliverCompletion({ login_id: "login-earlier", success: false, error: "earlier attempt cancelled" });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    await waitFor(() => expect(nativeSandbox.openExternal).toHaveBeenCalledTimes(2));
+    expect(nativeSandbox.openExternal).toHaveBeenLastCalledWith(receipt.data.authorization_url);
+    expect(awaitCommandResult).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not resurrect a completed URL when the startup receipt arrives after completion notifications", async () => {
+    let finish!: (value: unknown) => void;
+    awaitCommandResult.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    render(<ConnectorsTab />);
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    act(() => {
+      deliverCompletion({ success: false, error: "Local MCP fixture denied authorization" });
+      deliverCompletion({ login_id: "login-earlier", success: false, error: "earlier attempt cancelled" });
+    });
+    await act(async () => finish(oauthReceipt("login-current")));
+    expect(screen.queryByText("正在开始…")).toBeNull();
+    expect(nativeSandbox.openExternal).not.toHaveBeenCalled();
+    const retry = oauthReceipt("login-new");
+    awaitCommandResult.mockResolvedValueOnce(retry);
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    await waitFor(() => expect(awaitCommandResult).toHaveBeenCalledTimes(2));
+    expect(nativeSandbox.openExternal).toHaveBeenCalledWith(retry.data.authorization_url);
+  });
+
+  it("reports the real browser-open failure without marking OAuth complete or retaining a failed URL", async () => {
+    nativeSandbox.openExternal.mockResolvedValueOnce(false);
+    awaitCommandResult.mockResolvedValueOnce(oauthReceipt("login-current"));
+    render(<ConnectorsTab />);
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    await waitFor(() => expect(pushToastMock.mock.calls.some(([message]) => String(message).includes("Unable to open the MCP authorization URL"))).toBe(true));
+    expect(useAppStore.getState().mcpServers.find(server => server.name === "needs-login")?.authStatus).toBe("not_logged_in");
+    expect(screen.getByRole("button", { name: "登录 needs-login" })).toHaveProperty("disabled", false);
+    awaitCommandResult.mockResolvedValueOnce(oauthReceipt("login-new"));
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    await waitFor(() => expect(awaitCommandResult).toHaveBeenCalledTimes(2));
+  });
+
+  it("keeps the new login URL when an earlier browser bridge later reports failure", async () => {
+    let finishOpen!: (opened: boolean) => void;
+    nativeSandbox.openExternal.mockReturnValueOnce(new Promise(resolve => { finishOpen = resolve; }));
+    awaitCommandResult.mockResolvedValueOnce(oauthReceipt("login-current"));
+    render(<ConnectorsTab />);
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    await waitFor(() => expect(nativeSandbox.openExternal).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "登录 needs-login" })).toHaveProperty("disabled", false);
+    act(() => deliverCompletion({ success: false, error: "Local MCP fixture denied authorization" }));
+    const retry = oauthReceipt("login-new");
+    awaitCommandResult.mockResolvedValueOnce(retry);
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    await waitFor(() => expect(nativeSandbox.openExternal).toHaveBeenCalledTimes(2));
+    await act(async () => finishOpen(false));
+    expect(pushToastMock.mock.calls.some(([message]) => String(message).includes("Unable to open the MCP authorization URL"))).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
+    await waitFor(() => expect(nativeSandbox.openExternal).toHaveBeenCalledTimes(3));
+    expect(nativeSandbox.openExternal).toHaveBeenLastCalledWith(retry.data.authorization_url);
+    expect(awaitCommandResult).toHaveBeenCalledTimes(2);
   });
 
   it("keeps the editor open until the save receipt", async () => {

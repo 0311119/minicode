@@ -25,6 +25,7 @@ from backend.mcp.manager import (
     validate_mcp_server_config,
 )
 from backend.mcp.oauth import MCPAuthenticationRequired
+from backend.mcp.manager import MCPOAuthLoginHandle
 from backend.mcp.project_settings import (
     PROJECT_MCP_APPROVED,
     approve_project_mcp_server,
@@ -463,12 +464,11 @@ async def restart_mcp_server(manager: Any | None, name: str) -> list[dict[str, A
     return get_mcp_status(manager)
 
 
-async def login_mcp_server(manager: Any | None, name: str) -> list[dict[str, Any]]:
+async def login_mcp_server(manager: Any | None, name: str) -> MCPOAuthLoginHandle:
     manager = require_mcp_manager(manager)
     server_name = _required_name(name, "Server name is required")
     _require_connectable_server(manager, server_name)
-    await manager.oauth_login(server_name)
-    return get_mcp_status(manager)
+    return await manager.oauth_login(server_name)
 
 
 async def logout_mcp_server(manager: Any | None, name: str) -> list[dict[str, Any]]:

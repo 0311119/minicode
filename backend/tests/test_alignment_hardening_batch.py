@@ -118,7 +118,6 @@ def test_mcp_pagination_has_codex_catalog_and_cursor_limits() -> None:
 def test_oauth_callback_is_bound_to_server_specific_route() -> None:
     async def scenario() -> None:
         callback = await create_loopback_callback(
-            interactive=False,
             server_url="https://mcp.example.test/mcp",
         )
         try:

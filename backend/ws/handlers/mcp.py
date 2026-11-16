@@ -791,7 +791,7 @@ async def _run_mcp_server_command(
         except asyncio.CancelledError:
             if not configuration_command:
                 raise
-            runtime_errors.append({"phase": "status_delivery", "message": "Configuration was saved; status projection was cancelled"})
+            runtime_errors.append({"phase": "status_delivery", "message": "Configuration was saved; status projection was cancelled" if configuration_changed else "Status projection was cancelled"})
         except Exception as exc:
             runtime_errors.append({"phase": "status_delivery", "message": str(exc)})
     name = str(data.get("name") or data.get("original_name") or "").strip()
@@ -1147,30 +1147,16 @@ async def handle_scheduler_toggle(session: "WebSocketSession", data: dict[str, A
 async def handle_mcp_oauth_login(session: "WebSocketSession", data: dict[str, Any]) -> bool:
     try:
         manager = _command_mcp_manager(session, data)
-        servers = await login_mcp_server(manager, data.get("name", ""))
-        refreshed = session.refresh_tool_registry_if_mcp_changed(allow_when_busy=False)
-    except (MCPServiceError, KeyError) as exc:
+        login = await login_mcp_server(manager, data.get("name", ""))
+    except Exception as exc:
         await emit_command_error(session, "mcp.oauth.login", exc)
         return True
-    await send_mcp_projection(session, manager,
-        {"type": "mcp_status", "servers": servers},
-    )
-    name = str(data.get("name", "")).strip()
-    status = _server_status_entry(servers, name)
-    failed = status is not None and str(status.get("status") or "") == "error"
-    await session.send_event(
-        AgentEvent.command_result(
-            "mcp.oauth.login",
-            f"MCP login failed: {status.get('error') or 'the server did not connect'}" if failed else "",
-            level="error" if failed else "info",
-            data=_mcp_command_result_data(
-                session,
-                refreshed,
-                name=name,
-                status=status,
-            ),
-        )
-    )
+    await session.send_event(AgentEvent.command_result("mcp.oauth.login", "", data={
+        "name": str(data.get("name", "")).strip(),
+        "authorization_url": login.authorization_url,
+        "login_id": login.login_id,
+        "workspace_root": str(manager.workspace_root or ""),
+    }))
     return True
 
 

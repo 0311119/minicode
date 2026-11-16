@@ -129,6 +129,7 @@ ServerEventType = Literal[
     "session.state_changed",    # idle/working state signal
     # MCP
     "mcp_status",
+    "mcp.oauth.login.completed",
     "mcp.lifecycle",
     "mcp.progress",
     "llm.provider.oauth.auth",

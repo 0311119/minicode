@@ -92,6 +92,7 @@ def test_runtime_mcp_summary_reads_the_session_manager_only(monkeypatch):
 async def test_broadcast_rechecks_manager_after_status_delivery_switches_workspace(tmp_path, monkeypatch):
     from backend.main import _broadcast_mcp_status_change
 
+    monkeypatch.setattr("backend.services.mcp_service._read_current_config_data", lambda: {"servers": {}})
     manager_a = SimpleNamespace(
         workspace_root=tmp_path / "A",
         get_all_status=lambda: [{"name": "shared", "status": "connected"}],

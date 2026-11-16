@@ -395,7 +395,8 @@ async def _noop_hook(**_kwargs):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("record_edit", [False, True])
-async def test_unchanged_update_route_reports_no_mutation_without_reloading_any_owner(tmp_path, monkeypatch, record_edit):
+@pytest.mark.parametrize("cancel_status_delivery", [False, True])
+async def test_unchanged_update_route_reports_no_mutation_without_reloading_any_owner(tmp_path, monkeypatch, record_edit, cancel_status_delivery):
     entry = {"transport": "stdio", "command": "python", "args": [""], "cwd": "  ", "auto_start": False}
     path = _actual_config(tmp_path, monkeypatch, {"servers": {"docs": entry}})
     before, modified_at = path.read_bytes(), path.stat().st_mtime_ns
@@ -426,6 +427,12 @@ async def test_unchanged_update_route_reports_no_mutation_without_reloading_any_
 
     manager = Manager()
     session = _CommandSession(manager)
+    if cancel_status_delivery:
+        original_send_payload = session.send_payload
+        async def send_then_cancel(payload, **kwargs):
+            await original_send_payload(payload, **kwargs)
+            raise asyncio.CancelledError
+        monkeypatch.setattr(session, "send_payload", send_then_cancel)
     monkeypatch.setattr(handlers, "update_mcp_server", update)
     monkeypatch.setattr(handlers, "_reload_other_mcp_managers", reload_other)
     monkeypatch.setattr(session, "refresh_tool_registry_if_mcp_changed", refresh_registry)
@@ -442,9 +449,13 @@ async def test_unchanged_update_route_reports_no_mutation_without_reloading_any_
     assert path.read_bytes() == before and path.stat().st_mtime_ns == modified_at
     assert list(tmp_path.glob("*.bak")) == []
     receipt = session.events[-1]
-    assert receipt["command"] == "mcp.update" and receipt["level"] == "info"
+    assert receipt["command"] == "mcp.update"
+    assert receipt["level"] == ("error" if cancel_status_delivery else "info")
     assert receipt["data"]["configuration_saved"] is False
-    assert receipt["data"]["runtime_applied"] is True
+    assert receipt["data"]["runtime_applied"] is (not cancel_status_delivery)
+    if cancel_status_delivery:
+        assert "saved" not in receipt["message"].lower()
+        assert receipt["data"]["runtime_errors"] == [{"phase": "status_delivery", "message": "Status projection was cancelled"}]
     projection = session.payloads[-1]
     assert projection["type"] == "mcp_status" and projection["conversation_id"] == "owner"
     assert projection["workspace_root"] == str(tmp_path)

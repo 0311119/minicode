@@ -379,7 +379,7 @@ def test_disconnect_stop_waits_for_real_oauth_peer_and_keeps_old_owner(tmp_path,
     from backend.mcp.oauth import create_loopback_callback
 
     async def run():
-        callback = await create_loopback_callback(interactive=False, server_url="http://127.0.0.1:12345/mcp")
+        callback = await create_loopback_callback(server_url="http://127.0.0.1:12345/mcp")
         if listener_only_wait:
             async def listener_closed():
                 # Python 3.11's listener close does not await accepted peers.
@@ -478,7 +478,7 @@ def test_oauth_close_owns_real_peer_queued_before_connection_made(monkeypatch):
     from backend.mcp.oauth import create_loopback_callback
 
     async def run():
-        callback = await create_loopback_callback(interactive=False)
+        callback = await create_loopback_callback()
         port = callback.server.sockets[0].getsockname()[1]
         connection_made = asyncio.StreamReaderProtocol.connection_made
         closing = None

@@ -2119,6 +2119,13 @@ const hasValidSemanticPayload = (
       && typeof value.focus === "string";
   }
   if (type === "control_request") valid = hasValidControlRequest(value);
+  if (type === "mcp.oauth.login.completed") {
+    valid = isNonEmptyString(value.name)
+      && isNonEmptyString(value.login_id)
+      && typeof value.workspace_root === "string"
+      && typeof value.success === "boolean"
+      && (value.error === null || typeof value.error === "string");
+  }
   if (type === "llm.provider.oauth.auth") {
     valid = isNonEmptyString(value.provider)
       && isSafeHttpUrl(value.url)

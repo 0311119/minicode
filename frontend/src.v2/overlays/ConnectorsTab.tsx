@@ -19,6 +19,8 @@ import { desktop, openExternal } from "../desktop/runtime";
 import { reportCommandFailure } from "./commandFeedback";
 import { normalizeWorkspaceRoot } from "../lib/workspace-path";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
+import { subscribeWebSocketEvents } from "../hooks/useWebSocket";
+import type { McpOAuthLoginCompletedEvent } from "../protocol/events";
 import "./ConnectorsTab.css";
 
 function McpAppDataSettings() {
@@ -52,6 +54,8 @@ type PassThroughRow = ValueRow & { source: "local" | "remote" };
 type PairField = "env" | "headers" | "env_http_headers";
 type PairKeyError = { index: number; key: string };
 type InitialPairRows = Record<PairField, EnvRow[]>;
+type OAuthLogin = { authorizationUrl: string; loginId: string };
+const authenticationKey = (workspace: string, name: string) => JSON.stringify([normalizeWorkspaceRoot(workspace), name]);
 const rowId = () => `mcp-row-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 const emptyValueRow = (): ValueRow => ({ id: rowId(), value: "" });
 const emptyPairRow = (): EnvRow => ({ id: rowId(), name: "", value: "" });
@@ -177,7 +181,23 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
   const [editorError, setEditorError] = useState<string | null>(null);
   const [addingServer, setAddingServer] = useState(false);
   const [pendingEnabled, setPendingEnabled] = useState<Record<string, boolean>>({});
-  const [pendingServerActions, setPendingServerActions] = useState<Record<string, string>>({});
+  const [pendingRemovals, setPendingRemovals] = useState<Record<string, boolean>>({});
+  const [authenticationStarts, setAuthenticationStarts] = useState<Record<string, boolean>>({});
+  const [oauthLogins, setOAuthLogins] = useState<Record<string, OAuthLogin>>({});
+  const completedLogins = useRef(new Set<string>());
+  useEffect(() => subscribeWebSocketEvents(event => {
+    if ((event as { type?: string }).type !== "mcp.oauth.login.completed") return;
+    const completed = event as McpOAuthLoginCompletedEvent;
+    const key = authenticationKey(completed.workspace_root, completed.name);
+    completedLogins.current.add(JSON.stringify([key, completed.login_id]));
+    setOAuthLogins(current => {
+      if (current[key]?.loginId !== completed.login_id) return current;
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+  }), []);
+
   const currentDraft = { newServerName, newServerCommand, newServerArgs, newServerTransport, newServerUrl, newServerCwd,
     newServerEnv, newServerHeaders, newServerBearerToken, newServerEnvHeaders, newServerEnvVars,
     initialEditorFields, initialEditorDraft, initialPairRows, editingServerName, editorOpen };
@@ -418,69 +438,91 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
     }
   };
 
-  const runServerAction = async (
-    name: string,
-    action: "mcp.oauth.login" | "mcp.remove",
-    successMessage: string,
-  ) => {
-    if (pendingServerActions[name]) return;
-    const submittedSession = editorSession.current;
-    const submittedDraft = JSON.stringify(currentDraft);
-    if (action === "mcp.remove") setEditorError(null);
-    setPendingServerActions((current) => ({ ...current, [name]: action }));
+  const openOAuthLogin = async (key: string, name: string, login: OAuthLogin) => {
     try {
-      const result = await sendClientCommandAwaitResult(
-        { type: action, name,
-          ...(action === "mcp.remove" ? {} : {
-            conversation_id: conversationId || undefined, workspace_root: workingDirectory || undefined,
-          }),
-        },
-        action,
-        { timeoutMs: LONG_COMMAND_RESULT_TIMEOUT_MS },
-      );
-      if (reportCommandFailure(result, successMessage.replace(/^已/, ""), tr("服务未返回具体原因"))) {
-        if (action === "mcp.remove" && editorSession.current === submittedSession) setEditorError(String(result.message || tr("服务未返回具体原因")));
-      } else {
-        showCommandFeedback(tr, result, successMessage);
-        if (action === "mcp.remove") {
-          if (editorSession.current === submittedSession && draftScope.current === editorScope && JSON.stringify(currentDraftRef.current) === submittedDraft) {
-            resetEditor();
-            setEditorOpen(false);
-          }
-        }
-      }
+      if (!await openExternal(login.authorizationUrl)) throw new Error("Unable to open the MCP authorization URL");
     } catch (error) {
-      if (action === "mcp.remove" && editorSession.current === submittedSession) setEditorError(operationError(tr, error));
-      pushToast(tr("{v0}失败：{v1}", { v0: successMessage.replace(/^已/, ""), v1: operationError(tr, error) }), "error");
-    } finally {
-      setPendingServerActions((current) => {
+      setOAuthLogins(current => {
+        if (current[key]?.loginId !== login.loginId) return current;
         const next = { ...current };
-        delete next[name];
+        delete next[key];
         return next;
       });
+      pushToast(tr("{v0}失败：{v1}", { v0: tr("登录 {v0}", { v0: name }), v1: operationError(tr, error) }), "error");
     }
   };
 
+  const authenticateServer = async (name: string) => {
+    const key = authenticationKey(workingDirectory || "", name);
+    if (authenticationStarts[key]) return;
+    const existing = oauthLogins[key];
+    if (existing) {
+      await openOAuthLogin(key, name, existing);
+      return;
+    }
+    let login: OAuthLogin | undefined;
+    setAuthenticationStarts(current => ({ ...current, [key]: true }));
+    try {
+      const result = await sendClientCommandAwaitResult({
+        type: "mcp.oauth.login", name,
+        conversation_id: conversationId || undefined, workspace_root: workingDirectory || undefined,
+      }, "mcp.oauth.login", { timeoutMs: LONG_COMMAND_RESULT_TIMEOUT_MS });
+      if (reportCommandFailure(result, tr("登录 {v0}", { v0: name }), tr("服务未返回具体原因"))) return;
+      const authorizationUrl = result.data?.authorization_url as string;
+      const loginId = result.data?.login_id as string;
+      if (!authorizationUrl?.trim()) throw new Error("MCP OAuth login returned an empty authorization URL");
+      if (completedLogins.current.has(JSON.stringify([key, loginId]))) return;
+      const received = { authorizationUrl, loginId };
+      login = received;
+      setOAuthLogins(current => ({ ...current, [key]: received }));
+    } catch (error) {
+      pushToast(tr("{v0}失败：{v1}", { v0: tr("登录 {v0}", { v0: name }), v1: operationError(tr, error) }), "error");
+    } finally {
+      setAuthenticationStarts(current => { const next = { ...current }; delete next[key]; return next; });
+    }
+    if (login) await openOAuthLogin(key, name, login);
+  };
+
   const removeServer = async (name: string) => {
-    await runServerAction(
-      name,
-      "mcp.remove",
-      tr("已删除 MCP 服务：{v0}", { v0: name }),
-    );
+    if (pendingRemovals[name]) return;
+    setPendingRemovals(current => ({ ...current, [name]: true }));
+    const submittedSession = editorSession.current;
+    const submittedDraft = JSON.stringify(currentDraft);
+    const successMessage = tr("已删除 MCP 服务：{v0}", { v0: name });
+    setEditorError(null);
+    try {
+      const result = await sendClientCommandAwaitResult(
+        { type: "mcp.remove", name }, "mcp.remove", { timeoutMs: LONG_COMMAND_RESULT_TIMEOUT_MS },
+      );
+      if (reportCommandFailure(result, successMessage.replace(/^已/, ""), tr("服务未返回具体原因"))) {
+        if (editorSession.current === submittedSession) setEditorError(String(result.message || tr("服务未返回具体原因")));
+      } else {
+        showCommandFeedback(tr, result, successMessage);
+        if (editorSession.current === submittedSession && draftScope.current === editorScope && JSON.stringify(currentDraftRef.current) === submittedDraft) {
+          resetEditor();
+          setEditorOpen(false);
+        }
+      }
+    } catch (error) {
+      if (editorSession.current === submittedSession) setEditorError(operationError(tr, error));
+      pushToast(tr("{v0}失败：{v1}", { v0: successMessage.replace(/^已/, ""), v1: operationError(tr, error) }), "error");
+    } finally {
+      setPendingRemovals(current => { const next = { ...current }; delete next[name]; return next; });
+    }
   };
 
   const editingServer = mcpServers.find(server => server.name === editingServerName);
   const renderServerRow = (server: typeof mcpServers[number]) => {
     const displayName = server.pluginServerName || server.name;
     const enabled = pendingEnabled[server.name] ?? (server.enabled !== false);
-    const authenticating = pendingServerActions[server.name] === "mcp.oauth.login";
+    const authenticating = authenticationStarts[authenticationKey(workingDirectory || "", server.name)] === true;
     const canAuthenticate = server.authStatus === "not_logged_in";
     return <div key={server.name} className="settings-row settings-mcp-server-row">
       <span className="settings-mcp-list-name">{displayName}</span>
       {(!server.pluginId || canAuthenticate) && <div className="settings-row-control settings-mcp-server-actions">
         {canAuthenticate && <button type="button" className="settings-action-button settings-mcp-authenticate"
           disabled={authenticating} aria-busy={authenticating} aria-label={tr("登录 {v0}", { v0: displayName })}
-          onClick={() => void runServerAction(server.name, "mcp.oauth.login", tr("已登录 MCP 服务：{v0}", { v0: displayName }))}>
+          onClick={() => void authenticateServer(server.name)}>
           {authenticating ? tr("正在开始…") : tr("认证")}
         </button>}
         {!server.pluginId && <>
@@ -505,7 +547,7 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
         {!editingServerName && <a href="https://developers.openai.com/codex/mcp" target="_blank" rel="noreferrer" aria-label={tr("打开 MCP 文档")}
           onClick={event => { event.preventDefault(); void openExternal("https://developers.openai.com/codex/mcp"); }}>{tr("文档")}<ExternalLink size={12} /></a>
         }
-        {editingServer?.editable && <button type="button" className="settings-action-button mcp-detail-uninstall" data-danger="true" disabled={addingServer || Boolean(pendingServerActions[editingServer.name])}
+        {editingServer?.editable && <button type="button" className="settings-action-button mcp-detail-uninstall" data-danger="true" disabled={addingServer || Boolean(pendingRemovals[editingServer.name])}
           onClick={() => void removeServer(editingServer.name)}><Trash2 size={14} />{tr("卸载")}</button>}
       </header>
       {editingServerName ? <p className="mcp-detail-notice">{tr("如需切换 MCP 服务器类型，请先卸载。")}</p> : <div className="mcp-detail-card">
@@ -548,7 +590,7 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
         </>}
       </fieldset>
       {editorError && <p className="mcp-detail-error" role="alert">{editorError}</p>}
-      <div className="mcp-detail-footer"><button type="button" className="mcp-detail-save" disabled={!canAddServer || !editorChanged || Boolean(duplicateKey) || addingServer || Boolean(editingServerName && pendingServerActions[editingServerName] === "mcp.remove")} onClick={() => void saveServer()}>
+      <div className="mcp-detail-footer"><button type="button" className="mcp-detail-save" disabled={!canAddServer || !editorChanged || Boolean(duplicateKey) || addingServer || Boolean(editingServerName && pendingRemovals[editingServerName])} onClick={() => void saveServer()}>
         {addingServer ? tr("正在保存…") : tr("保存")}
       </button></div>
     </section>

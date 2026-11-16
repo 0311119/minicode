@@ -304,6 +304,7 @@ def test_mcp_status_broadcast_targets_only_sessions_bound_to_manager(
 
     import backend.main as main
 
+    monkeypatch.setattr("backend.services.mcp_service._read_current_config_data", lambda: {"servers": {}})
     manager_a = _Manager()
     manager_b = _Manager()
     session_a = _Session(manager_a)

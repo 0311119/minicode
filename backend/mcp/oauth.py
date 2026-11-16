@@ -3,9 +3,9 @@
 Holds MiniCode's OAuth token model and per-server token persistence plus the
 SDK ``OAuthClientProvider`` assembly. The on-the-wire flow itself (PKCE,
 authorization URL, token endpoint calls, refresh grants) is delegated to the
-official MCP SDK; the browser + loopback-redirect interaction (env-dependent)
-lives in the manager. This module stays testable without a live authorization
-server.
+official MCP SDK. This module owns the loopback callback; the manager returns
+the real URL and the desktop opens it. The SDK milestones remain testable with
+a local authorization server.
 
 The on-the-wire integration (Authorization header, 401 → refresh + retry) is in
 ``mcp.client.MCPClient``.
@@ -22,8 +22,8 @@ import math
 import os
 import time
 import asyncio
-import webbrowser
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit, urlunsplit
@@ -53,6 +53,14 @@ class MCPAuthenticationRequired(ConnectionError):
 def _credential_lock_path(service: str, server: str, path: Path) -> Path:
     identity = hashlib.sha256(f"{service}:{server}".encode()).hexdigest()
     return path.parent / f".mcp-oauth-{identity}.lock"
+
+
+@dataclass
+class MCPOAuthLoginFlow:
+    """Actual SDK URL and persisted-token milestones of one explicit login."""
+
+    authorization_url: asyncio.Future[str] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
+    authenticated: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
 
 
 @dataclass
@@ -227,8 +235,8 @@ class TokenStore:
         with FileLock(str(_credential_lock_path(self._service, server, self._path)), timeout=60):
             self._commit_credentials(server, dict.fromkeys(("legacy", "tokens", "client")))
 
-    def sdk_storage(self, server: str) -> "SDKTokenStorage":
-        return SDKTokenStorage(self._service, server, self._path)
+    def sdk_storage(self, server: str, *, oauth_login: MCPOAuthLoginFlow | None = None) -> "SDKTokenStorage":
+        return SDKTokenStorage(self, server, oauth_login=oauth_login)
 
     def has_sdk_tokens(self, server: str) -> bool:
         keyring, credential_errors, _ = load_credential_backend()
@@ -259,10 +267,13 @@ class TokenStore:
 class SDKTokenStorage:
     """Adapter for the official MCP SDK TokenStorage protocol."""
 
-    def __init__(self, service: str, server: str, path: Path) -> None:
-        self._service = service
+    def __init__(self, store: TokenStore, server: str, *, oauth_login: MCPOAuthLoginFlow | None = None) -> None:
+        self._store = store
+        self._service = store._service
         self._server = server
-        self.refresh_lock_path = _credential_lock_path(service, server, path)
+        self._oauth_login = oauth_login
+        self._login_client_info: Any = None
+        self.refresh_lock_path = _credential_lock_path(store._service, server, store._path)
         self.refresh_lock = AsyncFileLock(str(self.refresh_lock_path), timeout=60)
         self.expires_at: float | None = None
         self.oauth_metadata: Any = None
@@ -285,6 +296,9 @@ class SDKTokenStorage:
             keyring, _, _ = load_credential_backend()
             keyring.set_password(self._service, f"{self._server}:{suffix}", value)
 
+        await self._finish_write(publish)
+
+    async def _finish_write(self, publish: Callable[[], None]) -> None:
         write = asyncio.create_task(to_thread_cancel_safe(publish))
         cancelled = False
         # Native credential writes cannot be cancelled. Finish this one write
@@ -347,10 +361,21 @@ class SDKTokenStorage:
             payload["_minicode_oauth_metadata"] = metadata.model_dump(mode="json") if metadata is not None else None
             payload["_minicode_resource_metadata"] = resource.model_dump(mode="json") if resource is not None else None
             payload["_minicode_auth_server_url"] = self.context.auth_server_url
-        await self._set("tokens", json.dumps(payload))
+        serialized = json.dumps(payload)
+        if self._oauth_login is None:
+            await self._set("tokens", serialized)
+        else:
+            # An explicit login registers for its current callback. Commit that
+            # client and the validated grant together, as the native flow does.
+            changes = {"tokens": serialized, "client": self._login_client_info.model_dump_json()}
+            await self._finish_write(lambda: self._store._commit_credentials(self._server, changes))
+            self._oauth_login = None
+            self._login_client_info = None
         self.expires_at = expires_at
 
     async def get_client_info(self) -> Any | None:
+        if self._oauth_login is not None:
+            return self._login_client_info
         from mcp.shared.auth import OAuthClientInformationFull
 
         raw = await self._get("client")
@@ -362,15 +387,20 @@ class SDKTokenStorage:
             raise MCPTokenStoreError("MCP SDK client record is invalid") from exc
 
     async def set_client_info(self, client_info: Any) -> None:
-        await self._set("client", client_info.model_dump_json())
+        if self._oauth_login is None:
+            await self._set("client", client_info.model_dump_json())
+        else:
+            self._login_client_info = client_info
 
 
 class CredentialOAuthProvider(SDKOAuthClientProvider):
     """Keep the SDK flow inside its shared credential's refresh transaction."""
 
-    def __init__(self, *args: Any, configured_client_info: Any = None, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, configured_client_info: Any = None, oauth_login: MCPOAuthLoginFlow | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._configured_client_info = configured_client_info
+        self._oauth_login = oauth_login
+        self._force_authorization = oauth_login is not None
         self.context.storage.context = self.context
 
     async def _initialize(self) -> None:
@@ -384,6 +414,18 @@ class CredentialOAuthProvider(SDKOAuthClientProvider):
             if self.context.client_info != self._configured_client_info:
                 await storage.set_client_info(self._configured_client_info)
             self.context.client_info = self._configured_client_info
+
+        # Explicit login asks the SDK to authorize again, while preserving the
+        # persisted tokens until the new authorization-code grant succeeds.
+        if self._force_authorization:
+            self.context.clear_tokens()
+            self._force_authorization = False
+
+    async def _handle_token_response(self, response: Any) -> None:
+        await super()._handle_token_response(response)
+        login = self._oauth_login
+        if login is not None and not login.authenticated.done():
+            login.authenticated.set_result(None)
 
     async def async_auth_flow(self, request: Any):
         storage = self.context.storage
@@ -410,26 +452,25 @@ class LoopbackOAuthCallback:
         server: asyncio.AbstractServer,
         future: asyncio.Future[tuple[str, str | None]],
         *,
-        interactive: bool,
+        oauth_login: MCPOAuthLoginFlow | None,
         callback_path: str,
         handler_tasks: set[asyncio.Task[None]],
     ) -> None:
         self.server = server
         self.future = future
-        self.interactive = interactive
+        self._oauth_login = oauth_login
         self.callback_path = callback_path
         self._handler_tasks = handler_tasks
         socket = server.sockets[0]
         self.redirect_uri = f"http://127.0.0.1:{socket.getsockname()[1]}{callback_path}"
 
     async def redirect(self, url: str) -> None:
-        # Startup/status discovery may learn that auth is required, but only an
-        # explicit login command is allowed to launch the browser.
-        if not self.interactive:
+        # Startup/status discovery may learn that auth is required. Only an
+        # explicit login publishes the URL for the desktop to open.
+        if self._oauth_login is None:
             raise MCPAuthenticationRequired(url)
-        opened = await asyncio.to_thread(webbrowser.open, url, 1, True)
-        if not opened:
-            raise RuntimeError(f"Unable to open the OAuth authorization URL: {url}")
+        if not self._oauth_login.authorization_url.done():
+            self._oauth_login.authorization_url.set_result(url)
 
     async def callback(self) -> tuple[str, str | None]:
         try:
@@ -458,7 +499,7 @@ class LoopbackOAuthCallback:
 
 async def create_loopback_callback(
     *,
-    interactive: bool = True,
+    oauth_login: MCPOAuthLoginFlow | None = None,
     port: int | None = None,
     server_url: str = "",
 ) -> LoopbackOAuthCallback:
@@ -541,7 +582,7 @@ async def create_loopback_callback(
     return LoopbackOAuthCallback(
         server,
         result,
-        interactive=interactive,
+        oauth_login=oauth_login,
         callback_path=callback_path,
         handler_tasks=handler_tasks,
     )
@@ -552,14 +593,14 @@ async def create_sdk_oauth_provider(
     server_name: str,
     store: TokenStore,
     *,
-    interactive: bool = False,
+    oauth_login: MCPOAuthLoginFlow | None = None,
     client_id: str = "",
     callback_port: int | None = None,
 ) -> tuple[Any, LoopbackOAuthCallback]:
     from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
 
     callback = await create_loopback_callback(
-        interactive=interactive,
+        oauth_login=oauth_login,
         port=callback_port,
         server_url=server_url,
     )
@@ -570,7 +611,7 @@ async def create_sdk_oauth_provider(
             client_name="MiniCode Desktop",
         )
         # Name-only credentials cannot establish which endpoint owns them.
-        storage = store.for_server(server_url, client_id).sdk_storage(server_name)
+        storage = store.for_server(server_url, client_id).sdk_storage(server_name, oauth_login=oauth_login)
         configured_client_info = (
             OAuthClientInformationFull(**metadata.model_dump(), client_id=client_id)
             if client_id else None
@@ -582,6 +623,7 @@ async def create_sdk_oauth_provider(
             redirect_handler=callback.redirect,
             callback_handler=callback.callback,
             configured_client_info=configured_client_info,
+            oauth_login=oauth_login,
         )
     except BaseException:
         await callback.close()

@@ -45,7 +45,7 @@ from backend.async_cleanup import (
     cancel_and_drain,
     cancel_and_drain_receipt,
 )
-from backend.mcp.oauth import MCPAuthenticationRequired
+from backend.mcp.oauth import MCPAuthenticationRequired, MCPOAuthLoginFlow
 from backend.runtime_env import mcp_subprocess_env, sanitized_subprocess_env, vault_subprocess_env
 from backend.security.unicode_sanitizer import (
     UnsafeUnicodeMetadataKey,
@@ -118,11 +118,13 @@ class _LifecycleClientSession(ClientSession):
         *args: Any,
         transport_closed: asyncio.Event,
         cancellation_tasks: set[asyncio.Task[Any]],
+        initialization_timeout: timedelta | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._transport_closed = transport_closed
         self._cancellation_tasks = cancellation_tasks
+        self._initialization_timeout = initialization_timeout
         self._request_owners: dict[Any, dict[str, Any]] = {}
         self._tool_request_tasks: dict[Any, asyncio.Task[Any]] = {}
         self._cancelled_tool_request_ids: set[Any] = set()
@@ -133,6 +135,8 @@ class _LifecycleClientSession(ClientSession):
 
             request.root.params.capabilities = request.root.params.capabilities.model_copy(update={
                 "extensions": {MCP_APP_EXTENSION: {"mimeTypes": list(MCP_APP_MIME_TYPES)}}})
+            if self._initialization_timeout is not None:
+                kwargs["request_read_timeout_seconds"] = self._initialization_timeout
         request_id = self._request_id
         tool_request = isinstance(request.root, types.CallToolRequest)
         if tool_request:
@@ -498,7 +502,7 @@ class MCPClient:
         transport: MCPTransport = MCPTransport.STDIO,
         url: str | None = None,
         token_store: Any = None,
-        interactive_oauth: bool = False,
+        oauth_login: MCPOAuthLoginFlow | None = None,
         elicitation_handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         on_disconnect: Callable[[str], Awaitable[None]] | None = None,
         *,
@@ -559,7 +563,7 @@ class MCPClient:
             token_store.for_server(self._url or "", self._oauth_client_id).get(self._oauth_credential_name)
             if token_store is not None else None
         )
-        self._interactive_oauth = interactive_oauth
+        self._oauth_login = oauth_login
         self._elicitation_handler = elicitation_handler
         self._on_disconnect = on_disconnect
         self._on_tools_changed = on_tools_changed
@@ -684,6 +688,7 @@ class MCPClient:
                     write_stream,
                     transport_closed=transport_closed,
                     cancellation_tasks=self._active_request_tasks,
+                    initialization_timeout=timedelta(seconds=self._startup_timeout) if self._oauth_login is not None else None,
                     read_timeout_seconds=timedelta(seconds=self._request_timeout),
                     elicitation_callback=elicitation_callback,
                     list_roots_callback=roots_callback,
@@ -816,7 +821,7 @@ class MCPClient:
             self._url,
             self._oauth_credential_name,
             self._token_store,
-            interactive=self._interactive_oauth,
+            oauth_login=self._oauth_login,
             client_id=self._oauth_client_id,
             callback_port=self._oauth_callback_port,
         )
@@ -825,7 +830,7 @@ class MCPClient:
 
     def _http_headers(self) -> dict[str, str]:
         headers = dict(self._headers)
-        if self._tokens is not None and not self._tokens.is_expired():
+        if self._oauth_login is None and self._tokens is not None and not self._tokens.is_expired():
             token = str(getattr(self._tokens, "access_token", "") or "")
             if token:
                 headers["Authorization"] = f"Bearer {token}"
@@ -875,12 +880,18 @@ class MCPClient:
     def _map_connection_error(self, exc: BaseException) -> BaseException:
         if isinstance(exc, MCPAuthenticationError):
             return exc
+        message = "; ".join(dict.fromkeys(
+            str(item) for item in _iter_exceptions(exc) if not isinstance(item, BaseExceptionGroup)
+        ))
         if _is_authentication_error(exc):
             expired = self._tokens is not None and self._tokens.is_expired()
-            return MCPAuthenticationError(str(exc) or "authentication required", expired=expired)
-        if isinstance(exc, ConnectionError):
+            mapped = MCPAuthenticationError(message, expired=expired)
+        elif isinstance(exc, ConnectionError):
             return exc
-        return ConnectionError(f"MCP server '{self.server_name}' connection failed: {exc}")
+        else:
+            mapped = ConnectionError(f"MCP server '{self.server_name}' connection failed: {message}")
+        mapped.__cause__ = exc
+        return mapped
 
     def _apply_initialize_result(self, result: Any) -> None:
         raw = _model_dict(result)

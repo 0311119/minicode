@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import uuid
 from copy import deepcopy
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -19,7 +20,7 @@ from typing import Any, Awaitable, Callable
 
 from backend.config import DATA_ROOT, PROJECT_ROOT
 from backend.mcp.client import MCPClient, MCPToolDef, MCPTransport
-from backend.mcp.oauth import MCPTokenStoreError
+from backend.mcp.oauth import MCPTokenStoreError, MCPOAuthLoginFlow
 from backend.mcp.project_settings import (
     PROJECT_MCP_APPROVED,
     PROJECT_MCP_PENDING,
@@ -504,12 +505,26 @@ class MCPServerState:
 
 
 
+@dataclass(frozen=True)
+class MCPOAuthLoginHandle:
+    authorization_url: str
+    login_id: str
+    _completion: asyncio.Task[dict[str, Any]]
+    _runtime: asyncio.Task[None]
+
+    async def wait(self) -> dict[str, Any]:
+        return await asyncio.shield(self._completion)
+
+
 @dataclass
 class _OAuthLoginAttempt:
     state: MCPServerState
     config: MCPServerConfig
     scope: Any
     task: asyncio.Task[None]
+    flow: MCPOAuthLoginFlow
+    login_id: str
+    completion: asyncio.Task[dict[str, Any]]
 
 
 class MCPServerManager:
@@ -528,6 +543,7 @@ class MCPServerManager:
         feature_flags: FeatureFlags | None = None,
         requires_read_only_tools: bool = False,
         source_manager: "MCPServerManager | None" = None,
+        on_oauth_login_completed: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self._config_path = config_path or MCP_CONFIG_FILE
         # A turn's receiving manager is prepared from the host manager whose
@@ -550,6 +566,7 @@ class MCPServerManager:
         self._dormant_servers: set[str] = set()
         self._servers: dict[str, MCPServerState] = {}
         self._on_status_change = on_status_change
+        self._on_oauth_login_completed = on_oauth_login_completed
         self._elicitation_handler = elicitation_handler
         self._managed_settings_dir = managed_settings_dir
         self._requirements_path = requirements_path
@@ -568,6 +585,7 @@ class MCPServerManager:
         self._connection_locks: dict[str, asyncio.Lock] = {}
         self._oauth_operation_locks: dict[str, asyncio.Lock] = {}
         self._oauth_login_attempts: dict[str, _OAuthLoginAttempt] = {}
+        self._oauth_completion_tasks: set[asyncio.Task[dict[str, Any]]] = set()
         self._node_companion_views: dict[str, Any] = {}
         self._shared_connection_views: dict[str, Any] = {}
         self._startup_tasks: dict[str, asyncio.Task] = {}
@@ -655,7 +673,7 @@ class MCPServerManager:
         return catalog_identity(config, self.environment_runtime, self._client_capability_identity(config),
             has_oauth_credentials=has_credentials, requires_read_only_tools=self._requires_read_only_tools)
 
-    def _borrow_connection(self, config: MCPServerConfig, *, interactive_oauth: bool):
+    def _borrow_connection(self, config: MCPServerConfig, *, oauth_login: MCPOAuthLoginFlow | None):
         from backend.mcp.catalog_identity import connection_identity
         runtime = self.environment_runtime
         credential_key, _has_credentials = self._credential_identity(config)
@@ -668,7 +686,7 @@ class MCPServerManager:
 
             async def factory(connection):
                 binding = await connection_runtime.bind_server(captured)
-                return self._create_client(captured, interactive_oauth=interactive_oauth,
+                return self._create_client(captured, oauth_login=oauth_login,
                     execution_binding=binding, connection_events=connection)
 
             async def close(client):
@@ -1401,7 +1419,7 @@ class MCPServerManager:
         return (view.connection.startup_pending() if view is not None else
             self._servers[name].status == ServerStatus.STARTING and task is not None and not task.done())
 
-    async def _prepare_connection_view(self, state, *, interactive_oauth: bool = False):
+    async def _prepare_connection_view(self, state, *, oauth_login: MCPOAuthLoginFlow | None = None):
         from backend.mcp.node_repl import SOURCE_PREFIX as NODE_SOURCE
         from backend.mcp.cua_repl import SOURCE_PREFIX as CUA_SOURCE
         config = state.config
@@ -1409,14 +1427,14 @@ class MCPServerManager:
         if view is None:
             if (self.environment_runtime is not None and self.environment_runtime.connection_pool is not None
                     and not config.source.startswith((NODE_SOURCE, CUA_SOURCE))):
-                view = self._borrow_connection(config, interactive_oauth=interactive_oauth)
+                view = self._borrow_connection(config, oauth_login=oauth_login)
                 self._shared_connection_views[config.name] = view
             elif state.client is None:
                 if self.environment_runtime is None and config.environment_id != "local":
                     raise ValueError(f"MCP server `{config.name}` requires its configured execution environment `{config.environment_id}`")
                 binding = (await self.environment_runtime.bind_server(config)
                     if self.environment_runtime is not None and not config.source.startswith((NODE_SOURCE, CUA_SOURCE)) else None)
-                state.client = self._create_client(config, interactive_oauth=interactive_oauth, execution_binding=binding)
+                state.client = self._create_client(config, oauth_login=oauth_login, execution_binding=binding)
                 view = self._connection_view(config.name)
                 if view is None:
                     catalog = self._standalone_tool_catalogs.get(config.name)
@@ -1681,8 +1699,11 @@ class MCPServerManager:
                     await self.start_server(config)
                 else:
                     await self.register_config(config)
-            elif config.auto_start and _config_can_connect(config) and current.status == ServerStatus.OFFLINE:
-                await self.start_server(config)
+            elif config.auto_start and _config_can_connect(config):
+                phase, _, _ = classify_mcp_phase(current.status, current.last_error, current.last_exception)
+                credentials_recovered = phase in {"auth_required", "expired"} and self._stored_auth_status(config) == MCPAuthStatus.OAUTH
+                if current.status == ServerStatus.OFFLINE or credentials_recovered:
+                    await self.start_server(config, force=credentials_recovered)
         # Reconcile changes runtime state as well as configuration. Rebuild the
         # mapping so status/tool discovery cannot retain a stale insertion order
         # after an override, rename, or priority change.
@@ -1696,7 +1717,7 @@ class MCPServerManager:
         self,
         config: MCPServerConfig,
         *,
-        interactive_oauth: bool = False,
+        oauth_login: MCPOAuthLoginFlow | None = None,
         force: bool = False,
     ) -> None:
         if self._shutting_down:
@@ -1732,14 +1753,14 @@ class MCPServerManager:
                 state.last_error,
                 state.last_exception,
             )
-            if phase in {"auth_required", "expired"} and not interactive_oauth and not force:
+            if phase in {"auth_required", "expired"} and not oauth_login and not force:
                 return
             state.status = ServerStatus.STARTING
             await self._notify_status(config.name, ServerStatus.STARTING)
             await self._attempt_connection(
                 config.name,
                 state,
-                interactive_oauth=interactive_oauth,
+                oauth_login=oauth_login,
             )
 
     async def register_config(self, config: MCPServerConfig) -> None:
@@ -1927,19 +1948,21 @@ class MCPServerManager:
 
     async def stop_all(self) -> None:
         tasks = [self.stop_server(name) for name in list(self._servers.keys())]
-        if tasks:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            failures = [result for result in results if isinstance(result, BaseException)]
-            incomplete = sum(result is False for result in results)
-            if failures:
-                raise RuntimeError(
-                    "Failed to stop one or more MCP servers: "
-                    + "; ".join(str(error) for error in failures)
-                )
-            if incomplete:
-                raise RuntimeError(
-                    f"{incomplete} MCP server lifecycle(s) are still shutting down"
-                )
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        completions = tuple(self._oauth_completion_tasks)
+        if completions:
+            results.extend(await asyncio.gather(*completions, return_exceptions=True))
+        failures = [result for result in results if isinstance(result, BaseException)]
+        incomplete = sum(result is False for result in results)
+        if failures:
+            raise RuntimeError(
+                "Failed to stop one or more MCP servers: "
+                + "; ".join(str(error) for error in failures)
+            )
+        if incomplete:
+            raise RuntimeError(
+                f"{incomplete} MCP server lifecycle(s) are still shutting down"
+            )
 
     async def restart_server(self, name: str) -> None:
         state = self._servers.get(name)
@@ -1982,35 +2005,77 @@ class MCPServerManager:
             task.cancel()
         if pending:
             results.extend(await asyncio.gather(*pending, return_exceptions=True))
+        completions = tuple(self._oauth_completion_tasks)
+        if completions:
+            results.extend(await asyncio.gather(*completions, return_exceptions=True))
         failures.extend(result for result in results if isinstance(result, Exception))
         if len(failures) == 1:
             raise failures[0]
         if failures:
             raise ExceptionGroup("MCP startup cleanup failed", failures)
 
-    async def oauth_login(self, name: str) -> None:
-        """Run the official MCP SDK OAuth flow after an explicit user action."""
+    async def oauth_login(self, name: str) -> MCPOAuthLoginHandle:
+        """Return the SDK authorization URL while the manager owns completion."""
         async with self._oauth_operation_locks.setdefault(name, asyncio.Lock()):
             state = self._servers.get(name)
             if state is None:
                 raise KeyError(f"MCP server '{name}' is not configured")
+            if state.config.transport != "http":
+                raise ValueError("OAuth login is only supported for streamable HTTP servers.")
             scope = self._oauth_login_scope(state.config)
             attempt = self._oauth_login_attempts.get(name)
             if (attempt is None or attempt.task.done() or attempt.state is not state
                     or attempt.scope != scope or not _same_runtime_config(attempt.config, state.config)):
                 await self._cancel_oauth_login_unlocked(name)
                 config = deepcopy(state.config)
-                task = asyncio.create_task(self._perform_oauth_login(name, config), name=f"mcp-oauth-login-{name}")
-                attempt = _OAuthLoginAttempt(state, config, scope, task)
+                flow = MCPOAuthLoginFlow()
+                login_id = str(uuid.uuid4())
+                task = asyncio.create_task(self._perform_oauth_login(name, config, flow), name=f"mcp-oauth-login-{name}")
+                completion = asyncio.create_task(self._complete_oauth_login(state, config, task, flow, login_id),
+                    name=f"mcp-oauth-completed-{name}")
+                attempt = _OAuthLoginAttempt(state, config, scope, task, flow, login_id, completion)
                 self._oauth_login_attempts[name] = attempt
+                self._oauth_completion_tasks.add(completion)
                 def settled(completed, attempt=attempt):
                     if self._oauth_login_attempts.get(name) is attempt:
                         self._oauth_login_attempts.pop(name)
                     _consume_task_result(completed)
+                def completion_settled(completed):
+                    self._oauth_completion_tasks.discard(completed)
+                    _consume_task_result(completed)
                 task.add_done_callback(settled)
-        # A window waiting on authentication is an observer. The configured
-        # manager owns cancellation and drains the SDK/callback producer.
-        await asyncio.shield(attempt.task)
+                completion.add_done_callback(completion_settled)
+        # Windows observe these milestones. Only the configured manager cancels
+        # and drains the SDK transport and its loopback callback producer.
+        await asyncio.wait((attempt.flow.authorization_url, attempt.task), return_when=asyncio.FIRST_COMPLETED)
+        if not attempt.flow.authorization_url.done():
+            await asyncio.shield(attempt.task)
+            raise RuntimeError(attempt.state.last_error or "MCP OAuth login did not produce an authorization URL")
+        return MCPOAuthLoginHandle(attempt.flow.authorization_url.result(), attempt.login_id,
+            attempt.completion, attempt.task)
+
+    async def _complete_oauth_login(self, state, config, task, flow, login_id) -> dict[str, Any]:
+        await asyncio.wait((flow.authenticated, task), return_when=asyncio.FIRST_COMPLETED)
+        success = flow.authenticated.done()
+        error = None
+        if not success:
+            if task.cancelled():
+                error = "MCP OAuth login cancelled"
+            elif task.exception() is not None:
+                failure = task.exception()
+                error = f"{type(failure).__name__}: {failure}"
+            else:
+                error = state.last_error or "MCP OAuth authorization did not complete"
+        result = {"name": config.name, "login_id": login_id, "success": success, "error": error}
+        # A request that never produced an authorization URL never started a
+        # browser login. Its caller receives the actual start failure instead.
+        if flow.authorization_url.done():
+            if success and self._servers.get(config.name) is state and _same_runtime_config(state.config, config):
+                state.auth_status = MCPAuthStatus.OAUTH
+                await self._notify_status(config.name, state.status)
+            if self._on_oauth_login_completed is not None:
+                await self._on_oauth_login_completed(result)
+        return result
 
     def _oauth_login_scope(self, config: MCPServerConfig):
         from backend.mcp.catalog_identity import connection_identity
@@ -2039,13 +2104,13 @@ class MCPServerManager:
         if not attempt.task.cancelled():
             attempt.task.result()
 
-    async def _perform_oauth_login(self, name: str, config: MCPServerConfig) -> None:
+    async def _perform_oauth_login(self, name: str, config: MCPServerConfig, flow: MCPOAuthLoginFlow) -> None:
         if not await self._stop_server_transport(name):
             raise RuntimeError(f"MCP server '{name}' is still shutting down and cannot log in")
         await self._restart_connection_owner(name, config)
         await self.start_server(
             config,
-            interactive_oauth=True,
+            oauth_login=flow,
             force=True,
         )
 
@@ -2281,12 +2346,12 @@ class MCPServerManager:
         name: str,
         state: MCPServerState,
         *,
-        interactive_oauth: bool = False,
+        oauth_login: MCPOAuthLoginFlow | None = None,
         startup_slot: asyncio.Semaphore | None = None,
     ) -> None:
         client = state.client
         try:
-            view = await self._prepare_connection_view(state, interactive_oauth=interactive_oauth)
+            view = await self._prepare_connection_view(state, oauth_login=oauth_login)
             client = state.client
             if view is not None:
                 view.connection.start(startup_slot=startup_slot)
@@ -2298,7 +2363,7 @@ class MCPServerManager:
                 async with (startup_slot if startup_slot is not None else nullcontext()):
                     context = self._catalog_contexts[name]
                     ticket = context.begin_fetch() if context is not None else None
-                    connect_timeout = 310.0 if interactive_oauth else _mcp_connection_timeout_seconds(state.config) + 1.0
+                    connect_timeout = 310.0 if oauth_login else _mcp_connection_timeout_seconds(state.config) + 1.0
                     await asyncio.wait_for(client.connect(), timeout=connect_timeout)
                     if context is not None and not client.tool_catalog_cacheable:
                         context.disable()
@@ -2508,7 +2573,7 @@ class MCPServerManager:
         self,
         config: MCPServerConfig,
         *,
-        interactive_oauth: bool = False,
+        oauth_login: MCPOAuthLoginFlow | None = None,
         execution_binding=None,
         connection_events=None,
     ) -> MCPClient:
@@ -2567,13 +2632,13 @@ class MCPServerManager:
             url=config.url,
             startup_timeout=(
                 300.0
-                if interactive_oauth
+                if oauth_login
                 else _mcp_connection_timeout_seconds(config)
             ),
             request_timeout=MCP_REQUEST_TIMEOUT_SECONDS,
             tool_timeout=_mcp_tool_timeout_seconds(config),
             token_store=self._token_store if config.credential_policy == "HostFallbackAllowed" and transport in (MCPTransport.SSE, MCPTransport.HTTP) else None,
-            interactive_oauth=interactive_oauth,
+            oauth_login=oauth_login,
             elicitation_handler=self._elicitation_handler,
             on_disconnect=on_disconnect,
             on_tools_changed=on_tools_changed,

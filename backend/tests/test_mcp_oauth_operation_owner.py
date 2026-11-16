@@ -52,9 +52,10 @@ def host(tmp_path, monkeypatch, *peers):
     manager = MCPServerManager(config_path=tmp_path / "mcp.json", workspace_root=tmp_path)
     plans, created = deque(peers), []
 
-    def create(config, *, interactive_oauth=False, **_kwargs):
+    def create(config, *, oauth_login=None, **_kwargs):
         peer = plans.popleft()
-        assert peer.interactive is interactive_oauth
+        assert peer.interactive is (oauth_login is not None)
+        peer.oauth_flow = oauth_login
         peer.config = config
         created.append(peer)
         return peer
@@ -65,6 +66,12 @@ def host(tmp_path, monkeypatch, *peers):
 
 def server(name="docs"):
     return MCPServerConfig(name, transport="http", url=f"https://{name}.invalid/mcp")
+
+
+async def finish_login(manager, name):
+    login = await manager.oauth_login(name)
+    await asyncio.shield(login._runtime)
+    await login.wait()
 
 
 async def entered(peer):
@@ -81,9 +88,9 @@ async def test_waiters_share_one_login_and_cancelling_either_observer_keeps_the_
     try:
         await manager.start_server(config)
         assert manager._servers[config.name].to_lifecycle_dict()["phase"] == "auth_required"
-        waiters.append(asyncio.create_task(manager.oauth_login(config.name)))
+        waiters.append(asyncio.create_task(finish_login(manager, config.name)))
         await entered(interactive)
-        waiters.append(asyncio.create_task(manager.oauth_login(config.name)))
+        waiters.append(asyncio.create_task(finish_login(manager, config.name)))
         await asyncio.sleep(0)
         assert created == [silent, interactive]
         cancelled, remaining = (waiters[0], waiters[1]) if cancel_first else (waiters[1], waiters[0])
@@ -95,7 +102,7 @@ async def test_waiters_share_one_login_and_cancelling_either_observer_keeps_the_
         assert manager.get_client(config.name) is interactive
         assert manager._oauth_login_attempts == {}
         # A later explicit action owns a new attempt, not a cached old result.
-        await manager.oauth_login(config.name)
+        await finish_login(manager, config.name)
         assert created == [silent, interactive, next_login]
         assert manager.get_client(config.name) is next_login and interactive.closes == 1
     finally:
@@ -110,9 +117,9 @@ async def test_owner_retirement_cancels_and_drains_the_shared_authentication(tmp
     manager, created = host(tmp_path, monkeypatch, silent, interactive)
     config = server()
     await manager.start_server(config)
-    first = asyncio.create_task(manager.oauth_login(config.name))
+    first = asyncio.create_task(finish_login(manager, config.name))
     await entered(interactive)
-    second = asyncio.create_task(manager.oauth_login(config.name))
+    second = asyncio.create_task(finish_login(manager, config.name))
     await asyncio.sleep(0)
     if operation == "logout":
         await manager.oauth_logout(config.name)
@@ -132,7 +139,7 @@ async def test_manager_keeps_the_producer_after_its_only_observer_leaves_and_dra
     manager, _ = host(tmp_path, monkeypatch, OAuthPeer(False), interactive)
     config = server()
     await manager.start_server(config)
-    observer = asyncio.create_task(manager.oauth_login(config.name))
+    observer = asyncio.create_task(finish_login(manager, config.name))
     await entered(interactive)
     observer.cancel()
     assert isinstance((await asyncio.gather(observer, return_exceptions=True))[0], asyncio.CancelledError)
@@ -150,7 +157,7 @@ async def test_config_or_server_owner_replacement_cannot_join_the_old_login(tmp_
     config = server()
     await manager.start_server(config)
     original_state = manager._servers[config.name]
-    waiting = asyncio.create_task(manager.oauth_login(config.name))
+    waiting = asyncio.create_task(finish_login(manager, config.name))
     await entered(old_login)
     if replace_owner:
         await manager.remove_server(config.name)
@@ -163,7 +170,7 @@ async def test_config_or_server_owner_replacement_cannot_join_the_old_login(tmp_
     assert isinstance((await asyncio.gather(waiting, return_exceptions=True))[0], asyncio.CancelledError)
     assert old_login.closes == 1
     try:
-        await manager.oauth_login(config.name)
+        await finish_login(manager, config.name)
         assert manager.get_client(config.name) is new_login
         assert new_login.config.url == replacement.url
         assert created.count(old_login) == 1 and manager._oauth_login_attempts == {}
@@ -178,8 +185,8 @@ async def test_different_workspace_owners_do_not_share_or_cancel_authentication(
     second, _ = host(tmp_path / "second", monkeypatch, OAuthPeer(False), second_peer)
     config = server()
     await asyncio.gather(first.start_server(config), second.start_server(config))
-    first_waiter = asyncio.create_task(first.oauth_login(config.name))
-    second_waiter = asyncio.create_task(second.oauth_login(config.name))
+    first_waiter = asyncio.create_task(finish_login(first, config.name))
+    second_waiter = asyncio.create_task(finish_login(second, config.name))
     await asyncio.gather(entered(first_peer), entered(second_peer))
     await first.stop_all()
     assert isinstance((await asyncio.gather(first_waiter, return_exceptions=True))[0], asyncio.CancelledError)
@@ -199,9 +206,9 @@ async def test_failed_login_is_shared_but_the_next_explicit_attempt_can_retry(tm
     manager, created = host(tmp_path, monkeypatch, OAuthPeer(False), failed, replacement)
     config = server()
     await manager.start_server(config)
-    first = asyncio.create_task(manager.oauth_login(config.name))
+    first = asyncio.create_task(finish_login(manager, config.name))
     await entered(failed)
-    second = asyncio.create_task(manager.oauth_login(config.name))
+    second = asyncio.create_task(finish_login(manager, config.name))
     await asyncio.sleep(0)
     failed.release.set()
     await asyncio.gather(first, second)
@@ -209,7 +216,7 @@ async def test_failed_login_is_shared_but_the_next_explicit_attempt_can_retry(tm
     assert manager._servers[config.name].to_lifecycle_dict()["phase"] == "auth_required"
     assert manager._oauth_login_attempts == {}
     try:
-        await manager.oauth_login(config.name)
+        await finish_login(manager, config.name)
         assert created[-1] is replacement and manager.get_client(config.name) is replacement
     finally:
         await manager.stop_all()
@@ -229,7 +236,7 @@ async def test_oauth_cancel_cleanup_error_reaches_owner_and_retains_the_actual_c
 
     manager._on_status_change = notify
     await manager.start_server(config)
-    observer = asyncio.create_task(manager.oauth_login(config.name))
+    observer = asyncio.create_task(finish_login(manager, config.name))
     await entered(peer)
     try:
         if operation == "cancel_startup":
@@ -283,7 +290,7 @@ async def test_oauth_cancel_keeps_expected_cancellation_while_cleanup_is_pending
     manager, _ = host(tmp_path, monkeypatch, OAuthPeer(False), peer)
     config = server()
     await manager.start_server(config)
-    observer = asyncio.create_task(manager.oauth_login(config.name))
+    observer = asyncio.create_task(finish_login(manager, config.name))
     await entered(peer)
     try:
         await manager.cancel_startup()
@@ -348,7 +355,7 @@ async def test_cancel_startup_drains_every_owned_authentication_before_raising_c
         for config in configs:
             await manager.start_server(config)
         for config, peer in zip(configs, peers, strict=True):
-            observers.append(asyncio.create_task(manager.oauth_login(config.name)))
+            observers.append(asyncio.create_task(finish_login(manager, config.name)))
             await entered(peer)
         expected = OSError if failed_servers == 1 else ExceptionGroup
         with pytest.raises(expected) as raised:

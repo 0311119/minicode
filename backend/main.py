@@ -133,14 +133,10 @@ async def _broadcast_mcp_status_change(
         if getattr(session, "mcp_manager", None) is manager
         and session.is_connected
     ]
-    get_all_status = getattr(manager, "get_all_status", None)
-    if callable(get_all_status):
-        servers = get_all_status()
-    else:
-        get_mcp_status = getattr(_state.bootstrap, "get_mcp_status", None)
-        servers = get_mcp_status() if callable(get_mcp_status) else []
+    from backend.services.mcp_service import get_mcp_status
     from backend.ws.mcp_projection import send_mcp_projection
 
+    servers = get_mcp_status(manager)
     for session in sessions:
         await send_mcp_projection(session, manager, {"type": "mcp_status", "servers": servers})
     lifecycle = manager.get_server_lifecycle(server_name)
@@ -167,6 +163,28 @@ async def _broadcast_mcp_status_change(
                 await broadcast_event(AgentEvent(type="mcp.progress", data=progress))
 
 
+async def _broadcast_mcp_oauth_login_completed(manager: Any, payload: dict[str, Any]) -> None:
+    """Publish the SDK completion even when an observer changed workspaces."""
+    from backend.services.mcp_service import get_mcp_status
+    from backend.ws.mcp_projection import send_mcp_projection
+
+    try:
+        if payload["success"]:
+            await _state.bootstrap.reload_mcp_managers(exclude=manager)
+    finally:
+        _state.invalidate_status_cache()
+        for session in _state.ws_manager.iter_sessions():
+            if not session.is_connected:
+                continue
+            if session.mcp_manager is manager:
+                session.refresh_tool_registry_if_mcp_changed(allow_when_busy=False)
+                await send_mcp_projection(session, manager, {"type": "mcp_status", "servers": get_mcp_status(manager)})
+            await session.send_payload({
+                "type": "mcp.oauth.login.completed", **payload,
+                "workspace_root": str(manager.workspace_root or ""),
+            }, log_context="mcp.oauth.login.completed")
+
+
 # ── FastAPI application ──
 
 @asynccontextmanager
@@ -179,6 +197,7 @@ async def lifespan(app: FastAPI):
         create_session_llm=_create_session_llm,
         ws_manager=_state.ws_manager,
         on_mcp_status_change=_broadcast_mcp_status_change,
+        on_mcp_oauth_login_completed=_broadcast_mcp_oauth_login_completed,
         status_cache_ttl_seconds=_state.STATUS_CACHE_TTL_SECONDS,
     )
     _state.bootstrap = bootstrap

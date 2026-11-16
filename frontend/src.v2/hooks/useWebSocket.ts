@@ -196,6 +196,10 @@ export const conversationIdForSessionRestore = (state: {
 
 let singleton: WebSocketHandle | null = null;
 const subscribers = new Set<(data: unknown) => void>();
+export const subscribeWebSocketEvents = (handler: (data: unknown) => void): (() => void) => {
+  subscribers.add(handler);
+  return () => { subscribers.delete(handler); };
+};
 const BROWSER_SESSION_STORAGE_KEY = "minicode.websocket.session_id";
 type SessionStorageHost = { sessionStorage?: Pick<Storage, "getItem" | "setItem"> };
 
@@ -1282,10 +1286,7 @@ export const useWebSocketConnection = () => {
         connect();
       },
       sessionId: browserSessionId,
-      subscribe: (handler) => {
-        subscribers.add(handler);
-        return () => { subscribers.delete(handler); };
-      },
+      subscribe: subscribeWebSocketEvents,
     };
     registerWebSocketSender(singleton.send, () =>
       awaitingSessionRestore && ref.current?.readyState === WebSocket.OPEN
@@ -1374,7 +1375,7 @@ const PERIPHERAL_EVENT_TYPES = new Set<string>([
   "terminal.output", "terminal.resized", "workspace.imported", "file.changed",
   "workspace.project_index.invalidated",
   "terminal.created", "terminal.killed", "terminal.exit", "terminal.list",
-  "terminal.snapshot", "mcp_status", "env.list", "git.pr_status",
+  "terminal.snapshot", "mcp_status", "mcp.oauth.login.completed", "env.list", "git.pr_status",
   "scheduler.list", "background.started", "background.stalled",
   "background.completed",
 ]);
