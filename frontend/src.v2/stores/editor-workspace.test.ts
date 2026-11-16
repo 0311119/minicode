@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "./index";
 import { cachedEditorWorkspaceIndex, flushEditorDrafts } from "./editor-drafts";
-import { clearEditorWorkspaceBufferCacheForTests } from "./shared-helpers";
+import { clearEditorWorkspaceBufferCacheForTests, loadInitialLayout } from "./shared-helpers";
 
 vi.mock("../protocol/ws-outbox", () => ({
   sendClientCommand: vi.fn(),
@@ -319,6 +319,17 @@ describe("editor workspace isolation", () => {
 
     expect(useAppStore.getState().leftSidebarWidth).toBe(520);
     expect(storage.get("minicode.layout.left-width")).toBe("520");
+  });
+
+  it("restores fractional sidebar widths after restart and collapse", () => {
+    expect(loadInitialLayout()).toMatchObject({ leftSidebarWidth: 340, leftSidebarExpandedWidth: 340 });
+
+    useAppStore.getState().setLeftSidebarWidth(333.75);
+    expect(storage.get("minicode.layout.left-width")).toBe("333.75");
+    expect(loadInitialLayout()).toMatchObject({ leftSidebarWidth: 333.75, leftSidebarExpandedWidth: 333.75 });
+
+    useAppStore.getState().setLeftSidebarWidth(0);
+    expect(loadInitialLayout()).toMatchObject({ leftSidebarWidth: 0, leftSidebarExpandedWidth: 333.75 });
   });
 
   it("keeps left resize previews in memory and commits the expanded width only at the end", () => {

@@ -234,7 +234,7 @@ export const persistPanelSlots = (slots: PanelSlot[]) => {
 // ── Layout initialization ──────────────────────────────────────────
 
 export const loadInitialLayout = () => {
-  const left = parseInt(readLS(LS.layout.leftWidth) ?? "", 10);
+  const left = Number(readLS(LS.layout.leftWidth) ?? LEFT_SIDEBAR_DEFAULT_WIDTH);
   const right = parseInt(readLS(LS.layout.rightWidth) ?? "", 10);
   const dock = parseInt(readLS(LS.layout.dockHeight) ?? "", 10);
   const rightOpenRaw = readLS(LS.layout.rightOpen);
