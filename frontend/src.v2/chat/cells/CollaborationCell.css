@@ -1,14 +1,14 @@
-.collaboration-delegated { gap: 2px; font-family: var(--font-ui); font-size: var(--mc-font-body); }
-.collaboration-delegated-row { display: flex; align-items: center; gap: 8px; width: fit-content; max-width: 100%; min-height: 26px; padding: 3px 0; border: 0; background: transparent; color: var(--text-primary); font: inherit; line-height: 1.4; text-align: left; }
-.collaboration-delegated-row[data-started="true"] { color: var(--text-muted); }
-.collaboration-delegated-row .mc-agent-avatar { --agent-avatar-size: 20px; }
-.collaboration-delegated-label { display: inline-flex; align-items: baseline; min-width: 0; max-width: 100%; gap: 0; }
-.collaboration-delegated-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.collaboration-delegated { gap: 2px; font-family: var(--font-ui); font-size: var(--mc-font-reading); font-weight: inherit; }
+.collaboration-delegated-row { display: flex; align-items: flex-start; gap: 6px; width: fit-content; max-width: 100%; padding: 0; border: 0; background: transparent; color: var(--text-secondary); font: inherit; line-height: 20px; text-align: left; }
+.collaboration-delegated-row .mc-agent-avatar { --agent-avatar-size: 16px; margin-block: 2px; }
+.collaboration-delegated-label { min-width: 0; overflow-wrap: break-word; }
+.collaboration-delegated-name { display: inline; }
 .collaboration-completion-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-muted); }
-.collaboration-delegated-start { flex: 0 0 auto; white-space: nowrap; }
-button.collaboration-delegated-row { cursor: pointer; }
-button.collaboration-delegated-row:hover { color: var(--text-secondary); }
-button.collaboration-delegated-row:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 3px; border-radius: 4px; }
+.collaboration-delegated-name[role="button"] { cursor: pointer; border-radius: calc(.25rem * 1.25); }
+@media (hover: hover) {
+  .collaboration-delegated-name[role="button"]:hover { color: var(--text-primary); }
+}
+.collaboration-delegated-name[role="button"]:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 0; }
 .collaboration-delegated-state { color: var(--text-muted); font-size: var(--mc-font-secondary); line-height: 1.6; }
 .collaboration-delegated-error { color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
 .collaboration-parent-message { display: flex; align-items: center; gap: 8px; min-height: 26px; padding: 3px 0; color: var(--text-muted); font: inherit; line-height: 1.4; }

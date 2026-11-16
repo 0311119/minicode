@@ -97,7 +97,7 @@
 .settings-workspace .settings-integration-controls > .settings-integration-search { width: min(224px, 50%); height: 34px; margin: 0; border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); background: var(--surface-page); }
 .settings-mcp-search { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-full); color: var(--text-muted); }
 .settings-mcp-search input { width: min(220px, 18vw); min-width: 100px; padding: 0; border: 0; background: transparent; color: var(--text-primary); font: inherit; outline: none; }
-.settings-navigation-heading > h2 { margin: 0; color: var(--text-primary); font-size: var(--text-lg); font-weight: var(--fw-semibold); line-height: 24px; }
+.settings-navigation-heading > h2 { margin: 0; color: var(--text-primary); font-family: var(--font-brand); font-size: var(--text-lg); font-weight: var(--fw-semibold); line-height: 24px; font-synthesis-weight: auto; }
 
 .settings-workspace .settings-workspace-header {
   grid-column: 2;
@@ -147,7 +147,7 @@
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: var(--text-base);
+  font-size: calc(14px * var(--app-text-scale));
   font-weight: inherit;
   line-height: 18px;
 }
@@ -211,6 +211,8 @@
   font-weight: var(--fw-regular);
 }
 
+.settings-center-tab.settings-search-result { font-weight: var(--font-ui-weight); }
+
 .settings-center-tab:focus-visible,
 .settings-back-button:focus-visible {
   outline: 2px solid var(--focus-ring);
@@ -226,8 +228,9 @@
 
 .settings-nav-empty {
   padding: 12px 10px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: var(--text-xs);
+  line-height: calc(1.25 / 0.875);
 }
 
 /* ── 内容区：标题 / 分组 / 卡片 / 设置行 ──────────────────────────────── */

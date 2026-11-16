@@ -67,18 +67,26 @@ export const CollaborationCell = memo(function CollaborationCell({
         const hasStarted = cell.action === "delegated" && (entry.agentStartedAt !== undefined
           ? entry.agentStartedAt > 0
           : cell.status === "success" && startedAt !== undefined && startedAt > 0);
-        const content = <><AgentAvatar identityKey={entry.agentIdentity || agent?.identityKey || entry.agentId} size="small" showStatus={false} />
-          <span className="collaboration-delegated-label"><span className="collaboration-delegated-name">{label}</span>
+        const open = () => {
+          if (!agent) useAppStore.getState().addSubagent({ id: entry.agentId, role: "subagent", status: entry.agentStatus!,
+            displayName: label, agentPath: entry.agentIdentity }, conversationId);
+          openAgent(agent?.id ?? entry.agentId);
+        };
+        return <div key={entry.agentId} className="collaboration-delegated-row"
+          data-agent-status={agent?.effectiveStatus || entry.agentStatus} data-started={hasStarted}>
+          <AgentAvatar identityKey={entry.agentIdentity || agent?.identityKey || entry.agentId} size="small" showStatus={false} />
+          <span className="collaboration-delegated-label">
+            {canOpen ? <span className="collaboration-delegated-name" role="button" tabIndex={0}
+              aria-label={`打开子智能体：${label}`} title={`查看 ${label} 的工作记录${agent ? ` · ${agent.statusLabel}` : ""}`}
+              onClick={open} onKeyDown={event => {
+                if (event.key === "Enter" || event.key === " ") event.preventDefault();
+                if (event.key === "Enter") open();
+              }} onKeyUp={event => {
+                if (event.key === " ") { event.preventDefault(); open(); }
+              }}>{label}</span> : <span className="collaboration-delegated-name">{label}</span>}
             {hasStarted && <span className="collaboration-delegated-start">开始工作</span>}
-          </span></>;
-        return canOpen ? <button key={entry.agentId} type="button" className="collaboration-delegated-row"
-          aria-label={`打开子智能体：${label}`} title={`查看 ${label} 的工作记录${agent ? ` · ${agent.statusLabel}` : ""}`}
-          data-agent-status={agent?.effectiveStatus || entry.agentStatus} data-started={hasStarted} onClick={() => {
-            if (!agent) useAppStore.getState().addSubagent({ id: entry.agentId, role: "subagent", status: entry.agentStatus!,
-              displayName: label, agentPath: entry.agentIdentity }, conversationId);
-            openAgent(agent?.id ?? entry.agentId);
-          }}>{content}</button>
-          : <div key={entry.agentId} className="collaboration-delegated-row" data-agent-status={agent?.effectiveStatus || entry.agentStatus} data-started={hasStarted}>{content}</div>;
+          </span>
+        </div>;
       })}
       {cell.error && <details className="collaboration-delegated-error">
         <summary>{cell.action === "delegated" ? "启动子智能体" : cell.action === "sent_message" ? "发送消息" : "停止子智能体"}</summary>

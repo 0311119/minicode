@@ -1,7 +1,8 @@
 import { GuardianReviewGlyph, GuardianToolReviews } from "./GuardianReviewCell";
 import { GuardianPatchCell } from "./GuardianPatchCell";
 import { memo, useContext, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { Check, ChevronDown, ChevronRight, Circle, Copy, Pencil } from "lucide-react";
+import { Check, Circle, Copy, Pencil } from "lucide-react";
+import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
 import { Blocks } from "../../lib/icons";
 import type { ActivityCellState } from "./cellTypes";
 import type { ArtifactPreview } from "../../stores/types";
@@ -291,7 +292,7 @@ export const ActivityCell = memo(function ActivityCell({
     return <div className={`activity-cell activity-cell-code-output ${cellStateClass}`} data-status={presentationStatus}>
       <button type="button" className="activity-cell-main-button" aria-label={t(isExpanded ? "收起活动详情" : "展开活动详情")}
         aria-expanded={isExpanded} onClick={() => { userToggled.current = true; setIsExpanded(value => !value); }}>
-        <span>{outputLabel}</span>{isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <span>{outputLabel}</span><ProcessDisclosureChevron expanded={isExpanded} />
       </button>
       {disclosure.mounted && <div ref={disclosure.element} aria-hidden={!isExpanded} style={{ pointerEvents: isExpanded ? "auto" : "none", overflow: "hidden" }}><pre className="activity-cell-expanded activity-cell-output-pre">{cell.outputText}</pre></div>}
       {isExpanded && records.filter(record => record.artifactId).map(record => <button key={record.id} type="button" className="activity-cell-evidence-button" onClick={() => openArtifactPreview({
@@ -310,7 +311,7 @@ export const ActivityCell = memo(function ActivityCell({
       <div className="activity-cell-line">
         {completed ? <button type="button" className="activity-cell-main-button" aria-expanded={isExpanded}
           aria-label={name} onClick={() => { userToggled.current = true; setIsExpanded(value => !value); }}>
-          <span className="activity-cell-name">{name}</span>{isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <span className="activity-cell-name">{name}</span><ProcessDisclosureChevron expanded={isExpanded} />
         </button> : <span className="activity-cell-name" data-processing="true">{name}</span>}
       </div>
       {completed && disclosure.mounted && <div ref={disclosure.element} aria-hidden={!isExpanded}
@@ -412,7 +413,7 @@ export const ActivityCell = memo(function ActivityCell({
 
           {canToggle && (
             <span className="activity-cell-toggle">
-              {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              <ProcessDisclosureChevron expanded={isExpanded} />
             </span>
           )}
         </button>
@@ -695,7 +696,7 @@ function ActivityChangeEvidence({ change, readingKey }: { change: ChangeDetail; 
         setExpanded((value) => !value);
       }}>
         <span className="activity-cell-change-card-path" title={change.path}>{change.path}</span>
-        {change.patch && <ChevronRight size={14} className="mc-process-disclosure" data-expanded={expanded} />}
+        {change.patch && <ProcessDisclosureChevron expanded={expanded} />}
       </button>
       <span className="activity-cell-file-change-stats"><span className="activity-cell-added">+{change.additions}</span><span className="activity-cell-removed">-{change.deletions}</span></span>
       {expanded && change.patch && <button type="button" className="cell-action-btn activity-cell-copy-patch" aria-label={t(copied ? "已复制修改" : "复制修改")} onClick={() => void navigator.clipboard.writeText(change.patch!).then(() => {

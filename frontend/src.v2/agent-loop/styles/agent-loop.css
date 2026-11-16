@@ -56,6 +56,8 @@
 
 .agent-loop-process {
   color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--mc-font-reading);
 }
 
 /* Work area: 进程时间线在视觉上从属于回答区（字号由 ui-polish 定为 secondary）。 */
@@ -148,12 +150,40 @@
   color: var(--text-secondary);
 }
 
-/* ── Process summary（尺寸/字重由 ui-polish 接管，仅保留布局与图标色）─── */
+/* Worked-for uses the native transparent inline ghost control. */
 
 .agent-loop-process-summary {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
+  justify-self: start;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 0;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: calc(.5rem * 1.25);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--mc-font-reading);
+  font-weight: inherit;
+  line-height: 20px;
+  box-shadow: none;
+  cursor: pointer;
+  transition: none;
+}
+
+@media (hover: hover) {
+  .agent-loop-process-summary:not(.agent-loop-process-summary-static):hover {
+    color: var(--text-primary);
+  }
+}
+
+.agent-loop-process-summary:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
 .agent-loop-process-summary-static {
@@ -168,21 +198,19 @@
 
 .agent-loop-process-summary-status {
   display: inline-block;
-  color: var(--text-muted);
+  color: inherit;
 }
 
 .agent-loop-process-summary-status-label {
   display: inline-block;
-  font-size: var(--text-base);
-  line-height: 1.45;
+  font: inherit;
 }
 
 .agent-loop-process-summary-failure {
   display: inline-block;
   margin-left: 0.35em;
   color: var(--text-muted);
-  font-size: var(--text-base);
-  line-height: 1.45;
+  font: inherit;
 }
 
 .agent-loop-process-summary-icon {
@@ -194,7 +222,7 @@
 }
 
 .agent-loop-process-summary svg {
-  color: var(--text-muted);
+  color: inherit;
 }
 
 .agent-loop-done-icon {
@@ -245,17 +273,26 @@
 
 .agent-loop-process-cell .activity-cell-main-button,
 .agent-loop-process-cell .exec-cell-header-button {
+  --agent-activity-summary-color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
   flex-wrap: nowrap;
   overflow: hidden;
-  min-height: 30px;
-  padding: 3px 0;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 0;
+  gap: 4px;
+  padding: 0;
   border: 0;
-  border-radius: 0;
+  border-radius: calc(.5rem * 1.25);
   background: transparent;
-  font-size: var(--text-sm);
+  color: var(--agent-activity-summary-color);
+  font-family: var(--font-ui);
+  font-size: var(--mc-font-reading);
+  font-weight: inherit;
+  line-height: 20px;
   white-space: nowrap;
-  transition:
-    background-color var(--transition-fast);
+  transition: none;
 }
 
 .agent-loop-process-cell .activity-cell-main-button:disabled {
@@ -264,11 +301,43 @@
   opacity: 1;
 }
 
-.agent-loop-process-cell .activity-cell-main-button[data-clickable="true"]:hover,
-.agent-loop-process-cell .exec-cell-header-button:hover {
-  border: 0;
-  background-color: var(--workbench-hover);
-  border-radius: var(--radius-sm);
+.agent-loop-process-cell :is(.activity-cell-main-button, .exec-cell-header-button):focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+}
+
+.agent-loop-process-cell :is(.activity-cell-main-button, .exec-cell-header-button) > :is(
+  .activity-cell-tool-icon,
+  .activity-cell-file-change-icon,
+  .activity-cell-dot,
+  .exec-cell-status-badge
+) {
+  margin-right: 4px;
+}
+
+.agent-loop-process-cell :is(.activity-cell-main-button, .exec-cell-header-button) .mc-process-disclosure {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  opacity: 0;
+}
+
+.agent-loop-process-cell :is(.activity-cell-main-button, .exec-cell-header-button):focus-visible .mc-process-disclosure {
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+.agent-loop-process-cell :is(.activity-cell-main-button, .exec-cell-header-button)[aria-expanded="true"] .mc-process-disclosure {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .agent-loop-process-cell :is(.activity-cell-main-button, .exec-cell-header-button):enabled:hover:not(:has([data-agent-activity-file-link]:hover)) {
+    --agent-activity-summary-color: var(--text-primary);
+  }
+
+  .agent-loop-process-cell :is(.activity-cell-main-button, .exec-cell-header-button):enabled:hover:not(:has([data-agent-activity-file-link]:hover)) .mc-process-disclosure {
+    opacity: 1;
+  }
 }
 
 /* Provider retry rows are transcript status text as well. Keep their icon and
@@ -289,18 +358,14 @@
 }
 
 .agent-loop-process-cell .activity-cell[data-provider-retry="true"] .activity-cell-name {
-  color: var(--text-muted);
-  font-weight: var(--fw-regular);
+  color: var(--agent-activity-summary-color);
+  font-weight: inherit;
   background: none;
   background-image: none;
   background-clip: border-box;
   -webkit-background-clip: border-box;
   -webkit-text-fill-color: currentColor;
   animation: none;
-}
-
-.agent-loop-process-cell .activity-cell[data-provider-retry="true"] .activity-cell-name[data-failed="true"] {
-  color: var(--text-muted);
 }
 
 .agent-loop-process-cell .activity-cell-provider-icon {
@@ -391,11 +456,15 @@
 }
 
 .agent-loop-process-cell .activity-cell-name,
-.agent-loop-process-cell .exec-cell-title {
+.agent-loop-process-cell .exec-cell-title,
+.agent-loop-process-cell .activity-cell-detail,
+.agent-loop-process-cell .activity-cell-file-change-target,
+.agent-loop-process-cell .exec-cell-command-preview {
   font-family: var(--font-ui);
-  font-size: var(--text-sm);
-  font-weight: var(--fw-regular);
-  line-height: 1.5;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  color: var(--agent-activity-summary-color);
 }
 
 .agent-loop-process-cell .activity-cell-file-change-target,
@@ -444,13 +513,20 @@
   font-size: var(--text-sm);
 }
 
-.agent-loop-process-chevron {
+.agent-loop-process-summary .mc-process-disclosure.agent-loop-process-chevron {
   flex-shrink: 0;
-  transition: transform var(--transition-fast);
+  opacity: 0;
+  transition-duration: 150ms;
 }
 
-.agent-loop-process-summary[aria-expanded="true"] .agent-loop-process-chevron {
-  transform: rotate(90deg);
+.agent-loop-process-summary:focus-visible .agent-loop-process-chevron {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .agent-loop-process-summary:hover .agent-loop-process-chevron {
+    opacity: 1;
+  }
 }
 
 .agent-loop-diff-area .diff-cell-stats {
@@ -557,27 +633,52 @@
 .agent-loop-timeline-group-title {
   display: flex;
   align-items: center;
-  min-height: 30px;
-  width: 100%;
-  gap: 6px;
-  padding: 3px 0;
+  min-height: 0;
+  width: fit-content;
+  max-width: 100%;
+  gap: 4px;
+  padding: 0;
   border: 0;
-  border-radius: 0;
+  border-radius: calc(.5rem * 1.25);
   background: transparent;
   color: var(--text-muted);
-  font-family: var(--font-prose);
-  font-size: var(--text-sm);
-  line-height: 1.5;
-  font-weight: var(--fw-regular);
+  font-family: var(--font-ui);
+  font-size: var(--mc-font-reading);
+  line-height: 20px;
+  font-weight: inherit;
   text-align: left;
   cursor: pointer;
-  transition:
-    background-color var(--transition-fast);
+  transition: none;
 }
 
-.agent-loop-timeline-group-title:hover {
-  background: transparent;
-  color: var(--text-secondary);
+@media (hover: hover) {
+  .agent-loop-timeline-group-title:hover {
+    color: var(--text-primary);
+  }
+}
+
+.agent-loop-timeline-group-title:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+}
+
+.agent-loop-timeline-group-title .mc-process-disclosure {
+  opacity: 0;
+}
+
+.agent-loop-timeline-group-title:focus-visible .mc-process-disclosure,
+.agent-loop-timeline-group-title[aria-expanded="true"] .mc-process-disclosure {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .agent-loop-timeline-group-title:hover .mc-process-disclosure {
+    opacity: 1;
+  }
+}
+
+.agent-loop-timeline-group-title:focus-visible .mc-process-disclosure {
+  color: var(--text-primary);
 }
 
 .agent-loop-timeline-group[data-group-expanded="true"] > .agent-loop-timeline-group-title {
@@ -599,6 +700,10 @@
 
 .agent-loop-timeline-group-chevron {
   margin-left: 0;
+}
+
+.agent-loop-timeline-group-icon {
+  margin-right: 4px;
 }
 
 .agent-loop-timeline-group-label,
@@ -639,27 +744,15 @@
   color: inherit;
 }
 
-.agent-loop-process-cell .exec-cell-title {
-  color: var(--text-muted);
-  font-family: var(--font-ui);
-  font-weight: var(--fw-regular);
-}
-
-.agent-loop-process-cell .activity-cell-detail,
-.agent-loop-process-cell .activity-cell-detail-path,
-.agent-loop-process-cell .activity-cell-file-change-target {
+.agent-loop-process-cell .activity-cell-detail-path {
   font-family: var(--font-ui);
   font-size: var(--text-sm);
-  font-weight: var(--fw-regular);
+  font-weight: inherit;
   line-height: 1.5;
 }
 
 .agent-loop-process-cell .exec-cell-command-preview {
   flex: 0 1 auto;
-  font-family: var(--font-ui);
-  font-size: var(--text-sm);
-  font-weight: var(--fw-regular);
-  line-height: 1.5;
 }
 
 .agent-loop-process-cell .activity-cell-detail {

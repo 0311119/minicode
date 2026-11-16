@@ -60,7 +60,14 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
   font-family: var(--font-ui);
 }
 
-#root :where(button, a, [role="button"], [role="tab"], [role="menuitem"], [role="option"]):focus-visible {
+#root :where(button, a, [role="button"], [role="tab"], [role="menuitem"], [role="option"]):not(:where(
+  .agent-loop-process-summary,
+  .activity-cell-main-button,
+  .exec-cell-header-button,
+  .agent-loop-timeline-group-title,
+  .stream-error-summary,
+  .collaboration-delegated-name
+)):focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
@@ -497,8 +504,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 }
 
 .agent-loop-work-area,
-.agent-loop-turn,
-.agent-loop-process {
+.agent-loop-turn {
   font-family: var(--font-ui);
   font-size: var(--text-base) !important;
 }
@@ -524,37 +530,6 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   padding-bottom: 12px;
   margin-bottom: 12px;
   border-bottom: 1px solid var(--border-subtle);
-}
-
-#root .agent-loop-process-summary,
-#root .chat-turn-process-summary {
-  justify-self: start;
-  width: fit-content;
-  max-width: 100%;
-  min-height: 26px !important;
-  gap: 5px;
-  padding: 1px 2px !important;
-  border: 0 !important;
-  border-radius: var(--radius-sm) !important;
-  background: transparent !important;
-  color: var(--text-muted) !important;
-  font-size: var(--mc-font-body) !important;
-  font-weight: var(--fw-regular) !important;
-  line-height: 1.35;
-  box-shadow: none !important;
-  transition: color var(--duration-micro) var(--easing-standard),
-              background-color var(--duration-micro) var(--easing-standard) !important;
-}
-
-#root .agent-loop-process-summary:hover,
-#root .chat-turn-process-summary:hover {
-  background: var(--surface-hover) !important;
-  color: var(--text-primary) !important;
-}
-
-#root .agent-loop-process-summary :where(svg, .agent-loop-process-summary-icon) {
-  width: 15px;
-  height: 15px;
 }
 
 .agent-loop-process code,
@@ -880,6 +855,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 }
 
 .mc-process-disclosure { transition: transform var(--transition-fast); }
+.mc-process-disclosure[data-source-icon="Hc2f"] { transition: transform 300ms cubic-bezier(.4, 0, .2, 1); }
 .mc-process-disclosure[data-expanded="true"] { transform: rotate(90deg); }
 @keyframes mc-process-details-in {
   from { opacity: 0; transform: translateY(-2px); }

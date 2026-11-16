@@ -54,15 +54,17 @@ describe("CollaborationCell agent navigation", () => {
     render(<CollaborationCell cell={cell} conversationId="collaboration-owner" />);
     expect(screen.getByText("开始工作")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /子任务详情/ })).toBeNull();
-    expect(screen.getByRole("button", { name: "打开子智能体：Ada" }).textContent).toBe("Ada开始工作");
-    fireEvent.click(screen.getByRole("button", { name: "打开子智能体：Ada" }));
+    const name = screen.getByRole("button", { name: "打开子智能体：Ada" });
+    expect(name.textContent).toBe("Ada");
+    expect(name.closest(".collaboration-delegated-row")?.textContent).toBe("Ada开始工作");
+    fireEvent.click(name);
     expect(useAppStore.getState().focusedSubagentId).toBe("worker-a");
     expect(useAppStore.getState().rightStackTab).toBe("subagents");
     expect(useAppStore.getState().rightPanelOpen).toBe(true);
     expect(useAppStore.getState().rightStackTab).toBe("subagents");
   });
 
-  it("keeps only the real glyph and name clickable without an instruction disclosure", () => {
+  it("keeps only the real name clickable without an instruction disclosure", () => {
     const { container } = render(<CollaborationCell cell={{ ...cell, collapsed: true }} conversationId="collaboration-owner" />);
     expect(screen.queryByText("检查页面布局")).toBeNull();
     expect(screen.queryByText("委派指令")).toBeNull();
@@ -71,6 +73,48 @@ describe("CollaborationCell agent navigation", () => {
     expect(container.querySelector(".mc-agent-avatar-status")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "打开子智能体：Ada" }));
     expect(useAppStore.getState().focusedSubagentId).toBe("worker-a");
+  });
+
+  it("opens work records on Enter keydown and Space keyup only from the real name", () => {
+    useAppStore.setState({ rightPanelOpen: false });
+    render(<CollaborationCell cell={cell} conversationId="collaboration-owner" />);
+    const name = screen.getByRole("button", { name: "打开子智能体：Ada" });
+    const row = name.closest(".collaboration-delegated-row")!;
+    const suffix = row.querySelector(".collaboration-delegated-start")!;
+    const avatar = row.querySelector(".mc-agent-avatar")!;
+    expect(name.tagName).toBe("SPAN");
+    expect(name.textContent).toBe("Ada");
+    expect(name.tabIndex).toBe(0);
+    expect(suffix.parentElement).toBe(name.parentElement);
+    act(() => name.focus());
+    expect(document.activeElement).toBe(name);
+
+    for (const target of [suffix, avatar]) {
+      fireEvent.click(target);
+      fireEvent.keyDown(target, { key: "Enter" });
+      fireEvent.keyUp(target, { key: "Enter" });
+      fireEvent.keyDown(target, { key: " " });
+      fireEvent.keyUp(target, { key: " " });
+      expect(useAppStore.getState().focusedSubagentId).toBeNull();
+      expect(useAppStore.getState().rightStackTab).toBe("tasks");
+      expect(useAppStore.getState().rightPanelOpen).toBe(false);
+    }
+
+    expect(fireEvent.keyDown(name, { key: "Enter" })).toBe(false);
+    expect(useAppStore.getState().focusedSubagentId).toBe("worker-a");
+    expect(useAppStore.getState().rightStackTab).toBe("subagents");
+    expect(useAppStore.getState().rightPanelOpen).toBe(true);
+    act(() => useAppStore.setState({ focusedSubagentId: null, rightStackTab: "tasks", rightPanelOpen: false }));
+    fireEvent.keyUp(name, { key: "Enter" });
+    expect(useAppStore.getState().focusedSubagentId).toBeNull();
+    expect(fireEvent.keyDown(name, { key: " " })).toBe(false);
+    expect(useAppStore.getState().focusedSubagentId).toBeNull();
+    expect(useAppStore.getState().rightStackTab).toBe("tasks");
+    expect(useAppStore.getState().rightPanelOpen).toBe(false);
+    expect(fireEvent.keyUp(name, { key: " " })).toBe(false);
+    expect(useAppStore.getState().focusedSubagentId).toBe("worker-a");
+    expect(useAppStore.getState().rightStackTab).toBe("subagents");
+    expect(useAppStore.getState().rightPanelOpen).toBe(true);
   });
 
   it("resolves a named message recipient to the same child", () => {
@@ -183,7 +227,9 @@ describe("CollaborationCell agent navigation", () => {
     expect(artwork).toBeTruthy();
     act(() => useAppStore.setState((state) => ({ subagents: state.subagents.map((agent) => ({ ...agent, status: "done" as const })) })));
     view.rerender(<CollaborationCell cell={cell} conversationId="collaboration-owner" />);
-    expect(screen.getByRole("button", { name: "打开子智能体：Ada" }).textContent).toBe("Ada开始工作");
+    const name = screen.getByRole("button", { name: "打开子智能体：Ada" });
+    expect(name.textContent).toBe("Ada");
+    expect(name.closest(".collaboration-delegated-row")?.textContent).toBe("Ada开始工作");
     expect(avatar.getAttribute("data-identity-index")).toBe(identity);
     expect(view.container.querySelector(".mc-agent-avatar-art")!.getAttribute("src")).toBe(artwork);
     fireEvent.click(screen.getByRole("button", { name: "打开子智能体：Ada" }));
@@ -194,7 +240,9 @@ describe("CollaborationCell agent navigation", () => {
     const name = "Editor question defaults ".repeat(20).trim();
     useAppStore.setState((state) => ({ subagents: state.subagents.map((agent) => ({ ...agent, teammateName: name })) }));
     const { container } = render(<CollaborationCell cell={cell} conversationId="collaboration-owner" />);
-    const row = screen.getByRole("button", { name: `打开子智能体：${name}` });
+    const nameButton = screen.getByRole("button", { name: `打开子智能体：${name}` });
+    const row = nameButton.closest(".collaboration-delegated-row")!;
+    expect(nameButton.textContent).toBe(name);
     expect(row.textContent).toBe(`${name}开始工作`);
     expect(container.querySelector(".collaboration-delegated-label > .collaboration-delegated-name")?.textContent).toBe(name);
     expect(container.querySelector(".collaboration-delegated-label > .collaboration-delegated-start")?.textContent).toBe("开始工作");
@@ -211,7 +259,9 @@ describe("CollaborationCell agent navigation", () => {
   it("keeps an actual start receipt after that child is queued for another turn", () => {
     useAppStore.setState((state) => ({ subagents: state.subagents.map((agent) => ({ ...agent, status: "pending" as const, startedAt: 0 })) }));
     render(<CollaborationCell cell={{ ...cell, entries: [{ ...cell.entries[0], agentStartedAt: 100 }] }} conversationId="collaboration-owner" />);
-    expect(screen.getByRole("button", { name: "打开子智能体：Ada" }).textContent).toBe("Ada开始工作");
+    const name = screen.getByRole("button", { name: "打开子智能体：Ada" });
+    expect(name.textContent).toBe("Ada");
+    expect(name.closest(".collaboration-delegated-row")?.textContent).toBe("Ada开始工作");
   });
 
   it("does not turn owned resources or a preflight failure into a started worker", () => {
@@ -223,7 +273,9 @@ describe("CollaborationCell agent navigation", () => {
 
   it("retains the real execution start even when the child later fails", () => {
     render(<CollaborationCell cell={{ ...cell, status: "failed", entries: [{ ...cell.entries[0], agentStartedAt: 100, agentStatus: "error" }] }} conversationId="collaboration-owner" />);
-    expect(screen.getByRole("button", { name: "打开子智能体：Ada" }).textContent).toBe("Ada开始工作");
+    const name = screen.getByRole("button", { name: "打开子智能体：Ada" });
+    expect(name.textContent).toBe("Ada");
+    expect(name.closest(".collaboration-delegated-row")?.textContent).toBe("Ada开始工作");
   });
 
   it("projects a child's actual parent message as a work record without inventing a parent avatar", () => {

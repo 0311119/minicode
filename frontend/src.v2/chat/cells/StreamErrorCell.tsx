@@ -1,4 +1,5 @@
-import { streamErrorChevronIcon, streamErrorIcon } from "../../lib/stream-error-icon";
+import { streamErrorIcon } from "../../lib/stream-error-icon";
+import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
 import { RollingNumber } from "../../components/RollingNumber";
 import { useI18n } from "../../i18n";
 import { useTranscriptSearch } from "../TranscriptSearchContext";
@@ -27,9 +28,7 @@ export function StreamErrorCell({ cell }: { cell: ActivityCellState }) {
         </svg>
         <span className="stream-error-label">{summary}{numbered && <> <span className="stream-error-counter"><RollingNumber value={progress.retryAttempt!} />/{progress.maxRetries}</span></>}</span>
       </span>
-      <svg width={12} height={12} viewBox={streamErrorChevronIcon.viewBox} fill="currentColor" className="stream-error-chevron mc-process-disclosure" data-expanded={expanded} aria-hidden="true" data-source-icon="stream-error-chevron">
-        <path d={streamErrorChevronIcon.path} />
-      </svg>
+      <ProcessDisclosureChevron expanded={expanded} className="stream-error-chevron" />
     </button>
     {disclosure.mounted && <div ref={disclosure.element} aria-hidden={!expanded} style={{ pointerEvents: expanded ? "auto" : "none" }}>
       {details.map((detail, index) => <div key={index} className="stream-error-details">{detail}</div>)}

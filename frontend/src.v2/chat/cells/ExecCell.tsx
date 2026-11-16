@@ -1,6 +1,7 @@
 import { GuardianCommandDenial, GuardianReviewGlyph, GuardianToolReviews } from "./GuardianReviewCell";
 import { GuardianManualApproval } from "./GuardianManualApproval";
-import { Check, ChevronRight, Copy } from "../../lib/icons";
+import { Check, Copy } from "../../lib/icons";
+import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
 import { useContext, useEffect, useRef, useState } from "react";
 import type { ExecCellState } from "./cellTypes";
 import { StatusIcon } from "../../components/icons";
@@ -136,7 +137,7 @@ export function ExecCell({
             && <span className="exec-cell-command-preview" title={target}>{target}</span>}
           {!cell.guardianDeclined && Boolean(cell.automaticApprovalReviews?.length) && <GuardianReviewGlyph />}
           <span className="exec-cell-toggle" aria-hidden="true">
-            <ChevronRight size={14} className="mc-process-disclosure" data-expanded={expanded} />
+            <ProcessDisclosureChevron expanded={expanded} />
           </span>
         </button>
       </div>

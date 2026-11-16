@@ -33,7 +33,7 @@ it("restores and coalesces 429, ordinary 503 and absent HTTP evidence without re
   fireEvent.click(summary);
   expect(screen.getByText("Original HTTP 429 detail https://example.com/request")).toBeTruthy();
   expect(rendered.container.querySelector("a")).toBeNull();
-  expect(rendered.container.querySelector('[data-source-icon="stream-error-chevron"]')?.getAttribute("width")).toBe("12");
+  expect(rendered.container.querySelector('[data-source-icon="Hc2f"]')?.getAttribute("width")).toBe("14");
   const ordinary = retry(2, { status_code: 503, provider_error_code: "controlled_retry" });
   rendered.rerender(view(projected([busy, ordinary])));
   expect(screen.getByRole("button", { name: /Reconnecting 2\/5/ })).toBe(summary);

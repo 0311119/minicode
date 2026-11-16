@@ -1,4 +1,5 @@
-import { ChevronRight, CircleAlert } from "lucide-react";
+import { CircleAlert } from "lucide-react";
+import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
 import type { AgentTurnStatus } from "../projection/project-turn";
 import { useSharedSecondTick } from "../../lib/shared-tick";
 import { useI18n, type Translate } from "../../i18n";
@@ -94,7 +95,7 @@ export function AgentProcessSummary({
         onClick={onToggle}
       >
         {content}
-        <ChevronRight size={14} className="agent-loop-process-chevron" aria-hidden="true" />
+        <ProcessDisclosureChevron expanded={processExpanded} className="agent-loop-process-chevron" />
       </button>
     </div>
   );

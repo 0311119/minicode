@@ -1,6 +1,7 @@
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type React from "react";
-import { ChevronDown, ChevronRight, PencilLine, TerminalSquare } from "../../lib/icons";
+import { PencilLine, TerminalSquare } from "../../lib/icons";
+import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
 import type { AgentLoopProcessCell } from "../projection/project-turn";
 import type { RenderAgentCell } from "./AgentTurn";
 import { withStableRenderKeys } from "./renderKeys";
@@ -276,7 +277,7 @@ const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups,
         <span className={liveGroup ? "agent-loop-timeline-group-live-title" : "agent-loop-timeline-group-label"} title={title}>{title}</span>
         {liveGroup && <LiveWave />}
         <span className="agent-loop-timeline-group-chevron" aria-hidden="true">
-          <ChevronRight size={14} className="mc-process-disclosure" data-expanded={expanded} />
+          <ProcessDisclosureChevron expanded={expanded} />
         </span>
       </button>
       {disclosure.mounted && (
@@ -310,7 +311,7 @@ function CollapsibleThinkingCell({ cell, renderCell }: { cell: Extract<AgentLoop
       >
         <span>{caption}</span>
         <span className="agent-loop-timeline-group-chevron" aria-hidden="true">
-          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <ProcessDisclosureChevron expanded={expanded} />
         </span>
       </button>
       {expanded && (
