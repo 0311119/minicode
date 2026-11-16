@@ -300,4 +300,5 @@ async def test_editing_mcp_settings_preserves_unedited_omissions_and_can_clear_o
     for patch, expected in (({}, ["code_mode"]), ({"omit_tools_from": []}, []), ({"omit_tools_from": None}, None)):
         await mcp_service.update_mcp_server(manager, {**base, **patch}, config_change_hook=_noop_hook)
         assert saved["data"]["servers"]["fixture"].get("omit_tools_from") == expected
-    assert manager.reloaded == 3
+    assert manager.reloaded == 2
+    assert saved["writes"] == 2

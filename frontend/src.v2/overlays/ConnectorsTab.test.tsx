@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
+import { sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { useAppStore } from "../stores";
 import { ConnectorsTab } from "./ConnectorsTab";
 import { handlePeripheralEvent } from "../chat/peripheralEvents";
@@ -20,7 +20,6 @@ vi.hoisted(() => {
 });
 
 const awaitCommandResult = vi.hoisted(() => vi.fn());
-const confirmAction = vi.hoisted(() => vi.fn().mockResolvedValue(true));
 const pushToastMock = vi.hoisted(() => vi.fn());
 const nativeSandbox = vi.hoisted(() => ({ desktop: vi.fn(), clearData: vi.fn() }));
 
@@ -35,7 +34,6 @@ vi.mock("../protocol/ws-outbox", () => ({
   LONG_COMMAND_RESULT_TIMEOUT_MS: 300_000,
 }));
 
-vi.mock("./DialogService", () => ({ showConfirm: confirmAction }));
 vi.mock("./ToastContainer", () => ({ pushToast: pushToastMock }));
 
 describe("ConnectorsTab MCP lifecycle states", () => {
@@ -67,23 +65,17 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     cleanup();
   });
 
-  it("keeps runtime evidence in each server detail and the list focused on settings and enablement", () => {
+  it("uses the reported authentication capability and readonly configuration in the server rows", () => {
     render(<ConnectorsTab />);
     expect(screen.queryByText("Authentication required")).toBeNull();
+    expect(screen.getByRole("button", { name: "登录 needs-login" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "登录 down" })).toBeNull();
     expect(screen.queryByRole("button", { name: "重启 down" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "刷新 MCP 服务" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "编辑 needs-login" }));
-    expect(screen.getByText("需要登录")).toBeTruthy();
-    expect(screen.getByText("未登录")).toBeTruthy();
-    expect(screen.getByText("Authentication required")).toBeTruthy();
-    expect(screen.getByText("需要处理")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    expect(screen.getByRole("button", { name: "编辑 down" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("switch", { name: "停用 down" })).toHaveProperty("disabled", true);
     fireEvent.click(screen.getByRole("button", { name: "编辑 down" }));
-    expect(screen.getByText("失败")).toBeTruthy();
-    expect(screen.getByText("connection refused")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "返回" }));
-    fireEvent.click(screen.getByRole("button", { name: "编辑 flaky" }));
-    expect(screen.getByText("正在重连")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "MCP 服务编辑器" })).toBeNull();
+    expect(useAppStore.getState().mcpServers.find(server => server.name === "down")?.lastError).toBe("connection refused");
   });
 
   it("shows configured MCP services without a static marketplace", () => {
@@ -95,11 +87,11 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     expect(screen.queryByText(/^市场/)).toBeNull();
   });
 
-  it("groups the backend's actual plugin servers and opens their original runtime evidence", async () => {
+  it("groups the backend's actual plugin identities with authentication-only controls", () => {
     const event = normalizeInboundServerEvent({ type: "mcp_status", servers: [
       { name: "node_repl", status: "connected", source: "user", plugin_id: null, plugin_server_name: null },
       { name: "plugin:review@local:code-review", status: "error", source: "plugin:review@local",
-        plugin_id: "review@local", plugin_server_name: "code-review", phase: "failed", error: "actual plugin server error" },
+        plugin_id: "review@local", plugin_server_name: "code-review", phase: "auth_required", auth_status: "not_logged_in", error: "actual plugin server error" },
       { name: "cua_repl", status: "connected", source: "builtin:cua_repl:local", plugin_id: "computer-use@local", plugin_server_name: "cua_repl" },
     ] });
     expect(event).toBeTruthy();
@@ -111,14 +103,10 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     expect(within(servers).queryByText("code-review")).toBeNull();
     expect(within(plugins).getByText("code-review")).toBeTruthy();
     expect(within(plugins).getByText("cua_repl")).toBeTruthy();
-    fireEvent.click(within(plugins).getByRole("button", { name: "编辑 code-review" }));
-    expect(screen.getByText("actual plugin server error").style.whiteSpace).toBe("pre-wrap");
-    expect(screen.getByRole("heading", { name: "code-review" })).toBeTruthy();
-    expect(screen.queryByRole("textbox", { name: "启动命令" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "重启 code-review" }));
-    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
-      type: "mcp.restart", name: "plugin:review@local:code-review",
-    }), "mcp.restart", expect.anything()));
+    expect(within(plugins).getByRole("button", { name: "登录 code-review" })).toBeTruthy();
+    expect(within(plugins).queryByRole("button", { name: "编辑 code-review" })).toBeNull();
+    expect(within(plugins).queryByRole("switch")).toBeNull();
+    expect(useAppStore.getState().mcpServers.find(server => server.name === "plugin:review@local:code-review")?.lastError).toBe("actual plugin server error");
   });
 
   it("offers app data clearing only with its native sandbox and waits for its actual result", async () => {
@@ -153,9 +141,10 @@ describe("ConnectorsTab MCP lifecycle states", () => {
   });
 
   it("starts OAuth only from the explicit login action and waits for completion", async () => {
+    let finish!: (value: unknown) => void;
+    awaitCommandResult.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     render(<ConnectorsTab />);
-
-    fireEvent.click(screen.getByRole("button", { name: "编辑 needs-login" }));
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "登录 needs-login" }));
 
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
@@ -164,39 +153,12 @@ describe("ConnectorsTab MCP lifecycle states", () => {
       conversation_id: "mcp-test-owner",
       workspace_root: "C:/mcp-test-workspace",
     }, "mcp.oauth.login", { timeoutMs: 300_000 }));
-  });
-
-  it("shows a compact progress line while connecting", () => {
-    useAppStore.setState({
-      mcpServers: [
-        {
-          name: "booting",
-          status: "starting",
-          phase: "connecting",
-          progress: { operation: "connect", message: "Connecting...", status: "running" },
-        },
-      ],
-    });
-
-    render(<ConnectorsTab />);
-
-    fireEvent.click(screen.getByRole("button", { name: "编辑 booting" }));
-    expect(screen.getByText("连接中")).toBeTruthy();
-    expect(screen.getByText("正在连接…")).toBeTruthy();
-  });
-
-  it("shows verified OAuth state only when the runtime reports it", () => {
-    useAppStore.setState({
-      mcpServers: [{ name: "linear", status: "connected", phase: "connected", authStatus: "oauth", tools: 4 }],
-    });
-
-    render(<ConnectorsTab />);
-
-    fireEvent.click(screen.getByRole("button", { name: "编辑 linear" }));
-    expect(screen.getByText("OAuth 已登录")).toBeTruthy();
-    expect(screen.queryByText("4 个工具")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "查看 MCP 内容 linear" }));
-    expect(screen.getByText("4 个工具")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "登录 needs-login" })).toHaveProperty("disabled", true);
+    expect(screen.getByText("正在开始…")).toBeTruthy();
+    await act(async () => finish({ type: "command.result", command: "mcp.oauth.login", level: "error", message: "provider rejected login" }));
+    expect(screen.getByRole("button", { name: "登录 needs-login" })).toHaveProperty("disabled", false);
+    expect(useAppStore.getState().mcpServers.find(server => server.name === "needs-login")?.authStatus).toBe("not_logged_in");
+    expect(pushToastMock.mock.calls.some(([message]) => String(message).includes("provider rejected login"))).toBe(true);
   });
 
   it("submits independent STDIO argument rows and the local process fields", async () => {
@@ -208,15 +170,15 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "命令参数 1" }), { target: { value: "two words" } });
     fireEvent.click(screen.getByRole("button", { name: "添加参数" }));
     fireEvent.change(screen.getByRole("textbox", { name: "命令参数 2" }), { target: { value: '--path="C:\\Program Files\\tool"' } });
-    fireEvent.change(screen.getByRole("textbox", { name: "环境变量名称" }), { target: { value: "TOKEN" } });
-    fireEvent.change(screen.getByRole("textbox", { name: "TOKEN的值" }), { target: { value: "local-secret" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "环境变量名称" }), { target: { value: " TOKEN " } });
+    fireEvent.change(screen.getByRole("textbox", { name: "TOKEN 的值" }), { target: { value: "local-secret" } });
     fireEvent.change(screen.getByRole("textbox", { name: "透传变量 1" }), { target: { value: "USERPROFILE" } });
     fireEvent.change(screen.getByRole("textbox", { name: "工作目录" }), { target: { value: "C:\\workspace" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
       type: "mcp.add", name: "quoted", transport: "stdio", command: "node",
-      args: ["two words", '--path="C:\\Program Files\\tool"'], env: { TOKEN: "local-secret" },
+      args: ["two words", '--path="C:\\Program Files\\tool"'], env: { " TOKEN ": "local-secret" },
       env_vars: ["USERPROFILE"], cwd: "C:\\workspace", auto_start: true,
     }, "mcp.add", { timeoutMs: 300_000 }));
     await waitFor(() => expect(screen.queryByRole("textbox", { name: "服务名称" })).toBeNull());
@@ -288,7 +250,7 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     expect(pushToastMock).toHaveBeenCalledWith("saved; runtime unavailable", "warning");
   });
 
-  it.each(["toggle", "restart", "remove"] as const)("shows the actual warning for MCP %s instead of a success toast", async action => {
+  it.each(["toggle", "remove"] as const)("shows the actual warning for MCP %s instead of a success toast", async action => {
     useAppStore.setState({ mcpServers: [{ name: "warning-server", status: "connected", phase: "connected", editable: true, autoStart: true }] });
     awaitCommandResult.mockResolvedValueOnce({ type: "command.result", command: `mcp.${action}`, level: "warning",
       message: `actual ${action} runtime warning`, data: { configuration_saved: true, runtime_applied: false } });
@@ -296,7 +258,7 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     if (action === "toggle") fireEvent.click(screen.getByRole("switch", { name: "停用 warning-server" }));
     else {
       fireEvent.click(screen.getByRole("button", { name: "编辑 warning-server" }));
-      fireEvent.click(screen.getByRole("button", { name: action === "restart" ? "重启 warning-server" : "卸载" }));
+      fireEvent.click(screen.getByRole("button", { name: "卸载" }));
     }
     await waitFor(() => expect(pushToastMock).toHaveBeenCalledWith(`actual ${action} runtime warning`, "warning"));
     expect(pushToastMock.mock.calls.some(([, tone]) => tone === "success")).toBe(false);
@@ -329,11 +291,11 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     fireEvent.click(screen.getByRole("button", { name: "添加参数" }));
     fireEvent.change(screen.getByRole("textbox", { name: "命令参数 2" }), { target: { value: "--updated" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
       type: "mcp.update", original_name: "docs", name: "docs", transport: "stdio", command: "node", args: ["server.js", "--updated"],
       cwd: "C:\\workspace", env: { TOKEN: "secret" }, env_vars: [{ name: "REMOTE_TOKEN", source: "remote" }],
-      environment_id: "remote-owner", auto_start: false,
-    }, "mcp.update", { timeoutMs: 300_000 }));
+      environment_id: "remote-owner", auto_start: false, changed_fields: ["args"],
+    }), "mcp.update", { timeoutMs: 300_000 }));
   });
 
   it.each(["sse", "ws"] as const)("preserves existing %s configuration without offering unsupported creation controls", async transport => {
@@ -349,11 +311,13 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     expect(screen.queryByRole("textbox", { name: "OAuth 客户端 ID" })).toBeNull();
     fireEvent.change(screen.getByRole("textbox", { name: "服务地址" }), { target: { value: "https://mcp.example/updated" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
       type: "mcp.update", original_name: "legacy", name: "legacy", transport,
-      url: "https://mcp.example/updated", headers: { "X-Region": "cn" }, headers_helper: "node headers.js", auto_start: false,
-      ...(transport === "sse" ? { oauth: { client_id: "client-1", callback_port: 4545 } } : {}),
-    }, "mcp.update", { timeoutMs: 300_000 }));
+      url: "https://mcp.example/updated", headers: { "X-Region": "cn" }, auto_start: false, changed_fields: ["url"],
+    }), "mcp.update", { timeoutMs: 300_000 }));
+    const mutation = awaitCommandResult.mock.calls[0][0];
+    expect(mutation).not.toHaveProperty("headers_helper");
+    expect(mutation).not.toHaveProperty("oauth");
   });
 
   it("submits HTTP token and both header forms without STDIO fields", async () => {
@@ -387,11 +351,13 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Bearer 令牌环境变量" }), { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "删除请求头变量" }));
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
       type: "mcp.update", original_name: "executor-docs", name: "executor-docs", transport: "http",
-      url: "https://executor.example/mcp", auto_start: false, enabled: false, environment_id: "remote-owner",
+      url: "https://executor.example/mcp", auto_start: false, environment_id: "remote-owner",
       bearer_token_env_var: null, env_http_headers: {},
-    }, "mcp.update", { timeoutMs: 300_000 }));
+      changed_fields: ["bearer_token_env_var", "env_http_headers"],
+    }), "mcp.update", { timeoutMs: 300_000 }));
+    expect(awaitCommandResult.mock.calls[0][0]).not.toHaveProperty("enabled");
     unmount();
     awaitCommandResult.mockClear();
     useAppStore.setState({ mcpServers: [{ name: "local", status: "offline", transport: "stdio", command: "node", cwd: "C:\\old", editable: true }] });
@@ -399,9 +365,10 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     fireEvent.click(screen.getByRole("button", { name: "编辑 local" }));
     fireEvent.change(screen.getByRole("textbox", { name: "工作目录" }), { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
       type: "mcp.update", original_name: "local", name: "local", transport: "stdio", command: "node", args: [], cwd: "", auto_start: true,
-    }, "mcp.update", { timeoutMs: 300_000 }));
+      changed_fields: ["cwd"],
+    }), "mcp.update", { timeoutMs: 300_000 }));
   });
 
   it("retains each transport draft while switching segments", () => {
@@ -465,7 +432,7 @@ describe("ConnectorsTab MCP lifecycle states", () => {
   it("uses the server switch to persist enabled state", async () => {
     useAppStore.setState({
       marketplaceConnectors: [],
-      mcpServers: [{ name: "docs", status: "offline", autoStart: false, editable: true }],
+      mcpServers: [{ name: "docs", status: "offline", autoStart: false, enabled: false, editable: true }],
     });
     render(<ConnectorsTab />);
 
@@ -478,7 +445,7 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     }, "mcp.toggle", { timeoutMs: 300_000 }));
   });
 
-  it("surfaces managed-policy disablement and prevents the start toggle", () => {
+  it("uses effective managed disablement to block enablement without adding a settings diagnostics row", () => {
     useAppStore.setState({
       marketplaceConnectors: [],
       mcpServers: [{
@@ -494,11 +461,8 @@ describe("ConnectorsTab MCP lifecycle states", () => {
 
     render(<ConnectorsTab />);
 
-    fireEvent.click(screen.getByRole("button", { name: "编辑 managed-docs" }));
-    expect(screen.getByText("策略禁用")).toBeTruthy();
-    expect(screen.getByText(/Disabled by MiniCode MCP requirements/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "返回" }));
-    const toggle = screen.getByRole("switch", { name: "停用 managed-docs" }) as HTMLButtonElement;
+    const toggle = screen.getByRole("switch", { name: "启用 managed-docs" }) as HTMLButtonElement;
+    expect(toggle.title).toBe("Disabled by MiniCode MCP requirements (requirements.toml)");
     expect(toggle.disabled).toBe(true);
     fireEvent.click(toggle);
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
@@ -517,9 +481,12 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     await waitFor(() => expect(awaitCommandResult).toHaveBeenCalled());
     expect((screen.getByRole("textbox", { name: "服务名称" }) as HTMLInputElement).value).toBe("broken");
     expect((screen.getByRole("textbox", { name: "启动命令" }) as HTMLInputElement).value).toBe("node");
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("invalid"));
   });
 
-  it("waits for restart and confirms removal before sending either command", async () => {
+  it("uninstalls directly and waits for the actual removal receipt", async () => {
+    let finish!: (value: unknown) => void;
+    awaitCommandResult.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     useAppStore.setState({
       marketplaceConnectors: [],
       mcpServers: [{
@@ -532,263 +499,152 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     render(<ConnectorsTab />);
 
     fireEvent.click(screen.getByRole("button", { name: "编辑 docs" }));
-    fireEvent.click(screen.getByRole("button", { name: "重启 docs" }));
-    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
-      type: "mcp.restart",
-      name: "docs",
-      conversation_id: "mcp-test-owner",
-      workspace_root: "C:/mcp-test-workspace",
-    }, "mcp.restart", { timeoutMs: 300_000 }));
-
     fireEvent.click(screen.getByRole("button", { name: "卸载" }));
-    await waitFor(() => expect(confirmAction).toHaveBeenCalledWith(expect.objectContaining({
-      title: "删除 MCP 服务",
-      danger: true,
-    })));
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
       type: "mcp.remove",
       name: "docs",
     }, "mcp.remove", { timeoutMs: 300_000 }));
+    expect(screen.getByRole("button", { name: "卸载" })).toHaveProperty("disabled", true);
+    await act(async () => finish({ type: "command.result", command: "mcp.remove", level: "error", message: "config file is read-only" }));
+    expect(screen.getByRole("alert").textContent).toBe("config file is read-only");
+    expect(screen.getByRole("button", { name: "卸载" })).toHaveProperty("disabled", false);
   });
 
-  it("does not inspect MCP content until expansion and then renders the standard inventory", async () => {
-    useAppStore.setState({
-      marketplaceConnectors: [],
-      mcpServers: [{
-        name: "docs",
-        status: "connected",
-        phase: "connected",
-        capabilities: { resources: true, prompts: true },
-      }],
-    });
-    awaitCommandResult.mockResolvedValueOnce({
-      type: "command.result",
-      command: "mcp.inventory.list",
-      level: "info",
-      message: "",
-      data: {
-        inventory: {
-          server_name: "docs",
-          capabilities: { resources: true, resources_subscribe: false, resources_list_changed: true, prompts: true },
-          resources: [{ uri: "file:///guide.md", name: "Guide", description: "Project guide", mime_type: "text/markdown" }],
-          resource_templates: [{ uri_template: "repo://{path}", name: "Repository file", description: "Read a file" }],
-          prompts: [{
-            name: "review",
-            description: "Review a change",
-            arguments: [
-              { name: "path", description: "File path", required: true },
-              { name: "tone", required: false },
-            ],
-          }],
-          empty: false,
-        },
-      },
-    });
-
+  it("identifies case-insensitive duplicate header keys before submitting and applies the native normalization rules", async () => {
+    useAppStore.setState({ mcpServers: [] });
     render(<ConnectorsTab />);
-
+    fireEvent.click(screen.getByRole("button", { name: "添加服务" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "服务名称" }), { target: { value: "headers" } });
+    fireEvent.click(screen.getByRole("button", { name: "Streamable HTTP" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "服务地址" }), { target: { value: "  https://mcp.example/mcp  " } });
+    fireEvent.change(screen.getByRole("textbox", { name: "请求头名称" }), { target: { value: " x-ID " } });
+    fireEvent.change(screen.getByRole("textbox", { name: "x-ID 的值" }), { target: { value: " first " } });
+    fireEvent.click(screen.getByRole("button", { name: "添加请求头" }));
+    fireEvent.change(screen.getAllByRole("textbox", { name: "请求头名称" })[1], { target: { value: "X-ID" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "X-ID的值" }), { target: { value: "second" } });
+    expect(screen.getByRole("alert").textContent).toBe("重命名或删除重复的键“X-ID”");
+    expect(screen.getAllByRole("textbox", { name: "请求头名称" })[1].getAttribute("aria-invalid")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+    fireEvent.change(screen.getAllByRole("textbox", { name: "请求头名称" })[1], { target: { value: " X-User " } });
+    fireEvent.change(screen.getByRole("textbox", { name: "环境变量请求头名称" }), { target: { value: " X-Scope " } });
+    fireEvent.change(screen.getByRole("textbox", { name: "X-Scope 的值" }), { target: { value: " HOST_SCOPE " } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
+      url: "  https://mcp.example/mcp  ", headers: { "x-ID": " first ", "X-User": "second" }, env_http_headers: { "X-Scope": "HOST_SCOPE" },
+    }), "mcp.add", { timeoutMs: 300_000 }));
+  });
+
+  it("allows unchanged original duplicate headers and reports them when the user edits those rows", () => {
+    useAppStore.setState({ mcpServers: [{ name: "existing", status: "offline", transport: "http", url: "https://mcp.example/old", headers: { "X-ID": "one", "x-id": "two" }, editable: true }] });
+    render(<ConnectorsTab />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑 existing" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "服务地址" }), { target: { value: "https://mcp.example/new" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "保存" })).toHaveProperty("disabled", false);
+    fireEvent.change(screen.getByRole("textbox", { name: "X-ID的值" }), { target: { value: "changed" } });
+    expect(screen.getByRole("alert").textContent).toBe("重命名或删除重复的键“x-id”");
+    expect(screen.getByRole("button", { name: "保存" })).toHaveProperty("disabled", true);
+  });
+
+  it("finishes a normalized header-only no-op without claiming a new save", async () => {
+    awaitCommandResult.mockResolvedValueOnce({ type: "command.result", command: "mcp.update", level: "info", data: { configuration_saved: false, runtime_applied: true } });
+    useAppStore.setState({ mcpServers: [{ name: "docs", status: "offline", transport: "http", url: "https://mcp.example/mcp", headers: { "X-ID": "one" }, editable: true }] });
+    render(<ConnectorsTab />);
     fireEvent.click(screen.getByRole("button", { name: "编辑 docs" }));
-    fireEvent.click(screen.getByRole("button", { name: "查看 MCP 内容 docs" }));
-
-    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
-      type: "mcp.inventory.list",
-      name: "docs",
-      operation_id: expect.stringMatching(/^mcp-inventory-/),
-      conversation_id: "mcp-test-owner",
-      workspace_root: "C:/mcp-test-workspace",
-    }, "mcp.inventory.list", { timeoutMs: 75_000 }));
-    expect(await screen.findByText("Guide")).toBeTruthy();
-    expect(screen.getByText("file:///guide.md")).toBeTruthy();
-    expect(screen.getByText("Repository file")).toBeTruthy();
-    expect(screen.getByText("repo://{path}")).toBeTruthy();
-    expect(screen.getByText("review")).toBeTruthy();
-    expect(screen.getByText("参数：path*、tone")).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: "请求头名称" }), { target: { value: " X-ID " } });
+    expect(screen.getByRole("button", { name: "保存" })).toHaveProperty("disabled", false);
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
+      type: "mcp.update", headers: { "X-ID": "one" }, changed_fields: ["headers"],
+    }), "mcp.update", { timeoutMs: 300_000 }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "MCP 服务编辑器" })).toBeNull());
+    expect(pushToastMock).not.toHaveBeenCalled();
   });
 
-  it("shows an authoritative empty inventory result", async () => {
-    useAppStore.setState({
-      marketplaceConnectors: [],
-      mcpServers: [{ name: "empty", status: "connected", phase: "connected" }],
-    });
-    awaitCommandResult.mockResolvedValueOnce({
-      type: "command.result",
-      command: "mcp.inventory.list",
-      level: "info",
-      message: "",
-      data: {
-        inventory: {
-          server_name: "empty",
-          capabilities: { resources: false, resources_subscribe: false, resources_list_changed: false, prompts: false },
-          resources: [],
-          resource_templates: [],
-          prompts: [],
-          empty: true,
-        },
-      },
-    });
-
+  it("keeps independent optimistic enablement requests and restores only the failed server", async () => {
+    const completions = new Map<string, (value: unknown) => void>();
+    awaitCommandResult.mockImplementation(command => new Promise(resolve => completions.set(command.name, resolve)));
+    useAppStore.setState({ mcpServers: [
+      { name: "first", status: "offline", enabled: true, editable: true },
+      { name: "second", status: "offline", enabled: true, editable: true },
+    ] });
     render(<ConnectorsTab />);
-    fireEvent.click(screen.getByRole("button", { name: "编辑 empty" }));
-    fireEvent.click(screen.getByRole("button", { name: "查看 MCP 内容 empty" }));
-
-    expect(await screen.findByText("该服务未公开资源、资源模板或提示词。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("switch", { name: "停用 first" }));
+    expect(screen.getByRole("switch", { name: "启用 first" }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("switch", { name: "停用 second" })).toHaveProperty("disabled", false);
+    fireEvent.click(screen.getByRole("switch", { name: "停用 second" }));
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2);
+    await act(async () => completions.get("first")!({ type: "command.result", command: "mcp.toggle", level: "error", message: "write rejected" }));
+    expect(screen.getByRole("switch", { name: "停用 first" }).getAttribute("aria-checked")).toBe("true");
+    act(() => useAppStore.setState({ mcpServers: useAppStore.getState().mcpServers.map(server => server.name === "second" ? { ...server, enabled: false } : server) }));
+    await act(async () => completions.get("second")!({ type: "command.result", command: "mcp.toggle", level: "success" }));
+    expect(screen.getByRole("switch", { name: "启用 second" })).toHaveProperty("disabled", false);
+    expect(screen.getByRole("switch", { name: "启用 second" }).getAttribute("aria-checked")).toBe("false");
   });
 
-  it("does not issue an inventory request for disconnected or login-gated services", () => {
-    useAppStore.setState({
-      marketplaceConnectors: [],
-      mcpServers: [
-        { name: "offline", status: "offline", phase: "stopped" },
-        { name: "oauth", status: "error", phase: "auth_required", authStatus: "not_logged_in" },
-      ],
-    });
+  it("uses canonical and display names in search and hides the empty standalone section when plugin rows match", () => {
+    useAppStore.setState({ mcpServers: [
+      { name: "plugin:review@local:z", pluginId: "review@local", pluginServerName: "Zulu", status: "offline" },
+      { name: "plugin:review@local:a", pluginId: "review@local", pluginServerName: "Alpha", status: "offline" },
+      { name: "standalone", status: "offline", editable: true },
+    ] });
+    const { container, rerender } = render(<ConnectorsTab search="review@local" />);
+    expect(screen.queryByRole("region", { name: "MCP 服务" })).toBeNull();
+    expect(Array.from(container.querySelectorAll(".settings-mcp-list-name"), node => node.textContent)).toEqual(["Alpha", "Zulu"]);
+    rerender(<ConnectorsTab search="ALPHA" />);
+    expect(screen.getByText("Alpha")).toBeTruthy();
+    expect(screen.queryByText("Zulu")).toBeNull();
+    rerender(<ConnectorsTab search="missing" />);
+    expect(screen.getByText("未找到 MCP 服务器")).toBeTruthy();
+  });
 
+  it.each(["save", "remove"] as const)("keeps a reopened editor after the previous %s session receives its result", async action => {
+    let finish!: (value: unknown) => void;
+    awaitCommandResult.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    useAppStore.setState({ mcpServers: [{ name: "docs", status: "offline", transport: "stdio", command: "node", editable: true }] });
     render(<ConnectorsTab />);
-    fireEvent.click(screen.getByRole("button", { name: "编辑 offline" }));
-    fireEvent.click(screen.getByRole("button", { name: "查看 MCP 内容 offline" }));
-    expect(screen.getByText("服务尚未连接，连接成功后才能读取 MCP 目录。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "编辑 docs" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "启动命令" }), { target: { value: "uvx" } });
+    fireEvent.click(screen.getByRole("button", { name: action === "save" ? "保存" : "卸载" }));
     fireEvent.click(screen.getByRole("button", { name: "返回" }));
-    fireEvent.click(screen.getByRole("button", { name: "编辑 oauth" }));
-    fireEvent.click(screen.getByRole("button", { name: "查看 MCP 内容 oauth" }));
-
-    expect(screen.getByText("请先完成此 MCP 服务的登录。")).toBeTruthy();
-    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "编辑 docs" }));
+    if (action === "remove") act(() => useAppStore.setState({ mcpServers: [] }));
+    await act(async () => finish({ type: "command.result", command: action === "save" ? "mcp.update" : "mcp.remove", level: "success", data: {} }));
+    expect(screen.getByRole("textbox", { name: "启动命令" })).toHaveProperty("value", "uvx");
+    expect(screen.getByRole("region", { name: "MCP 服务编辑器" })).toBeTruthy();
   });
 
-  it.each([
-    ["capabilities_unavailable", "ignored", "服务尚未完成 MCP 能力协商，请稍后重试。"],
-    ["timeout", "ignored", "读取 MCP 目录超时，请重试。"],
-    ["transport_error", "ignored", "MCP 连接已中断，请检查服务状态后重试。"],
-    ["authentication_expired", "ignored", "请先完成此 MCP 服务的登录。"],
-    ["protocol_error", "MCP protocol error: invalid request", "MCP protocol error: invalid request"],
-  ])("projects %s inventory failures into actionable UI text", async (errorCode, message, expected) => {
-    useAppStore.setState({
-      marketplaceConnectors: [],
-      mcpServers: [{ name: "remote", status: "connected", phase: "connected" }],
-    });
-    awaitCommandResult.mockResolvedValueOnce({
-      type: "command.result",
-      command: "mcp.inventory.list",
-      level: "error",
-      message,
-      data: { error_code: errorCode, recoverable: true },
-    });
-
+  it.each([false, true])("preserves a deliberate empty argument while leaving an untouched placeholder unsaved (%s)", async addEmpty => {
+    useAppStore.setState({ mcpServers: [] });
     render(<ConnectorsTab />);
-    fireEvent.click(screen.getByRole("button", { name: "编辑 remote" }));
-    fireEvent.click(screen.getByRole("button", { name: "查看 MCP 内容 remote" }));
-
-    expect(await screen.findByText(expected)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "重试" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "添加服务" }));
+    expect(screen.getByRole("textbox", { name: "命令参数 1" })).toHaveProperty("value", "");
+    expect(screen.getByRole("button", { name: "删除参数 1" })).toHaveProperty("disabled", true);
+    if (addEmpty) {
+      fireEvent.click(screen.getByRole("button", { name: "添加参数" }));
+      expect(screen.getAllByRole("textbox", { name: /命令参数/ })).toHaveLength(1);
+      expect(screen.getByRole("button", { name: "删除参数 1" })).toHaveProperty("disabled", false);
+    }
+    fireEvent.change(screen.getByRole("textbox", { name: "服务名称" }), { target: { value: "empty-arg" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "启动命令" }), { target: { value: "  node  " } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
+      type: "mcp.add", command: "  node  ", args: addEmpty ? [""] : [],
+    }), "mcp.add", { timeoutMs: 300_000 }));
   });
 
-  it("retries with a new operation ID after a negotiated-capability failure", async () => {
-    useAppStore.setState({
-      marketplaceConnectors: [],
-      mcpServers: [{ name: "warming", status: "connected", phase: "connected" }],
-    });
-    awaitCommandResult
-      .mockResolvedValueOnce({
-        type: "command.result",
-        command: "mcp.inventory.list",
-        level: "error",
-        message: "not initialized",
-        data: { error_code: "capabilities_unavailable", recoverable: true },
-      })
-      .mockResolvedValueOnce({
-        type: "command.result",
-        command: "mcp.inventory.list",
-        level: "info",
-        message: "",
-        data: {
-          inventory: {
-            server_name: "warming",
-            capabilities: { resources: false, resources_subscribe: false, resources_list_changed: false, prompts: false },
-            resources: [],
-            resource_templates: [],
-            prompts: [],
-            empty: true,
-          },
-        },
-      });
-
+  it("adds record rows from the displayed placeholder and returns to it after removing the actual last row", () => {
+    useAppStore.setState({ mcpServers: [] });
     render(<ConnectorsTab />);
-    fireEvent.click(screen.getByRole("button", { name: "编辑 warming" }));
-    fireEvent.click(screen.getByRole("button", { name: "查看 MCP 内容 warming" }));
-    expect(await screen.findByText("服务尚未完成 MCP 能力协商，请稍后重试。")).toBeTruthy();
-    const firstOperationId = (awaitCommandResult.mock.calls[0][0] as { operation_id: string }).operation_id;
-
-    fireEvent.click(screen.getByRole("button", { name: "重试" }));
-
-    expect(await screen.findByText("该服务未公开资源、资源模板或提示词。")).toBeTruthy();
-    const secondOperationId = (awaitCommandResult.mock.calls[1][0] as { operation_id: string }).operation_id;
-    expect(secondOperationId).not.toBe(firstOperationId);
-  });
-
-  it("cancels a live inventory request when the user collapses the server", async () => {
-    let resolveInventory: ((value: unknown) => void) | undefined;
-    awaitCommandResult.mockImplementationOnce(() => new Promise((resolve) => {
-      resolveInventory = resolve;
-    }));
-    useAppStore.setState({
-      marketplaceConnectors: [],
-      mcpServers: [{ name: "slow", status: "connected", phase: "connected" }],
-    });
-
-    render(<ConnectorsTab />);
-    fireEvent.click(screen.getByRole("button", { name: "编辑 slow" }));
-    fireEvent.click(screen.getByRole("button", { name: "查看 MCP 内容 slow" }));
-    expect(await screen.findByText("正在按需读取 MCP 目录…")).toBeTruthy();
-    const operationId = (awaitCommandResult.mock.calls[0][0] as { operation_id: string }).operation_id;
-
-    fireEvent.click(screen.getByRole("button", { name: "收起 MCP 内容 slow" }));
-
-    expect(sendClientCommand).toHaveBeenCalledWith({
-      type: "mcp.inventory.cancel",
-      name: "slow",
-      operation_id: operationId,
-    });
-    expect(screen.queryByText("正在按需读取 MCP 目录…")).toBeNull();
-    resolveInventory?.({
-      type: "command.result",
-      command: "mcp.inventory.list",
-      level: "error",
-      message: "cancelled",
-      data: { error_code: "cancelled", recoverable: true },
-    });
-  });
-
-  it("reuses a loaded inventory when collapsing and expanding without a retry", async () => {
-    useAppStore.setState({
-      marketplaceConnectors: [],
-      mcpServers: [{ name: "cached", status: "connected", phase: "connected" }],
-    });
-    awaitCommandResult.mockResolvedValueOnce({
-      type: "command.result",
-      command: "mcp.inventory.list",
-      level: "info",
-      message: "",
-      data: {
-        inventory: {
-          server_name: "cached",
-          capabilities: { resources: false, resources_subscribe: false, resources_list_changed: false, prompts: false },
-          resources: [],
-          resource_templates: [],
-          prompts: [],
-          empty: true,
-        },
-      },
-    });
-
-    render(<ConnectorsTab />);
-    fireEvent.click(screen.getByRole("button", { name: "编辑 cached" }));
-    fireEvent.click(screen.getByRole("button", { name: "查看 MCP 内容 cached" }));
-    expect(await screen.findByText("该服务未公开资源、资源模板或提示词。")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "收起 MCP 内容 cached" }));
-    fireEvent.click(screen.getByRole("button", { name: "查看 MCP 内容 cached" }));
-
-    expect(screen.getByText("该服务未公开资源、资源模板或提示词。")).toBeTruthy();
-    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "添加服务" }));
+    expect(screen.getByRole("button", { name: "删除环境变量" })).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByRole("button", { name: "添加环境变量" }));
+    expect(screen.getAllByRole("textbox", { name: "环境变量名称" })).toHaveLength(2);
+    fireEvent.click(screen.getAllByRole("button", { name: "删除环境变量" })[1]);
+    expect(screen.getByRole("button", { name: "删除环境变量" })).toHaveProperty("disabled", false);
+    fireEvent.click(screen.getByRole("button", { name: "删除环境变量" }));
+    expect(screen.getAllByRole("textbox", { name: "环境变量名称" })).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "删除环境变量" })).toHaveProperty("disabled", true);
   });
 });

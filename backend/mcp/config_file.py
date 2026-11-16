@@ -280,14 +280,12 @@ def _validate_server(name: str, server: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"MCP server '{name}' cwd must be a string.")
         if isinstance(cwd, str) and "\x00" in cwd:
             raise ValueError(f"MCP server '{name}' cwd cannot contain NUL.")
-        if isinstance(cwd, str) and not cwd.strip():
+        if isinstance(cwd, str) and not cwd:
             normalized.pop("cwd", None)
 
     url = normalized.get("url")
     if url is not None and not isinstance(url, str):
         raise ValueError(f"MCP server '{name}' url must be a string.")
-    if isinstance(url, str):
-        normalized["url"] = url.strip()
     if transport in {"sse", "http", "ws"} and not str(normalized.get("url") or "").strip():
         raise ValueError(f"MCP server '{name}' requires a url for {transport} transport.")
 

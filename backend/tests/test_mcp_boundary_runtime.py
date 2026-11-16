@@ -394,6 +394,64 @@ async def _noop_hook(**_kwargs):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("record_edit", [False, True])
+async def test_unchanged_update_route_reports_no_mutation_without_reloading_any_owner(tmp_path, monkeypatch, record_edit):
+    entry = {"transport": "stdio", "command": "python", "args": [""], "cwd": "  ", "auto_start": False}
+    path = _actual_config(tmp_path, monkeypatch, {"servers": {"docs": entry}})
+    before, modified_at = path.read_bytes(), path.stat().st_mtime_ns
+    calls = {"hook": [], "other_managers": [], "registry": []}
+
+    class Manager:
+        workspace_root = tmp_path
+        reloaded = 0
+
+        async def reload_config(self):
+            self.reloaded += 1
+
+        def get_all_status(self):
+            return [{"name": "docs", "source": "user", "transport": "stdio", "status": "offline", "enabled": True}]
+
+    async def hook(**kwargs):
+        calls["hook"].append(kwargs)
+
+    async def update(manager, payload):
+        return await mcp_service.update_mcp_server(manager, payload, config_change_hook=hook)
+
+    async def reload_other(manager):
+        calls["other_managers"].append(manager)
+
+    def refresh_registry(**kwargs):
+        calls["registry"].append(kwargs)
+        return True
+
+    manager = Manager()
+    session = _CommandSession(manager)
+    monkeypatch.setattr(handlers, "update_mcp_server", update)
+    monkeypatch.setattr(handlers, "_reload_other_mcp_managers", reload_other)
+    monkeypatch.setattr(session, "refresh_tool_registry_if_mcp_changed", refresh_registry)
+
+    payload = {
+        **entry, "name": "docs", "original_name": "docs", "changed_fields": [], "previous_config": entry,
+    }
+    if record_edit:
+        payload.update(env={}, changed_fields=["env"])
+    assert await handlers.handle_mcp_update(session, payload) is True
+
+    assert calls == {"hook": [], "other_managers": [], "registry": []}
+    assert manager.reloaded == 0
+    assert path.read_bytes() == before and path.stat().st_mtime_ns == modified_at
+    assert list(tmp_path.glob("*.bak")) == []
+    receipt = session.events[-1]
+    assert receipt["command"] == "mcp.update" and receipt["level"] == "info"
+    assert receipt["data"]["configuration_saved"] is False
+    assert receipt["data"]["runtime_applied"] is True
+    projection = session.payloads[-1]
+    assert projection["type"] == "mcp_status" and projection["conversation_id"] == "owner"
+    assert projection["workspace_root"] == str(tmp_path)
+    assert {field: projection["servers"][0][field] for field in entry} == entry
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["mcp.add", "mcp.update", "mcp.toggle", "mcp.remove"])
 async def test_saved_configuration_reload_failure_has_an_accurate_receipt(tmp_path, monkeypatch, command):
     original = {"servers": {} if command == "mcp.add" else {"docs": {"transport": "stdio", "command": "python"}}}
@@ -427,7 +485,8 @@ async def test_saved_configuration_reload_failure_has_an_accurate_receipt(tmp_pa
     if command == "mcp.remove":
         assert "docs" not in saved
     elif command == "mcp.toggle":
-        assert saved["docs"]["auto_start"] is False
+        assert saved["docs"]["enabled"] is False
+        assert "auto_start" not in saved["docs"]
     else:
         assert saved["docs"]["command"] == "node"
 

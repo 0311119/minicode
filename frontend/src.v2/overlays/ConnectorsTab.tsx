@@ -1,36 +1,24 @@
 import { useI18n, type Translate } from "../i18n";
-import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { ArrowLeft, Ban, Check, CheckCheck, ChevronDown, ChevronRight, ExternalLink, LogIn, LogOut, Plus, RefreshCw, Search, Settings, Trash2 } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { ArrowLeft, ExternalLink, Plus, Search, Trash2 } from "../lib/icons";
 import { useAppStore } from "../stores";
 import {
   commandResultSucceeded,
   LONG_COMMAND_RESULT_TIMEOUT_MS,
-  sendClientCommand,
   sendClientCommandAwaitResult,
 } from "../protocol/ws-outbox";
 import type {
   McpAddCommand,
-  McpInventoryPayload,
   McpServerMutationPayload,
   McpTransport,
   McpUpdateCommand,
 } from "../protocol/events";
 import type { CommandResultEvent } from "../protocol/events";
 import { pushToast } from "./ToastContainer";
-import { showConfirm } from "./DialogService";
 import { desktop, openExternal } from "../desktop/runtime";
 import { reportCommandFailure } from "./commandFeedback";
 import { normalizeWorkspaceRoot } from "../lib/workspace-path";
-import { McpToolsEditor } from "./McpToolsEditor";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
-import {
-  secondaryActionStyle,
-  mcpNameStyle,
-  mcpErrorStyle,
-  statusChipStyle,
-  miniMetaStyle,
-  mcpActionBtnStyle,
-} from "./settingsShared";
 import "./ConnectorsTab.css";
 
 function McpAppDataSettings() {
@@ -53,63 +41,87 @@ function McpAppDataSettings() {
       <div className="settings-row-copy"><div className="settings-row-title">{tr("应用数据")}</div>
         <div className="settings-row-description">{tr("清除所有 MCP 应用的站点数据和缓存")}</div>
       </div>
-      <button type="button" className="settings-action-button" disabled={clearing} aria-busy={clearing} onClick={() => void clear()}>{clearing && <span className="settings-refresh-spinner"><SettingsSourceIcon icon="spinner" size={12} /></span>}{tr("清除所有应用数据")}</button>
+      <div className="settings-row-control"><button type="button" className="settings-action-button" disabled={clearing} aria-busy={clearing} onClick={() => void clear()}>{clearing && <span className="settings-refresh-spinner"><SettingsSourceIcon icon="spinner" size={12} /></span>}{tr("清除所有应用数据")}</button></div>
     </div></div>
   </section>;
 }
 
 type ValueRow = { id: string; value: string };
 type EnvRow = { id: string; name: string; value: string };
-type PassThroughRow = { id: string; name: string; source: "local" | "remote" };
-type InventoryViewState = {
-  expanded: boolean;
-  status: "idle" | "loading" | "loaded" | "error";
-  operationId?: string;
-  data?: McpInventoryPayload;
-  error?: string;
-};
+type PassThroughRow = ValueRow & { source: "local" | "remote" };
+type PairField = "env" | "headers" | "env_http_headers";
+type PairKeyError = { index: number; key: string };
+type InitialPairRows = Record<PairField, EnvRow[]>;
 const rowId = () => `mcp-row-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 const emptyValueRow = (): ValueRow => ({ id: rowId(), value: "" });
 const emptyPairRow = (): EnvRow => ({ id: rowId(), name: "", value: "" });
-const emptyPassThroughRow = (): PassThroughRow => ({ id: rowId(), name: "", source: "local" });
-const mcpPairs = (rows: EnvRow[]): Record<string, string> => Object.fromEntries(rows
-  .filter(row => row.name.trim())
-  .map(row => [row.name.trim(), row.value]));
-const inventoryOperationId = () => `mcp-inventory-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
-const MCP_INVENTORY_COMMAND_TIMEOUT_MS = 75_000;
+const emptyPassThroughRow = (): PassThroughRow => ({ id: rowId(), value: "", source: "local" });
+const rawPairs = (rows: EnvRow[]) => rows.map(({ name, value }) => ({ name, value }));
+const pairRows = (record?: Record<string, string>): EnvRow[] => record === undefined ? []
+  : Object.keys(record).length ? Object.entries(record).map(([name, value]) => ({ id: rowId(), name, value })) : [emptyPairRow()];
+const mcpPairs = (rows: EnvRow[], field: PairField = "env"): Record<string, string> => Object.fromEntries(rows
+  .map(row => [field === "env" ? row.name : row.name.trim(), field === "env_http_headers" ? row.value.trim() : row.value])
+  .filter(([name, value]) => name.length > 0 && (field !== "env_http_headers" || value.length > 0)));
+const pairKeyError = (rows: EnvRow[], field: PairField, original?: EnvRow[]): PairKeyError | undefined => {
+  if (original && JSON.stringify(rawPairs(rows)) === JSON.stringify(rawPairs(original))) return;
+  const keys = new Set<string>();
+  for (const [index, row] of rows.entries()) {
+    const key = field === "env" ? row.name : row.name.trim();
+    const value = field === "env_http_headers" ? row.value.trim() : row.value;
+    if (!key.length || (field === "env_http_headers" && !value.length)) continue;
+    const canonical = field === "env" ? key : key.toLowerCase();
+    if (keys.has(canonical)) return { index, key };
+    keys.add(canonical);
+  }
+};
 
-const McpPairFields = ({ title, nameLabel, valueLabel, rows, onChange, addLabel, removeLabel, tr }: {
+function McpArrayFields<Row extends ValueRow>({ title, inputLabel, rows, onChange, emptyRow, addLabel, removeLabel }: {
+  title: string; inputLabel: (index: number) => string; rows: Row[];
+  onChange: Dispatch<SetStateAction<Row[]>>; emptyRow: () => Row;
+  addLabel: string; removeLabel: (index: number) => string;
+}) {
+  const placeholder = useRef<Row | null>(null);
+  if (!placeholder.current) placeholder.current = emptyRow();
+  const displayed = rows.length ? rows : [placeholder.current];
+  return <div className="mcp-detail-field mcp-detail-list-field">
+    <span className="mcp-detail-label">{title}</span>
+    <div className="mcp-detail-entries">
+      {displayed.map((row, index) => <div className="mcp-detail-single" key={row.id}>
+        <input aria-label={inputLabel(index + 1)} value={row.value}
+          onChange={event => onChange(displayed.map((item, itemIndex) => itemIndex === index ? { ...item, value: event.target.value } : item))} />
+        <button type="button" className="mcp-detail-remove" aria-label={removeLabel(index + 1)} disabled={rows.length === 0}
+          onClick={() => onChange(rows.filter((_item, itemIndex) => itemIndex !== index))}><Trash2 size={16} /></button>
+      </div>)}
+    </div>
+    <button type="button" className="mcp-detail-add-entry" onClick={() => onChange([...rows, emptyRow()])}><Plus size={16} />{addLabel}</button>
+  </div>;
+}
+
+function McpPairFields({ title, nameLabel, valueLabel, rows, onChange, addLabel, removeLabel, keyError, tr }: {
   title: string; nameLabel: string; valueLabel: string; rows: EnvRow[];
   onChange: Dispatch<SetStateAction<EnvRow[]>>; addLabel: string; removeLabel: string; tr: Translate;
-}) => <div className="mcp-detail-field">
+  keyError?: PairKeyError;
+}) {
+  const errorId = useId();
+  const placeholder = useRef<EnvRow | null>(null);
+  if (!placeholder.current) placeholder.current = emptyPairRow();
+  const displayed = rows.length ? rows : [placeholder.current];
+  return <div className="mcp-detail-field mcp-detail-list-field">
   <span className="mcp-detail-label">{title}</span>
   <div className="mcp-detail-entries">
-    {rows.map(row => <div className="mcp-detail-pair" key={row.id}>
-      <input aria-label={nameLabel} value={row.name} placeholder={tr("键")} onChange={event => onChange(items => items.map(item => item.id === row.id ? { ...item, name: event.target.value } : item))} />
-      <input aria-label={row.name ? tr("{v0}的值", { v0: row.name }) : valueLabel} value={row.value} placeholder={tr("值")} onChange={event => onChange(items => items.map(item => item.id === row.id ? { ...item, value: event.target.value } : item))} />
-      <button type="button" className="mcp-detail-remove" aria-label={removeLabel} disabled={rows.length === 1 && !row.name && !row.value}
-        onClick={() => onChange(items => items.length === 1 ? [emptyPairRow()] : items.filter(item => item.id !== row.id))}><Trash2 size={14} /></button>
+    {displayed.map((row, index) => <div className="mcp-detail-pair" key={row.id}>
+      <input aria-label={nameLabel} aria-invalid={keyError?.index === index || undefined} aria-describedby={keyError?.index === index ? errorId : undefined}
+        value={row.name} placeholder={tr("键")} onChange={event => onChange(displayed.map((item, itemIndex) => itemIndex === index ? { ...item, name: event.target.value } : item))} />
+      <input aria-label={row.name ? tr("{v0}的值", { v0: row.name }) : valueLabel} value={row.value} placeholder={tr("值")}
+        onChange={event => onChange(displayed.map((item, itemIndex) => itemIndex === index ? { ...item, value: event.target.value } : item))} />
+      <button type="button" className="mcp-detail-remove" aria-label={removeLabel} disabled={rows.length === 0}
+        onClick={() => onChange(rows.filter((_item, itemIndex) => itemIndex !== index))}><Trash2 size={16} /></button>
+      {keyError?.index === index && <p className="mcp-detail-key-error" id={errorId} role="alert">{tr("重命名或删除重复的键“{v0}”", { v0: keyError.key })}</p>}
     </div>)}
-    <button type="button" className="mcp-detail-add-entry" onClick={() => onChange(items => [...items, emptyPairRow()])}><Plus size={14} />{addLabel}</button>
   </div>
+  <button type="button" className="mcp-detail-add-entry" onClick={() => onChange([...displayed, emptyPairRow()])}><Plus size={16} />{addLabel}</button>
 </div>;
-
-const connectorStatusLabel = (tr: Translate, status?: string): string => {
-  if (status === "connected") return tr("已连接");
-  if (status === "connecting") return tr("连接中");
-  if (status === "auth_required") return tr("需要登录");
-  if (status === "expired") return tr("登录已过期");
-  if (status === "reconnecting") return tr("正在重连");
-  if (status === "failed" || status === "error") return tr("失败");
-  if (status === "disabled") return tr("已停用");
-  return String(status || tr("未知")).replace(/_/g, " ");
-};
-
-const connectorAuthStatusLabel = (tr: Translate, status?: string): string | null => {
-  if (status === "oauth") return tr("OAuth 已登录");
-  if (status === "not_logged_in") return tr("未登录");
-  return null;
-};
+}
 
 const commandFeedback = (tr: Translate, result: CommandResultEvent, message: string): string =>
   result.level === "warning" && result.message ? result.message
@@ -122,30 +134,6 @@ const showCommandFeedback = (tr: Translate, result: CommandResultEvent, message:
 const operationError = (tr: Translate, error: unknown): string =>
   error instanceof Error ? error.message : String(error || tr("未知错误"));
 
-const inventoryFromResult = (result: CommandResultEvent): McpInventoryPayload | null => {
-  const inventory = result.data?.inventory;
-  if (!inventory || typeof inventory !== "object") return null;
-  const value = inventory as Partial<McpInventoryPayload>;
-  if (!value.server_name || !Array.isArray(value.resources) || !Array.isArray(value.resource_templates) || !Array.isArray(value.prompts)) {
-    return null;
-  }
-  return value as McpInventoryPayload;
-};
-
-const inventoryFailureMessage = (tr: Translate, result: CommandResultEvent): string => {
-  const code = String(result.data?.error_code || "");
-  if (code === "server_not_found") return tr("该 MCP 服务已不存在，请刷新服务列表。");
-  if (code === "not_connected") return tr("服务尚未连接，连接成功后才能读取 MCP 目录。");
-  if (code === "capabilities_unavailable") return tr("服务尚未完成 MCP 能力协商，请稍后重试。");
-  if (code === "authentication_required" || code === "authentication_expired") {
-    return tr("请先完成此 MCP 服务的登录。");
-  }
-  if (code === "timeout") return tr("读取 MCP 目录超时，请重试。");
-  if (code === "cancelled") return tr("MCP 目录读取已取消。");
-  if (code === "transport_error") return tr("MCP 连接已中断，请检查服务状态后重试。");
-  return String(result.message || (code === "protocol_error" ? tr("MCP 协议错误。") : tr("MCP 目录读取失败。")));
-};
-
 export interface ConnectorsTabProps {
   editorRequest?: number;
   search?: string;
@@ -157,76 +145,100 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
   const mcpServers = useAppStore((s) => s.mcpServers);
   const [localSearch, setSearch] = useState("");
   const search = externalSearch ?? localSearch;
+  const query = search.trim().toLowerCase();
   const visibleServers = mcpServers.filter(server =>
-    (server.pluginServerName || server.name).toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
+    [server.name, server.pluginServerName || server.name].some(name => name.toLowerCase().includes(query)))
+    .sort((left, right) => {
+      const leftName = (left.pluginServerName || left.name).toLowerCase();
+      const rightName = (right.pluginServerName || right.name).toLowerCase();
+      return leftName < rightName ? -1 : leftName > rightName ? 1 : left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
+    });
   const standaloneServers = visibleServers.filter(server => !server.pluginId);
   const pluginServers = visibleServers.filter(server => server.pluginId);
   const conversationId = useAppStore((s) => s.conversationId);
   const workingDirectory = useAppStore((s) => s.workingDirectory);
-  const inventoryScope = JSON.stringify([conversationId, normalizeWorkspaceRoot(workingDirectory)]);
-  const inventoryKey = (name: string) => `${inventoryScope}:${name}`;
+  const editorScope = JSON.stringify([conversationId, normalizeWorkspaceRoot(workingDirectory)]);
   const [newServerName, setNewServerName] = useState("");
   const [newServerCommand, setNewServerCommand] = useState("");
-  const [newServerArgs, setNewServerArgs] = useState<ValueRow[]>(() => [emptyValueRow()]);
+  const [newServerArgs, setNewServerArgs] = useState<ValueRow[]>([]);
   const [newServerTransport, setNewServerTransport] = useState<McpTransport>("stdio");
   const [newServerUrl, setNewServerUrl] = useState("");
   const [newServerCwd, setNewServerCwd] = useState("");
-  const [newServerEnv, setNewServerEnv] = useState<EnvRow[]>(() => [emptyPairRow()]);
-  const [newServerHeaders, setNewServerHeaders] = useState<EnvRow[]>(() => [emptyPairRow()]);
+  const [newServerEnv, setNewServerEnv] = useState<EnvRow[]>([]);
+  const [newServerHeaders, setNewServerHeaders] = useState<EnvRow[]>([]);
   const [newServerBearerToken, setNewServerBearerToken] = useState("");
-  const [newServerEnvHeaders, setNewServerEnvHeaders] = useState<EnvRow[]>(() => [emptyPairRow()]);
-  const [newServerHeadersHelper, setNewServerHeadersHelper] = useState("");
-  const [newServerOAuthClientId, setNewServerOAuthClientId] = useState("");
-  const [newServerOAuthCallbackPort, setNewServerOAuthCallbackPort] = useState("");
-  const [newServerEnvVars, setNewServerEnvVars] = useState<PassThroughRow[]>(() => [emptyPassThroughRow()]);
-  const [newServerAutoStart, setNewServerAutoStart] = useState(true);
+  const [newServerEnvHeaders, setNewServerEnvHeaders] = useState<EnvRow[]>([]);
+  const [newServerEnvVars, setNewServerEnvVars] = useState<PassThroughRow[]>([]);
   const [initialEditorFields, setInitialEditorFields] = useState("");
+  const [initialEditorDraft, setInitialEditorDraft] = useState("");
+  const [initialPairRows, setInitialPairRows] = useState<InitialPairRows | null>(null);
   const [editingServerName, setEditingServerName] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [editorError, setEditorError] = useState<string | null>(null);
   const [addingServer, setAddingServer] = useState(false);
-  const [togglingServer, setTogglingServer] = useState("");
+  const [pendingEnabled, setPendingEnabled] = useState<Record<string, boolean>>({});
   const [pendingServerActions, setPendingServerActions] = useState<Record<string, string>>({});
-  const [inventoryViews, setInventoryViews] = useState<Record<string, InventoryViewState>>({});
   const currentDraft = { newServerName, newServerCommand, newServerArgs, newServerTransport, newServerUrl, newServerCwd,
-    newServerEnv, newServerHeaders, newServerBearerToken, newServerEnvHeaders, newServerHeadersHelper, newServerOAuthClientId, newServerOAuthCallbackPort,
-    newServerEnvVars, newServerAutoStart, initialEditorFields, editingServerName, editorOpen };
+    newServerEnv, newServerHeaders, newServerBearerToken, newServerEnvHeaders, newServerEnvVars,
+    initialEditorFields, initialEditorDraft, initialPairRows, editingServerName, editorOpen };
+  const passThroughValues = (rows: PassThroughRow[]) => rows.filter(row => row.value.trim()).map(row =>
+    row.source === "local" ? row.value.trim() : { name: row.value.trim(), source: "remote" as const });
   const editorFields = (draft: typeof currentDraft) => JSON.stringify({
     name: draft.newServerName.trim(), transport: draft.newServerTransport,
-    command: draft.newServerCommand.trim(), args: draft.newServerArgs.map(row => row.value.trim()).filter(Boolean),
-    cwd: draft.newServerCwd.trim(), env: mcpPairs(draft.newServerEnv),
-    envVars: draft.newServerEnvVars.filter(row => row.name.trim()).map(row => [row.name.trim(), row.source]),
-    url: draft.newServerUrl.trim(), headers: mcpPairs(draft.newServerHeaders),
-    bearerTokenEnvVar: draft.newServerBearerToken.trim(), envHeaders: mcpPairs(draft.newServerEnvHeaders),
+    ...(draft.newServerTransport === "stdio" ? {
+      command: draft.newServerCommand, args: draft.newServerArgs.map(row => row.value),
+      cwd: draft.newServerCwd, env: mcpPairs(draft.newServerEnv),
+      env_vars: passThroughValues(draft.newServerEnvVars),
+    } : {
+      url: draft.newServerUrl, headers: mcpPairs(draft.newServerHeaders, "headers"),
+      bearer_token_env_var: draft.newServerBearerToken.trim(), env_http_headers: mcpPairs(draft.newServerEnvHeaders, "env_http_headers"),
+    }),
   });
-  const editorChanged = editorFields(currentDraft) !== initialEditorFields;
+  const editorDraftFields = (draft: typeof currentDraft) => JSON.stringify({
+    name: draft.newServerName, transport: draft.newServerTransport,
+    command: draft.newServerCommand, args: draft.newServerArgs.map(row => row.value), cwd: draft.newServerCwd,
+    env: rawPairs(draft.newServerEnv), env_vars: passThroughValues(draft.newServerEnvVars),
+    url: draft.newServerUrl, headers: rawPairs(draft.newServerHeaders),
+    bearer_token_env_var: draft.newServerBearerToken, env_http_headers: rawPairs(draft.newServerEnvHeaders),
+  });
+  const editorChanged = editorDraftFields(currentDraft) !== initialEditorDraft;
+  const envKeyError = pairKeyError(newServerEnv, "env");
+  const headerKeyError = pairKeyError(newServerHeaders, "headers", initialPairRows?.headers);
+  const envHeaderKeyError = pairKeyError(newServerEnvHeaders, "env_http_headers", initialPairRows?.env_http_headers);
+  const duplicateKey = newServerTransport === "stdio" ? envKeyError : headerKeyError ?? envHeaderKeyError;
   const currentDraftRef = useRef(currentDraft);
   currentDraftRef.current = currentDraft;
-  const draftScope = useRef(inventoryScope);
+  const editorSession = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    editorSession.current = editorOpen ? Symbol() : null;
+    setEditorError(null);
+    return () => { editorSession.current = null; };
+  }, [editorOpen, editingServerName, editorScope]);
+  const draftScope = useRef(editorScope);
   const scopedDrafts = useRef(new Map<string, { selected: string; drafts: Map<string, typeof currentDraft> }>());
-  if (draftScope.current === inventoryScope) {
-    const scope = scopedDrafts.current.get(inventoryScope) || { selected: "new", drafts: new Map<string, typeof currentDraft>() };
+  if (draftScope.current === editorScope) {
+    const scope = scopedDrafts.current.get(editorScope) || { selected: "new", drafts: new Map<string, typeof currentDraft>() };
     scope.selected = editingServerName || "new";
     scope.drafts.set(scope.selected, currentDraft);
-    scopedDrafts.current.set(inventoryScope, scope);
+    scopedDrafts.current.set(editorScope, scope);
   }
   const restoreDraft = (draft: typeof currentDraft) => {
     setEditorOpen(draft.editorOpen);
     setNewServerName(draft.newServerName); setNewServerCommand(draft.newServerCommand); setNewServerArgs(draft.newServerArgs);
     setNewServerTransport(draft.newServerTransport); setNewServerUrl(draft.newServerUrl); setNewServerCwd(draft.newServerCwd);
-    setNewServerEnv(draft.newServerEnv); setNewServerHeaders(draft.newServerHeaders); setNewServerHeadersHelper(draft.newServerHeadersHelper);
+    setNewServerEnv(draft.newServerEnv); setNewServerHeaders(draft.newServerHeaders);
     setNewServerBearerToken(draft.newServerBearerToken); setNewServerEnvHeaders(draft.newServerEnvHeaders);
     setInitialEditorFields(draft.initialEditorFields);
-    setNewServerOAuthClientId(draft.newServerOAuthClientId); setNewServerOAuthCallbackPort(draft.newServerOAuthCallbackPort);
-    setNewServerEnvVars(draft.newServerEnvVars); setNewServerAutoStart(draft.newServerAutoStart); setEditingServerName(draft.editingServerName);
+    setInitialEditorDraft(draft.initialEditorDraft); setInitialPairRows(draft.initialPairRows);
+    setNewServerEnvVars(draft.newServerEnvVars); setEditingServerName(draft.editingServerName);
   };
   useLayoutEffect(() => {
-    draftScope.current = inventoryScope;
-    const scope = scopedDrafts.current.get(inventoryScope);
+    draftScope.current = editorScope;
+    const scope = scopedDrafts.current.get(editorScope);
     const draft = scope?.drafts.get(scope.selected);
     if (draft) restoreDraft(draft);
     else clearEditor();
-  }, [inventoryScope]);
-  useEffect(() => setInventoryViews({}), [inventoryScope]);
+  }, [editorScope]);
   const editorChangeCallback = useRef(onEditorChange);
   editorChangeCallback.current = onEditorChange;
   useEffect(() => { editorChangeCallback.current?.(editorOpen); }, [editorOpen]);
@@ -241,167 +253,80 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
     && (newServerTransport === "stdio" ? newServerCommand.trim() : newServerUrl.trim()),
   );
 
-  const loadServerInventory = async (server: typeof mcpServers[number]) => {
-    const key = inventoryKey(server.name);
-    const connected = (server.phase ?? server.status) === "connected";
-    if (!connected) {
-      setInventoryViews((current) => ({
-        ...current,
-        [key]: {
-          expanded: true,
-          status: "error",
-          error: server.phase === "auth_required" || server.phase === "expired"
-            ? tr("请先完成此 MCP 服务的登录。")
-            : tr("服务尚未连接，连接成功后才能读取 MCP 目录。"),
-        },
-      }));
-      return;
-    }
-
-    const operationId = inventoryOperationId();
-    setInventoryViews((current) => ({
-      ...current,
-      [key]: { expanded: true, status: "loading", operationId },
-    }));
-    try {
-      const result = await sendClientCommandAwaitResult(
-        { type: "mcp.inventory.list", name: server.name, operation_id: operationId,
-          conversation_id: conversationId || undefined, workspace_root: workingDirectory || undefined },
-        "mcp.inventory.list",
-        { timeoutMs: MCP_INVENTORY_COMMAND_TIMEOUT_MS },
-      );
-      const inventory = inventoryFromResult(result);
-      const failure = !commandResultSucceeded(result)
-        ? inventoryFailureMessage(tr, result)
-        : inventory
-          ? ""
-          : tr("MCP 服务返回了无效的目录响应。");
-      setInventoryViews((current) => {
-        if (current[key]?.operationId !== operationId) return current;
-        return {
-          ...current,
-          [key]: failure
-            ? { expanded: true, status: "error", error: failure }
-            : { expanded: true, status: "loaded", data: inventory ?? undefined },
-        };
-      });
-    } catch (error) {
-      setInventoryViews((current) => {
-        if (current[key]?.operationId !== operationId) return current;
-        return {
-          ...current,
-          [key]: { expanded: true, status: "error", error: operationError(tr, error) },
-        };
-      });
-    }
-  };
-
-  const toggleServerInventory = (server: typeof mcpServers[number]) => {
-    const key = inventoryKey(server.name);
-    const current = inventoryViews[key];
-    if (current?.expanded) {
-      if (current.status === "loading" && current.operationId) {
-        sendClientCommand({
-          type: "mcp.inventory.cancel",
-          name: server.name,
-          operation_id: current.operationId,
-        });
-      }
-      setInventoryViews((views) => ({
-        ...views,
-        [key]: { ...views[key], expanded: false, operationId: undefined },
-      }));
-      return;
-    }
-    if (current?.data) {
-      setInventoryViews((views) => ({
-        ...views,
-        [key]: { ...views[key], expanded: true },
-      }));
-      return;
-    }
-    void loadServerInventory(server);
-  };
-
   const clearEditor = () => {
     setEditorOpen(false);
     setEditingServerName(null);
     setNewServerName("");
     setNewServerCommand("");
-    setNewServerArgs([emptyValueRow()]);
+    setNewServerArgs([]);
     setNewServerTransport("stdio");
     setNewServerUrl("");
     setNewServerCwd("");
-    setNewServerEnv([emptyPairRow()]);
-    setNewServerHeaders([emptyPairRow()]);
+    setNewServerEnv([]);
+    setNewServerHeaders([]);
     setNewServerBearerToken("");
-    setNewServerEnvHeaders([emptyPairRow()]);
-    setNewServerHeadersHelper("");
-    setNewServerOAuthClientId("");
-    setNewServerOAuthCallbackPort("");
-    setNewServerEnvVars([emptyPassThroughRow()]);
-    setNewServerAutoStart(true);
+    setNewServerEnvHeaders([]);
+    setNewServerEnvVars([]);
     setInitialEditorFields("");
+    setInitialEditorDraft("");
+    setInitialPairRows(null);
+    setEditorError(null);
   };
   const resetEditor = () => {
-    scopedDrafts.current.get(inventoryScope)?.drafts.delete(editingServerName || "new");
-    const newDraft = editingServerName ? scopedDrafts.current.get(inventoryScope)?.drafts.get("new") : undefined;
+    scopedDrafts.current.get(editorScope)?.drafts.delete(editingServerName || "new");
+    const newDraft = editingServerName ? scopedDrafts.current.get(editorScope)?.drafts.get("new") : undefined;
     if (newDraft) restoreDraft(newDraft);
     else clearEditor();
   };
 
   const openNewEditor = () => {
-    const draft = scopedDrafts.current.get(inventoryScope)?.drafts.get("new");
+    const draft = scopedDrafts.current.get(editorScope)?.drafts.get("new");
     if (draft) restoreDraft({ ...draft, editorOpen: true });
     else { clearEditor(); setEditorOpen(true); }
   };
 
   const editServer = (server: typeof mcpServers[number]) => {
-    const draft = scopedDrafts.current.get(inventoryScope)?.drafts.get(server.name);
+    const draft = scopedDrafts.current.get(editorScope)?.drafts.get(server.name);
     if (draft) { restoreDraft({ ...draft, editorOpen: true }); return; }
     const fields: typeof currentDraft = {
       editorOpen: true, editingServerName: server.name, newServerName: server.name,
       newServerTransport: server.transport ?? "stdio", newServerCommand: server.command ?? "",
-      newServerArgs: server.args?.length ? server.args.map(value => ({ id: rowId(), value })) : [emptyValueRow()],
+      newServerArgs: (server.args ?? []).map(value => ({ id: rowId(), value })),
       newServerUrl: server.url ?? "", newServerCwd: server.cwd ?? "",
-      newServerEnv: Object.keys(server.env ?? {}).length ? Object.entries(server.env!).map(([name, value]) => ({ id: rowId(), name, value })) : [emptyPairRow()],
-      newServerHeaders: Object.keys(server.headers ?? {}).length ? Object.entries(server.headers!).map(([name, value]) => ({ id: rowId(), name, value })) : [emptyPairRow()],
+      newServerEnv: pairRows(server.env),
+      newServerHeaders: pairRows(server.headers),
       newServerBearerToken: server.bearerTokenEnvVar ?? "",
-      newServerEnvHeaders: Object.keys(server.envHttpHeaders ?? {}).length ? Object.entries(server.envHttpHeaders!).map(([name, value]) => ({ id: rowId(), name, value })) : [emptyPairRow()],
-      newServerHeadersHelper: server.headersHelper ?? "", newServerOAuthClientId: server.oauth?.clientId ?? "",
-      newServerOAuthCallbackPort: server.oauth?.callbackPort ? String(server.oauth.callbackPort) : "",
+      newServerEnvHeaders: pairRows(server.envHttpHeaders),
       newServerEnvVars: server.envVars?.length ? server.envVars.map<PassThroughRow>(item => ({
-        id: rowId(), name: typeof item === "string" ? item : String(item.name ?? ""),
+        id: rowId(), value: typeof item === "string" ? item : String(item.name ?? ""),
         source: typeof item === "string" ? "local" : item.source === "remote" ? "remote" : "local",
-      })) : [emptyPassThroughRow()],
-      newServerAutoStart: server.autoStart !== false, initialEditorFields: "",
+      })) : [],
+      initialEditorFields: "", initialEditorDraft: "", initialPairRows: null,
     };
-    restoreDraft({ ...fields, initialEditorFields: editorFields(fields) });
+    restoreDraft({ ...fields, initialEditorFields: editorFields(fields), initialEditorDraft: editorDraftFields(fields),
+      initialPairRows: { env: fields.newServerEnv, headers: fields.newServerHeaders, env_http_headers: fields.newServerEnvHeaders } });
   };
 
   const saveServer = async () => {
     const submittedDraft = JSON.stringify(currentDraft);
+    const submittedSession = editorSession.current;
     const name = newServerName.trim();
-    const command = newServerCommand.trim();
-    const url = newServerUrl.trim();
-    if (!canAddServer || !editorChanged || addingServer) return;
+    const command = newServerCommand;
+    const url = newServerUrl;
+    if (!canAddServer || !editorChanged || duplicateKey || addingServer) return;
+    setEditorError(null);
     setAddingServer(true);
     try {
       const commandType = editingServerName ? "mcp.update" : "mcp.add";
       const env = mcpPairs(newServerEnv);
-      const envVars = newServerEnvVars
-        .filter((row) => row.name.trim())
-        .map((row) => {
-          return row.source === "local" ? row.name.trim() : { name: row.name.trim(), source: "remote" as const };
-        });
-      const headers = mcpPairs(newServerHeaders);
-      const envHeaders = mcpPairs(newServerEnvHeaders);
+      const envVars = passThroughValues(newServerEnvVars);
+      const headers = mcpPairs(newServerHeaders, "headers");
+      const envHeaders = mcpPairs(newServerEnvHeaders, "env_http_headers");
       const editingServer = mcpServers.find((server) => server.name === editingServerName);
       const shared = {
         name,
-        auto_start: newServerAutoStart,
+        auto_start: editingServer?.autoStart !== false,
         ...(editingServer?.environmentId !== undefined ? { environment_id: editingServer.environmentId } : {}),
-        ...(editingServer?.enabled !== undefined ? { enabled: editingServer.enabled } : {}),
       };
       let mutation: McpServerMutationPayload;
       if (newServerTransport === "stdio") {
@@ -409,23 +334,17 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
           ...shared,
           transport: "stdio",
           command,
-          args: newServerArgs.map(row => row.value.trim()).filter(Boolean),
-          ...(newServerCwd.trim() || editingServer?.cwd ? { cwd: newServerCwd.trim() } : {}),
+          args: newServerArgs.map(row => row.value),
+          ...(newServerCwd.length || editingServer?.cwd ? { cwd: newServerCwd } : {}),
           ...(Object.keys(env).length ? { env } : {}),
           ...(envVars.length ? { env_vars: envVars } : {}),
         };
       } else if (newServerTransport === "sse" || newServerTransport === "http") {
-        const oauth = {
-              ...(newServerOAuthClientId.trim() ? { client_id: newServerOAuthClientId.trim() } : {}),
-              ...(newServerOAuthCallbackPort.trim() ? { callback_port: Number(newServerOAuthCallbackPort) } : {}),
-        };
         mutation = {
           ...shared,
           transport: newServerTransport,
           url,
           ...(Object.keys(headers).length ? { headers } : {}),
-          ...(newServerHeadersHelper.trim() ? { headers_helper: newServerHeadersHelper.trim() } : {}),
-          ...(Object.keys(oauth).length ? { oauth } : {}),
           ...(newServerBearerToken.trim() || editingServer?.bearerTokenEnvVar !== undefined ? { bearer_token_env_var: newServerBearerToken.trim() || null } : {}),
           ...(Object.keys(envHeaders).length || editingServer?.envHttpHeaders !== undefined ? { env_http_headers: envHeaders } : {}),
         };
@@ -435,27 +354,41 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
           transport: "ws",
           url,
           ...(Object.keys(headers).length ? { headers } : {}),
-          ...(newServerHeadersHelper.trim() ? { headers_helper: newServerHeadersHelper.trim() } : {}),
         };
       }
+      const previousConfig: Record<string, unknown> = editingServerName ? JSON.parse(initialEditorFields) : {};
+      const nextConfig: Record<string, unknown> = JSON.parse(editorFields(currentDraft));
+      const changedFields = new Set([...new Set([...Object.keys(previousConfig), ...Object.keys(nextConfig)])]
+        .filter(field => JSON.stringify(previousConfig[field]) !== JSON.stringify(nextConfig[field])));
+      if (initialPairRows) {
+        for (const [field, rows] of Object.entries({ env: newServerEnv, headers: newServerHeaders, env_http_headers: newServerEnvHeaders })) {
+          if (JSON.stringify(rawPairs(rows)) !== JSON.stringify(rawPairs(initialPairRows[field as PairField]))) changedFields.add(field);
+        }
+      }
       const clientCommand: McpAddCommand | McpUpdateCommand = editingServerName
-        ? { type: "mcp.update", original_name: editingServerName, ...mutation }
+        ? { type: "mcp.update", original_name: editingServerName, ...mutation, changed_fields: [...changedFields], previous_config: previousConfig }
         : { type: "mcp.add", ...mutation };
       const result = await sendClientCommandAwaitResult(
         clientCommand,
         commandType,
         { timeoutMs: LONG_COMMAND_RESULT_TIMEOUT_MS },
       );
-      if (reportCommandFailure(result, editingServerName ? tr("保存 MCP 服务") : tr("添加 MCP 服务"), tr("服务未返回具体原因"))) return;
-      showCommandFeedback(tr,
-        result,
-        editingServerName ? tr("已保存 MCP 服务：{v0}", { v0: name }) : tr("已添加 MCP 服务：{v0}", { v0: name }),
-      );
-      if (draftScope.current === inventoryScope && JSON.stringify(currentDraftRef.current) === submittedDraft) {
+      if (reportCommandFailure(result, editingServerName ? tr("保存 MCP 服务") : tr("添加 MCP 服务"), tr("服务未返回具体原因"))) {
+        if (editorSession.current === submittedSession) setEditorError(String(result.message || tr("服务未返回具体原因")));
+        return;
+      }
+      if (result.data?.configuration_saved !== false) {
+        showCommandFeedback(tr,
+          result,
+          editingServerName ? tr("已保存 MCP 服务：{v0}", { v0: name }) : tr("已添加 MCP 服务：{v0}", { v0: name }),
+        );
+      }
+      if (editorSession.current === submittedSession && draftScope.current === editorScope && JSON.stringify(currentDraftRef.current) === submittedDraft) {
         resetEditor();
         setEditorOpen(false);
       }
     } catch (error) {
+      if (editorSession.current === submittedSession) setEditorError(operationError(tr, error));
       pushToast(tr("{v0} MCP 服务失败：{v1}", { v0: editingServerName ? tr("保存") : tr("添加"), v1: operationError(tr, error) }), "error");
     } finally {
       setAddingServer(false);
@@ -463,8 +396,8 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
   };
 
   const toggleServer = async (name: string, enabled: boolean) => {
-    if (togglingServer) return;
-    setTogglingServer(name);
+    if (pendingEnabled[name] !== undefined) return;
+    setPendingEnabled(current => ({ ...current, [name]: enabled }));
     try {
       const result = await sendClientCommandAwaitResult(
         { type: "mcp.toggle", name, enabled },
@@ -477,16 +410,23 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
     } catch (error) {
       pushToast(tr("{v0} MCP 服务失败：{v1}", { v0: enabled ? tr("启用") : tr("停用"), v1: operationError(tr, error) }), "error");
     } finally {
-      setTogglingServer("");
+      setPendingEnabled(current => {
+        const next = { ...current };
+        delete next[name];
+        return next;
+      });
     }
   };
 
   const runServerAction = async (
     name: string,
-    action: "mcp.oauth.login" | "mcp.oauth.logout" | "mcp.restart" | "mcp.remove",
+    action: "mcp.oauth.login" | "mcp.remove",
     successMessage: string,
   ) => {
     if (pendingServerActions[name]) return;
+    const submittedSession = editorSession.current;
+    const submittedDraft = JSON.stringify(currentDraft);
+    if (action === "mcp.remove") setEditorError(null);
     setPendingServerActions((current) => ({ ...current, [name]: action }));
     try {
       const result = await sendClientCommandAwaitResult(
@@ -498,17 +438,19 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
         action,
         { timeoutMs: LONG_COMMAND_RESULT_TIMEOUT_MS },
       );
-      if (!reportCommandFailure(result, successMessage.replace(/^已/, ""), tr("服务未返回具体原因"))) {
+      if (reportCommandFailure(result, successMessage.replace(/^已/, ""), tr("服务未返回具体原因"))) {
+        if (action === "mcp.remove" && editorSession.current === submittedSession) setEditorError(String(result.message || tr("服务未返回具体原因")));
+      } else {
         showCommandFeedback(tr, result, successMessage);
         if (action === "mcp.remove") {
-          scopedDrafts.current.get(inventoryScope)?.drafts.delete(name);
-          if (draftScope.current === inventoryScope && currentDraftRef.current.editingServerName === name) {
+          if (editorSession.current === submittedSession && draftScope.current === editorScope && JSON.stringify(currentDraftRef.current) === submittedDraft) {
             resetEditor();
             setEditorOpen(false);
           }
         }
       }
     } catch (error) {
+      if (action === "mcp.remove" && editorSession.current === submittedSession) setEditorError(operationError(tr, error));
       pushToast(tr("{v0}失败：{v1}", { v0: successMessage.replace(/^已/, ""), v1: operationError(tr, error) }), "error");
     } finally {
       setPendingServerActions((current) => {
@@ -520,13 +462,6 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
   };
 
   const removeServer = async (name: string) => {
-    const confirmed = await showConfirm({
-      title: tr("删除 MCP 服务"),
-      message: tr("确定删除 {v0}？该服务的本地配置会被移除。", { v0: name }),
-      confirmLabel: tr("删除"),
-      danger: true,
-    });
-    if (!confirmed) return;
     await runServerAction(
       name,
       "mcp.remove",
@@ -534,283 +469,46 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
     );
   };
 
-  const decideProjectServer = async (
-    name: string,
-    workspaceRoot: string | undefined,
-    action: "mcp.project.approve" | "mcp.project.approve_all" | "mcp.project.reject",
-    successMessage: string,
-  ) => {
-    if (pendingServerActions[name]) return;
-    if (!conversationId || !workspaceRoot) {
-      pushToast(tr("项目 MCP 的会话或工作区归属已失效，请刷新后重试"), "error");
-      return;
-    }
-    setPendingServerActions((current) => ({ ...current, [name]: action }));
-    try {
-      const result = await sendClientCommandAwaitResult(
-        { type: action, name, conversation_id: conversationId, workspace_root: workspaceRoot },
-        action,
-        { timeoutMs: LONG_COMMAND_RESULT_TIMEOUT_MS },
-      );
-      if (!reportCommandFailure(result, successMessage, tr("服务未返回具体原因"))) {
-        showCommandFeedback(tr, result, successMessage);
-      }
-    } catch (error) {
-      pushToast(tr("{v0}失败：{v1}", { v0: successMessage, v1: operationError(tr, error) }), "error");
-    } finally {
-      setPendingServerActions((current) => {
-        const next = { ...current };
-        delete next[name];
-        return next;
-      });
-    }
-  };
-
-  const renderServerRuntime = (server: typeof mcpServers[number]) => {
-    const inventoryView = inventoryViews[inventoryKey(server.name)];
-    const inventory = inventoryView?.data;
-    const displayName = server.pluginServerName || server.name;
-    return (
-              <div className="settings-mcp-runtime">
-                <div className="flex-1 min-w-0">
-                  <div className="settings-mcp-server-meta">
-                    <span style={mcpNameStyle}>{displayName}</span>
-                    {server.approvalStatus === "pending" && (
-                      <span style={{ ...miniMetaStyle, color: "var(--state-warning)" }}>{tr("等待批准")}</span>
-                    )}
-                    {server.approvalStatus === "rejected" && (
-                      <span style={{ ...miniMetaStyle, color: "var(--text-tertiary)" }}>{tr("已拒绝")}</span>
-                    )}
-                    {server.enabled === false && (
-                      <span style={{ ...miniMetaStyle, color: "var(--state-warning)" }}>{tr("策略禁用")}</span>
-                    )}
-                    {(server.phase ?? server.status) !== "connected" && (
-                      <span style={statusChipStyle(server.phase ?? server.status)}>{connectorStatusLabel(tr, server.phase ?? server.status)}</span>
-                    )}
-                    {server.requiresUserAction && (
-                      <span style={{ ...miniMetaStyle, color: "var(--state-warning)" }}>{tr("需要处理")}</span>
-                    )}
-                    {server.cleanup?.pending && (
-                      <span style={{ ...miniMetaStyle, color: "var(--state-warning)" }}>{tr("清理未完成")}</span>
-                    )}
-                    {connectorAuthStatusLabel(tr, server.authStatus) && (
-                      <span style={{
-                        ...miniMetaStyle,
-                        color: server.authStatus === "not_logged_in" ? "var(--state-warning)" : "var(--state-success)",
-                      }}>{connectorAuthStatusLabel(tr, server.authStatus)}</span>
-                    )}
-                    {inventoryView?.expanded && <span style={miniMetaStyle}>{server.tools ?? 0} {tr("个工具")}</span>}
-                    {inventoryView?.expanded && server.capabilities?.resources && <span style={miniMetaStyle}>{tr("资源")}</span>}
-                    {inventoryView?.expanded && server.capabilities?.prompts && <span style={miniMetaStyle}>{tr("提示词")}</span>}
-                  </div>
-                  {server.lastError && <div style={mcpErrorStyle}>{server.lastError}</div>}
-                  {server.enabled === false && server.disabledReason && (
-                    <div style={mcpErrorStyle}>{server.disabledReason}</div>
-                  )}
-                  {inventoryView?.expanded && server.source === "project" && server.configPath && (
-                    <div style={{ ...miniMetaStyle, marginTop: 3 }} title={server.configPath}>{server.configPath}</div>
-                  )}
-                  {server.requiresUserAction && server.setupHint && (
-                    <div style={{ ...miniMetaStyle, marginTop: 3, whiteSpace: "normal", lineHeight: 1.35 }}>
-                      {server.setupHint}
-                    </div>
-                  )}
-                  {server.progress?.status === "running" && (
-                    <div style={miniMetaStyle}>{server.progress.message === "Connecting..." ? tr("正在连接…") : server.progress.message || `${server.progress.operation}…`}</div>
-                  )}
-                  {inventoryView?.expanded && (
-                    <div
-                      aria-label={tr("MCP 目录 {v0}", { v0: displayName })}
-                      style={{
-                        marginTop: 8,
-                        padding: 9,
-                        border: "1px solid var(--border-subtle)",
-                        borderRadius: "var(--radius-sm, 6px)",
-                        background: "var(--surface-base)",
-                      }}
-                    >
-                      {inventoryView.status === "loading" && (
-                        <div className="flex items-center gap-2" style={miniMetaStyle}>
-                          <RefreshCw size={13} className="animate-spin" aria-hidden="true" />
-                          {tr("正在按需读取 MCP 目录…")}</div>
-                      )}
-                      {inventoryView.status === "error" && (
-                        <div className="flex items-center justify-between gap-2">
-                          <span style={mcpErrorStyle}>{inventoryView.error || tr("MCP 目录读取失败。")}</span>
-                          <button type="button" onClick={() => void loadServerInventory(server)} style={secondaryActionStyle}>{tr("重试")}</button>
-                        </div>
-                      )}
-                      {inventoryView.status === "loaded" && inventory?.empty && (
-                        <div style={miniMetaStyle}>{tr("该服务未公开资源、资源模板或提示词。")}</div>
-                      )}
-                      {inventoryView.status === "loaded" && inventory && !inventory.empty && (
-                        <div className="flex flex-col gap-2">
-                          {Boolean(inventory.tools?.length) && <McpToolsEditor key={inventoryScope + server.name} server={server} tools={inventory.tools!} />}
-                          {inventory.resources.length > 0 && (
-                            <div>
-                              <div style={{ ...miniMetaStyle, fontWeight: 600, marginBottom: 3 }}>{tr("资源 ·") + " "}{inventory.resources.length}</div>
-                              {inventory.resources.map((item) => (
-                                <div key={item.uri} style={{ ...miniMetaStyle, marginTop: 3, whiteSpace: "normal" }}>
-                                  <strong>{item.name || item.uri}</strong>
-                                  <div title={item.uri} style={{ fontFamily: "var(--font-mono)", overflowWrap: "anywhere" }}>{item.uri}</div>
-                                  {item.description && <div>{item.description}</div>}
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                          {inventory.resource_templates.length > 0 && (
-                            <div>
-                              <div style={{ ...miniMetaStyle, fontWeight: 600, marginBottom: 3 }}>{tr("资源模板 ·") + " "}{inventory.resource_templates.length}</div>
-                              {inventory.resource_templates.map((item) => (
-                                <div key={item.uri_template} style={{ ...miniMetaStyle, marginTop: 3, whiteSpace: "normal" }}>
-                                  <strong>{item.name || item.uri_template}</strong>
-                                  <div title={item.uri_template} style={{ fontFamily: "var(--font-mono)", overflowWrap: "anywhere" }}>{item.uri_template}</div>
-                                  {item.description && <div>{item.description}</div>}
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                          {inventory.prompts.length > 0 && (
-                            <div>
-                              <div style={{ ...miniMetaStyle, fontWeight: 600, marginBottom: 3 }}>{tr("提示词 ·") + " "}{inventory.prompts.length}</div>
-                              {inventory.prompts.map((item) => (
-                                <div key={item.name} style={{ ...miniMetaStyle, marginTop: 3, whiteSpace: "normal" }}>
-                                  <strong>{item.name}</strong>
-                                  {item.description && <div>{item.description}</div>}
-                                  {Boolean(item.arguments?.length) && (
-                                    <div>{tr("参数：")}{item.arguments?.map((argument) => `${argument.name}${argument.required ? "*" : ""}`).join("、")}</div>
-                                  )}
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-                <div className="settings-mcp-server-actions">
-                  <button
-                    type="button"
-                    onClick={() => toggleServerInventory(server)}
-                    style={mcpActionBtnStyle}
-                    title={inventoryView?.expanded ? tr("收起 MCP 目录") : tr("按需查看 MCP 资源、资源模板和提示词")}
-                    aria-label={tr("{v0} MCP 内容 {v1}", { v0: inventoryView?.expanded ? tr("收起") : tr("查看"), v1: displayName })}
-                  >
-                    {inventoryView?.expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  </button>
-                  {server.source === "project" && server.approvalStatus === "pending" && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => void decideProjectServer(server.name, server.projectWorkspace, "mcp.project.approve_all", tr("已允许当前及后续项目 MCP：{v0}", { v0: server.name }))}
-                        disabled={Boolean(pendingServerActions[server.name])}
-                        style={mcpActionBtnStyle}
-                        title={tr("使用此服务，并允许此项目今后发现的所有 MCP 服务")}
-                        aria-label={tr("允许当前及后续项目 MCP {v0}", { v0: server.name })}
-                      >{pendingServerActions[server.name] === "mcp.project.approve_all" ? <RefreshCw size={14} className="animate-spin" /> : <CheckCheck size={14} />}</button>
-                      <button
-                        type="button"
-                        onClick={() => void decideProjectServer(server.name, server.projectWorkspace, "mcp.project.approve", tr("已允许项目 MCP：{v0}", { v0: server.name }))}
-                        disabled={Boolean(pendingServerActions[server.name])}
-                        style={mcpActionBtnStyle}
-                        title={tr("仅使用此 MCP 服务")}
-                        aria-label={tr("允许项目 MCP {v0}", { v0: server.name })}
-                      >{pendingServerActions[server.name] === "mcp.project.approve" ? <RefreshCw size={14} className="animate-spin" /> : <Check size={14} />}</button>
-                      <button
-                        type="button"
-                        onClick={() => void decideProjectServer(server.name, server.projectWorkspace, "mcp.project.reject", tr("已跳过项目 MCP：{v0}", { v0: server.name }))}
-                        disabled={Boolean(pendingServerActions[server.name])}
-                        style={mcpActionBtnStyle}
-                        title={tr("继续但不使用此 MCP 服务")}
-                        aria-label={tr("拒绝项目 MCP {v0}", { v0: server.name })}
-                      >{pendingServerActions[server.name] === "mcp.project.reject" ? <RefreshCw size={14} className="animate-spin" /> : <Ban size={14} />}</button>
-                    </>
-                  )}
-                  {server.approvalStatus !== "pending" && server.approvalStatus !== "rejected" && ((server.authStatus === "not_logged_in" || server.phase === "auth_required" || server.phase === "expired") ? (
-                    <button
-                      type="button"
-                      onClick={() => void runServerAction(
-                        server.name,
-                        "mcp.oauth.login",
-                        tr("已登录 MCP 服务：{v0}", { v0: displayName }),
-                      )}
-                      disabled={Boolean(pendingServerActions[server.name])}
-                      style={mcpActionBtnStyle}
-                      title={tr("登录")}
-                      aria-label={tr("登录 {v0}", { v0: displayName })}
-                    >{pendingServerActions[server.name] === "mcp.oauth.login" ? <RefreshCw size={14} className="animate-spin" /> : <LogIn size={14} />}</button>
-                  ) : server.authStatus === "oauth" ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => void runServerAction(
-                          server.name,
-                          "mcp.restart",
-                          tr("已重启 MCP 服务：{v0}", { v0: displayName }),
-                        )}
-                        disabled={Boolean(pendingServerActions[server.name]) || server.phase === "connecting" || server.phase === "reconnecting"}
-                        style={mcpActionBtnStyle}
-                        title={tr("重启")}
-                        aria-label={tr("重启 {v0}", { v0: displayName })}
-                      ><RefreshCw size={14} className={pendingServerActions[server.name] === "mcp.restart" ? "animate-spin" : undefined} /></button>
-                      <button
-                        type="button"
-                        onClick={() => void runServerAction(
-                          server.name,
-                          "mcp.oauth.logout",
-                          tr("已清除 MCP 登录：{v0}", { v0: displayName }),
-                        )}
-                        disabled={Boolean(pendingServerActions[server.name])}
-                        style={mcpActionBtnStyle}
-                        title={tr("清除登录")}
-                        aria-label={tr("清除 {v0} 登录", { v0: displayName })}
-                      >{pendingServerActions[server.name] === "mcp.oauth.logout" ? <RefreshCw size={14} className="animate-spin" /> : <LogOut size={14} />}</button>
-                    </>
-                  ) : (
-                    <button
-                      onClick={() => void runServerAction(
-                        server.name,
-                        "mcp.restart",
-                        tr("已重启 MCP 服务：{v0}", { v0: displayName }),
-                      )}
-                      disabled={Boolean(pendingServerActions[server.name]) || server.phase === "connecting" || server.phase === "reconnecting"}
-                      style={mcpActionBtnStyle}
-                      title={tr("重启")}
-                      aria-label={tr("重启 {v0}", { v0: displayName })}
-                    ><RefreshCw size={14} className={pendingServerActions[server.name] === "mcp.restart" ? "animate-spin" : undefined} /></button>
-                  ))}
-
-                </div>
-              </div>
-    );
-  };
   const editingServer = mcpServers.find(server => server.name === editingServerName);
-  const renderServerRow = (server: typeof mcpServers[number]) => <div key={server.name} className="settings-mcp-server-row">
-    <span className="settings-mcp-list-name">{server.pluginServerName || server.name}</span>
-    <div className="settings-mcp-server-actions">
-      <button type="button" className="settings-icon-button" onClick={() => editServer(server)} title={tr("设置")} aria-label={tr("编辑 {v0}", { v0: server.pluginServerName || server.name })}><Settings size={16} /></button>
-      {server.editable && <button type="button" className="settings-toggle settings-mcp-toggle" role="switch"
-        aria-checked={server.autoStart !== false} aria-label={`${server.autoStart === false ? tr("启用") : tr("停用")} ${server.name}`}
-        data-active={server.autoStart !== false ? "true" : "false"}
-        disabled={server.enabled === false || Boolean(togglingServer) || Boolean(pendingServerActions[server.name])}
-        onClick={() => void toggleServer(server.name, server.autoStart === false)}
-        title={server.enabled === false ? server.disabledReason || tr("已被管理策略禁用") : server.autoStart === false ? tr("启用") : tr("停用")}><span /></button>}
-    </div>
-  </div>;
+  const renderServerRow = (server: typeof mcpServers[number]) => {
+    const displayName = server.pluginServerName || server.name;
+    const enabled = pendingEnabled[server.name] ?? (server.enabled !== false);
+    const authenticating = pendingServerActions[server.name] === "mcp.oauth.login";
+    const canAuthenticate = server.authStatus === "not_logged_in";
+    return <div key={server.name} className="settings-row settings-mcp-server-row">
+      <span className="settings-mcp-list-name">{displayName}</span>
+      {(!server.pluginId || canAuthenticate) && <div className="settings-row-control settings-mcp-server-actions">
+        {canAuthenticate && <button type="button" className="settings-action-button settings-mcp-authenticate"
+          disabled={authenticating} aria-busy={authenticating} aria-label={tr("登录 {v0}", { v0: displayName })}
+          onClick={() => void runServerAction(server.name, "mcp.oauth.login", tr("已登录 MCP 服务：{v0}", { v0: displayName }))}>
+          {authenticating ? tr("正在开始…") : tr("认证")}
+        </button>}
+        {!server.pluginId && <>
+          <button type="button" className="settings-icon-button" onClick={() => editServer(server)} disabled={server.editable !== true}
+            title={tr("设置")} aria-label={tr("编辑 {v0}", { v0: displayName })}><SettingsSourceIcon icon="general" size={16} /></button>
+          <button type="button" className="settings-toggle settings-mcp-toggle" role="switch"
+            aria-checked={enabled} aria-label={`${enabled ? tr("停用") : tr("启用")} ${server.name}`}
+            data-active={enabled ? "true" : "false"}
+            disabled={server.editable !== true || Boolean(server.disabledReason) || pendingEnabled[server.name] !== undefined}
+            onClick={() => void toggleServer(server.name, !enabled)}
+            title={server.disabledReason || (enabled ? tr("停用") : tr("启用"))}><span /></button>
+        </>}
+      </div>}
+    </div>;
+  };
 
   if (editorOpen) return (
     <section className="mcp-detail" id="mcp-server-editor" aria-label={tr("MCP 服务编辑器")}>
       <button type="button" className="mcp-detail-back" onClick={() => setEditorOpen(false)}><ArrowLeft size={15} />{tr("返回")}</button>
       <header className="mcp-detail-heading">
-        <h3>{editingServerName ? editingServer?.editable ? tr("更新 {v0} MCP", { v0: editingServerName }) : editingServer?.pluginServerName || editingServerName : tr("连接到自定义 MCP")}</h3>
+        <h3>{editingServerName ? tr("更新 {v0} MCP", { v0: editingServerName }) : tr("连接到自定义 MCP")}</h3>
         {!editingServerName && <a href="https://developers.openai.com/codex/mcp" target="_blank" rel="noreferrer" aria-label={tr("打开 MCP 文档")}
           onClick={event => { event.preventDefault(); void openExternal("https://developers.openai.com/codex/mcp"); }}>{tr("文档")}<ExternalLink size={12} /></a>
         }
-        {editingServer?.editable && <button type="button" className="mcp-detail-uninstall" disabled={Boolean(pendingServerActions[editingServer.name])}
+        {editingServer?.editable && <button type="button" className="settings-action-button mcp-detail-uninstall" data-danger="true" disabled={addingServer || Boolean(pendingServerActions[editingServer.name])}
           onClick={() => void removeServer(editingServer.name)}><Trash2 size={14} />{tr("卸载")}</button>}
       </header>
-      {editingServerName ? editingServer?.editable && <p className="mcp-detail-notice">{tr("如需切换 MCP 服务器类型，请先卸载。")}</p> : <div className="mcp-detail-card">
+      {editingServerName ? <p className="mcp-detail-notice">{tr("如需切换 MCP 服务器类型，请先卸载。")}</p> : <div className="mcp-detail-card">
         <label className="mcp-detail-field"><span className="mcp-detail-label">{tr("名称")}</span>
           <input aria-label={tr("服务名称")} value={newServerName} placeholder={tr("MCP 服务器名称")} onChange={event => setNewServerName(event.target.value)} />
         </label>
@@ -822,35 +520,17 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
           </div>
         </div>
       </div>}
-      {(!editingServerName || editingServer?.editable) && <fieldset className="mcp-detail-card">
+      <fieldset className="mcp-detail-card">
         {newServerTransport === "stdio" ? <>
           <label className="mcp-detail-field"><span className="mcp-detail-label">{tr("启动命令")}</span>
             <input aria-label={tr("启动命令")} value={newServerCommand} placeholder="openai-dev-mcp serve-sqlite" onChange={event => setNewServerCommand(event.target.value)} />
           </label>
-          <div className="mcp-detail-field">
-            <span className="mcp-detail-label">{tr("参数")}</span>
-            <div className="mcp-detail-entries">
-              {newServerArgs.map((row, index) => <div className="mcp-detail-single" key={row.id}>
-                <input aria-label={tr("命令参数 {v0}", { v0: index + 1 })} value={row.value} onChange={event => setNewServerArgs(rows => rows.map(item => item.id === row.id ? { ...item, value: event.target.value } : item))} />
-                <button type="button" className="mcp-detail-remove" aria-label={tr("删除参数 {v0}", { v0: index + 1 })} disabled={newServerArgs.length === 1 && !row.value}
-                  onClick={() => setNewServerArgs(rows => rows.length === 1 ? [emptyValueRow()] : rows.filter(item => item.id !== row.id))}><Trash2 size={14} /></button>
-              </div>)}
-              <button type="button" className="mcp-detail-add-entry" onClick={() => setNewServerArgs(rows => [...rows, emptyValueRow()])}><Plus size={14} />{tr("添加参数")}</button>
-            </div>
-          </div>
+          <McpArrayFields title={tr("参数")} inputLabel={index => tr("命令参数 {v0}", { v0: index })} rows={newServerArgs}
+            onChange={setNewServerArgs} emptyRow={emptyValueRow} addLabel={tr("添加参数")} removeLabel={index => tr("删除参数 {v0}", { v0: index })} />
           <McpPairFields title={tr("环境变量")} nameLabel={tr("环境变量名称")} valueLabel={tr("环境变量的值")} rows={newServerEnv} onChange={setNewServerEnv}
-            addLabel={tr("添加环境变量")} removeLabel={tr("删除环境变量")} tr={tr} />
-          <div className="mcp-detail-field">
-            <span className="mcp-detail-label">{tr("透传的环境变量")}</span>
-            <div className="mcp-detail-entries">
-              {newServerEnvVars.map((row, index) => <div className="mcp-detail-single" key={row.id}>
-                <input aria-label={tr("透传变量 {v0}", { v0: index + 1 })} value={row.name} onChange={event => setNewServerEnvVars(rows => rows.map(item => item.id === row.id ? { ...item, name: event.target.value } : item))} />
-                <button type="button" className="mcp-detail-remove" aria-label={tr("删除透传变量 {v0}", { v0: index + 1 })} disabled={newServerEnvVars.length === 1 && !row.name}
-                  onClick={() => setNewServerEnvVars(rows => rows.length === 1 ? [emptyPassThroughRow()] : rows.filter(item => item.id !== row.id))}><Trash2 size={14} /></button>
-              </div>)}
-              <button type="button" className="mcp-detail-add-entry" onClick={() => setNewServerEnvVars(rows => [...rows, emptyPassThroughRow()])}><Plus size={14} />{tr("添加变量")}</button>
-            </div>
-          </div>
+            addLabel={tr("添加环境变量")} removeLabel={tr("删除环境变量")} keyError={envKeyError} tr={tr} />
+          <McpArrayFields title={tr("透传的环境变量")} inputLabel={index => tr("透传变量 {v0}", { v0: index })} rows={newServerEnvVars}
+            onChange={setNewServerEnvVars} emptyRow={emptyPassThroughRow} addLabel={tr("添加变量")} removeLabel={index => tr("删除透传变量 {v0}", { v0: index })} />
           <label className="mcp-detail-field"><span className="mcp-detail-label">{tr("工作目录")}</span>
             <input aria-label={tr("工作目录")} value={newServerCwd} placeholder="~/code" onChange={event => setNewServerCwd(event.target.value)} />
           </label>
@@ -862,21 +542,21 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
             <input aria-label={tr("Bearer 令牌环境变量")} value={newServerBearerToken} placeholder="MCP_BEARER_TOKEN" onChange={event => setNewServerBearerToken(event.target.value)} />
           </label>}
           <McpPairFields title={tr("请求头")} nameLabel={tr("请求头名称")} valueLabel={tr("请求头的值")} rows={newServerHeaders} onChange={setNewServerHeaders}
-            addLabel={tr("添加请求头")} removeLabel={tr("删除请求头")} tr={tr} />
+            addLabel={tr("添加请求头")} removeLabel={tr("删除请求头")} keyError={headerKeyError} tr={tr} />
           {newServerTransport !== "ws" && <McpPairFields title={tr("来自环境变量的请求头")} nameLabel={tr("环境变量请求头名称")} valueLabel={tr("请求头环境变量名称")} rows={newServerEnvHeaders} onChange={setNewServerEnvHeaders}
-            addLabel={tr("添加变量")} removeLabel={tr("删除请求头变量")} tr={tr} />}
+            addLabel={tr("添加变量")} removeLabel={tr("删除请求头变量")} keyError={envHeaderKeyError} tr={tr} />}
         </>}
-      </fieldset>}
-      {editingServer && renderServerRuntime(editingServer)}
-      {(!editingServer || editingServer.editable) && <div className="mcp-detail-footer"><button type="button" className="mcp-detail-save" disabled={!canAddServer || !editorChanged || addingServer} onClick={() => void saveServer()}>
+      </fieldset>
+      {editorError && <p className="mcp-detail-error" role="alert">{editorError}</p>}
+      <div className="mcp-detail-footer"><button type="button" className="mcp-detail-save" disabled={!canAddServer || !editorChanged || Boolean(duplicateKey) || addingServer || Boolean(editingServerName && pendingServerActions[editingServerName] === "mcp.remove")} onClick={() => void saveServer()}>
         {addingServer ? tr("正在保存…") : tr("保存")}
-      </button></div>}
+      </button></div>
     </section>
   );
 
   return (
     <>
-      <section className="settings-group settings-mcp-services" aria-label={tr("MCP 服务")}>
+      {(standaloneServers.length > 0 || pluginServers.length === 0) && <section className="settings-group settings-mcp-services" aria-label={tr("MCP 服务")}>
         <div className="settings-mcp-services-heading">
           <h3>{tr("服务器")}</h3>
           {externalSearch === undefined && <div className="settings-mcp-services-actions">
@@ -886,11 +566,10 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
           </div>}
         </div>
             <div className="settings-card settings-mcp-list">
-            {mcpServers.every(server => server.pluginId) && <div className="settings-mcp-empty">{tr("尚未配置 MCP 服务。")}</div>}
-            {mcpServers.some(server => !server.pluginId) && standaloneServers.length === 0 && <div className="settings-mcp-empty">{tr("没有匹配的 MCP 服务器。")}</div>}
+            {standaloneServers.length === 0 && <div className="settings-row settings-mcp-empty">{query ? tr("未找到 MCP 服务器") : tr("没有已连接的 MCP 服务器")}</div>}
             {standaloneServers.map(renderServerRow)}
             </div>
-          </section>
+          </section>}
           {pluginServers.length > 0 && <section className="settings-group" aria-label={tr("来自插件")}>
             <h3 className="settings-group-title">{tr("来自插件")}</h3>
             <div className="settings-card settings-mcp-list">

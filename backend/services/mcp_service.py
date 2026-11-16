@@ -280,7 +280,6 @@ def get_mcp_status(manager: Any | None) -> list[dict[str, Any]]:
             "env": {str(key): str(value) for key, value in dict(entry.get("env") or {}).items()},
             "env_vars": list(entry.get("env_vars") or []),
             "environment_id": entry.get("environment_id", "local"),
-            "enabled": entry.get("enabled", True),
             "bearer_token_env_var": entry.get("bearer_token_env_var"),
             "env_http_headers": dict(entry.get("env_http_headers") or {}),
             "headers": {str(key): str(value) for key, value in dict(entry.get("headers") or {}).items()},
@@ -375,7 +374,7 @@ async def update_mcp_server(
     data: dict[str, Any],
     *,
     config_change_hook: ConfigChangeHook = run_config_change_hook,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     manager = require_mcp_manager(manager)
     original_name = _required_name(data.get("original_name") or data.get("name"), "Server name is required")
     if data.get("tools_only") is True:
@@ -393,8 +392,6 @@ async def update_mcp_server(
             entry["disabled_tools"] = []
             await _write_config_data(current_data, config_change_hook=config_change_hook)
         return await _apply_saved_mcp_configuration(manager)
-    config = _manual_config_from_payload(data)
-    _validate_config_for_service(config)
     async with _MCP_CONFIG_MUTATION_LOCK:
         current_data = _read_current_config_data()
         servers_data = current_data.setdefault("servers", {})
@@ -403,9 +400,13 @@ async def update_mcp_server(
         current_entry = servers_data.get(original_name)
         if not isinstance(current_entry, dict):
             raise MCPServiceError(f"MCP server '{original_name}' is not editable")
+        next_entry = _updated_server_entry(current_entry, data)
+        config = _manual_config_from_payload({**next_entry, "name": data.get("name") or original_name})
+        _validate_config_for_service(config)
         if original_name != config.name and config.name in servers_data:
             raise MCPServiceError(f"MCP server '{config.name}' already exists. Choose a different name.")
-        next_entry = _server_entry_from_payload(config, data, existing=current_entry)
+        if original_name == config.name and next_entry == current_entry:
+            return None
         if original_name != config.name:
             servers_data.pop(original_name, None)
         servers_data[config.name] = next_entry
@@ -431,7 +432,7 @@ async def toggle_mcp_server(
         entry = servers_data.get(server_name) if isinstance(servers_data, dict) else None
         if not isinstance(entry, dict):
             raise MCPServiceError(f"MCP server '{server_name}' is not editable")
-        entry["auto_start"] = enabled
+        entry["enabled"] = enabled
         await _write_config_data(current_data, config_change_hook=config_change_hook)
     return await _apply_saved_mcp_configuration(manager)
 
@@ -627,16 +628,16 @@ def _manual_config_from_payload(data: dict[str, Any]) -> MCPServerConfig:
         env_vars=tuple(named_env_vars),
         bearer_token_env_var=data.get("bearer_token_env_var"),
         env_http_headers=data.get("env_http_headers", {}),
-        command=raw_command.strip() if isinstance(raw_command, str) else "",
+        command=raw_command if isinstance(raw_command, str) else "",
         args=list(raw_args),
         env=dict(raw_env),
         headers=dict(raw_headers),
         headers_helper=raw_headers_helper.strip(),
         oauth_client_id=oauth_client_id.strip(),
         oauth_callback_port=oauth_callback_port,
-        cwd=raw_cwd.strip() or None if isinstance(raw_cwd, str) else None,
+        cwd=raw_cwd or None if isinstance(raw_cwd, str) else None,
         transport=transport,
-        url=raw_url.strip() or None if isinstance(raw_url, str) else None,
+        url=raw_url or None if isinstance(raw_url, str) else None,
         auto_start=raw_auto_start,
         source="user",
         startup_timeout_sec=startup_timeout_sec,
@@ -721,60 +722,53 @@ def _server_entry_from_config(config: MCPServerConfig) -> dict[str, Any]:
 def _server_entry_from_payload(
     config: MCPServerConfig,
     data: dict[str, Any],
-    *,
-    existing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    entry = dict(existing or {})
-    canonical_entry = _server_entry_from_config(config)
-    entry.update(canonical_entry)
-    entry["auto_start"] = config.auto_start
-    if config.transport == "stdio":
-        entry.pop("url", None)
-        entry.pop("headers", None)
-        entry.pop("headers_helper", None)
-        entry.pop("oauth", None)
-        entry.pop("bearer_token_env_var", None)
-        entry.pop("env_http_headers", None)
-    else:
-        entry.pop("command", None)
-        entry.pop("args", None)
-        entry.pop("env", None)
-        entry.pop("env_vars", None)
-        entry.pop("cwd", None)
-        if config.transport == "ws":
-            entry.pop("oauth", None)
-    if config.transport == "stdio" and not config.env:
-        entry.pop("env", None)
-    if config.transport == "stdio" and "cwd" in data and not config.cwd:
-        entry.pop("cwd", None)
-    if config.transport != "stdio" and not config.headers:
-        entry.pop("headers", None)
-    if config.transport != "stdio" and not config.headers_helper:
-        entry.pop("headers_helper", None)
-    if config.transport in {"sse", "http"} and not config.oauth_client_id and config.oauth_callback_port is None:
-        entry.pop("oauth", None)
+    entry = _server_entry_from_config(config)
+    if config.transport != "stdio":
+        entry["url"] = data["url"]
     env_vars = data.get("env_vars")
     if config.transport == "stdio" and isinstance(env_vars, list) and env_vars:
         entry["env_vars"] = env_vars
-    else:
-        entry.pop("env_vars", None)
-    for field in (
-        "startup_timeout_sec",
-        "tool_timeout_sec",
-        "required",
-        "supports_parallel_tool_calls",
-        "enabled_tools",
-        "disabled_tools",
-        "omit_tools_from",
-        "default_tools_approval_mode",
-        "tools",
-        "environment_id",
-        "enabled",
-        "bearer_token_env_var",
-        "env_http_headers",
-    ):
-        if field in data and field not in canonical_entry:
+    return entry
+
+
+def _updated_server_entry(existing: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    entry = dict(existing)
+    changed_fields = data.get("changed_fields")
+    fields = changed_fields if changed_fields is not None else [
+        field for field in data if field in config_file_mod._SERVER_FIELDS
+    ]
+    previous = data.get("previous_config") or {}
+    transport_changed = data.get("transport", existing["transport"]) != existing["transport"]
+    for field in fields:
+        value = data.get(field)
+        if changed_fields is not None and not transport_changed and field in {"env", "headers", "env_http_headers"}:
+            original_record = previous.get(field) or {}
+            next_record = value or {}
+            changed_keys = [key for key in original_record.keys() | next_record.keys()
+                if original_record.get(key) != next_record.get(key)]
+            if not changed_keys:
+                continue
+            record = dict(entry.get(field) or {})
+            for key in changed_keys:
+                if key in next_record:
+                    record[key] = next_record[key]
+                else:
+                    record.pop(key, None)
+            if record:
+                entry[field] = record
+            else:
+                entry.pop(field, None)
+        elif value is None or field == "cwd" and value == "":
             entry.pop(field, None)
+        else:
+            entry[field] = value
+    if transport_changed:
+        obsolete = ("url", "headers", "headers_helper", "oauth", "bearer_token_env_var", "env_http_headers") if entry["transport"] == "stdio" else ("command", "args", "env", "env_vars", "cwd")
+        for field in obsolete:
+            entry.pop(field, None)
+        if entry["transport"] == "ws":
+            entry.pop("oauth", None)
     return entry
 
 

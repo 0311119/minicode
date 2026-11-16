@@ -170,6 +170,8 @@ export type McpAddCommand = { type: "mcp.add" } & McpServerMutationPayload;
 export type McpUpdateCommand = ({
   type: "mcp.update";
   original_name: string;
+  changed_fields?: string[];
+  previous_config?: Record<string, unknown>;
 } & McpServerMutationPayload) | { type: "mcp.update"; original_name: string; tools_only: true; enabled_tools?: string[] | null };
 
 export interface McpInventoryListCommand extends WorkspaceOwnedCommand {

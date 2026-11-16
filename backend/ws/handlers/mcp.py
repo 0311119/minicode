@@ -749,9 +749,11 @@ async def _run_mcp_server_command(
         "mcp.project.approve", "mcp.project.approve_all", "mcp.project.reject"}
     runtime_errors: list[dict[str, str]] = []
     servers = None
+    configuration_changed = True
     try:
         manager = _command_mcp_manager(session, data)
         servers = await invoke(manager, data)
+        configuration_changed = command != "mcp.update" or servers is not None
     except MCPConfigApplyError as exc:
         runtime_errors.append({"phase": exc.phase, "message": str(exc)})
     except Exception as exc:
@@ -761,7 +763,7 @@ async def _run_mcp_server_command(
         await emit_command_error(session, command, error,
             data={"configuration_saved": False} if configuration_command else {"runtime_applied": False})
         return True
-    if reload_other_managers:
+    if reload_other_managers and configuration_changed:
         try:
             await _reload_other_mcp_managers(manager)
         except asyncio.CancelledError:
@@ -773,10 +775,11 @@ async def _run_mcp_server_command(
         except Exception as exc:
             runtime_errors.append({"phase": "reload_other_workspaces", "message": str(exc)})
     refreshed = False
-    try:
-        refreshed = session.refresh_tool_registry_if_mcp_changed(allow_when_busy=False)
-    except Exception as exc:
-        runtime_errors.append({"phase": "tool_projection", "message": str(exc)})
+    if configuration_changed:
+        try:
+            refreshed = session.refresh_tool_registry_if_mcp_changed(allow_when_busy=False)
+        except Exception as exc:
+            runtime_errors.append({"phase": "tool_projection", "message": str(exc)})
     if servers is None:
         try:
             servers = get_mcp_status(manager)
@@ -800,13 +803,13 @@ async def _run_mcp_server_command(
             "message": str(status.get("error") or "MCP server failed to connect")})
     result_data = _mcp_command_result_data(session, refreshed, name=name, notice=notice, status=status)
     if configuration_command:
-        result_data.update(configuration_saved=True, runtime_applied=not runtime_errors)
+        result_data.update(configuration_saved=configuration_changed, runtime_applied=not runtime_errors)
     message = ""
     level = "info"
     if runtime_errors:
         result_data["runtime_errors"] = runtime_errors
-        level = "warning" if configuration_command else "error"
-        prefix = "MCP configuration was saved, but its runtime update is incomplete" if configuration_command else "MCP runtime update failed"
+        level = "warning" if configuration_command and configuration_changed else "error"
+        prefix = "MCP configuration was saved, but its runtime update is incomplete" if configuration_command and configuration_changed else "MCP runtime update failed"
         message = prefix + ": " + "; ".join(error["message"] for error in runtime_errors)
     result = AgentEvent.command_result(command, message, level=level, data=result_data)
     if configuration_command:

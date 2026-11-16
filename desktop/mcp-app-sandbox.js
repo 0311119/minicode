@@ -111,7 +111,7 @@ function createMcpAppSandbox({ session }) {
     });
   }
 
-  return { prepare, release, attachOwner, clearData: () => sandboxSession.clearData() };
+  return { prepare, release, attachOwner, clearData: () => sandboxSession.clearData({ dataTypes: ["cache", "siteData"] }) };
 }
 
 module.exports = { registerMcpAppScheme, createMcpAppSandbox, MCP_APP_PARTITION, MCP_APP_SCHEME };

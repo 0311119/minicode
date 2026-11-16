@@ -9,20 +9,21 @@ const { registerMcpAppScheme, createMcpAppSandbox, MCP_APP_PARTITION, MCP_APP_SC
 
 function fixture() {
   const calls = [];
+  const partitions = [];
   const sandboxSession = {
     on(event, handler) { this[event] = handler; },
     protocol: { handle(scheme, handle) { this.scheme = scheme; this.handleRequest = handle; } },
     webRequest: { onBeforeRequest(handler) { this.checkRequest = handler; } },
     setPermissionRequestHandler(handler) { this.permission = handler; },
     setPermissionCheckHandler(handler) { this.checkPermission = handler; },
-    async clearData() { calls.push("sandbox.clearData"); },
+    async clearData(options) { calls.push({ method: "sandbox.clearData", options }); },
   };
-  const session = { fromPartition(partition) { assert.equal(partition, MCP_APP_PARTITION); return sandboxSession; } };
+  const session = { fromPartition(partition) { partitions.push(partition); assert.equal(partition, MCP_APP_PARTITION); return sandboxSession; } };
   const sandbox = createMcpAppSandbox({ session });
   const owner = new EventEmitter(); owner.id = 71;
   sandbox.attachOwner(owner);
   const frameUrl = `http://mcp-app-${"a".repeat(48)}.localhost:8799/mcp-app/frame/token_123`;
-  return { sandbox, sandboxSession, calls, owner, frameUrl };
+  return { sandbox, sandboxSession, calls, partitions, owner, frameUrl };
 }
 
 test("registers one secure host protocol before ready", () => {
@@ -32,13 +33,26 @@ test("registers one secure host protocol before ready", () => {
     privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
 });
 
-test("clears the persistent MCP session without clearing the renderer or browser session", async () => {
-  const { sandbox, calls } = fixture();
+test("clears cache and site data through the one persistent MCP app session", async () => {
+  const { sandbox, calls, partitions } = fixture();
   await sandbox.clearData();
-  assert.deepEqual(calls, ["sandbox.clearData"]);
-  const fresh = fixture();
-  await fresh.sandbox.clearData();
-  assert.deepEqual(fresh.calls, ["sandbox.clearData"]);
+  await sandbox.clearData();
+  assert.deepEqual(calls, [
+    { method: "sandbox.clearData", options: { dataTypes: ["cache", "siteData"] } },
+    { method: "sandbox.clearData", options: { dataTypes: ["cache", "siteData"] } },
+  ]);
+  assert.deepEqual(partitions, [MCP_APP_PARTITION]);
+});
+
+test("preserves an actual MCP app session clearData rejection", async () => {
+  const { sandbox, sandboxSession, partitions } = fixture();
+  const failure = new Error("MCP session storage unavailable");
+  sandboxSession.clearData = async options => {
+    assert.deepEqual(options, { dataTypes: ["cache", "siteData"] });
+    throw failure;
+  };
+  await assert.rejects(sandbox.clearData(), error => error === failure);
+  assert.deepEqual(partitions, [MCP_APP_PARTITION]);
 });
 
 test("admits encrypted media only for the bound resource and consumes one real gesture for clipboard writes", t => {
