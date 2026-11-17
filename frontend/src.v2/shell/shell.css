@@ -919,12 +919,12 @@ html[data-theme="light"] .workbench-home {
 }
 
 .mc-workspace-folder-icon {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 18px;
+  flex: 0 0 16px;
   color: var(--text-secondary);
 }
 
