@@ -1539,18 +1539,10 @@ class SessionRunManager:
         from backend.agent.runtime import default_runtime
 
         try:
-            # The runtime owns the child stop: it cancels, drains within the
-            # cancellation deadline and retains cleanup ownership of whatever
-            # survived. A failure here means children may still be running, so
-            # it must be visible rather than reduced to a debug line.
-            await default_runtime().stop_subagent_tasks_for_task(task_id, reason=reason)
-        except Exception:
-            logger.exception(
-                "Failed to stop child subagents for task_id=%s session=%s",
-                task_id,
-                getattr(self._session, "session_id", ""),
-            )
+            stopped = await default_runtime().stop_subagent_tasks_for_task(task_id, reason=reason)
+            if not stopped:
+                raise RuntimeError(f"Agent task {task_id} still owns unfinished subagent cleanup")
         finally:
-            # The user-visible task record is cancelled either way; leaving it
-            # running would claim an active turn that nothing is driving.
+            # Request cancellation even when child cleanup failed. TaskManager
+            # publishes the parent's outcome only after its coroutine settles.
             self._session.task_manager.cancel(task_id)
