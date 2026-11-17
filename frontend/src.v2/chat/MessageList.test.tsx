@@ -106,7 +106,7 @@ describe("MessageList cell UI", () => {
     });
   });
 
-  it("previews cached target messages without switching the command owner or mixing drafts", () => {
+  it("previews cached target messages without switching the command owner or mixing drafts", async () => {
     const targetId = "conv-message-list-other";
     const targetMessages: ChatMessage[] = [
       { id: "target-user", role: "user", content: "Cached target question", artifacts: [], timestamp: 1 },
@@ -119,7 +119,7 @@ describe("MessageList cell UI", () => {
       draft: "source draft",
     }));
     const view = render(<MessageList previewConversationId={targetId} />);
-    expect(screen.getByText("Cached target question")).toBeTruthy();
+    expect(await screen.findByText("Cached target question")).toBeTruthy();
     expect(screen.getByText("Cached target answer")).toBeTruthy();
     expect(screen.queryByText("请检查聊天 UI 输出。")).toBeNull();
     expect(view.container.querySelector<HTMLElement>('[data-testid="message-list-shell"]')?.inert).toBe(true);

@@ -42,13 +42,13 @@ afterEach(() => {
   useAppStore.setState({ conversationId: null, conversations: [], messages: [], isStreaming: false, turnDiffs: {} });
 });
 
-it("keeps the other turns rendered when one turn throws while rendering", () => {
+it("keeps the other turns rendered when one turn throws while rendering", async () => {
   const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
   const swallow = (event: Event) => event.preventDefault();
   window.addEventListener("error", swallow);
   try {
     render(<MessageList />);
-    expect(screen.getAllByText(/^rendered /)).toHaveLength(2);
+    expect(await screen.findAllByText(/^rendered /)).toHaveLength(2);
     const alerts = screen.getAllByRole("alert").map((element) => element.textContent ?? "");
     expect(alerts.some((text) => text.includes("此回复渲染失败"))).toBe(true);
     expect(screen.getByRole("button", { name: "重新加载" })).toBeTruthy();

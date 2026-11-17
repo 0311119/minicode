@@ -31,7 +31,6 @@ import { fileWorkspaceScope } from "../protocol/file-workspace";
 import { fileIcon } from "../lib/file-icons";
 import { workspaceFileTabMenuItems } from "./WorkspaceFileTabs";
 import { ContextMenu } from "../components/ContextMenu";
-import { SideChatPanel } from "../panels/SideChatPanel";
 import type { BrowserTabSummary } from "../panels/BrowserPanel";
 import type { TerminalPanelHandle, TerminalTabSummary } from "../panels/TerminalPanel";
 import { formatShortcut } from "../lib/keyboard-shortcuts";
@@ -95,6 +94,7 @@ const LazyDiagnosticsTab = lazy(() =>
   import("./tabs/DiagnosticsTab").then((module) => ({ default: memo(module.DiagnosticsTab) })),
 );
 const LazySchedulerTab = lazy(() => import("../overlays/SchedulerTab").then(module => ({ default: module.SchedulerTab })));
+const LazySideChatPanel = lazy(() => import("../panels/SideChatPanel").then(module => ({ default: module.SideChatPanel })));
 
 export const SidebarRight = ({ embedded = false, visible = true, initialTab }: SidebarRightProps) => {
   const { t: tr } = useI18n();
@@ -795,7 +795,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
           <PanelVisibilityContext.Provider value={ownerVisible && activeTab === panelTab}>
           {panelTab.startsWith("mcp-app:") && <McpAppPanelSlot id={panelTab.slice("mcp-app:".length)} />}
           {panelTab.startsWith("file:") && <Suspense fallback={<PanelSkeleton kind="preview" />}><LazyFileViewerPanel tabId={panelTab.slice(5)} active={ownerVisible && activeTab === panelTab} /></Suspense>}
-          {panelTab === "sidechat" && sideChatOpen && <SideChatPanel active={ownerVisible && activeTab === "sidechat"} />}
+          {panelTab === "sidechat" && sideChatOpen && <Suspense fallback={<PanelSkeleton kind="preview" />}><LazySideChatPanel active={ownerVisible && activeTab === "sidechat"} /></Suspense>}
           {panelTab === "preview" && (
             <ChunkErrorBoundary>
               <Suspense fallback={<PanelSkeleton kind="preview" />}>

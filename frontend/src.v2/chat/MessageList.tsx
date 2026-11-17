@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown } from "lucide-react";
 import { useAppStore } from "../stores";
@@ -9,7 +9,6 @@ import {
   projectMessagesToTurns,
   projectRecentMessagesToTurns,
 } from "./chatSurfaceState";
-import { ChatTurn } from "./components/ChatTurn";
 import { SafeBoundary } from "../shell/ChunkErrorBoundary";
 import { loadEarlierConversationMessages } from "./historyPagination";
 import { hasVisibleActiveConversation } from "./activeConversation";
@@ -26,6 +25,7 @@ import { conversationWorkspacePath } from "../stores/shared-helpers";
 import type { ChatMessage } from "../stores/types";
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
+const ChatTurn = lazy(() => import("./components/ChatTurn").then(module => ({ default: module.ChatTurn })));
 
 // A turn that throws while rendering must not take the rest of the transcript
 // down with it: the row keeps its place and offers the same recovery as the pane.
@@ -579,7 +579,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
                       }}
                     >
                       <SafeBoundary fallback={<TurnRenderFallback />}>
-                        <ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} />
+                        <Suspense fallback={null}><ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} /></Suspense>
                       </SafeBoundary>
                     </div>
                   );
@@ -601,7 +601,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
                   }}
                 >
                 <SafeBoundary fallback={<TurnRenderFallback />}>
-                  <ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} />
+                  <Suspense fallback={null}><ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} /></Suspense>
                 </SafeBoundary>
                 </div>
               );

@@ -234,7 +234,7 @@ it.each(["accept", "decline", "cancel"])("restores the same real rich editor, fi
   expect(richInput(view.container)).toBe(input);
   if (outcome === "cancel") cancel();
   else {
-    fireEvent.click(screen.getByRole("button", { name: outcome === "accept" ? /允许此对话/ : /^拒绝/ }));
+    fireEvent.click(await screen.findByRole("button", { name: outcome === "accept" ? /允许此对话/ : /^拒绝/ }));
     await settle(controls()[0]);
   }
   expect(input.closest(".composer-input-region")).toHaveProperty("hidden", false);

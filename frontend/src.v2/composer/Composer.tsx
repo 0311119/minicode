@@ -20,7 +20,6 @@ import { cancelQueuedMessageEdit, installQueuedEditRecovery } from "./queued-mes
 import { cancelRetainedInputEdit, completeRetainedInputEdit, discardRetainedComposerInput, installRetainedInputEditRecovery, retainFailedComposerInput, retainPendingComposerInput } from "./retainedComposerInputs";
 import { appendPromptHistory, clearPromptHistory, readPromptHistory } from "./prompt-history";
 import { acceptAttachmentConversationOwner, uploadComposerFiles } from "./uploads";
-import { InlineAgentPrompt } from "../chat/InlineAgentPrompt";
 import { TurnPlanProgress } from "../chat/components/TurnPlanProgress";
 import { MessageQuote } from "../chat/components/MessageQuote";
 import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
@@ -62,6 +61,7 @@ import { composerSkillReference, type ComposerReferenceInsertion, type InlineCom
 
 let initialCatalogRequested = false;
 const CodeReviewMenu = lazy(() => import("./CodeReviewMenu").then(module => ({ default: module.CodeReviewMenu })));
+const InlineAgentPrompt = lazy(() => import("../chat/InlineAgentPrompt").then(module => ({ default: module.InlineAgentPrompt })));
 const selectedContextReferences = (state: Pick<AppStore, "richDraft" | "selectedMentions" | "selectedSkills" | "attachments">) => [
   ...(state.richDraft
     ? [...inlineComposerReferences(state.richDraft), ...state.selectedMentions.filter(reference => reference.kind === "browser_annotation")]
@@ -1241,7 +1241,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
           padding: codeLayout ? "0" : "8px 10px 10px",
         }}
       >
-      {!pendingConversationSwitchId && <InlineAgentPrompt />}
+      {!pendingConversationSwitchId && hasPendingPrompt && <Suspense fallback={null}><InlineAgentPrompt /></Suspense>}
       {!hasPendingPrompt && planImplementation && <PlanImplementationPrompt key={`${conversationId}:${planImplementation.messageId}`} owner={conversationId!} plan={planImplementation} />}
       <div className="composer-input-region" hidden={hasPendingApproval || Boolean(planImplementation)}>
       {!minimal && emptyConversation && !isStreaming && <ProjectScopePicker />}

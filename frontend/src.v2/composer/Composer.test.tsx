@@ -1004,7 +1004,7 @@ describe("Composer goal bar", () => {
       },
     }));
 
-    expect(container.querySelector(".composer-container")?.textContent).toContain("允许 MiniCode 运行此命令？");
+    expect(await screen.findByText("允许 MiniCode 运行此命令？")).toBeTruthy();
     expect(container.querySelector(".composer-container")?.getAttribute("data-approval-replacement")).toBe("true");
     expect(screen.queryByRole("textbox", { name: "composer" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
@@ -1045,7 +1045,7 @@ describe("Composer goal bar", () => {
       } },
     } }));
     expect(container.querySelector(".composer-container")?.getAttribute("data-approval-replacement")).toBe("true");
-    expect(container.querySelector(".composer-container .inline-computer-use-approval")).toBeTruthy();
+    await waitFor(() => expect(container.querySelector(".composer-container .inline-computer-use-approval")).toBeTruthy());
     expect(screen.queryByRole("textbox", { name: "composer" })).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(container.querySelector("textarea")).toBe(input);
@@ -1061,7 +1061,7 @@ describe("Composer goal bar", () => {
     expect(mocks.sendChatMessage).not.toHaveBeenCalled();
   });
 
-  it("replaces input only for the current owner's queued approval and suppresses old approval during a switch", () => {
+  it("replaces input only for the current owner's queued approval and suppresses old approval during a switch", async () => {
     useAppStore.setState({ conversationId: "composer-owner", draft: "kept draft", currentModel: "gpt-5",
       isConnected: true, isStreaming: false, attachments: [], selectedMentions: [], selectedSkills: [],
       slashPanelOpen: false, mentionPanelOpen: false,
@@ -1074,7 +1074,7 @@ describe("Composer goal bar", () => {
       { requestId: "owned-approval", conversationId: "composer-owner", toolName: "run_command", args: { command: "npm test" } },
     ] }));
     expect(screen.queryByRole("textbox", { name: "composer" })).toBeNull();
-    expect(screen.getByText("允许 MiniCode 运行此命令？")).toBeTruthy();
+    expect(await screen.findByText("允许 MiniCode 运行此命令？")).toBeTruthy();
     act(() => useAppStore.setState({ pendingConversationSwitchId: "another-owner" }));
     expect(screen.queryByText("权限")).toBeNull();
     expect(container.querySelector("textarea")).toBe(input);
@@ -1084,7 +1084,7 @@ describe("Composer goal bar", () => {
     expect(screen.queryByText("权限")).toBeNull();
   });
 
-  it("keeps the ordinary composer alongside a question", () => {
+  it("keeps the ordinary composer alongside a question", async () => {
     useAppStore.setState({ conversationId: "question-owner", draft: "kept draft", currentModel: "gpt-5",
       isConnected: true, isStreaming: false, attachments: [], selectedMentions: [], selectedSkills: [],
       slashPanelOpen: false, mentionPanelOpen: false,
@@ -1092,7 +1092,7 @@ describe("Composer goal bar", () => {
     });
     const { container } = render(<Composer />);
     expect(screen.getByRole("textbox", { name: "composer" })).toBeTruthy();
-    expect(screen.getByText("Choose a direction")).toBeTruthy();
+    expect(await screen.findByText("Choose a direction")).toBeTruthy();
     expect(container.querySelector(".composer-container")?.getAttribute("data-approval-replacement")).toBe("false");
   });
 
@@ -1113,7 +1113,7 @@ describe("Composer goal bar", () => {
     expect(useAppStore.getState().draft).toBe("/usage");
   });
 
-  it("uses the queued file review's owner to replace input and keeps unrelated reviews out", () => {
+  it("uses the queued file review's owner to replace input and keeps unrelated reviews out", async () => {
     useAppStore.setState({ conversationId: "review-owner", draft: "kept draft", currentModel: "gpt-5",
       isConnected: true, isStreaming: false, attachments: [], selectedMentions: [], selectedSkills: [],
       slashPanelOpen: false, mentionPanelOpen: false,
@@ -1127,6 +1127,7 @@ describe("Composer goal bar", () => {
     expect(screen.queryByRole("textbox", { name: "composer" })).toBeNull();
     expect(container.querySelector("textarea")).toBe(input);
     expect(container.querySelector(".composer-container")?.getAttribute("data-approval-replacement")).toBe("true");
+    await waitFor(() => expect(container.querySelector(".inline-agent-prompt")).toBeTruthy());
     expect(container.querySelector(".inline-agent-prompt")?.textContent).not.toContain("other.ts");
     act(() => useAppStore.getState().clearDiffReview("owned-review"));
     expect(screen.getByRole("textbox", { name: "composer" })).toBe(input);
