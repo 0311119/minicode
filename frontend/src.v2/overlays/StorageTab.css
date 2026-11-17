@@ -5,14 +5,31 @@
 }
 
 .settings-storage-overview > .settings-section-heading {
-  margin-bottom: 4px;
+  margin-bottom: 12px;
+}
+
+.settings-storage-overview {
+  margin-bottom: 24px;
+}
+
+.settings-storage-overview .settings-group-title {
+  min-height: 0;
+  padding: 0;
+  font-size: var(--text-md);
+  line-height: calc(1.75 / 1.125);
 }
 
 .settings-storage-breakdown {
+  --storage-chat-color: #ffc300;
+  --storage-worktree-color: #04b84c;
   display: flex;
   flex-direction: column;
   gap: 12px;
-  margin-bottom: 24px;
+}
+
+:root:is([data-code-theme="catppuccin"], [data-code-theme="everforest"], [data-code-theme="nord"], [data-code-theme="rose-pine"], [data-code-theme="tokyo-night"]) .settings-storage-breakdown {
+  --storage-chat-color: var(--app-color-accent-yellow);
+  --storage-worktree-color: var(--app-color-accent-green);
 }
 
 .settings-storage-summary {
@@ -26,7 +43,7 @@
 .settings-storage-total {
   margin: 0;
   color: var(--text-primary);
-  font-size: var(--mc-font-body);
+  font-size: var(--text-chrome);
   font-weight: var(--fw-semibold);
 }
 
@@ -49,19 +66,15 @@
 }
 
 .settings-storage-breakdown [data-category="chats"] {
-  --storage-category-color: light-dark(#ffc300, #ffd240);
-}
-
-.settings-storage-breakdown [data-category="subagents"] {
-  --storage-category-color: light-dark(#924ff7, #ad7bf9);
-}
-
-.settings-storage-breakdown [data-category="archived"] {
-  --storage-category-color: light-dark(#e25507, #fb6a22);
+  --storage-category-color: var(--storage-chat-color);
 }
 
 .settings-storage-breakdown [data-category="worktrees"] {
-  --storage-category-color: light-dark(#00a240, #40c977);
+  --storage-category-color: var(--storage-worktree-color);
+}
+
+.settings-storage-breakdown [data-category="visualizations"] {
+  --storage-category-color: var(--app-color-accent-blue);
 }
 
 .settings-storage-breakdown [data-category="other"] {
@@ -88,7 +101,8 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: var(--mc-font-body);
+  font-size: var(--text-chrome);
+  font-weight: var(--font-ui-weight);
 }
 
 .settings-storage-dot {
@@ -100,21 +114,71 @@
 }
 
 .settings-storage-category-bytes {
-  font-size: var(--mc-font-secondary);
+  font-size: var(--text-2xs);
+  font-weight: var(--font-ui-weight);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-storage-details,
+.settings-storage-error {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-chrome);
+  font-weight: var(--font-ui-weight);
+}
+
+.settings-storage-details > summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.settings-storage-details > dl {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0 0;
+}
+
+.settings-storage-details > dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-storage-details dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-storage-folders {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.settings-storage-folder-heading {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--text-chrome);
+  font-weight: var(--fw-medium);
+  line-height: 18px;
+}
+
+.settings-storage-folder-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.settings-storage-folder-size {
+  font-size: var(--text-chrome);
+  font-weight: var(--fw-medium);
   font-variant-numeric: tabular-nums;
 }
 
 .settings-storage-path {
-  width: fit-content;
-  max-width: 100%;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: var(--mc-font-secondary);
-  text-align: start;
   overflow-wrap: anywhere;
   user-select: text;
 }

@@ -154,6 +154,7 @@
   --font-ui:    var(--font-app);
   --font-ui-weight: var(--fw-regular);
   --codex-switch-track-checked: #0285ff;
+  --app-color-accent-blue: #0285ff;
   --font-mono:  "SFMono-Regular", Menlo, Consolas, "Liberation Mono", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;
   --editor-font-family: var(--font-mono);
   --font-prose: var(--font-app);
@@ -582,30 +583,35 @@
 
 /* Desktop semantic accents follow the selected appearance preset. */
 :root[data-code-theme="catppuccin"] {
+  --app-color-accent-blue: light-dark(#1e66f5, #89b4fa);
   --app-color-accent-red: light-dark(#d20f39, #f38ba8);
   --app-color-accent-green: light-dark(#40a02b, #a6e3a1);
   --app-color-accent-yellow: light-dark(#df8e1d, #f9e2af);
   --app-color-accent-purple: light-dark(#8839ef, #cba6f7);
 }
 :root[data-code-theme="everforest"] {
+  --app-color-accent-blue: light-dark(#3a94c5, #7fbbb3);
   --app-color-accent-red: light-dark(#f85552, #e67e80);
   --app-color-accent-green: light-dark(#8da101, #a7c080);
   --app-color-accent-yellow: light-dark(#dfa000, #dbbc7f);
   --app-color-accent-purple: light-dark(#df69ba, #d699b6);
 }
 :root[data-code-theme="nord"] {
+  --app-color-accent-blue: #81a1c1;
   --app-color-accent-red: #bf616a;
   --app-color-accent-green: #a3be8c;
   --app-color-accent-yellow: #ebcb8b;
   --app-color-accent-purple: #b48ead;
 }
 :root[data-code-theme="rose-pine"] {
+  --app-color-accent-blue: light-dark(#56949f, #9ccfd8);
   --app-color-accent-red: light-dark(#b4637a, #eb6f92);
   --app-color-accent-green: light-dark(#286983, #3e8fb0);
   --app-color-accent-yellow: light-dark(#ea9d34, #f6c177);
   --app-color-accent-purple: light-dark(#907aa9, #c4a7e7);
 }
 :root[data-code-theme="tokyo-night"] {
+  --app-color-accent-blue: #7aa2f7;
   --app-color-accent-red: #f7768e;
   --app-color-accent-green: #41a6b5;
   --app-color-accent-yellow: #e0af68;

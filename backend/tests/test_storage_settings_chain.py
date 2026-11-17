@@ -88,14 +88,36 @@ def test_changed_review_is_skipped_before_stopping_or_deleting_user_work(monkeyp
 
 
 def test_usage_counts_actual_bytes_without_removing_files(tmp_path):
-    (tmp_path / "conversations").mkdir()
-    (tmp_path / "conversations" / "chat.json").write_bytes(b"12345")
-    (tmp_path / "settings.json").write_bytes(b"12")
-    usage = storage.disk_usage(tmp_path)
-    assert usage["total_bytes"] == 7
+    root = tmp_path / "app"
+    (root / "conversations").mkdir(parents=True)
+    (root / "conversations" / "chat.json").write_bytes(b"12345")
+    (root / "settings.json").write_bytes(b"12")
+    external_worktree = tmp_path / "managed-worktree"
+    external_worktree.mkdir()
+    (external_worktree / "source.py").write_bytes(b"1234")
+    usage = storage.disk_usage(root, worktree_paths=[external_worktree])
+    assert usage["root_bytes"] == 7
+    assert usage["total_bytes"] == 11
     assert {item["name"]: item["bytes"] for item in usage["categories"]} == {
-        "chats": 0, "archived": 0, "subagents": 0, "unclassified": 5, "worktrees": 0, "other": 2}
-    assert (tmp_path / "conversations" / "chat.json").read_bytes() == b"12345"
+        "chats": 0, "archived": 0, "subagents": 0, "unclassified": 5, "worktrees": 4, "visualizations": 0, "other": 2}
+    assert (root / "conversations" / "chat.json").read_bytes() == b"12345"
+    assert (external_worktree / "source.py").read_bytes() == b"1234"
+
+
+def test_visualization_storage_has_its_own_category_and_does_not_inflate_app_folder(tmp_path):
+    root = tmp_path / "data"
+    (root / "visualizations").mkdir(parents=True)
+    (root / "visualizations" / "chart.html").write_bytes(b"local chart")
+    outside = tmp_path / "visualizations"
+    nested = outside / "2026" / "11"
+    nested.mkdir(parents=True)
+    (nested / "chart.html").write_bytes(b"external chart")
+    usage = storage.disk_usage(root, visualization_paths=[outside, nested, outside, root / "visualizations"])
+    categories = {item["name"]: item["bytes"] for item in usage["categories"]}
+    assert categories["visualizations"] == len(b"local chart") + len(b"external chart")
+    assert categories["chats"] == categories["other"] == 0
+    assert usage["root_bytes"] == len(b"local chart")
+    assert usage["total_bytes"] == categories["visualizations"]
 
 
 def test_review_counts_owned_files_and_every_descendant_without_charging_shared_database(tmp_path):

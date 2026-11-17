@@ -6,17 +6,18 @@ import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } 
 import { commandResultSucceeded, sendClientCommandAwaitResult, LONG_COMMAND_RESULT_TIMEOUT_MS } from "../protocol/ws-outbox";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { SelectMenu } from "../components/SelectMenu";
-import { isDesktop } from "../desktop/runtime";
+import { isDesktop, openManagedSettingsTarget } from "../desktop/runtime";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { Check, LoaderCircle, X } from "../lib/icons";
 import { dismissToast, pushToast } from "./ToastContainer";
 import "./StorageTab.css";
 
-type CategoryName = "chats" | "archived" | "subagents" | "unclassified" | "worktrees" | "other";
-type Usage = { path: string; total_bytes: number; categories: { name: CategoryName; bytes: number }[] };
+type CategoryName = "chats" | "archived" | "subagents" | "unclassified" | "worktrees" | "visualizations" | "other";
+type Usage = { path: string; root_bytes: number; total_bytes: number; categories: { name: CategoryName; bytes: number }[] };
 type ReviewChat = { id: string; title: string; updated_at: string; archived: boolean; subagent_count: number; bytes: number; snapshot: Record<string, unknown> };
 type Review = { cutoff: string; days: number; archived_only: boolean; chats: ReviewChat[]; inventory: ReviewChat[] };
-const categoryOrder: CategoryName[] = ["chats", "subagents", "archived", "worktrees", "other"];
+const categoryOrder: CategoryName[] = ["chats", "subagents", "archived", "unclassified", "worktrees", "visualizations", "other"];
+const isChatCategory = (name: CategoryName) => name !== "worktrees" && name !== "visualizations" && name !== "other";
 const bytes = (value: number, locale: string) => {
   if (value < 1024) return new Intl.NumberFormat(locale, { style: "unit", unit: "byte", unitDisplay: "long" }).format(value);
   const units = ["kilobyte", "megabyte", "gigabyte", "terabyte"];
@@ -58,10 +59,14 @@ export function StorageTab({ active = true }: { active?: boolean }) {
   useEffect(() => {
     if (reviewOpen && active) cancelRef.current!.focus({ preventScroll: true });
   }, [reviewOpen, active, confirming]);
-  const categoryLabels = { chats: t("聊天"), archived: t("已归档聊天"), subagents: t("子智能体"), unclassified: t("未分类聊天"), worktrees: t("工作树"), other: t("其他") };
-  const categories = usage?.categories.flatMap(({ name, bytes: size }) => name === "unclassified" ? [] : [{
-    name, bytes: name === "other" ? size + usage.categories.find(category => category.name === "unclassified")!.bytes : size,
-  }]).sort((left, right) => categoryOrder.indexOf(left.name) - categoryOrder.indexOf(right.name));
+  const categoryLabels = { chats: t("聊天"), archived: t("已归档聊天"), subagents: t("子智能体"), unclassified: t("未分类聊天"), worktrees: t("工作树"), visualizations: t("可视化内容"), other: t("其他") };
+  const chatCategories = usage?.categories.filter(({ name }) => isChatCategory(name))
+    .sort((left, right) => categoryOrder.indexOf(left.name) - categoryOrder.indexOf(right.name));
+  const categories = usage && [
+    { name: "chats" as const, bytes: chatCategories!.reduce((sum, category) => sum + category.bytes, 0) },
+    ...usage.categories.filter(({ name }) => !isChatCategory(name))
+      .sort((left, right) => categoryOrder.indexOf(left.name) - categoryOrder.indexOf(right.name)),
+  ];
   useEffect(() => {
     if (!active) return;
     const controller = new AbortController();
@@ -125,16 +130,20 @@ export function StorageTab({ active = true }: { active?: boolean }) {
     if (confirming) setConfirming(false); else setReviewOpen(false);
   };
   return <>
-    {error && <p role="alert">{error}</p>}
     <div className="settings-storage-page">
     <section className="settings-group settings-storage-overview"><div className="settings-section-heading"><h3 className="settings-group-title">{t("这台电脑")}</h3><p className="settings-section-description">{t("管理保存在这台电脑上的聊天和工作树。")}</p></div>
       <div className="settings-storage-breakdown">
-        <div className="settings-storage-summary"><p id={totalLabelId} className="settings-storage-total">{usage ? t("已使用 {label}", { label: bytes(usage.total_bytes, locale) }) : t("应用数据文件夹")}</p><button type="button" className="settings-action-button" disabled={measuring} aria-busy={measuring} onClick={() => setRevision(value => value + 1)}>{measuring ? t("正在计算存储空间…") : t("刷新")}</button></div>
+        <div className="settings-storage-summary"><p id={totalLabelId} className="settings-storage-total">{usage ? t("MiniCode 占用 {label}", { label: bytes(usage.total_bytes, locale) }) : t("应用数据文件夹")}</p><button type="button" className="settings-action-button" disabled={measuring} aria-busy={measuring} onClick={() => setRevision(value => value + 1)}>{measuring ? t("正在计算存储空间…") : t("刷新")}</button></div>
         {!usage && measuring && <div className="settings-storage-chart settings-storage-chart-loading" role="progressbar" aria-label={t("正在计算存储空间…")} />}
-        {usage && categories && <>
+        {error && <p className="settings-storage-error" role="alert">{error}</p>}
+        {usage && categories && chatCategories && <>
           <div className="settings-storage-chart" role="img" aria-labelledby={totalLabelId}>{categories.map(category => <div key={category.name} className="settings-storage-segment" data-category={category.name} style={{ width: `${usage.total_bytes > 0 ? category.bytes / usage.total_bytes * 100 : 0}%` }} />)}</div>
-          <ul className="settings-storage-legend">{categories.map(category => <li key={category.name}><span className="settings-storage-category"><span className="settings-storage-dot" data-category={category.name} aria-hidden="true" />{categoryLabels[category.name]}</span><span className="settings-storage-category-bytes">{bytes(category.bytes, locale)}</span></li>)}</ul>
-          <p className="settings-storage-path">{usage.path}</p>
+          <ul className="settings-storage-legend">{categories.map(category => <li key={category.name}><span className="settings-storage-category"><span className="settings-storage-dot" data-category={category.name} aria-hidden="true" />{category.name === "chats" ? t("聊天存储空间") : categoryLabels[category.name]}</span><span className="settings-storage-category-bytes">{bytes(category.bytes, locale)}</span></li>)}</ul>
+          <details className="settings-storage-details"><summary>{t("聊天存储占用明细")}</summary><dl>{chatCategories.filter(category => category.name !== "unclassified" || category.bytes > 0).map(category => <div key={category.name}><dt>{categoryLabels[category.name]}</dt><dd>{bytes(category.bytes, locale)}</dd></div>)}</dl></details>
+          <section className="settings-storage-folders"><h3 className="settings-storage-folder-heading">{t("各文件夹的存储用量")}</h3><div className="settings-card">
+            <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("应用数据文件夹")}</div><div className="settings-row-description settings-storage-path">{usage.path}</div></div>
+              <div className="settings-storage-folder-control"><span className="settings-storage-folder-size">{bytes(usage.root_bytes, locale)}</span><button type="button" className="settings-action-button" aria-label={t("浏览存储文件夹 {path}", { path: usage.path })} onClick={() => { void openManagedSettingsTarget({ kind: "data" })?.catch(reason => pushToast(reason instanceof Error ? reason.message : String(reason), "error")); }}>{t("浏览存储文件夹")}</button></div></div>
+          </div></section>
         </>}
       </div>
     </section>

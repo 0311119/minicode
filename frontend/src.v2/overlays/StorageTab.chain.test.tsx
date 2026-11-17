@@ -20,7 +20,7 @@ vi.mock("../protocol/ws-outbox", () => ({
   LONG_COMMAND_RESULT_TIMEOUT_MS: 300_000,
 }));
 
-const usage = { path: "C:/storage-fixture", total_bytes: 10_000, categories: [
+const usage = { path: "C:/storage-fixture", root_bytes: 7_000, total_bytes: 10_000, categories: [
   { name: "chats", bytes: 3000 }, { name: "archived", bytes: 4000 }, { name: "subagents", bytes: 1000 },
   { name: "unclassified", bytes: 0 }, { name: "worktrees", bytes: 0 }, { name: "other", bytes: 2000 },
 ] };
@@ -56,6 +56,30 @@ const readyReview = async () => {
   button.focus(); fireEvent.click(button);
   return screen.findByRole("dialog", { name: "查看旧聊天" });
 };
+
+it("keeps visualization bytes separate from chat totals and chat cleanup details", async () => {
+  const visualizations = { name: "visualizations", bytes: 5000 };
+  vi.mocked(fetch).mockResolvedValue(Response.json({
+    ...usage, total_bytes: usage.total_bytes + visualizations.bytes,
+    categories: [...usage.categories, visualizations],
+  }));
+  const { container } = render(<StorageTab />);
+  const label = await screen.findByText("可视化内容");
+  const legendRow = label.closest("li")!;
+  const formatted = (size: number) => new Intl.NumberFormat("zh-CN", {
+    style: "unit", unit: "kilobyte", unitDisplay: "short", maximumFractionDigits: 1,
+  }).format(size / 1024);
+  expect(within(legendRow).getByText(formatted(5000))).toBeTruthy();
+  expect(within(screen.getByText("聊天存储空间").closest("li")!).getByText(formatted(8000))).toBeTruthy();
+  const legend = container.querySelector(".settings-storage-legend")!;
+  expect([...legend.querySelectorAll("[data-category]")].map(node => node.getAttribute("data-category")))
+    .toEqual(["chats", "worktrees", "visualizations", "other"]);
+  expect(container.querySelector(".settings-storage-segment[data-category=visualizations]")?.getAttribute("style"))
+    .toContain("33.33333333333333%");
+  const details = container.querySelector(".settings-storage-details")!;
+  expect(details.textContent).not.toContain("可视化内容");
+  expect(within(details as HTMLElement).getByText("聊天")).toBeTruthy();
+});
 
 it("loads a complete inventory before opening, projects real tree bytes, and filters without another request", async () => {
   const fetcher = vi.mocked(fetch).getMockImplementation()!;
