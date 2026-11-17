@@ -6,15 +6,73 @@ import { LanguageProvider } from "../i18n";
 import { projectTurn } from "../lib/turn-projection";
 import { normalizeInboundServerEvent } from "../protocol/server-event-validation";
 import { handleRuntimeEvent } from "./runtimeEvents";
+import { handleChatStreamEvent } from "./chatStreamEvents";
 import { hydrateMessages } from "./transcriptHydration";
 import { projectMessagesToTurns } from "./chatSurfaceState";
 import { HistoryCellRenderer } from "./components/ChatTurn";
+import type { ChatMessage, ContentBlock } from "../stores/types";
+
+const buffers = {
+  textStreamBuffer: { flush: vi.fn(), destroy: vi.fn(), push: vi.fn() },
+  thinkingStreamBuffer: { flush: vi.fn(), destroy: vi.fn(), push: vi.fn() },
+};
 
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   useAppStore.setState({ conversationId: "A", draft: "unsent A", messages: [], conversationMessages: {},
     conversationStreaming: {}, pendingProviderProgress: {}, agentProgress: [], conversationAgentProgress: {}, sideChats: {} });
   useAppStore.getState().resumeStreaming("A", [], "answer-A", "turn-A");
+});
+
+it.each(["failed", "partial"] as const)("replaces the last reconnect row only on the authoritative %s result, including restored history", status => {
+  for (let attempt = 1; attempt <= 5; attempt += 1) handleRuntimeEvent(normalizeInboundServerEvent({
+    type: "agent.progress", conversation_id: "A", message_id: "answer-A", turn_id: "turn-A",
+    id: `provider:connection:turn-A:iteration-1:error:span-${attempt}:reconnecting`,
+    operation_id: "provider:connection:turn-A:iteration-1", stage: "status", phase: "recover", status: "info",
+    provider_state: "reconnecting", message: `Reconnecting ${attempt}/5`, retry_attempt: attempt, max_retries: 5,
+    error_message: `Request interrupted ${attempt}`, visibility: "timeline",
+  })!);
+  const cells = () => projectMessagesToTurns(useAppStore.getState().messages, useAppStore.getState().isStreaming)[0].committedCells;
+  expect(cells()).toHaveLength(1);
+  expect(cells()[0]).toMatchObject({ kind: "activity", progress: { retryAttempt: 5 } });
+  const failure = "exceeded retry limit, last status: 429 Too Many Requests";
+  handleChatStreamEvent({ type: "error", conversation_id: "A", message_id: "answer-A", turn_id: "turn-A",
+    message: failure, error_type: "api", provider_error_type: "rate_limit", recoverable: true }, "A", buffers);
+  expect(cells()[0]).toMatchObject({ kind: "activity" });
+  handleChatStreamEvent({ type: "done", conversation_id: "A", message_id: "answer-A", turn_id: "turn-A",
+    status, reason: status === "partial" ? "partial_stream_error" : "api_error" }, "A", buffers);
+  expect(cells()).toHaveLength(1);
+  expect(cells()[0]).toMatchObject({ kind: "error", message: failure });
+  const messages = useAppStore.getState().messages;
+  expect(messages[0].blocks?.filter(block => block.type === "progress")).toHaveLength(5);
+  const restored = hydrateMessages(JSON.parse(JSON.stringify(messages)));
+  const restoredCells = projectMessagesToTurns(restored, false)[0].committedCells;
+  const view = render(<LanguageProvider locale="en-US">{restoredCells.map(cell =>
+    <HistoryCellRenderer key={cell.id} cell={cell} conversationId="A" />)}</LanguageProvider>);
+  expect(view.container.querySelectorAll(".stream-error-cell")).toHaveLength(0);
+  expect(view.container.querySelectorAll(".error-cell-notice")).toHaveLength(1);
+  expect(screen.getByRole("alert").textContent).toContain(failure);
+  expect(useAppStore.getState().draft).toBe("unsent A");
+});
+
+it("retires only the failed operation while preserving earlier recovery and interrupted evidence", () => {
+  const progress = (operationId: string, providerState: "reconnecting" | "failed", attempt: number): ContentBlock => ({
+    type: "progress", id: `${operationId}:${providerState}:${attempt}`, operationId, stage: "status", phase: "recover",
+    status: providerState === "failed" ? "failed" : "info", providerState, retryAttempt: attempt, maxRetries: 5,
+    message: providerState, errorMessage: `${operationId} reason`, visibility: "timeline", timestamp: attempt,
+  });
+  const blocks: ContentBlock[] = [progress("recovered", "reconnecting", 1),
+    { type: "text", content: "Recovered and reading the next file.", source: "commentary", timestamp: 2 },
+    progress("failed-request", "reconnecting", 1), progress("failed-request", "failed", 1)];
+  const message: ChatMessage = { id: "multi-request", role: "assistant", content: "", artifacts: [], timestamp: 1,
+    blocks, isStreaming: true };
+  const cells = projectMessagesToTurns([message], true)[0].committedCells;
+  expect(cells.filter(cell => cell.kind === "activity").map(cell => cell.progress?.errorMessage)).toEqual(["recovered reason"]);
+  expect(cells.filter(cell => cell.kind === "error")).toHaveLength(1);
+  const interrupted = projectMessagesToTurns([{ ...message, blocks: blocks.slice(0, -1), isStreaming: false,
+    terminalStatus: "interrupted" }], false)[0].committedCells;
+  expect(interrupted.filter(cell => cell.kind === "activity")).toHaveLength(2);
+  expect(message.blocks).toHaveLength(4);
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 

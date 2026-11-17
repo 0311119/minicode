@@ -784,18 +784,38 @@ function buildTurn(
       }
     : null;
   const activeCell = liveTail(blocks, assistantMessage);
+  const terminalFailure = assistantMessage.failureMessage?.trim();
+  const failedProviderOperations = new Set(projection.activityItems.flatMap(item => {
+    const progress = item.progress?.at(-1);
+    return progress?.providerState === "failed" && progress.errorMessage?.trim() && progress.operationId
+      ? [progress.operationId] : [];
+  }));
+  const lastActivity = projection.activityItems.at(-1);
+  const lastProgress = lastActivity?.progress?.at(-1);
+  const terminalRetry = !assistantMessage.isStreaming
+    && (presentedTerminalStatus === "failed" || presentedTerminalStatus === "partial" && Boolean(terminalFailure))
+    && isProviderStreamError(lastProgress) ? lastActivity : undefined;
+  if (terminalRetry && lastProgress?.operationId) failedProviderOperations.add(lastProgress.operationId);
   // Pending text owns the same live Markdown view until its item is classified.
   // It is neither a committed answer nor confirmed process narration yet.
-  const workActivity = projection.activityItems.filter((item) =>
-    item.id !== activeCell?.id && !item.progress?.some((progress) => progress.stage === "image_generation"),
-  );
+  const workActivity = projection.activityItems.filter((item, index) => {
+    const progress = item.progress?.at(-1);
+    const nextProgress = projection.activityItems[index + 1]?.progress?.at(-1);
+    // A final provider failure replaces this request's transient reconnect row.
+    // Earlier recovered requests and the original retry blocks remain intact.
+    const replacedRetry = isProviderStreamError(progress) && (item === terminalRetry
+      || progress?.operationId && failedProviderOperations.has(progress.operationId)
+      || nextProgress?.providerState === "failed" && nextProgress.errorMessage?.trim()
+        && nextProgress.operationId === progress?.operationId);
+    return !replacedRetry && item.id !== activeCell?.id
+      && !item.progress?.some((progress) => progress.stage === "image_generation");
+  });
   const committedCells = processCells(
     workActivity,
     assistantMessage,
     workspaceRoot,
     toolImages,
   );
-  const terminalFailure = assistantMessage.failureMessage?.trim();
   if (terminalFailure && (assistantMessage.terminalStatus === "failed" || assistantMessage.terminalStatus === "partial")) {
     // Public failed provider progress is emitted only after retries finish,
     // immediately before this terminal result. Its localized message can differ

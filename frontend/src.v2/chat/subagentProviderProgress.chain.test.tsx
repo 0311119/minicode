@@ -103,7 +103,7 @@ it.each([
   { reason: "provider_protocol", status: "failed" as const, message: "模型服务返回了无效协议响应。", recoverable: false },
   { reason: "partial_stream_error", status: "partial" as const, message: "模型连接中断，请重试本轮请求。", recoverable: true },
   { reason: "partial_api_error", status: "partial" as const, message: "模型请求失败，请重试本轮请求。", recoverable: true },
-])("keeps one localized $reason notice with provider details and retry evidence through hydration", ({ reason, status, message, recoverable }) => {
+])("replaces the failed request's reconnect row with one localized $reason notice through hydration", ({ reason, status, message, recoverable }) => {
   const messages = applySubagentTranscriptEvents(initial(), decode([
     fact("retry", { error_message: "Earlier connection reset", detail: "Earlier connection reset" }),
     fact("terminal", { provider_span_id: "terminal-span", provider_state: "failed",
@@ -116,9 +116,9 @@ it.each([
     completed_at: 1200, blocks: JSON.parse(JSON.stringify(messages[0].blocks)) }]);
   for (const history of [messages, restored]) {
     const cells = projectMessagesToTurns(history, false)[0].committedCells;
-    expect(cells).toHaveLength(2);
-    expect(cells[0]).toMatchObject({ kind: "activity", progress: { errorMessage: "Earlier connection reset" } });
-    expect(cells[1]).toMatchObject({ kind: "error", message, recoverable,
+    expect(cells).toHaveLength(1);
+    expect(cells[0]).toMatchObject({ kind: "error", message, recoverable,
       title: status === "partial" ? "响应未完整结束" : "请求失败", rawError: "Provider diagnostic with request id req-123" });
+    expect(history[0].blocks?.filter(block => block.type === "progress" && block.providerState === "reconnecting")).toHaveLength(1);
   }
 });
