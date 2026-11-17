@@ -102,7 +102,6 @@ export interface ActivityCellState {
     providerState?: ProgressContentBlock["providerState"];
     errorMessage?: string;
     detail?: string;
-    errorDetails?: string[];
   };
   skill?: SkillProcessMetadata;
   startedAt: number;

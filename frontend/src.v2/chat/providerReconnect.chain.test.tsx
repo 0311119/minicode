@@ -45,10 +45,12 @@ it("projects real retry wire fields into one stable Wi-Fi disclosure through liv
   expect(view.container.textContent).toContain("Reconnecting 2/5");
   expect(view.container.textContent).not.toContain("stream closed");
   fireEvent.click(screen.getByRole("button", { name: "Reconnecting 2/5" }));
-  // The row tracks the newest retry; its disclosure retains every real
-  // failure, in receipt order, for both live delivery and restored history.
+  // One latest reason is projected; every attempt stays in the raw transcript.
   const details = () => Array.from(view.container.querySelectorAll(".stream-error-details"), node => node.textContent);
-  expect(details()).toEqual(["stream closed 1 · 0.2 秒后重试", "stream closed 2 · 0.2 秒后重试"]);
+  expect(details()).toEqual(["stream closed 2"]);
+  expect(view.container.textContent).not.toContain("秒后重试");
+  expect(state.messages[0].blocks?.filter(block => block.type === "progress").map(block => block.errorMessage))
+    .toEqual(["stream closed 1", "stream closed 2"]);
   expect(state.isStreaming).toBe(true);
   expect(state.draft).toBe("unsent A");
 
@@ -58,5 +60,10 @@ it("projects real retry wire fields into one stable Wi-Fi disclosure through liv
   expect(restoredCells[0]).toMatchObject({ id: first.id, progress: { retryAttempt: 2, errorMessage: "stream closed 2" } });
   view.rerender(<LanguageProvider locale="en-US"><HistoryCellRenderer cell={restoredCells[0]} conversationId="A" /></LanguageProvider>);
   expect(screen.getByRole("button", { name: "Reconnecting 2/5" }).getAttribute("aria-expanded")).toBe("true");
-  expect(details()).toEqual(["stream closed 1 · 0.2 秒后重试", "stream closed 2 · 0.2 秒后重试"]);
+  expect(details()).toEqual(["stream closed 2"]);
+  handleRuntimeEvent(retry(3));
+  const latestCells = projectMessagesToTurns(useAppStore.getState().messages, true)[0].committedCells;
+  view.rerender(<LanguageProvider locale="en-US"><HistoryCellRenderer cell={latestCells[0]} conversationId="A" /></LanguageProvider>);
+  expect(screen.getByRole("button", { name: "Reconnecting 3/5" }).getAttribute("aria-expanded")).toBe("true");
+  expect(details()).toEqual(["stream closed 3"]);
 });

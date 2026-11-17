@@ -295,9 +295,6 @@ const activityCell = (item: TurnActivityItem, message: ChatMessage): ActivityCel
         providerState: item.progress.at(-1)?.providerState,
         errorMessage: item.progress.at(-1)?.errorMessage,
         detail: item.progress.at(-1)?.detail,
-        ...(item.progress.length > 1 && item.progress.every(isProviderStreamError) ? {
-          errorDetails: item.progress.map(progress => progress.detail || progress.errorMessage!),
-        } : {}),
       }
     : undefined,
   skill: item.kind === "skill"

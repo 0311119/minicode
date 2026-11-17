@@ -31,7 +31,8 @@ it("restores and coalesces 429, ordinary 503 and absent HTTP evidence without re
   const rendered = render(view(projected([busy])));
   const summary = screen.getByRole("button", { name: /Server is busy, reconnecting/ });
   fireEvent.click(summary);
-  expect(screen.getByText("Original HTTP 429 detail https://example.com/request")).toBeTruthy();
+  expect(screen.getByText("Original provider failure")).toBeTruthy();
+  expect(screen.queryByText("Original HTTP 429 detail https://example.com/request")).toBeNull();
   expect(rendered.container.querySelector("a")).toBeNull();
   expect(rendered.container.querySelector('[data-source-icon="Hc2f"]')?.getAttribute("width")).toBe("14");
   const ordinary = retry(2, { status_code: 503, provider_error_code: "controlled_retry" });
@@ -47,15 +48,16 @@ it("restores and coalesces 429, ordinary 503 and absent HTTP evidence without re
   expect(summary.textContent).not.toContain("Server is busy");
 });
 
-it("keeps each actual retry failure in the shared expanded detail after history hydration", () => {
+it("shows only the latest reason after history hydration without retry scheduling text", () => {
   const first = retry(1, { detail: "First gateway failure", error_message: "First gateway failure" });
-  const second = retry(2, { detail: "Second gateway failure", error_message: "Second gateway failure" });
+  const second = retry(2, { detail: "Second gateway failure · 0.2 秒后重试", error_message: "Second gateway failure" });
   const cell = projected([first, second]);
   const result = render(view(cell));
   fireEvent.click(screen.getByRole("button", { name: /Reconnecting 2\/5/ }));
-  expect(result.container.querySelectorAll(".stream-error-details")).toHaveLength(2);
-  expect(result.container.textContent).toContain("First gateway failure");
+  expect(result.container.querySelectorAll(".stream-error-details")).toHaveLength(1);
+  expect(result.container.textContent).not.toContain("First gateway failure");
   expect(result.container.textContent).toContain("Second gateway failure");
+  expect(result.container.textContent).not.toContain("秒后重试");
 });
 
 it("keeps failures from different provider operations in separate rows", () => {
