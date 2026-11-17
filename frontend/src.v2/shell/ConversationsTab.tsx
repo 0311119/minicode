@@ -25,7 +25,6 @@ import { SidebarSortableList, type SidebarDragBinding } from "./SidebarSortableL
 import { SidebarSortMenu } from "./SidebarSortMenu";
 import { orderSidebarItems } from "./sidebarOrder";
 import {
-  sectionHeaderRowStyle,
   sessionListWrapStyle,
 } from "./sidebarStyles";
 import { isConversationRunning } from "./sessionStatus";
@@ -39,7 +38,7 @@ import { fromMarkdown, markdownNodeText } from "../lib/markdown";
 import { setConversationArchived } from "../chat/archiveConversation";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { useSidebarSections, type SidebarSection } from "../protocol/thread-metadata";
-import { SidebarSections } from "./SidebarSections";
+import { SidebarSectionFrame, SidebarSections } from "./SidebarSections";
 import { handoffConversationWorktree } from "../lib/handoff-worktree";
 import { fetchConversationDirectory, publishDirectoryPage } from "../protocol/conversation-directory";
 import { setThreadReadState } from "../chat/threadReadState";
@@ -256,6 +255,9 @@ export const ConversationsTab = memo(function ConversationsTab({
   const [renameValue, setRenameValue] = useState("");
   const initialUiState = useMemo(readConversationUiState, []);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(initialUiState.collapsedGroups);
+  const projectsCollapsed = collapsedGroups.has("builtin:projects");
+  const recentsCollapsed = collapsedGroups.has("builtin:recents");
+  const pinnedCollapsed = collapsedGroups.has("builtin:pinned");
   const listRef = useRef<HTMLDivElement | null>(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [selectedRow, setSelectedRow] = useState<{ conversationId: string; rowId: string } | null>(null);
@@ -461,12 +463,12 @@ export const ConversationsTab = memo(function ConversationsTab({
           ? (expandedProjects.has(project.projectKey) ? project.conversations : project.conversations.slice(0, 5))
             .map(item => ({ id: item.id, rowId: `project:${item.id}` })) : [];
       })),
-      ...pinnedConversations.map(item => ({ id: item.id, rowId: `pinned:${item.id}` })),
-      ...orderedProjectGroups.filter(group => !collapsedGroups.has(group.projectKey)).flatMap(group =>
+      ...(!pinnedCollapsed ? pinnedConversations.map(item => ({ id: item.id, rowId: `pinned:${item.id}` })) : []),
+      ...orderedProjectGroups.filter(group => !projectsCollapsed && !collapsedGroups.has(group.projectKey)).flatMap(group =>
         (expandedProjects.has(group.projectKey) ? group.conversations : group.conversations.slice(0, 5)).map(item => ({ id: item.id, rowId: `project:${item.id}` }))),
-      ...(showRecent ? recentConversations.map(item => ({ id: item.id, rowId: `recent:${item.id}` })) : []),
+      ...(showRecent && !recentsCollapsed ? recentConversations.map(item => ({ id: item.id, rowId: `recent:${item.id}` })) : []),
     ], [activityView, activityGroups, sections, collapsedGroups, filtered, allOrderedProjectGroups, expandedProjects,
-      pinnedConversations, orderedProjectGroups, showRecent, recentConversations]);
+      pinnedConversations, orderedProjectGroups, showRecent, recentConversations, projectsCollapsed, recentsCollapsed, pinnedCollapsed]);
   const pullRequestStatuses = useThreadPullRequestStatuses(visibleRows.map(row => conversationsById.get(row.id)!), isConnected);
   const conversationsRef = useRef(conversations);
   // Read the active id through a ref so switching chats does not recreate the
@@ -482,7 +484,8 @@ export const ConversationsTab = memo(function ConversationsTab({
   // A new/restored thread starts in its visible project row, or in Recents.
   const selectedConversationId = conversationIdRef.current;
   const visibleProject = !activityView && allOrderedProjectGroups.some(({ projectKey, conversations: projectConversations }) =>
-    !sections.some(section => collapsedGroups.has(`section:${section.id}`)
+    (sectionProjectKeys.has(projectKey) || !projectsCollapsed)
+    && !sections.some(section => collapsedGroups.has(`section:${section.id}`)
       && section.item_keys.some(key => key.startsWith("project:") && workspaceGroupIdentity(key.slice(8)) === projectKey))
     && !collapsedGroups.has(projectKey)
     && (expandedProjects.has(projectKey) ? projectConversations : projectConversations.slice(0, 5))
@@ -491,9 +494,9 @@ export const ConversationsTab = memo(function ConversationsTab({
     ? activityGroups.flatMap((group) => group.items.some((item) => item.id === selectedConversationId)
       ? [`activity-${group.key}:${selectedConversationId}`] : [])[0] ?? null
     : sectionByThread.has(selectedConversationId) ? `section-${sectionByThread.get(selectedConversationId)}:${selectedConversationId}`
-      : pinnedConversations.some(item => item.id === selectedConversationId) ? `pinned:${selectedConversationId}`
+      : !pinnedCollapsed && pinnedConversations.some(item => item.id === selectedConversationId) ? `pinned:${selectedConversationId}`
       : visibleProject ? `project:${selectedConversationId}`
-      : showRecent && recentConversations.some((item) => item.id === selectedConversationId) ? `recent:${selectedConversationId}` : null;
+      : showRecent && !recentsCollapsed && recentConversations.some((item) => item.id === selectedConversationId) ? `recent:${selectedConversationId}` : null;
   selectedRowIdRef.current = selectedRow?.conversationId === selectedConversationId && !activityView
     && (pinnedConversations.some(item => item.id === selectedConversationId) ? selectedRow.rowId.startsWith("pinned:")
       : selectedRow.rowId.startsWith("project:") || selectedRow.rowId.startsWith("recent:") || selectedRow.rowId.startsWith("section-"))
@@ -833,18 +836,7 @@ export const ConversationsTab = memo(function ConversationsTab({
 
   return (
     <>
-      <div className="mc-sidebar-project-heading" style={{ ...sectionHeaderRowStyle, padding: "9px 10px 5px" }}>
-        <span className="mc-sidebar-project-label">{activityView ? tr("活动") : tr("项目")}</span>
-        {!activityView && <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
-          <SidebarSortMenu section="projects" mode={sidebarSortMode} onSelect={mode => { void selectSortMode(mode); }} onNewSection={() => { void editSection(); }} />
-          <button
-          type="button"
-          className="btn-ghost mc-icon-button mc-sidebar-project-add"
-          aria-label={tr("添加项目")}
-          title={tr("添加项目")}
-          onClick={() => void addProject()}
-        ><Plus size={15} aria-hidden="true" /></button></div>}
-      </div>
+      {activityView && <div className="mc-sidebar-project-heading"><span className="mc-sidebar-project-label">{tr("活动")}</span></div>}
       <div
         ref={listRef}
         data-testid="conversation-list"
@@ -891,16 +883,22 @@ export const ConversationsTab = memo(function ConversationsTab({
             onNavigate?.();
           }}>{tr("新建任务")}</button>}
         />}
-        {!activityView && (pinnedConversations.length > 0 || hasPinnedFiles) && <section aria-label={tr("已固定")} className="mc-sidebar-pinned">
-          <div className="mc-sidebar-project-heading"><span className="mc-sidebar-project-label">{tr("已固定")}</span></div>
+        {!activityView && (pinnedConversations.length > 0 || hasPinnedFiles) && <SidebarSectionFrame label={tr("已固定")} className="mc-sidebar-pinned"
+          collapsed={pinnedCollapsed} onToggle={() => toggleGroup("builtin:pinned")}>
           <PinnedWorkspaceFiles />
           <PinnedConversationList conversations={pinnedConversations} renderRow={renderSessionRow} renamingId={renaming}
             retainedIds={menuFor ? [menuFor.slice(menuFor.indexOf(":") + 1)] : []}
             onDragStart={() => setMenuFor(null)} onReorder={async (movedId, beforeId, visibleIds) => Boolean(await runMenuCommand({
               type: "conversation.pin.reorder", moved_conversation_id: movedId, before_conversation_id: beforeId, visible_conversation_ids: visibleIds,
             }))} />
-        </section>}
-        {!activityView && (orderedProjectGroups.length === 0
+        </SidebarSectionFrame>}
+        {!activityView && <SidebarSectionFrame label={tr("项目")} collapsed={projectsCollapsed}
+          onToggle={() => toggleGroup("builtin:projects")} actions={<>
+            <SidebarSortMenu section="projects" mode={sidebarSortMode} onSelect={mode => { void selectSortMode(mode); }} onNewSection={() => { void editSection(); }} />
+            <button type="button" className="btn-ghost mc-icon-button mc-sidebar-project-add"
+              aria-label={tr("添加项目")} title={tr("添加项目")} onClick={() => void addProject()}><Plus size={16} aria-hidden="true" /></button>
+          </>}>
+        {orderedProjectGroups.length === 0
           ? <div role="list" aria-label={tr("项目顺序")}><div role="listitem" style={sidebarEmptyRowStyle}>{tr("暂无项目")}</div></div>
           : <SidebarSortableList identifiers={orderedProjectGroups.map(item => item.projectKey)} scope="projects" ariaLabel={tr("项目顺序")}
           onDragStart={() => { setMenuFor(null); setWorkspaceMenu(null); }}
@@ -915,7 +913,8 @@ export const ConversationsTab = memo(function ConversationsTab({
           }} renderRow={(identifier, binding) => {
             const { projectKey, group, conversations: orderedConversations } = projectGroupsById.get(identifier)!;
             return renderWorkspaceGroup(projectKey, group, orderedConversations, binding);
-          }} />)}
+          }} />}
+        </SidebarSectionFrame>}
 
 
         {activityView && activityGroups.map((group) => <section key={group.key} aria-label={group.label} className="mc-sidebar-activity-group">
@@ -928,12 +927,12 @@ export const ConversationsTab = memo(function ConversationsTab({
           })}
         </section>)}
         {activityView && (filtered.length > recentLimit || directory?.nextCursor) && <button type="button" className="mc-sidebar-more-recents" disabled={loadingDirectory === "recent"} onClick={showMoreRecent}>{tr("显示更多")}</button>}
-        {!activityView && showRecent && <section aria-label={tr("最近")} className="mc-sidebar-recents">
-          <div className="mc-sidebar-project-heading"><span className="mc-sidebar-project-label">{tr("最近")}</span>
-            <SidebarSortMenu section="chats" mode={sidebarSortMode} onSelect={mode => { void selectSortMode(mode); }} onNewSection={() => { void editSection(); }} /></div>
+        {!activityView && showRecent && <SidebarSectionFrame label={tr("最近")} className="mc-sidebar-recents"
+          collapsed={recentsCollapsed} onToggle={() => toggleGroup("builtin:recents")}
+          actions={<SidebarSortMenu section="chats" mode={sidebarSortMode} onSelect={mode => { void selectSortMode(mode); }} onNewSection={() => { void editSection(); }} />}>
           <div className="mc-sidebar-recent-list">{renderSortableThreads(recentConversations, "recent")}</div>
           {(filtered.filter(conversation => !conversation.pinned).length > recentLimit || directory?.nextCursor) && <button type="button" className="mc-sidebar-more-recents" disabled={loadingDirectory === "recent"} onClick={showMoreRecent}>{tr("显示更多")}</button>}
-        </section>}
+        </SidebarSectionFrame>}
       </div>
       {workspaceMenu && <ProjectContextMenu path={workspaceMenu.path} position={workspaceMenu} anchor={workspaceMenu.anchor} onClose={() => setWorkspaceMenu(null)} />}
     </>

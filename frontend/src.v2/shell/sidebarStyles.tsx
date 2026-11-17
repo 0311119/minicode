@@ -57,23 +57,16 @@ export const sessionMainButtonStyle: React.CSSProperties = {
   textAlign: "left",
 };
 
-export const sectionHeaderRowStyle: React.CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: 8,
-};
-
 export const sessionListWrapStyle: React.CSSProperties = {
   flex: 1,
   overflowY: "auto",
   overflowX: "hidden",
   minWidth: 0,
-  padding: "2px 0 10px",
+  padding: "4px 0 8px",
   display: "grid",
   gridTemplateColumns: "minmax(0, 1fr)",
   alignContent: "start",
-  gap: 7,
+  gap: 16,
 };
 
 export const projectCountStyle: React.CSSProperties = {

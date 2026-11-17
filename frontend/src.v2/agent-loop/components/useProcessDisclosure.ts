@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { useAppStore } from "../../stores";
 
 /** The activity disclosure retains its body through the closing motion. */
-export function useProcessDisclosure(expanded: boolean) {
+export function useProcessDisclosure(expanded: boolean, retainMounted = false) {
   const [mounted, setMounted] = useState(expanded);
   const [body, setBody] = useState<HTMLDivElement | null>(null);
   const previousExpanded = useRef(expanded);
@@ -22,24 +22,33 @@ export function useProcessDisclosure(expanded: boolean) {
     const currentFrame = interrupted.current;
     interrupted.current = null;
     body.inert = !expanded;
-    if (reducedMotion) {
-      if (!expanded) setMounted(false);
-      return;
+    if (retainMounted && expanded) {
+      body.style.height = "";
+      body.style.opacity = "";
     }
-    if (!changed) {
-      if (!expanded) setMounted(false);
+    if (reducedMotion || !changed) {
+      if (!expanded) {
+        if (retainMounted) {
+          body.style.height = "0px";
+          body.style.opacity = "0";
+        } else setMounted(false);
+      }
       return;
     }
     const height = body.getBoundingClientRect().height;
     const style = getComputedStyle(body);
+    if (retainMounted && !expanded) {
+      body.style.height = "0px";
+      body.style.opacity = "0";
+    }
     const motion = body.animate([
       { height: `${currentFrame?.height ?? (expanded ? 0 : height)}px`, opacity: currentFrame?.opacity ?? (expanded ? 0 : 1) },
       { height: expanded ? `${height}px` : "0px", opacity: expanded ? 1 : 0 },
     ], { duration: Number.parseFloat(style.getPropertyValue("--duration-base")),
       easing: style.getPropertyValue("--easing-enter").trim(), fill: "both" });
     motion.onfinish = () => {
-      if (!expanded) setMounted(false);
-      else motion.cancel();
+      if (expanded || retainMounted) motion.cancel();
+      else setMounted(false);
     };
     return () => {
       if (motion.playState === "running" || motion.pending) {
@@ -48,7 +57,7 @@ export function useProcessDisclosure(expanded: boolean) {
       motion.onfinish = null;
       motion.cancel();
     };
-  }, [expanded, mounted, reducedMotion, body]);
+  }, [expanded, mounted, reducedMotion, body, retainMounted]);
 
   return { mounted, element: setBody };
 }

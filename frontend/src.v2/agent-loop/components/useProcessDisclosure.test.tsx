@@ -9,6 +9,11 @@ function Disclosure({ expanded }: { expanded: boolean }) {
   return mounted ? <div ref={element}>Process</div> : null;
 }
 
+function RetainedDisclosure({ expanded }: { expanded: boolean }) {
+  const { mounted, element } = useProcessDisclosure(expanded, true);
+  return <div ref={element}>{mounted && <textarea defaultValue="Unsaved reading draft" />}</div>;
+}
+
 const previousReducedMotion = useAppStore.getState().reducedMotion;
 const previousAnimate = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "animate");
 beforeEach(() => {
@@ -46,6 +51,32 @@ it("reverses an unfinished disclosure from the visible frame and retires its old
     expect.objectContaining({ height: "35px" }), expect.objectContaining({ height: "100px" }),
   ]);
   expect(view.container.textContent).toBe("Process");
+});
+
+it.each([false, true])("retains edited content when a disclosure closes and reopens (reduced=%s)", (reduced) => {
+  useAppStore.setState({ reducedMotion: reduced });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    return { height: this.style.height === "0px" ? 0 : 100 } as DOMRect;
+  });
+  const motions: Array<{ playState: string; pending: boolean; cancel: ReturnType<typeof vi.fn>; onfinish: (() => void) | null }> = [];
+  Object.defineProperty(HTMLElement.prototype, "animate", { configurable: true, value: vi.fn(() => {
+    const motion = { playState: "running", pending: false, cancel: vi.fn(), onfinish: null as (() => void) | null };
+    motions.push(motion); return motion;
+  }) });
+  const view = render(<RetainedDisclosure expanded />);
+  const input = view.container.querySelector("textarea")!;
+  input.value = "User edited draft";
+  view.rerender(<RetainedDisclosure expanded={false} />);
+  motions.at(-1)?.onfinish?.();
+  expect(view.container.querySelector("textarea")).toBe(input);
+  expect(input.value).toBe("User edited draft");
+  expect(input.parentElement!.style.height).toBe("0px");
+  expect(input.parentElement!.inert).toBe(true);
+  view.rerender(<RetainedDisclosure expanded />);
+  expect(view.container.querySelector("textarea")).toBe(input);
+  expect(input.value).toBe("User edited draft");
+  expect(input.parentElement!.style.height).toBe("");
+  expect(input.parentElement!.inert).toBe(false);
 });
 
 it.each([{ reduced: true, system: false }, { reduced: false, system: true }])(
