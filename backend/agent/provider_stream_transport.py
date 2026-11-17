@@ -254,7 +254,7 @@ async def handle_provider_transport_failure(
             progress_retry_attempt = new_attempt
             progress_max_retries = effective_max_retries
         failure_data = llm_error_raw(cause, provider="")
-        diagnostic = redact_secrets(str(failure_data.get("provider_error_message") or error_message))
+        diagnostic = redact_secrets(str(failure_data.get("provider_error_message") or error_parts[0]))
         yield provider_stream_error_progress(
             progress_message,
             attempt=provider_attempt,

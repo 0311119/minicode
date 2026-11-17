@@ -92,7 +92,8 @@ async def _first_error(adapter, *, wrapped: bool = False):
     return next(event for event in events if event.type.name == "ERROR")
 
 
-async def _drive(event, *, retry_state: StreamRetryState, attempt: int, waits: list[float], max_attempts: int = 3, progress: list[dict] | None = None):
+async def _drive(event, *, retry_state: StreamRetryState, attempt: int, waits: list[float], max_attempts: int = 3,
+                 progress: list[dict] | None = None, terminal: list | None = None):
     settings = AgentSettings(stream_max_attempts=max_attempts, stream_retry_delay_seconds=0.5)
 
     async def noop(*args, **kwargs):
@@ -102,6 +103,8 @@ async def _drive(event, *, retry_state: StreamRetryState, attempt: int, waits: l
         return False
 
     async def degrade(**kwargs):
+        if terminal is not None:
+            terminal.append(kwargs["profile"])
         yield f"TERMINATED({kwargs['profile'].failed_stopped_reason})"
 
     result = None
@@ -171,6 +174,41 @@ def test_real_http_denial_preserves_provider_reason_in_terminal_process_evidence
         notice, = [item for item in progress if item.get("visibility") == "timeline" and item.get("status") == "failed"]
         assert notice["error_message"] == "Project policy does not allow this model"
         assert notice["detail"] == notice["error_message"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("wire", ["chat", "responses"])
+def test_exhausted_provider_retry_preserves_actual_reason_in_final_error(wire):
+    async def scenario():
+        reason = "Tenant inference token rate limit exceeded; request id: req-fixture-429"
+        adapter, client = _openai(wire, lambda request: httpx.Response(429,
+            json={"error": {"code": "rate_limit_exceeded", "message": reason}}))
+        async with client:
+            event = await _first_error(adapter, wrapped=True)
+        terminal = []
+        result = await _drive(event, retry_state=StreamRetryState(), attempt=3, waits=[], terminal=terminal)
+        assert result.action == "finish"
+        assert len(terminal) == 1
+        assert terminal[0].error_message == f"HTTP 429: {reason}"
+        assert terminal[0].provider_error_type == "rate_limit"
+
+    asyncio.run(scenario())
+
+
+def test_eof_failure_keeps_the_stream_reason_without_appended_classification_metadata():
+    from backend.llm.base import StreamEvent, StreamEventType
+
+    async def scenario():
+        reason = "Responses API stream ended before a terminal response event."
+        event = StreamEvent(type=StreamEventType.ERROR, content=reason,
+            raw={"provider_error_type": "network", "provider_error_code": "eof_without_terminal"})
+        progress, terminal = [], []
+        await _drive(event, retry_state=StreamRetryState(), attempt=0, waits=[], progress=progress)
+        notice = next(item for item in progress if item.get("visibility") == "timeline")
+        assert notice["error_message"] == reason
+        await _drive(event, retry_state=StreamRetryState(), attempt=3, waits=[], terminal=terminal)
+        assert terminal[0].error_message == reason
 
     asyncio.run(scenario())
 

@@ -12,7 +12,6 @@ from typing import Any, Callable
 from backend.agent.first_byte_waiter import ProviderStreamFailure
 from backend.agent.loop_preflight import PhaseDeadlineExceeded
 from backend.agent.loop_runtime_helpers import (
-    format_llm_error,
     terminal_reason_from_error_type,
 )
 from backend.agent.message import AgentEvent
@@ -242,7 +241,11 @@ async def recover_provider_failure(
             "provider_error_type": classification.provider_error_type,
         },
     )
-    provider_message = llm_error_raw(exc, provider="").get("provider_error_message")
+    failure_data = llm_error_raw(exc, provider="")
+    provider_message = failure_data.get("provider_error_message")
+    diagnostic = redact_secrets(str(provider_message or exc))
+    if provider_message and failure_data.get("status_code") is not None:
+        diagnostic = f"HTTP {failure_data['status_code']}: {diagnostic}"
     if provider_message:
         yield provider_failure_detail_progress(provider_message, attempt=provider_attempt,
             progress_id=provider_progress_id(provider_attempt.iteration_id))
@@ -259,7 +262,7 @@ async def recover_provider_failure(
                 if classification.fatal
                 else "api_error"
             ),
-            error_message=format_llm_error(f"LLM API request failed: {exc}"),
+            error_message=diagnostic,
             error_type=classification.error_type,
             recoverable=not classification.fatal,
             provider_error_type=classification.provider_error_type,

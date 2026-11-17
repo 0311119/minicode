@@ -32,7 +32,6 @@ from backend.llm.errors import (
     LLMErrorType,
     ProviderErrorType,
     classify_llm_error,
-    sanitize_llm_error_message,
 )
 from backend.secret_redaction import redact_secrets
 
@@ -165,6 +164,9 @@ async def handle_provider_error_event(
 
     classification_input, classification, provider_failure_data = provider_error_details(event)
     raw = getattr(event, "raw", {}) or {}
+    diagnostic = redact_secrets(str(provider_failure_data.get("provider_error_message") or event.content))
+    terminal_diagnostic = (f"HTTP {raw['status_code']}: {diagnostic}"
+        if raw.get("status_code") is not None and provider_failure_data.get("provider_error_message") else diagnostic)
     server_delay = max(0.0, float(raw["retry_after_seconds"])) if raw.get("retry_after_seconds") is not None else None
     if retry_after_deadline is not None:
         server_delay = max(0.0, retry_after_deadline - monotonic())
@@ -301,7 +303,6 @@ async def handle_provider_error_event(
                     data=span_data,
                 )
             if connection_retry:
-                diagnostic = redact_secrets(str(provider_failure_data.get("provider_error_message") or classification_input))
                 yield provider_stream_error_progress(
                     "正在重连，等待网络恢复",
                     attempt=provider_attempt,
@@ -313,7 +314,6 @@ async def handle_provider_error_event(
                     provider_error_code=provider_failure_data.get("provider_error_code", ""),
                 )
             elif not switched_transport:
-                diagnostic = redact_secrets(str(provider_failure_data.get("provider_error_message") or classification_input))
                 attempt_label = (
                     f"第 {new_attempt}/{effective_max_retries} 次"
                     if effective_max_retries > 0
@@ -359,13 +359,10 @@ async def handle_provider_error_event(
         # The stream owner already drained and journaled these tools. A final
         # provider error must not replay their effects or become a final answer.
         _set_terminal_reason(state, terminal_reason_from_error_type(classification.error_type), status="failed")
-        message = sanitize_llm_error_message(classification_input, classification, include_provider_details=False,
-            provider_error_message=provider_failure_data.get("provider_error_message", ""),
-            status_code=provider_failure_data.get("status_code"))
         if provider_failure_data.get("provider_error_message"):
             yield provider_failure_detail_progress(str(provider_failure_data["provider_error_message"]),
                 attempt=provider_attempt, progress_id=progress_id)
-        yield AgentEvent.error(message, recoverable=not classification.fatal, error_type=classification.error_type,
+        yield AgentEvent.error(terminal_diagnostic, recoverable=not classification.fatal, error_type=classification.error_type,
             provider_error_type=classification.provider_error_type,
             error_code=str(raw.get("protocol_error_code") or raw.get("provider_error_code") or ""))
         yield ProviderErrorEventResult("finish", stream_attempt, None, stream_recovery_attempted)
@@ -460,9 +457,7 @@ async def handle_provider_error_event(
             error_message=(
                 "模型开始生成工具调用，但工具参数流没有完整结束。请重试本轮请求。"
                 if incomplete_tool_stream
-                else sanitize_llm_error_message(classification_input, classification, include_provider_details=False,
-                    provider_error_message=provider_failure_data.get("provider_error_message", ""),
-                    status_code=provider_failure_data.get("status_code"))
+                else terminal_diagnostic
             ),
             error_type=(
                 "incomplete_tool_stream"
