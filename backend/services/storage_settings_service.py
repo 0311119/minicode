@@ -30,6 +30,7 @@ def disk_usage(root: Path = DATA_ROOT, *, repository=None, worktree_paths=(), vi
         records: FileSwarmStore | None = None) -> dict[str, Any]:
     sizes = dict.fromkeys(("chats", "archived", "subagents", "unclassified", "worktrees", "visualizations", "other"), 0)
     conversations = repository.list_conversations(include_attached=True) if repository is not None else []
+    conversations_by_id = {conversation.id: conversation for conversation in conversations}
     journal_categories = {}
     if records is not None:
         for conversation in conversations:
@@ -53,7 +54,7 @@ def disk_usage(root: Path = DATA_ROOT, *, repository=None, worktree_paths=(), vi
                     if logical in history_seen:
                         continue
                     history_seen.add(logical)
-                    owner = next((chat for chat in conversations if logical.name.startswith(chat.id + ".")), None)
+                    owner = conversations_by_id.get(logical.name.partition(".")[0])
                     category = "archived" if owner is not None and owner.archived else "chats" if owner is not None else "unclassified"
                     # Publication uses this same existing file lock. Resolve
                     # representations after acquiring it: scandir may have
@@ -64,7 +65,7 @@ def disk_usage(root: Path = DATA_ROOT, *, repository=None, worktree_paths=(), vi
                     continue
                 if _is_link(file):
                     continue
-                owner = next((chat for chat in conversations if file.name.startswith(chat.id + ".")), None)
+                owner = conversations_by_id.get(file.name.partition(".")[0])
                 category = "archived" if owner is not None and owner.archived else "chats" if owner is not None else "unclassified"
                 sizes[category] += _disk_bytes(file)
         elif entry.name == "sidechains" and entry.is_dir():

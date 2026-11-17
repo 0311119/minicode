@@ -120,6 +120,30 @@ def test_visualization_storage_has_its_own_category_and_does_not_inflate_app_fol
     assert usage["total_bytes"] == categories["visualizations"]
 
 
+def test_storage_classifies_all_history_representations_by_exact_conversation_id(tmp_path):
+    conversations = tmp_path / "conversations"
+    conversations.mkdir()
+    chats = [SimpleNamespace(id="conv_shared1", archived=False),
+             SimpleNamespace(id="conv_shared1_more", archived=True)]
+    repository = SimpleNamespace(list_conversations=lambda **kwargs: chats)
+    files = {
+        "conv_shared1.g1.meta.json": b"meta",
+        "conv_shared1.g1.transcript.jsonl": b"history",
+        "conv_shared1_more.g2.snapshot.json.zst": b"compressed",
+        "conv_shared1_more.manifest.json": b"manifest",
+        "conv_unknown.g3.projection.jsonl": b"orphan",
+        ".conv_shared1.g1.transcript.jsonl.compress-inflight.tmp": b"not published",
+    }
+    for name, content in files.items():
+        (conversations / name).write_bytes(content)
+    usage = storage.disk_usage(tmp_path, repository=repository)
+    categories = {item["name"]: item["bytes"] for item in usage["categories"]}
+    assert categories["chats"] == len(b"metahistory")
+    assert categories["archived"] == len(b"compressedmanifest")
+    assert categories["unclassified"] == len(b"orphan")
+    assert usage["total_bytes"] == len(b"metahistorycompressedmanifestorphan")
+
+
 def test_review_counts_owned_files_and_every_descendant_without_charging_shared_database(tmp_path):
     repo = ConversationRepository(tmp_path / "conversations")
     store = FileSwarmStore(tmp_path / "swarm")
