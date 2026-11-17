@@ -1647,7 +1647,7 @@ export interface ChatSlice {
   applyConversationSwitched: (payload: { conversationId: string }) => void;
   switchConversation: (id: string) => void;
   ensureComposerConversation: () => Promise<string | null>;
-  createConversation: (options?: { bindWorkspace?: boolean; workspaceRoot?: string; appMode?: AppMode; sidebarSectionId?: string; activate?: boolean; conversationId?: string; clientCommandId?: string; permissionMode?: PermissionMode; agentMode?: AgentMode; initialPrompt?: string; projectlessBase?: string; preferences?: import("../desktop/runtime").DesktopPreferences | null; onCreated?: (result: import("../protocol/events").CommandResultEvent) => void }) => Promise<boolean>;
+  createConversation: (options?: { bindWorkspace?: boolean; workspaceRoot?: string; appMode?: AppMode; sidebarSectionId?: string; activate?: boolean; conversationId?: string; clientCommandId?: string; permissionMode?: PermissionMode; agentMode?: AgentMode; initialPrompt?: string; projectlessBase?: string; preferences?: import("../desktop/runtime").DesktopPreferences | null; onRejected?: (result: import("../protocol/events").CommandResultEvent) => void; onCreated?: (result: import("../protocol/events").CommandResultEvent) => void }) => Promise<boolean>;
   removeConversation: (id: string) => Promise<boolean>;
   getVisibleMessages: (conversationId?: string | null) => ChatMessage[];
   setActiveGoal: (goal: ConversationGoal | null, conversationId?: string, revision?: number) => void;

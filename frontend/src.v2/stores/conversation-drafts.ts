@@ -382,6 +382,13 @@ export const materializeConversationDraft = (id: string): Promise<string | null>
         conversationId: owner, clientCommandId: commandId, activate: false, permissionMode: context.permissionMode,
         preferences,
         agentMode: body.agentMode ?? "build", initialPrompt: body.draft, projectlessBase: context.projectlessBase,
+        onRejected: () => {
+          if (retiredDrafts.has(id)) return;
+          // The server settled this command as rejected. A later user retry
+          // gets a new command receipt while keeping the draft's resource ID.
+          useAppStore.setState(state => ({ conversationDrafts: { ...state.conversationDrafts,
+            [id]: { ...state.conversationDrafts[id], creationCommandId: undefined } } }));
+        },
         onCreated: result => {
           if (retiredDrafts.has(id)) return;
           useAppStore.setState(state => ({ conversationDrafts: { ...state.conversationDrafts,

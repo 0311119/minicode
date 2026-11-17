@@ -855,6 +855,7 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
       rememberSentCommandProjection(createCommand, createCommand.client_command_id, state.conversationId);
       const result = await sendClientCommandAwaitResult(createCommand, "conversation.create");
       if (!commandResultSucceeded(result)) {
+        options?.onRejected?.(result);
         if (get().pendingConversationSwitchId === id) set({ pendingConversationSwitchId: null });
         pushToast(result.message || "Unable to create the conversation.", "error", 4000);
         return false;

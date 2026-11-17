@@ -303,6 +303,51 @@ it("continues a submitted A under its real owner after opening same-cwd draft B,
   expect(useAppStore.getState().conversationWorkbenchStates[create.conversation_id!].draft).toBe("A prompt");
 });
 
+it("retries a rejected creation with a new command while preserving its requested owner and authored input", async () => {
+  const id = currentDraft();
+  useAppStore.getState().setDraft("Keep the first prompt after granting workspace trust");
+  const results = new Map<string, CommandResultEvent>();
+  let trusted = false;
+  wire.rpc.mockImplementation(async (command: ClientCommand, expected: string) => {
+    if (command.type !== "conversation.create") return defaultRpc(command, expected);
+    const key = command.client_command_id!;
+    if (!results.has(key)) results.set(key, trusted ? await defaultRpc(command, expected) : {
+      ...ok(expected), level: "error", message: "Workspace is not trusted", data: { error_code: "workspace_untrusted" },
+    });
+    return results.get(key)!;
+  });
+  expect(await useAppStore.getState().materializeConversationDraft(id)).toBeNull();
+  const failed = commandOfType("conversation.create");
+  const requestedOwner = useAppStore.getState().conversationDrafts[id].requestedConversationId;
+  expect(useAppStore.getState().conversationDrafts[id].creationCommandId).toBeUndefined();
+  expect(useAppStore.getState().draft).toBe("Keep the first prompt after granting workspace trust");
+  trusted = true;
+  expect(await useAppStore.getState().materializeConversationDraft(id)).toBe(requestedOwner);
+  const attempts = wire.rpc.mock.calls.filter(([command]) => command.type === "conversation.create").map(([command]) => command);
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1].client_command_id).not.toBe(failed.client_command_id);
+  expect(attempts[1]).toMatchObject({ conversation_id: requestedOwner });
+  expect(useAppStore.getState().draft).toBe("Keep the first prompt after granting workspace trust");
+});
+
+it("reuses the same creation receipt when a disconnect leaves the outcome unknown", async () => {
+  const id = currentDraft(); useAppStore.getState().setDraft("Preserve input during uncertain creation");
+  let disconnected = true;
+  wire.rpc.mockImplementation(async (command: ClientCommand, expected: string) => {
+    if (command.type === "conversation.create" && disconnected) throw new Error("Connection disconnected before receipt");
+    return defaultRpc(command, expected);
+  });
+  expect(await useAppStore.getState().materializeConversationDraft(id)).toBeNull();
+  const first = commandOfType("conversation.create");
+  expect(useAppStore.getState().conversationDrafts[id].creationCommandId).toBe(first.client_command_id);
+  disconnected = false;
+  expect(await useAppStore.getState().materializeConversationDraft(id)).toBeTruthy();
+  const attempts = wire.rpc.mock.calls.filter(([command]) => command.type === "conversation.create").map(([command]) => command);
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1].client_command_id).toBe(first.client_command_id);
+  expect(useAppStore.getState().draft).toBe("Preserve input during uncertain creation");
+});
+
 it("retains the real binding and body after configuration refusal and retries without a second create", async () => {
   const id = currentDraft(); useAppStore.getState().setDraft("keep this prompt");
   let refuse = true;
