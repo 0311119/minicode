@@ -587,6 +587,12 @@ describe("buildActivitySidebarState", () => {
           conversationId: "conv-1",
           timestamp: 4,
         },
+        {
+          type: "progress", id: "provider:connection:attempt-5", stage: "status", phase: "recover",
+          status: "completed", providerState: "reconnecting", message: "Reconnecting 5/5",
+          errorMessage: "Actual provider interruption", visibility: "timeline",
+          retryAttempt: 5, maxRetries: 5, conversationId: "conv-1", timestamp: 5,
+        },
       ],
       livePreviewUrl: null,
       previewArtifact: null,

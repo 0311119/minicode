@@ -1,7 +1,7 @@
 import { collectConversationSources } from "../chat/conversationSources";
 import { getContentBlocks, getToolCallsFromMessage } from "../lib/content-blocks";
 import { hasVisiblePlanSteps, planStepProgressStatus } from "../lib/planVisibility";
-import { isProviderRequestProgress, providerProgressLabel } from "../lib/provider-progress";
+import { isProviderRequestProgress, isProviderStreamError, providerProgressLabel } from "../lib/provider-progress";
 import { previewUrlsShareOrigin } from "../lib/preview-projection";
 import { mediaTypeForPath } from "../lib/media-types";
 import {
@@ -341,7 +341,8 @@ function buildProgress(input: ActivitySidebarStateInput): ActivityProgressItem[]
     .filter((entry) => Boolean(conversationKey)
       && entry.conversationId === conversationKey
       && entry.visibility !== "debug"
-      && !isProviderRequestProgress(entry));
+      && !isProviderRequestProgress(entry)
+      && !isProviderStreamError(entry));
   const compactProgress = serializeMainAgentProgress(
     scopedProgress.slice(-8),
   ).slice(-4);

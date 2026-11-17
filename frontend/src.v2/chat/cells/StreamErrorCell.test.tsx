@@ -68,6 +68,22 @@ it("keeps failures from different provider operations in separate rows", () => {
   expect(activities).toHaveLength(2);
 });
 
+it("keeps unbounded connection waits in one row without inventing retry numbers", () => {
+  const blocks = Array.from({ length: 4 }, (_, index) => retry(index + 1, {
+    operation_id: "unreachable-provider", retry_attempt: undefined, max_retries: undefined,
+    message: "Reconnecting... waiting for network", error_message: `Connection unavailable ${index + 1}`,
+  }));
+  const messages = hydrateMessages([{ id: "unbounded", role: "assistant", content: "", timestamp: 1000, blocks }]);
+  const cells = projectMessagesToTurns(messages, true)[0].committedCells;
+  expect(cells).toHaveLength(1);
+  const rendered = render(view(cells[0] as ActivityCellState));
+  fireEvent.click(screen.getByRole("button", { name: "Reconnecting... waiting for network" }));
+  expect(rendered.container.querySelectorAll(".stream-error-details")).toHaveLength(1);
+  expect(screen.getByText("Connection unavailable 4")).toBeTruthy();
+  expect(rendered.container.querySelector(".stream-error-counter")).toBeNull();
+  expect(messages[0].blocks).toHaveLength(4);
+});
+
 it.each([
   [{ status_code: 503, provider_error_code: "server_is_overloaded" }, "Server is busy, reconnecting"],
   [{ provider_error_code: "rate_limit", message: "server overloaded HTTP 429" }, "Reconnecting"],

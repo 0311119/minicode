@@ -515,11 +515,11 @@ export function projectTurn(
         const item = { ...progressItem(block, segment), status: "info" as const, hasFailure: false };
         const previous = activityItems.at(-1);
         const previousProgress = previous?.progress?.at(-1);
-        // Adjacent numbered retries coalesce into one row, preserving the first
+        // Adjacent retries coalesce into one row, preserving the first
         // row's identity and the latest attempt's original details.
         if (previous?.segment === segment && isProviderStreamError(previousProgress)
           && previousProgress?.operationId === block.operationId
-          && providerRetryCounter(previousProgress) && providerRetryCounter(block)) {
+          && (Boolean(block.operationId) || providerRetryCounter(previousProgress) && providerRetryCounter(block))) {
           activityItems[activityItems.length - 1] = { ...item, id: previous.id,
             blocks: [...previous.blocks, ...item.blocks], progress: [...(previous.progress ?? []), block] };
         } else activityItems.push(item);

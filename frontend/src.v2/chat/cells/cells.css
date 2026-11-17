@@ -2337,7 +2337,7 @@ button.diff-cell-file-path:hover {
   background: var(--surface-page);
   font-family: var(--font-ui);
   font-size: var(--text-chrome);
-  font-weight: var(--fw-regular);
+  font-weight: var(--font-ui-weight);
   line-height: 1.625;
   white-space: normal;
   text-wrap: pretty;
