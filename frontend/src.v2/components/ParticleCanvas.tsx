@@ -83,6 +83,19 @@ export default function ParticleCanvas({ variant }: { variant: "wave" | "field" 
       context.clearRect(0, 0, width, height);
       draw(context, width, height, time, pointer);
     };
+    const track = (event: PointerEvent) => {
+      const bounds = element.getBoundingClientRect();
+      pointerTarget = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+    };
+    const tick = (time: number) => { paint(time); frame = requestAnimationFrame(tick); };
+    const sync = () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("pointermove", track);
+      if (!reducedMotion && !document.hidden && width > 0 && height > 0) {
+        frame = requestAnimationFrame(tick);
+        if (variant === "field") window.addEventListener("pointermove", track, { passive: true });
+      }
+    };
     const fit = () => {
       const bounds = element.getBoundingClientRect();
       const ratio = window.devicePixelRatio;
@@ -92,23 +105,13 @@ export default function ParticleCanvas({ variant }: { variant: "wave" | "field" 
       const gradient = context.createLinearGradient(0, 0, width, 0);
       stops.forEach((stop, index) => gradient.addColorStop(index / (stops.length - 1), stop));
       context.fillStyle = gradient;
-      if (reducedMotion) paint(0);
+      if (reducedMotion && width > 0 && height > 0) paint(0);
+      sync();
     };
     fit();
     const observer = new ResizeObserver(fit);
     observer.observe(element);
-    const tick = (time: number) => { paint(time); frame = requestAnimationFrame(tick); };
-    const sync = () => {
-      cancelAnimationFrame(frame);
-      if (!reducedMotion && !document.hidden) frame = requestAnimationFrame(tick);
-    };
-    sync();
     document.addEventListener("visibilitychange", sync);
-    const track = (event: PointerEvent) => {
-      const bounds = element.getBoundingClientRect();
-      pointerTarget = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
-    };
-    if (variant === "field") window.addEventListener("pointermove", track, { passive: true });
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
