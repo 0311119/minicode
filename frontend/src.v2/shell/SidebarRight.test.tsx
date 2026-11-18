@@ -485,16 +485,20 @@ describe("SidebarRight activity", () => {
   });
 
   it("uses the existing native window-close lifecycle only when no visible tab can close", () => {
-    const close = vi.fn(async () => {});
+    const close = vi.fn(async (_source?: "button" | "keyboard") => {});
     window.__MINICODE_RUNTIME__ = { desktop: { windowControls: { close } } } as never;
     useAppStore.setState({ appMode: "cowork", rightPanelOpen: false, draft: "Keep before native lifecycle" });
     const view = render(<SidebarRight visible={false} />);
     fireEvent(window, new Event("close-tab"));
     expect(close).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenLastCalledWith();
     expect(useAppStore.getState().draft).toBe("Keep before native lifecycle");
+    fireEvent(window, new CustomEvent("close-tab", { detail: { source: "keyboard" } }));
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenLastCalledWith("keyboard");
     view.unmount();
     fireEvent(window, new Event("close-tab"));
-    expect(close).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledTimes(2);
   });
 
   it("closes the live owned tab after returning from settings before the visibility prop catches up", async () => {
@@ -2118,5 +2122,43 @@ describe("SidebarRight diagnostics", () => {
       expect(useAppStore.getState().rightStackTab).toBe("diagnostics");
     });
     expect(await screen.findByText("运行诊断")).toBeTruthy();
+  });
+
+  it("isolates open right-panel tabs across conversations without leaking or losing background tabs", async () => {
+    browserFixtureCount = 1;
+    useAppStore.setState({
+      conversationId: "conv-tab-a",
+      rightPanelOpen: true,
+      rightStackTab: "browser",
+    });
+    render(<SidebarRight />);
+    expect(await screen.findByRole("tab", { name: "打开浏览器" })).toBeTruthy();
+
+    act(() => useAppStore.getState().setRightStackTab("files"));
+    expect(await screen.findByRole("tab", { name: "打开文件" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "打开浏览器" })).toBeTruthy();
+
+    act(() => useAppStore.setState({ conversationId: "conv-tab-b", rightStackTab: "tasks" }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: "打开上下文" })).toBeTruthy());
+    expect(screen.queryByRole("tab", { name: "打开浏览器" })).toBeNull();
+
+    act(() => useAppStore.setState({ conversationId: "conv-tab-a", rightStackTab: "files" }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: "打开浏览器" })).toBeTruthy());
+    expect(screen.getByRole("tab", { name: "打开文件" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("does not snap scroll back to the active tab on ResizeObserver callbacks when width has not shrunk", async () => {
+    useAppStore.setState({ rightStackTab: "browser", rightPanelOpen: true });
+    render(<SidebarRight />);
+    await screen.findByText("Browser Control panel");
+    act(() => useAppStore.getState().setRightStackTab("artifacts"));
+    const track = screen.getByRole("tablist", { name: "右侧栏面板" });
+    Object.defineProperty(track, "scrollWidth", { configurable: true, value: 680 });
+    Object.defineProperty(track, "clientWidth", { configurable: true, value: 260 });
+    act(() => notifyTabResize());
+    scrollIntoViewMock.mockClear();
+    // Firing ResizeObserver at unchanged width must not hijack a user's horizontal scroll position.
+    act(() => notifyTabResize());
+    expect(scrollIntoViewMock).not.toHaveBeenCalled();
   });
 });

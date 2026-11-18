@@ -148,9 +148,34 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const toggleQuickOpen = useAppStore((s) => s.toggleQuickOpen);
   const shortcutBindings = useAppStore((s) => s.shortcutBindings);
   const [localTab, setLocalTab] = useState<StackTab>(normalizeInitialTab(initialTab));
-  const [openTabIds, setOpenTabIds] = useState<StackTab[]>(() => initialTab !== undefined
-    ? [normalizeInitialTab(initialTab)]
-    : rightPanelOpen ? [normalizeInitialTab(rightStackTab)] : []);
+  const tabScopeKey = initialTab !== undefined ? `embedded:${initialTab}` : conversationId || fileScope || "__home__";
+  const tabScopeKeyRef = useRef(tabScopeKey);
+  tabScopeKeyRef.current = tabScopeKey;
+  const defaultScopedTabsRef = useRef<() => StackTab[]>(() => []);
+  defaultScopedTabsRef.current = () => (
+    initialTab !== undefined
+      ? [normalizeInitialTab(initialTab)]
+      : rightPanelOpen ? [normalizeInitialTab(rightStackTab)] : []
+  );
+  const [tabsByScope, setTabsByScope] = useState<Record<string, StackTab[]>>(() => ({
+    [tabScopeKey]: defaultScopedTabsRef.current(),
+  }));
+  const openTabIds = tabsByScope[tabScopeKey] ?? defaultScopedTabsRef.current();
+  const setOpenTabIds = useCallback((nextOrUpdater: React.SetStateAction<StackTab[]>) => {
+    const scope = tabScopeKeyRef.current;
+    setTabsByScope((previous) => {
+      const current = previous[scope] ?? defaultScopedTabsRef.current();
+      const next = typeof nextOrUpdater === "function" ? nextOrUpdater(current) : nextOrUpdater;
+      if (
+        previous[scope] !== undefined
+        && next.length === current.length
+        && next.every((id, index) => id === current[index])
+      ) {
+        return previous;
+      }
+      return { ...previous, [scope]: next };
+    });
+  }, []);
   const [openedPanelPosition, setOpenedPanelPosition] = useState<{ x: number; y: number } | null>(null);
   const [tabMenu, setTabMenu] = useState<{ key: string; x: number; y: number } | null>(null);
   const [tabsOverflow, setTabsOverflow] = useState(false);
@@ -335,7 +360,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   });
   const addOpenTab = useCallback((tab: StackTab) => {
     setOpenTabIds((current) => current.includes(tab) ? current : [...current, tab]);
-  }, []);
+  }, [setOpenTabIds]);
   const closeOpenTab = useCallback((tab: StackTab, dispose = true) => {
     setTabMenu(null);
     const tabIndex = openTabIds.indexOf(tab);
@@ -365,7 +390,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     setActiveTab(fallbackTab);
     if (initialTab === undefined && !panelWasOpen && useAppStore.getState().rightPanelOpen) toggleRightPanel();
     if (adjacent) scheduleTabActivation(adjacent.key);
-  }, [activeTab, setActiveTab, openTabIds, orderedTabs, tabById, closeSideChat, rightPanelOpen, toggleRightPanel, initialTab]);
+  }, [activeTab, setActiveTab, setOpenTabIds, openTabIds, orderedTabs, tabById, closeSideChat, rightPanelOpen, toggleRightPanel, initialTab]);
   const closeSharedTabs = async (keys: string[]) => {
     setTabMenu(null);
     const closing = orderedTabs.filter(tab => keys.includes(tab.key));
@@ -403,7 +428,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   useEffect(() => {
     const ids = workspaceFileTabs.filter(tab => tab.open && tab.pane === "right" && tab.owner.scopeId === fileScope).map(tab => `file:${tab.id}` as StackTab);
     setOpenTabIds(current => [...current.filter(id => !id.startsWith("file:") || tabById.has(id)), ...ids.filter(id => !current.includes(id))]);
-  }, [workspaceFileTabs, fileScope]);
+  }, [workspaceFileTabs, fileScope, setOpenTabIds, tabById]);
   const closeGoalEditor = useCallback(() => closeOpenTab("goal"), [closeOpenTab]);
   useEffect(() => {
     const close = (event: Event) => {
@@ -457,7 +482,12 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
         }
         return;
       }
-      if (event.type === "close-tab") void window.__MINICODE_RUNTIME__?.desktop?.windowControls.close();
+      if (event.type === "close-tab") {
+        const source = (event as CustomEvent<{ source?: "button" | "keyboard" }>).detail?.source;
+        void (source === "button" || source === "keyboard"
+          ? window.__MINICODE_RUNTIME__?.desktop?.windowControls.close(source)
+          : window.__MINICODE_RUNTIME__?.desktop?.windowControls.close());
+      }
     };
     window.addEventListener("previous-tab", run);
     window.addEventListener("next-tab", run);
@@ -499,18 +529,37 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     }
   }, [conversationId, embedded, mcpAppEntries, rightPanelOpen]);
 
+  const lastRevealTargetRef = useRef<string | null>(null);
+  const lastTrackWidthRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     const track = tabListRef.current!;
+    const activeBrowserId = browserTabs.find((tab) => tab.active)?.id ?? "";
+    const activeTerminalId = terminalTabs.find((tab) => tab.active)?.id ?? "";
+    const revealKey = `${tabScopeKey}|${activeTab}|${activeBrowserId}|${activeTerminalId}|${Boolean(titlebar)}`;
     const revealActive = () => {
-      track.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.closest<HTMLElement>("[data-workspace-tab-key]")
-        ?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
-      setTabsOverflow(track.scrollWidth > track.clientWidth);
+      const target = track.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.closest<HTMLElement>("[data-workspace-tab-key]");
+      if (!target) return false;
+      target.scrollIntoView?.({ inline: "nearest", block: "nearest" });
+      return true;
     };
-    revealActive();
-    const observer = new ResizeObserver(revealActive);
+    if (lastRevealTargetRef.current !== revealKey) {
+      if (revealActive()) lastRevealTargetRef.current = revealKey;
+    }
+    setTabsOverflow(track.scrollWidth > track.clientWidth);
+    lastTrackWidthRef.current = track.clientWidth;
+    const observer = new ResizeObserver(() => {
+      const width = track.clientWidth;
+      const prevWidth = lastTrackWidthRef.current;
+      lastTrackWidthRef.current = width;
+      const overflowed = track.scrollWidth > width;
+      setTabsOverflow(overflowed);
+      if (overflowed && prevWidth !== null && width !== prevWidth && (width < prevWidth || prevWidth === 0)) {
+        revealActive();
+      }
+    });
     observer.observe(track);
     return () => observer.disconnect();
-  }, [activeTab, openTabIds, browserTabs, browserTabHosts, tabOrder, titlebar]);
+  }, [tabScopeKey, activeTab, openTabIds, browserTabs, terminalTabs, browserTabHosts, tabOrder, titlebar]);
 
   useEffect(() => {
     if (diffReview || gitChangeCount > 0) addOpenTab("diff");
