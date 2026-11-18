@@ -5161,7 +5161,7 @@ class SessionAgentRunnerMixin:
                 and str(item.get("config_name") or item.get("name") or "").strip()
             )
 
-        pending_admission_journal: dict[str, tuple[str, dict[str, Any]]] = {}
+        pending_admission_journal: dict[str, tuple[str, dict[str, Any], dict[str, Any]]] = {}
 
         async def _commit_turn_admission(
             *,
@@ -5359,9 +5359,65 @@ class SessionAgentRunnerMixin:
                 if run_metadata.get("_retry_projection") is not None:
                     self.ui_agent_state_store.cache.pop(conversation.id, None)
                     self.ui_agent_state_store.pending.pop(conversation.id, None)
-                pending_admission_journal[user_message_id] = (journal_event_id, journal_payload)
+                pending_admission_journal[user_message_id] = (
+                    journal_event_id, journal_payload, journal_payload["user_message"])
 
         run_metadata["commit_turn_admission"] = _commit_turn_admission
+
+        async def _restore_turn_admission() -> None:
+            if internal_turn:
+                return
+            user_message_id = run_metadata["user_message_id"]
+            journal_event_id = turn_user_prompt_id(conversation_store_id, conversation.id, user_message_id)
+            async with self._conversation_projection_lock(conversation.id):
+                restored = await to_thread_cancel_safe(
+                    self.conversation_repo.get_execution_context, conversation.id,
+                    transcript_ids=(user_message_id,))
+                user_message = next(item for item in restored.transcript
+                    if item["id"] == user_message_id and item["role"] == "user")
+                saved_admission = restored.context_snapshot["turn_admissions"][user_message_id]
+                prompt = await to_thread_cancel_safe(execution_journal.get_event, journal_event_id)
+                if prompt is None:
+                    # A database commit can survive without its publication
+                    # journal. Recover the accepted input from that model
+                    # window, without scheduling it or rerunning its hooks.
+                    admitted_content = run_context_builder.admitted_user_text(
+                        run_context_builder._history[saved_admission["history_end"] - 1])
+                    journal_payload = {
+                        "content": admitted_content,
+                        "provider_content": admitted_content,
+                        "conversation_id": conversation.id,
+                        "user_message_id": user_message_id,
+                        "client_command_id": run_metadata["client_command_id"],
+                        "client_queue_key": run_metadata["_client_queue_key"],
+                        "assistant_message_id": run_metadata["assistant_message_id"],
+                        "attachments": [dict(item) for item in normalized_attachments],
+                        **{key: user_message[key] for key in (
+                            *USER_INPUT_METADATA_KEYS, "submitted_content", "metadata") if key in user_message},
+                        "context_snapshot": deepcopy(restored.context_snapshot),
+                        "user_message": project_public_transcript_message(user_message),
+                    }
+                else:
+                    # The original prompt remains immutable evidence even
+                    # though a replacement runtime now owns its completion.
+                    journal_payload = deepcopy(prompt.payload)
+                restored_admission = {**saved_admission, "run_id": run_metadata["run_id"],
+                    "client_queue_key": run_metadata["_client_queue_key"],
+                    "assistant_message_id": run_metadata["assistant_message_id"]}
+                admissions = {**restored.context_snapshot["turn_admissions"],
+                    user_message_id: restored_admission}
+                committed = await to_thread_cancel_safe(
+                    self.conversation_repo.commit_turn_projection, conversation.id,
+                    assistant_message=None,
+                    context_delta={"set": {"turn_admissions": admissions}, "removed": []},
+                    expected_revision=restored.revision, return_record=False)
+                if committed is None:
+                    raise RuntimeError("conversation disappeared while restoring turn admission")
+                run_context_builder.record_turn_admission(user_message_id, restored_admission)
+                if user_message.get("steered") is True:
+                    turn_state.record_user_input(user_message_id)
+                pending_admission_journal[user_message_id] = (
+                    journal_event_id, journal_payload, project_public_transcript_message(user_message))
 
         async def _report_turn_admission(*, boundary_input: Any = None) -> None:
             if internal_turn and getattr(boundary_input, "consumed_steer", None) is None:
@@ -5371,16 +5427,16 @@ class SessionAgentRunnerMixin:
             admitted_user_id = str(admitted_input.get("user_message_id") or "")
             admitted_command_id = str(admitted_input.get("client_command_id") or "")
             run_metadata["_turn_admitted"] = True
-            if consumed_steer is not None:
-                item = {"type": "user_message", "id": admitted_user_id,
-                    "message": pending_admission_journal[admitted_user_id][1]["user_message"]}
-                for event_type in ("item.started", "item.completed"):
-                    await self.send_event(AgentEvent(type=event_type, data={
-                        "conversation_id": conversation.id,
-                        "message_id": assistant_message_id,
-                        "turn_id": str(stream_state.get("turn_id") or run_metadata["run_id"]),
-                        "item": item,
-                    }))
+            admitted_message = pending_admission_journal[admitted_user_id][2]
+            item = {"type": "user_message", "id": admitted_user_id,
+                "message": admitted_message}
+            for event_type in ("item.started", "item.completed"):
+                await self.send_event(AgentEvent(type=event_type, data={
+                    "conversation_id": conversation.id,
+                    "message_id": assistant_message_id,
+                    "turn_id": str(stream_state.get("turn_id") or run_metadata["run_id"]),
+                    "item": item,
+                }))
             receipt = AgentEvent(type="command.result", data={
                 "command": "user_message", "level": "success", "message": "",
                 "client_command_id": admitted_command_id, "conversation_id": conversation.id,
@@ -5391,10 +5447,11 @@ class SessionAgentRunnerMixin:
                     "run_id": str(run_metadata.get("run_id") or ""),
                     **({"retry_from_message_id": run_metadata["retry_from_message_id"]}
                        if run_metadata.get("retry_from_message_id") else {}),
-                    **({"input": {"code_review": admitted_input["code_review"],
-                                  "display_content": admitted_input["display_content"],
-                                  "content": consumed_steer.content if consumed_steer is not None else user_message}}
-                       if "code_review" in admitted_input else {}),
+                    **({"input": {key: admitted_message[key]
+                                  for key in ("code_review", "display_content", "content", "metadata")
+                                  if key in admitted_message}}
+                       if "code_review" in admitted_message
+                       or admitted_message.get("metadata", {}).get("source") == "codex_delegation" else {}),
                 },
             })
             from backend.ws.conversation_stream import bind_response_origin
@@ -5421,7 +5478,7 @@ class SessionAgentRunnerMixin:
             pending_prompt = pending_admission_journal.get(admitted_user_id)
             entries = []
             if pending_prompt is not None:
-                event_id, prompt_payload = pending_prompt
+                event_id, prompt_payload, _ = pending_prompt
                 entries.append(("user_prompt", prompt_payload, event_id))
             entries.append(("system", {
                 "lifecycle": "turn_input_consumed", "conversation_id": conversation.id,
@@ -6021,9 +6078,6 @@ class SessionAgentRunnerMixin:
                     admission_future = run_metadata.get("_turn_admission_future")
                     if isinstance(admission_future, asyncio.Future) and not admission_future.done():
                         admission_future.set_result(None)
-                elif event.type == "agent.run.started" and run_metadata.get("_turn_admission_restored"):
-                    await _report_turn_admission()
-                    await _publish_turn_admission()
                 if event.type == "context_compacted":
                     summary_text = str(event.data.get("summary", "")).strip()
                     await _commit_automatic_compaction(
@@ -6267,6 +6321,10 @@ class SessionAgentRunnerMixin:
                 if event.type in {"agent.run.completed", "done"}:
                     continue
                 await self.send_event(event)
+                if event.type == "agent.run.started" and run_metadata.get("_turn_admission_restored"):
+                    await _restore_turn_admission()
+                    await _report_turn_admission()
+                    await _publish_turn_admission()
                 if event.type == "subagent.done":
                     await _publish_subagent_completion(event.data)
             if not provider_terminal_received:

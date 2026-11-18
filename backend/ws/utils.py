@@ -13,6 +13,7 @@ from html import escape
 
 from typing import Any
 
+from backend.conversations.public_projection import project_public_transcript_message
 from backend.tools.base import PermissionLevel
 from backend.permissions.patterns import normalize_tool_patterns as normalize_tool_patterns
 
@@ -20,6 +21,15 @@ from backend.permissions.patterns import normalize_tool_patterns as normalize_to
 
 CONVERSATION_SUMMARY_MAX_CHARS = 320
 USER_INPUT_METADATA_KEYS = ("display_content", "context_refs", "quoted_message", "code_review", "async_request_id")
+
+
+def project_public_user_input(data: dict[str, Any]) -> dict[str, Any]:
+    """Use the persisted user-message presentation for live queued inputs."""
+    keys = ("content", "attachments", *USER_INPUT_METADATA_KEYS)
+    message = project_public_transcript_message({
+        "role": "user", **{key: data[key] for key in keys if key in data},
+    })
+    return {key: message[key] for key in (*keys, "metadata") if key in message}
 
 
 def normalize_user_input_metadata(data: dict[str, Any]) -> dict[str, Any]:

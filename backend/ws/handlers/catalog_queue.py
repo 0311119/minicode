@@ -62,7 +62,7 @@ async def _publish_queue(session, conversation_id: str, *, updated_message_id: s
         event = AgentEvent.user_message_queue_updated(status="queued", conversation_id=conversation_id,
             message_id=row["message_id"], user_message_id=row["user_message_id"], position=row["position"],
             paused=row["paused"], reason="queue_updated" if row["message_id"] == updated_message_id else "queue_reordered")
-        event.data["input"] = {key: row[key] for key in ("content", "attachments", *USER_INPUT_METADATA_KEYS) if key in row}
+        event.data["input"] = {key: row[key] for key in ("content", "attachments", *USER_INPUT_METADATA_KEYS, "metadata") if key in row}
         await session.send_event(event)
 
 
