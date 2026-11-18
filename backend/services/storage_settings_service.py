@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from contextlib import nullcontext
+import errno
 import hashlib
 import json
 import os
@@ -27,7 +28,7 @@ def storage_records() -> FileSwarmStore:
 
 
 def disk_usage(root: Path = DATA_ROOT, *, repository=None, worktree_paths=(), visualization_paths=(),
-        records: FileSwarmStore | None = None) -> dict[str, Any]:
+        records: FileSwarmStore | None = None, workspace_root: str | Path | None = None) -> dict[str, Any]:
     sizes = dict.fromkeys(("chats", "archived", "subagents", "unclassified", "worktrees", "visualizations", "other"), 0)
     conversations = repository.list_conversations(include_attached=True) if repository is not None else []
     conversations_by_id = {conversation.id: conversation for conversation in conversations}
@@ -87,34 +88,89 @@ def disk_usage(root: Path = DATA_ROOT, *, repository=None, worktree_paths=(), vi
         if not _is_link(visualization):
             sizes["visualizations"] += _disk_bytes(visualization)
             seen.append(visualization)
+    resolved_workspace: str | None = None
+    workspace_bytes: int | None = None
+    if workspace_root is not None and str(workspace_root).strip():
+        raw_workspace = Path(workspace_root).expanduser()
+        if not _is_link(raw_workspace):
+            candidate_workspace = raw_workspace.resolve()
+            if candidate_workspace.is_dir():
+                resolved_workspace = str(candidate_workspace)
+                workspace_bytes = _disk_bytes(candidate_workspace)
     categories = [{"name": name, "bytes": size} for name, size in sizes.items()]
-    return {"path": str(root), "root_bytes": root_bytes,
-            "total_bytes": sum(item["bytes"] for item in categories), "categories": categories}
+    payload: dict[str, Any] = {
+        "path": str(root),
+        "root_bytes": root_bytes,
+        "total_bytes": sum(item["bytes"] for item in categories),
+        "workspace_root": resolved_workspace,
+        "categories": categories,
+    }
+    if workspace_bytes is not None:
+        payload["workspace_bytes"] = workspace_bytes
+    return payload
 
 
-def app_disk_usage() -> dict[str, Any]:
+def app_disk_usage(workspace_root: str | Path | None = None) -> dict[str, Any]:
     from backend.conversations.repository import ConversationRepository
     from backend.services.worktree_settings_service import list_managed_worktrees
+    from backend.workspace.state import get_explicit_active_workspace_root
     repository = ConversationRepository()
     from backend.config_helpers import STATE_ROOT
+    from backend.workspace.executor_paths import ExecutorPath
+
+    target_workspace: Path | None = None
+    if workspace_root is not None and str(workspace_root).strip():
+        raw_candidate = Path(workspace_root).expanduser()
+        if not _is_link(raw_candidate):
+            candidate = raw_candidate.resolve()
+            if candidate.is_dir():
+                target_workspace = candidate
+    else:
+        active = get_explicit_active_workspace_root()
+        if active is not None and active.is_dir():
+            target_workspace = active
+
+    visualization_paths = [STATE_ROOT / "visualizations"]
+    visualization_paths.extend(Path(ExecutorPath.parse(conversation.visualization_directory_uri).native)
+        for conversation in repository.list_conversations(include_attached=True) if conversation.visualization_directory_uri)
     with storage_records() as records:
-        return disk_usage(repository=repository, records=records,
-                          worktree_paths=[record["path"] for record in list_managed_worktrees(repository=repository)],
-                          visualization_paths=[STATE_ROOT / "visualizations"])
+        return disk_usage(root=DATA_ROOT, repository=repository, records=records,
+            worktree_paths=[record["path"] for record in list_managed_worktrees(repository=repository)],
+            visualization_paths=visualization_paths,
+            workspace_root=target_workspace)
 
 
 def _disk_bytes(path: Path) -> int:
+    if _is_link(path):
+        return 0
     if path.is_file():
-        return file_disk_bytes(path)
+        try:
+            return file_disk_bytes(path)
+        except (FileNotFoundError, PermissionError):
+            return 0
     size = 0
-    for current, directories, files in os.walk(path, followlinks=False):
+    def walk_error(error):
+        if error.errno not in {errno.ENOENT, errno.EACCES, errno.EPERM}:
+            raise error
+
+    for current, directories, files in os.walk(path, followlinks=False, onerror=walk_error):
         directories[:] = [name for name in directories if not _is_link(Path(current, name))]
-        size += sum(file_disk_bytes(Path(current, name)) for name in files if not _is_link(Path(current, name)))
+        for name in files:
+            file = Path(current, name)
+            if not _is_link(file):
+                try:
+                    size += file_disk_bytes(file)
+                except (FileNotFoundError, PermissionError):
+                    continue
     return size
 
 
 def _is_link(path: Path) -> bool:
-    return path.is_symlink() or (os.name == "nt" and bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(metadata.st_mode) or (os.name == "nt" and bool(metadata.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT))
 
 
 def _tree_activity(repo, store: FileSwarmStore) -> dict[str, dict[str, Any]]:

@@ -14,7 +14,7 @@ async def reset_host_memory(*, confirmed: bool):
     from backend.ws.handlers.conversation import _memory_reset_active_conversation_ids
 
     if not confirmed:
-        raise ValueError("Explicit confirmation is required before clearing memory.")
+        raise ValueError("清除记忆前需要明确确认。")
     sessions = _state.ws_manager.resource_sessions()
     if sessions:
         active = _memory_reset_active_conversation_ids(sessions[0])
@@ -24,13 +24,13 @@ async def reset_host_memory(*, confirmed: bool):
         active = any(run["status"] == "running" for run in snapshot["runs"]) or any(
             child["status"] == "running" or child.get("background_task") in {"queued", "running"} for child in snapshot["subagents"])
     if active:
-        raise ValueError("Stop active agents before clearing memory.")
+        raise ValueError("请先停止正在运行的智能体，再清除记忆。")
     pending = await begin_memory_reset(timeout=5.0)
     if pending is None:
-        raise ValueError("Memory maintenance is already stopping or resetting.")
+        raise ValueError("记忆维护正在停止或重置，请稍后再试。")
     try:
         if pending:
-            raise ValueError("Memory maintenance did not stop; nothing was reset.")
+            raise ValueError("记忆维护未能及时停止，未执行重置。")
         files = await to_thread_cancel_safe(_state.bootstrap.memory_manager.reset)
         repository = ConversationRepository()
         records = await to_thread_cancel_safe(repository.reset_memory_state)

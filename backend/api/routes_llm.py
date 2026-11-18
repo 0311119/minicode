@@ -8,7 +8,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from backend.agent.instruction_discovery import INSTRUCTIONS_MAX_BYTES, clear_guideline_cache
+from backend.agent.instruction_discovery import clear_guideline_cache
 from backend.agent.markdown_scopes import get_minicode_config_home_dir
 from backend.atomic_io import atomic_write_text, file_mutation_locks
 from backend.config import SETTINGS_FILE, SettingsError, load_config_layer_stack
@@ -145,11 +145,58 @@ def get_hook_settings_api(response: Response, workspace_root: str = "") -> dict[
     return hook_settings(workspace_root)
 
 
+def _resolve_registered_workspace_target(workspace_root: str | None) -> Path:
+    """Resolve a registered/trusted workspace folder without widening trust."""
+    from pathlib import Path
+    from backend import config as app_config
+    from backend.atomic_io import canonical_file_path_key
+    from backend.workspace.recent_projects import RecentProjectStore
+    from backend.workspace.state import get_explicit_active_workspace_root
+    from backend.workspace.trust import is_workspace_trusted, trusted_workspace_roots
+
+    raw_root = str(workspace_root or "").strip()
+    if raw_root:
+        candidate = Path(raw_root).expanduser().resolve()
+    else:
+        active = get_explicit_active_workspace_root()
+        if active is None:
+            raise HTTPException(404, detail="No registered workspace folder is available.")
+        candidate = active.resolve()
+
+    if not candidate.is_dir():
+        raise HTTPException(404, detail="Workspace folder is no longer available.")
+
+    candidate_key = canonical_file_path_key(candidate)
+    trusted_keys = {canonical_file_path_key(root) for root in trusted_workspace_roots()}
+    if candidate_key in trusted_keys:
+        return candidate
+
+    recent_store = RecentProjectStore(app_config.DATA_ROOT / "recent_projects.json")
+    recent_keys = {
+        canonical_file_path_key(folder)
+        for project in recent_store.list()
+        for folder in (project.path, *(project.workspace_roots or ()))
+        if folder
+    }
+    if candidate_key in recent_keys and is_workspace_trusted(candidate):
+        return candidate
+
+    active_root = get_explicit_active_workspace_root()
+    if (
+        active_root is not None
+        and canonical_file_path_key(active_root) == candidate_key
+        and is_workspace_trusted(candidate)
+    ):
+        return candidate
+    raise HTTPException(403, detail="Workspace folder is not registered or trusted.")
+
+
 @router.get("/api/settings/open-target")
 async def get_settings_open_target_api(
     response: Response,
-    kind: Literal["config", "hook", "data", "import-item"],
-    workspace_root: str = "",
+    kind: Literal["config", "hook", "data", "import-item", "workspace"],
+    workspace_root: str | None = None,
+    editor_workspace_root: str | None = None,
     hook_key: str | None = None,
     scope_id: str | None = None,
     session_id: str = "",
@@ -181,6 +228,8 @@ async def get_settings_open_target_api(
             raise HTTPException(404, detail=str(exc)) from exc
     elif kind == "data":
         target = DATA_ROOT
+    elif kind == "workspace":
+        target = await asyncio.to_thread(_resolve_registered_workspace_target, workspace_root)
     else:
         hooks = await asyncio.to_thread(hook_settings, workspace_root)
         hook = next((entry for entry in hooks["hooks"] if entry["key"] == hook_key), None)
@@ -188,13 +237,16 @@ async def get_settings_open_target_api(
             raise HTTPException(404, detail="Hook is no longer registered; reload its configuration.")
         target = Path(hook["source_path"])
     if resolved is not None:
-        if "workspace_root" in resolved and (session_id or conversation_id):
+        if "workspace_root" in resolved and (session_id or conversation_id or editor_workspace_root is not None):
             from backend.api import _state
             if not session_id:
                 raise HTTPException(422, "An editor session owner is required.")
             session = _state.ws_manager.get_session(session_id)
             if session is None:
                 raise HTTPException(404, "Session is not connected.")
+            editor_root = editor_workspace_root if kind == "config" else workspace_root
+            if not editor_root:
+                raise HTTPException(422, "An editor workspace owner is required.")
             if conversation_id:
                 if session.active_conversation_id != conversation_id:
                     raise HTTPException(409, "Workspace conversation owner is stale.")
@@ -202,9 +254,9 @@ async def get_settings_open_target_api(
                 if conversation is None or conversation.archived:
                     raise HTTPException(404, "The target conversation is not available.")
                 bound = conversation.execution_cwd or conversation.worktree_path or conversation.workspace_root
-                if not bound or bound.startswith("file:") or Path(bound).resolve() != Path(workspace_root).resolve():
+                if not bound or bound.startswith("file:") or Path(bound).resolve() != Path(editor_root).resolve():
                     raise HTTPException(409, "Workspace execution owner is stale.")
-            session.editor_config_files[(str(Path(workspace_root).resolve()), resolved["path"])] = resolved["path"]
+            session.editor_config_files[(str(Path(editor_root).resolve()), resolved["path"])] = resolved["path"]
         return resolved
     return {"path": str(target.resolve())}
 
@@ -220,7 +272,7 @@ async def update_hook_settings_api(request: HookSettingsUpdate) -> dict[str, Any
 
 
 class AgentConfigUpdate(BaseModel):
-    workspace_root: str = ""
+    workspace_root: str | None = None
     scope_id: str = "user"
     expected_version: str | None = None
     approval_policy: Literal["untrusted", "on-request", "never"] | None = None
@@ -232,7 +284,7 @@ class AgentConfigUpdate(BaseModel):
 
 
 @router.get("/api/settings/agent-config")
-def get_agent_config_settings_api(response: Response, workspace_root: str = "") -> dict[str, Any]:
+def get_agent_config_settings_api(response: Response, workspace_root: str | None = None) -> dict[str, Any]:
     from backend.services.agent_config_settings_service import agent_config_settings
     response.headers["Cache-Control"] = "no-store"
     try:
@@ -358,7 +410,6 @@ def _personalization_payload() -> dict[str, Any]:
         "instructions": instructions,
         "path": str(USER_INSTRUCTIONS_FILE),
         "exists": USER_INSTRUCTIONS_FILE.is_file(),
-        "max_bytes": INSTRUCTIONS_MAX_BYTES,
     }
 
 
@@ -375,11 +426,6 @@ def update_personalization_settings_api(
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     instructions = request.instructions.replace("\r\n", "\n")
-    if len(instructions.encode("utf-8")) > INSTRUCTIONS_MAX_BYTES:
-        raise HTTPException(
-            status_code=422,
-            detail=f"自定义指令不能超过 {INSTRUCTIONS_MAX_BYTES // 1024} KiB",
-        )
     try:
         with file_mutation_locks([USER_INSTRUCTIONS_FILE]):
             if instructions.strip():

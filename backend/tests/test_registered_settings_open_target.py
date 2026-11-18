@@ -92,7 +92,7 @@ def test_user_scope_opens_the_actual_active_profile_and_retains_the_legacy_globa
     fixture = registered_settings
     response = fixture.client.get("/api/settings/open-target", params={"kind": "config", "scope_id": "user", "workspace_root": str(fixture.workspace)})
     assert response.status_code == 200, response.text
-    assert response.json() == {"path": str(fixture.profile.resolve())}
+    assert response.json() == {"path": str(fixture.profile.resolve()), "workspace_root": ""}
     assert fixture.client.get("/api/settings/open-target", params={"kind": "config"}).json() == {"path": str(fixture.settings.resolve())}
     assert fixture.client.get("/api/settings/open-target", params={"kind": "config", "scope_id": "managed"}).status_code == 404
 
@@ -204,7 +204,7 @@ def test_registered_project_tabs_read_compare_write_and_repair_invalid_toml_with
     profile_before = fixture.profile.read_bytes()
     user_before = fixture.settings.read_bytes()
     for path in (parent_file, child_file):
-        opened = fixture.client.get("/api/settings/open-target", params={**owner, "kind": "config", "scope_id": f"project:{path.parent.parent}"})
+        opened = fixture.client.get("/api/settings/open-target", params={**owner, "editor_workspace_root": owner["workspace_root"], "kind": "config", "scope_id": f"project:{path.parent.parent}"})
         assert opened.status_code == 200, opened.text
         assert opened.json()["path"] == str(path)
     assert len(session.editor_config_files) == 2
@@ -248,7 +248,7 @@ def test_project_editor_registration_and_reads_keep_the_actual_session_and_conve
     path = folder / "config.toml"
     path.write_text("# original\n", encoding="utf-8")
     session, owner = editor_session(fixture, monkeypatch, fixture.workspace, "editor-chat")
-    opened = fixture.client.get("/api/settings/open-target", params={**owner, "kind": "config", "scope_id": f"project:{fixture.workspace}"})
+    opened = fixture.client.get("/api/settings/open-target", params={**owner, "editor_workspace_root": owner["workspace_root"], "kind": "config", "scope_id": f"project:{fixture.workspace}"})
     assert opened.status_code == 200, opened.text
     session.active_conversation_id = "next-chat"
     denied = fixture.client.get("/api/workspace/file", params={**owner, "path": str(path)})
@@ -256,7 +256,7 @@ def test_project_editor_registration_and_reads_keep_the_actual_session_and_conve
     other_session = {**owner, "session_id": "another-window-session"}
     denied = fixture.client.get("/api/workspace/file", params={**other_session, "path": str(path)})
     assert denied.status_code == 404, denied.text
-    denied = fixture.client.get("/api/settings/open-target", params={**owner, "kind": "config", "scope_id": f"project:{fixture.workspace}"})
+    denied = fixture.client.get("/api/settings/open-target", params={**owner, "editor_workspace_root": owner["workspace_root"], "kind": "config", "scope_id": f"project:{fixture.workspace}"})
     assert denied.status_code == 409, denied.text
     assert path.read_text(encoding="utf-8") == "# original\n"
 
@@ -297,3 +297,109 @@ def test_import_result_file_uses_actual_ledger_identity_and_existing_exact_edito
         denied = fixture.client.get("/api/settings/open-target", params={**owner, **identity, **patch})
         assert denied.status_code == 404, denied.text
     assert len(session.editor_config_files) == 1
+
+
+@pytest.mark.parametrize("conversation_id", ["", "target-window-chat"])
+def test_projectless_user_profile_registers_with_a_separate_editor_owner_without_granting_adjacent_files(registered_settings, monkeypatch, conversation_id):
+    fixture = registered_settings
+    child = fixture.workspace / "editor-child"
+    child.mkdir()
+    project = child / ".minicode" / "config.toml"
+    project.parent.mkdir()
+    project.write_text('model_verbosity = "low" # local project must not affect global discovery\n', encoding="utf-8")
+    session, owner = editor_session(fixture, monkeypatch, child, conversation_id)
+    monkeypatch.chdir(child)
+    trusted_before = fixture.trusted_file.read_bytes()
+    project_before = project.read_bytes()
+    adjacent_before = fixture.settings.read_bytes()
+    global_config = fixture.client.get("/api/settings/agent-config")
+    assert global_config.status_code == 200, global_config.text
+    assert [scope["id"] for scope in global_config.json()["scopes"]] == ["user"]
+    opened = fixture.client.get("/api/settings/open-target", params={"kind": "config", "scope_id": "user",
+        "editor_workspace_root": str(child), "session_id": session.session_id, "conversation_id": conversation_id})
+    assert opened.status_code == 200, opened.text
+    assert opened.json() == {"path": str(fixture.profile.resolve()), "workspace_root": ""}
+    assert session.editor_config_files == {(str(child.resolve()), str(fixture.profile.resolve())): str(fixture.profile.resolve())}
+    read = fixture.client.get("/api/workspace/file", params={**owner, "path": str(fixture.profile)})
+    assert read.status_code == 200, read.text
+    assert read.json()["workspace_root"] == str(child)
+    authored = read.json()["content"] + '\nmodel_verbosity = "high" # global editor change\n'
+    saved = fixture.client.put("/api/workspace/file/compare-write", params=owner,
+        json={"path": str(fixture.profile), "expected_hash": read.json()["content_hash"], "content": authored})
+    assert saved.status_code == 200, saved.text
+    assert fixture.profile.read_text(encoding="utf-8") == authored
+    denied_status = 400 if conversation_id else 403
+    denied = fixture.client.get("/api/workspace/file", params={**owner, "path": str(fixture.settings)})
+    assert denied.status_code == denied_status, denied.text
+    denied = fixture.client.put("/api/workspace/file/compare-write", params=owner,
+        json={"path": str(fixture.settings), "expected_hash": "", "content": "must not write an adjacent file"})
+    assert denied.status_code == denied_status, denied.text
+    assert fixture.settings.read_bytes() == adjacent_before
+    assert project.read_bytes() == project_before
+    assert fixture.trusted_file.read_bytes() == trusted_before
+    assert not trust.is_workspace_trusted(fixture.profile.parent)
+
+
+def test_config_registration_requires_the_explicit_editor_owner_and_rejects_a_different_conversation_workspace(registered_settings, monkeypatch):
+    fixture = registered_settings
+    session, owner = editor_session(fixture, monkeypatch, fixture.workspace, "owned-editor-chat")
+    missing = fixture.client.get("/api/settings/open-target", params={**owner, "kind": "config", "scope_id": "user"})
+    assert missing.status_code == 422, missing.text
+    assert missing.json()["detail"] == "An editor workspace owner is required."
+    other = fixture.workspace.parent / "different-editor-owner"
+    other.mkdir()
+    stale = fixture.client.get("/api/settings/open-target", params={**owner, "kind": "config", "scope_id": "user",
+        "editor_workspace_root": str(other)})
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"] == "Workspace execution owner is stale."
+    assert session.editor_config_files == {}
+
+
+def test_workspace_open_target_enforces_registered_and_trusted_boundaries(registered_settings, monkeypatch):
+    from backend.workspace import state as workspace_state
+
+    fixture = registered_settings
+    monkeypatch.setattr(workspace_state, "WORKSPACE_STATE_FILE", fixture.data / "active_workspace.json")
+    monkeypatch.setattr(workspace_state, "_active_workspace_root", None)
+    before = fixture.trusted_file.read_bytes()
+
+    # No active workspace and omitted workspace_root -> 404
+    empty = fixture.client.get("/api/settings/open-target", params={"kind": "workspace"})
+    assert empty.status_code == 404
+
+    # Trusted workspace opens cleanly and ignores forged path= parameter
+    opened = fixture.client.get("/api/settings/open-target", params={
+        "kind": "workspace",
+        "workspace_root": str(fixture.workspace),
+        "path": str(fixture.profile),
+    })
+    assert opened.status_code == 200, opened.text
+    assert opened.json() == {"path": str(fixture.workspace.resolve())}
+    assert opened.headers["cache-control"] == "no-store"
+
+    # Unregistered arbitrary sub-directory inside workspace, sibling, or symlink escape -> 403
+    sub = fixture.workspace / "unregistered-sub"
+    sub.mkdir()
+    assert fixture.client.get("/api/settings/open-target", params={"kind": "workspace", "workspace_root": str(sub)}).status_code == 403
+
+    outside = fixture.workspace.parent / "untrusted-folder"
+    outside.mkdir()
+    assert fixture.client.get("/api/settings/open-target", params={"kind": "workspace", "workspace_root": str(outside)}).status_code == 403
+
+    escape_link = fixture.workspace / "escape-link"
+    escape_link.symlink_to(outside, target_is_directory=True)
+    assert fixture.client.get("/api/settings/open-target", params={"kind": "workspace", "workspace_root": str(escape_link)}).status_code == 403
+
+    # Active workspace fallback opens cleanly when trusted
+    workspace_state.set_active_workspace_root(fixture.workspace)
+    active_res = fixture.client.get("/api/settings/open-target", params={"kind": "workspace"})
+    assert active_res.status_code == 200
+    assert active_res.json() == {"path": str(fixture.workspace.resolve())}
+
+    # Untrusted workspace rejected even if previously active
+    fixture.trusted_file.write_text("[]", encoding="utf-8")
+    assert fixture.client.get("/api/settings/open-target", params={"kind": "workspace", "workspace_root": str(fixture.workspace)}).status_code == 403
+    assert fixture.client.get("/api/settings/open-target", params={"kind": "workspace"}).status_code == 403
+    assert fixture.trusted_file.read_bytes() == b"[]"
+    workspace_state.set_active_workspace_root(None)
+    assert before != b""

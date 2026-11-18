@@ -220,3 +220,62 @@ def test_review_snapshot_detects_a_durable_child_edit_even_when_activity_timesta
     child["objective"] = "Updated durable child objective"
     store.upsert_subagent(child)
     assert storage.storage_review_changed(repo, chat.id, snapshot, store=store)
+
+
+def test_storage_usage_measures_active_or_explicit_workspace_bytes_over_http(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api import routes_storage
+    from backend.workspace import state as workspace_state
+
+    data_root = tmp_path / "data"
+    (data_root / "conversations").mkdir(parents=True)
+    (data_root / "settings.json").write_bytes(b"app")
+
+    workspace = tmp_path / "active-workspace"
+    workspace.mkdir()
+    (workspace / "src.py").write_bytes(b"print(1)\n" * 20)
+    outside = tmp_path / "outside-secret"
+    outside.mkdir()
+    (outside / "huge.bin").write_bytes(b"x" * 4096)
+    (workspace / "external-link").symlink_to(outside, target_is_directory=True)
+    expected_ws_bytes = file_disk_bytes(workspace / "src.py")
+
+    direct = storage.disk_usage(data_root, workspace_root=workspace)
+    assert direct["workspace_root"] == str(workspace.resolve())
+    assert direct["workspace_bytes"] == expected_ws_bytes
+    assert direct["root_bytes"] == file_disk_bytes(data_root / "settings.json")
+    assert direct["total_bytes"] == direct["root_bytes"]
+
+    no_ws = storage.disk_usage(data_root)
+    assert no_ws["workspace_root"] is None
+    assert "workspace_bytes" not in no_ws
+
+    # Verify /api/settings/storage reflects active workspace via app_disk_usage()
+    monkeypatch.setattr(storage, "DATA_ROOT", data_root)
+    monkeypatch.setattr("backend.conversations.repository.CONVERSATION_DATA_DIR", data_root / "conversations")
+    monkeypatch.setattr(storage, "storage_records", lambda: FileSwarmStore(tmp_path / "swarm"))
+    monkeypatch.setattr("backend.services.worktree_settings_service.list_managed_worktrees", lambda **_kwargs: [])
+    monkeypatch.setattr(workspace_state, "WORKSPACE_STATE_FILE", data_root / "active_workspace.json")
+    monkeypatch.setattr(workspace_state, "_active_workspace_root", None)
+    app = FastAPI()
+    app.include_router(routes_storage.router)
+    with TestClient(app) as client:
+        idle_payload = client.get("/api/settings/storage").json()
+        assert idle_payload["workspace_root"] is None
+        assert "workspace_bytes" not in idle_payload
+
+        workspace_state.set_active_workspace_root(workspace)
+        try:
+            active_payload = client.get("/api/settings/storage").json()
+            expected_root_bytes = storage._disk_bytes(data_root)
+        finally:
+            workspace_state.set_active_workspace_root(None)
+        assert active_payload["workspace_root"] == str(workspace.resolve())
+        assert active_payload["workspace_bytes"] == expected_ws_bytes
+        assert active_payload["root_bytes"] == expected_root_bytes
+        assert active_payload["total_bytes"] == expected_root_bytes
+
+    explicit = storage.app_disk_usage(workspace_root=workspace)
+    assert explicit["workspace_root"] == str(workspace.resolve())
+    assert explicit["workspace_bytes"] == expected_ws_bytes

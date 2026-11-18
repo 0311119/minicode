@@ -279,6 +279,7 @@ def test_session_and_task_manager_share_one_parent_cancellation(monkeypatch) -> 
         async def stop_children(task_id, **kwargs):
             await cleanup_entered.wait()
             children_stopped.set()
+            return True
 
         monkeypatch.setattr("backend.agent.runtime.default_runtime", lambda: SimpleNamespace(stop_subagent_tasks_for_task=stop_children))
 
