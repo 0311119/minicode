@@ -93,12 +93,13 @@ export function OpenFileEmptyState() {
 
 export function FileBrowserControls({ onSearch }: { onSearch: () => void }) {
   const { t } = useI18n();
-  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [menuAnchor, setMenuAnchor] = useState<HTMLButtonElement | null>(null);
   return <>
-    <Tip content={t("文件控件")}><button type="button" aria-label={t("文件控件")} aria-haspopup="menu" aria-expanded={Boolean(menu)} onMouseDown={event => event.preventDefault()} onClick={event => {
-      const rect = event.currentTarget.getBoundingClientRect(); setMenu(menu ? null : { x: rect.right, y: rect.bottom + 4 });
+    <Tip content={t("文件控件")}><button type="button" aria-label={t("文件控件")} aria-haspopup="menu" aria-expanded={Boolean(menuAnchor)} onMouseDown={event => event.preventDefault()} onClick={event => {
+      if (menuAnchor) event.currentTarget.focus({ preventScroll: true });
+      setMenuAnchor(menuAnchor ? null : event.currentTarget);
     }}><MoreHorizontal size={16} /></button></Tip>
-    {menu && <ContextMenu position={menu} ariaLabel={t("文件控件")} onClose={() => setMenu(null)} items={[
+    {menuAnchor && <ContextMenu position={{ x: 0, y: 0 }} anchor={menuAnchor} returnFocusTo={menuAnchor} ariaLabel={t("文件控件")} onClose={() => setMenuAnchor(null)} items={[
       { label: t("在文件中搜索"), icon: <Search size={16} />, onClick: onSearch },
     ]} />}
   </>;

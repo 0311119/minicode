@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 vi.hoisted(() => Object.defineProperty(window, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) }));
 vi.mock("../protocol/ws-outbox", () => ({ sendClientCommand: vi.fn() }));
 import { useAppStore } from "../stores";
-import { FileBrowserFrame } from "./FileBrowserFrame";
+import { FileBrowserControls, FileBrowserFrame } from "./FileBrowserFrame";
 import { useFileBrowserShell } from "./file-browser-state";
 
 beforeEach(() => {
@@ -56,6 +56,21 @@ it("resizes within the page width and closes below the native drag threshold", a
   expect(separator.releasePointerCapture).toHaveBeenCalledWith(5);
   expect(useFileBrowserShell.getState().treeVisible).toBe(false);
   await waitFor(() => expect(screen.getByLabelText("文件树").style.width).toBe("0px"));
+});
+
+it("returns focus to the overflow button after Escape, even when another control was focused", () => {
+  render(<FileBrowserFrame navigation="/" controls={<FileBrowserControls onSearch={() => {}} />} tree={<div />} />);
+  const previous = screen.getByRole("button", { name: "显示文件" });
+  const trigger = screen.getByRole("button", { name: "文件控件" });
+  previous.focus();
+  expect(fireEvent.mouseDown(trigger)).toBe(false);
+  expect(document.activeElement).toBe(previous);
+  fireEvent.click(trigger);
+  const menu = screen.getByRole("menu", { name: "文件控件" });
+  expect(document.activeElement).toBe(menu);
+  fireEvent.keyDown(menu, { key: "Escape" });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(document.activeElement).toBe(trigger);
 });
 
 it("retains the shell preference when this page has no tree root", () => {
