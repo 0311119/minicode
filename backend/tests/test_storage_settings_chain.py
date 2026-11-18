@@ -279,3 +279,20 @@ def test_storage_usage_measures_active_or_explicit_workspace_bytes_over_http(tmp
     explicit = storage.app_disk_usage(workspace_root=workspace)
     assert explicit["workspace_root"] == str(workspace.resolve())
     assert explicit["workspace_bytes"] == expected_ws_bytes
+
+    trusted_roots = [workspace]
+    monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda root: root.resolve() in {p.resolve() for p in trusted_roots})
+    untrusted_ws = tmp_path / "untrusted-workspace"
+    untrusted_ws.mkdir()
+    (untrusted_ws / "secret.txt").write_bytes(b"secret" * 100)
+    symlink_ws = tmp_path / "workspace-symlink"
+    symlink_ws.symlink_to(workspace, target_is_directory=True)
+    with TestClient(app) as client:
+        assert client.get("/api/settings/storage", params={"workspace_root": ""}).json()["workspace_root"] is None
+        explicit_res = client.get("/api/settings/storage", params={"workspace_root": str(workspace)})
+        assert explicit_res.status_code == 200
+        assert explicit_res.json()["workspace_root"] == str(workspace.resolve())
+        assert explicit_res.json()["workspace_bytes"] == expected_ws_bytes
+        assert client.get("/api/settings/storage", params={"workspace_root": str(untrusted_ws)}).status_code == 403
+        assert client.get("/api/settings/storage", params={"workspace_root": str(symlink_ws)}).status_code == 403
+        assert client.get("/api/settings/storage", params={"workspace_root": str(tmp_path / "missing-ws")}).status_code == 404

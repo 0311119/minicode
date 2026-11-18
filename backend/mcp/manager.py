@@ -1969,11 +1969,18 @@ class MCPServerManager:
         if state is None:
             return
         # Re-read references before the next launch; vault values may have changed.
-        config = {item.name: item for item in self.load_config()}[name]
+        config = {item.name: item for item in self.load_config()}.get(name)
+        if config is None:
+            await self.remove_server(name)
+            raise ValueError(f"MCP server '{name}' is no longer configured")
         if not await self.stop_server(name):
             raise RuntimeError(
                 f"MCP server '{name}' is still shutting down and cannot restart"
             )
+        if not _config_can_connect(config):
+            await self.register_config(config)
+            reason = config.disabled_reason or "disabled or awaiting project approval"
+            raise ValueError(f"MCP server '{name}' cannot restart: {reason}")
         await self._restart_connection_owner(name, config)
         await self.start_server(config, force=True)
 

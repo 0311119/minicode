@@ -55,8 +55,8 @@ def save(catalog, payload, **patch):
 
 
 def test_update_transport_preserves_scope_version_and_explicit_null():
-    request = routes_llm.AgentConfigUpdate(scope_id="managed", expected_version="read-version", model_verbosity=None)
-    assert request.model_dump(exclude_unset=True) == {"scope_id": "managed", "expected_version": "read-version", "model_verbosity": None}
+    request = routes_llm.AgentConfigUpdate(workspace_root=None, scope_id="managed", expected_version="read-version", model_verbosity=None)
+    assert request.model_dump(exclude_unset=True) == {"workspace_root": None, "scope_id": "managed", "expected_version": "read-version", "model_verbosity": None}
 
 
 def test_public_projection_excludes_secrets_and_null_removes_only_the_authored_override(catalog):
@@ -96,7 +96,7 @@ def test_last_user_profile_is_read_written_and_opened_without_reformatting_other
     assert json.loads(catalog.user.read_text())["model_verbosity"] == "low"
     opened = catalog.client.get("/api/settings/open-target", params={"kind": "config", "scope_id": "user", "workspace_root": str(catalog.workspace)})
     assert opened.status_code == 200, opened.text
-    assert opened.json() == {"path": str(profile)}
+    assert opened.json() == {"path": str(profile), "workspace_root": ""}
 
 
 def test_stale_version_rejects_before_writing_and_a_fresh_patch_preserves_the_other_edit(catalog):
@@ -144,7 +144,7 @@ def test_real_managed_scope_is_readonly_and_locks_only_its_effective_fields(cata
     catalog.hook.assert_not_awaited()
     assert save(catalog, before, model_verbosity="high").status_code == 200
     opened = catalog.client.get("/api/settings/open-target", params={"kind": "config", "scope_id": "managed"})
-    assert opened.json() == {"path": str(managed_file)}
+    assert opened.json() == {"path": str(managed_file), "workspace_root": ""}
 
 
 def test_requirements_are_public_options_and_cannot_be_bypassed_by_unset(catalog):
@@ -399,3 +399,128 @@ def test_agent_config_does_not_fabricate_source_schema_warnings_for_a_clean_mini
     assert payload["warnings"] == []
     assert "private-user-key" not in json.dumps(payload)
     catalog.hook.assert_not_awaited()
+
+
+def test_null_config_cwd_reads_and_writes_only_global_settings_even_when_process_cwd_is_in_a_project(catalog):
+    project = project_file(catalog.workspace, 'web_search = "live" # project retained\n')
+    catalog.monkeypatch.chdir(catalog.workspace)
+    contextual = read(catalog)
+    assert contextual["default_scope_id"] == f"project:{catalog.workspace}"
+    before = project.read_bytes()
+    response = catalog.client.get("/api/settings/agent-config")
+    assert response.status_code == 200, response.text
+    global_config = response.json()
+    assert [scope["id"] for scope in global_config["scopes"]] == ["user"]
+    assert global_config["effective"]["web_search"] == "cached"
+    written = catalog.client.put("/api/settings/agent-config", json={"workspace_root": None, "scope_id": "user",
+        "expected_version": global_config["scopes"][0]["version"], "web_search": "disabled"})
+    assert written.status_code == 200, written.text
+    assert [scope["id"] for scope in written.json()["scopes"]] == ["user"]
+    assert written.json()["write"]["status"] == "applied"
+    assert written.json()["effective"]["web_search"] == "disabled"
+    assert json.loads(catalog.user.read_text())["web_search"] == "disabled"
+    assert project.read_bytes() == before
+    assert read(catalog)["effective"]["web_search"] == "live"
+    catalog.hook.assert_awaited_once_with(source="user_settings", file_path=str(catalog.user))
+
+
+def test_preserves_extended_codex_keys_granular_approval_and_rejects_invalid_updates(catalog):
+    import asyncio
+
+    catalog.user.write_text(
+        json.dumps(
+            {
+                "model_verbosity": "low",
+                "service_tier": "flex",
+                "model_reasoning_effort": "medium",
+                "personality": "friendly",
+                "llm": {"custom": {"api_key": "private-user-key"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    project = project_file(
+        catalog.workspace,
+        (
+            "# keep header comment\n"
+            'service_tier = "fast"\n'
+            'model_reasoning_effort = "high"\n'
+            'personality = "pragmatic"\n'
+            "approval_policy = { granular = { sandbox_approval = true, rules = false, mcp_elicitations = false, request_permissions = false } }\n"
+            "sandbox_workspace_write = { network_access = false }\n"
+        ),
+    )
+
+    before = read(catalog)
+    assert before["effective"]["network_access"] is False
+    assert before["effective"]["approval_policy"] == {
+        "granular": {
+            "sandbox_approval": True,
+            "rules": False,
+            "skill_approval": False,
+            "mcp_elicitations": False,
+            "request_permissions": False,
+        }
+    }
+
+    updated_project = save_project(catalog, before, catalog.workspace, catalog.workspace, network_access=True, web_search="cached")
+    assert updated_project.status_code == 200, updated_project.text
+    project_text = project.read_text(encoding="utf-8")
+    assert "# keep header comment" in project_text
+    parsed_project = tomllib.loads(project_text)
+    assert parsed_project["service_tier"] == "fast"
+    assert parsed_project["model_reasoning_effort"] == "high"
+    assert parsed_project["personality"] == "pragmatic"
+    assert parsed_project["approval_policy"]["granular"]["sandbox_approval"] is True
+    assert parsed_project["sandbox_workspace_write"] == {"network_access": True}
+    assert parsed_project["web_search"] == "cached"
+
+    updated_user = save(catalog, updated_project.json(), model_verbosity="high")
+    assert updated_user.status_code == 200, updated_user.text
+    saved_user = json.loads(catalog.user.read_text(encoding="utf-8"))
+    assert saved_user["service_tier"] == "flex"
+    assert saved_user["model_reasoning_effort"] == "medium"
+    assert saved_user["personality"] == "friendly"
+    assert saved_user["model_verbosity"] == "high"
+
+    catalog.requirements.write_text('allowed_approval_policies = ["on-request"]\n', encoding="utf-8")
+    denied_policy = save_project(catalog, updated_user.json(), catalog.workspace, catalog.workspace, approval_policy="never")
+    assert denied_policy.status_code == 409
+
+    allowed_policy = save_project(catalog, updated_user.json(), catalog.workspace, catalog.workspace, approval_policy="on-request")
+    assert allowed_policy.status_code == 200, allowed_policy.text
+    assert allowed_policy.json()["effective"]["approval_policy"] == "on-request"
+
+    user_scope = next(scope for scope in allowed_policy.json()["scopes"] if scope["id"] == "user")
+    for bad_updates in (
+        {"unknown_field": "x"},
+        {"network_access": "true"},
+        {"sandbox_mode": "invalid-mode"},
+        {"web_search": "bogus"},
+        {"model_verbosity": "ultra"},
+        {"model_reasoning_summary": "verbose"},
+    ):
+        with pytest.raises(ValueError):
+            asyncio.run(
+                service.update_agent_config_settings(
+                    bad_updates,
+                    str(catalog.workspace),
+                    scope_id="user",
+                    expected_version=user_scope["version"],
+                )
+            )
+
+    corrupted = project_file(catalog.workspace, 'sandbox_workspace_write = "not-a-table"\n')
+    before_corrupted = corrupted.read_bytes()
+    assert service._values({"sandbox_workspace_write": "network_access"}) == {}
+    assert service._values({"sandbox_workspace_write": None}) == {}
+    with pytest.raises(ValueError, match="sandbox_workspace_write must be a table/object"):
+        asyncio.run(
+            service.update_agent_config_settings(
+                {"network_access": True},
+                str(catalog.workspace),
+                scope_id=f"project:{catalog.workspace}",
+            )
+        )
+    assert corrupted.read_bytes() == before_corrupted
+

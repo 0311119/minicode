@@ -415,3 +415,37 @@ def test_editor_literals_survive_actual_save_read_and_local_runtime_reload(monke
         assert saved["headers"] == payload["headers"]
     assert len(list(tmp_path.glob("mcp.json.*.bak"))) == (1 if operation == "update" else 0)
     assert not (tmp_path / "mcp_tokens.json").exists()
+
+
+def test_restart_server_cleans_removed_and_disabled_configs(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+    from backend.mcp.manager import MCPServerConfig
+
+    manager = MCPServerManager(config_path=tmp_path / "mcp.json", workspace_root=tmp_path)
+    active_cfg = MCPServerConfig(name="docs", transport="stdio", command="python", enabled=True)
+    manager._servers["docs"] = MCPServerState(config=active_cfg)
+    manager.stop_server = AsyncMock(return_value=True)
+    manager.remove_server = AsyncMock()
+    manager.register_config = AsyncMock()
+    manager.start_server = AsyncMock()
+
+    manager.load_config = lambda: []  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="no longer configured"):
+        asyncio.run(manager.restart_server("docs"))
+    manager.remove_server.assert_awaited_once_with("docs")
+    manager.start_server.assert_not_awaited()
+
+    disabled_cfg = MCPServerConfig(
+        name="docs",
+        transport="stdio",
+        command="python",
+        enabled=False,
+        disabled_reason="blocked by policy",
+    )
+    manager.load_config = lambda: [disabled_cfg]  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="cannot restart: blocked by policy"):
+        asyncio.run(manager.restart_server("docs"))
+    manager.stop_server.assert_awaited_once_with("docs")
+    manager.register_config.assert_awaited_once_with(disabled_cfg)
+    manager.start_server.assert_not_awaited()
+

@@ -23,8 +23,8 @@ _DEFAULTS = {"approval_policy": "on-request", "sandbox_mode": "workspace-write",
 
 def _values(config: Mapping[str, Any]) -> dict[str, Any]:
     values = {key: deepcopy(config[key]) for key in AGENT_FIELDS if key != "network_access" and key in config}
-    network = config.get("sandbox_workspace_write", {})
-    if "network_access" in network:
+    network = config.get("sandbox_workspace_write")
+    if isinstance(network, Mapping) and "network_access" in network:
         values["network_access"] = network["network_access"]
     return values
 
@@ -60,11 +60,11 @@ def _origins(stack: ConfigLayerStack) -> dict[str, dict[str, Any]]:
     return result
 
 
-def _settings_payload(stack: ConfigLayerStack, workspace_root: str = "") -> dict[str, Any]:
+def _settings_payload(stack: ConfigLayerStack, workspace_root: str | None = None) -> dict[str, Any]:
     scopes = _scope_layers(stack)
     effective = {**_DEFAULTS, **_values(stack.effective_config())}
     requirements = {key: deepcopy(stack.requirements.value_for(key)) for key in (
-        "allowed_approval_policies", "allowed_sandbox_modes", "allowed_web_search_modes",
+        "allowed_approval_policies", "allowed_sandbox_modes", "allowed_web_search_modes", "allow_appshots",
     ) if stack.requirements.value_for(key) is not None}
     default = f"project:{Path(workspace_root).resolve()}" if workspace_root else "user"
     return {"path": scopes["user"].source.file, **effective, "effective": effective,
@@ -78,11 +78,11 @@ def _settings_payload(stack: ConfigLayerStack, workspace_root: str = "") -> dict
             "warnings": stack.to_payload()["startup_warnings"]}
 
 
-def agent_config_settings(workspace_root: str = "") -> dict[str, Any]:
+def agent_config_settings(workspace_root: str | None = None) -> dict[str, Any]:
     return _settings_payload(load_config_layer_stack(cwd=Path(workspace_root) if workspace_root else None), workspace_root)
 
 
-def agent_config_target(workspace_root: str = "", scope_id: str = "user") -> dict[str, str]:
+def agent_config_target(workspace_root: str | None = None, scope_id: str = "user") -> dict[str, str]:
     stack = load_config_layer_stack(cwd=Path(workspace_root) if workspace_root else None)
     layer = _scope_layers(stack).get(scope_id)
     if layer is None:
@@ -90,26 +90,50 @@ def agent_config_target(workspace_root: str = "", scope_id: str = "user") -> dic
     path = _scope_path(layer)
     if path is None:
         raise ValueError("This configuration source has no individual file to open.")
-    target = {"path": str(Path(path).resolve())}
-    if layer.source.kind == "project":
-        target["workspace_root"] = _scope_workspace(layer)
-    return target
+    return {"path": str(Path(path).resolve()), "workspace_root": _scope_workspace(layer) or ""}
+
+
+_FIELD_CHOICES = {
+    "sandbox_mode": frozenset({"read-only", "workspace-write", "danger-full-access"}),
+    "web_search": frozenset({"disabled", "cached", "indexed", "live"}),
+    "model_verbosity": frozenset({"low", "medium", "high"}),
+    "model_reasoning_summary": frozenset({"auto", "concise", "detailed", "none"}),
+}
 
 
 def _apply_updates(document: MutableMapping[str, Any], updates: dict[str, Any]) -> None:
     for key, value in updates.items():
         if key == "network_access":
+            table = document.get("sandbox_workspace_write")
             if value is None:
-                if "sandbox_workspace_write" in document:
-                    document["sandbox_workspace_write"].pop("network_access", None)
+                if isinstance(table, MutableMapping):
+                    table.pop("network_access", None)
             else:
-                if "sandbox_workspace_write" not in document:
+                if table is None:
                     document["sandbox_workspace_write"] = {}
-                document["sandbox_workspace_write"]["network_access"] = value
+                    table = document["sandbox_workspace_write"]
+                elif not isinstance(table, MutableMapping):
+                    raise ValueError("sandbox_workspace_write must be a table/object.")
+                table["network_access"] = value
         elif value is None:
             document.pop(key, None)
         else:
             document[key] = value
+
+
+def _validate_updates(updates: Mapping[str, Any]) -> None:
+    for key, value in updates.items():
+        if key not in AGENT_FIELDS:
+            raise ValueError(f"Unsupported agent configuration field: {key}")
+        if value is None:
+            continue
+        if key == "network_access":
+            if not isinstance(value, bool):
+                raise ValueError("network_access must be a boolean.")
+            continue
+        allowed_values = _FIELD_CHOICES.get(key)
+        if allowed_values is not None and (not isinstance(value, str) or value not in allowed_values):
+            raise ValueError(f"{key} has unsupported value {value!r}.")
 
 
 def _validate_requirements(stack: ConfigLayerStack, updates: dict[str, Any]) -> None:
@@ -155,7 +179,7 @@ def _write_layer(stack: ConfigLayerStack, layer: ConfigLayer, updates: dict[str,
             return document_layer(document.unwrap()).version
 
 
-async def update_agent_config_settings(updates: dict[str, Any], workspace_root: str = "", *,
+async def update_agent_config_settings(updates: dict[str, Any], workspace_root: str | None = None, *,
                                        scope_id: str = "user", expected_version: str | None = None) -> dict[str, Any]:
     stack = load_config_layer_stack(cwd=Path(workspace_root) if workspace_root else None)
     layer = _scope_layers(stack).get(scope_id)
@@ -165,6 +189,7 @@ async def update_agent_config_settings(updates: dict[str, Any], workspace_root: 
         raise ValueError("Administrator configuration is read-only.")
     if layer.is_disabled:
         raise ValueError(layer.disabled_reason)
+    _validate_updates(updates)
     origins = _origins(stack)
     for field in updates:
         origin = origins.get(field)

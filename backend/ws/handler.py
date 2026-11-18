@@ -253,6 +253,25 @@ WORKSPACE_SCOPED_EVENT_TYPES = {
 _build_effective_user_message = build_effective_user_message
 
 
+def _realtime_capabilities_payload(
+    session: Any,
+    *,
+    config_snapshot: AppConfig | None = None,
+    model_selection: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    config = config_snapshot if config_snapshot is not None else getattr(session, "config", None)
+    if config is None or not isinstance(model_selection, dict) or not model_selection.get("provider"):
+        return None
+    from backend.realtime.session import project_capabilities
+
+    return project_capabilities(
+        session,
+        str(getattr(session, "active_conversation_id", "") or ""),
+        config=config,
+        model_selection=model_selection,
+    )
+
+
 class WebSocketSession(
     SessionCommandHandlersMixin,
     SessionPermissionRuntimeMixin,
@@ -803,12 +822,14 @@ class WebSocketSession(
                 "status": "error",
                 "error": summary_error,
             }
+        realtime = _realtime_capabilities_payload(self, model_selection=model_selection)
         return {
             "version": getattr(registry, "version", 0),
             "summary": summary,
             "permission": permission,
             "mcp_registry_version": self._mcp_registry_version_snapshot,
             "provider_capabilities": self._provider_capabilities_payload(model_selection),
+            **({"realtime": realtime} if realtime is not None else {}),
             **({"status": "error", "error": summary_error} if summary_error else {}),
         }
 
@@ -911,6 +932,11 @@ class WebSocketSession(
             del snapshot["summary"]["skills"]
             snapshot["summary"].pop("skill_catalog", None)
             snapshot["provider_capabilities"] = self._provider_capabilities_payload(model_selection)
+            realtime = _realtime_capabilities_payload(
+                self, config_snapshot=config_snapshot, model_selection=model_selection,
+            )
+            if realtime is not None:
+                snapshot["realtime"] = realtime
             return snapshot
         extension_commands = self.command_registry.list_extension_slash_commands(
             scope_id=self.active_conversation_id
@@ -946,9 +972,11 @@ class WebSocketSession(
         snapshot["permission"] = self._runtime_permission_payload()
         snapshot["mcp_registry_version"] = self._mcp_registry_version_snapshot
         snapshot["provider_capabilities"] = self._provider_capabilities_payload(model_selection)
-        from backend.realtime.session import project_capabilities
-        snapshot["realtime"] = project_capabilities(self, str(self.active_conversation_id or ""),
-            config=config_snapshot, model_selection=model_selection)
+        realtime = _realtime_capabilities_payload(
+            self, config_snapshot=config_snapshot, model_selection=model_selection,
+        )
+        if realtime is not None:
+            snapshot["realtime"] = realtime
         return snapshot
 
     def runtime_capabilities_payload(

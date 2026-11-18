@@ -488,3 +488,40 @@ async def test_realtime_end_context_waits_for_terminal_speech_commit_and_never_i
         finally:
             persisted.set()
             await closing
+
+
+def test_session_summary_and_lightweight_capability_updates_include_realtime_projection(tmp_path):
+    from backend.permissions.context import PermissionContext
+    from backend.tools.registry import ToolRegistry
+    from backend.tools.toolsets import ToolsetPolicy
+    from backend.ws.handler import WebSocketSession
+
+    selection = {"provider": "custom", "base_url": "https://anthropic.example/v1", "wire_api": "anthropic", "models_source": "settings"}
+    owner = SimpleNamespace(
+        session_id="realtime-owner",
+        active_conversation_id="",
+        config=AppConfig(llm=LLMSettings(api_key="", provider="custom", base_url="https://anthropic.example/v1", wire_api="anthropic")),
+        tool_registry=ToolRegistry(),
+        _mcp_registry_version_snapshot=0,
+        permission_checker=None,
+        permission_context=PermissionContext(mode="confirm"),
+        session_lifecycle=SimpleNamespace(workspace_root_for_conversation=lambda: tmp_path),
+        refresh_tool_registry_if_mcp_changed=lambda **_kwargs: False,
+        runtime_toolset_policy=lambda *args, **kwargs: ToolsetPolicy(),
+        _llm_selection_payload=lambda **_kwargs: dict(selection),
+        _provider_capabilities_payload=lambda *_: {},
+        _runtime_permission_payload=lambda: {},
+        _model_runtime_for_conversation=lambda _cid: None,
+    )
+
+    initial_summary = WebSocketSession.runtime_capability_summary(owner)
+    assert initial_summary["realtime"]["enabled"] is True
+    assert initial_summary["realtime"]["configured"] is False
+    assert initial_summary["realtime"]["transports"] == []
+
+    selection.update(provider="openai", base_url="https://api.openai.com/v1", wire_api="responses", models_source="settings")
+    updated = WebSocketSession.runtime_capability_snapshot(owner, config_snapshot=owner.config, include_catalogs=False)
+    assert "skills" not in updated
+    assert updated["realtime"]["enabled"] is True
+    assert updated["realtime"]["configured"] is True
+    assert updated["realtime"]["transports"] == ["websocket"]

@@ -1,17 +1,51 @@
 """Storage review uses the existing conversation deletion lifecycle."""
+import os
+from pathlib import Path
+import stat
+
 from fastapi import APIRouter, HTTPException, Query, Response
 from starlette.concurrency import run_in_threadpool
 
 from backend.services.storage_settings_service import app_disk_usage, review_storage
+from backend.workspace import trust
 from . import _state
 
 router = APIRouter()
 
 
+def _is_symlink_or_reparse(path: Path) -> bool:
+    try:
+        metadata = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISLNK(metadata.st_mode) or (
+        os.name == "nt" and bool(metadata.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    )
+
+
+def _resolve_storage_workspace_root(workspace_root: str | None) -> Path | None:
+    raw = str(workspace_root or "").strip()
+    if not raw:
+        return None
+    raw_path = Path(raw).expanduser()
+    if _is_symlink_or_reparse(raw_path):
+        raise HTTPException(403, "Project folder is not trusted.")
+    candidate = raw_path.resolve()
+    if not candidate.is_dir():
+        raise HTTPException(404, "Workspace folder does not exist.")
+    if not trust.is_workspace_trusted(candidate):
+        raise HTTPException(403, "Project folder is not trusted.")
+    return candidate
+
+
 @router.get("/api/settings/storage")
-async def get_storage_usage(response: Response):
+async def get_storage_usage(
+    response: Response,
+    workspace_root: str | None = Query(default=None),
+):
     response.headers["Cache-Control"] = "no-store"
-    return await run_in_threadpool(app_disk_usage)
+    target_workspace = await run_in_threadpool(_resolve_storage_workspace_root, workspace_root)
+    return await run_in_threadpool(app_disk_usage, workspace_root=target_workspace)
 
 
 @router.get("/api/settings/storage/review")

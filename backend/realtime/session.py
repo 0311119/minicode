@@ -16,7 +16,8 @@ def project_capabilities(session, conversation_id: str, *, config=None, model_se
     """Describe the thread's endpoint configuration without resolving startup auth."""
     from backend.services.llm_config_service import llm_model_updated_payload
 
-    runtime = session._model_runtime_for_conversation(conversation_id)
+    resolver = getattr(session, "_model_runtime_for_conversation", None)
+    runtime = resolver(conversation_id) if callable(resolver) else None
     if model_selection is None:
         conversation = session.conversation_repo.get_conversation_summary(conversation_id) if conversation_id else None
         workspace = session.session_lifecycle.workspace_root_for_conversation(conversation)
@@ -31,12 +32,13 @@ def project_capabilities(session, conversation_id: str, *, config=None, model_se
             models_source="unavailable" if provider not in {"openai", "anthropic", "custom"} and not metadata else "")
     provider = model_selection["provider"]
     settings = config.config_layer_stack.effective_config() if config.config_layer_stack is not None else {}
-    aws = (runtime._provider_aws_config(provider) if runtime is not None
-        else settings.get("llm", {}).get(provider, {}).get("aws"))
-    llm = replace(config.llm, provider=provider, base_url=model_selection["base_url"],
-        wire_api=model_selection["wire_api"], aws=aws, api_key="", default_headers=())
+    aws_provider_getter = getattr(runtime, "_provider_aws_config", None) if runtime is not None else None
+    aws = (aws_provider_getter(provider) if callable(aws_provider_getter)
+        else (settings.get("llm") or {}).get(provider, {}).get("aws"))
+    llm = replace(config.llm, provider=provider, base_url=model_selection.get("base_url", ""),
+        wire_api=model_selection.get("wire_api", ""), aws=aws, api_key="", default_headers=())
     return _realtime_config(config, llm,
-        configured_provider=model_selection["models_source"] != "unavailable").capabilities()
+        configured_provider=model_selection.get("models_source", "") != "unavailable").capabilities()
 
 
 def capture_config(session, conversation_id: str) -> RealtimeConfig:
