@@ -108,3 +108,37 @@ def test_task_configuration_preserves_raw_rrule_execution_model_and_notification
     assert cleared.task["workspace_root"] == str(managed) and cleared.task["execution_workspace_root"] == ""
     assert cleared.task["notification_policy"] is cleared.task["model"] is cleared.task["provider"] is cleared.task["reasoning_effort"] is None
     assert TaskScheduler().list_tasks(workspace_root=str(managed))[0] == cleared.task
+
+
+def test_scheduler_service_wraps_limit_timezone_and_heartbeat_errors(tmp_path, monkeypatch) -> None:
+    import asyncio
+    from backend.services.scheduler_service import run_scheduled_task_now, toggle_scheduled_task
+
+    monkeypatch.setattr(scheduler_module, "SCHEDULE_FILE", tmp_path / "global.json")
+    root = tmp_path / "project"
+    root.mkdir()
+    scheduler = TaskScheduler()
+    for index in range(scheduler_module.MAX_SCHEDULED_JOBS):
+        scheduler.add_task(f"t-{index}", "prompt", "0 * * * *", workspace_root=str(root))
+
+    with pytest.raises(SchedulerServiceError, match="Too many scheduled jobs"):
+        add_scheduled_task(
+            scheduler,
+            {"name": "overflow", "prompt": "prompt", "schedule": "0 * * * *", "permission_mode": "auto"},
+            workspace_root=str(root),
+        )
+
+    broken = scheduler.add_task if False else next(iter(scheduler._tasks.values()))
+    broken.enabled = False
+    broken.timezone = "Invalid/Timezone"
+    with pytest.raises(SchedulerServiceError, match="unknown timezone"):
+        toggle_scheduled_task(scheduler, {"task_id": broken.id, "enabled": True}, workspace_root=str(root))
+
+    heartbeat = next(iter(scheduler._tasks.values()))
+    heartbeat.kind = "heartbeat"
+    heartbeat.conversation_id = "missing-thread"
+    heartbeat.timezone = "UTC"
+    scheduler.set_heartbeat_gate(lambda _task, *, manual=False: "thread_missing")
+    with pytest.raises(SchedulerServiceError, match="Heartbeat thread not found"):
+        asyncio.run(run_scheduled_task_now(scheduler, {"task_id": heartbeat.id}, workspace_root=str(root)))
+

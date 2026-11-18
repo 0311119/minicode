@@ -382,3 +382,21 @@ def test_zstd_fixture_compression_keeps_exact_bytes_index_reads_and_resume_write
     assert resumed.title == "Resumed after compression"
     assert resumed.transcript == original.transcript
     assert draft_file.read_text(encoding="utf8") == '{"draft":"ORIGINAL UNSENT DRAFT"}'
+
+
+def test_cold_history_compression_handles_missing_storage_root(tmp_path):
+    empty_root = tmp_path / "not-created-yet"
+    repository = SimpleNamespace(
+        storage_root=empty_root,
+        list_conversations=lambda: [],
+        cleanup_history_temporaries=lambda **_kwargs: pytest.fail("cleanup_history_temporaries must not run on missing storage_root"),
+    )
+    assert maintenance.cold_history_files(repository, [], protected_ids=set(), now=NOW) == []
+    manager = SimpleNamespace(resource_sessions=lambda: [], execution_contexts=SimpleNamespace(context_for=lambda _id: None))
+    result = asyncio.run(maintenance.maintain_local_chats(
+        manager, auto_archive_after_days=7, compress_local_history=True, repository=repository, now=NOW
+    ))
+    assert result["compressed_files"] == 0
+    assert result["removed_history_temporaries"] == 0
+    assert result["archived_conversation_ids"] == []
+

@@ -647,6 +647,24 @@ def get_plugin_snapshot(
     return get_plugin_settings(plugin_roots, config_stack=config_stack, policy=policy)
 
 
+def _refresh_stack_after_user_write(
+    config_stack: Any | None,
+    updated_settings: Mapping[str, Any],
+) -> Any | None:
+    if config_stack is None or not hasattr(config_stack, "layers"):
+        return None
+    layers = []
+    updated = False
+    for layer in config_stack.layers:
+        source = getattr(layer, "source", None)
+        if getattr(source, "kind", "") == "user" and not getattr(source, "profile", ""):
+            layers.append(replace(layer, config=dict(updated_settings), version=""))
+            updated = True
+        else:
+            layers.append(layer)
+    return replace(config_stack, layers=tuple(layers)) if updated else config_stack
+
+
 async def update_plugin_enabled(
     name: str,
     enabled: bool,
@@ -685,8 +703,9 @@ async def update_plugin_enabled(
     def apply_enablement(settings_data: dict[str, Any]) -> None:
         _persist_user_plugin_enablement(settings_data, plugin_id, enabled)
 
-    _update_settings_json(apply_enablement)
-    return get_plugin_settings(policy=policy)
+    updated_settings = _update_settings_json(apply_enablement)
+    refreshed_stack = _refresh_stack_after_user_write(config_stack, updated_settings)
+    return get_plugin_settings(config_stack=refreshed_stack, policy=policy)
 
 
 async def remove_plugin(
@@ -758,7 +777,7 @@ async def remove_plugin(
         def clear_enablement(settings_data: dict[str, Any]) -> None:
             _clear_user_plugin_enablement(settings_data, plugin_id)
 
-        _update_settings_json(clear_enablement)
+        updated_settings = _update_settings_json(clear_enablement)
     except Exception:
         if store_removal is not None:
             from backend.plugins.store import PluginStore
@@ -778,8 +797,9 @@ async def remove_plugin(
         from backend.plugins.store import PluginStore
 
         PluginStore.commit_remove(store_removal)
+    refreshed_stack = _refresh_stack_after_user_write(config_stack, updated_settings)
     return {
-        **get_plugin_settings(policy=policy),
+        **get_plugin_settings(config_stack=refreshed_stack, policy=policy),
         "removed": {
             "name": str(target.get("name") or clean_name),
             "id": plugin_id,

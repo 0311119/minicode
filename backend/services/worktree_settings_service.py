@@ -75,14 +75,15 @@ def _read_registry() -> list[dict]:
 
 def register_managed_worktree(path: Path, repo_root: Path, *, branch: str = "") -> None:
     path = path.resolve()
+    repo_root = repo_root.resolve()
     legacy_root = (repo_root / ".minicode" / "worktrees").resolve()
     current_root = managed_worktree_root()
     with file_mutation_locks([MANAGED_WORKTREES_FILE]):
         records = _read_registry()
         owner = next((record for record in records if canonical_file_path_key(record["path"]) == canonical_file_path_key(repo_root)), None)
         if owner is not None:
-            repo_root = Path(owner["repo_root"])
-        previous_parent = any(Path(record["path"]).parent == path.parent and Path(record["repo_root"]) == repo_root for record in records)
+            repo_root = Path(owner["repo_root"]).resolve()
+        previous_parent = any(Path(record["path"]).parent.resolve() == path.parent and Path(record["repo_root"]).resolve() == repo_root for record in records)
         if not previous_parent and not any(path != root and path.is_relative_to(root) for root in (current_root, legacy_root)):
             return
         prior = next((record for record in records if canonical_file_path_key(record["path"]) == canonical_file_path_key(path)), None)
@@ -170,7 +171,13 @@ def list_managed_worktrees(*, repository=None, ws_manager=None) -> list[dict]:
             known_paths.add(canonical_file_path_key(path))
     results = []
     for record in records:
-        path = Path(record["path"])
+        if record.get("removed_at"):
+            continue
+        try:
+            path = Path(record["path"]).resolve()
+            repo_root = Path(record["repo_root"]).resolve()
+        except OSError:
+            continue
         if not path.is_dir():
             continue
         matches = [conversation for conversation in conversations
@@ -180,7 +187,7 @@ def list_managed_worktrees(*, repository=None, ws_manager=None) -> list[dict]:
         reason = ""
         if any(conversation.pinned for conversation in matches):
             reason = "pinned"
-        elif not is_workspace_trusted(Path(record["repo_root"])):
+        elif not is_workspace_trusted(repo_root):
             reason = "repository_not_trusted"
         elif any(conversation.id in loaded or conversation_query_guards().active_claim(conversation.id) is not None
                  or conversation_query_guards().has_transition(conversation.id) for conversation in matches):

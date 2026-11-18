@@ -51,6 +51,8 @@ def archive_candidates(summaries, *, inactive_days: int, protected_ids: set[str]
 
 
 def cold_history_files(repository, summaries, *, protected_ids: set[str], now: datetime) -> list[Path]:
+    if not repository.storage_root.is_dir():
+        return []
     cutoff = now - timedelta(days=7)
     candidates = set()
     with os.scandir(repository.storage_root) as entries:
@@ -135,7 +137,7 @@ async def maintain_local_chats(manager, *, auto_archive_after_days: int, compres
         await _broadcast_conversation_lists(sessions[0])
     compressed_files = 0
     removed_history_temporaries = 0
-    if compress_local_history:
+    if compress_local_history and repository.storage_root.is_dir():
         removed_history_temporaries = await asyncio.to_thread(repository.cleanup_history_temporaries,
             older_than_ns=int((current_time - timedelta(hours=6)).timestamp() * 1_000_000_000))
         files = await asyncio.to_thread(cold_history_files, repository, summaries,

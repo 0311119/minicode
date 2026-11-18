@@ -273,3 +273,57 @@ def test_installed_bundled_icon_uses_matching_source_and_version_without_rewriti
             env.client.get("/api/plugins/asset", params={"plugin_path": plugin["path"], "variant": "logo", "workspace_root": ""})
         assert error.value.status_code == 503
     assert [path.read_bytes() for path in (installed_manifest, selector, env.settings)] == before
+
+
+def test_plugin_scope_rejects_symlink_and_preserves_project_override_and_reconcile_errors(catalog_home, monkeypatch):
+    env = catalog_home
+    client = env.client
+    project = env.root / "project"
+    (project / ".git").mkdir(parents=True)
+    source = write_marketplace(project)
+    # Install review@project-market and a local sibling plugin, while locking
+    # review@project-market in project .minicode/config.toml.
+    config_file = project / ".minicode/config.toml"
+    config_file.parent.mkdir()
+    config_file.write_text('[plugins."review@project-market"]\nenabled = false\n', encoding="utf8")
+
+    local_src = env.root / "local-sibling"
+    local_manifest = local_src / ".minicode-plugin/plugin.json"
+    local_manifest.parent.mkdir(parents=True)
+    local_manifest.write_text(json.dumps({"name": "sibling", "version": "1.0.0"}), encoding="utf8")
+
+    assert client.post("/api/plugins/install", json={"marketplace": "project-market", "plugin_name": "review",
+        "refresh_marketplace": False, "workspace_root": str(project)}).status_code == 200
+    assert client.post("/api/plugins/import", json={"source_path": str(local_src), "marketplace": "local"}).status_code == 200
+
+    # Toggling the sibling plugin with workspace_root preserves the project's
+    # enabled=false override and user_config_writable flags in the mutation payload.
+    toggled = client.put("/api/plugins/sibling%40local/state", json={"enabled": False, "workspace_root": str(project)})
+    assert toggled.status_code == 200, toggled.text
+    by_id = {entry["id"]: entry for entry in toggled.json()["plugins"]}
+    assert by_id["sibling@local"]["enabled"] is False
+    assert by_id["sibling@local"]["user_config_writable"] is True
+    assert by_id["review@project-market"]["enabled"] is False
+    assert by_id["review@project-market"]["user_config_writable"] is False
+
+    # Symlink workspace_root is rejected before reading config or skill assets.
+    link = env.root / "project-link"
+    try:
+        link.symlink_to(project, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks are unavailable: {exc}")
+    assert client.get("/api/plugins", params={"workspace_root": str(link)}).status_code == 403
+    assert client.get("/api/skills/asset", params={"skill_path": str(source / "skills/review/SKILL.md"),
+        "workspace_root": str(link)}).status_code == 403
+
+    # /api/plugins/reconcile respects workspace_root and maps policy errors to 503.
+    reconciled = client.get("/api/plugins/reconcile", params={"workspace_root": str(project)})
+    assert reconciled.status_code == 200, reconciled.text
+    assert reconciled.json()["marketplaces"]["ok"] is True
+    assert reconciled.json()["plugins"]["ok"] is True
+
+    invalid_policy = plugins.ManagedPluginPolicy({}, None, (), {}, policy_errors=("broken policy",))
+    monkeypatch.setattr("backend.plugins.policy._plugin_policy_from_stack", lambda *_args: invalid_policy)
+    denied = client.get("/api/plugins/reconcile", params={"workspace_root": str(project)})
+    assert denied.status_code == 503
+

@@ -141,3 +141,45 @@ def test_upstream_refresh_setting_reaches_creation_with_real_local_remote(tmp_pa
     update_worktree_preferences(WorktreePreferences(upstream_refresh_mode="best-effort"))
     assert manager.create_worktree(pool / "with-refresh", branch="codex/with-refresh", new_branch=True)
     assert git(repo, "rev-parse", f"refs/remotes/origin/{branch}") == git(contributor, "rev-parse", "HEAD")
+
+
+def test_list_managed_worktrees_skips_removed_records_and_resolves_alias_paths(tmp_path):
+    import json
+    from backend.services import worktree_settings_service as wt_service
+
+    repo = repository(tmp_path / "repo")
+    manager = WorktreeManager(repo)
+    pool = managed_worktree_root()
+    pool.mkdir(parents=True)
+    active_tree = pool / "pinned-via-alias"
+    removed_tree = pool / "marked-removed"
+    assert manager.create_worktree(active_tree, branch="codex/alias-keep", new_branch=True)
+    assert manager.create_worktree(removed_tree, branch="codex/marked-removed", new_branch=True)
+
+    # Mark one entry removed in the registry even if its directory still exists.
+    wt_service.unregister_managed_worktree(removed_tree)
+
+    # Introduce a symlink alias in the registry record path and verify conversation
+    # pinning protection still resolves and matches the canonical checkout path.
+    alias_parent = tmp_path / "pool-alias"
+    try:
+        alias_parent.symlink_to(pool, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks are unavailable: {exc}")
+
+    records = json.loads(wt_service.MANAGED_WORKTREES_FILE.read_text(encoding="utf-8"))
+    for record in records:
+        if Path(record["path"]).resolve() == active_tree.resolve():
+            record["path"] = str(alias_parent / "pinned-via-alias")
+    wt_service.MANAGED_WORKTREES_FILE.write_text(json.dumps(records), encoding="utf-8")
+
+    conversations = ConversationRepository(tmp_path / "conversations")
+    pinned = conversations.create_conversation(workspace_root=str(active_tree.resolve()), git_isolated=True)
+    conversations.set_conversation_pinned(pinned.id, True)
+
+    listed = list_managed_worktrees(repository=conversations)
+    assert [Path(item["path"]).resolve() for item in listed] == [active_tree.resolve()]
+    assert listed[0]["pinned"] is True
+    assert listed[0]["can_remove"] is False
+    assert listed[0]["protection_reason"] == "pinned"
+

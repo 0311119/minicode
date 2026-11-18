@@ -6,6 +6,8 @@ from backend.async_cleanup import to_thread_cancel_safe
 
 import asyncio
 import logging
+import os
+import stat
 from typing import Any
 from pathlib import Path
 
@@ -124,7 +126,14 @@ async def get_skill_asset_api(
     """Serve metadata icons only for exact Skills in the discovered catalog."""
     _ = asset_token
     manager = _state.bootstrap.skill_manager if _state.bootstrap is not None else None
-    root = Path(workspace_root).expanduser().resolve() if workspace_root.strip() else None
+    raw_workspace = workspace_root.strip()
+    if raw_workspace:
+        raw_path = Path(raw_workspace).expanduser()
+        if _is_symlink_or_reparse(raw_path):
+            raise HTTPException(status_code=403, detail="Workspace folder is not trusted.")
+        root = raw_path.resolve()
+    else:
+        root = None
     if root is not None:
         from backend.workspace.trust import is_workspace_trusted
 
@@ -215,17 +224,37 @@ async def get_extensions_marketplace_api(response: Response, refresh: bool = Fal
     )
 
 
+def _is_symlink_or_reparse(path: Path) -> bool:
+    try:
+        metadata = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISLNK(metadata.st_mode) or (
+        os.name == "nt" and bool(getattr(metadata, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    )
+
+
+def _annotate_user_config_writable(payload: dict[str, Any], stack: Any) -> dict[str, Any]:
+    from backend.config_layers import ConfigLayerSource
+
+    if not isinstance(payload, dict) or not hasattr(stack, "origins"):
+        return payload
+    origins = stack.origins()
+    user_precedence = ConfigLayerSource("user").precedence
+    for plugin in payload.get("plugins", []):
+        if not isinstance(plugin, dict) or "id" not in plugin:
+            continue
+        origin = origins.get(f"plugins.{plugin['id']}.enabled")
+        plugin["user_config_writable"] = origin is None or origin.source.precedence <= user_precedence
+    return payload
+
+
 @router.get("/api/plugins")
 def list_plugins_api(response: Response, workspace_root: str | None = None) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     stack, _ = _plugin_scope(workspace_root)
     payload = get_plugin_settings(config_stack=stack)
-    from backend.config_layers import ConfigLayerSource
-    origins = stack.origins()
-    for plugin in payload["plugins"]:
-        origin = origins.get(f"plugins.{plugin['id']}.enabled")
-        plugin["user_config_writable"] = origin is None or origin.source.precedence <= ConfigLayerSource("user").precedence
-    return payload
+    return _annotate_user_config_writable(payload, stack)
 
 
 def _plugin_scope(workspace_root: str | None):
@@ -233,8 +262,14 @@ def _plugin_scope(workspace_root: str | None):
         from backend.workspace.state import get_explicit_active_workspace_root
         root = get_explicit_active_workspace_root()
         return load_config_layer_stack(cwd=root), root
-    root = Path(workspace_root).expanduser().resolve() if workspace_root.strip() else None
-    if root is not None and not root.is_dir():
+    raw = workspace_root.strip()
+    if not raw:
+        return load_config_layer_stack(cwd=None), None
+    raw_path = Path(raw).expanduser()
+    if _is_symlink_or_reparse(raw_path):
+        raise HTTPException(status_code=403, detail="Workspace folder is not trusted.")
+    root = raw_path.resolve()
+    if not root.is_dir():
         raise HTTPException(status_code=409, detail="Workspace folder does not exist.")
     return load_config_layer_stack(cwd=root), root
 
@@ -257,18 +292,23 @@ def list_plugin_marketplaces_api(response: Response, workspace_root: str | None 
 
 
 @router.get("/api/plugins/reconcile")
-def reconcile_plugins_api(response: Response) -> dict[str, Any]:
+def reconcile_plugins_api(response: Response, workspace_root: str | None = None) -> dict[str, Any]:
     """Return one integrity report for marketplace/store/runtime state."""
     response.headers["Cache-Control"] = "no-store"
-    stack = load_config_layer_stack()
-    from backend.plugins.policy import _plugin_policy_from_stack
+    stack, root = _plugin_scope(workspace_root)
+    try:
+        from backend.plugins.policy import _plugin_policy_from_stack
 
-    policy = _plugin_policy_from_stack(stack)
-    manager = PluginManager(config_stack=stack)
-    return {
-        "marketplaces": MarketplaceRegistry().reconcile(policy=policy),
-        "plugins": manager.reconcile(),
-    }
+        policy = _plugin_policy_from_stack(stack)
+        manager = PluginManager(config_stack=stack, workspace_root=root)
+        return {
+            "marketplaces": MarketplaceRegistry(config_stack=stack, workspace_root=root, include_bundled=True).reconcile(policy=policy),
+            "plugins": manager.reconcile(),
+        }
+    except PluginSettingsError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except MaterializationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/api/plugins/marketplaces")
@@ -445,6 +485,8 @@ async def update_plugin_state_api(plugin_name: str, request: PluginStateUpdateRe
         runtime_refresh = await _refresh_plugin_runtime_state()
         if isinstance(result, dict):
             result["runtime_refresh"] = runtime_refresh
+    if isinstance(result, dict):
+        _annotate_user_config_writable(result, stack)
     _state.invalidate_status_cache()
     return result
 
@@ -495,6 +537,8 @@ async def remove_plugin_api(plugin_name: str, response: Response, workspace_root
     if _state.bootstrap is not None:
         runtime_refresh = await _refresh_plugin_runtime_state()
         result["runtime_refresh"] = runtime_refresh
+    if isinstance(result, dict):
+        _annotate_user_config_writable(result, stack)
     _state.invalidate_status_cache()
     return result
 

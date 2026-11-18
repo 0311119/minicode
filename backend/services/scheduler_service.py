@@ -110,10 +110,13 @@ def add_scheduled_task(scheduler: Any, data: dict[str, Any], *, workspace_root: 
     # when no folder is open and is rejected below.
     if workspace_root == "":
         raise SchedulerServiceError("Open a workspace before creating a scheduled task")
-    task = scheduler.add_task(
-        **configuration,
-        workspace_root=workspace_root or "",
-    )
+    try:
+        task = scheduler.add_task(
+            **configuration,
+            workspace_root=workspace_root or "",
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise SchedulerServiceError(str(exc)) from exc
     snapshot = list_scheduled_tasks(scheduler, workspace_root=workspace_root)
     return SchedulerTaskMutationResult(snapshot.tasks, snapshot.runs, task.to_dict())
 
@@ -152,7 +155,11 @@ def toggle_scheduled_task(scheduler: Any, data: dict[str, Any], *, workspace_roo
     enabled = data.get("enabled", True)
     if not isinstance(enabled, bool):
         raise SchedulerServiceError("Task enabled must be a boolean")
-    if not scheduler.toggle_task(task_id, enabled, workspace_root=workspace_root):
+    try:
+        toggled = scheduler.toggle_task(task_id, enabled, workspace_root=workspace_root)
+    except ValueError as exc:
+        raise SchedulerServiceError(str(exc)) from exc
+    if not toggled:
         raise SchedulerServiceError(f"Task '{task_id}' not found")
     snapshot = list_scheduled_tasks(scheduler, workspace_root=workspace_root)
     task = next(task for task in snapshot.tasks if task["id"] == task_id)
@@ -161,7 +168,10 @@ def toggle_scheduled_task(scheduler: Any, data: dict[str, Any], *, workspace_roo
 
 async def run_scheduled_task_now(scheduler: Any, data: dict[str, Any], *, workspace_root: str | None = None) -> SchedulerOperationResult:
     task_id = _task_id_from_payload(data)
-    run = scheduler.run_now(task_id, workspace_root=workspace_root)
+    try:
+        run = scheduler.run_now(task_id, workspace_root=workspace_root)
+    except ValueError as exc:
+        raise SchedulerServiceError(str(exc)) from exc
     if run is None:
         raise SchedulerServiceError(f"Task '{task_id}' not found")
     if scheduler._tasks[run.task_id].kind == "heartbeat":
@@ -171,7 +181,10 @@ async def run_scheduled_task_now(scheduler: Any, data: dict[str, Any], *, worksp
 
 async def retry_scheduled_task_run(scheduler: Any, data: dict[str, Any], *, workspace_root: str | None = None) -> SchedulerOperationResult:
     run_id = _required_field(data.get("run_id") or data.get("id"), "Run ID is required")
-    run = scheduler.retry_run(run_id, workspace_root=workspace_root)
+    try:
+        run = scheduler.retry_run(run_id, workspace_root=workspace_root)
+    except ValueError as exc:
+        raise SchedulerServiceError(str(exc)) from exc
     if run is None:
         raise SchedulerServiceError(f"Scheduled run '{run_id}' not found")
     if scheduler._tasks[run.task_id].kind == "heartbeat":
