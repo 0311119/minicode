@@ -1358,6 +1358,27 @@ body.layout-dragging .mc-sidebar-right {
   padding-block: 32px;
 }
 
+.mc-message-list-top-fade {
+  position: absolute;
+  top: 0;
+  inset-inline: 0;
+  z-index: var(--z-composer, 20);
+  height: 16px;
+  pointer-events: none;
+  background-image: linear-gradient(
+    to bottom,
+    var(--surface-base),
+    color-mix(in oklab, var(--surface-base) 82%, transparent) 10%,
+    color-mix(in oklab, var(--surface-base) 48%, transparent) 30%,
+    color-mix(in oklab, var(--surface-base) 12%, transparent) 60%,
+    transparent
+  );
+}
+
+.mc-desktop-shell[data-native-titlebar="true"] .mc-message-list-top-fade {
+  height: 40px;
+}
+
 .message-list-content {
   width: min(var(--input-max-width), 100%);
   max-width: 100%;

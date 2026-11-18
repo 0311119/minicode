@@ -756,4 +756,15 @@ describe("MessageList cell UI", () => {
 
     expect(scroll.scrollTop).toBe(250);
   });
+
+  it("renders the top scroll fade overlay only when conversation messages are visible", () => {
+    const { rerender } = render(<MessageList />);
+    const fade = screen.getByTestId("message-list-top-fade");
+    expect(fade.getAttribute("aria-hidden")).toBe("true");
+    expect(fade.hidden).toBe(false);
+
+    act(() => useAppStore.setState({ messages: [] }));
+    rerender(<MessageList />);
+    expect(screen.getByTestId("message-list-top-fade").hidden).toBe(true);
+  });
 });

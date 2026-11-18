@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type React from "react";
 import type { AgentLoopProcessCell } from "../projection/project-turn";
 import { AgentTimeline } from "./AgentTimeline";
+import { AgentTurn } from "./AgentTurn";
+import { projectChatTurnToAgentLoop } from "../projection/project-turn";
 import { StatusNoticeCell } from "../../chat/cells/StatusNoticeCell";
 import { ExecCell } from "../../chat/cells/ExecCell";
 import { GuardianReviewCell } from "../../chat/cells/GuardianReviewCell";
@@ -776,4 +778,39 @@ it("merges consecutive completed subagent collaboration rows into one inline sen
   fireEvent.keyDown(third, { key: " " });
   fireEvent.keyUp(third, { key: " " });
   expect(useAppStore.getState().focusedSubagentId).toBe("sub-3");
+});
+
+it("shows single-line Thinking below settled subagent completion while awaiting the model response", () => {
+  useAppStore.setState({
+    conversationId: "awaiting-thinking-owner",
+    subagents: [{ id: "sub-ref", role: "explore", teammateName: "Surface reference review", status: "done" }],
+  });
+  const baseTurn = projectChatTurnToAgentLoop({
+    id: "turn-awaiting-thinking",
+    userCell: null,
+    committedCells: [
+      { kind: "collaboration", id: "done-ref", action: "completed", status: "success", entries: [{ agentId: "sub-ref", agentLabel: "Surface reference review" }], collapsed: false, createdAt: 1 },
+    ],
+    activeCell: null,
+    finalAnswerCell: null,
+    status: "streaming",
+    startedAt: 1,
+  });
+  const { container, rerender } = render(<AgentTurn turn={baseTurn} renderCell={renderCell} />);
+  expect(container.querySelector('[data-testid="subagent-activity-inline-group"]')?.textContent).toBe("Surface reference review已完成");
+  const status = container.querySelector(".agent-loop-thinking-status");
+  expect(status?.textContent).toBe("正在思考");
+  expect(status?.getAttribute("data-processing")).toBe("true");
+
+  const withReply = projectChatTurnToAgentLoop({
+    id: "turn-awaiting-thinking",
+    userCell: null,
+    committedCells: baseTurn.processCells,
+    activeCell: { kind: "streaming_assistant_tail", id: "tail", partialMarkdown: "已开始输出回复", updatedAt: 2 },
+    finalAnswerCell: null,
+    status: "streaming",
+    startedAt: 1,
+  });
+  rerender(<AgentTurn turn={withReply} renderCell={renderCell} />);
+  expect(container.querySelector(".agent-loop-thinking-status")).toBeNull();
 });

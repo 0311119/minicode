@@ -494,6 +494,26 @@ const SubagentCompletionGroup = memo(function SubagentCompletionGroup({
   );
 });
 
+export const timelineOwnsLiveStatus = (cells: AgentLoopProcessCell[], isRunning: boolean): boolean => {
+  if (!isRunning || cells.length === 0) return false;
+  if (cells.some((cell) =>
+    unfinishedWork(cell)
+    || (cell.kind === "thinking" && Boolean(cell.isStreaming))
+    || (cell.kind === "context_compaction" && cell.status === "running")
+    || (cell.kind === "status_notice" && Boolean(cell.processing))
+  )) {
+    return true;
+  }
+  const lastCell = cells.at(-1);
+  if (lastCell?.kind === "thinking") return true;
+  const lastGroup = groupTimelineCells(cells).at(-1);
+  if (lastGroup?.kind !== "work") return false;
+  const activeGroup = lastGroup.cells.some((cell) =>
+    (cell.kind === "exec" || cell.kind === "activity" || cell.kind === "guardian_review") && cell.segmentClosed !== true,
+  );
+  return activeGroup && lastGroup.cells.some((cell) => cell.kind === "guardian_review" || workLabel(cell) !== undefined);
+};
+
 export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, showAllOpenWork = false, expandWorkGroups = false, showCompletedReasoning = false, isRunning = false, onHistoryStartReached }: { cells: AgentLoopProcessCell[]; renderCell: RenderAgentCell; showAllOpenWork?: boolean; expandWorkGroups?: boolean; showCompletedReasoning?: boolean; isRunning?: boolean; onHistoryStartReached?: () => void }) {
   const groups = useMemo(() => groupTimelineCells(cells), [cells]);
   const firstWorkGroup = groups.find((group) => group.kind === "work");

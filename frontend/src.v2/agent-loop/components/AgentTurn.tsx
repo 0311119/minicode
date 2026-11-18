@@ -3,8 +3,9 @@ import type React from "react";
 import type { HistoryCellState } from "../../chat/cells/cellTypes";
 import type { AgentLoopTurnProjection } from "../projection/project-turn";
 import { AgentProcessSummary } from "./AgentProcessSummary";
-import { AgentTimeline } from "./AgentTimeline";
+import { AgentTimeline, timelineOwnsLiveStatus } from "./AgentTimeline";
 import { FinalAnswer } from "./FinalAnswer";
+import { useI18n } from "../../i18n";
 import { useTranscriptSearch } from "../../chat/TranscriptSearchContext";
 import { ProcessDetailReadingContext, useProcessDetailReading, useTranscriptReadingPreference } from "../../chat/transcriptReadingState";
 
@@ -40,6 +41,7 @@ export const AgentTurn = memo(function AgentTurn({
   // Live and incomplete work starts open. Only a complete final answer folds
   // it automatically. The parent's toggle and explicit raw exec/MCP reading
   // retain the parent; ordinary child groups keep independent preferences.
+  const { t } = useI18n();
   const initialProcessExpanded = !turn.hasCompleteFinalAnswer
     ? true
     : defaultProcessExpanded ?? turn.initialProcessExpanded;
@@ -90,7 +92,17 @@ export const AgentTurn = memo(function AgentTurn({
   const visibleTimelineCells = useMemo(() => processExpanded
     ? timelineCells
     : [], [processExpanded, timelineCells]);
-  const hasTimelineItems = turn.processCells.length > 0 || hasMoreHistory;
+  const lastWorkItem = turn.workItems?.at(-1);
+  const trailingProcessCells = turn.workItems
+    ? (lastWorkItem?.kind === "process" ? lastWorkItem.cells : [])
+    : visibleTimelineCells;
+  const showAwaitingThinking = turn.status === "running"
+    && processExpanded
+    && !turn.answerCell
+    && !turn.activeAnswerCell
+    && trailingProcessCells.length > 0
+    && !timelineOwnsLiveStatus(trailingProcessCells, true);
+  const hasTimelineItems = timelineCells.length > 0 || hasMoreHistory;
   const failureIsTimelineEvidence = useMemo(() => turn.processCells.some((cell) => cell.kind === "error"), [turn.processCells]);
   const showProcessStack =
     turn.hasProcessContent &&
@@ -165,6 +177,15 @@ export const AgentTurn = memo(function AgentTurn({
               showAllOpenWork={turn.status !== "running" && !turn.hasCompleteFinalAnswer}
               onHistoryStartReached={onLoadHistory}
             />
+          )}
+          {showAwaitingThinking && (
+            <div
+              className="agent-loop-thinking-status"
+              role="status"
+              data-processing="true"
+            >
+              {t("正在思考")}
+            </div>
           )}
 
         </section>

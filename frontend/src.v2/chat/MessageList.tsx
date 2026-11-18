@@ -1,7 +1,7 @@
 import { useI18n } from "../i18n";
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown } from "lucide-react";
+import { ArrowDown } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { HomeTaskMark } from "./HomeTaskMark";
 import {
@@ -23,6 +23,8 @@ import { useShallow } from "zustand/react/shallow";
 import { visibleRetainedComposerInputs } from "../composer/retainedComposerInputs";
 import { conversationWorkspacePath } from "../stores/shared-helpers";
 import type { ChatMessage } from "../stores/types";
+import { ThreadNavigation } from "./ThreadNavigation";
+import { findNavigationMessage, threadNavigationItems, type ThreadNavigationItem } from "./thread-navigation";
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const ChatTurn = lazy(() => import("./components/ChatTurn").then(module => ({ default: module.ChatTurn })));
@@ -103,6 +105,8 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   const lastRenderedMessageIdRef = useRef<string | null>(messages.at(-1)?.id ?? null);
   const lastRenderedMessageCountRef = useRef(messages.length);
   const userScrollIntentRef = useRef(0);
+  const navigationHoldRef = useRef(false);
+  const [navigationReveal, setNavigationReveal] = useState<{ id: string; signal: AbortSignal; resolve: () => void } | null>(null);
   const followPausedRef = useRef(false);
   followPausedRef.current = Boolean(previewConversationId) || searchActive || Boolean(sourceMessage);
   const [showAllHistory, setShowAllHistory] = useState(readingState?.viewport?.showAllHistory ?? false);
@@ -150,6 +154,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   const shouldVirtualize = !searchActive && !sourceMessage && turns.length > MAX_TURNS_WITHOUT_VIRTUALIZATION + 1;
   const historicalTurns = shouldVirtualize ? turns.slice(0, -MAX_TURNS_WITHOUT_VIRTUALIZATION) : [];
   const recentTurns = shouldVirtualize ? turns.slice(-MAX_TURNS_WITHOUT_VIRTUALIZATION) : turns;
+  const navigationItems = useMemo(() => shouldShowMessages ? threadNavigationItems(timelineMessages, workingDirectory) : [], [timelineMessages, workingDirectory, shouldShowMessages]);
   useEffect(() => {
     setSourceMessage(null);
     setRevealStatus("");
@@ -233,6 +238,35 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   });
   const renderedMeasurementsRef = useRef(turnVirtualizer.measurementsCache);
   useLayoutEffect(() => { renderedMeasurementsRef.current = turnVirtualizer.measurementsCache; });
+  const revealNavigationItem = useCallback((item: ThreadNavigationItem, signal: AbortSignal) => new Promise<void>(resolve => {
+    const request = { id: item.id, signal, resolve: () => {
+      signal.removeEventListener("abort", request.resolve);
+      resolve();
+      setNavigationReveal(current => current === request ? null : current);
+    } };
+    signal.addEventListener("abort", request.resolve, { once: true });
+    setNavigationReveal(request);
+  }), []);
+  useLayoutEffect(() => {
+    if (!navigationReveal) return;
+    const scroll = ref.current;
+    if (!scroll) return;
+    const finish = navigationReveal.resolve;
+    if (navigationReveal.signal.aborted || findNavigationMessage(scroll, navigationReveal.id)) { finish(); return; }
+    const containsMessage = (turn: ChatTurnState) => turn.userCell?.id === navigationReveal.id
+      || turn.workItems?.some(item => item.kind === "user" && item.cell.id === navigationReveal.id);
+    if (hiddenTurnCount > 0 && !turns.some(containsMessage)) { setShowAllHistory(true); return; }
+    const index = historicalTurns.findIndex(containsMessage);
+    if (index >= 0) turnVirtualizer.scrollToIndex(index, { align: "start", behavior: "auto" });
+    const mounted = () => { if (findNavigationMessage(scroll, navigationReveal.id)) finish(); };
+    const observer = new MutationObserver(mounted);
+    observer.observe(scroll, { childList: true, subtree: true });
+    const frame = requestAnimationFrame(mounted);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [navigationReveal, hiddenTurnCount, turns, historicalTurns, turnVirtualizer]);
   // Measurements are keyed by turn id and stay valid across conversation
   // switches; discarding them here left the saved scroll offset mapping onto
   // estimated sizes when the user returned to a long conversation.
@@ -325,6 +359,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     scheduleBottomScroll(behavior, false);
   }, [scheduleBottomScroll]);
   const startLatestTurn = useCallback(() => {
+    navigationHoldRef.current = false;
     scheduleBottomScroll("auto", true, true);
   }, [scheduleBottomScroll]);
   const replyViewportHeight = useReplyViewport(ref);
@@ -334,6 +369,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     const viewport = readingState?.viewport;
     setShowAllHistory(viewport?.showAllHistory ?? false);
     isNearBottom.current = viewport?.isFollowing ?? true;
+    navigationHoldRef.current = false;
     setIsFollowing(isNearBottom.current);
     setShowScrollBtn(!isNearBottom.current);
     const state = useAppStore.getState();
@@ -400,6 +436,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   }, [conversationId, showAllHistory, timelineMessages, setScrollTop]);
 
   const scrollToBottom = useCallback(() => {
+    navigationHoldRef.current = false;
     setSourceMessage(null);
     scheduleBottomScroll(reducedMotion ? "auto" : "smooth", true);
   }, [scheduleBottomScroll, reducedMotion]);
@@ -424,6 +461,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         return;
       }
       showScrollbarBriefly();
+      if (navigationHoldRef.current) { setShowScrollBtn(gap > 200); return; }
       if (el.scrollTop <= 160) revealEarlierHistory();
       // Any user-driven upward scroll (wheel OR drag) disengages auto-follow —
       // the old 80px band yanked users back who scrolled up < 80px to read.
@@ -440,6 +478,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
       setShowScrollBtn(gap > 200);
     };
     const onWheel = (event: WheelEvent) => {
+      navigationHoldRef.current = false;
       showScrollbarBriefly();
       if (event.deltaY < 0) {
         userScrollIntentRef.current = Date.now();
@@ -450,9 +489,14 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     };
     el.addEventListener("scroll", onScroll);
     el.addEventListener("wheel", onWheel, { passive: true });
+    const resumeNavigationReading = () => { navigationHoldRef.current = false; };
+    el.addEventListener("pointerdown", resumeNavigationReading);
+    el.addEventListener("keydown", resumeNavigationReading);
     return () => {
       el.removeEventListener("scroll", onScroll);
       el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("pointerdown", resumeNavigationReading);
+      el.removeEventListener("keydown", resumeNavigationReading);
       if (scrollbarFadeTimerRef.current !== null) window.clearTimeout(scrollbarFadeTimerRef.current);
     };
   }, [revealEarlierHistory]);
@@ -514,6 +558,12 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
       className="relative flex-1 min-h-0 h-full flex flex-col"
       style={{ position: "relative", flex: 1, minHeight: 0, height: "100%", display: "flex", flexDirection: "column" }}
     >
+      <div
+        aria-hidden="true"
+        hidden={!shouldShowMessages || timelineMessages.length === 0}
+        className="mc-message-list-top-fade"
+        data-testid="message-list-top-fade"
+      />
       {revealStatus && <div role="status" className="chat-reveal-status">{revealStatus}</div>}
       <div
         ref={ref}
@@ -540,6 +590,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         <div
           ref={contentRef}
           className="message-list-content flex flex-col"
+          data-thread-user-message-navigation-content
           data-layout-mode="code"
           style={{
             gap: "var(--space-turn-gap)",
@@ -579,7 +630,9 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
                       }}
                     >
                       <SafeBoundary fallback={<TurnRenderFallback />}>
-                        <Suspense fallback={null}><ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} /></Suspense>
+                        <Suspense fallback={null}>
+                        <ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} />
+                        </Suspense>
                       </SafeBoundary>
                     </div>
                   );
@@ -601,7 +654,9 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
                   }}
                 >
                 <SafeBoundary fallback={<TurnRenderFallback />}>
-                  <Suspense fallback={null}><ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} /></Suspense>
+                  <Suspense fallback={null}>
+                  <ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} />
+                  </Suspense>
                 </SafeBoundary>
                 </div>
               );
@@ -610,6 +665,14 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
           )}
         </div>
       </div>
+      {!previewConversationId && !searchActive && <ThreadNavigation key={conversationId ?? ""} getScrollElement={getScrollElement} items={navigationItems}
+        reducedMotion={reducedMotion} onRevealItem={revealNavigationItem} onBeforeScroll={() => {
+          navigationHoldRef.current = true;
+          isNearBottom.current = false;
+          setIsFollowing(false);
+          setShowScrollBtn(true);
+          if (scrollRafRef.current !== null) { cancelAnimationFrame(scrollRafRef.current); scrollRafRef.current = null; }
+        }} />}
       {showScrollBtn && (
         <button
           type="button"
@@ -617,7 +680,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
           aria-label={tr("回到底部")}
           title={isStreaming && !isFollowing ? tr("回到底部 · 正在回复") : tr("回到底部")}
           data-testid="scroll-to-bottom-button"
-          className="absolute bottom-3 z-[20] inline-flex items-center justify-center cursor-pointer"
+          className="chat-scroll-to-bottom absolute bottom-3 z-[20] inline-flex items-center justify-center cursor-pointer"
           style={{
             left: "50%",
             transform: "translateX(-50%)",
