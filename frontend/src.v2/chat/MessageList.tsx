@@ -23,11 +23,11 @@ import { useShallow } from "zustand/react/shallow";
 import { visibleRetainedComposerInputs } from "../composer/retainedComposerInputs";
 import { conversationWorkspacePath } from "../stores/shared-helpers";
 import type { ChatMessage } from "../stores/types";
-import { ThreadNavigation } from "./ThreadNavigation";
 import { findNavigationMessage, threadNavigationItems, type ThreadNavigationItem } from "./thread-navigation";
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const ChatTurn = lazy(() => import("./components/ChatTurn").then(module => ({ default: module.ChatTurn })));
+const ThreadNavigation = lazy(() => import("./ThreadNavigation").then(module => ({ default: module.ThreadNavigation })));
 
 // A turn that throws while rendering must not take the rest of the transcript
 // down with it: the row keeps its place and offers the same recovery as the pane.
@@ -665,14 +665,18 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
           )}
         </div>
       </div>
-      {!previewConversationId && !searchActive && <ThreadNavigation key={conversationId ?? ""} getScrollElement={getScrollElement} items={navigationItems}
-        reducedMotion={reducedMotion} onRevealItem={revealNavigationItem} onBeforeScroll={() => {
-          navigationHoldRef.current = true;
-          isNearBottom.current = false;
-          setIsFollowing(false);
-          setShowScrollBtn(true);
-          if (scrollRafRef.current !== null) { cancelAnimationFrame(scrollRafRef.current); scrollRafRef.current = null; }
-        }} />}
+      {!previewConversationId && !searchActive && navigationItems.length > 0 && (
+        <Suspense fallback={null}>
+          <ThreadNavigation key={conversationId ?? ""} getScrollElement={getScrollElement} items={navigationItems}
+            reducedMotion={reducedMotion} onRevealItem={revealNavigationItem} onBeforeScroll={() => {
+              navigationHoldRef.current = true;
+              isNearBottom.current = false;
+              setIsFollowing(false);
+              setShowScrollBtn(true);
+              if (scrollRafRef.current !== null) { cancelAnimationFrame(scrollRafRef.current); scrollRafRef.current = null; }
+            }} />
+        </Suspense>
+      )}
       {showScrollBtn && (
         <button
           type="button"
