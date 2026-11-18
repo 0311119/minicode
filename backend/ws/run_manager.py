@@ -15,7 +15,7 @@ from backend.agent.parent_notification_outbox import (
 )
 from backend.agent.message import UserCommand
 from backend.atomic_io import await_task_despite_cancellation
-from backend.ws.utils import USER_INPUT_METADATA_KEYS
+from backend.ws.utils import USER_INPUT_METADATA_KEYS, project_public_user_input
 from backend.agent.run_context import RunContext
 from backend.agent.runtime import (
     AgentRuntime,
@@ -55,6 +55,7 @@ class SessionRunManager:
         self._session = session
         wait_state = TurnWaitState.for_session(session)
         self._run_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._durable_queue_closed = False
         self._run_contexts: dict[str, RunContext] = {}
         self._lifecycle_cleanup_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._background_model_tasks: dict[str, set[asyncio.Task[Any]]] = {}
@@ -165,6 +166,7 @@ class SessionRunManager:
         return self._durable_client_commands
 
     def close_durable_queue(self) -> None:
+        self._durable_queue_closed = True
         for queue in (self._durable_queue, self._durable_client_commands):
             if queue is not None:
                 queue.close()
@@ -484,9 +486,10 @@ class SessionRunManager:
                     "conversation_id": cid,
                     "message_id": str(data.get("assistant_message_id") or ""),
                     "user_message_id": str(data.get("user_message_id") or ""),
-                    "content": command.public_content if isinstance(command, ScheduledInputCommand) else str(data.get("content") or ""),
-                    "attachments": [dict(item) for item in data.get("attachments", [])],
-                    **{key: data[key] for key in USER_INPUT_METADATA_KEYS if key in data},
+                    **project_public_user_input({**data,
+                        "content": command.public_content if isinstance(command, ScheduledInputCommand) else str(data.get("content") or ""),
+                        "attachments": [dict(item) for item in data.get("attachments", [])],
+                    }),
                     "position": position,
                     "paused": cid in paused and data.get("_queue_explicit_send") != paused[cid],
                 })
@@ -514,7 +517,8 @@ class SessionRunManager:
         if index < 0:
             return None
         data = dict(queue[index].data)
-        for key in (*USER_INPUT_METADATA_KEYS, "attachments", "skills", "plugins"):
+        for key in (*USER_INPUT_METADATA_KEYS, "attachments", "skills", "plugins", "passive_context",
+                    "untrusted_app_message", "mcp_app_model_context_attachments", "_app_turn_input"):
             data.pop(key, None)
         data.update(payload)
         data["_submitted_content"] = payload["content"]
@@ -694,10 +698,10 @@ class SessionRunManager:
                     "message_id": item.message_id,
                     "user_message_id": item.user_message_id,
                     "target_message_id": item.target_message_id,
-                    "content": item.original_command.public_content if isinstance(item.original_command, ScheduledInputCommand) else item.content,
-                    "attachments": [dict(attachment) for attachment in item.attachments],
-                    **{key: item.original_command.data[key] for key in USER_INPUT_METADATA_KEYS
-                       if key in item.original_command.data},
+                    **project_public_user_input({**item.original_command.data,
+                        "content": item.original_command.public_content if isinstance(item.original_command, ScheduledInputCommand) else item.content,
+                        "attachments": [dict(attachment) for attachment in item.attachments],
+                    }),
                     "position": position,
                     "queued_at_ms": item.queued_at_ms,
                 })
@@ -724,7 +728,7 @@ class SessionRunManager:
             for command in unconsumed
             if not any(command is pending for pending in durable_pending)
         )
-        if restored:
+        if restored and not getattr(self, "_durable_queue_closed", False):
             existing = self.queued_user_messages(conversation_id)
             turn_inputs = dict(self._durable_turn_inputs)
             turn_inputs.pop(conversation_id, None)
@@ -1441,6 +1445,24 @@ class SessionRunManager:
         seen_task_ids: set[str] = set()
         tasks_to_wait: set[asyncio.Task[Any]] = set()
         persistence_tasks: set[asyncio.Task[None]] = set()
+        pre_flush_errors: list[Exception] = []
+        if reason in {
+            "session_shutdown",
+            "execution_shutdown",
+            "execution_host_idle",
+            "disconnect_timeout",
+            "application_shutdown",
+        }:
+            drain_persistence = getattr(
+                getattr(self._session, "event_outbox", None),
+                "drain_persistence",
+                None,
+            )
+            if callable(drain_persistence):
+                try:
+                    await await_task_despite_cancellation(asyncio.ensure_future(drain_persistence()))
+                except Exception as exc:
+                    pre_flush_errors.append(exc)
 
         # Capture and signal the concrete runs before awaiting cleanup. A
         # completed run may be replaced while its children are still draining.
@@ -1515,7 +1537,10 @@ class SessionRunManager:
                 label="agent run cancellation",
             )
         self._session.session_lifecycle.schedule_task_runtime_update()
-        errors = [result for result in (*persistence_results, *tree_results) if isinstance(result, Exception)]
+        errors = [
+            *pre_flush_errors,
+            *(result for result in (*persistence_results, *tree_results) if isinstance(result, Exception)),
+        ]
         if errors:
             raise ExceptionGroup("Stop encountered errors while settling execution", errors)
         return cancelled_any

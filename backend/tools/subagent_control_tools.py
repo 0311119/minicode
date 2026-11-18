@@ -116,9 +116,12 @@ class TaskStopTool(BaseTool):
             return ToolResult(content="Subagent is not owned by the current task.", is_error=True, status="forbidden", result_kind="subagent")
         outcome = control.interrupt(target, reason=str(args.get("reason") or "interrupted").strip() or "interrupted")
         status = outcome.interrupt_status
+        recipient_metadata = {"recipient_id": outcome.target.subagent_id}
         emit_event = context.emit_event if context else None
 
         if status == "cancelled":
+            record_data = getattr(outcome.target, "record", None) or {}
+            mailbox_epoch = record_data.get("mailbox_epoch") if isinstance(record_data, dict) else None
             if emit_event is not None:
                 await emit_event(
                     "subagent.progress",
@@ -128,6 +131,8 @@ class TaskStopTool(BaseTool):
                         activity_kind="lifecycle",
                         activity_summary="正在停止子任务",
                         user_visible=True,
+                        agent_path=str(getattr(outcome.target, "agent_path", "") or ""),
+                        mailbox_epoch=mailbox_epoch if isinstance(mailbox_epoch, int) else None,
                     ).data,
                 )
             return ToolResult(
@@ -135,6 +140,7 @@ class TaskStopTool(BaseTool):
                 display_summary=f"Cancelling {outcome.target.subagent_id}",
                 result_kind="subagent",
                 status="cancelled",
+                runtime_metadata=recipient_metadata,
             )
 
         if status == "done":
@@ -144,15 +150,17 @@ class TaskStopTool(BaseTool):
                 display_summary=f"{outcome.target.subagent_id}: {previous_status}",
                 result_kind="subagent",
                 status=previous_status,
+                runtime_metadata=recipient_metadata,
             )
 
-        record = runtime.get_subagent(outcome.target.subagent_id)
+        record = runtime.get_subagent(outcome.target.subagent_id) or runtime.load_persisted_subagent(outcome.target.subagent_id)
         if record is not None and record.status != "running":
             return ToolResult(
                 content=f"Subagent {outcome.target.subagent_id} is already {record.status}.",
                 display_summary=f"{outcome.target.subagent_id} {record.status}",
                 result_kind="subagent",
                 status=record.status,
+                runtime_metadata=recipient_metadata,
             )
 
         return ToolResult(
@@ -161,6 +169,7 @@ class TaskStopTool(BaseTool):
             status="not_found",
             display_summary=f"{outcome.target.subagent_id} not found",
             result_kind="subagent",
+            runtime_metadata=recipient_metadata,
         )
 
 
@@ -331,6 +340,7 @@ class TaskStatusTool(BaseTool):
                     display_summary=display_summary,
                     result_kind="subagent",
                     status=overall_status,
+                    runtime_metadata={"recipient_ids": subagent_ids},
                 )
 
         subagent_id = str(args.get("subagent_id") or "").strip()
@@ -374,19 +384,33 @@ class TaskStatusTool(BaseTool):
                 status="not_found",
                 display_summary=f"{subagent_id} not found",
                 result_kind="subagent",
+                runtime_metadata={"recipient_id": subagent_id},
             )
 
-        status = str(snapshot.get("status") or "running")
-        task_label = str(snapshot.get("objective") or snapshot.get("prompt_summary") or "Delegated task").strip()
+        status = str(snapshot.get("status") or "unknown")
+        task_label = str(
+            snapshot.get("display_name")
+            or snapshot.get("objective")
+            or snapshot.get("prompt_summary")
+            or "Delegated task"
+        ).strip()
         background_task = str(snapshot.get("background_task") or "")
         result_available = bool(snapshot.get("result_available"))
         lines = [
             f"Subagent {subagent_id} status: {status}.",
         ]
+        if snapshot.get("agent_path"):
+            lines.append(f"Agent path: {snapshot['agent_path']}.")
+        if snapshot.get("model"):
+            effort = str(snapshot.get("reasoning_effort") or "").strip()
+            lines.append(f"Model: {snapshot['model']}" + (f" ({effort})" if effort else "") + ".")
         if background_task:
             lines.append(f"Background task: {background_task}.")
         if snapshot.get("cancel_requested"):
             lines.append("Cancellation has been requested.")
+        if snapshot.get("cleanup_pending"):
+            cleanup_reason = str(snapshot.get("cleanup_reason") or "").strip()
+            lines.append("Cleanup is still pending" + (f" ({cleanup_reason})." if cleanup_reason else "."))
         if snapshot.get("prompt_summary"):
             lines.append(f"Task: {snapshot.get('prompt_summary')}")
 
@@ -396,7 +420,7 @@ class TaskStatusTool(BaseTool):
             presentation.append("Cancellation has been requested.")
         if include_result and isinstance(result, dict):
             content = str(result.get("content") or "").strip()
-            error = str(result.get("error") or "").strip()
+            error = str(result.get("error") or snapshot.get("error") or "").strip()
             if error:
                 lines.append(f"Error: {error}")
                 presentation.append(f"Error: {error}")
@@ -431,6 +455,10 @@ class TaskStatusTool(BaseTool):
             lines.append("Result is available. Call task_status with include_result=true to collect it.")
             presentation.append("Result is available, but has not been collected.")
         else:
+            snapshot_error = str(snapshot.get("error") or "").strip()
+            if snapshot_error:
+                lines.append(f"Error: {snapshot_error}")
+                presentation.append(f"Error: {snapshot_error}")
             if status in {"pending", "running"}:
                 lines.append("Result is not available yet.")
                 presentation.append("Result is not available yet.")
@@ -444,6 +472,7 @@ class TaskStatusTool(BaseTool):
             display_summary=f"{task_label}: {status}",
             result_kind="subagent",
             status=status,
+            runtime_metadata={"recipient_id": subagent_id},
         )
 
     def _list_subagents(
@@ -494,8 +523,9 @@ class TaskStatusTool(BaseTool):
             status = str(item.get("status") or "running")
             task = str(item.get("prompt_summary") or item.get("objective") or "").strip()
             result_note = " result available" if item.get("result_available") else ""
+            cleanup_note = " cleanup pending" if item.get("cleanup_pending") else ""
             lines.append(
-                f"- {subagent} [{status}]{result_note}"
+                f"- {subagent} [{status}]{result_note}{cleanup_note}"
                 + (f": {task}" if task else "")
             )
         overall = _aggregate_subagent_status({
@@ -506,6 +536,7 @@ class TaskStatusTool(BaseTool):
             content_preview="\n".join(
                 f"- {item.get('prompt_summary') or item.get('objective') or 'Delegated task'} [{item.get('status') or 'running'}]"
                 + (" · result available" if item.get("result_available") else "")
+                + (" · cleanup pending" if item.get("cleanup_pending") else "")
                 for item in items
             ),
             display_summary=f"{len(items)} background subagent(s)",

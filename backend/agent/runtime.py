@@ -910,6 +910,13 @@ class AgentRuntime:
         self._runs[run_id] = candidate
         self._registry.seal(run_id, kind="run")
         self.write_metric("run_completed", candidate.to_dict())
+        if candidate.status != "completed":
+            cancel_reason = str(candidate.terminal_reason or "").strip() or (
+                "parent_cancelled"
+                if candidate.status in {"cancelled", "interrupted"}
+                else f"parent_{candidate.status}"
+            )
+            self.cancel_child_subagent_tasks(run_id, reason=cancel_reason, force=False)
         return candidate
 
     def start_subagent(
@@ -1337,8 +1344,9 @@ class AgentRuntime:
             return False
         task = self._subagent_tasks.get(subagent_id)
         registration = self._registry.get(subagent_id, kind="subagent")
-        if task is not None and task is not asyncio.current_task() and not task.done() and not (registration is not None and registration.sealed):
-            self.cancel_subagent_task(subagent_id, reason=reason)
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            if not (registration is not None and registration.sealed):
+                self.cancel_subagent_task(subagent_id, reason=reason)
             pending = await self._drain_subagent_owners([(subagent_id, task)])
             if pending:
                 self._mark_subagent_cleanup(subagent_id, reason=reason)
@@ -1435,7 +1443,7 @@ class AgentRuntime:
                 if record is None or record.status in {"pending", "running"}:
                     return
                 parent = self.get_agent_owner_run(record.parent_run_id)
-                if record.cancel_with_parent and parent is not None and parent.status in {"cancelled", "interrupted"}:
+                if record.cancel_with_parent and parent is not None and parent.status in {"cancelled", "interrupted", "failed", "partial"}:
                     return
                 conversation_id = self._conversation_id_for_agent(subagent_id)
                 triggers = self.claim_swarm_messages(
@@ -1957,7 +1965,16 @@ class AgentRuntime:
     ) -> Literal["cancelled", "done", "not_found"]:
         task = self._subagent_tasks.get(subagent_id)
         if task is None:
-            record = self._subagents.get(subagent_id)
+            record = self._subagents.get(subagent_id) or self.load_persisted_subagent(subagent_id)
+            if record is not None and record.status == "pending":
+                settled = self.complete_pending_subagent(
+                    subagent_id,
+                    status="cancelled",
+                    content="",
+                    reason=str(reason or "cancelled")[:128],
+                )
+                if settled is not None:
+                    return "cancelled"
             return "done" if record is not None and record.status not in {"pending", "running"} else "not_found"
         registration = self._registry.get(subagent_id, kind="subagent")
         if registration is not None and registration.sealed:
@@ -1968,13 +1985,29 @@ class AgentRuntime:
         if isinstance(metadata, dict):
             metadata["cancel_reason"] = str(reason or "cancelled")[:128]
         cancel_event = self._subagent_cancel_events.get(subagent_id)
-        if cancel_event is not None:
-            cancel_event.set()
+
+        def _signal_cancel() -> None:
+            if cancel_event is not None:
+                cancel_event.set()
+            if not task.done() and not task.cancelling() and not (metadata or {}).get("cleanup_owner"):
+                task.cancel()
+
         if task.done():
+            if cancel_event is not None:
+                cancel_event.set()
             self.release_subagent_task(subagent_id, expected_task=task)
             return "done"
-        if not task.cancelling() and not (metadata or {}).get("cleanup_owner"):
-            task.cancel()
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        task_loop = task.get_loop()
+        if running_loop is task_loop:
+            _signal_cancel()
+        elif task_loop.is_running():
+            task_loop.call_soon_threadsafe(_signal_cancel)
+        else:
+            _signal_cancel()
         self.write_metric("subagent_task_cancel_requested", {"subagent_id": subagent_id})
         self._record_agent_activity(
             "cancel_requested",
@@ -2550,7 +2583,7 @@ class AgentRuntime:
         owned = [
             (subagent_id, task)
             for subagent_id, task in self._subagent_tasks.items()
-            if self._subagent_session_ids.get(subagent_id) == session
+            if (self._subagent_session_ids.get(subagent_id) == session or subagent_id in mailbox_ids)
             and not task.done()
         ]
         for subagent_id, _task in owned:
@@ -2574,13 +2607,21 @@ class AgentRuntime:
             for subagent_id, task in owned:
                 if task in initially_timed_out:
                     self._retain_subagent_cleanup_owner(subagent_id, task)
+        pending_task_ids = {
+            subagent_id
+            for subagent_id, task in owned
+            if task in initially_timed_out
+        }
         completed = not initially_timed_out and not pending_mailboxes
-        for subagent_id, task in owned:
-            if subagent_id not in pending_mailboxes and task not in initially_timed_out and task.done():
-                completed = self._reconcile_terminal_subagent_cleanup(subagent_id) and completed
-        for subagent_id in mailbox_ids:
-            if subagent_id not in pending_mailboxes and subagent_id in self._subagent_sessions and all(agent_id != subagent_id or task not in initially_timed_out for agent_id, task in owned):
+        for subagent_id in sorted(mailbox_ids):
+            if subagent_id in pending_mailboxes or subagent_id in pending_task_ids:
+                continue
+            record = self.get_subagent(subagent_id) or self.load_persisted_subagent(subagent_id)
+            if record is not None and record.status == "pending":
+                self.cancel_subagent_task(subagent_id, reason=reason)
+            if subagent_id in self._subagent_sessions:
                 completed = await self.close_subagent_session(subagent_id, reason=reason) and completed
+            completed = self._reconcile_terminal_subagent_cleanup(subagent_id) and completed
         return completed
 
     def subagent_tasks_for_conversation(self, conversation_id: str) -> set[asyncio.Task[Any]]:
@@ -4322,6 +4363,15 @@ class AgentRuntime:
                     if not added:
                         break
                     remaining_records = next_remaining
+                known_record_ids = {record.subagent_id for record in visible_records}
+                for persisted_id in self._swarm_store.conversation_agent_ids(conversation_id).get("subagent_ids", ()):
+                    if persisted_id in known_record_ids:
+                        continue
+                    persisted_record = self.load_persisted_subagent(persisted_id)
+                    if persisted_record is not None:
+                        visible_records.append(persisted_record)
+                        known_record_ids.add(persisted_id)
+                        visible_owner_ids.add(persisted_id)
             else:
                 visible_records = list(self._subagents.values())
                 visible_owner_ids = {
@@ -4332,7 +4382,17 @@ class AgentRuntime:
                 {
                     **record.public_dict(),
                     **self._subagent_worker_projection(record.subagent_id, record),
-                    **({"result_available": True} if record.subagent_id in self._subagent_results else {}),
+                    **(
+                        {"result_available": True}
+                        if (
+                            record.subagent_id in self._subagent_results
+                            or (
+                                record.subagent_id not in self._subagents
+                                and self._swarm_store.get_subagent_result(record.subagent_id) is not None
+                            )
+                        )
+                        else {}
+                    ),
                     **(
                         {"cancel_requested": True}
                         if (
