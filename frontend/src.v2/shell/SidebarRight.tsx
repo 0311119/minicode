@@ -1,9 +1,8 @@
 import { useI18n } from "../i18n";
 import {
-  Bot,
   FileDiff,
   FileSearch,
-  FolderOpen,
+  OpenFile,
   Globe2,
   HeartPulse,
   Layers,
@@ -14,13 +13,13 @@ import {
   PanelRightClose,
   X,
   TerminalSquare,
-  Maximize2,
-  Minimize2,
   MessageCircle,
   ChevronDown,
   Target,
 } from "../lib/icons";
+import { createSourceIconFactory } from "../lib/source-icon";
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useAppStore } from "../stores";
 import { openNewBrowserTab } from "../chat/openWebInBrowser";
 import { draftWindowOwnerId } from "../stores/draft-window-owner";
@@ -57,6 +56,8 @@ interface SidebarRightProps {
   embedded?: boolean;
   visible?: boolean;
   initialTab?: StackTab | "details" | "context";
+  closeInTitlebar?: boolean;
+  titlebar?: HTMLElement | null;
 }
 
 const normalizeInitialTab = (tab: SidebarRightProps["initialTab"]): StackTab => {
@@ -67,6 +68,26 @@ const normalizeInitialTab = (tab: SidebarRightProps["initialTab"]): StackTab => 
 };
 
 const sidebarIconProps = { size: 16, strokeWidth: 1.5 } as const;
+
+// Codex desktop right-panel artwork (dF4T wbR / aqqU / cciB).
+const rightPanelSourceIcon = createSourceIconFactory({
+  "robot-light-16": {
+    viewBox: "0 0 16 16",
+    body: '<path d="M7.99881 10.4473C10.4481 10.4473 12.534 11.9991 13.3299 14.1709C13.3516 14.2303 13.3619 14.2912 13.3619 14.351C13.3619 14.6419 13.126 14.8767 12.8373 14.8767C12.6231 14.8767 12.4216 14.7447 12.3435 14.5322C11.6944 12.7608 9.99349 11.4981 7.99881 11.498C6.00411 11.4981 4.30324 12.7608 3.65408 14.5322C3.57601 14.7447 3.37446 14.8767 3.16026 14.8767C2.87159 14.8767 2.63574 14.6419 2.63574 14.3511C2.63574 14.2912 2.64604 14.2303 2.66775 14.1709C3.46362 11.9991 5.54951 10.4473 7.99881 10.4473Z" fill="currentColor"/> <path d="M6.33279 4.14258C6.88496 4.14258 7.33261 4.59045 7.33279 5.14258C7.33279 5.69486 6.88508 6.14258 6.33279 6.14258C5.78051 6.14258 5.33279 5.69486 5.33279 5.14258C5.33297 4.59045 5.78062 4.14258 6.33279 4.14258Z" fill="currentColor"/> <path d="M9.66677 4.14258C10.2189 4.14258 10.6666 4.59045 10.6668 5.14258C10.6668 5.69486 10.2191 6.14258 9.66677 6.14258C9.11449 6.14258 8.66677 5.69486 8.66677 5.14258C8.66696 4.59045 9.1146 4.14258 9.66677 4.14258Z" fill="currentColor"/> <path fill-rule="evenodd" clip-rule="evenodd" d="M7.99978 1.12402C8.28973 1.12402 8.52517 1.35946 8.52517 1.64941V2.1416L11.6415 2.1416C11.8037 2.1416 11.954 2.142 12.0808 2.15234C12.513 2.18766 12.8619 2.39962 13.0623 2.79297C13.1425 2.95047 13.1697 3.10943 13.1814 3.25293C13.1918 3.37948 13.1922 3.52955 13.1922 3.69142L13.1922 4.44305C13.1922 5.16088 13.1918 5.73251 13.1541 6.19434C13.1151 6.67136 13.0337 7.07773 12.8445 7.44922C12.5385 8.04974 12.0495 8.53777 11.449 8.84375C11.0776 9.03294 10.672 9.11531 10.1951 9.1543C9.73359 9.192 9.16184 9.19238 8.44468 9.19238H7.55794C6.83997 9.19238 6.26831 9.19202 5.80642 9.1543C5.3293 9.11531 4.92309 9.03306 4.55154 8.84375C3.95107 8.53778 3.463 8.04968 3.15701 7.44922C2.9677 7.07768 2.88545 6.67143 2.84646 6.19434C2.80868 5.73174 2.80838 5.15896 2.80838 4.43945C2.80838 4.42762 2.80838 4.41575 2.80838 4.40384L2.80837 3.69147C2.80837 3.52958 2.80878 3.37949 2.81912 3.25293C2.85434 2.82197 3.06763 2.47129 3.45974 2.27148C3.61723 2.19133 3.77622 2.16407 3.9197 2.15234C4.04613 2.14201 4.19598 2.1416 4.35768 2.1416L7.47439 2.1416V1.64941C7.47439 1.35946 7.70983 1.12402 7.99978 1.12402ZM3.92972 3.20995C3.92972 3.20994 3.93226 3.20909 3.93631 3.20703C3.90967 3.22062 3.88738 3.24289 3.87381 3.26953C3.87588 3.26546 3.87673 3.26291 3.87674 3.26291C3.87674 3.26291 3.87674 3.26291 3.87674 3.26291C3.87674 3.26299 3.87067 3.28158 3.86599 3.33887C3.85919 3.42251 3.85916 3.53554 3.85916 3.72581C3.85916 3.72756 3.85916 3.72931 3.85916 3.73107C3.85916 3.73159 3.85916 3.7321 3.85916 3.73262C3.85916 3.73288 3.85916 3.73314 3.85916 3.7334V4.40039C3.85916 5.15571 3.85916 5.69107 3.89334 6.10938C3.92703 6.52133 3.99126 6.77385 4.09256 6.97266C4.29786 7.37547 4.62528 7.70291 5.0281 7.9082C5.22691 8.00949 5.4794 8.07374 5.89138 8.10742C6.3097 8.1416 6.84501 8.1416 7.60037 8.1416H8.40017C9.15557 8.1416 9.69082 8.1416 10.1092 8.10742C10.5213 8.07375 10.7736 8.0095 10.9724 7.9082C11.3754 7.70289 11.7036 7.3756 11.909 6.97266C12.0102 6.77387 12.0735 6.52125 12.1072 6.10938C12.1414 5.69107 12.1424 5.15571 12.1424 4.40039V3.7334C12.1424 3.53851 12.1414 3.42362 12.1345 3.33887C12.1299 3.28158 12.1238 3.26299 12.1238 3.26291V3.26291C12.1238 3.26291 12.1247 3.26546 12.1267 3.26953C12.1132 3.24295 12.0918 3.22062 12.0652 3.20703C12.0691 3.20901 12.0716 3.20984 12.0716 3.20986C12.0716 3.20986 12.0716 3.20986 12.0716 3.20986C12.0714 3.20986 12.0528 3.20389 11.9959 3.19922C11.9133 3.19247 11.8018 3.19238 11.6158 3.19238H4.40017C4.39996 3.19238 4.39975 3.19238 4.39953 3.19238C4.3991 3.19238 4.39868 3.19238 4.39825 3.19238C4.39583 3.19238 4.39343 3.19238 4.39104 3.19238C4.20164 3.19238 4.08907 3.19243 4.00564 3.19922C3.94839 3.2039 3.9298 3.20995 3.92972 3.20995C3.92972 3.20995 3.92972 3.20995 3.92972 3.20995Z" fill="currentColor"/>',
+  },
+  "chevron-up-right-chevron-down-left-sm-light-16": {
+    viewBox: "0 0 16 16",
+    body: '<path d="M4.6582 7.83984C4.94815 7.83984 5.18359 8.07528 5.18359 8.36523V10.7998H7.67676C7.96671 10.7998 8.20215 11.0352 8.20215 11.3252C8.20215 11.6151 7.96671 11.8506 7.67676 11.8506H4.9082C4.48018 11.8506 4.13281 11.5032 4.13281 11.0752V8.36523C4.13281 8.07528 4.36825 7.83984 4.6582 7.83984Z" fill="currentColor"/> <path d="M11.0918 4.14941C11.5197 4.14955 11.8672 4.49687 11.8672 4.9248V7.63477C11.8672 7.92463 11.6316 8.16002 11.3418 8.16016C11.0518 8.16016 10.8164 7.92472 10.8164 7.63477V5.2002H8.32324C8.03329 5.2002 7.79785 4.96475 7.79785 4.6748C7.79785 4.38486 8.03329 4.14941 8.32324 4.14941H11.0918Z" fill="currentColor"/>',
+  },
+  "chevron-down-left-chevron-up-right-sm-light-16": {
+    viewBox: "0 0 16 16",
+    body: '<path d="M6.75391 8.48828C7.18193 8.48828 7.5293 8.83565 7.5293 9.26367V11.9736C7.5293 12.2636 7.29386 12.499 7.00391 12.499C6.71396 12.499 6.47852 12.2636 6.47852 11.9736V9.53906H3.98535C3.6954 9.53906 3.45996 9.30362 3.45996 9.01367C3.45996 8.72372 3.6954 8.48828 3.98535 8.48828H6.75391Z" fill="currentColor"/> <path d="M8.99609 3.50098C9.28604 3.50098 9.52148 3.73642 9.52148 4.02637V6.46094H12.0146C12.3046 6.46094 12.54 6.69638 12.54 6.98633C12.54 7.27628 12.3046 7.51172 12.0146 7.51172H9.24609C8.81807 7.51172 8.4707 7.16435 8.4707 6.73633V4.02637C8.4707 3.73642 8.70614 3.50098 8.99609 3.50098Z" fill="currentColor"/>',
+  },
+});
+
+const SubagentRobot = rightPanelSourceIcon(["robot-light-16"]);
+const ExpandPanelCorners = rightPanelSourceIcon(["chevron-up-right-chevron-down-left-sm-light-16"]);
+const RestorePanelCorners = rightPanelSourceIcon(["chevron-down-left-chevron-up-right-sm-light-16"]);
 
 const LazyPreviewPanel = lazy(() =>
   import("../panels/PreviewPanel").then((module) => ({ default: memo(module.PreviewPanel) })),
@@ -96,7 +117,7 @@ const LazyDiagnosticsTab = lazy(() =>
 const LazySchedulerTab = lazy(() => import("../overlays/SchedulerTab").then(module => ({ default: module.SchedulerTab })));
 const LazySideChatPanel = lazy(() => import("../panels/SideChatPanel").then(module => ({ default: module.SideChatPanel })));
 
-export const SidebarRight = ({ embedded = false, visible = true, initialTab }: SidebarRightProps) => {
+export const SidebarRight = ({ embedded = false, visible = true, initialTab, closeInTitlebar = false, titlebar }: SidebarRightProps) => {
   const { t: tr } = useI18n();
   const mainConversationTitle = useAppStore((s) => s.conversations.find((item) => item.id === s.conversationId)?.title || tr("主聊天"));
   const rightStackTab = useAppStore((s) => s.rightStackTab);
@@ -195,11 +216,11 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
     { id: "preview", label: tr("预览"), badge: previewSurfaceArtifact ? tr("开") : undefined, icon: <MonitorPlay {...sidebarIconProps} /> },
     { id: "browser", label: tr("浏览器"), icon: <Globe2 {...sidebarIconProps} /> },
     { id: "terminal", label: tr("终端"), icon: <TerminalSquare {...sidebarIconProps} /> },
-    { id: "files", label: tr("文件"), icon: <FolderOpen {...sidebarIconProps} /> },
+    { id: "files", label: tr("打开文件"), icon: <OpenFile {...sidebarIconProps} /> },
     ...(goalsEnabled ? [{ id: "goal" as const, label: tr("编辑目标"), icon: <Target {...sidebarIconProps} /> }] : []),
     { id: "sidechat", label: tr("侧边聊天"), icon: <MessageCirclePlus {...sidebarIconProps} /> },
     { id: "artifacts", label: tr("产物"), badge: activePreviewArtifact ? "1" : undefined, icon: <Layers {...sidebarIconProps} /> },
-    { id: "subagents", label: tr("子智能体"), badge: runningSubagents ? String(runningSubagents) : undefined, icon: <Bot {...sidebarIconProps} /> },
+    { id: "subagents", label: tr("子智能体"), badge: runningSubagents ? String(runningSubagents) : undefined, icon: <SubagentRobot size={16} aria-hidden="true" /> },
     ...(debugAllowed || focusedRecordAvailable ? [{ id: "inspector" as const, label: tr(debugAllowed ? "运行详情" : "详情"), icon: <FileSearch {...sidebarIconProps} /> }] : []),
     ...(debugAllowed ? [{ id: "diagnostics" as const, label: tr("运行状态"), badge: mcpErrors ? String(mcpErrors) : undefined, icon: <HeartPulse {...sidebarIconProps} /> }] : []),
   ];
@@ -408,7 +429,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
       const numbered = event.type === "select-numbered-tab" ? (event as CustomEvent<{ index: number; conversationId: string | null; surface?: "sidebar" }>).detail : null;
       if (numbered && numbered.conversationId !== state.conversationId) return;
       const workspaceVisible = !state.settingsOpen && !state.skillsMarketplaceOpen && !state.projectsOpen;
-      const inSidebar = sidebarRef.current?.contains(document.activeElement);
+      const inSidebar = sidebarRef.current?.contains(document.activeElement) || tabListRef.current?.contains(document.activeElement);
       const editorFocused = workspaceVisible && numbered?.surface !== "sidebar" && state.appMode === "code" && !inSidebar
         && state.panelSlots.find(slot => slot.focused)?.kind === "editor";
       if (editorFocused && state.activeTabPath) {
@@ -489,7 +510,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
     const observer = new ResizeObserver(revealActive);
     observer.observe(track);
     return () => observer.disconnect();
-  }, [activeTab, openTabIds, browserTabs, browserTabHosts, tabOrder]);
+  }, [activeTab, openTabIds, browserTabs, browserTabHosts, tabOrder, titlebar]);
 
   useEffect(() => {
     if (diffReview || gitChangeCount > 0) addOpenTab("diff");
@@ -612,60 +633,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
     setRightSidebarWidth(boundWidth(nextWidth), { mainContentWidth });
   };
 
-  return (
-    <aside
-      ref={sidebarRef}
-      id="workbench-right-sidebar"
-      className="mc-sidebar-right relative flex flex-col"
-      data-embedded={embedded ? "true" : "false"}
-      data-expanded={expanded ? "true" : "false"}
-      data-open={ownerVisible ? "true" : "false"}
-      aria-hidden={!ownerVisible}
-      style={{
-        "--right-sidebar-width": `${sidebarWidth}px`,
-        position: "relative",
-        alignSelf: "stretch",
-        margin: 0,
-        zIndex: embedded ? undefined : "var(--z-content)",
-        display: "flex",
-        flexDirection: "column",
-        overflow: "visible",
-        width: sidebarWidthStyle,
-        minWidth: 0,
-        flex: expanded || embedded ? "1 1 auto" : "0 0 auto",
-        background: "var(--surface-base)",
-        border: 0,
-        borderLeft: expanded || embedded || !rightPanelOpen ? 0 : "1px solid var(--border-subtle)",
-        borderRadius: 0,
-        boxShadow: "none",
-        opacity: embedded || rightPanelOpen ? 1 : 0,
-        transform: embedded || rightPanelOpen ? "none" : "translateX(8px)",
-        visibility: embedded || rightPanelOpen ? "visible" : "hidden",
-        pointerEvents: embedded || rightPanelOpen ? "auto" : "none",
-        transition: `width var(--transition-normal), opacity var(--transition-fast), transform var(--duration-base) var(--easing-enter), visibility 0s linear ${embedded || rightPanelOpen ? "0ms" : "var(--duration-base)"}`,
-      } as React.CSSProperties}
-    >
-      {!embedded && !expanded && (
-        <div
-          className="mc-sidebar-right-resize-handle"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label={tr("调整右侧栏宽度")}
-           aria-valuemin={effectiveResizeMin}
-          aria-valuemax={effectiveResizeMax}
-           aria-valuenow={Math.round(sidebarWidth)}
-           aria-valuetext={tr("{count} 像素", { count: Math.round(sidebarWidth) })}
-           tabIndex={0}
-          title={tr("调整侧栏宽度")}
-          onPointerDown={startResize}
-           onDoubleClick={resetSidebarWidth}
-           onKeyDown={handleResizeKeyDown}
-          style={resizeHandleStyle}
-        />
-      )}
-      <div className="mc-sidebar-right-content">
-      <div className="mc-sidebar-right-inner" style={{ width: expanded || embedded ? "100%" : `${sidebarWidth}px` }}>
-      <div className="mc-sidebar-right-header">
+  const panelHeader = (
+      <div className="mc-sidebar-right-header" data-collapsed={titlebar && !ownerVisible || undefined}
+        style={titlebar ? { width: ownerVisible ? `calc(${sidebarWidth}px - var(--titlebar-panel-toggle-space))` : 0 } : undefined}>
         {expanded && <button type="button" className="mc-sidebar-return-chat" aria-label={tr("返回主聊天")} title={tr("返回主聊天")}
           onClick={() => setRightPanelExpanded(false)}><MessageCircle size={15} /><span>{mainConversationTitle}</span></button>}
         <div ref={tabListRef} className="mc-sidebar-right-tabs" role="tablist" aria-label={tr("右侧栏面板")}>
@@ -687,7 +657,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
               data-sidebar-tab={t.id}
               onClick={() => activateTab(t.id)}
               title={t.label}
-              aria-label={tr("打开{label}", { label: t.label })}
+              aria-label={t.id === "files" ? tr("打开文件") : tr("打开{label}", { label: t.label })}
               className="mc-sidebar-right-tab"
             >
               <span className="mc-sidebar-tab-icon">{t.icon}</span>
@@ -725,14 +695,6 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
               setOpenedPanelPosition((position) => position ? null : { x: Math.max(8, rect.right - 240), y: rect.bottom + 6 });
             }}
           ><ChevronDown size={15} /></button>}
-          {canExpand && <button
-            type="button"
-            className="mc-sidebar-right-action mc-icon-button"
-            aria-label={expanded ? tr("还原到侧栏") : tr("扩大到主工作区")}
-            title={expanded ? tr("还原到侧栏") : tr("扩大到主工作区")}
-            aria-pressed={expanded}
-            onClick={() => setRightPanelExpanded(!expanded)}
-          >{expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>}
           <button
             type="button"
             onClick={() => { setOpenedPanelPosition(null); if (activeTab === "terminal") void terminalPanelRef.current!.create(); else openNewBrowserTab(); }}
@@ -741,9 +703,17 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
             aria-label={tr(activeTab === "terminal" ? "新建终端" : "新建标签页")}
             className="mc-sidebar-right-action mc-sidebar-right-action-add mc-icon-button"
           >
-            <Plus size={18} strokeWidth={1.8} />
+            <Plus size={16} aria-hidden="true" />
           </button>
-          {!embedded && (
+          {canExpand && <button
+            type="button"
+            className="mc-sidebar-right-action mc-sidebar-right-action-expand mc-icon-button"
+            aria-label={expanded ? tr("还原到侧栏") : tr("扩大到主工作区")}
+            title={expanded ? tr("还原到侧栏") : tr("扩大到主工作区")}
+            aria-pressed={expanded}
+            onClick={() => setRightPanelExpanded(!expanded)}
+          >{expanded ? <RestorePanelCorners size={16} aria-hidden="true" /> : <ExpandPanelCorners size={16} aria-hidden="true" />}</button>}
+          {!embedded && !closeInTitlebar && (
             <button
             type="button"
             onClick={closeRightPanel}
@@ -751,11 +721,68 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
             aria-label={tr("关闭右侧栏")}
             className="mc-sidebar-right-action mc-icon-button"
           >
-              <PanelRightClose size={16} strokeWidth={1.8} />
+              <PanelRightClose size={16} aria-hidden="true" />
             </button>
           )}
         </div>
       </div>
+  );
+
+  return (
+    <aside
+      ref={sidebarRef}
+      id="workbench-right-sidebar"
+      className="mc-sidebar-right relative flex flex-col"
+      data-embedded={embedded ? "true" : "false"}
+      data-expanded={expanded ? "true" : "false"}
+      data-open={ownerVisible ? "true" : "false"}
+      data-titlebar-tabs={titlebar ? "true" : undefined}
+      aria-hidden={!ownerVisible}
+      style={{
+        "--right-sidebar-width": `${sidebarWidth}px`,
+        position: "relative",
+        alignSelf: "stretch",
+        margin: 0,
+        zIndex: embedded ? undefined : "var(--z-content)",
+        display: "flex",
+        flexDirection: "column",
+        overflow: "visible",
+        width: sidebarWidthStyle,
+        minWidth: 0,
+        flex: expanded || embedded ? "1 1 auto" : "0 0 auto",
+        background: "var(--surface-base)",
+        border: 0,
+        borderLeft: expanded || embedded || !rightPanelOpen ? 0 : "1px solid var(--border-subtle)",
+        borderRadius: 0,
+        boxShadow: "none",
+        opacity: embedded || rightPanelOpen ? 1 : 0,
+        transform: embedded || rightPanelOpen ? "none" : "translateX(8px)",
+        visibility: embedded || rightPanelOpen ? "visible" : "hidden",
+        pointerEvents: embedded || rightPanelOpen ? "auto" : "none",
+        transition: `width var(--transition-panel), opacity var(--transition-panel), transform var(--transition-panel), visibility 0s linear ${embedded || rightPanelOpen ? "0ms" : "var(--duration-panel)"}`,
+      } as React.CSSProperties}
+    >
+      {!embedded && !expanded && (
+        <div
+          className="mc-sidebar-right-resize-handle"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={tr("调整右侧栏宽度")}
+          aria-valuemin={effectiveResizeMin}
+          aria-valuemax={effectiveResizeMax}
+          aria-valuenow={Math.round(sidebarWidth)}
+          aria-valuetext={tr("{count} 像素", { count: Math.round(sidebarWidth) })}
+          tabIndex={0}
+          title={tr("调整侧栏宽度")}
+          onPointerDown={startResize}
+          onDoubleClick={resetSidebarWidth}
+          onKeyDown={handleResizeKeyDown}
+          style={resizeHandleStyle}
+        />
+      )}
+      <div className="mc-sidebar-right-content">
+      <div className="mc-sidebar-right-inner" style={{ width: expanded || embedded ? "100%" : `${sidebarWidth}px` }}>
+      {titlebar ? createPortal(panelHeader, titlebar) : panelHeader}
       {ownerVisible && openedPanelPosition && <ContextMenu
         position={openedPanelPosition}
         onClose={() => setOpenedPanelPosition(null)}
@@ -795,7 +822,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
           <PanelVisibilityContext.Provider value={ownerVisible && activeTab === panelTab}>
           {panelTab.startsWith("mcp-app:") && <McpAppPanelSlot id={panelTab.slice("mcp-app:".length)} />}
           {panelTab.startsWith("file:") && <Suspense fallback={<PanelSkeleton kind="preview" />}><LazyFileViewerPanel tabId={panelTab.slice(5)} active={ownerVisible && activeTab === panelTab} /></Suspense>}
-          {panelTab === "sidechat" && sideChatOpen && <Suspense fallback={<PanelSkeleton kind="preview" />}><LazySideChatPanel active={ownerVisible && activeTab === "sidechat"} /></Suspense>}
+          {panelTab === "sidechat" && sideChatOpen && <Suspense fallback={<PanelSkeleton kind="preview" />}>
+            <LazySideChatPanel active={ownerVisible && activeTab === "sidechat"} />
+          </Suspense>}
           {panelTab === "preview" && (
             <ChunkErrorBoundary>
               <Suspense fallback={<PanelSkeleton kind="preview" />}>
@@ -836,7 +865,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab }: S
           {panelTab === "subagents" && (
             <ChunkErrorBoundary>
               <Suspense fallback={<PanelSkeleton kind="subagents" />}>
-                <ScrollablePanel><LazySubagentsTab /></ScrollablePanel>
+                <div style={{ display: "flex", flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden" }}><LazySubagentsTab /></div>
               </Suspense>
             </ChunkErrorBoundary>
           )}

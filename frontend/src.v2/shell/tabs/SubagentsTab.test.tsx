@@ -152,6 +152,7 @@ describe("SubagentsTab", () => {
     });
     useAppStore.setState({
       focusedSubagentId: null,
+      focusedSubagentRequest: null,
       conversationId: "conversation-1",
       workingDirectory: "C:\\workspace",
       isConnected: true,
@@ -255,9 +256,12 @@ describe("SubagentsTab", () => {
 
     expect(screen.getByRole("region", { name: "进行中，1 项" })).toBeTruthy();
     expect(screen.getByRole("region", { name: "已完成，1 项" })).toBeTruthy();
-    expect(screen.getByText("验证测试结果")).toBeTruthy();
-    expect(screen.queryByText("正在检查测试结果")).toBeNull();
-    expect(screen.getByText("定位界面问题")).toBeTruthy();
+    const activeRow = screen.getByRole("button", { name: "打开子智能体任务：验证测试结果" });
+    expect(within(activeRow).getAllByText("验证测试结果")).toHaveLength(1);
+    expect(within(activeRow).getByText("正在检查测试结果")).toBeTruthy();
+    const doneRow = screen.getByRole("button", { name: "打开子智能体任务：定位界面问题" });
+    expect(doneRow.getAttribute("data-preview")).toBe("false");
+    expect(within(doneRow).getAllByText("定位界面问题")).toHaveLength(1);
     expect(screen.queryByRole("heading", { name: "结论" })).toBeNull();
     expect(screen.getByText("已开启 · 1")).toBeTruthy();
     expect(screen.getByText("完成 · 1")).toBeTruthy();
@@ -958,8 +962,8 @@ describe("SubagentsTab", () => {
 
     const { container } = render(<SubagentsTab />);
 
-    expect(screen.getByText("查询石家庄天气")).toBeTruthy();
-    expect(screen.getByText("查询太原天气")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "打开子智能体任务：查询石家庄天气" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "打开子智能体任务：查询太原天气" })).toBeTruthy();
     expect(container.textContent).not.toMatch(/internal workflow container|workflow-weather|node-weather|task-weather|并行|节点/);
   });
 
@@ -995,17 +999,34 @@ describe("SubagentsTab", () => {
     expect(screen.queryByText(/deadline|cancelled|partial/i)).toBeNull();
   });
 
-  it("excludes failed and interrupted agents from the overview while retaining their original detail records", async () => {
-    useAppStore.setState({ subagents: [{ id: "failed-child", role: "reviewer", status: "error", displayName: "Failed child", resultError: "actual provider response" },
-      { id: "cancelled-child", role: "reviewer", status: "cancelled", displayName: "Cancelled child" }] });
+  it("keeps started failures and interruptions reachable while leaving rejected dispatches in their parent record", async () => {
+    useAppStore.setState({ subagents: [
+      { id: "failed-child", role: "reviewer", status: "error", displayName: "Failed child", startedAt: 1000, resultError: "actual provider response" },
+      { id: "cancelled-child", role: "reviewer", status: "cancelled", displayName: "Cancelled child", startedAt: 0,
+        transcriptSeq: 1, transcriptMessages: [{ id: "interrupted-work", role: "assistant", content: "实际中断前的工作", timestamp: 1000,
+          artifacts: [], completedAt: 2000, terminalStatus: "interrupted" }] },
+      { id: "rejected-child", role: "reviewer", status: "error", displayName: "Rejected child", acceptedAt: 1000, startedAt: 0,
+        iteration: 0, toolCallCount: 0, resultError: "SubagentStart hook denied this task" },
+      { id: "unstarted-cancelled", role: "reviewer", status: "cancelled", displayName: "Unstarted cancelled child", startedAt: 0 },
+    ] });
     render(<SubagentsTab />);
-    expect(screen.queryByRole("button", { name: "打开子智能体任务：Failed child" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "打开子智能体任务：Cancelled child" })).toBeNull();
-    expect(useAppStore.getState().subagents).toHaveLength(2);
-    act(() => useAppStore.getState().setFocusedSubagentId("failed-child"));
+    expect(screen.getByRole("button", { name: "打开子智能体任务：Failed child" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "打开子智能体任务：Cancelled child" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "打开子智能体任务：Rejected child" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "打开子智能体任务：Unstarted cancelled child" })).toBeNull();
+    expect(useAppStore.getState().subagents).toHaveLength(4);
+    fireEvent.click(screen.getByRole("button", { name: "打开子智能体任务：Failed child" }));
     expect(screen.getByRole("region", { name: "子智能体任务详情：Failed child" })).toBeTruthy();
     expect(screen.getByText("actual provider response")).toBeTruthy();
+    expect(screen.queryByText("失败")).toBeNull();
     await waitFor(() => expect(sendClientCommandAwaitResultMock).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "返回子智能体列表" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开子智能体任务：Cancelled child" }));
+    expect(await screen.findByText("实际中断前的工作")).toBeTruthy();
+    expect(screen.queryByText("已取消")).toBeNull();
+    expect(useAppStore.getState().subagents.find((agent) => agent.id === "rejected-child")).toMatchObject({
+      status: "error", acceptedAt: 1000, startedAt: 0, resultError: "SubagentStart hook denied this task",
+    });
   });
 
   it("reveals every real completed task with the current Codex ten-row disclosure", () => {
@@ -1022,10 +1043,25 @@ describe("SubagentsTab", () => {
     expect(screen.getAllByRole("button", { name: /打开子智能体任务：已完成任务/ })).toHaveLength(10);
     fireEvent.click(screen.getByRole("button", { name: "再显示 4 个已完成子智能体" }));
     expect(screen.getAllByRole("button", { name: /打开子智能体任务：已完成任务/ })).toHaveLength(14);
-    expect(screen.getByText("已完成任务 14")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "打开子智能体任务：已完成任务 14" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "收起已完成子智能体" }));
     expect(screen.getAllByRole("button", { name: /打开子智能体任务：已完成任务/ })).toHaveLength(10);
     expect(useAppStore.getState().subagents).toHaveLength(14);
+  });
+
+  it("reveals completed history in native fifty-row increments before collapsing to ten", () => {
+    useAppStore.setState({ subagents: Array.from({ length: 80 }, (_, index) => ({
+      id: `retained-${index}`, role: "reviewer", status: "done", displayName: `Retained ${index + 1}`,
+    })) });
+    render(<SubagentsTab />);
+    expect(screen.getAllByRole("button", { name: /打开子智能体任务：Retained/ })).toHaveLength(10);
+    fireEvent.click(screen.getByRole("button", { name: "再显示 50 个已完成子智能体" }));
+    expect(screen.getAllByRole("button", { name: /打开子智能体任务：Retained/ })).toHaveLength(60);
+    fireEvent.click(screen.getByRole("button", { name: "再显示 20 个已完成子智能体" }));
+    expect(screen.getAllByRole("button", { name: /打开子智能体任务：Retained/ })).toHaveLength(80);
+    fireEvent.click(screen.getByRole("button", { name: "收起已完成子智能体" }));
+    expect(screen.getAllByRole("button", { name: /打开子智能体任务：Retained/ })).toHaveLength(10);
+    expect(useAppStore.getState().subagents).toHaveLength(80);
   });
 
   it("shows the real objective and elapsed clock while keeping recency for finished work", () => {

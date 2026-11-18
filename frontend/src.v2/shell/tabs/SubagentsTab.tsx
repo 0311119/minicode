@@ -1,11 +1,6 @@
 import { useI18n, type Translate, type TranslationKey } from "../../i18n";
-/**
- * Calm, user-facing view of delegated work.
- *
- * Protocol records and runtime diagnostics belong in
- * Inspector. This panel only answers: what is being worked on, where it stands,
- * and what result is available.
- */
+// Desktop JNYD → bw7M: the overview and child journal keep their own scroll
+// surfaces. The journal continues to use the same real transcript projection.
 import { PromptSourceIcon } from "../../lib/prompt-source-icons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { projectMessagesToTurns } from "../../chat/chatSurfaceState";
@@ -41,6 +36,10 @@ import "./SubagentsTab.css";
 
 type TranscriptPresentationSource = "none" | "durable" | "push";
 
+type TranscriptExecutionMetadata = Pick<Partial<SubagentState>,
+  "model" | "provider" | "reasoningEffort" | "workspaceRoot" | "agentPath" | "mailboxEpoch"
+  | "acceptedAt" | "startedAt" | "completedAt">;
+
 type TranscriptPresentation = {
   ownerId: string | null;
   conversationId: string | null;
@@ -48,6 +47,8 @@ type TranscriptPresentation = {
   messages: ChatMessage[];
   seq: number;
   source: TranscriptPresentationSource;
+  executionMetadata: TranscriptExecutionMetadata;
+  runtimeStatus?: string;
 };
 
 const emptyTranscriptPresentation = (): TranscriptPresentation => ({
@@ -57,6 +58,7 @@ const emptyTranscriptPresentation = (): TranscriptPresentation => ({
   messages: [],
   seq: -1,
   source: "none",
+  executionMetadata: {},
 });
 
 const AGENT_UI_TEXT: Record<string, string> = {
@@ -120,14 +122,14 @@ const agentElapsedText = (startedAt: number | undefined, now: number, t: Transla
   const hours = Math.floor(minutes / 60);
   return t("{hours}小时", { hours }) + (minutes % 60 ? t("{minutes}分钟", { minutes: minutes % 60 }) : "") + (remainder ? t("{seconds}秒", { seconds: remainder }) : "");
 };
-const AgentGlyph = ({ view, large = false }: { view: AgentView; large?: boolean }) => {
+const AgentGlyph = ({ seed, status, large = false }: { seed: string; status?: AgentView["status"]; large?: boolean }) => {
   return (
     <AgentAvatar
       className="subagents-glyph"
-      identityKey={view.identityKey}
-      status={view.status}
+      identityKey={seed}
+      status={status}
       showStatus={false}
-      size={large ? "large" : "medium"}
+      size={large ? "large" : "small"}
     />
   );
 };
@@ -144,13 +146,21 @@ const AgentRow = ({
   const { t } = useI18n();
   const active = view.canStop;
   const now = useSharedSecondTick(active ? Boolean(view.startedAt) : Boolean(source.completedAt || source.lastProgressAt || source.lastEventAt));
-  const objective = useMemo(() => source.objective
-    ? markdownNodeText(fromMarkdown(source.objective)).replace(/\s+/g, " ").trim().slice(0, 60)
-    : "", [source.objective]);
+  const objective = useMemo(() => {
+    if (source.objective == null) return undefined;
+    const normalized = markdownNodeText(fromMarkdown(source.objective)).replace(/\s+/g, " ").trim();
+    if (!normalized) return undefined;
+    return normalized.length <= 60 ? normalized : `${normalized.slice(0, 59).trimEnd()}…`;
+  }, [source.objective]);
   const relativeTimeLabel = active ? "" : agentRelativeTimeLabel(source, now);
-  const preview = objective && objective !== view.title ? objective : !objective && active && view.status === "running" ? t("正在执行") : "";
+  // Desktop JNYD -> bw7M: completed rows stay single-line (no second-line preview);
+  // active rows show an objective distinct from the title, or live activity / Working fallback.
+  const distinctObjective = objective && objective !== view.title ? objective : undefined;
+  const activity = source.currentActivity?.trim();
+  const preview = active ? (distinctObjective ?? (activity && activity !== view.title ? activity : t("正在执行"))) : undefined;
   const waiting = active && view.status !== "running";
   const elapsed = active ? agentElapsedText(view.startedAt, now, t) : "";
+  const recencyAt = source.completedAt || source.lastProgressAt || source.lastEventAt;
   return (
   <button
     type="button"
@@ -158,10 +168,9 @@ const AgentRow = ({
     data-status={view.status}
     data-preview={preview ? "true" : "false"}
     aria-label={t("打开子智能体任务：{name}", { name: view.title })}
-    title={`${view.title} · ${statusText(view, t)}`}
     onClick={onOpen}
   >
-    <AgentGlyph view={view} />
+    <AgentGlyph seed={view.avatarSeed} status={view.status} />
     <span className="subagents-row-copy">
       <span className="subagents-row-heading">
         <span className="subagents-row-title">{view.title}</span>
@@ -169,7 +178,7 @@ const AgentRow = ({
           {waiting && <span className="subagents-row-status">{statusText(view, t)}</span>}
           {elapsed && <span className="subagents-row-time">{elapsed}</span>}
         </span> : relativeTimeLabel && (
-          <span className="subagents-row-time">{relativeTimeText(relativeTimeLabel, t)}</span>
+          <time className="subagents-row-time" dateTime={new Date(recencyAt!).toISOString()}>{relativeTimeText(relativeTimeLabel, t)}</time>
         )}
       </span>
       {preview && <span className="subagents-row-preview">{preview}</span>}
@@ -180,14 +189,18 @@ const AgentRow = ({
 };
 
 const AgentRelationLink = ({ agent }: { agent: AgentLink }) => (
-  <button type="button" className="subagents-relation-link" onClick={() => useAppStore.getState().setFocusedSubagentId(agent.id)}>
-    <AgentAvatar identityKey={agent.identityKey} size="small" showStatus={false} />
+  <button type="button" className="subagents-relation-link" onClick={() => useAppStore.getState().setFocusedSubagentId(agent.id, agent.title)}>
+    <AgentAvatar identityKey={agent.id} size="small" showStatus={false} />
     <span>{agent.title}</span>
   </button>
 );
 
 const AgentDetail = ({
+  agentId,
+  title,
   view,
+  executionMetadata,
+  isLive,
   onBack,
   transcriptMessages,
   turns,
@@ -199,7 +212,11 @@ const AgentDetail = ({
   source,
   planRequest,
 }: {
-  view: AgentView;
+  agentId: string;
+  title: string;
+  view?: AgentView;
+  executionMetadata: TranscriptExecutionMetadata;
+  isLive: boolean;
   onBack: () => void;
   transcriptMessages: ChatMessage[];
   turns: ChatTurnState[];
@@ -209,23 +226,23 @@ const AgentDetail = ({
   conversationId?: string;
   transcriptLoading: boolean;
   transcriptError: string;
-  source: SubagentState;
+  source?: SubagentState;
   planRequest?: PendingAskUser;
 }) => {
   const { t } = useI18n();
-  const isLive = view.status === "running" || view.status === "waiting";
-  const executionWorkspaceRoot = source.workspaceRoot ?? "";
+  const metadata = source ?? executionMetadata;
+  const executionWorkspaceRoot = metadata.workspaceRoot ?? "";
   const finalAnswer = turns.at(-1)?.finalAnswerCell;
   // A preceding answer or interrupted partial cannot replace a newer retained
   // result. Only the same complete final answer makes that extra copy redundant.
   const hasCanonicalResult = hasCompleteFinalAnswer
-    && finalAnswer?.markdownSource.trim() === view.resultContent?.trim();
+    && finalAnswer?.markdownSource.trim() === view?.resultContent?.trim();
   const hasCanonicalError = turns.some(turn => turn.committedCells.some(cell => cell.kind === "error"
-    && (view.resultError?.trim() === cell.message.trim()
-      || view.resultError?.trim() === `RuntimeError: ${cell.message.trim()}`)));
+    && (view?.resultError?.trim() === cell.message.trim()
+      || view?.resultError?.trim() === `RuntimeError: ${cell.message.trim()}`)));
 
   return (
-    <section className="subagents-detail" aria-label={t("子智能体任务详情：{name}", { name: view.title })}>
+    <section className="subagents-detail" aria-label={t("子智能体任务详情：{name}", { name: title })}>
       <header className="subagents-detail-header">
         <button
           type="button"
@@ -235,31 +252,31 @@ const AgentDetail = ({
         >
           <PromptSourceIcon icon="arrow-left" />
         </button>
-        <AgentGlyph view={view} large />
+        <AgentGlyph seed={agentId} status={view?.status} large />
         <span className="subagents-detail-heading">
-          <strong title={view.title}>{view.title}</strong>
+          <strong title={title}>{title}</strong>
         </span>
-        {view.model && <span className="subagents-detail-model" title={[view.provider, view.model, view.reasoningEffort].filter(Boolean).join(" · ")}>
-          {formatModelLabel(view.model)}{view.reasoningEffort ? ` · ${reasoningText(view.reasoningEffort, t)}` : ""}
+        {metadata.model && <span className="subagents-detail-model" title={[metadata.provider, metadata.model, metadata.reasoningEffort].filter(Boolean).join(" · ")}>
+          {formatModelLabel(metadata.model)}{metadata.reasoningEffort ? ` · ${reasoningText(metadata.reasoningEffort, t)}` : ""}
         </span>}
       </header>
 
       <div className="subagents-detail-body">
         <div className="subagents-context" aria-label={t("任务关系")}>
-          {view.status !== "running" && (view.status !== "completed" || turns.length === 0) && <span role="status">{statusText(view, t)}</span>}
-          {view.effectiveStatus === "blocked" && view.blockedDependencies.length > 0 && <div className="subagents-relation">
+          {view?.canStop && view.status !== "running" && <span role="status">{statusText(view, t)}</span>}
+          {view?.effectiveStatus === "blocked" && view.blockedDependencies.length > 0 && <div className="subagents-relation">
             <span>{t("正在等待")}</span>
             {view.blockedDependencies.map((agent) => <AgentRelationLink key={agent.id} agent={agent} />)}
           </div>}
         </div>
         {planRequest?.planReview && <SubagentPlanReviewCard request={planRequest} review={planRequest.planReview} />}
-        {view.status === "attention" && !planRequest && !view.resultError && !source.cleanupPending && (
+        {view?.canStop && view.status === "attention" && !planRequest && !view.resultError && !source?.cleanupPending && (
           <div className="subagents-attention" role="status">{view.summary}</div>
         )}
-        {view.canStop && view.effectiveStatus !== "running" && view.statusLabel === t("清理未完成") && (
+        {view?.canStop && view.effectiveStatus !== "running" && view.statusLabel === t("清理未完成") && (
           <div className="subagents-transcript-error" role="status">{view.summary}</div>
         )}
-        {view.resultError && !hasCanonicalError && (
+        {view?.resultError && !hasCanonicalError && (
           <div className="subagents-transcript-error" role="alert">
             <span>{view.resultError}</span>
           </div>
@@ -274,10 +291,10 @@ const AgentDetail = ({
         )}
         {!transcriptLoading && !transcriptError && turns.length === 0 && (
           <div className="subagents-transcript-empty">
-            {isLive ? t("子智能体正在启动，工作记录会实时显示在这里。") : view.resultContent ? t("此任务保留了结果，暂无可回放的工作记录。") : t("这个子智能体没有可回放的工作记录。")}
+            {isLive ? t("子智能体正在启动，工作记录会实时显示在这里。") : view?.resultContent ? t("此任务保留了结果，暂无可回放的工作记录。") : t("这个子智能体没有可回放的工作记录。")}
           </div>
         )}
-        {view.resultContent && !hasCanonicalResult && <div className="subagents-retained-result" aria-label={t("保留结果")}>
+        {view?.resultContent && !hasCanonicalResult && <div className="subagents-retained-result" aria-label={t("保留结果")}>
           <div className="subagents-retained-result-content md-prose"><MarkdownRenderer content={view.resultContent} conversationId={conversationId} workspaceRoot={executionWorkspaceRoot} /></div>
         </div>}
         {turns.length > 0 && (
@@ -289,7 +306,7 @@ const AgentDetail = ({
                 isTranscriptMode
                 conversationId={conversationId}
                 workspaceRoot={executionWorkspaceRoot}
-                allowFileRevert={Boolean(source.workspaceRoot && workspaceRootsEqual(source.workspaceRoot, workspaceRoot))}
+                allowFileRevert={Boolean(executionWorkspaceRoot && workspaceRootsEqual(executionWorkspaceRoot, workspaceRoot))}
               />
             ))}
           </div>
@@ -302,8 +319,9 @@ const AgentDetail = ({
 export const SubagentsTab = () => {
   const { t } = useI18n();
   const subagents = useAppStore((state) => state.subagents);
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
-  const selectedAgentId = useAppStore((state) => state.focusedSubagentId);
+  const [visibleGroupLimits, setVisibleGroupLimits] = useState<Map<string, number>>(() => new Map());
+  const focusedAgentId = useAppStore((state) => state.focusedSubagentId);
+  const requestedAgent = useAppStore((state) => state.focusedSubagentRequest);
   const setSelectedAgentId = useAppStore((state) => state.setFocusedSubagentId);
   const pendingActionRef = useRef<{ id: string; conversationId: string; workspaceRoot: string } | null>(null);
   const [transcriptPresentation, setTranscriptPresentation] = useState<TranscriptPresentation>(
@@ -316,12 +334,16 @@ export const SubagentsTab = () => {
   const transcriptPresentationRef = useRef<TranscriptPresentation>(emptyTranscriptPresentation());
   const views = useMemo(() => projectAgentViews(subagents), [subagents]);
   const subagentsById = useMemo(() => new Map(subagents.map(agent => [agent.id, agent])), [subagents]);
-  const selectedView = views.find((view) => view.id === selectedAgentId);
-  const selectedAgent = selectedAgentId ? subagentsById.get(selectedAgentId) : undefined;
   const pendingAskUser = useAppStore((state) => state.pendingAskUser);
   const askUserQueue = useAppStore((state) => state.askUserQueue);
   const conversationId = useAppStore((state) => state.conversationId);
   const workingDirectory = useAppStore((state) => state.workingDirectory);
+  const focusedView = views.find((view) => view.id === focusedAgentId);
+  const ownedRequest = requestedAgent?.id === focusedAgentId && requestedAgent.conversationId === conversationId
+    && requestedAgent.workspaceRoot === workingDirectory ? requestedAgent : undefined;
+  const selectedAgentId = focusedView || ownedRequest ? focusedAgentId : null;
+  const selectedView = selectedAgentId ? focusedView : undefined;
+  const selectedAgent = selectedAgentId ? subagentsById.get(selectedAgentId) : undefined;
   const visibleTranscript = transcriptPresentation.ownerId === selectedAgentId
     && transcriptPresentation.conversationId === conversationId
     && transcriptPresentation.workspaceRoot === workingDirectory
@@ -378,15 +400,20 @@ export const SubagentsTab = () => {
         )
       ) return;
       const responseWorkspaceRoot = result.data?.workspace_root;
-      useAppStore.getState().updateSubagent(id, {
+      const executionMetadata: TranscriptExecutionMetadata = {
         ...subagentModelPatch(result.data ?? {}, currentAgent),
+        ...(typeof responsePath === "string" ? { agentPath: responsePath } : {}),
+        ...(typeof responseEpoch === "number" ? { mailboxEpoch: responseEpoch } : {}),
         ...(typeof responseWorkspaceRoot === "string" ? { workspaceRoot: responseWorkspaceRoot } : {}),
         ...(typeof result.data?.accepted_at === "number" ? { acceptedAt: result.data.accepted_at } : {}),
         ...(typeof result.data?.started_at === "number" ? { startedAt: result.data.started_at } : {}),
         ...(typeof result.data?.completed_at === "number" ? { completedAt: result.data.completed_at }
           : result.data?.completed_at === null ? { completedAt: undefined } : {}),
-      }, ownerConversationId);
+      };
+      const runtimeStatus = typeof result.data?.status === "string" ? result.data.status : undefined;
+      if (currentAgent) useAppStore.getState().updateSubagent(id, executionMetadata, ownerConversationId);
       if (resultLevel === "warning") {
+        commitTranscriptPresentation({ ...currentPresentation, executionMetadata, runtimeStatus });
         setTranscriptError(result.message || "无法读取子智能体工作记录。");
         return;
       }
@@ -399,6 +426,8 @@ export const SubagentsTab = () => {
         messages: hydrated,
         seq: nextSeq,
         source: "durable",
+        executionMetadata,
+        runtimeStatus,
       });
     } catch (error) {
       if (requestId !== transcriptRequestRef.current
@@ -430,6 +459,7 @@ export const SubagentsTab = () => {
       messages: current?.transcriptMessages ?? [],
       seq: current?.transcriptSeq ?? -1,
       source: hasPushedSnapshot ? "push" : "none",
+      executionMetadata: {},
     });
     void loadTranscript(selectedAgentId);
   }, [
@@ -460,6 +490,7 @@ export const SubagentsTab = () => {
       messages: pushedMessages,
       seq: selectedAgent.transcriptSeq,
       source: "push",
+      executionMetadata: {},
     });
   }, [
     selectedAgent?.transcriptMessages,
@@ -501,8 +532,9 @@ export const SubagentsTab = () => {
     }
   }, [conversationId, workingDirectory]);
 
-  const transcriptIsLive = selectedView?.status === "running" || selectedView?.status === "waiting";
-  const transcriptWorkspaceRoot = selectedAgent?.workspaceRoot ?? "";
+  const transcriptIsLive = selectedView ? selectedView.status === "running" || selectedView.status === "waiting"
+    : ["pending", "running", "blocked"].includes(visibleTranscript.runtimeStatus ?? "");
+  const transcriptWorkspaceRoot = (selectedAgent ?? visibleTranscript.executionMetadata).workspaceRoot ?? "";
   const transcriptTurns = useMemo(() => projectMessagesToTurns(visibleTranscript.messages, transcriptIsLive, transcriptWorkspaceRoot),
     [visibleTranscript.messages, transcriptIsLive, transcriptWorkspaceRoot]);
   const latestTranscriptTurn = transcriptTurns.at(-1);
@@ -513,16 +545,20 @@ export const SubagentsTab = () => {
       && (visibleTranscript.source !== "none" || transcriptError)) void fetchResult(selectedView.id);
   }, [selectedView?.id, selectedView?.needsResult, transcriptLoading, transcriptHasResult, visibleTranscript.source, transcriptError, fetchResult]);
 
-  if (selectedView && selectedAgent) {
-    const planRequest = [pendingAskUser, ...askUserQueue].find((request) =>
+  if (selectedAgentId) {
+    const planRequest = selectedAgent ? [pendingAskUser, ...askUserQueue].find((request) =>
       ["pending", "running", "blocked"].includes(selectedAgent.status)
-      && request?.conversationId === conversationId && request?.planReview?.subagentId === selectedView.id
+      && request?.conversationId === conversationId && request?.planReview?.subagentId === selectedAgentId
       && (!selectedAgent.activePlanRequestId || selectedAgent.activePlanRequestId === request.requestId),
-    ) ?? undefined;
+    ) ?? undefined : undefined;
     return (
       <AgentDetail
-        key={`${conversationId}:${selectedView.id}`}
+        key={`${conversationId}:${selectedAgentId}`}
+        agentId={selectedAgentId}
+        title={selectedView?.title ?? ownedRequest?.displayName ?? ""}
         view={selectedView}
+        executionMetadata={visibleTranscript.executionMetadata}
+        isLive={transcriptIsLive}
         source={selectedAgent}
         planRequest={planRequest}
         onBack={() => setSelectedAgentId(null)}
@@ -538,13 +574,21 @@ export const SubagentsTab = () => {
   }
 
   const overviewViews = views.filter((view) => {
-    if (["error", "cancelled"].includes(view.effectiveStatus)) return false;
+    if (!["error", "cancelled"].includes(view.effectiveStatus)) return true;
     const source = subagentsById.get(view.id)!;
-    const latestStatus = source.transcriptMessages?.filter((message) => message.role === "assistant").at(-1)?.terminalStatus;
-    return view.canStop || (latestStatus !== "failed" && latestStatus !== "interrupted");
+    // A rejected dispatch is retained by its real parent tool record. A child
+    // which actually worked keeps a route to its failed/interrupted journal.
+    return Boolean((source.startedAt ?? 0) > 0 || (source.iteration ?? 0) > 0 || (source.toolCallCount ?? 0) > 0
+      || source.transcriptMessages?.some((message) => message.role === "assistant"
+        && (message.content.trim() || message.blocks?.some((block) => block.type === "tool_call"
+          || block.type === "process" || block.type === "text" && block.content.trim()))));
   });
-  const activeViews = overviewViews.filter((view) => view.canStop);
-  const completedViews = overviewViews.filter((view) => !view.canStop);
+  const recencyFor = (view: AgentView) => {
+    const source = subagentsById.get(view.id)!;
+    return source.completedAt ?? source.lastProgressAt ?? source.lastEventAt ?? source.startedAt ?? source.acceptedAt ?? 0;
+  };
+  const activeViews = overviewViews.filter((view) => view.canStop).sort((left, right) => recencyFor(right) - recencyFor(left));
+  const completedViews = overviewViews.filter((view) => !view.canStop).sort((left, right) => recencyFor(right) - recencyFor(left));
   const waitingCount = activeViews.filter((view) => view.status !== "running").length;
   const groups = [
     { key: "active", label: t("进行中"), items: activeViews, initialLimit: 4 },
@@ -558,19 +602,26 @@ export const SubagentsTab = () => {
           const items = group.items;
           if (items.length === 0 && group.key !== "active") return null;
           const disclosureKey = `${conversationId}:${group.key}`;
-          const expanded = expandedGroups.has(disclosureKey);
-          const visibleItems = expanded ? items : items.slice(0, group.initialLimit);
+          const visibleLimit = visibleGroupLimits.get(disclosureKey) ?? group.initialLimit;
+          const visibleItems = items.slice(0, visibleLimit);
+          const expanded = visibleItems.length === items.length;
+          // bw7M passes the entire active section as its increment; completed
+          // history uses EwI5's default increment of 50. Forty retained children
+          // therefore render ten rows followed by "Show 30 more".
+          const increment = group.key === "active" ? items.length : 50;
+          const nextRevealCount = Math.min(items.length - visibleItems.length, increment);
 
           return (
             <section
               key={group.key}
               className="subagents-group"
+              data-group={group.key}
               aria-label={t("{label}，{count} 项", { label: group.label, count: items.length })}
             >
-              <div className="subagents-group-heading">
-                <span>{group.key === "active" ? t("已开启") : t("完成")} · {items.length}</span>
-                {group.key === "active" && waitingCount > 0 && <span>{t("{count} 个等待中", { count: waitingCount })}</span>}
-              </div>
+              <h2 className="subagents-group-heading">
+                <span className="subagents-group-title">{group.key === "active" ? t("已开启") : t("完成")} · {items.length}</span>
+                {group.key === "active" && waitingCount > 0 && <span className="subagents-group-waiting">{t("{count} 个等待中", { count: waitingCount })}</span>}
+              </h2>
               <div className="subagents-list">
                 {group.key === "active" && items.length === 0 && <div className="subagents-group-empty">{t("没有已开启的子代理")}</div>}
                 {visibleItems.map((view) => (
@@ -579,19 +630,18 @@ export const SubagentsTab = () => {
                     view={view}
                     source={subagentsById.get(view.id)!}
                     onOpen={() => {
-                      setSelectedAgentId(view.id);
+                      setSelectedAgentId(view.id, view.title);
                     }}
                   />
                 ))}
               </div>
               {items.length > group.initialLimit && <button type="button" className="subagents-show-more"
-                aria-expanded={expanded} aria-label={expanded ? t("收起{label}子智能体", { label: group.label }) : t("再显示 {count} 个{label}子智能体", { count: items.length - group.initialLimit, label: group.label })}
-                onClick={() => setExpandedGroups((current) => {
-                  const next = new Set(current);
-                  if (next.has(disclosureKey)) next.delete(disclosureKey);
-                  else next.add(disclosureKey);
+                aria-expanded={visibleItems.length > group.initialLimit} aria-label={expanded ? t("收起{label}子智能体", { label: group.label }) : t("再显示 {count} 个{label}子智能体", { count: nextRevealCount, label: group.label })}
+                onClick={() => setVisibleGroupLimits((current) => {
+                  const next = new Map(current);
+                  next.set(disclosureKey, expanded ? group.initialLimit : Math.min(items.length, visibleLimit + increment));
                   return next;
-                })}>{expanded ? t("收起") : t("再显示 {count} 个", { count: items.length - group.initialLimit })}</button>}
+                })}>{expanded ? t("收起") : t("再显示 {count} 个", { count: nextRevealCount })}</button>}
             </section>
           );
         })}

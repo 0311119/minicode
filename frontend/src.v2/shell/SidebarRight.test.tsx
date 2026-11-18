@@ -1773,7 +1773,7 @@ describe("SidebarRight activity", () => {
     expect(useAppStore.getState().rightStackTab).toBe("subagents");
     const agentsTab = screen.getByRole("tab", { name: "打开子智能体" });
     const agentsTabFrame = agentsTab.closest<HTMLElement>(".mc-sidebar-right-tab-frame");
-    expect(agentsTab.querySelector("svg.lucide-bot")).toBeTruthy();
+    expect(agentsTab.querySelector('svg[data-source-icon="robot-light-16"]')).toBeTruthy();
     expect(agentsTabFrame?.dataset.sidebarTabFrame).toBe("subagents");
     await waitFor(() => expect(scrollIntoViewMock).toHaveBeenCalled());
     expect(scrollIntoViewMock.mock.instances.at(-1)).toBe(agentsTabFrame);
