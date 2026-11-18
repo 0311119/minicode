@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { HeaderBar } from "./HeaderBar";
+import { ChatActionsButton } from "./ChatActionsButton";
 import { useAppStore, waitComposerDraftRecovery } from "../stores";
 import { emptyComposerDraft, flushComposerDrafts } from "../stores/composer-drafts";
 import { handleSessionEvent } from "../chat/sessionEvents";
@@ -80,4 +81,22 @@ it("returns to an authored local draft and forwards to a real conversation throu
     client_command_type: "conversation.switch", conversation: { id: "B", title: "B", workspace_root: "C:/project", messages: [] } } as ServerEvent, buffers));
   expect(useAppStore.getState()).toMatchObject({ conversationId: "B", activeConversationDraftId: null, pendingConversationSwitchId: null });
   expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+});
+
+it("mounts the thread actions dropdown trigger next to the native conversation title and opens the real menu", async () => {
+  const { container, unmount } = render(
+    <>
+      <HeaderBar nativeTitlebar showConversationTitle leftPanelAvailable leftPanelOpen rightPanelAvailable rightPanelOpen
+        onToggleLeftPanel={() => {}} onToggleRightPanel={() => {}} />
+      <ChatActionsButton />
+    </>,
+  );
+  const titleContainer = container.querySelector(".mc-header-thread-title")!;
+  expect(titleContainer.querySelector(".mc-header-thread-title-text")?.textContent).toBe("A");
+  const trigger = titleContainer.querySelector('button[aria-label="聊天操作"]') as HTMLButtonElement;
+  expect(trigger).toBeTruthy();
+  expect(trigger.classList.contains("mc-header-thread-menu-trigger")).toBe(true);
+  fireEvent.click(trigger);
+  expect(await screen.findByRole("menuitem", { name: "重命名" })).toBeTruthy();
+  unmount();
 });

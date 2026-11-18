@@ -2,6 +2,7 @@ import { useI18n } from "../i18n";
 import {
   ArrowLeft,
   ArrowRight,
+  Folder,
   Minus,
   LoaderCircle,
   Monitor,
@@ -11,12 +12,14 @@ import {
   Square,
   Copy,
   SquareTerminal,
+  SquarePen,
   Wifi,
   WifiOff,
   X,
-} from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
-import { desktop, isDesktop, runtime, type DesktopMenuKey } from "../desktop/runtime";
+} from "../lib/icons";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
+import { desktop, isDesktop, runtime, type DesktopMenuKey, type DesktopWindowState } from "../desktop/runtime";
+import { getMacTitlebarInset } from "../desktop/platform";
 import { useAppStore } from "../stores";
 import { getConnectionPresentation } from "./connectionPresentation";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
@@ -24,7 +27,25 @@ import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import { pushToast } from "../overlays/ToastContainer";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 
+let threadActionsHost: HTMLSpanElement | null = null;
+const threadActionsHostListeners = new Set<() => void>();
+const setThreadActionsHost = (node: HTMLSpanElement | null) => {
+  if (threadActionsHost === node) return;
+  threadActionsHost = node;
+  for (const listener of threadActionsHostListeners) listener();
+};
+export const subscribeThreadActionsHost = (listener: () => void) => {
+  threadActionsHostListeners.add(listener);
+  return () => { threadActionsHostListeners.delete(listener); };
+};
+export const getThreadActionsHost = () => threadActionsHost;
+
 interface HeaderBarProps {
+  nativeTitlebar?: boolean;
+  leadingWidth?: number;
+  showConversationTitle?: boolean;
+  chatActionsRef?: Ref<HTMLDivElement>;
+  rightTabsRef?: Ref<HTMLDivElement>;
   leftPanelControls?: string;
   leftPanelAvailable: boolean;
   leftPanelOpen: boolean;
@@ -40,6 +61,11 @@ type HistoryTarget = { kind: "conversation" | "draft"; id: string };
 const historyTargetKey = (target: HistoryTarget) => `${target.kind}:${target.id}`;
 
 export const HeaderBar = ({
+  nativeTitlebar = false,
+  leadingWidth,
+  showConversationTitle,
+  chatActionsRef,
+  rightTabsRef,
   leftPanelControls,
   leftPanelAvailable,
   leftPanelOpen,
@@ -83,6 +109,8 @@ export const HeaderBar = ({
   }, tr);
   const projectName = workingDirectory.split(/[\\/]/).filter(Boolean).pop() || "MiniCode";
   const conversationId = useAppStore((state) => state.conversationId);
+  const conversationTitle = useAppStore((state) =>
+    state.conversations.find((item) => item.id === (state.pendingConversationSwitchId || state.conversationId))?.title);
   const activeDraftId = useAppStore((state) => state.activeConversationDraftId && state.conversationDrafts[state.activeConversationDraftId]
     ? state.activeConversationDraftId : null);
   const pendingSwitch = useAppStore((state) => state.pendingConversationSwitchId);
@@ -123,19 +151,41 @@ export const HeaderBar = ({
     return () => { window.removeEventListener("navigate-back", back); window.removeEventListener("navigate-forward", forward); };
   }, [history, pendingSwitch]);
   const [menu, setMenu] = useState<{ key: DesktopMenuKey; x: number; y: number } | null>(null);
-  const [windowMaximized, setWindowMaximized] = useState(false);
+  const [windowState, setWindowState] = useState<DesktopWindowState>(() => ({
+    isMaximized: false,
+    isFocused: document.hasFocus(),
+    isFullScreen: nativeTitlebar && window.matchMedia("(display-mode: fullscreen)").matches,
+    zoomFactor: 1,
+  }));
   useEffect(() => {
     if (!isDesktop()) return;
     const controls = desktop()!.windowControls;
-    const unsubscribe = controls.onStateChanged(state => setWindowMaximized(state.isMaximized));
-    void controls.getState().then(state => setWindowMaximized(state.isMaximized));
+    const unsubscribe = controls.onStateChanged(setWindowState);
+    void controls.getState().then(setWindowState);
     return unsubscribe;
   }, []);
+  const windowMaximized = windowState.isMaximized;
   const browserEditTarget = useRef<HTMLElement | null>(null);
   const editSelection = (command: string) => {
     browserEditTarget.current?.focus({ preventScroll: true });
     document.execCommand(command);
   };
+  const titleTextRef = useRef<HTMLSpanElement | null>(null);
+  const [titleTruncated, setTitleTruncated] = useState(false);
+  const effectiveThreadTitle = nativeTitlebar && showConversationTitle && (conversationTitle || rightPanelOpen)
+    ? (conversationTitle || tr("聊天")) : "";
+  useLayoutEffect(() => {
+    const node = titleTextRef.current;
+    if (!node) { setTitleTruncated(false); return; }
+    const update = () => setTitleTruncated(node.scrollWidth > node.clientWidth + 1);
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [effectiveThreadTitle]);
+  useEffect(() => () => setThreadActionsHost(null), []);
+
   const browserMenuItems = (key: DesktopMenuKey): ContextMenuItem[] => {
     const state = useAppStore.getState();
     if (key === "file") return [
@@ -158,8 +208,10 @@ export const HeaderBar = ({
   };
 
   return (
-    <header className="header-bar mc-header">
-      <div className="mc-header-start">
+    <header className="header-bar mc-header" style={nativeTitlebar ? {
+      "--spacing-token-safe-header-left": `${getMacTitlebarInset(navigator.userAgent, windowState.isFullScreen) / windowState.zoomFactor + 6}px`,
+    } as CSSProperties : undefined}>
+      <div className="mc-header-start" style={nativeTitlebar ? { minWidth: leadingWidth } : undefined}>
         <button type="button" className="mc-titlebar-navigation" aria-label={tr("上一条访问的对话")} title={tr("后退")} disabled={Boolean(pendingSwitch) || history.index <= 0} onClick={() => navigateHistory(history.index - 1)}><ArrowLeft size={16} /></button>
         <button type="button" className="mc-titlebar-navigation" aria-label={tr("下一条访问的对话")} title={tr("前进")} disabled={Boolean(pendingSwitch) || history.index >= history.targets.length - 1} onClick={() => navigateHistory(history.index + 1)}><ArrowRight size={16} /></button>
         {leftPanelAvailable && (
@@ -173,10 +225,15 @@ export const HeaderBar = ({
             <PanelLeft />
           </IconButton>
         )}
+        {nativeTitlebar && leftPanelAvailable && !leftPanelOpen && (
+          <IconButton label={tr("新聊天")} onClick={() => window.dispatchEvent(new Event("new-conversation"))}>
+            <SquarePen />
+          </IconButton>
+        )}
       </div>
 
       <div className="mc-header-center">
-        <nav className="mc-titlebar-menus" aria-label={tr("应用菜单")}>
+        {!nativeTitlebar && <nav className="mc-titlebar-menus" aria-label={tr("应用菜单")}>
           {([['file', tr("文件")], ['edit', tr("编辑")], ['view', tr("视图")], ['help', tr("帮助")]] as const).map(([key, label]) => <button key={key} type="button" aria-haspopup="menu" aria-expanded={menu?.key === key} onMouseDown={(event) => event.preventDefault()} onClick={(event) => {
             const native = desktop();
             if (native) {
@@ -188,9 +245,16 @@ export const HeaderBar = ({
               setMenu(menu?.key === key ? null : { key, x: bounds.left, y: bounds.bottom + 4 });
             }
           }}>{label}</button>)}
-        </nav>
+        </nav>}
+        {nativeTitlebar && showConversationTitle && (conversationTitle || rightPanelOpen) && (
+          <span className="mc-header-thread-title" title={conversationTitle || tr("聊天")}>
+            {conversationTitle && <Folder size={16} aria-hidden="true" />}
+            <span ref={titleTextRef} className="mc-header-thread-title-text" data-truncated={titleTruncated ? "true" : undefined}>{conversationTitle || tr("聊天")}</span>
+            {conversationTitle && <span ref={setThreadActionsHost} className="mc-header-thread-actions-host" />}
+          </span>
+        )}
         <span className="mc-header-project-accessible" aria-label={projectName} title={workingDirectory || "MiniCode"} />
-        <div className="mc-header-drag-region" onDoubleClick={() => desktop()?.windowControls.maximize()} />
+        <div className="mc-header-drag-region" onDoubleClick={nativeTitlebar ? undefined : () => desktop()?.windowControls.maximize()} />
       </div>
 
       <div className="mc-header-end">
@@ -211,7 +275,7 @@ export const HeaderBar = ({
             >
               <SquareTerminal />
             </IconButton>}
-            <IconButton
+            {!nativeTitlebar && <IconButton
               label={rightPanelOpen ? tr("关闭右侧栏") : tr("打开右侧栏")}
               onClick={onToggleRightPanel}
               active={rightPanelOpen}
@@ -219,7 +283,7 @@ export const HeaderBar = ({
               expanded={rightPanelOpen}
             >
               <PanelRight />
-            </IconButton>
+            </IconButton>}
           </>
         )}
         <span
@@ -238,7 +302,19 @@ export const HeaderBar = ({
         </span>
         </>}
 
-        {isDesktop() && (
+        {nativeTitlebar && <>
+          <div ref={chatActionsRef} className="mc-header-chat-actions" />
+          <div ref={rightTabsRef} className="mc-header-right-tabs" />
+          {rightPanelAvailable && <IconButton
+            label={rightPanelOpen ? tr("关闭右侧栏") : tr("打开右侧栏")}
+            onClick={onToggleRightPanel}
+            active={rightPanelOpen}
+            ariaControls={rightPanelControls}
+            expanded={rightPanelOpen}
+            className="mc-header-right-toggle"
+          ><PanelRight /></IconButton>}
+        </>}
+        {!nativeTitlebar && isDesktop() && (
           <div className="mc-window-controls">
             <WindowControlButton label={tr("最小化")} onClick={() => desktop()?.windowControls.minimize()}>
               <Minus size={14} />
@@ -261,6 +337,7 @@ const IconButton = ({
   active,
   ariaControls,
   buttonRef,
+  className = "",
   children,
   expanded,
   label,
@@ -269,6 +346,7 @@ const IconButton = ({
   active?: boolean;
   ariaControls?: string;
   buttonRef?: Ref<HTMLButtonElement>;
+  className?: string;
   children: ReactNode;
   expanded?: boolean;
   label: string;
@@ -281,7 +359,7 @@ const IconButton = ({
     aria-label={label}
     aria-controls={ariaControls}
     aria-expanded={expanded}
-    className="btn-ghost mc-icon-button mc-header-icon-button"
+    className={`btn-ghost mc-icon-button mc-header-icon-button ${className}`}
     data-active={active ? "true" : "false"}
     onClick={onClick}
   >

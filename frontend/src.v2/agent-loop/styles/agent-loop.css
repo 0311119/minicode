@@ -107,14 +107,14 @@
 .agent-loop-user-cell .user-cell-wrap {
   align-items: flex-end;
   align-self: flex-end;
-  width: 70%;
-  max-width: 70%;
+  width: 100%;
+  max-width: 100%;
   margin: 0 0 0 auto;
 }
 
 .agent-loop-user-cell .edit-bubble-wrap {
   justify-content: flex-end;
-  max-width: 100%;
+  max-width: 70%;
 }
 
 /* 用户气泡的表面/几何由 ui-polish 的 .user-cell-bubble 单一定义
@@ -791,11 +791,154 @@
   margin: 0;
 }
 
+/* ── Subagent inline completion group (oHw9 -> AQ20 -> q5qu) ──────────── */
+
+.agent-loop-subagent-activity {
+  min-width: 0;
+  position: relative;
+  overflow: visible;
+  padding-block: 0;
+  font-family: var(--font-ui);
+  font-size: var(--mc-font-reading);
+  line-height: 20px;
+}
+
+.agent-loop-subagent-inline-group {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 6px;
+  font-family: var(--font-ui);
+  font-size: var(--mc-font-reading);
+  font-weight: inherit;
+  line-height: 20px;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.agent-loop-subagent-avatars {
+  display: inline-flex;
+  height: 20px;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-loop-subagent-avatar-chip,
+.agent-loop-subagent-avatar-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.agent-loop-subagent-avatar-button {
+  cursor: pointer;
+  border-radius: 9999px;
+}
+
+.agent-loop-subagent-avatar-button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.agent-loop-subagent-avatars .mc-agent-avatar {
+  --agent-avatar-size: 16px;
+}
+
+.agent-loop-subagent-summary {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.agent-loop-subagent-name {
+  display: inline;
+}
+
+.agent-loop-subagent-name[role="button"],
+.agent-loop-subagent-more {
+  cursor: pointer;
+  border-radius: calc(0.25rem * 1.25);
+  text-align: start;
+}
+
+.agent-loop-subagent-more {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  vertical-align: baseline;
+}
+
+@media (hover: hover) {
+  .agent-loop-subagent-name[role="button"]:hover,
+  .agent-loop-subagent-more:hover {
+    color: var(--text-primary);
+  }
+}
+
+.agent-loop-subagent-name[role="button"]:focus-visible,
+.agent-loop-subagent-more:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 0;
+}
+
+/* ── User message horizontal image strip overflow fade ───────────────── */
+
+@property --user-strip-left-fade {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --user-strip-right-fade {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes agent-loop-user-strip-fade-x {
+  0% {
+    --user-strip-left-fade: 0px;
+    --user-strip-right-fade: 24px;
+  }
+  0.1%, 99.9% {
+    --user-strip-left-fade: 24px;
+    --user-strip-right-fade: 24px;
+  }
+  to {
+    --user-strip-left-fade: 24px;
+    --user-strip-right-fade: 0px;
+  }
+}
+
+@supports (animation-timeline: scroll(self x)) {
+  .agent-loop-user-cell .user-cell-images {
+    mask-image: linear-gradient(
+      to right,
+      transparent 0%,
+      #000 var(--user-strip-left-fade) calc(100% - var(--user-strip-right-fade)),
+      transparent 100%
+    );
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent 0%,
+      #000 var(--user-strip-left-fade) calc(100% - var(--user-strip-right-fade)),
+      transparent 100%
+    );
+    animation: agent-loop-user-strip-fade-x linear both;
+    animation-timeline: scroll(self x);
+  }
+}
+
 /* ── Responsive ──────────────────────────────────────────────────────── */
 
 @media (max-width: 820px) {
-  .agent-loop-user-cell .user-cell-wrap {
-    width: min(92%, 760px);
+  .agent-loop-user-cell .edit-bubble-wrap {
     max-width: min(92%, 760px);
   }
 

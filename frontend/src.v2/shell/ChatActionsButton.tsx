@@ -1,7 +1,9 @@
 import { useI18n } from "../i18n";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { MoreHorizontal } from "../lib/icons";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
+import { ChevronDown, MoreHorizontal } from "../lib/icons";
 import { ContextMenu } from "../components/ContextMenu";
+import { getThreadActionsHost, subscribeThreadActionsHost } from "./HeaderBar";
 import { useAppStore } from "../stores";
 import type { ClientCommand } from "../protocol/events";
 import { commandResultSucceeded, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
@@ -94,21 +96,37 @@ export function ChatActionsButton() {
   const existingAutomation = inventory?.tasks.find(task => task.conversation_id === owner?.id);
   const showAutomation = canLoadAutomations && (existingAutomation || automationEligibility === "eligible" || automationEligibility === "turn_in_progress");
   const workspaceItems = useWorkspaceOpenMenu(owner && (!owner.environment || owner.environment === "local") ? owner.workspaceRoot : undefined, Boolean(menu));
+  const titleHost = useSyncExternalStore(subscribeThreadActionsHost, getThreadActionsHost, () => null);
   const windowItems = [
     ...(owner && canOpenThreadWindow(owner) ? [{ label: tr("在新窗口中打开"), icon: sourceIcon("new-window"), onClick: () => void openThreadWindow(owner.id) }] : []),
     ...workspaceItems,
   ];
-
-  return <>
-    <button type="button" className="btn-ghost mc-icon-button" aria-label={tr("聊天操作")} title={tr("聊天操作")}
-      aria-haspopup="menu" aria-expanded={Boolean(menu)} disabled={!conversation || Boolean(pendingOwner) || busy}
+  const trigger = (
+    <button
+      type="button"
+      className={titleHost ? "btn-ghost mc-icon-button mc-header-thread-menu-trigger" : "btn-ghost mc-icon-button"}
+      aria-label={tr("聊天操作")}
+      title={tr("聊天操作")}
+      aria-haspopup="menu"
+      aria-expanded={Boolean(menu)}
+      disabled={!conversation || Boolean(pendingOwner) || busy}
       onClick={(event) => {
         if (menu) { closeMenu(); return; }
         const requestedOwner = captureThreadActionOwner();
         if (!requestedOwner) return;
         const rect = event.currentTarget.getBoundingClientRect();
-        setMenu({ position: { x: rect.right - 228, y: rect.bottom + 6 }, owner: requestedOwner });
-      }}><MoreHorizontal size={17} /></button>
+        const x = titleHost
+          ? Math.max(8, Math.min(rect.left, window.innerWidth - 236))
+          : rect.right - 228;
+        setMenu({ position: { x, y: rect.bottom + 6 }, owner: requestedOwner });
+      }}
+    >
+      {titleHost ? <ChevronDown size={14} aria-hidden="true" /> : <MoreHorizontal size={16} />}
+    </button>
+  );
+
+  return <>
+    {titleHost ? createPortal(trigger, titleHost) : trigger}
     {menu && owner && owner.id === conversationId && !pendingOwner && <ContextMenu className="mc-chat-actions-menu" position={menu.position} onClose={closeMenu} items={[
       ...(!owner.archived ? [{ label: tr("重命名"), icon: sourceIcon("rename"), shortcut: formatShortcut(shortcutBindings.renameThread), onClick: () => void runThreadAction("renameThread", owner) },
         ...(owner.conversationType !== "side_chat"

@@ -736,3 +736,44 @@ it("preserves the reading position when a real earlier tool page is prepended", 
     scrollHeight.mockRestore();
   }
 });
+
+it("merges consecutive completed subagent collaboration rows into one inline sentence with per-agent navigation", () => {
+  useAppStore.setState({
+    conversationId: "subagent-owner",
+    rightPanelOpen: false,
+    rightStackTab: "tasks",
+    focusedSubagentId: null,
+    subagents: [
+      { id: "sub-1", role: "explore", teammateName: "Activity runtime review", status: "done" },
+      { id: "sub-2", role: "explore", teammateName: "Terminal osc52 validation", status: "done" },
+      { id: "sub-3", role: "explore", teammateName: "Surface reference review", status: "done" },
+    ],
+  });
+  const cells: AgentLoopProcessCell[] = [
+    { kind: "collaboration", id: "done-1", action: "completed", status: "success", entries: [{ agentId: "sub-1", agentLabel: "Activity runtime review" }], collapsed: false, createdAt: 1 },
+    { kind: "collaboration", id: "done-2", action: "completed", status: "success", entries: [{ agentId: "sub-2", agentLabel: "Terminal osc52 validation" }], collapsed: false, createdAt: 2 },
+    { kind: "activity", id: "between", activityKind: "genericTool", title: "Checked", status: "done", collapsed: true, startedAt: 3 },
+    { kind: "collaboration", id: "done-3", action: "completed", status: "success", entries: [{ agentId: "sub-3", agentLabel: "Surface reference review" }], collapsed: false, createdAt: 4 },
+  ];
+  const { container } = render(<AgentTimeline cells={cells} renderCell={renderCell} />);
+  const groups = container.querySelectorAll('[data-testid="subagent-activity-inline-group"]');
+  expect(groups).toHaveLength(2);
+  expect(groups[0].textContent).toBe("Activity runtime review和Terminal osc52 validation已完成");
+  expect(groups[0].querySelectorAll(".mc-agent-avatar")).toHaveLength(2);
+  expect(groups[1].textContent).toBe("Surface reference review已完成");
+  expect(groups[1].querySelectorAll(".mc-agent-avatar")).toHaveLength(1);
+
+  const first = screen.getByRole("button", { name: "打开子智能体：Activity runtime review" });
+  expect(first.tagName).toBe("SPAN");
+  fireEvent.click(first);
+  expect(useAppStore.getState()).toMatchObject({ focusedSubagentId: "sub-1", rightStackTab: "subagents", rightPanelOpen: true });
+
+  const second = screen.getByRole("button", { name: "打开子智能体：Terminal osc52 validation" });
+  fireEvent.keyDown(second, { key: "Enter" });
+  expect(useAppStore.getState().focusedSubagentId).toBe("sub-2");
+
+  const third = screen.getByRole("button", { name: "打开子智能体：Surface reference review" });
+  fireEvent.keyDown(third, { key: " " });
+  fireEvent.keyUp(third, { key: " " });
+  expect(useAppStore.getState().focusedSubagentId).toBe("sub-3");
+});

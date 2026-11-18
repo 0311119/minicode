@@ -1,7 +1,12 @@
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type React from "react";
+import { useShallow } from "zustand/react/shallow";
 import { PencilLine, TerminalSquare } from "../../lib/icons";
+import { AgentAvatar } from "../../components/AgentAvatar";
 import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
+import { agentsForReferences, projectAgentViews } from "../../lib/agent-view-model";
+import type { CollaborationCellState } from "../../chat/cells/cellTypes";
+import { useAppStore } from "../../stores";
 import type { AgentLoopProcessCell } from "../projection/project-turn";
 import type { RenderAgentCell } from "./AgentTurn";
 import { withStableRenderKeys } from "./renderKeys";
@@ -24,7 +29,7 @@ import { useProcessDisclosure } from "./useProcessDisclosure";
 import { useActivitySummary } from "./useActivitySummary";
 import { useI18n, type Translate, type TranslationKey, type Locale } from "../../i18n";
 
-type TimelineGroupKind = "work" | "thinking" | "narration" | "context" | "notice";
+type TimelineGroupKind = "work" | "thinking" | "narration" | "context" | "notice" | "subagent_completion";
 type TimelineGroup = {
   key: string;
   kind: TimelineGroupKind;
@@ -38,6 +43,9 @@ export const isProcessNarration = (cell: AgentLoopProcessCell): boolean => cell.
 const timelineGroupKind = (cell: AgentLoopProcessCell): TimelineGroupKind => {
   if (cell.kind === "thinking") {
     return isProcessNarration(cell) ? "narration" : "thinking";
+  }
+  if (cell.kind === "collaboration" && cell.action === "completed" && cell.entries.length > 0) {
+    return "subagent_completion";
   }
   if (cell.kind === "guardian_review" && cell.review.status !== "in_progress" || cell.kind === "guardian_warning") return "notice";
   if (cell.kind === "context_compaction") return "context";
@@ -59,10 +67,12 @@ const groupTimelineCells = (cells: AgentLoopProcessCell[]): TimelineGroup[] => {
     const segment = cellSegment(cell);
     const previous = groups.at(-1);
     const joinsPrevious = previous?.kind === kind && (
-      kind !== "work"
-      || (segment !== undefined && previous.segment === segment
-        && cell.kind !== "collaboration" && (cell.kind === "guardian_review" || workLabel(cell) !== undefined)
-        && previous.cells[0].kind !== "collaboration" && (previous.cells[0].kind === "guardian_review" || workLabel(previous.cells[0]) !== undefined))
+      kind === "subagent_completion"
+        ? cell.kind === "collaboration" && previous.cells[0]?.kind === "collaboration" && previous.cells[0].status === cell.status
+        : kind !== "work"
+          || (segment !== undefined && previous.segment === segment
+            && cell.kind !== "collaboration" && (cell.kind === "guardian_review" || workLabel(cell) !== undefined)
+            && previous.cells[0].kind !== "collaboration" && (previous.cells[0].kind === "guardian_review" || workLabel(previous.cells[0]) !== undefined))
     );
     if (joinsPrevious) {
       previous.cells.push(cell);
@@ -323,6 +333,167 @@ function CollapsibleThinkingCell({ cell, renderCell }: { cell: Extract<AgentLoop
   );
 }
 
+const OPAQUE_SUBAGENT_IDENTITY = /^(?:(?:subagent|agent|thread|call|session|run)[-_:][\w-]+|[a-f0-9]{8,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
+
+function completionSuffixForStatus(status: CollaborationCellState["status"], count: number, t: Translate, locale: Locale): string {
+  if (locale === "en-US") {
+    if (status === "failed") return " finished with errors";
+    if (status === "partial") return " made progress";
+    if (status === "cancelled") return count === 1 ? " was interrupted" : " were interrupted";
+    return " finished";
+  }
+  if (status === "failed") return t("失败");
+  if (status === "partial") return t("部分完成");
+  if (status === "cancelled") return t("已停止");
+  return t("已完成");
+}
+
+const SubagentCompletionGroup = memo(function SubagentCompletionGroup({
+  cells,
+}: {
+  cells: CollaborationCellState[];
+}) {
+  const { t, locale } = useI18n();
+  const dedupedEntries = useMemo(() => {
+    const seen = new Set<string>();
+    const list: CollaborationCellState["entries"] = [];
+    for (const cell of cells) {
+      for (const entry of cell.entries) {
+        const key = entry.agentId.trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        list.push(entry);
+      }
+    }
+    return list;
+  }, [cells]);
+  const agentIds = useMemo(() => dedupedEntries.map((entry) => entry.agentId), [dedupedEntries]);
+  const activeConversationId = useAppStore((state) => state.conversationId);
+  const activeAgents = useAppStore(useShallow((state) => agentsForReferences(state.subagents, agentIds)));
+  const ownerElsewhere = useAppStore((state) => activeAgents.length === 0 && Object.entries(state.conversationAgentStates).some(
+    ([id, conv]) => id !== state.conversationId && agentsForReferences(conv.subagents, agentIds).length > 0,
+  ));
+  const views = useMemo(() => projectAgentViews(activeAgents), [activeAgents]);
+  const agentFor = (id: string) => {
+    const exact = views.find((agent) => agent.id === id || agent.identityKey === id);
+    if (exact) return exact;
+    const named = views.filter((agent) => agent.teammateName === id);
+    return named.length === 1 ? named[0] : undefined;
+  };
+  const items = dedupedEntries.map((entry) => {
+    const agent = agentFor(entry.agentId);
+    const namedLabel = entry.agentLabel && !OPAQUE_SUBAGENT_IDENTITY.test(entry.agentLabel) && !["Agent", "子智能体", "子任务"].includes(entry.agentLabel)
+      ? entry.agentLabel : "";
+    const title = agent?.title && agent.title !== "子任务" ? agent.title : "";
+    const identityName = entry.agentIdentity?.split("/").filter(Boolean).at(-1);
+    const namedIdentity = identityName && !OPAQUE_SUBAGENT_IDENTITY.test(identityName) ? identityName : "";
+    const namedId = !entry.agentRecipientConfirmed && !OPAQUE_SUBAGENT_IDENTITY.test(entry.agentId)
+      ? entry.agentId.split("/").filter(Boolean).at(-1) : "";
+    const label = entry.agentId ? title || namedLabel || namedIdentity || namedId || t("子智能体") : "";
+    const canOpen = Boolean(entry.agentId.trim() && (agent || (entry.agentStatus && !ownerElsewhere)) && activeConversationId);
+    const open = () => {
+      const store = useAppStore.getState();
+      if (!agent && entry.agentStatus && activeConversationId) {
+        store.addSubagent({
+          id: entry.agentId,
+          role: "subagent",
+          status: entry.agentStatus,
+          displayName: label,
+          agentPath: entry.agentIdentity,
+        }, activeConversationId);
+      }
+      store.setFocusedSubagentId(agent?.id ?? entry.agentId, label);
+      store.setRightStackTab("subagents");
+    };
+    return {
+      id: entry.agentId,
+      label,
+      seed: agent?.avatarSeed ?? entry.agentId,
+      canOpen,
+      open,
+    };
+  });
+  if (items.length === 0) return null;
+
+  const status = cells[0]?.status ?? "success";
+  const suffix = completionSuffixForStatus(status, items.length, t, locale);
+  const namedCount = items.length > 3 ? 2 : items.length;
+  const joinPair = locale === "en-US" ? " and " : "和";
+  const joinComma = locale === "en-US" ? ", " : "、";
+  const moreLabel = locale === "en-US" ? `${items.length - 2} more` : `其他 ${items.length - 2} 个`;
+  const renderName = (item: typeof items[number], key: string) => item.canOpen ? (
+    <span
+      key={key}
+      className="agent-loop-subagent-name"
+      role="button"
+      tabIndex={0}
+      aria-label={`打开子智能体：${item.label}`}
+      title={`查看 ${item.label} 的工作记录`}
+      onClick={item.open}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") event.preventDefault();
+        if (event.key === "Enter") item.open();
+      }}
+      onKeyUp={(event) => {
+        if (event.key === " ") {
+          event.preventDefault();
+          item.open();
+        }
+      }}
+    >
+      {item.label}
+    </span>
+  ) : (
+    <span key={key} className="agent-loop-subagent-name">{item.label}</span>
+  );
+
+  const openList = () => {
+    useAppStore.getState().setRightStackTab("subagents");
+  };
+
+  return (
+    <div className="chat-turn-process-cell agent-loop-process-cell agent-loop-subagent-activity" data-status={status}>
+      <section className="agent-loop-subagent-inline-group" data-testid="subagent-activity-inline-group">
+        <span className="agent-loop-subagent-avatars">
+          {items.slice(0, 4).map((item, index) => {
+            const avatar = <AgentAvatar identityKey={item.seed} size="small" showStatus={false} />;
+            return index < namedCount || !item.canOpen ? (
+              <span key={item.id} className="agent-loop-subagent-avatar-chip">{avatar}</span>
+            ) : (
+              <button
+                key={item.id}
+                type="button"
+                className="agent-loop-subagent-avatar-button"
+                aria-label={`打开子智能体：${item.label}`}
+                title={item.label}
+                onClick={item.open}
+              >
+                {avatar}
+              </button>
+            );
+          })}
+        </span>
+        <span className="agent-loop-subagent-summary">
+          {items.length === 1 && <>{renderName(items[0], items[0].id)}{suffix}</>}
+          {items.length === 2 && <>{renderName(items[0], items[0].id)}{joinPair}{renderName(items[1], items[1].id)}{suffix}</>}
+          {items.length === 3 && <>{renderName(items[0], items[0].id)}{joinComma}{renderName(items[1], items[1].id)}{joinPair}{renderName(items[2], items[2].id)}{suffix}</>}
+          {items.length > 3 && <>
+            {renderName(items[0], items[0].id)}{joinComma}{renderName(items[1], items[1].id)}{joinPair}
+            {activeConversationId ? (
+              <button type="button" className="agent-loop-subagent-more" onClick={openList}>
+                {moreLabel}
+              </button>
+            ) : (
+              moreLabel
+            )}
+            {suffix}
+          </>}
+        </span>
+      </section>
+    </div>
+  );
+});
+
 export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, showAllOpenWork = false, expandWorkGroups = false, showCompletedReasoning = false, isRunning = false, onHistoryStartReached }: { cells: AgentLoopProcessCell[]; renderCell: RenderAgentCell; showAllOpenWork?: boolean; expandWorkGroups?: boolean; showCompletedReasoning?: boolean; isRunning?: boolean; onHistoryStartReached?: () => void }) {
   const groups = useMemo(() => groupTimelineCells(cells), [cells]);
   const firstWorkGroup = groups.find((group) => group.kind === "work");
@@ -336,6 +507,14 @@ export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, sh
       if (event.deltaY < 0 && !(event.target as Element).closest(".agent-loop-timeline-group-items")) onHistoryStartReached?.();
     }}>
       {groups.map((group) => {
+        if (group.kind === "subagent_completion") {
+          return (
+            <SubagentCompletionGroup
+              key={group.key}
+              cells={group.cells as CollaborationCellState[]}
+            />
+          );
+        }
         if (group.kind === "thinking") {
           return group.cells
             .filter((cell) => (
