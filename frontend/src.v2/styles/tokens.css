@@ -24,8 +24,12 @@
   --codex-base-accent: #339cff;
   --codex-base-surface: #181818;
   --codex-base-ink: #ffffff;
+  --codex-icon-primary: rgb(from var(--codex-base-ink) r g b / .904);
+  --codex-editor-find-match-background: rgb(14, 42, 69);
   --codex-background-secondary-soft-alpha: rgb(from var(--codex-base-ink) r g b / .078);
-  --desktop-shell-background: #202020;
+  --codex-background-neutral-soft-alpha: rgb(from var(--codex-base-ink) r g b / .032);
+  --desktop-shell-background: #262628;
+  --app-color-background-editor-opaque: rgb(40, 40, 40);
   --desktop-frame-border: #ffffff0d;
   --desktop-edge-glow: none;
 
@@ -37,7 +41,7 @@
      Neutral charcoal planes keep prose and the editor in one workbench. ──── */
   --surface-sunken:  oklch(0.185 0 0);
   --surface-base:    #181818;
-  --surface-sidebar: oklch(0.2435 0 0);
+  --surface-sidebar: oklch(0.235 0.002 286);
   --surface-page:    var(--surface-base);
   --surface-soft:    oklch(0.260 0 0);
   --surface-selected: color-mix(in oklab, var(--text-primary) 5%, transparent);
@@ -52,6 +56,7 @@
   --workbench-tool: oklch(0.255 0 0);
   --workbench-hover: oklch(0.285 0 0);
   --workbench-active: oklch(0.315 0 0);
+  --composer-background: oklch(0.325 0 0);
 
   /* Code surfaces and syntax follow the app theme, independently of prose. */
   --editor-background: #181818;
@@ -108,6 +113,8 @@
   /* Neutral interaction colors shared by controls, links and selected text. */
   --accent-primary:   #339cff;
   --accent-secondary: oklch(0.76 0 0);
+  --codex-link-primary-text: #339cff;
+  --codex-link-primary-text-hover: #0285ff;
   --accent-strong:    oklch(0.93 0 0);
   --accent-hover:     oklch(0.90 0 0);
   --accent-active:    oklch(0.70 0 0);
@@ -132,6 +139,10 @@
   --sidebar-pin-drop-info: #63a8f8;
   --state-info-soft:    oklch(0.76 0 0 / 0.12);
   --app-color-accent-red: #ff6764;
+  --color-background-danger-soft-alpha: color-mix(in srgb, #fa423e 16%, transparent);
+  --color-background-danger-soft-alpha-hover: color-mix(in srgb, #fa423e 30%, transparent);
+  --color-text-danger: #e02e2a;
+  --color-text-danger-soft-alpha: #fa423e;
   --app-color-accent-green: #40c977;
   --app-color-accent-yellow: #ffd240;
   --app-color-accent-purple: #924ff7;
@@ -152,7 +163,8 @@
   --font-app:   -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-brand: "OpenAI Sans", var(--font-app);
   --font-ui:    var(--font-app);
-  --font-ui-weight: var(--fw-regular);
+  --font-ui-weight: 430;
+  --font-ui-size: 14px;
   --codex-switch-track-checked: #0285ff;
   --app-color-accent-blue: #0285ff;
   --font-mono:  "SFMono-Regular", Menlo, Consolas, "Liberation Mono", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;
@@ -165,20 +177,28 @@
   --editor-font-size: calc(14px * var(--code-text-scale));
   --editor-line-height: calc(22px * var(--code-text-scale));
 
-  /* ── Font sizes (11) — dense chrome, readable 15–16px prose.
-     All sizes scale with the user's GeneralTab text-size preference. ── */
-  --text-3xs:  calc(11px * var(--app-text-scale));
-  --text-2xs:  calc(12px * var(--app-text-scale));
-  --text-xxs:  calc(12px * var(--app-text-scale));
-  --text-chrome: calc(13px * var(--app-text-scale));
-  --text-xs:   calc(13px * var(--app-text-scale));
-  --text-sm:   calc(14px * var(--app-text-scale));
-  --text-base: calc(15px * var(--app-text-scale));
-  --text-md:   calc(16px * var(--app-text-scale));
-  --text-lg:   calc(18px * var(--app-text-scale));
-  --text-xl:   calc(20px * var(--app-text-scale));
-  --text-2xl:  calc(23px * var(--app-text-scale));
-  --text-3xl:  calc(26px * var(--app-text-scale));
+  /* ── Font sizes — aligned with Codex desktop F1Ti baseline (14px UI default).
+     applyTextScale() updates these dynamically via Math.round(base * scale). ── */
+  --text-xs:   12px;
+  --text-sm:   13px;
+  --text-base: 14px;
+  --text-lg:   16px;
+  --text-xl:   28px;
+  --text-2xl:  36px;
+  --text-3xl:  48px;
+  --text-4xl:  72px;
+  --text-dynamic-isle-row: 14px;
+  --text-heading-sm:  18px;
+  --text-heading-md:  20px;
+  --text-heading-lg:  24px;
+  --text-heading-app: 28px;
+
+  /* Compatibility aliases for existing components; derive from F1Ti tokens. */
+  --text-3xs:    calc(11px * var(--app-text-scale));
+  --text-2xs:    var(--text-xs);
+  --text-xxs:    var(--text-xs);
+  --text-chrome: var(--text-sm);
+  --text-md:     var(--text-lg);
 
   /* ── Leading (5) — Pillar 2.4 ─────────────────────────── */
   --leading-tight:   1.28;
@@ -247,39 +267,33 @@
 
   /* ── Easing ────────────────────────────────────────── */
   --easing-standard: ease;
-  --easing-css-default: ease;
-  --easing-css-out: ease-out;
-  /* Entrances decelerate over the whole duration instead of landing in the
-     first third, so surfaces settle rather than snap. */
-  --easing-enter: cubic-bezier(0.32, 0.72, 0, 1);
-  --easing-enter-snappy: cubic-bezier(0.23, 1, 0.32, 1);
+  --easing-enter: cubic-bezier(0.19, 1, 0.22, 1);
   --easing-exit: cubic-bezier(0.8, 0, 0.4, 1);
-  --easing-pulse: cubic-bezier(0.42, 0, 0.18, 1);
   --easing-status-sweep: cubic-bezier(0.2, 0.7, 0.25, 1);
-  /* Panels settle without overshooting the text baseline. */
-  --easing-spring: var(--easing-enter);
+  /* Loops that breathe: symmetric sine, seamless at both ends. */
+  --easing-breathe: cubic-bezier(0.37, 0, 0.63, 1);
 
   /* ── Duration primitives — raw ms values for @keyframes
      Used by animations.css utility classes. The --transition-*
      shorthands below compose these with easing + property. ──── */
   --duration-micro: 100ms;
   --duration-fast:  150ms;
-  --duration-reveal: 160ms;
   --duration-base:  200ms;
-  --duration-slow:  250ms;
+  --duration-slow:  300ms;
   /* Large surfaces (dialogs, palette, drawers) travel further than controls
      and take one step longer to settle. */
-  --duration-surface: 320ms;
+  --duration-surface: 350ms;
   --duration-status-sweep: calc(var(--duration-slow) * 7);
+  /* Every indeterminate spinner turns at the same rate. */
+  --duration-spin: 1s;
 
-  /* ── Transitions (4) — Cross-cutting #7
-     Single registry: 100 / 150 / 200 / 250 ms with the standard
+  /* ── Transitions (3) — Cross-cutting #7
+     Single registry: 100 / 150 / 200 ms with the standard
      material easing. Animation duration allowlist documented in
      design.md §Cross-cutting #7. ───────────────────────── */
   --transition-micro:  var(--duration-micro) var(--easing-standard);
   --transition-fast:   var(--duration-fast) var(--easing-standard);
   --transition-normal: var(--duration-base) var(--easing-standard);
-  --transition-slow:   var(--duration-slow) var(--easing-standard);
 
   /* Shell panels resize on sampled springs (bounce 0.1): the navigation
      sidebar settles in 300ms, the right panel and bottom dock in 500ms. */
@@ -327,7 +341,6 @@
      do not re-declare it here. ──────────────────────────────── */
   --header-height:       44px;
   --dock-height:         280px;
-  --app-text-scale:      1;
 
   /* ── Conversation spacing (Phase 1 optimization) ─────── */
   --space-activity-indent: 16px; /* Activity detail indentation */
@@ -420,8 +433,12 @@
   --codex-base-accent: #339cff;
   --codex-base-surface: #ffffff;
   --codex-base-ink: #1a1c1f;
+  --codex-icon-primary: var(--codex-base-ink);
+  --codex-editor-find-match-background: rgb(226, 241, 255);
   --codex-background-secondary-soft-alpha: rgb(from var(--codex-base-ink) r g b / .053);
+  --codex-background-neutral-soft-alpha: rgb(255 255 255 / .96);
   --desktop-shell-background: #f5f5f5;
+  --app-color-background-editor-opaque: rgb(255, 255, 255);
   --desktop-frame-border: #e5e5e5;
   --desktop-edge-glow: none;
 
@@ -452,6 +469,7 @@
 
   --workbench-sidebar: var(--surface-sidebar);
   --workbench-tool: oklch(0.978 0 0);
+  --composer-background: var(--surface-base);
   --workbench-hover: oklch(0.958 0 0);
   --workbench-active: oklch(0.937 0 0);
 
@@ -508,6 +526,8 @@
      ≥ 4.5:1 vs surface-page (P1.4 invariant under light theme). */
   --accent-primary:   #339cff;
   --accent-secondary: oklch(0.48 0 0);
+  --codex-link-primary-text: #0169cc;
+  --codex-link-primary-text-hover: #013566;
   --accent-strong:    oklch(0.30 0 0);
   --accent-hover:     oklch(0.30 0 0);
   --accent-active:    oklch(0.24 0 0);
@@ -528,6 +548,8 @@
   --sidebar-pin-drop-info: #3a83f7;
   --state-info-soft:    oklch(0.48 0 0 / 0.12);
   --app-color-accent-red: #e02e2a;
+  --color-text-danger: #911e1b;
+  --color-text-danger-soft-alpha: #ba2623;
   --app-color-accent-green: #00a240;
   --app-color-accent-yellow: #ffc300;
   --app-color-accent-purple: #924ff7;
@@ -582,9 +604,15 @@
 }
 
 /* Desktop semantic accents follow the selected appearance preset. */
+:root:is([data-code-theme="catppuccin"], [data-code-theme="everforest"], [data-code-theme="nord"], [data-code-theme="rose-pine"], [data-code-theme="tokyo-night"]) {
+  --color-background-danger-soft-alpha: color-mix(in srgb, var(--app-color-accent-red) 16%, transparent);
+  --color-background-danger-soft-alpha-hover: color-mix(in srgb, var(--app-color-accent-red) 20.5%, transparent);
+}
 :root[data-code-theme="catppuccin"] {
   --app-color-accent-blue: light-dark(#1e66f5, #89b4fa);
   --app-color-accent-red: light-dark(#d20f39, #f38ba8);
+  --color-text-danger: light-dark(#6d081e, #f9c5d4);
+  --color-text-danger-soft-alpha: light-dark(#6d081e, #f9c5d4);
   --app-color-accent-green: light-dark(#40a02b, #a6e3a1);
   --app-color-accent-yellow: light-dark(#df8e1d, #f9e2af);
   --app-color-accent-purple: light-dark(#8839ef, #cba6f7);
@@ -592,6 +620,8 @@
 :root[data-code-theme="everforest"] {
   --app-color-accent-blue: light-dark(#3a94c5, #7fbbb3);
   --app-color-accent-red: light-dark(#f85552, #e67e80);
+  --color-text-danger: light-dark(#812c2b, #f3bfc0);
+  --color-text-danger-soft-alpha: light-dark(#812c2b, #f3bfc0);
   --app-color-accent-green: light-dark(#8da101, #a7c080);
   --app-color-accent-yellow: light-dark(#dfa000, #dbbc7f);
   --app-color-accent-purple: light-dark(#df69ba, #d699b6);
@@ -599,6 +629,8 @@
 :root[data-code-theme="nord"] {
   --app-color-accent-blue: #81a1c1;
   --app-color-accent-red: #bf616a;
+  --color-text-danger: light-dark(#633237, #efd8da);
+  --color-text-danger-soft-alpha: light-dark(#633237, #dfb0b5);
   --app-color-accent-green: #a3be8c;
   --app-color-accent-yellow: #ebcb8b;
   --app-color-accent-purple: #b48ead;
@@ -606,6 +638,8 @@
 :root[data-code-theme="rose-pine"] {
   --app-color-accent-blue: light-dark(#56949f, #9ccfd8);
   --app-color-accent-red: light-dark(#b4637a, #eb6f92);
+  --color-text-danger: light-dark(#5e333f, #fadbe4);
+  --color-text-danger-soft-alpha: light-dark(#5e333f, #f5b7c9);
   --app-color-accent-green: light-dark(#286983, #3e8fb0);
   --app-color-accent-yellow: light-dark(#ea9d34, #f6c177);
   --app-color-accent-purple: light-dark(#907aa9, #c4a7e7);
@@ -613,6 +647,8 @@
 :root[data-code-theme="tokyo-night"] {
   --app-color-accent-blue: #7aa2f7;
   --app-color-accent-red: #f7768e;
+  --color-text-danger: light-dark(#803d4a, #fbbbc7);
+  --color-text-danger-soft-alpha: light-dark(#803d4a, #fbbbc7);
   --app-color-accent-green: #41a6b5;
   --app-color-accent-yellow: #e0af68;
   --app-color-accent-purple: #9d7cd8;

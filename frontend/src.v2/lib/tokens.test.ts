@@ -179,17 +179,35 @@ describe("Phase A — design token property tests", () => {
     }
   });
 
-  it("P2.6 font-size ratio: adjacent --text-* steps r ∈ [1.05, 1.45]", () => {
-    const sizeNames = ["--text-xs", "--text-sm", "--text-base", "--text-md", "--text-lg", "--text-xl", "--text-2xl", "--text-3xl"];
-    const px = sizeNames.map((n) => {
-      const v = dark[n];
+  it("P2.6 font-size scale matches the native F1Ti monotonic ladder", () => {
+    const expectedSteps: ReadonlyArray<readonly [string, number]> = [
+      ["--text-xs", 12],
+      ["--text-sm", 13],
+      ["--text-base", 14],
+      ["--text-lg", 16],
+      ["--text-heading-sm", 18],
+      ["--text-heading-md", 20],
+      ["--text-heading-lg", 24],
+      ["--text-xl", 28],
+      ["--text-2xl", 36],
+      ["--text-3xl", 48],
+      ["--text-4xl", 72],
+    ];
+    const readPx = (name: string) => {
+      const v = resolveValue(dark, dark[name]);
       const m = v.match(/(\d+(?:\.\d+)?)\s*px/);
       return m ? parseFloat(m[1]) : Number.NaN;
+    };
+    expect(readPx("--font-ui-size")).toBe(14);
+    expect(readPx("--text-heading-app")).toBe(28);
+    expect(readPx("--text-md")).toBe(16);
+    const px = expectedSteps.map(([name, expected]) => {
+      const actual = readPx(name);
+      expect(actual, name).toBe(expected);
+      return actual;
     });
     for (let i = 1; i < px.length; i++) {
-      const r = px[i] / px[i - 1];
-      expect(r).toBeGreaterThanOrEqual(1.05);
-      expect(r).toBeLessThanOrEqual(1.45);
+      expect(px[i]).toBeGreaterThan(px[i - 1]);
     }
   });
 

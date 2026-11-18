@@ -11,6 +11,7 @@ import type {
   ResolvedTheme,
 } from "./types";
 import { clamp } from "../lib/clamp";
+import { isMacDesktop } from "../desktop/platform";
 import { applyAppearanceColors, emptyAppearanceColors } from "../lib/appearance-colors";
 import { emptyAppearanceThemes } from "../lib/appearance-themes";
 import { APPEARANCE_STORAGE_KEYS, readAppearanceStorage } from "../lib/appearance-storage";
@@ -26,7 +27,8 @@ import {
   isTerminalToolCallStatus,
   type ToolCallRecord,
 } from "../lib/tool-call-reducer";
-import { DEFAULT_SHORTCUT_BINDINGS, SHORTCUT_DEFINITIONS, shortcutsEqual, type ShortcutActionId, type ShortcutBindings } from "../lib/keyboard-shortcuts";
+import type { ShortcutBindings } from "../lib/keyboard-shortcuts";
+import { resolveShortcutKeymap, shortcutKeymapFromSavedBindings, type ShortcutKeymap } from "../lib/shortcut-keymap";
 import {
   normalizeWorkspacePath,
   normalizeWorkspaceRoot,
@@ -94,7 +96,7 @@ export const RIGHT_SIDEBAR_DEFAULT_WIDTH = 600;
 export const COMPACT_WORKBENCH_MAX_WIDTH = 1199;
 
 export const isCompactWorkbenchViewport = () => (
-  typeof window !== "undefined" && window.innerWidth <= COMPACT_WORKBENCH_MAX_WIDTH
+  typeof window !== "undefined" && window.innerWidth <= (isMacDesktop() ? 840 : COMPACT_WORKBENCH_MAX_WIDTH)
 );
 
 // ── LocalStorage read/write ────────────────────────────────────────
@@ -145,8 +147,48 @@ export const applyTheme = (mode: UISlice["themeMode"], appearance?: ReturnType<t
   return resolved;
 };
 
+const UI_TEXT_SIZE_BASE = 14;
+
+/** Codex desktop F1Ti rounded text-token table (px bases at 14px UI default). */
+const F1TI_TEXT_SIZE_BASES: ReadonlyArray<readonly [string, number]> = [
+  ["--text-4xl", 72],
+  ["--text-3xl", 48],
+  ["--text-2xl", 36],
+  ["--text-xl", 28],
+  ["--text-lg", 16],
+  ["--text-base", 14],
+  ["--text-sm", 13],
+  ["--text-xs", 12],
+  ["--text-dynamic-isle-row", 14],
+  ["--text-heading-lg", 24],
+  ["--text-heading-app", 28],
+  ["--text-heading-md", 20],
+  ["--text-heading-sm", 18],
+];
+
+const setStylePropertiesIfChanged = (
+  target: HTMLElement | null | undefined,
+  entries: ReadonlyArray<readonly [string, string]>,
+) => {
+  if (!target) return;
+  for (const [key, value] of entries) {
+    if (target.style.getPropertyValue(key) !== value) {
+      target.style.setProperty(key, value);
+    }
+  }
+};
+
 export const applyTextScale = (s: number) => {
-  document.documentElement.style.setProperty("--app-text-scale", String(s));
+  if (typeof document === "undefined") return;
+  const scale = Number.isFinite(s) && s > 0 ? s : 1;
+  const entries: Array<readonly [string, string]> = [
+    ["--app-text-scale", String(scale)],
+    ["--font-ui-size", `${Math.round(UI_TEXT_SIZE_BASE * scale)}px`],
+    ...F1TI_TEXT_SIZE_BASES.map(([token, base]) => [token, `${Math.round(base * scale)}px`] as const),
+  ];
+  // Match Codex F1Ti: apply UI size & rounded tokens to root and body without altering html font-size (16px rem).
+  setStylePropertiesIfChanged(document.documentElement, entries);
+  setStylePropertiesIfChanged(document.body, entries);
 };
 
 export const applyCodeTextScale = (s: number, base = initialCodeFontBase()) => {
@@ -798,25 +840,14 @@ export const initialFollowUpBehavior = (): UISlice["followUpBehavior"] => (
   readLS(LS.followUpBehavior) === "steer" ? "steer" : "queue"
 );
 
-export const initialShortcutBindings = (): ShortcutBindings => {
+export const initialShortcutKeymap = (): ShortcutKeymap => {
   const raw = safeJsonParse<unknown>(readLS(LS.shortcutBindings) ?? "{}", {});
+  if (Array.isArray(raw)) return raw as ShortcutKeymap;
   const parsed = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
-  const bindings = { ...DEFAULT_SHORTCUT_BINDINGS };
-  const customized = new Set<ShortcutActionId>();
-  for (const definition of SHORTCUT_DEFINITIONS) {
-    const saved = parsed[definition.id];
-    // Existing single-binding preferences implicitly included the default alias chords.
-    if (typeof saved === "string") bindings[definition.id] = saved === definition.defaultBinding
-      ? [...DEFAULT_SHORTCUT_BINDINGS[definition.id]] : saved ? [saved] : [];
-    else if (Array.isArray(saved) && saved.every(chord => typeof chord === "string")) bindings[definition.id] = [...saved];
-    if (JSON.stringify(bindings[definition.id]) !== JSON.stringify(DEFAULT_SHORTCUT_BINDINGS[definition.id])) customized.add(definition.id);
-  }
-  for (const definition of SHORTCUT_DEFINITIONS) {
-    if (!customized.has(definition.id)) bindings[definition.id] = bindings[definition.id]
-      .filter(chord => ![...customized].some(action => bindings[action].some(saved => shortcutsEqual(saved, chord))));
-  }
-  return bindings;
+  return shortcutKeymapFromSavedBindings(parsed);
 };
+
+export const initialShortcutBindings = (): ShortcutBindings => resolveShortcutKeymap(initialShortcutKeymap());
 
 const pendingToolCallToRecord = (
   tc: PendingToolCallResume,

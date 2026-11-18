@@ -1,6 +1,6 @@
 .settings-external-import { display: flex; flex-direction: column; gap: 40px; }
 .settings-external-import .settings-import-source-heading { padding-bottom: 12px; }
-.settings-external-import .settings-section-heading.settings-import-source-heading .settings-section-title { font-size: var(--text-lg); line-height: calc(1.75 / 1.125); }
+.settings-external-import .settings-section-heading.settings-import-source-heading .settings-section-title { font-size: var(--text-heading-sm); line-height: calc(1.75 / 1.125); }
 .settings-external-import .settings-import-source-heading .settings-section-description { color: var(--text-secondary); font-size: var(--text-sm); line-height: 18px; }
 .settings-import-issue { color: var(--text-secondary); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .settings-external-import .settings-import-source-copy { display: flex; align-items: center; gap: 12px; }
@@ -28,7 +28,7 @@
 .settings-import-choice:has(input:disabled) > label { cursor: default; }
 .settings-import-choice:has(input:disabled) { color: var(--text-muted); }
 .settings-import-info, .settings-import-disclosure { width: 20px; height: 24px; }
-.settings-import-disclosure svg { transition: transform var(--duration-fast) var(--easing-enter); }
+.settings-import-disclosure svg { transition: transform var(--transition-fast); }
 .settings-import-disclosure svg[data-expanded="true"] { transform: rotate(180deg); }
 .settings-import-tools .settings-import-choice { padding: 8px 12px 8px 40px; min-height: 58px; }
 .settings-import-tools .settings-import-choice-icon { flex-basis: 40px; width: 40px; height: 40px; border-radius: 12px; background: color-mix(in srgb, var(--text-primary) 5%, transparent); }

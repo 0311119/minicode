@@ -6,11 +6,11 @@
  */
 
 :root {
-  --mc-font-caption: var(--text-2xs);
-  --mc-font-secondary: var(--text-chrome);
-  --mc-font-body: var(--text-sm);
-  --mc-font-reading: calc(14px * var(--app-text-scale));
-  --mc-font-heading: var(--text-lg);
+  --mc-font-caption: var(--text-xs);
+  --mc-font-secondary: var(--text-sm);
+  --mc-font-body: var(--text-base);
+  --mc-font-reading: var(--text-base);
+  --mc-font-heading: var(--text-heading-sm);
   --mc-control-radius: var(--radius-md);
   --mc-card-radius: var(--radius-lg);
   --mc-sidebar-row-height: 30px;
@@ -79,9 +79,11 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
 #root :where(
   input:not(
     .composer-textarea,
+    .composer-project-menu input,
     .mc-browser-address input,
     .settings-search input,
-    .skills-search input
+    .skills-search input,
+    .mc-sidebar-catalog-search input
   ),
   select,
   textarea:not(.composer-textarea)
@@ -90,7 +92,7 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
   box-shadow: 0 0 0 2px color-mix(in oklab, var(--border-focus) 18%, transparent) !important;
 }
 
-/* Native control baseline — zero specificity so component styles always win. */
+/* Shared native controls; component controls define their own geometry. */
 #root :where(input[type="checkbox"], input[type="radio"]) {
   accent-color: var(--accent-primary);
   cursor: pointer;
@@ -100,7 +102,7 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
   cursor: pointer;
 }
 
-#root :where(.btn, .plugin-primary-button, .skills-create-button) {
+#root :where(.btn) {
   min-height: 36px;
   padding-inline: 14px;
   border-radius: var(--mc-control-radius);
@@ -122,8 +124,6 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
 #root :where(
   .mc-icon-button,
   .settings-icon-button,
-  .plugin-icon-button,
-  .skills-icon-button,
   .cell-action-btn,
   .mc-pdf-icon-button
 ) {
@@ -133,8 +133,6 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
 #root :where(
   .mc-icon-button,
   .settings-icon-button,
-  .plugin-icon-button,
-  .skills-icon-button,
   .mc-pdf-icon-button
 ) svg {
   width: var(--mc-icon-size, var(--mc-icon-md));
@@ -158,6 +156,21 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   background: transparent;
 }
 
+html:has(.mc-desktop-shell[data-native-titlebar="true"][data-app-shell-page-surface="true"]) {
+  --native-shell-background: light-dark(color-mix(in srgb, var(--desktop-shell-background) 85%, transparent), color-mix(in srgb, var(--app-color-background-editor-opaque) 80%, transparent));
+  --native-titlebar-background: var(--codex-titlebar-tint, transparent);
+}
+
+.mc-desktop-shell[data-app-shell-page-surface="true"] {
+  --native-workspace-background: transparent;
+  --native-sidebar-background: color-mix(in oklab, var(--surface-base) 65%, transparent);
+}
+
+html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titlebar="true"][data-app-shell-page-surface="true"]),
+html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titlebar="true"][data-app-shell-page-surface="true"]) :where(body, #root) {
+  background: var(--desktop-shell-background);
+}
+
 .mc-desktop-shell::after {
   content: "";
   position: absolute;
@@ -170,20 +183,19 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 .header-bar {
   min-height: var(--height-toolbar-sm) !important;
   height: var(--height-toolbar-sm) !important;
-  padding-inline: 6px 8px !important;
-  background: var(--native-shell-background, var(--desktop-shell-background)) !important;
+  padding-inline: var(--titlebar-padding-start, 6px) 8px !important;
+  background: var(--native-titlebar-background, var(--native-shell-background, var(--desktop-shell-background))) !important;
   border-bottom: 0 !important;
 }
 
 .mc-sidebar-left,
 .sidebar-animate {
   background: var(--native-sidebar-background, var(--workbench-sidebar)) !important;
-  border-right-color: var(--border-subtle) !important;
 }
 
 .mc-sidebar-project-label {
   font-family: var(--font-ui);
-  font-size: var(--text-sm) !important;
+  font-size: var(--text-base) !important;
   line-height: 1.35;
   color: var(--text-muted);
   font-weight: var(--fw-medium);
@@ -212,7 +224,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   border-radius: 10px !important;
   background: transparent !important;
   color: var(--text-primary) !important;
-  font-size: var(--text-sm) !important;
+  font-size: var(--text-base) !important;
   font-weight: inherit !important;
   box-shadow: none !important;
 }
@@ -303,8 +315,8 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   min-height: var(--mc-sidebar-row-height) !important;
   border: 1px solid transparent !important;
   border-radius: var(--radius-row) !important;
-  transition: background-color var(--duration-micro) var(--easing-standard),
-              border-color var(--duration-micro) var(--easing-standard) !important;
+  transition: background-color var(--transition-fast),
+              border-color var(--transition-fast) !important;
 }
 
 :is(.mc-sidebar-left, .mc-pinned-drag-overlay, .mc-sidebar-sort-overlay) .session-row-hover:hover {
@@ -314,7 +326,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 /* Active session stays neutral so the task list reads as one flat surface. */
 :is(.mc-sidebar-left, .mc-pinned-drag-overlay, .mc-sidebar-sort-overlay) .session-row-hover[data-active] {
   border-color: transparent !important;
-  background: linear-gradient(90deg, var(--brand-wash), transparent 72%), var(--surface-selected) !important;
+  background: var(--surface-selected) !important;
   box-shadow: none !important;
 }
 
@@ -337,7 +349,6 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 
 /* Main planes and attached right rail */
 
-.workbench-mode-body,
 .mc-main-surface,
 .chat-pane,
 .message-list-scroll {
@@ -345,11 +356,8 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 }
 
 .workbench-mode-body {
+  background: var(--native-workspace-background, var(--surface-base)) !important;
   padding-top: 0 !important;
-}
-
-.mc-main-surface {
-  border-top-left-radius: 0;
 }
 
 .mc-sidebar-right:not([data-embedded="true"]) {
@@ -366,6 +374,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   border-left-width: 0 !important;
   border-top-width: 0 !important;
 }
+.mc-sidebar-right[data-titlebar-tabs="true"]:not([data-embedded="true"]) { border-top-width: 0 !important; }
 
 .mc-sidebar-right,
 .mc-sidebar-right [role="tabpanel"],
@@ -390,6 +399,35 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   background: var(--surface-base) !important;
 }
 
+.mc-header-right-tabs > .mc-sidebar-right-header {
+  position: relative;
+  height: var(--height-toolbar-sm);
+  min-height: var(--height-toolbar-sm) !important;
+  padding-inline: 8px 0 !important;
+  overflow: hidden;
+  border: 0 !important;
+  background: transparent !important;
+  transition: width var(--transition-panel);
+}
+
+.mc-header-right-tabs > .mc-sidebar-right-header::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  height: 16px;
+  border-inline-start: 1px solid var(--border-subtle);
+}
+
+.mc-header-right-tabs > .mc-sidebar-right-header[data-collapsed] {
+  padding-inline: 0 !important;
+  visibility: hidden;
+}
+.mc-header-right-tabs .mc-sidebar-right-actions { flex: 1 0 auto; }
+.mc-header-right-tabs .mc-sidebar-right-tabs { flex: 0 1 auto; scrollbar-width: none; }
+.mc-header-right-tabs .mc-sidebar-right-tabs:has(.mc-sidebar-browser-tab-host:only-child) { flex-basis: 238px; }
+.mc-header-right-tabs .mc-sidebar-right-action { --mc-icon-button-size: 28px; }
+.mc-header-right-tabs .mc-sidebar-right-action-expand { margin-inline-start: auto; }
+
 .mc-sidebar-right-tab-frame {
   height: 32px !important;
   max-width: 152px;
@@ -405,6 +443,12 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   border-color: transparent !important;
   background: var(--surface-active) !important;
   box-shadow: inset 0 0 0 1px var(--border-subtle) !important;
+}
+
+[data-theme="light"] .mc-sidebar-right-tab-frame[data-active="true"],
+[data-theme="light"] .mc-sidebar-browser-tab-host .mc-browser-tab[data-active="true"] {
+  background: var(--surface-raised, #ffffff) !important;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05), inset 0 0 0 1px var(--border-subtle) !important;
 }
 
 .mc-sidebar-right-tab[aria-selected="false"],
@@ -457,6 +501,17 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   flex: 0 0 auto;
   margin-right: 3px !important;
   color: var(--text-muted) !important;
+  pointer-events: auto;
+}
+
+.mc-sidebar-right-tab-frame[data-active="false"] .mc-sidebar-right-tab-close {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.mc-sidebar-right-tab-frame[data-active="false"]:hover .mc-sidebar-right-tab-close,
+.mc-sidebar-right-tab-frame[data-active="false"]:focus-within .mc-sidebar-right-tab-close {
+  opacity: 1;
   pointer-events: auto;
 }
 
@@ -551,13 +606,8 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   padding: 14px 8px 8px !important;
   border: 0 !important;
   border-radius: var(--radius-composer) !important;
-  background: var(--surface-base) !important;
-  box-shadow: 0 0 0 1px var(--mc-composer-border, var(--border-subtle)), var(--shadow-composer) !important;
-  transition: box-shadow var(--duration-fast) var(--easing-standard), border-color var(--duration-fast) var(--easing-standard) !important;
-}
-
-.composer-container:focus-within {
-  --mc-composer-border: var(--border-strong);
+  background: var(--composer-background, var(--surface-base)) !important;
+  box-shadow: inset 0 0 0 1px var(--border-subtle) !important;
 }
 
 .composer-input-region {
@@ -734,31 +784,24 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   min-width: 28px !important;
   min-height: 28px !important;
   border-radius: 50% !important;
-  background: var(--brand-gradient) !important;
-  color: oklch(1 0 0) !important;
-  box-shadow: 0 4px 14px -4px var(--mc-send-glow, var(--brand-glow)) !important;
+  background: var(--text-primary) !important;
+  color: var(--surface-base) !important;
+  box-shadow: none !important;
 }
 
 .composer-send-btn:hover:not(:disabled) {
-  background: var(--brand-gradient) !important;
+  opacity: .9;
   transform: none !important;
-  box-shadow: 0 6px 20px -4px var(--mc-send-glow, var(--brand-glow)) !important;
 }
 
 .composer-send-btn:disabled {
   background: var(--workbench-active) !important;
   color: var(--text-muted) !important;
-  --mc-send-glow: transparent;
   opacity: 1 !important;
 }
 
 .composer-footer[data-permission-mode="bypass"] .composer-permission-picker > .composer-permission-btn {
   color: var(--state-warning) !important;
-}
-
-.composer-send-btn .anim-icon-swap,
-.composer-stop-current-btn .anim-icon-swap {
-  animation: fade-in var(--duration-fast) var(--easing-standard) both;
 }
 
 .composer-menu-item[data-active="true"],
@@ -853,34 +896,36 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   border-radius: var(--radius-lg) !important;
 }
 
+/* Composer popups sit above their trigger (or below it on the home page), so
+   they grow out of the edge that touches the composer. */
+
+/* Page-owned popups join the shared menu entrance. Those that sit above
+   their trigger grow from their bottom edge. */
+
 .mc-process-disclosure { transition: transform var(--transition-fast); }
 .mc-process-disclosure[data-source-icon="Hc2f"] { transition: transform 300ms cubic-bezier(.4, 0, .2, 1); }
 .mc-process-disclosure[data-expanded="true"] { transform: rotate(90deg); }
-@keyframes mc-process-details-in {
-  from { opacity: 0; transform: translateY(-2px); }
-  to { opacity: 1; transform: translateY(0); }
-}
 
 .composer-floating-model-icon { display: none; }
 
-/* Settings and secondary pages */
+/* Leaving is quicker than arriving and stays on the compositor. */
 
-.settings-workspace.settings-center,
-.settings-center-main,
-.settings-workspace-header {
+.settings-center-main {
   background: var(--surface-base) !important;
 }
 
 .settings-workspace.settings-center {
+  background: transparent !important;
   position: fixed;
   z-index: var(--z-modal);
-  inset: var(--header-height) 0 0 var(--desktop-rail-width);
+  inset: var(--header-height) var(--shell-page-inset-end) var(--shell-page-inset-bottom) var(--desktop-rail-width);
   border: 0;
-  border-radius: 0;
+  border-radius: var(--shell-page-radius);
+  box-shadow: var(--shell-page-shadow);
 }
 
 .settings-workspace-sidebar {
-  background: var(--workbench-sidebar) !important;
+  background: color-mix(in oklab, var(--surface-base) 65%, transparent) !important;
   border-right-color: var(--border-subtle) !important;
 }
 
@@ -904,21 +949,13 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 
 .settings-center-tab[aria-current="page"] {
   border-color: transparent !important;
-  background: var(--surface-selected) !important;
+  background: var(--codex-background-secondary-soft-alpha) !important;
   box-shadow: none !important;
   animation: none;
 }
 
-.settings-page-heading h2 {
-  font-size: calc(24px * var(--app-text-scale)) !important;
-  font-weight: var(--fw-regular) !important;
-  line-height: 1.2;
-  letter-spacing: 0 !important;
-}
-
-.settings-page-heading p {
-  font-size: var(--mc-font-body) !important;
-  line-height: 24px !important;
+.settings-center-tab[data-settings-panel][aria-current="page"] .settings-center-tab-icon {
+  color: var(--codex-icon-primary);
 }
 
 .settings-center-main .settings-card {
@@ -943,8 +980,7 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   .skills-empty-state,
   .scheduler-editor
 ) {
-  border-radius: var(--mc-card-radius) !important;
-  corner-shape: superellipse(1.5);
+  border-radius: 16px !important;
   border-color: var(--border-subtle) !important;
   background: var(--surface-base) !important;
   box-shadow: none !important;
@@ -987,10 +1023,6 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
 .settings-center-main .settings-section-description {
   font-size: var(--text-chrome);
   line-height: 18px;
-}
-
-@supports (corner-shape: superellipse(1.5)) {
-  .settings-center-main { --mc-card-radius: 20px; }
 }
 
 .settings-center-main :where(small, code, kbd, .settings-state-pill) {
@@ -1290,20 +1322,6 @@ html[data-native-window-opaque="false"] .mc-desktop-workspace {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-#root :where(
-  .mc-icon-button, .settings-icon-button, .plugin-icon-button,
-  .skills-icon-button, .cell-action-btn, .mc-pdf-icon-button, .btn
-) {
-  transition: background-color var(--transition-fast), color var(--transition-fast),
-    border-color var(--transition-fast), transform var(--transition-micro);
-}
-
-#root :where(
-  .mc-icon-button, .settings-icon-button, .plugin-icon-button,
-  .skills-icon-button, .cell-action-btn, .mc-pdf-icon-button, .btn
-):not(:disabled):not([aria-disabled="true"]):active {
-  transform: scale(0.96);
-}
 
 .command-palette-option {
   transition: background-color var(--transition-fast), color var(--transition-fast);
@@ -1347,7 +1365,38 @@ html[data-reduced-motion="true"] *::after {
   background: var(--surface-active) !important;
 }
 
-/* Default dialogs keep their surface in place while controls change. */
+/* Meters glide to a new value instead of jumping: the storage breakdown and
+   the context usage bar resize on the same curve. */
+:where(.settings-storage-segment, .mc-usage-details-bar > span) {
+  transition: width var(--duration-surface) var(--easing-enter);
+}
+
+/* Controls that only exist while their row is hovered fade in and out
+   rather than switching on. */
+:where(
+  .scheduled-task-actions, .mc-diff-context-actions, .session-row-pin,
+  .stream-error-chevron, .inline-request-option-enter
+) {
+  transition: opacity var(--transition-fast);
+}
+
+/* Rows and cards that are not <button> elements pick up the same colour
+   response as buttons. Zero specificity: a component rule replaces it. */
+:where(
+  .settings-browser-site-row, .plugin-local-row, .scheduled-task-row,
+  .settings-search-result, .settings-pet-card, .mc-diff-file-item,
+  .mc-problem-row, .mc-bottom-drawer-tab, .mc-file-viewer-pinned-row,
+  .mc-workspace-group-header,
+  .personalization-instructions-entry, .mc-new-tab-recents li, .mc-file-tree-root,
+  .mc-file-tree-all-changes, .remote-file-entry, .inline-prompt-choice,
+  .inline-approval-target, .md-file-code-reference, .user-cell-attachment-image,
+  .mc-project-icon, .inline-diff-file-title, .mc-editor-status-diff
+) {
+  transition: background-color var(--transition-fast), color var(--transition-fast),
+    border-color var(--transition-fast), box-shadow var(--transition-fast),
+    opacity var(--transition-fast);
+}
+
 .mc-dialog-panel {
   border-radius: 20px;
   font-family: var(--font-ui);
@@ -1357,7 +1406,6 @@ html[data-reduced-motion="true"] *::after {
   min-height: 24px;
   line-height: 18px;
   font-family: inherit;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
 }
 
 @supports (corner-shape: superellipse(1.5)) {
