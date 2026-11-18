@@ -919,6 +919,68 @@ class AgentRuntime:
             self.cancel_child_subagent_tasks(run_id, reason=cancel_reason, force=False)
         return candidate
 
+    def suspend_run(
+        self,
+        run_id: str,
+        *,
+        reason: str = "session_shutdown",
+    ) -> AgentRunRecord | None:
+        """Release runtime ownership on turn suspension without emitting run_completed."""
+
+        record = self._runs.get(run_id)
+        if record is None:
+            return None
+        registration = self._registry.get(run_id, kind="run")
+        if registration is not None and registration.sealed:
+            return record
+        try:
+            owns_record = self._owns_record(record)
+            lease_ok = self._refresh_runtime_lease()
+        except Exception as exc:
+            self._lease_lost = True
+            raise TerminalCommitError(
+                run_id,
+                "lease_check_failed",
+                f"Could not verify runtime lease for {run_id!r}",
+            ) from exc
+        if not owns_record or not lease_ok:
+            self._lease_lost = True
+            raise TerminalCommitError(
+                run_id,
+                "lease_lost",
+                f"Runtime lease lost while suspending run {run_id!r}",
+            )
+        normalized_reason = str(reason or "session_shutdown").strip() or "session_shutdown"
+        candidate = replace(record).complete(
+            "interrupted",
+            summary=normalized_reason,
+            terminal_reason=normalized_reason,
+        )
+        try:
+            persisted = self._swarm_store.upsert_agent_run(
+                candidate.to_dict(),
+                expected_owner_token=self._runtime_owner_token,
+            )
+        except Exception as exc:
+            self._lease_lost = True
+            raise TerminalCommitError(
+                run_id,
+                "persistence_error",
+                f"Durable suspend write failed for {run_id!r}",
+            ) from exc
+        if persisted is None:
+            self._lease_lost = True
+            raise TerminalCommitError(
+                run_id,
+                "cas_rejected",
+                f"Durable suspend CAS rejected for {run_id!r}",
+            )
+        self._runs[run_id] = candidate
+        self._registry.seal(run_id, kind="run")
+        self.write_metric("run_suspended", candidate.to_dict())
+        self.cancel_child_subagent_tasks(run_id, reason=normalized_reason, force=False)
+        return candidate
+
     def start_subagent(
         self,
         *,

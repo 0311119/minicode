@@ -38,7 +38,7 @@ from backend.agent.turn_kernel import (
     _set_terminal_reason,
 )
 from backend.agent.runtime import AgentRuntime, default_runtime
-from backend.agent.run_context import RunContext
+from backend.agent.run_context import RunContext, is_turn_suspension_cancel
 from backend.agent.turn_budget import TurnBudgetController
 from backend.agent.turn_iteration_admission import (
     IterationAdmissionResult,
@@ -409,6 +409,18 @@ async def run_agent_loop(
                 break
 
         except asyncio.CancelledError as exc:
+            if is_turn_suspension_cancel(run_context):
+                from backend.async_cleanup import to_thread_cancel_safe
+
+                await to_thread_cancel_safe(
+                    turn_kernel.suspend,
+                    session_id=session_id,
+                    user_message=user_message,
+                    context_builder=ctx,
+                    stream_text=iteration_execution_state.stream_text,
+                    reason=str(getattr(run_context, "cancel_reason", "") or "").strip() or "session_shutdown",
+                )
+                raise
             interrupt_events = turn_kernel.interrupt(
                 context_builder=ctx,
                 stream_text=iteration_execution_state.stream_text,
@@ -445,22 +457,33 @@ async def run_agent_loop(
         if deferred_cancel is not None:
             raise deferred_cancel
     except GeneratorExit:
-        if not turn_kernel.completion_emitted:
-            # Closing a query iterator is also an interruption. Resource
-            # cleanup alone leaves unmatched tool calls in the next prompt.
-            turn_kernel.interrupt(
-                context_builder=ctx,
-                stream_text=iteration_execution_state.stream_text,
-                scrub_text=_scrub_thinking_tags,
-            )
+        if not turn_kernel.completion_emitted and not turn_kernel.suspended:
             from backend.async_cleanup import to_thread_cancel_safe
 
-            await to_thread_cancel_safe(turn_kernel.finalize_checkpoint,
-                session_id=session_id,
-                user_message=user_message,
-                state=state,
-                context_builder=ctx,
-            )
+            if is_turn_suspension_cancel(run_context):
+                await to_thread_cancel_safe(
+                    turn_kernel.suspend,
+                    session_id=session_id,
+                    user_message=user_message,
+                    context_builder=ctx,
+                    stream_text=iteration_execution_state.stream_text,
+                    reason=str(getattr(run_context, "cancel_reason", "") or "").strip() or "session_shutdown",
+                )
+            else:
+                # Closing a query iterator is also an interruption. Resource
+                # cleanup alone leaves unmatched tool calls in the next prompt.
+                turn_kernel.interrupt(
+                    context_builder=ctx,
+                    stream_text=iteration_execution_state.stream_text,
+                    scrub_text=_scrub_thinking_tags,
+                )
+
+                await to_thread_cancel_safe(turn_kernel.finalize_checkpoint,
+                    session_id=session_id,
+                    user_message=user_message,
+                    state=state,
+                    context_builder=ctx,
+                )
         raise
     except asyncio.CancelledError:
         raise

@@ -280,3 +280,321 @@ def test_query_engine_canonically_rejects_completed_tool_only_turn(tmp_path) -> 
     assert [event.type for event in events].index("agent.run.completed") < [
         event.type for event in events
     ].index("done")
+
+
+def test_query_engine_suspend_cancel_reason_saves_resumable_checkpoint_without_cancelled_terminal(tmp_path) -> None:
+    import json
+    from contextlib import aclosing
+    import pytest
+    from backend.agent.checkpoint import load_latest_run_checkpoint
+    from backend.agent.context import ContextBuilder
+    from backend.agent.message import AgentEvent
+    from backend.agent.turn_kernel import TurnKernel
+    from backend.extensions.lifecycle_observer import ExtensionLifecycleObserver
+    from backend.llm.base import LLMMessage, ToolCallEvent
+
+    runtime = AgentRuntime(metrics_file=tmp_path / "runtime.jsonl")
+    extension_events: list[dict] = []
+
+    class FakeExtensionRunner:
+        async def emit(self, event):
+            extension_events.append(event)
+
+    entered = asyncio.Event()
+    ctx_builder = ContextBuilder(conversation_id="conv-suspend", workspace_root=tmp_path)
+    ctx_builder._history_store.append(LLMMessage(role="user", content="hello"))
+    ctx_builder._history_store.append(
+        LLMMessage(
+            role="assistant",
+            content="checking",
+            tool_calls=[ToolCallEvent(id="call-dangling", name="read_file", arguments={"file_path": "a.py"})],
+        )
+    )
+    run_context = RunContext(agent_runtime=runtime)
+    observer = ExtensionLifecycleObserver(
+        runner=FakeExtensionRunner(),
+        user_message="hello",
+        run_context=run_context,
+    )
+
+    def observer_factory(**_kwargs):
+        return observer
+
+    async def hanging_runner(**_kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+        yield AgentEvent.done(status="completed")
+
+    journal = ExecutionJournal("suspend-journal", base_dir=tmp_path / "sidechains")
+    run_context.execution_journal = journal
+    child_cancelled_reasons: list[str] = []
+
+    original_cancel_children = runtime.cancel_child_subagent_tasks
+
+    def capture_cancel_children(run_id: str, *, reason: str = "parent_cancelled", force: bool = False):
+        child_cancelled_reasons.append(reason)
+        return original_cancel_children(run_id, reason=reason, force=force)
+
+    runtime.cancel_child_subagent_tasks = capture_cancel_children
+
+    submission = QuerySubmission(
+        user_message="hello",
+        session=AgentSession(
+            llm=object(),
+            tool_registry=ToolRegistry(),
+            artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts"),
+            permission_checker=PermissionChecker(PermissionSettings(), tmp_path),
+            agent_settings=AgentSettings(max_iterations=2),
+            token_budget=TokenBudget(),
+            context_builder=ctx_builder,
+            lifecycle_observer_factory=observer_factory,
+        ),
+        state=AgentState(user_message="hello", conversation_id="conv-suspend", max_iterations=2),
+        runtime=AgentLoopSessionContext(
+            session_id="session-suspend",
+            metadata={"run_id": "run-suspend-1", "turn_id": "turn-suspend-1"},
+            run_context=run_context,
+        ),
+    )
+
+    emitted: list[AgentEvent] = []
+
+    async def scenario() -> None:
+        async def drive():
+            async with aclosing(QueryEngine(runner=hanging_runner).submit(submission)) as stream:
+                async for event in stream:
+                    emitted.append(event)
+
+        task = asyncio.create_task(drive())
+        entered_waiter = asyncio.create_task(entered.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {entered_waiter, task},
+                timeout=5,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                raise TimeoutError("Timed out waiting for hanging_runner")
+            if task in done:
+                await task
+                raise AssertionError("Query task exited before entering hanging_runner")
+        finally:
+            if not entered_waiter.done():
+                entered_waiter.cancel()
+        run_context.cancel_reason = "session_shutdown"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        runtime.close()
+
+    assert not any(event.type == "done" for event in emitted)
+    assert not any(event.type == "agent.run.completed" for event in emitted)
+    assert child_cancelled_reasons == ["session_shutdown"]
+    assert not any(
+        msg.role == "user" and "[Request interrupted by user]" in str(msg.content)
+        for msg in ctx_builder._history
+    )
+    assert any(
+        msg.role == "tool" and msg.tool_call_id == "call-dangling"
+        for msg in ctx_builder._history
+    )
+    checkpoint = load_latest_run_checkpoint(
+        "session-suspend",
+        base_dir=runtime.state_root,
+        conversation_id="conv-suspend",
+    )
+    assert checkpoint is not None
+    assert checkpoint.stopped_reason == "suspended"
+    assert not any(
+        entry.event_type == "terminal"
+        for entry in journal.read_events()
+    )
+    assert not any(
+        msg.get("role") == "assistant"
+        for msg in observer._messages
+    )
+    assert any(ev.get("type") == "agent_end" for ev in extension_events)
+    metrics = [
+        json.loads(line)
+        for line in (tmp_path / "runtime.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(row["event"] == "run_suspended" and row.get("run_id") == "run-suspend-1" for row in metrics)
+    assert not any(row["event"] == "run_completed" and row.get("run_id") == "run-suspend-1" for row in metrics)
+
+    # Verify manual Stop (user_interrupted) still keeps its normal cancelled contract.
+    manual_ctx = ContextBuilder(conversation_id="conv-stop", workspace_root=tmp_path)
+    manual_runtime = AgentRuntime(metrics_file=tmp_path / "runtime-stop.jsonl")
+    manual_run_context = RunContext(agent_runtime=manual_runtime)
+    manual_entered = asyncio.Event()
+
+    async def manual_hanging_runner(**_kwargs):
+        manual_entered.set()
+        await asyncio.Event().wait()
+        yield AgentEvent.done(status="completed")
+
+    manual_emitted: list[AgentEvent] = []
+
+    async def manual_scenario() -> None:
+        submission_stop = QuerySubmission(
+            user_message="stop me",
+            session=AgentSession(
+                llm=object(),
+                tool_registry=ToolRegistry(),
+                artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts-stop"),
+                permission_checker=PermissionChecker(PermissionSettings(), tmp_path),
+                agent_settings=AgentSettings(max_iterations=1),
+                token_budget=TokenBudget(),
+                context_builder=manual_ctx,
+            ),
+            state=AgentState(user_message="stop me", conversation_id="conv-stop", max_iterations=1),
+            runtime=AgentLoopSessionContext(
+                session_id="session-stop",
+                metadata={"run_id": "run-stop-1", "turn_id": "turn-stop-1"},
+                run_context=manual_run_context,
+            ),
+        )
+
+        async def drive():
+            async with aclosing(QueryEngine(runner=manual_hanging_runner).submit(submission_stop)) as stream:
+                async for event in stream:
+                    manual_emitted.append(event)
+
+        task = asyncio.create_task(drive())
+        entered_waiter = asyncio.create_task(manual_entered.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {entered_waiter, task},
+                timeout=5,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                raise TimeoutError("Timed out waiting for manual_hanging_runner")
+            if task in done:
+                await task
+                raise AssertionError("Manual stop task exited early")
+        finally:
+            if not entered_waiter.done():
+                entered_waiter.cancel()
+        manual_run_context.cancel_reason = "user_interrupted"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+
+    try:
+        asyncio.run(manual_scenario())
+    finally:
+        manual_runtime.close()
+    done_event = next(event for event in manual_emitted if event.type == "done")
+    assert done_event.data["status"] == "cancelled"
+    assert done_event.data["reason"] == "user_interrupted"
+
+
+def test_run_agent_loop_suspend_branch_reconciles_without_user_interrupt_marker(tmp_path, monkeypatch) -> None:
+    import pytest
+    from contextlib import aclosing
+    from backend.agent.checkpoint import load_latest_run_checkpoint
+    from backend.agent.context import ContextBuilder
+    from backend.agent.loop import run_agent_loop
+    from backend.agent.state import AgentState
+    from backend.config import LLMSettings
+    from backend.llm.base import LLMMessage, ToolCallEvent
+    from backend.llm.openai_adapter import OpenAIAdapter
+
+    runtime = AgentRuntime(metrics_file=tmp_path / "loop-suspend.jsonl")
+    llm = OpenAIAdapter(LLMSettings(api_key="", provider="openai", wire_api="responses"))
+    ctx_builder = ContextBuilder(conversation_id="conv-loop-suspend", workspace_root=tmp_path)
+    ctx_builder._history_store.append(LLMMessage(role="user", content="inspect"))
+    ctx_builder._history_store.append(
+        LLMMessage(
+            role="assistant",
+            content="",
+            tool_calls=[ToolCallEvent(id="call-loop", name="read_file", arguments={"file_path": "x.py"})],
+        )
+    )
+    run_context = RunContext(agent_runtime=runtime)
+    entered = asyncio.Event()
+
+    async def fake_admit(self, **_kwargs):
+        del self
+        entered.set()
+        await asyncio.Event().wait()
+        if False:  # pragma: no cover - keeps async generator signature
+            yield None
+
+    monkeypatch.setattr("backend.agent.turn_iteration_admission.TurnIterationAdmission.admit", fake_admit)
+
+    state = AgentState(user_message="inspect", conversation_id="conv-loop-suspend", max_iterations=1)
+    events: list[AgentEvent] = []
+
+    async def scenario() -> None:
+        async def drive():
+            async with aclosing(
+                run_agent_loop(
+                    llm=llm,
+                    tool_registry=ToolRegistry(),
+                    artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts-loop"),
+                    permission_checker=PermissionChecker(PermissionSettings(), tmp_path),
+                    user_message="inspect",
+                    context_builder=ctx_builder,
+                    agent_settings=AgentSettings(max_iterations=1),
+                    token_budget=TokenBudget(),
+                    state=state,
+                    session_id="session-loop-suspend",
+                    metadata={"run_id": "run-loop-suspend", "turn_id": "turn-loop-suspend"},
+                    run_context=run_context,
+                    session_context=AgentLoopSessionContext(
+                        session_id="session-loop-suspend",
+                        metadata={"run_id": "run-loop-suspend", "turn_id": "turn-loop-suspend"},
+                        run_context=run_context,
+                    ),
+                )
+            ) as stream:
+                async for event in stream:
+                    events.append(event)
+
+        task = asyncio.create_task(drive())
+        entered_waiter = asyncio.create_task(entered.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {entered_waiter, task},
+                timeout=5,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                raise TimeoutError("Timed out waiting for fake_admit")
+            if task in done:
+                await task
+                raise AssertionError("Loop task exited before entering fake_admit")
+        finally:
+            if not entered_waiter.done():
+                entered_waiter.cancel()
+        run_context.cancel_reason = "disconnect_timeout"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        asyncio.run(llm.aclose())
+        runtime.close()
+
+    assert not any(event.type == "done" for event in events)
+    assert state.terminal_status is None
+    assert not any(
+        msg.role == "user" and "[Request interrupted by user]" in str(msg.content)
+        for msg in ctx_builder._history
+    )
+    assert any(msg.role == "tool" and msg.tool_call_id == "call-loop" for msg in ctx_builder._history)
+    checkpoint = load_latest_run_checkpoint(
+        "session-loop-suspend",
+        base_dir=runtime.state_root,
+        conversation_id="conv-loop-suspend",
+    )
+    assert checkpoint is not None
+    assert checkpoint.stopped_reason == "suspended"

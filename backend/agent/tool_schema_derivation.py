@@ -231,6 +231,11 @@ def effective_toolset_policy(
         strict_third_party=mode == "code_mode_only" and config is not None and config.feature_flags.enabled("code_mode_only_strict_3p_tools"),
         direct_only_tool_namespaces=namespaces["direct_only_tool_namespaces"],
         excluded_tool_namespaces=namespaces["excluded_tool_namespaces"],
+        supports_image_detail_original=bool(
+            getattr(model_info, "supports_image_detail_original", False)
+            if model_info is not None
+            else getattr(getattr(config, "llm", None), "supports_image_detail_original", False)
+        ),
     )
     if supports_search_tool and not any((spec := policy.project_tool_spec(tool_registry.get_tool_spec(tool.name))).exposure in {"deferred", "deferred_model_only"}
             and policy.is_available(spec) for tool in tool_registry.get_tools()):

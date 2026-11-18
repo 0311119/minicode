@@ -132,6 +132,7 @@ class TurnKernel:
         self.run_context = run_context or RunContext()
         self._run_started_emitted = False
         self._run_completed_emitted = False
+        self._suspended = False
         self._completion_event: AgentEvent | None = None
         self._terminal_commit_failure_event: AgentEvent | None = None
         self._tool_context: ToolExecutionContext | None = None
@@ -229,6 +230,10 @@ class TurnKernel:
     @property
     def completion_emitted(self) -> bool:
         return self._run_completed_emitted
+
+    @property
+    def suspended(self) -> bool:
+        return self._suspended
 
     @property
     def completion_event(self) -> AgentEvent | None:
@@ -452,6 +457,51 @@ class TurnKernel:
                 )
             )
         return tuple(events)
+
+    def suspend(
+        self,
+        *,
+        session_id: str,
+        user_message: str,
+        context_builder: ContextBuilder | None = None,
+        stream_text: Any | None = None,
+        reason: str = "session_shutdown",
+    ) -> None:
+        """Persist a resumable suspension checkpoint without emitting cancelled terminal state."""
+
+        if self._suspended or self._run_completed_emitted:
+            return
+        self._suspended = True
+        normalized_reason = str(reason or "session_shutdown").strip() or "session_shutdown"
+        if stream_text is not None and getattr(stream_text, "agent_message_started", False):
+            cancel_active = getattr(stream_text, "cancel_active_agent_message", None)
+            if callable(cancel_active):
+                cancel_active()
+        if context_builder is not None:
+            try:
+                context_builder.reconcile_dangling_tool_calls()
+            except Exception as exc:
+                logger.warning("Suspend-path tool trajectory reconcile failed: %s", exc)
+            if session_id:
+                self._save_checkpoint(
+                    session_id=session_id,
+                    user_message=user_message,
+                    state=self.state,
+                    context_builder=context_builder,
+                    reason="suspended",
+                )
+        self._turn_input_queue.finish_turn(self.run_record.run_id)
+        self.runtime.message_boards.unbind_turn(self.run_record)
+        try:
+            record = self.runtime.suspend_run(
+                self.run_record.run_id,
+                reason=normalized_reason,
+            )
+        except TerminalCommitError as exc:
+            logger.warning("Runtime suspend bookkeeping failed for %s: %s", self.run_record.run_id, exc)
+            return
+        if record is not None:
+            self.run_record = record
 
     @property
     def next_provider_call_count(self) -> int:
@@ -901,6 +951,7 @@ class TurnKernel:
                 initial_turn_pending and bool(
                     self.state.attachments
                     or self.state.prompt_context.get("agent_input_messages")
+                    or self.state.prompt_context.get("app_turn_input")
                 )
             ),
         )

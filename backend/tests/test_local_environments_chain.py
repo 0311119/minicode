@@ -179,7 +179,7 @@ def test_setup_shell_delta_reaches_both_local_execution_consumers_and_explicit_v
     capture = AsyncMock(return_value=PermissionProfile.disabled())
     monkeypatch.setattr("backend.agent.environment_runtime.capture_environment_permission_profile", capture)
     stack = ConfigLayerStack((ConfigLayer(ConfigLayerSource("user", file=str(tmp_path / "settings.json")), {}),))
-    draft = ThreadEnvironmentConfigDraft(PermissionContext(), stack, shell_environment_policy=base)
+    draft = ThreadEnvironmentConfigDraft(PermissionContext(), stack, sandbox_mode="workspace-write", shell_environment_policy=base)
     config = asyncio.run(resolve_environment_config(SimpleNamespace(environment_id="local", cwd=target.as_uri()), draft,
         SimpleNamespace(filesystem=object()), {"platformOs": "windows" if os.name == "nt" else "linux"}))
     assert config.shell_environment_policy.set_values["VIRTUAL_ENV"] == "owned-venv"
@@ -198,3 +198,109 @@ def test_read_only_owner_does_not_launch_a_lifecycle_shell(tmp_path, monkeypatch
     monkeypatch.setattr("backend.sandbox.runner.SandboxRunner", lambda *_: pytest.fail("Readonly owner launched a script"))
     with pytest.raises(PermissionError, match="write permission"):
         asyncio.run(execute_environment_script("never executed", root, {}, context=context))
+
+
+def test_codex_directory_inheritance_per_file_error_and_git_owner_contract(tmp_path) -> None:
+    from backend.api.routes_local_environments import EnvironmentSave, EnvironmentSelection, get_environments, put_environment, put_selection
+    from backend.workspace.recent_projects import RecentProjectStore
+    from backend.workspace.trust import trust_created_task_directory
+
+    # An outer directory OUTSIDE the Git repo must NOT leak into git-repo discovery.
+    outer_env = tmp_path / ".codex" / "environments" / "environment.toml"
+    outer_env.parent.mkdir(parents=True)
+    outer_env.write_text('version = 1\nname = "Outer Host"\n[setup]\nscript = "echo outer"\n', encoding="utf-8")
+
+    root = repository(tmp_path / "repo")
+    subprocess.run(
+        ["git", "remote", "add", "origin", "git@github.example.com:khalil-wu/minicode-demo.git"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    codex_root_env = root / ".codex" / "environments" / "environment.toml"
+    codex_root_env.parent.mkdir(parents=True)
+    codex_root_env.write_text('version = 2\nname = "Repo Codex Env"\n[setup]\nscript = "echo repo"\n', encoding="utf-8")
+
+    web = root / "packages" / "web"
+    (web / ".minicode" / "environments").mkdir(parents=True)
+    (web / ".codex" / "environments").mkdir(parents=True)
+    trust_created_task_directory(web)
+    local_minicode = web / ".minicode" / "environments" / "environment.toml"
+    local_minicode.write_text('version = 2\nname = "Web Local"\n[setup]\nscript = "echo web"\n', encoding="utf-8")
+    local_codex = web / ".codex" / "environments" / "staging.toml"
+    local_codex.write_text('version = 2\nname = "Web Staging"\n[setup]\nscript = "echo stage"\n', encoding="utf-8")
+    broken_toml = web / ".minicode" / "environments" / "broken.toml"
+    broken_toml.write_text("invalid = [unclosed", encoding="utf-8")
+
+    # Broken TOML produces a per-file error entry without failing the project query.
+    info = settings.project_environments(web)
+    assert info["selected_config_path"] == str(local_minicode.resolve())
+    assert len(info["configs"]) == 2
+    error_entries = [item for item in info["project_environments"] if item["type"] == "error"]
+    assert len(error_entries) == 1
+    assert error_entries[0]["file_name"] == "broken.toml"
+    assert error_entries[0]["error"]["code"] == "invalid_environment_toml"
+    assert len(info["inherited_environments"]) == 1
+    assert info["inherited_environments"][0]["config_path"] == str(codex_root_env.resolve())
+    assert info["inherited_environments"][0]["distance"] == 2
+    assert info["inherited_environments"][0]["config_dir_kind"] == "codex"
+    assert [item["file_name"] for item in info["all_configs"]] == [
+        "environment.toml",
+        "environment.toml",
+        "broken.toml",
+        "staging.toml",
+    ]
+
+    # Sibling package with no local environment inherits .codex/environments/environment.toml from repo root.
+    api = root / "packages" / "api"
+    api.mkdir()
+    trust_created_task_directory(api)
+    assert settings.selected_config(api) == codex_root_env.resolve()
+    api_http = get_environments(Response(), workspace_root=str(api))
+    assert api_http["selected_config_path"] == str(codex_root_env.resolve())
+    assert any(item["config_path"] == str(codex_root_env.resolve()) for item in api_http["configs"])
+
+    # Inherited environment document can be read, edited, and explicitly selected through HTTP routes.
+    doc = get_environments(Response(), workspace_root=str(api), config_path=str(codex_root_env))
+    edited = settings.LocalEnvironment.model_validate({**doc["environment"], "name": "Repo Codex Updated"})
+    saved = put_environment(
+        EnvironmentSave(
+            workspace_root=str(api),
+            config_path=str(codex_root_env),
+            expected_revision=doc["revision"],
+            environment=edited,
+        )
+    )
+    assert saved["environment"]["name"] == "Repo Codex Updated"
+    put_selection(EnvironmentSelection(workspace_root=str(api), config_path=str(codex_root_env)))
+    assert settings.selected_config(api) == codex_root_env.resolve()
+
+    # Non-git ancestor inheritance -> bind_worktree_environment copies safely outside checkout without crashing.
+    container = tmp_path / "shared-container"
+    shared_env = container / ".codex" / "environments" / "environment.toml"
+    shared_env.parent.mkdir(parents=True)
+    shared_env.write_text('version = 2\nname = "Shared Container"\n[setup]\nscript = "echo shared"\n', encoding="utf-8")
+    nested_dir = container / "child-dir"
+    nested_dir.mkdir()
+    assert settings.selected_config(nested_dir) == shared_env.resolve()
+    worktree_dir = container / "child-worktree"
+    worktree_dir.mkdir()
+    settings.bind_worktree_environment(nested_dir, worktree_dir)
+    assert settings.selected_config(nested_dir, worktree_dir) == (worktree_dir / ".minicode" / "environments" / "environment.toml").resolve()
+
+    # Git owner parsing across URL shapes + GET /api/settings/local-environments projects[].owner & git_repos.
+    assert settings.parse_git_owner_repo("git@github.com:khalil-wu/minicode.git") == {"owner": "khalil-wu", "repo_name": "minicode"}
+    assert settings.parse_git_owner_repo("https://github.com/openai/codex.git?ref=main#top") == {"owner": "openai", "repo_name": "codex"}
+    assert settings.parse_git_owner_repo("ssh://git@gitlab.internal:2222/team/sub/project.git") == {"owner": "sub", "repo_name": "project"}
+
+    store = RecentProjectStore(tmp_path / "recent_projects.json")
+    store.create("Web", [str(web)])
+    from backend.api import routes_local_environments
+    orig_store_cls = routes_local_environments.RecentProjectStore
+    try:
+        routes_local_environments.RecentProjectStore = lambda: RecentProjectStore(tmp_path / "recent_projects.json")
+        listing = get_environments(Response())
+    finally:
+        routes_local_environments.RecentProjectStore = orig_store_cls
+    assert listing["projects"][0]["owner"] == "khalil-wu"
+    assert listing["projects"][0]["git_repos"][0]["owner_repo"] == {"owner": "khalil-wu", "repo_name": "minicode-demo"}

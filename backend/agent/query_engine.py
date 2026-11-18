@@ -30,7 +30,8 @@ from backend.agent.runtime import (
     TerminalCommitError,
     default_runtime,
 )
-from backend.agent.run_context import RunContext
+from backend.agent.run_context import RunContext, is_turn_suspension_cancel
+from backend.atomic_io import await_task_despite_cancellation
 from backend.agent.query_recovery import prepare_query_recovery
 from backend.agent.query_terminal import QueryTerminalTransaction
 from backend.agent.state import AgentState
@@ -498,6 +499,13 @@ class QueryEngine:
                     envelope.stamp(startup_event)
                     yield startup_event
             except asyncio.CancelledError:
+                if is_turn_suspension_cancel(turn_ctx.run_context):
+                    suspend_reason = str(turn_ctx.run_context.cancel_reason or "").strip() or "session_shutdown"
+                    await terminal.suspend(reason=suspend_reason)
+                    await await_task_despite_cancellation(
+                        asyncio.create_task(lifecycle.finish(status="suspended", reason=suspend_reason))
+                    )
+                    raise
                 async for event in self._terminal_events(
                     terminal,
                     lifecycle,
@@ -576,6 +584,13 @@ class QueryEngine:
                         envelope.stamp(event)
                         yield event
             except asyncio.CancelledError:
+                if is_turn_suspension_cancel(turn_ctx.run_context):
+                    suspend_reason = str(turn_ctx.run_context.cancel_reason or "").strip() or "session_shutdown"
+                    await terminal.suspend(reason=suspend_reason)
+                    await await_task_despite_cancellation(
+                        asyncio.create_task(lifecycle.finish(status="suspended", reason=suspend_reason))
+                    )
+                    raise
                 async for event in self._terminal_events(
                     terminal,
                     lifecycle,
@@ -634,22 +649,29 @@ class QueryEngine:
             finally:
                 nested_events.close()
                 if not terminal.finalized:
-                    closed = await terminal.commit(
-                        AgentEvent.done(
-                            status="cancelled",
-                            reason="consumer_closed",
-                        ),
-                        validate=False,
-                    )
-                    observer_error = await lifecycle.finish(
-                        status=closed.status,
-                        reason=closed.reason,
-                    )
-                    if observer_error is not None:
-                        await to_thread_cancel_safe(terminal.record_post_commit_event, observer_error)
-                    cleanup = terminal.lifecycle_cleanup_event(closed.terminal_event)
-                    if cleanup is not None:
-                        await to_thread_cancel_safe(terminal.record_post_commit_event, cleanup)
+                    if is_turn_suspension_cancel(turn_ctx.run_context):
+                        suspend_reason = str(turn_ctx.run_context.cancel_reason or "").strip() or "session_shutdown"
+                        await terminal.suspend(reason=suspend_reason)
+                        await await_task_despite_cancellation(
+                            asyncio.create_task(lifecycle.finish(status="suspended", reason=suspend_reason))
+                        )
+                    else:
+                        closed = await terminal.commit(
+                            AgentEvent.done(
+                                status="cancelled",
+                                reason="consumer_closed",
+                            ),
+                            validate=False,
+                        )
+                        observer_error = await lifecycle.finish(
+                            status=closed.status,
+                            reason=closed.reason,
+                        )
+                        if observer_error is not None:
+                            await to_thread_cancel_safe(terminal.record_post_commit_event, observer_error)
+                        cleanup = terminal.lifecycle_cleanup_event(closed.terminal_event)
+                        if cleanup is not None:
+                            await to_thread_cancel_safe(terminal.record_post_commit_event, cleanup)
                 if submission.runtime.metadata is not None:
                     submission.runtime.metadata.update(turn_ctx.metadata)
                 if turn_ctx.run_context.extension_actions is not None:

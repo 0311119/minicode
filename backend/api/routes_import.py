@@ -30,6 +30,7 @@ async def refresh_import_consumers(result: dict, *, publish: bool) -> list[str]:
     """Use the same live catalogs after manual import and background sync."""
     changed = {item["item_type"] for item in result["results"] if item["status"] == "success"}
     errors = []
+    error_details: list[dict[str, str]] = []
     bootstrap = _state.bootstrap
     if bootstrap is not None:
         try:
@@ -40,7 +41,9 @@ async def refresh_import_consumers(result: dict, *, publish: bool) -> list[str]:
             if changed & {"mcp", "plugins"}:
                 await bootstrap.reload_mcp_managers()
         except (OSError, ValueError, RuntimeError) as error:
-            errors.append(str(error))
+            message = str(error)
+            errors.append(message)
+            error_details.append({"code": "refresh_failed", "stage": "refresh_consumers", "message": message})
     if publish:
         from backend.ws.handlers.misc import handle_commands_list, handle_skills_list
         from backend.ws.handlers.workspace import handle_workspace_recent
@@ -57,10 +60,13 @@ async def refresh_import_consumers(result: dict, *, publish: bool) -> list[str]:
                     await handle_skills_list(session, {"type": "skills.list"})
                     await handle_commands_list(session, {"type": "commands.list"})
             except (OSError, ValueError, RuntimeError) as error:
-                errors.append(str(error))
+                message = str(error)
+                errors.append(message)
+                error_details.append({"code": "refresh_failed", "stage": "refresh_consumers", "message": message})
     _state.invalidate_status_cache()
     if errors:
-        await import_service().record_refresh_errors(result["history"]["id"], errors)
+        await import_service().record_refresh_errors(result["history"]["id"], errors, details=error_details)
+        result["setup_error_details"] = error_details
     return errors
 
 
@@ -128,7 +134,7 @@ async def _sync_loop():
         except (OSError, ValueError) as error:
             # A background import failure stays inspectable in Import settings.
             service = import_service()
-            await service.record_sync_error(str(error))
+            await service.record_sync_error(str(error), code=getattr(error, "code", "sync_failed") or "sync_failed")
             logger.error("External-agent automatic import failed: %s", error)
 
 

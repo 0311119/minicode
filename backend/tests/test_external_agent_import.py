@@ -564,3 +564,68 @@ async def test_imported_file_targets_resolve_only_successful_ledger_identities_a
     for operation, identity in (("unknown-import", instruction["id"]), (import_id, "unknown-item")):
         with pytest.raises(ValueError, match="not registered in a successful import"):
             service.file_target(operation, identity)
+
+
+@pytest.mark.asyncio
+async def test_detect_and_import_emit_structured_codex_classification_and_unsupported_projects(migration):
+    service, home, project, _ = migration
+    # Project blockers: Claude transcript pointing to missing workspace + Cursor unresolved scope
+    missing_ws = project.parent / "deleted-project"
+    transcript(home / ".claude" / "projects" / "deleted-project" / "missing-ws.jsonl", missing_ws, provider="claude")
+    write(
+        home / ".cursor" / "projects" / "unmapped-cursor-repo" / "agent-transcripts" / "unresolved.jsonl",
+        json.dumps({"role": "user", "timestamp_ms": 1730000000000, "message": {"content": "Hello"}}),
+    )
+    # Diagnostic transcript errors: empty, undated, malformed JSONL
+    write(home / ".claude" / "projects" / "proj-a" / "empty.jsonl", "")
+    write(
+        home / ".claude" / "projects" / "proj-a" / "nodates.jsonl",
+        json.dumps({"type": "user", "cwd": str(project), "message": {"content": "No timestamp"}}),
+    )
+    write(home / ".cursor" / "projects" / "proj-b" / "agent-transcripts" / "corrupt.jsonl", "{invalid jsonl")
+    # Unsupported items at scope level
+    write(home / ".claude" / "agents" / "bad-agent.md", "No YAML frontmatter")
+    write(home / ".cursor" / "hooks.json", {"hooks": {"unsupportedEvent": [{"command": "echo nope"}]}})
+
+    detected = service.detect(workspace_roots=[str(project)], provider_ids=["claude", "cursor"])
+    issues_by_file = {issue["file_name"]: issue for issue in detected["issues"]}
+
+    assert issues_by_file["missing-ws.jsonl"]["code"] == "missing_workspace"
+    assert issues_by_file["missing-ws.jsonl"]["error_type"] == "unsupported_project"
+    assert issues_by_file["missing-ws.jsonl"]["display_tier"] == "project_blocker"
+    assert issues_by_file["missing-ws.jsonl"]["failure_stage"] == "detect"
+    assert issues_by_file["missing-ws.jsonl"]["project_name"] == "deleted-project"
+
+    assert issues_by_file["unresolved.jsonl"]["code"] == "cursor_workspace_unresolved"
+    assert issues_by_file["unresolved.jsonl"]["error_type"] == "unsupported_project"
+    assert issues_by_file["unresolved.jsonl"]["display_tier"] == "project_blocker"
+    assert issues_by_file["unresolved.jsonl"]["project_name"] == "unmapped-cursor-repo"
+
+    assert issues_by_file["empty.jsonl"]["code"] == "empty_transcript"
+    assert issues_by_file["empty.jsonl"]["display_tier"] == "diagnostic"
+    assert issues_by_file["nodates.jsonl"]["code"] == "missing_dates"
+    assert issues_by_file["nodates.jsonl"]["display_tier"] == "diagnostic"
+    assert issues_by_file["corrupt.jsonl"]["code"] == "transcript_parse_error"
+    assert issues_by_file["corrupt.jsonl"]["display_tier"] == "diagnostic"
+
+    blocker_codes = {(entry["provider_id"], entry["code"], entry["project_name"]) for entry in detected["unsupported_projects"]}
+    assert blocker_codes == {
+        ("claude", "missing_workspace", "deleted-project"),
+        ("cursor", "cursor_workspace_unresolved", "unmapped-cursor-repo"),
+    }
+
+    unsupported_ids = [item["id"] for item in detected["items"] if not item["supported"]]
+    result = await service.import_items(detected["detection_id"], unsupported_ids)
+    by_type = {entry["item_type"]: entry for entry in result["results"]}
+    assert by_type["agents"]["code"] == "unsupported_agent_definition"
+    assert by_type["agents"]["error_type"] == "unsupported_agent_definition"
+    assert by_type["agents"]["failure_stage"] == "import"
+    assert by_type["hooks"]["code"] == "unsupported_hook_handler"
+    assert by_type["hooks"]["error_type"] == "unsupported_hook_handler"
+
+    await service.record_refresh_errors(result["history"]["id"], ["Catalog error"], details=[{"code": "refresh_failed", "stage": "refresh_consumers", "message": "Catalog error"}])
+    assert service.state()["history"][0]["setup_error_details"] == [{"code": "refresh_failed", "stage": "refresh_consumers", "message": "Catalog error"}]
+    await service.record_sync_error("Background sync failure", code="sync_failed")
+    assert service.state()["sync"]["last_error"] == "Background sync failure"
+    assert service.state()["sync"]["last_error_code"] == "sync_failed"
+    assert service.state()["sync"]["last_error_at"]

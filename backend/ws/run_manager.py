@@ -16,7 +16,7 @@ from backend.agent.parent_notification_outbox import (
 from backend.agent.message import UserCommand
 from backend.atomic_io import await_task_despite_cancellation
 from backend.ws.utils import USER_INPUT_METADATA_KEYS, project_public_user_input
-from backend.agent.run_context import RunContext
+from backend.agent.run_context import RunContext, SUSPEND_CANCEL_REASONS
 from backend.agent.runtime import (
     AgentRuntime,
     default_runtime_if_initialized,
@@ -1446,13 +1446,7 @@ class SessionRunManager:
         tasks_to_wait: set[asyncio.Task[Any]] = set()
         persistence_tasks: set[asyncio.Task[None]] = set()
         pre_flush_errors: list[Exception] = []
-        if reason in {
-            "session_shutdown",
-            "execution_shutdown",
-            "execution_host_idle",
-            "disconnect_timeout",
-            "application_shutdown",
-        }:
+        if reason in SUSPEND_CANCEL_REASONS:
             drain_persistence = getattr(
                 getattr(self._session, "event_outbox", None),
                 "drain_persistence",

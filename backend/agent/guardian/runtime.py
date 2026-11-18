@@ -215,9 +215,23 @@ class GuardianViewImageTool(BaseTool):
 
     async def execute(self, args, context=None):
         from backend.async_cleanup import to_thread_cancel_safe
-        from PIL import Image
-
+        from backend.tools.view_image import (
+            context_supports_original_image_detail,
+            normalize_view_image_detail,
+            resolve_view_image_detail,
+            verify_and_classify_image,
+        )
         from backend.workspace.executor_service import ExecutorWorkspaceService, uses_executor_io
+
+        try:
+            requested_detail = normalize_view_image_detail(args.get("detail"))
+        except ValueError as exc:
+            return ToolResult(str(exc), is_error=True)
+
+        effective_detail = resolve_view_image_detail(
+            requested_detail,
+            supports_original=context_supports_original_image_detail(context),
+        )
 
         if uses_executor_io(context):
             scope = context.permission.environment_scope
@@ -228,19 +242,34 @@ class GuardianViewImageTool(BaseTool):
                 if not readonly_scope.resolve_access(path.uri).can_read:
                     return ToolResult("Guardian's read-only policy denies this image path", is_error=True)
                 image_bytes = await service.read_bytes(path)
-                display, image_type = path.native, media_type_for_path(path.name)
+                display = path.native
         else:
             path = Path(args["path"]).expanduser()
             path = path if path.is_absolute() else context.workspace_root / path
             if not self.review_sandbox_policy.resolve(cwd=context.workspace_root).resolve_access(path).can_read:
                 return ToolResult("Guardian's read-only policy denies this image path", is_error=True)
             image_bytes = await to_thread_cancel_safe(path.read_bytes)
-            display, image_type = str(path), media_type_for_path(path)
-        def verify_image():
-            with Image.open(BytesIO(image_bytes)) as loaded:
-                loaded.verify()
-        await to_thread_cancel_safe(verify_image)
-        return ToolResult(content=f"Loaded image: {display}", images=[{"data": base64.b64encode(image_bytes).decode("ascii"), "media_type": image_type}])
+            display = str(path)
+
+        try:
+            image_type = await to_thread_cancel_safe(
+                verify_and_classify_image,
+                image_bytes,
+                fallback_path=display,
+            )
+        except ValueError as exc:
+            return ToolResult(str(exc), is_error=True)
+
+        return ToolResult(
+            content=f"Loaded image: {display}",
+            images=[
+                {
+                    "data": base64.b64encode(image_bytes).decode("ascii"),
+                    "media_type": image_type,
+                    "detail": effective_detail,
+                }
+            ],
+        )
 
 
 class GuardianRuntime:

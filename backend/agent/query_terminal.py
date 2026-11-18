@@ -56,10 +56,15 @@ class QueryTerminalTransaction:
     observed_tool_statuses: list[str] = field(default_factory=list)
     observed_visible_result: bool = False
     _result: QueryTerminalResult | None = None
+    _suspended: bool = False
 
     @property
     def finalized(self) -> bool:
-        return self._result is not None
+        return self._result is not None or self._suspended
+
+    @property
+    def suspended(self) -> bool:
+        return self._suspended
 
     def observe_runner_event(self, event: AgentEvent) -> None:
         if event.type == "tool_result":
@@ -111,6 +116,36 @@ class QueryTerminalTransaction:
         )
         return AgentEvent.done(status=status, reason=str(reason or ""))
 
+    async def suspend(self, *, reason: str) -> None:
+        if self.finalized:
+            return
+        await await_task_despite_cancellation(
+            asyncio.create_task(self._suspend(reason=reason))
+        )
+
+    async def _suspend(self, *, reason: str) -> None:
+        if self.finalized:
+            return
+        self._suspended = True
+        normalized_reason = str(reason or "session_shutdown").strip() or "session_shutdown"
+        try:
+            await self.journal.flush_progress()
+        except Exception as exc:
+            logger.warning(
+                "Execution journal could not flush progress while suspending run %s: %s",
+                str(self.turn_ctx.metadata.get("run_id") or ""),
+                exc,
+            )
+        turn_kernel = self.turn_ctx.turn_kernel
+        if turn_kernel is not None:
+            await to_thread_cancel_safe(
+                turn_kernel.suspend,
+                session_id=self.turn_ctx.session_id,
+                user_message=self.turn_ctx.user_message,
+                context_builder=self.turn_ctx.context_builder,
+                reason=normalized_reason,
+            )
+
     async def commit(
         self, terminal_event: AgentEvent, *, validate: bool,
     ) -> QueryTerminalResult:
@@ -126,7 +161,7 @@ class QueryTerminalTransaction:
         *,
         validate: bool,
     ) -> QueryTerminalResult:
-        if self._result is not None:
+        if self._result is not None or self._suspended:
             return self._result
 
         evidence_events: list[AgentEvent] = []

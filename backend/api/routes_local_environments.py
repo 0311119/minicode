@@ -5,7 +5,8 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
 from backend.services.local_environment_settings import (
-    EnvironmentConflict, LocalEnvironment, config_path_for, project_environments, read_environment, save_environment, select_environment, selected_config, source_checkout_root,
+    EnvironmentConflict, LocalEnvironment, ancestor_search_chain, config_path_for, project_environments,
+    project_git_repositories, read_environment, save_environment, select_environment, selected_config, source_checkout_root,
 )
 from backend.workspace.recent_projects import RecentProjectStore
 from backend.workspace.trust import is_workspace_trusted
@@ -37,6 +38,9 @@ def _document_root(root: Path, config_path: str, worktree: Path | None) -> Path:
     if path.is_relative_to(root):
         config_path_for(root, str(path))
         return root
+    if any(document_root == ancestor for ancestor in ancestor_search_chain(root)):
+        config_path_for(document_root, str(path))
+        return document_root
     raise ValueError("Environment file does not belong to the selected project or its worktree.")
 
 
@@ -56,7 +60,25 @@ def get_environments(response: Response, workspace_root: str = "", config_path: 
                 info["configs"].append(read_environment(_document_root(root, str(selected), worktree), str(selected)))
             default_root = worktree / root.relative_to(source_checkout_root(root)) if worktree is not None else root
             return {**info, "worktree_path": str(worktree) if worktree else "", "selected_config_path": str(selected) if selected else "", "default_config_path": str(config_path_for(default_root))}
-        return {"projects": [{**project.to_dict(), "path": project.execution_root} for project in RecentProjectStore().list()]}
+        projects = []
+        for project in RecentProjectStore().list():
+            exec_root = project.execution_root
+            git_repos = project_git_repositories(Path(exec_root)) if exec_root and Path(exec_root).is_dir() else []
+            owner = next(
+                (
+                    repo["owner_repo"]["owner"]
+                    for repo in git_repos
+                    if isinstance(repo.get("owner_repo"), dict) and repo["owner_repo"].get("owner")
+                ),
+                None,
+            )
+            projects.append({
+                **project.to_dict(),
+                "path": exec_root,
+                "owner": owner,
+                "git_repos": git_repos,
+            })
+        return {"projects": projects}
     except (ValueError, OSError) as error:
         raise HTTPException(422, str(error)) from error
 

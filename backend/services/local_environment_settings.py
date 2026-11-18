@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import subprocess
 import sys
 import tomllib
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from backend.atomic_io import atomic_write_text, canonical_file_path_key, file_mutation_locks
 from backend.config import DATA_ROOT
+from backend.services.workspace_api_service import run_ui_git_metadata
 
 SELECTIONS_FILE = DATA_ROOT / "local-environment-selections.json"
 SHELL_ENVIRONMENTS_FILE = DATA_ROOT / "local-environment-shell.json"
@@ -58,21 +61,55 @@ class LocalEnvironment(BaseModel):
     actions: list[LocalAction] = Field(default_factory=list)
 
 
+MINICODE_ENV_REL = Path(".minicode") / "environments"
+CODEX_ENV_REL = Path(".codex") / "environments"
+MAX_ENV_DISCOVERY_DEPTH = 50
+
+
 def environment_directory(root: Path) -> Path:
-    return root / ".minicode" / "environments"
+    return root / MINICODE_ENV_REL
 
 
 def source_checkout_root(root: Path) -> Path:
     return next((path for path in (root, *root.parents) if (path / ".git").exists()), root)
 
 
+def _is_valid_git_root(cursor: Path) -> bool:
+    if not (cursor / ".git").exists():
+        return False
+    try:
+        proc = run_ui_git_metadata(cursor, "rev-parse", "--resolve-git-dir", ".git", timeout=1.5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def ancestor_search_chain(root: Path, *, max_depth: int = MAX_ENV_DISCOVERY_DEPTH) -> list[Path]:
+    chain: list[Path] = []
+    cursor = root.expanduser().resolve()
+    for _ in range(max_depth):
+        chain.append(cursor)
+        if _is_valid_git_root(cursor):
+            break
+        parent = cursor.parent
+        if parent == cursor:
+            break
+        cursor = parent
+    return chain
+
+
 def config_path_for(root: Path, value: str = "") -> Path:
-    directory = environment_directory(root).resolve()
-    if not directory.is_relative_to(root.resolve()):
+    resolved_root = root.resolve()
+    minicode_dir = (resolved_root / MINICODE_ENV_REL).resolve()
+    codex_dir = (resolved_root / CODEX_ENV_REL).resolve()
+    if not minicode_dir.is_relative_to(resolved_root) or not codex_dir.is_relative_to(resolved_root):
         raise ValueError("The local environment directory must stay within its project.")
-    path = Path(value).resolve() if value else directory / "environment.toml"
-    if path.parent != directory or path.suffix != ".toml":
-        raise ValueError("Local environment files must be TOML documents in the project's .minicode/environments directory.")
+    path = Path(value).resolve() if value else minicode_dir / "environment.toml"
+    if path.parent not in {minicode_dir, codex_dir} or path.suffix != ".toml":
+        raise ValueError(
+            "Local environment files must be TOML documents in the project's "
+            ".minicode/environments or .codex/environments directory."
+        )
     return path
 
 
@@ -95,8 +132,10 @@ def selected_config(root: Path, worktree: Path | None = None) -> Path | None:
     selected = selections["workspaces"].get(canonical_file_path_key(root))
     if selected is not None:
         return config_path_for(root, selected) if selected else None
-    default = config_path_for(root)
-    return default if default.is_file() else None
+    for entry in discover_environments(root):
+        if entry["type"] == "success" and entry["file_name"] == "environment.toml":
+            return Path(entry["config_path"])
+    return None
 
 
 def select_environment(root: Path, config_path: str, worktree: Path | None = None, *, source_workspace_root: Path | None = None) -> None:
@@ -119,7 +158,11 @@ def bind_worktree_environment(root: Path, worktree: Path) -> None:
     if selected is None:
         select_environment(root, "", worktree)
         return
-    target = worktree / selected.relative_to(source_checkout_root(selected.parents[2]))
+    checkout = source_checkout_root(root)
+    if selected.is_relative_to(checkout):
+        target = worktree / selected.relative_to(checkout)
+    else:
+        target = worktree / MINICODE_ENV_REL / selected.name
     target_root = target.parents[2]
     config_path_for(target_root, str(target))
     if target.exists():
@@ -201,12 +244,161 @@ def save_environment(root: Path, config_path: str, revision: str, environment: L
         return read_environment(root, str(path))
 
 
+def discover_environments(root: Path, *, max_depth: int = MAX_ENV_DISCOVERY_DEPTH) -> list[dict[str, Any]]:
+    resolved_root = root.expanduser().resolve()
+    chain = ancestor_search_chain(resolved_root, max_depth=max_depth)
+    git_root = chain[-1] if chain and _is_valid_git_root(chain[-1]) else resolved_root
+    if resolved_root.is_relative_to(git_root):
+        rel = resolved_root.relative_to(git_root).as_posix()
+        cwd_rel = "" if rel == "." else rel
+    else:
+        cwd_rel = ""
+
+    entries: list[dict[str, Any]] = []
+    seen_paths: set[Path] = set()
+    for distance, cursor in enumerate(chain):
+        for dir_kind, env_dir in (
+            ("minicode", cursor / MINICODE_ENV_REL),
+            ("codex", cursor / CODEX_ENV_REL),
+        ):
+            if not env_dir.is_dir():
+                continue
+            for candidate in sorted(env_dir.glob("*.toml"), key=lambda item: item.name.casefold()):
+                resolved_file = candidate.resolve()
+                if not resolved_file.is_file() or resolved_file in seen_paths:
+                    continue
+                seen_paths.add(resolved_file)
+                raw = b""
+                try:
+                    raw = resolved_file.read_bytes()
+                    revision = hashlib.sha256(raw).hexdigest()
+                    environment = LocalEnvironment.model_validate(tomllib.loads(raw.decode("utf-8")))
+                except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValidationError, ValueError) as exc:
+                    entries.append({
+                        "type": "error",
+                        "config_path": str(resolved_file),
+                        "file_name": resolved_file.name,
+                        "source_root": str(cursor),
+                        "source_folder_name": cursor.name or str(cursor),
+                        "distance": distance,
+                        "inherited": distance > 0,
+                        "config_dir_kind": dir_kind,
+                        "revision": hashlib.sha256(raw).hexdigest(),
+                        "environment": None,
+                        "error": {
+                            "code": "invalid_environment_toml",
+                            "message": str(exc),
+                        },
+                        "cwd_relative_to_git_root": cwd_rel,
+                    })
+                else:
+                    entries.append({
+                        "type": "success",
+                        "config_path": str(resolved_file),
+                        "file_name": resolved_file.name,
+                        "source_root": str(cursor),
+                        "source_folder_name": cursor.name or str(cursor),
+                        "distance": distance,
+                        "inherited": distance > 0,
+                        "config_dir_kind": dir_kind,
+                        "revision": revision,
+                        "environment": environment.model_dump(exclude_none=True),
+                        "cwd_relative_to_git_root": cwd_rel,
+                    })
+    entries.sort(
+        key=lambda item: (
+            item["file_name"] != "environment.toml",
+            item["distance"],
+            0 if item["config_dir_kind"] == "minicode" else 1,
+            item["config_path"].casefold(),
+        )
+    )
+    return entries
+
+
 def project_environments(root: Path) -> dict:
-    directory = environment_directory(root)
-    configs = [read_environment(root, str(path)) for path in sorted(directory.glob("*.toml"))] if directory.exists() else []
+    all_configs = discover_environments(root)
+    local_entries = [entry for entry in all_configs if not entry["inherited"]]
+    inherited_entries = [entry for entry in all_configs if entry["inherited"]]
+    configs = [entry for entry in local_entries if entry["type"] == "success"]
     selected = selected_config(root)
-    return {"workspace_root": str(root), "configs": configs, "selected_config_path": str(selected) if selected else "",
-            "default_config_path": str(config_path_for(root)), "platform": sys.platform}
+    return {
+        "workspace_root": str(root),
+        "configs": configs,
+        "project_environments": local_entries,
+        "inherited_environments": inherited_entries,
+        "all_configs": all_configs,
+        "selected_config_path": str(selected) if selected else "",
+        "default_config_path": str(config_path_for(root)),
+        "platform": sys.platform,
+    }
+
+
+def parse_git_owner_repo(origin_url: str) -> dict[str, str] | None:
+    """Parse owner and repository name from SCP SSH or scheme Git remote URLs."""
+
+    url = str(origin_url or "").strip()
+    if not url:
+        return None
+    path = ""
+    scheme_match = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^@/?#]+@)?[^/?#]+/(.+)$", url)
+    if scheme_match is not None:
+        path = scheme_match.group(1)
+    else:
+        scp_match = re.match(r"^[^@/\s]+@[^:\s]+:(.+)$", url)
+        if scp_match is not None:
+            path = scp_match.group(1)
+    if not path:
+        return None
+    path = re.split(r"[?#]", path, maxsplit=1)[0].rstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    parts = [part for part in path.split("/") if part]
+    if len(parts) < 2:
+        return None
+    return {"owner": parts[-2], "repo_name": parts[-1]}
+
+
+def project_git_repositories(root: Path) -> list[dict[str, Any]]:
+    """Return read-only Git repository root and remote owner metadata for a workspace."""
+
+    resolved_root = root.expanduser().resolve()
+    if not resolved_root.is_dir():
+        return []
+    try:
+        top = run_ui_git_metadata(resolved_root, "rev-parse", "--show-toplevel", timeout=1.5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if top.returncode != 0 or not top.stdout.strip():
+        return []
+    repo_root = Path(top.stdout.strip()).resolve()
+    origin_url = ""
+    try:
+        origin = run_ui_git_metadata(repo_root, "config", "--get", "remote.origin.url", timeout=1.5)
+        if origin.returncode == 0 and origin.stdout.strip():
+            origin_url = origin.stdout.strip()
+        else:
+            remotes = run_ui_git_metadata(
+                repo_root,
+                "config",
+                "--get-regexp",
+                r"^remote\..*\.url$",
+                timeout=1.5,
+            )
+            if remotes.returncode == 0 and remotes.stdout.strip():
+                first_line = remotes.stdout.strip().splitlines()[0]
+                parts = first_line.split(None, 1)
+                if len(parts) == 2:
+                    origin_url = parts[1].strip()
+    except (OSError, subprocess.SubprocessError):
+        origin_url = ""
+    return [
+        {
+            "root": str(repo_root),
+            "origin_url": origin_url,
+            "owner_repo": parse_git_owner_repo(origin_url),
+        }
+    ]
 
 
 def effective_environment(root: Path, worktree: Path | None = None, *, platform: str | None = None) -> dict:

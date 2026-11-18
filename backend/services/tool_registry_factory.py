@@ -101,6 +101,10 @@ def build_tool_registry(
     registry = ToolRegistry()
 
     registry.register(ReadFileTool(artifact_store))
+    if config_snapshot.feature_flags.enabled("view_image", True):
+        from backend.tools.view_image import ViewImageTool
+
+        registry.register(ViewImageTool())
     registry.register(WriteFileTool())
     registry.register(EditFileTool())
     registry.register(ApplyPatchTool())

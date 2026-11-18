@@ -24,6 +24,23 @@ CURSOR_HOOK_EVENTS = {"preToolUse": "pre_tool_use", "postToolUse": "post_tool_us
                       "subagentStop": "subagent_stop", "beforeSubmitPrompt": "user_prompt_submit", "stop": "stop"}
 
 
+class ExternalImportSourceError(ValueError):
+    """Structured source parsing error aligned with Codex import error fields."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "source_error",
+        error_type: str = "invalid_source",
+        sub_error_type: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.error_type = error_type
+        self.sub_error_type = sub_error_type
+
+
 @dataclass
 class ImportItem:
     provider_id: str
@@ -94,13 +111,28 @@ def migrated_agent(path: Path) -> dict:
     raw = path.read_text(encoding="utf-8-sig")
     document = re.match(r"^---\s*\n(.*?)\n---\s*\n?", raw, re.S)
     if document is None:
-        raise ValueError("Agent import requires YAML name and description metadata.")
+        raise ExternalImportSourceError(
+            "Agent import requires YAML name and description metadata.",
+            code="yaml_frontmatter_missing",
+            error_type="unsupported_agent_definition",
+            sub_error_type="yaml_frontmatter_invalid",
+        )
     try:
         fields = yaml.safe_load(document[1])
     except yaml.YAMLError as error:
-        raise ValueError(f"Invalid Agent metadata: {error.problem}") from error
+        raise ExternalImportSourceError(
+            f"Invalid Agent metadata: {error.problem}",
+            code="yaml_frontmatter_invalid",
+            error_type="unsupported_agent_definition",
+            sub_error_type="yaml_frontmatter_invalid",
+        ) from error
     if not isinstance(fields, dict) or any(not isinstance(fields.get(key), str) or not fields[key].strip() for key in ("name", "description")):
-        raise ValueError("Agent import requires non-empty name and description metadata.")
+        raise ExternalImportSourceError(
+            "Agent import requires non-empty name and description metadata.",
+            code="agent_metadata_missing",
+            error_type="unsupported_agent_definition",
+            sub_error_type="agent_metadata_invalid",
+        )
     effort = fields.get("effort", "")
     effort = "xhigh" if effort == "max" else effort if effort in {"none", "minimal", "low", "medium", "high", "xhigh"} else ""
     return {"name": fields["name"], "description": fields["description"], "prompt": raw[document.end():].strip() or "No subagent instructions were found.",
@@ -228,7 +260,15 @@ def read_session(path: Path, provider: str, fallback_cwd: str = "", *, summary_o
         for line in stream:
             if not line.strip():
                 continue
-            record = json.loads(line)
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ExternalImportSourceError(
+                    str(error),
+                    code="transcript_parse_error",
+                    error_type="invalid_source",
+                    sub_error_type="transcript_parse_error",
+                ) from error
             if not isinstance(record, dict):
                 continue
             if not cwd and isinstance(record.get("cwd"), str):
@@ -261,9 +301,19 @@ def read_session(path: Path, provider: str, fallback_cwd: str = "", *, summary_o
             if not summary_only:
                 messages.append({"id": f"imported_{count - 1}", "role": role, "content": text, "timestamp": seconds * 1000})
     if not count:
-        raise ValueError("No supported user or assistant messages were found in this transcript.")
+        raise ExternalImportSourceError(
+            "No supported user or assistant messages were found in this transcript.",
+            code="empty_transcript",
+            error_type="invalid_source",
+            sub_error_type="empty_transcript",
+        )
     if latest <= 0:
-        raise ValueError("The source transcript does not contain dated messages.")
+        raise ExternalImportSourceError(
+            "The source transcript does not contain dated messages.",
+            code="missing_dates",
+            error_type="invalid_source",
+            sub_error_type="missing_dates",
+        )
     title = custom_title or ai_title
     if not title:
         title = fallback_title or "Imported chat"

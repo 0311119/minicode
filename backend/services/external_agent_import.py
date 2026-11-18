@@ -20,8 +20,8 @@ from backend.async_cleanup import to_thread_cancel_safe
 from backend.atomic_io import atomic_write_text, file_mutation_locks
 from backend.config import DATA_ROOT, SETTINGS_FILE, STATE_ROOT
 from backend.services.external_agent_import_sources import (
-    ImportItem, ITEM_TYPES, PROVIDERS, mcp_server_value, migrated_agent, migrated_hooks, migrated_mcp, migrated_settings,
-    read_json, read_session, source_settings,
+    ExternalImportSourceError, ImportItem, ITEM_TYPES, PROVIDERS, mcp_server_value, migrated_agent, migrated_hooks, migrated_mcp,
+    migrated_settings, read_json, read_session, source_settings,
 )
 
 IMPORTED_MEMORY_INSTRUCTIONS = """# Imported external-agent memory
@@ -163,11 +163,107 @@ def _merge_project_toml(path: Path, incoming: dict, previous: dict) -> tuple[boo
 
 
 class ImportSkipped(ValueError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "skipped",
+        error_type: str = "already_present",
+        sub_error_type: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.error_type = error_type
+        self.sub_error_type = sub_error_type
 
 
 class ImportUnsupported(ValueError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "unsupported",
+        error_type: str = "unsupported_item",
+        sub_error_type: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.error_type = error_type
+        self.sub_error_type = sub_error_type
+
+
+def _project_name_from_scope(source_path: Path | str, workspace_root: str = "") -> str:
+    if workspace_root:
+        return Path(workspace_root).name or workspace_root
+    path = Path(source_path) if source_path else None
+    if path is None:
+        return ""
+    parts = path.parts
+    if "projects" in parts:
+        idx = parts.index("projects")
+        if idx + 1 < len(parts) and parts[idx + 1]:
+            return parts[idx + 1]
+    return path.parent.name or path.name
+
+
+def _build_detect_issue(
+    *,
+    provider_id: str,
+    source_path: Path | str,
+    status: str,
+    message: str,
+    code: str,
+    error_type: str,
+    failure_stage: str,
+    display_tier: str,
+    project_name: str = "",
+    workspace_root: str = "",
+    sub_error_type: str = "",
+) -> dict[str, Any]:
+    resolved_source = str(source_path)
+    resolved_project = project_name or _project_name_from_scope(resolved_source, workspace_root)
+    issue: dict[str, Any] = {
+        "provider_id": provider_id,
+        "source_path": resolved_source,
+        "file_name": Path(resolved_source).name if resolved_source else "",
+        "status": status,
+        "message": message,
+        "code": code,
+        "error_type": error_type,
+        "failure_stage": failure_stage,
+        "display_tier": display_tier,
+        "project_name": resolved_project,
+    }
+    if workspace_root:
+        issue["workspace_root"] = workspace_root
+    if sub_error_type:
+        issue["sub_error_type"] = sub_error_type
+    return issue
+
+
+def _failure_stage_for_item(item: ImportItem) -> str:
+    if item.item_type == "sessions":
+        return "session_prepare"
+    if item.item_type == "plugins":
+        return "plugin_import"
+    if item.item_type == "memory":
+        return "memory_import"
+    return "import"
+
+
+def _unsupported_classification(item: ImportItem) -> tuple[str, str, str]:
+    if item.item_type == "agents":
+        return ("unsupported_agent_definition", "unsupported_agent_definition", "yaml_frontmatter_invalid")
+    if item.item_type == "hooks":
+        return ("unsupported_hook_handler", "unsupported_hook_handler", "unsupported_hook_handler")
+    if item.item_type == "plugins":
+        sub = "plugin_manifest_missing" if not item.value else "unsupported_plugin_component"
+        return ("unsupported_plugin_manifest", "unsupported_plugin_manifest", sub)
+    if "destination already exists" in item.reason.lower():
+        return ("already_present", "already_present", "target_exists")
+    if item.item_type == "memory":
+        return ("memory_scope_missing", "project_not_found", "memory_scope_missing")
+    return ("unsupported", "unsupported_item", "")
 
 
 class ExternalAgentImportService:
@@ -229,7 +325,17 @@ class ExternalAgentImportService:
                     if workspace and scoped:
                         project_roots.add(workspace)
                 except (OSError, ValueError, TypeError) as error:
-                    issues.append({"provider_id": provider, "source_path": str(directory), "status": "error", "message": str(error)})
+                    issues.append(_build_detect_issue(
+                        provider_id=provider,
+                        source_path=directory,
+                        status="error",
+                        message=str(error),
+                        code="scope_detect_failed",
+                        error_type="io_error" if isinstance(error, OSError) else "invalid_source",
+                        failure_stage="detect_project_items",
+                        display_tier="project_blocker",
+                        workspace_root=workspace,
+                    ))
             if include_home:
                 projects = self.source_home / directory_name / "projects"
                 if provider == "claude":
@@ -237,7 +343,17 @@ class ExternalAgentImportService:
                     try:
                         project_roots.update(str(Path(root).expanduser().resolve()) for root in read_json(metadata_path).get("projects", {}) if Path(root).expanduser().is_dir())
                     except (OSError, ValueError, TypeError) as error:
-                        issues.append({"provider_id": provider, "source_path": str(metadata_path), "status": "error", "message": str(error)})
+                        issues.append(_build_detect_issue(
+                            provider_id=provider,
+                            source_path=metadata_path,
+                            status="error",
+                            message=str(error),
+                            code="claude_metadata_invalid",
+                            error_type="io_error" if isinstance(error, OSError) else "invalid_source",
+                            failure_stage="detect",
+                            display_tier="project_blocker",
+                            project_name=".claude.json",
+                        ))
                 candidates = list(projects.glob("*/*.jsonl")) if provider == "claude" else [p for p in projects.glob("*/agent-transcripts/**/*.jsonl") if "subagents" not in p.relative_to(projects).parts]
                 eligible = []
                 for path in candidates:
@@ -257,15 +373,47 @@ class ExternalAgentImportService:
                             project_scopes[path.relative_to(projects).parts[0]] = session["workspace_root"]
                         cwd = session["workspace_root"]
                         if provider == "claude" and (not cwd or not Path(cwd).is_dir()):
-                            issues.append({"provider_id": provider, "source_path": str(path), "status": "unsupported", "message": "Chat workspace is unavailable; the source transcript was left untouched."})
+                            issues.append(_build_detect_issue(
+                                provider_id=provider,
+                                source_path=path,
+                                status="unsupported",
+                                message="Chat workspace is unavailable; the source transcript was left untouched.",
+                                code="missing_workspace",
+                                error_type="unsupported_project",
+                                failure_stage="detect",
+                                display_tier="project_blocker",
+                                project_name=Path(cwd).name if cwd else path.relative_to(projects).parts[0],
+                                workspace_root=cwd,
+                            ))
                             continue
                         if not cwd:
-                            issues.append({"provider_id": provider, "source_path": str(path), "status": "unsupported", "message": "Cursor project scope could not be resolved; choose its project folder before importing this chat."})
+                            issues.append(_build_detect_issue(
+                                provider_id=provider,
+                                source_path=path,
+                                status="unsupported",
+                                message="Cursor project scope could not be resolved; choose its project folder before importing this chat.",
+                                code="cursor_workspace_unresolved",
+                                error_type="unsupported_project",
+                                failure_stage="detect",
+                                display_tier="project_blocker",
+                                project_name=path.relative_to(projects).parts[0],
+                            ))
                             continue
                         recent.append(ImportItem(provider, "sessions", session["title"], path, self.state_dir / "conversations", cwd,
                             value={"projectless": provider == "cursor" and path.relative_to(projects).parts[0] == "empty-window"}))
                     except (OSError, ValueError, TypeError) as error:
-                        issues.append({"provider_id": provider, "source_path": str(path), "status": "unsupported", "message": str(error)})
+                        issues.append(_build_detect_issue(
+                            provider_id=provider,
+                            source_path=path,
+                            status="unsupported",
+                            message=str(error),
+                            code=getattr(error, "code", "") or "transcript_parse_error",
+                            error_type=getattr(error, "error_type", "") or "invalid_source",
+                            sub_error_type=getattr(error, "sub_error_type", ""),
+                            failure_stage="detect",
+                            display_tier="diagnostic",
+                            project_name=path.relative_to(projects).parts[0],
+                        ))
                 items += recent
                 project_roots.update(item.workspace_root for item in recent if not item.value["projectless"])
                 # Project selection remains available when its chats were already imported.
@@ -281,7 +429,18 @@ class ExternalAgentImportService:
                                 fallback = self._cursor_workspace(source, projects, roots) if provider == "cursor" else ""
                                 cwd = read_session(source, provider, fallback, summary_only=True)["workspace_root"]
                             except (OSError, ValueError, TypeError) as error:
-                                issues.append({"provider_id": provider, "source_path": str(source), "status": "unsupported", "message": str(error)})
+                                issues.append(_build_detect_issue(
+                                    provider_id=provider,
+                                    source_path=source,
+                                    status="unsupported",
+                                    message=str(error),
+                                    code=getattr(error, "code", "") or "transcript_parse_error",
+                                    error_type=getattr(error, "error_type", "") or "invalid_source",
+                                    sub_error_type=getattr(error, "sub_error_type", ""),
+                                    failure_stage="detect",
+                                    display_tier="diagnostic",
+                                    project_name=directory.name,
+                                ))
                                 continue
                             if cwd and Path(cwd).is_dir():
                                 project_scopes[directory.name] = str(Path(cwd).resolve())
@@ -314,7 +473,17 @@ class ExternalAgentImportService:
                     try:
                         items.extend(self._scope_items(provider, directory, root))
                     except (OSError, ValueError, TypeError) as error:
-                        issues.append({"provider_id": provider, "source_path": str(directory), "status": "error", "message": str(error)})
+                        issues.append(_build_detect_issue(
+                            provider_id=provider,
+                            source_path=directory,
+                            status="error",
+                            message=str(error),
+                            code="scope_detect_failed",
+                            error_type="io_error" if isinstance(error, OSError) else "invalid_source",
+                            failure_stage="detect_project_items",
+                            display_tier="project_blocker",
+                            workspace_root=root,
+                        ))
                 if recent_projects.project_for_root(root) is None:
                     items.append(ImportItem(provider, "projects", Path(root).name, Path(root), self.state_dir / "recent_projects.json", root,
                                             value={"workspace_root": root}))
@@ -332,10 +501,39 @@ class ExternalAgentImportService:
                 item.supported = False
                 item.reason = "The destination already exists and will not be overwritten."
             pending.append(item)
+        grouped_unsupported: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for issue in issues:
+            if issue.get("display_tier") != "project_blocker":
+                continue
+            group_key = (
+                str(issue.get("provider_id") or ""),
+                str(issue.get("project_name") or ""),
+                str(issue.get("code") or ""),
+            )
+            entry = grouped_unsupported.get(group_key)
+            if entry is None:
+                grouped_unsupported[group_key] = {
+                    "provider_id": group_key[0],
+                    "project_name": group_key[1],
+                    "code": group_key[2],
+                    "error_type": issue.get("error_type", "unsupported_project"),
+                    "message": issue.get("message", ""),
+                    "count": 1,
+                    **({"workspace_root": issue["workspace_root"]} if issue.get("workspace_root") else {}),
+                }
+            else:
+                entry["count"] += 1
         detection_id = uuid4().hex
         self._plans[detection_id] = {item.id: item for item in pending}
-        return {"detection_id": detection_id, "items": [item.public() for item in pending], "issues": issues,
-                "provider_ids": providers, "workspace_roots": roots, "include_home": include_home}
+        return {
+            "detection_id": detection_id,
+            "items": [item.public() for item in pending],
+            "issues": issues,
+            "unsupported_projects": list(grouped_unsupported.values()),
+            "provider_ids": providers,
+            "workspace_roots": roots,
+            "include_home": include_home,
+        }
 
     def _scope_items(self, provider: str, directory: Path, workspace: str) -> list[ImportItem]:
         home_scope = not workspace
@@ -432,21 +630,58 @@ class ExternalAgentImportService:
                 results = progress["results"]
                 for key in item_ids:
                     item = plan[key]
-                    result = {**item.public(), "status": "unsupported" if not item.supported else "success", "message": item.reason}
-                    if item.supported:
+                    stage = _failure_stage_for_item(item)
+                    result = {
+                        **item.public(),
+                        "status": "unsupported" if not item.supported else "success",
+                        "message": item.reason,
+                        "source_name": item.source.name,
+                        "project_name": _project_name_from_scope(item.source, item.workspace_root),
+                    }
+                    if not item.supported:
+                        code, err_type, sub_err = _unsupported_classification(item)
+                        result.update(
+                            code=code,
+                            error_type=err_type,
+                            sub_error_type=sub_err,
+                            failure_stage=stage,
+                        )
+                    else:
                         try:
                             details = await to_thread_cancel_safe(self._import_item, item, owned.get(key))
                             result.update(details)
                             owned[key] = {"source_digest": _source_digest(item), "source_modified_at": item.source.stat().st_mtime_ns,
                                           "target_path": str(item.target), "target_digest": "" if item.item_type == "sessions" else _digest(item.target), **details.get("ownership", {})}
                         except ImportSkipped as error:
-                            result.update(status="skipped", message=str(error))
+                            result.update(
+                                status="skipped",
+                                message=str(error),
+                                code=error.code,
+                                error_type=error.error_type,
+                                sub_error_type=error.sub_error_type,
+                                failure_stage=stage,
+                            )
                             if key in owned:
                                 owned[key]["source_digest"] = _source_digest(item)
                         except ImportUnsupported as error:
-                            result.update(status="unsupported", supported=False, message=str(error))
+                            result.update(
+                                status="unsupported",
+                                supported=False,
+                                message=str(error),
+                                code=error.code,
+                                error_type=error.error_type,
+                                sub_error_type=error.sub_error_type,
+                                failure_stage=stage,
+                            )
                         except (OSError, ValueError, TypeError) as error:
-                            result.update(status="error", message=str(error))
+                            result.update(
+                                status="error",
+                                message=str(error),
+                                code=getattr(error, "code", "") or ("file_read_error" if isinstance(error, OSError) else "external_agent_config_import_error"),
+                                error_type=getattr(error, "error_type", "") or "external_agent_config_import_error",
+                                sub_error_type=getattr(error, "sub_error_type", "") or ("file_read_error" if isinstance(error, OSError) else ""),
+                                failure_stage=stage,
+                            )
                     result.pop("ownership", None)
                     results.append(result)
                     progress["completed"] = len(results)
@@ -484,26 +719,44 @@ class ExternalAgentImportService:
         if item.item_type == "projects":
             from backend.workspace.recent_projects import RecentProjectStore
             if not Path(item.workspace_root).is_dir():
-                raise ValueError("The source project folder is no longer available.")
+                raise ExternalImportSourceError(
+                    "The source project folder is no longer available.",
+                    code="project_not_found",
+                    error_type="project_not_found",
+                    sub_error_type="project_folder_missing",
+                )
             store = RecentProjectStore(self.state_dir / "recent_projects.json")
             if store.project_for_root(item.workspace_root) is not None:
-                raise ImportSkipped("This project is already available; its name and source folders were preserved.")
+                raise ImportSkipped(
+                    "This project is already available; its name and source folders were preserved.",
+                    code="already_present",
+                    error_type="already_present",
+                )
             store.add(item.workspace_root, item.title)
             return {"project_roots": [item.workspace_root]}
         if item.item_type in {"settings", "mcp", "hooks", "plugins"}:
             directory = (Path(item.workspace_root) if item.workspace_root else self.source_home) / PROVIDERS[item.provider_id]["directory"]
             current = next((candidate for candidate in self._scope_items(item.provider_id, directory, item.workspace_root) if candidate.id == item.id), None)
             if current is None:
-                raise ImportSkipped("The selected source item changed or was removed; check for imports again.")
+                raise ImportSkipped(
+                    "The selected source item changed or was removed; check for imports again.",
+                    code="source_missing",
+                    error_type="source_missing",
+                )
             if not current.supported:
-                raise ImportUnsupported(current.reason)
+                code, err_type, sub_err = _unsupported_classification(current)
+                raise ImportUnsupported(current.reason, code=code, error_type=err_type, sub_error_type=sub_err)
             item.value = current.value
         target = item.target
         if item.item_type in {"skills", "instructions", "agents", "commands", "memory"}:
             empty_instruction = item.item_type == "instructions" and target.is_file() and not target.read_text(encoding="utf-8-sig").strip()
             if target.exists() and not empty_instruction:
                 if not previous or previous.get("target_digest") != _digest(target):
-                    raise ImportSkipped("The destination contains local changes and was preserved.")
+                    raise ImportSkipped(
+                        "The destination contains local changes and was preserved.",
+                        code="local_changes_preserved",
+                        error_type="local_changes_preserved",
+                    )
             if item.item_type == "skills" and not target.exists():
                 from backend.skills.marketplace import import_local_skill
                 imported = import_local_skill(item.source, skills_dir=target.parent)
@@ -513,7 +766,12 @@ class ExternalAgentImportService:
             if item.source.is_dir():
                 for source in item.source.rglob("*"):
                     if source.is_symlink():
-                        raise ValueError("Import does not follow source links.")
+                        raise ExternalImportSourceError(
+                            "Import does not follow source links.",
+                            code="symlink_not_followed",
+                            error_type="invalid_source",
+                            sub_error_type="symlink_not_followed",
+                        )
                     if source.is_file():
                         destination = target / source.relative_to(item.source)
                         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -548,7 +806,11 @@ class ExternalAgentImportService:
                     if changed:
                         _write_json(target, data)
             if not changed:
-                raise ImportSkipped("All supported settings already exist; existing values were preserved.")
+                raise ImportSkipped(
+                    "All supported settings already exist; existing values were preserved.",
+                    code="already_present",
+                    error_type="already_present",
+                )
             return {"ownership": {"setting_fields": fields}}
         if item.item_type == "mcp":
             from backend.mcp.config_file import write_mcp_config
@@ -556,7 +818,11 @@ class ExternalAgentImportService:
                 data = read_json(target) or {"servers": {}}
                 existing = data.setdefault("servers", {}).get(item.key)
                 if existing is not None and (previous or {}).get("mcp_value_digest") != _value_digest(existing):
-                    raise ImportSkipped("An MCP server with this name is already configured.")
+                    raise ImportSkipped(
+                        "An MCP server with this name is already configured.",
+                        code="mcp_already_configured",
+                        error_type="mcp_already_configured",
+                    )
                 data["servers"][item.key] = item.value
                 write_mcp_config(json.dumps(data), config_path=target)
             return {"message": "Imported MCP server configuration.", "ownership": {"mcp_value_digest": _value_digest(item.value)}}
@@ -731,22 +997,40 @@ class ExternalAgentImportService:
             _write_json(self.ledger_path, ledger)
         return self.state()
 
-    async def record_sync_error(self, message: str) -> None:
+    async def record_sync_error(self, message: str, *, code: str = "") -> None:
         async with self._import_lock:
             ledger = self._ledger()
-            ledger.setdefault("sync", {"enabled": False, "item_types": []})["last_error"] = message
+            sync = ledger.setdefault("sync", {"enabled": False, "item_types": []})
+            sync["last_error"] = message
+            sync["last_error_code"] = code if message else ""
+            sync["last_error_at"] = datetime.now(timezone.utc).isoformat() if message else ""
             _write_json(self.ledger_path, ledger)
 
-    async def record_refresh_errors(self, import_id: str, messages: list[str]) -> None:
+    async def record_refresh_errors(
+        self,
+        import_id: str,
+        messages: list[str],
+        *,
+        details: list[dict[str, str]] | None = None,
+    ) -> None:
+        resolved_details = details or [
+            {"code": "refresh_failed", "stage": "refresh_consumers", "message": msg}
+            for msg in messages
+        ]
         async with self._import_lock:
             ledger = self._ledger()
             for history in ledger.get("history", []):
                 if history["id"] == import_id:
                     history["setup_errors"] = messages
+                    history["setup_error_details"] = resolved_details
                     break
             _write_json(self.ledger_path, ledger)
             if self._import_progress and self._import_progress["id"] == import_id:
-                self._import_progress.update(status="error", setup_errors=messages)
+                self._import_progress.update(
+                    status="error",
+                    setup_errors=messages,
+                    setup_error_details=resolved_details,
+                )
 
     async def sync_connected(self) -> list[dict]:
         ledger = self._ledger()

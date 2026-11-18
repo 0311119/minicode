@@ -50,6 +50,24 @@ if TYPE_CHECKING:
     from backend.agent.guardian.retained import GuardianEvidenceSnapshot
 
 
+SUSPEND_CANCEL_REASONS: frozenset[str] = frozenset(
+    {
+        "session_shutdown",
+        "execution_shutdown",
+        "execution_host_idle",
+        "disconnect_timeout",
+        "application_shutdown",
+    }
+)
+
+
+def is_turn_suspension_cancel(run_context: Any | None) -> bool:
+    """Return True when cancellation represents turn suspension/handoff, not user Stop."""
+
+    reason = str(getattr(run_context, "cancel_reason", "") or "").strip()
+    return reason in SUSPEND_CANCEL_REASONS
+
+
 @dataclass(slots=True)
 class RunContext:
     """Mutable, turn-owned runtime capabilities shared by one agent run."""
@@ -94,9 +112,12 @@ class RunContext:
     environment_thread_runtime: ConversationThreadRuntime | None = None
     node_repl_owner: Any | None = None
     initial_turn_environments: TurnEnvironmentSnapshot | None = None
+    captured_turn_context_item: dict[str, Any] | None = None
     turn_environments: TurnEnvironmentSnapshot | None = None
     context_builder: ContextBuilder | None = None
     capture_context_snapshot: Callable[[], dict[str, Any]] | None = None
+    inject_passive_context: Callable[[Any], Awaitable[None]] | None = None
+    passive_context_key_to_commit: str | None = None
     realtime_history_fragments: list[tuple[str, str]] = field(default_factory=list)
     extension_actions: ExtensionExecutionActions | None = None
     enqueue_extension_followup: Callable[[UserCommand], Any] | None = None
@@ -331,4 +352,4 @@ class RunContext:
             ),
         }
 
-__all__ = ["RunContext"]
+__all__ = ["RunContext", "SUSPEND_CANCEL_REASONS", "is_turn_suspension_cancel"]

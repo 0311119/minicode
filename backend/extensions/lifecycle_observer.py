@@ -183,7 +183,7 @@ def _extension_stop_reason(
     normalized_finish = str(finish_reason or "").strip()
     if normalized_status == "failed" or normalized_finish in {"error", "failed"}:
         return "error"
-    if normalized_status == "cancelled" or normalized_finish in {
+    if normalized_status in {"cancelled", "suspended"} or normalized_finish in {
         "aborted",
         "cancelled",
         "interrupted",
@@ -1114,7 +1114,7 @@ class ExtensionLifecycleObserver:
                 )
                 self._pending_message_end = self._current_assistant
             await self._flush_pending_message_end()
-            if self._current_assistant is None and status not in {"completed"}:
+            if self._current_assistant is None and status not in {"completed", "suspended"}:
                 failure_text = str(reason or status or "Agent run stopped")
                 failure = {
                     "role": "assistant",

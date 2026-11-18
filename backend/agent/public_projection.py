@@ -623,7 +623,7 @@ def project_public_metric_payload(event: Any, value: Any) -> dict[str, Any]:
 
     event_name = public_text(event, max_chars=128, single_line=True)
     source = value if isinstance(value, Mapping) else {}
-    if event_name in {"run_started", "phase_updated", "run_completed"}:
+    if event_name in {"run_started", "phase_updated", "run_completed", "run_suspended"}:
         return project_public_agent_run(source)
     if event_name in {"subagent_started", "subagent_completed"}:
         return project_public_subagent_run(source)

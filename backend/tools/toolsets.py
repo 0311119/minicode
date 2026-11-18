@@ -139,6 +139,7 @@ class ToolsetPolicy:
     advertise_environment_tools: bool = True
     windows_shell_guidance: bool | None = None
     environment_login_parameter: bool | None = None
+    supports_image_detail_original: bool = False
     model_messages: Mapping[str, Any] | None = field(default=None, repr=False)
     coordination_options: Mapping[str, Any] | None = field(default=None, repr=False)
     # Receiving-step choices; only schema guidance belongs in the schema cache.
@@ -381,6 +382,7 @@ class ToolsetPolicy:
                 "direct_namespaces=" + ",".join(sorted(self.direct_only_tool_namespaces)),
                 "excluded_namespaces=" + ",".join(sorted(self.excluded_tool_namespaces)),
                 f"environments={self.environment_count}:{self.advertise_environment_tools}:{self.windows_shell_guidance}:{self.environment_login_parameter}",
+                f"image_detail_original={1 if self.supports_image_detail_original else 0}",
                 "model_messages=" + json.dumps(self.model_messages, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
                 "coordination=" + json.dumps(self.coordination_options, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
                 "spawn_catalog=" + (self.spawn_model_catalog.schema_guidance() if self.spawn_model_catalog is not None else ""),
