@@ -19,6 +19,7 @@ from backend.agent.public_projection import (
 )
 from backend.secret_redaction import is_sensitive_field_name
 from backend.agent.value_utils import finite_number as _finite_number
+from backend.conversations.message_sources import parse_codex_delegation
 
 
 _MAX_SAFE_INTEGER = 9_007_199_254_740_991
@@ -180,16 +181,87 @@ def _public_diff(value: Any) -> dict[str, Any] | None:
     return projected or None
 
 
+_DELEGATION_OPTIONAL_TEXT_FIELDS = (
+    ("agent_path", 1_024),
+    ("display_name", 1_024),
+    ("role", 128),
+    ("avatar_seed", 1_024),
+    ("model", 256),
+    ("provider", 256),
+    ("reasoning_effort", 128),
+    ("effective_status", 64),
+)
+
+_DELEGATION_PRESERVED_FIELDS = (
+    "name",
+    "agent_path",
+    "accepted_at",
+    "display_name",
+    "role",
+    "avatar_seed",
+    "completed_at",
+    "model",
+    "provider",
+    "reasoning_effort",
+    "effective_status",
+)
+
+
+def _delegation_started_at(item: Mapping[str, Any]) -> int:
+    count = _nonnegative_int(item.get("started_at"))
+    return 0 if count is None else count
+
+
+def _project_delegation_item(item: Mapping[str, Any]) -> dict[str, Any]:
+    projected: dict[str, Any] = {
+        "agent_id": public_text(item.get("agent_id"), max_chars=1_024, single_line=True),
+        "name": public_text(item.get("name"), max_chars=1_024, single_line=True),
+        "status": public_text(item.get("status"), max_chars=64, single_line=True),
+        "started_at": _delegation_started_at(item),
+    }
+    for key, maximum in _DELEGATION_OPTIONAL_TEXT_FIELDS:
+        if key in item:
+            projected[key] = public_text(item.get(key), max_chars=maximum, single_line=True)
+    if "accepted_at" in item:
+        projected["accepted_at"] = _nonnegative_int(item.get("accepted_at"))
+    if "completed_at" in item:
+        raw_completed = item.get("completed_at")
+        projected["completed_at"] = None if raw_completed is None else _nonnegative_int(raw_completed)
+    return projected
+
+
 def merge_delegation_facts(previous: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """A delayed task-result observation cannot retract an actual child start."""
-    current = {item["agent_id"]: dict(item) for item in previous}
+    """A delayed task-result observation cannot retract an actual child start or terminal outcome."""
+    current = {
+        str(item.get("agent_id") or ""): dict(item)
+        for item in previous
+        if isinstance(item, Mapping) and str(item.get("agent_id") or "")
+    }
     for item in incoming:
-        old = current.get(item["agent_id"])
+        if not isinstance(item, Mapping):
+            continue
+        agent_id = str(item.get("agent_id") or "")
+        if not agent_id:
+            continue
+        old = current.get(agent_id)
         updated = dict(item)
-        if old is not None and old["started_at"] > 0:
-            if updated["started_at"] == 0 or (old["status"] not in {"pending", "running"} and updated["status"] in {"pending", "running"}):
-                updated = old
-        current[item["agent_id"]] = updated
+        if old is not None:
+            old_started = _delegation_started_at(old)
+            new_started = _delegation_started_at(updated)
+            old_status = str(old.get("status") or "").strip().lower()
+            new_status = str(updated.get("status") or "").strip().lower()
+            if old_started > 0 and new_started == 0:
+                updated["started_at"] = old["started_at"]
+                if new_status in {"", "pending"} and old.get("status"):
+                    updated["status"] = old["status"]
+            if old_status and old_status not in {"pending", "running"} and new_status in {"", "pending", "running"}:
+                updated["status"] = old.get("status", "")
+                if "completed_at" in old and updated.get("completed_at") is None:
+                    updated["completed_at"] = old["completed_at"]
+            for key in _DELEGATION_PRESERVED_FIELDS:
+                if key in old and (key not in updated or updated[key] in (None, "")):
+                    updated[key] = old[key]
+        current[agent_id] = updated
     return list(current.values())
 
 
@@ -270,14 +342,11 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
             for action in command_actions
         ]
     if isinstance(source.get("delegations"), list):
-        projected["delegations"] = [{
-            "agent_id": public_text(item["agent_id"], max_chars=1_024, single_line=True),
-            "name": public_text(item["name"], max_chars=1_024, single_line=True),
-            **({"agent_path": public_text(item["agent_path"], max_chars=1_024, single_line=True)} if "agent_path" in item else {}),
-            "status": public_text(item["status"], max_chars=64, single_line=True),
-            "started_at": _nonnegative_int(item["started_at"]),
-            **({"accepted_at": _nonnegative_int(item["accepted_at"])} if "accepted_at" in item else {}),
-        } for item in source["delegations"]]
+        projected["delegations"] = [
+            _project_delegation_item(item)
+            for item in source["delegations"]
+            if isinstance(item, Mapping)
+        ]
     if not isinstance(arguments, Mapping):
         arguments = source.get("arguments")
     projected["args"] = _public_json(arguments if isinstance(arguments, Mapping) else {})
@@ -882,6 +951,14 @@ def project_public_transcript_message(value: Any, *, defer_turn_diff: bool = Fal
                 text_budget=public_json_text_budget,
             )
     metadata = source.get("metadata")
+    if role == "user" and isinstance(source.get("content"), str):
+        delegation = parse_codex_delegation(source["content"])
+        if delegation is not None and not (isinstance(metadata, Mapping) and metadata.get("source") == "scheduled_task"):
+            projected["display_content"] = public_text(delegation.input, max_chars=4_194_304)
+            projected.setdefault("metadata", {}).update({
+                "source": "codex_delegation",
+                "source_thread_id": public_text(delegation.source_thread_id, max_chars=1_024, single_line=True),
+            })
     if isinstance(metadata, Mapping) and isinstance(metadata.get("completion_notification"), Mapping):
         projected.setdefault("metadata", {})["completion_notification"] = _public_json(metadata["completion_notification"])
     if isinstance(metadata, Mapping) and str(metadata.get("source") or "") == "scheduled_task":
@@ -1100,6 +1177,13 @@ def project_public_conversation(
             text = public_text(goal.get(key), max_chars=maximum, single_line=key != "text")
             if text:
                 safe_goal[key] = text
+        for int_key in ("token_budget", "tokens_used"):
+            int_val = _nonnegative_int(goal.get(int_key))
+            if int_val is not None:
+                safe_goal[int_key] = int_val
+        elapsed = _finite_number(goal.get("time_used_seconds"))
+        if elapsed is not None and elapsed >= 0 and elapsed <= _MAX_SAFE_INTEGER:
+            safe_goal["time_used_seconds"] = int(elapsed) if elapsed.is_integer() else elapsed
         projected["goal"] = safe_goal
     parent_index = source.get("parent_message_index")
     if parent_index is None:
