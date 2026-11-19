@@ -1134,13 +1134,20 @@ html[data-theme="dark"] .mc-sidebar-right {
   height: 100%;
 }
 
-/* 头部一行：标签条占据剩余宽度，操作组（+ / 收起）贴右。
-   ui-polish 拥有本行的高度/内边距/下边框/底色，这里只补它未设的布局——
-   缺了 flex 时 header 退回 block，操作组会掉到标签下一行。 */
+/* Shared right-panel tab strip: sticky tab actions follow the measured tabs;
+   panel actions keep their place at the trailing edge. */
 .mc-sidebar-right-header {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+
+.mc-sidebar-right-tab-content {
+  display: flex;
+  height: 100%;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .mc-sidebar-right-tabs {
@@ -1152,12 +1159,62 @@ html[data-theme="dark"] .mc-sidebar-right {
   overflow-x: auto;
 }
 
+.mc-sidebar-right-tab-content > .mc-sidebar-right-tabs {
+  height: 100%;
+  gap: 0;
+  flex: 0 1 auto;
+  width: var(--sidebar-tabs-width, 0px);
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.mc-sidebar-right-tab-slot {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  width: var(--sidebar-tab-width, 240px);
+  min-width: 0;
+  box-sizing: border-box;
+  padding-inline-end: 2px;
+}
+
+.mc-sidebar-right-tab-slot > .mc-sidebar-right-tab-frame {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: none;
+}
+
+.mc-sidebar-right-tab-slot .mc-sidebar-right-tab {
+  flex: 1 1 auto;
+}
+
+.mc-sidebar-right-tabs[data-animate-width="true"],
+.mc-sidebar-right-tabs[data-animate-width="true"] > .mc-sidebar-right-tab-slot {
+  transition: width 200ms cubic-bezier(.3333333333, .6666666667, .6666666667, 1);
+}
+
+html[data-reduced-motion="true"] .mc-sidebar-right-tabs[data-animate-width="true"],
+html[data-reduced-motion="true"] .mc-sidebar-right-tabs[data-animate-width="true"] > .mc-sidebar-right-tab-slot {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduced-motion="false"]) .mc-sidebar-right-tabs[data-animate-width="true"],
+  html:not([data-reduced-motion="false"]) .mc-sidebar-right-tabs[data-animate-width="true"] > .mc-sidebar-right-tab-slot {
+    transition: none;
+  }
+}
+
 .mc-sidebar-right-actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
 }
+
+.mc-sidebar-right-tab-actions { padding-inline-start: 6px; }
+.mc-sidebar-right-tabs:empty + .mc-sidebar-right-tab-actions { padding-inline-start: 4px; }
+.mc-sidebar-right-header > .mc-sidebar-right-actions:empty { display: none; }
 
 /* 标签内部：frame 是「按钮 + 关闭按钮」的容器，胶囊两侧留白由它负责；
    ui-polish 只定义 frame 的高度/圆角/底色，不含任何内边距与内部布局，

@@ -546,8 +546,7 @@
 .mc-browser-diagnostic-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; border-radius: 5px; background: var(--surface-soft); }
 .mc-browser-diagnostic-detail button { background: transparent; border: 0; color: var(--accent-primary); cursor: pointer; margin-right: 12px; }
 
-.mc-sidebar-browser-tab-host { display: flex; flex: 0 0 auto; min-width: 0; }
-.mc-sidebar-browser-tab-host .mc-browser-tab { border-radius: 10px; border-bottom: 1px solid transparent; margin: 0; min-width: 150px; }
+.mc-sidebar-browser-tab-host .mc-browser-tab { width: 100%; min-width: 0; max-width: none; border-radius: 10px; border-bottom: 1px solid transparent; margin: 0; }
 .mc-sidebar-browser-tab-host .mc-browser-tab[data-active="true"] { border-color: var(--border-subtle); }
 .mc-browser-new-tools { width: 100%; max-width: 768px; margin-inline: auto; display: flex; flex-direction: column; gap: 16px; text-align: left; }
 .mc-browser-new-tools > h3 { margin: 0; font-size: var(--text-sm); font-weight: var(--fw-medium); color: var(--text-primary); }

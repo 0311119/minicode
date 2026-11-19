@@ -426,11 +426,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   padding-inline: 0 !important;
   visibility: hidden;
 }
-.mc-header-right-tabs .mc-sidebar-right-actions { flex: 1 0 auto; }
-.mc-header-right-tabs .mc-sidebar-right-tabs { flex: 0 1 auto; scrollbar-width: none; }
-.mc-header-right-tabs .mc-sidebar-right-tabs:has(.mc-sidebar-browser-tab-host:only-child) { flex-basis: 238px; }
 .mc-header-right-tabs .mc-sidebar-right-action { --mc-icon-button-size: 28px; }
-.mc-header-right-tabs .mc-sidebar-right-action-expand { margin-inline-start: auto; }
 
 .mc-sidebar-right-tab-frame {
   height: 32px !important;

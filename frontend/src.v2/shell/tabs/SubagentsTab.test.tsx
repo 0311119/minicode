@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../stores";
-import type { SubagentState } from "../../stores/types";
+import type { ChatMessage, SubagentState } from "../../stores/types";
 import { SubagentsTab } from "./SubagentsTab";
 import { CollaborationCell } from "../../chat/cells/CollaborationCell";
 import { projectMessagesToTurns } from "../../chat/chatSurfaceState";
@@ -552,7 +552,8 @@ describe("SubagentsTab", () => {
     if (alerts === 2) expect(screen.getByText(result)).toBeTruthy();
   });
 
-  it("renders the child through the ordinary ChatTurn transcript without a details gate", async () => {
+  it("replays child work without rendering the retained parent dispatch as a user bubble", async () => {
+    const dispatch = Object.freeze({ id: "child-user", role: "user", content: "父任务派遣：检查实现", timestamp: 1 });
     sendClientCommandAwaitResultMock.mockImplementation(async (command: unknown) => {
       sendClientCommandMock(command);
       return {
@@ -561,7 +562,7 @@ describe("SubagentsTab", () => {
         level: "success",
         message: "",
         data: { model: "child-review-model", provider: "actual-child-provider", reasoning_effort: "high", messages: [
-          { id: "child-user", role: "user", content: "检查实现", timestamp: 1 },
+          dispatch,
           {
             id: "child-turn",
             role: "assistant",
@@ -596,7 +597,10 @@ describe("SubagentsTab", () => {
     expect(screen.queryByText("正在读取关键文件")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
     expect(screen.getByText("正在读取关键文件")).toBeTruthy();
-    expect(container.querySelector(".user-cell-wrap")).toBeNull();
+    expect(container.querySelector(".user-cell-wrap,.agent-loop-user-cell")).toBeNull();
+    expect(screen.queryByText(dispatch.content)).toBeNull();
+    expect(dispatch).toEqual({ id: "child-user", role: "user", content: "父任务派遣：检查实现", timestamp: 1 });
+    expect(container.querySelector(".user-cell-actions")).toBeNull();
     expect(screen.getByRole("heading", { name: "结论" })).toBeTruthy();
     expect(screen.getByText("实现已核对")).toBeTruthy();
     expect(screen.getAllByText("实现已核对")).toHaveLength(1);
@@ -606,6 +610,53 @@ describe("SubagentsTab", () => {
     expect(container.querySelector("details")).toBeNull();
     expect(screen.queryByRole("textbox", { name: "给检查实现补充说明" })).toBeNull();
     expect(screen.queryByRole("button", { name: "补充指令" })).toBeNull();
+  });
+
+  it("keeps pushed child work, errors and answers while retaining follow-up inputs outside the displayed work record", async () => {
+    sendClientCommandAwaitResultMock.mockImplementation(async (command: unknown) => {
+      sendClientCommandMock(command);
+      return await new Promise(() => undefined);
+    });
+    const messages: ChatMessage[] = [
+      { id: "initial-dispatch", role: "user", content: "父任务初始派遣", timestamp: 1, artifacts: [] },
+      { id: "failed-child-turn", role: "assistant", content: "", timestamp: 2, artifacts: [],
+        terminalStatus: "failed", completedAt: 3, failureMessage: "真实子任务读取错误" },
+      { id: "follow-up-dispatch", role: "user", content: "父任务后续派遣", timestamp: 4, artifacts: [] },
+      { id: "live-child-turn", role: "assistant", content: "", timestamp: 5, artifacts: [], isStreaming: true,
+        blocks: [
+          { type: "process", id: "before-steer", itemKind: "process_text", content: "正在读取真实文件", source: "model_preamble", status: "completed", visibility: "timeline", timestamp: 5 },
+          { type: "user_input", userMessageId: "child-steer" },
+          { type: "process", id: "after-steer", itemKind: "process_text", content: "正在核对后续读取结果", source: "model_preamble", status: "completed", visibility: "timeline", timestamp: 7 },
+        ] },
+      { id: "child-steer", role: "user", content: "父任务运行中补充派遣", timestamp: 6, artifacts: [] },
+    ];
+    useAppStore.setState({ focusedSubagentId: "pushed-work", subagents: [{
+      id: "pushed-work", role: "reviewer", status: "running", displayName: "Pushed work",
+      transcriptSeq: 1, transcriptMessages: messages,
+    }] });
+    const { container } = render(<SubagentsTab />);
+    expect(await screen.findByText("正在读取真实文件")).toBeTruthy();
+    expect(screen.getByText("正在核对后续读取结果")).toBeTruthy();
+    expect(screen.getByText("真实子任务读取错误")).toBeTruthy();
+    expect(container.querySelector(".user-cell-wrap,.agent-loop-user-cell")).toBeNull();
+    expect(useAppStore.getState().subagents[0].transcriptMessages).toBe(messages);
+
+    const completedMessages = messages.map((message): ChatMessage => message.id === "live-child-turn"
+      ? { ...message, isStreaming: false, terminalStatus: "completed", completedAt: 8, content: "真实子任务最终答案",
+          blocks: [...message.blocks!, { type: "text", itemId: "child-final", content: "真实子任务最终答案", source: "model_final", status: "completed" }] }
+      : message);
+    act(() => useAppStore.setState({ subagents: [{ ...useAppStore.getState().subagents[0], status: "done",
+      transcriptSeq: 2, transcriptMessages: completedMessages }] }));
+    expect(await screen.findByText("真实子任务最终答案")).toBeTruthy();
+    expect(screen.getByText("真实子任务读取错误")).toBeTruthy();
+    expect(container.querySelector(".user-cell-wrap,.agent-loop-user-cell")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
+    expect(screen.getByText("正在读取真实文件")).toBeTruthy();
+    expect(screen.getByText("正在核对后续读取结果")).toBeTruthy();
+    for (const input of messages.filter((message) => message.role === "user")) {
+      expect(screen.queryByText(input.content)).toBeNull();
+      expect(useAppStore.getState().subagents[0].transcriptMessages?.find((message) => message.id === input.id)).toBe(input);
+    }
   });
 
   it("projects child tools and diffs with the same ordinary ChatTurn cells", async () => {
@@ -735,7 +786,7 @@ describe("SubagentsTab", () => {
     expect(screen.getByText("npm test")).toBeTruthy();
     expect(screen.getByText("已编辑", { exact: true, selector: ".activity-cell-name" })).toBeTruthy();
     expect(screen.getByText("修复完成")).toBeTruthy();
-    expect(screen.getByText("已编辑 1 个文件")).toBeTruthy();
+    expect(screen.getByText("已编辑 app.ts")).toBeTruthy();
 
     const workArea = screen.getByLabelText("Agent 处理进度");
     const replyArea = screen.getByLabelText("Agent 回复");

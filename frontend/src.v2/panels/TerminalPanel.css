@@ -19,7 +19,7 @@
 }
 
 .mc-terminal-canvas { width: 100%; height: 100%; overflow: hidden; }
-.mc-terminal-tab-host { display: contents; }
+.mc-terminal-tab-host:not(.mc-sidebar-right-tab-slot) { display: contents; }
 .mc-terminal-tab { max-width: 240px; }
 .mc-terminal-tab > [role="tab"] { flex: 1; overflow: hidden; }
 .mc-terminal-tab > [role="tab"] > svg { flex-shrink: 0; }

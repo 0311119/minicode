@@ -676,16 +676,82 @@ describe("SidebarRight activity", () => {
     expect(screen.getAllByRole("tab")).toHaveLength(2);
   });
 
+  it("shares measured widths across ordinary, browser and terminal slots while retaining overflow navigation", async () => {
+    terminalFixtureCount = 1;
+    useAppStore.setState({ rightStackTab: "diff" });
+    render(<SidebarRight />);
+    await screen.findByText("Diff panel");
+    const track = screen.getByRole("tablist", { name: "右侧栏面板" });
+    const content = track.parentElement!;
+    const actions = screen.getByTestId("right-sidebar-tab-actions");
+    content.style.width = "600.4px";
+    actions.style.width = "34.2px";
+    act(() => notifyTabResize());
+    expect(track.style.getPropertyValue("--sidebar-tab-width")).toBe("240px");
+    expect(track.style.getPropertyValue("--sidebar-tabs-width")).toBe("240px");
+
+    act(() => useAppStore.getState().setRightStackTab("browser"));
+    await screen.findByRole("tab", { name: "打开浏览器" });
+    act(() => useAppStore.getState().setRightStackTab("terminal"));
+    await screen.findByRole("tab", { name: "终端 1" });
+    // Three old 240px frames can still occupy 720px while their new widths animate.
+    Object.defineProperty(track, "scrollWidth", { configurable: true, value: 720 });
+    Object.defineProperty(track, "clientWidth", { configurable: true, value: 480 });
+    act(() => notifyTabResize());
+    expect(screen.queryByRole("button", { name: "已打开的面板" })).toBeNull();
+    expect(Array.from(track.children).every(slot => slot.classList.contains("mc-sidebar-right-tab-slot"))).toBe(true);
+    expect(Array.from(track.children).map(slot => slot.querySelector("[data-sidebar-tab-frame]")?.getAttribute("data-sidebar-tab-frame"))).toEqual(["diff", "browser", "terminal"]);
+    expect(parseFloat(track.style.getPropertyValue("--sidebar-tab-width"))).toBeCloseTo(566 / 3);
+    expect(track.style.getPropertyValue("--sidebar-tabs-width")).toBe("566px");
+    expect(track.dataset.animateWidth).toBe("true");
+    const terminalDraft = screen.getByRole("textbox", { name: "terminal fixture reading state" });
+    fireEvent.change(terminalDraft, { target: { value: "Keep terminal input" } });
+
+    content.style.width = "280.2px";
+    Object.defineProperty(track, "scrollWidth", { configurable: true, value: 270 });
+    Object.defineProperty(track, "clientWidth", { configurable: true, value: 246 });
+    act(() => notifyTabResize());
+    expect(track.style.getPropertyValue("--sidebar-tab-width")).toBe("90px");
+    expect(track.style.getPropertyValue("--sidebar-tabs-width")).toBe("270px");
+    expect(track.dataset.animateWidth).toBe("false");
+    const chooser = screen.getByRole("button", { name: "已打开的面板" });
+    actions.style.width = "68.2px";
+    actions.style.columnGap = "6px";
+    chooser.style.width = "28px";
+    act(() => notifyTabResize());
+    fireEvent.click(chooser);
+    fireEvent.click(screen.getByRole("menuitem", { name: "浏览器" }));
+    expect(useAppStore.getState().rightStackTab).toBe("browser");
+
+    // The chooser must not keep itself visible by consuming the last tab's space.
+    content.style.width = "304.2px";
+    Object.defineProperty(track, "clientWidth", { configurable: true, value: 236 });
+    act(() => notifyTabResize());
+    expect(screen.queryByRole("button", { name: "已打开的面板" })).toBeNull();
+    actions.style.width = "34.2px";
+    content.style.width = "1000.4px";
+    Object.defineProperty(track, "scrollWidth", { configurable: true, value: 720 });
+    Object.defineProperty(track, "clientWidth", { configurable: true, value: 720 });
+    act(() => notifyTabResize());
+    expect(track.style.getPropertyValue("--sidebar-tab-width")).toBe("240px");
+    expect(screen.queryByRole("button", { name: "已打开的面板" })).toBeNull();
+    expect(browserFixtureMounts).toBe(1);
+    expect(screen.getByRole("textbox", { name: "terminal fixture reading state", hidden: true })).toBe(terminalDraft);
+    expect((terminalDraft as HTMLTextAreaElement).value).toBe("Keep terminal input");
+  });
+
   it("keeps panel actions outside the scrollable tab strip", () => {
     render(<SidebarRight />);
 
     const tablist = screen.getByRole("tablist", { name: "右侧栏面板" });
-    const actions = screen.getByTestId("right-sidebar-actions");
+    const stickyActions = screen.getByTestId("right-sidebar-tab-actions");
+    const panelActions = screen.getByTestId("right-sidebar-actions");
 
     expect(tablist.className).toContain("mc-sidebar-right-tabs");
-    expect(tablist.nextElementSibling).toBe(actions);
-    expect(actions.contains(screen.getByRole("button", { name: "新建标签页" }))).toBe(true);
-    expect(actions.contains(screen.getByRole("button", { name: "关闭右侧栏" }))).toBe(true);
+    expect(tablist.nextElementSibling).toBe(stickyActions);
+    expect(stickyActions.contains(screen.getByRole("button", { name: "新建标签页" }))).toBe(true);
+    expect(tablist.parentElement?.nextElementSibling).toBe(panelActions);
+    expect(panelActions.contains(screen.getByRole("button", { name: "关闭右侧栏" }))).toBe(true);
   });
 
   it("keeps diagnostics out of the panel launcher and honors explicit Inspector navigation", () => {
