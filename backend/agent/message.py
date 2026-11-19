@@ -355,6 +355,7 @@ class AgentEvent:
                 "type": "agent_message",
                 "text": "",
                 "status": "in_progress",
+                "started_at_ms": int(time.time() * 1000),
             },
         }
         clean_source = _optional_event_text(source, field_name="source", maximum=256)

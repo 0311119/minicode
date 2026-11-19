@@ -1072,7 +1072,7 @@ describe("SubagentsTab", () => {
         objective: "**检查**页面的布局与真实交互", startedAt: 98_100, lastProgressAt: 99_900 },
       { id: "waiting-input", role: "explore", status: "blocked", displayName: "Waiting audit",
         objective: "等待配置结果", startedAt: 98_100, needsInput: true },
-      { id: "finished-clock", role: "reviewer", status: "done", displayName: "Completed audit", completedAt: 99_900 },
+      { id: "finished-clock", role: "reviewer", status: "done", displayName: "Completed audit", completedAt: 99_900, lastAssistantMessageAt: 99_000, recencyAt: 99_000 },
     ] });
     try {
       render(<SubagentsTab />);
@@ -1081,6 +1081,7 @@ describe("SubagentsTab", () => {
       expect(within(running).getByText("1秒")).toBeTruthy();
       expect(within(running).queryByText("刚刚")).toBeNull();
       expect(within(screen.getByRole("button", { name: "打开子智能体任务：Completed audit" })).getByText("刚刚")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "打开子智能体任务：Completed audit" }).querySelector("time")?.dateTime).toBe(new Date(99_000).toISOString());
       expect(screen.getByRole("region", { name: "进行中，2 项" })).toBeTruthy();
       expect(screen.queryByRole("region", { name: /需要处理/ })).toBeNull();
       act(() => vi.advanceTimersByTime(2_000));
@@ -1095,7 +1096,7 @@ describe("SubagentsTab", () => {
     const parse = vi.spyOn(markdown, "fromMarkdown");
     useAppStore.setState({ subagents: [
       { id: "clock-active", role: "reviewer", status: "running", displayName: "Running audit", objective: "**Active** objective", startedAt: 98_100 },
-      { id: "clock-done", role: "reviewer", status: "done", displayName: "Finished audit", objective: "Finished objective", completedAt: 41_000 },
+      { id: "clock-done", role: "reviewer", status: "done", displayName: "Finished audit", objective: "Finished objective", lastAssistantMessageAt: 41_000, recencyAt: 41_000, completedAt: 99_000 },
     ] });
     try {
       render(<SubagentsTab />);

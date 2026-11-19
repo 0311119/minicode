@@ -137,8 +137,11 @@ def test_agent_event_factories_enforce_typed_item_reasoning_and_budget_contracts
             "type": "agent_message",
             "text": "",
             "status": "in_progress",
+            "started_at_ms": started.data["item"]["started_at_ms"],
         }
     }
+    assert isinstance(started.data["item"]["started_at_ms"], int)
+    assert started.data["item"]["started_at_ms"] > 0
 
     completed = AgentEvent.agent_message_completed(
         "final answer",

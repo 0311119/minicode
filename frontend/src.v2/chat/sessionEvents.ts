@@ -400,6 +400,8 @@ const normalizeSubagentsFromSnapshot = (value: unknown): SubagentState[] => {
       const acceptedAt = subagent.acceptedAt ?? subagent.accepted_at;
       const startedAt = subagent.startedAt ?? subagent.started_at;
       const completedAt = subagent.completedAt ?? subagent.completed_at;
+      const lastAssistantMessageAt = subagent.lastAssistantMessageAt ?? subagent.last_assistant_message_at;
+      const recencyAt = subagent.recencyAt ?? subagent.recency_at;
       return {
         id: String(subagent.id ?? subagent.subagent_id ?? "").trim(),
         ...subagentModelPatch(subagent),
@@ -426,6 +428,8 @@ const normalizeSubagentsFromSnapshot = (value: unknown): SubagentState[] => {
         acceptedAt: typeof acceptedAt === "number" ? acceptedAt : undefined,
         startedAt: typeof startedAt === "number" ? startedAt : undefined,
         completedAt: typeof completedAt === "number" ? completedAt : undefined,
+        lastAssistantMessageAt: typeof lastAssistantMessageAt === "number" ? lastAssistantMessageAt : undefined,
+        recencyAt: typeof recencyAt === "number" ? recencyAt : undefined,
         detail: normalizeDelegatedText(subagent.detail),
         nodeId: maybeString((subagent.nodeId ?? subagent.node_id) as string | null | undefined),
         taskId: maybeString((subagent.taskId ?? subagent.task_id) as string | null | undefined),

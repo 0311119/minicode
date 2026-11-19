@@ -2388,6 +2388,11 @@ class TaskTool(BaseTool):
             if retained_code_fact:
                 payload.update({key: data[key] for key in ("model", "provider", "reasoning_effort")})
             payload["parent_tool_call_id"] = context.tool_call_id
+            chronology = runtime.get_subagent(subagent_id)
+            payload["recency_at"] = max(chronology.recency_at or chronology.accepted_at,
+                                        chronology.execution_started_at, chronology.last_assistant_message_at or 0)
+            if chronology.last_assistant_message_at is not None:
+                payload["last_assistant_message_at"] = chronology.last_assistant_message_at
             parent_message_id = self._parent_transcript_message_id(context)
             if parent_message_id:
                 payload["parent_message_id"] = parent_message_id
@@ -3592,12 +3597,26 @@ class TaskTool(BaseTool):
                     "assistant_message_id": f"subagent-turn-{turn_run_id}",
                     "parent_run_id": subagent_id if team_mode else parent_run_id,
                 }
+                turn_started_at = int(time.time() * 1000)
+                assistant_message_started_at: dict[str, int] = {}
+                last_projected_message_id = ""
+
+                def _record_assistant_message_timing(item_id: str) -> None:
+                    nonlocal last_projected_message_id
+                    if item_id != last_projected_message_id:
+                        runtime.update_subagent_lifecycle(
+                            subagent_id, **subagent_fence,
+                            last_assistant_message_at=assistant_message_started_at.get(item_id, turn_started_at),
+                        )
+                        last_projected_message_id = item_id
+
+                runtime.update_subagent_lifecycle(subagent_id, **subagent_fence, recency_at=turn_started_at)
                 if subagent_record.execution_started_at == 0:
                     # Resource ownership is established before preflight. Only
                     # this admitted query boundary is an actual child start.
                     subagent_record = runtime.update_subagent_resume_config(
                         subagent_id,
-                        {**subagent_record.resume_config, "execution_started_at": int(time.time() * 1000),
+                        {**subagent_record.resume_config, "execution_started_at": turn_started_at,
                          "execution_workspace_root": str(effective_child_workspace or "")},
                         **subagent_fence,
                     )
@@ -3677,6 +3696,9 @@ class TaskTool(BaseTool):
                             continue
                         if event.type == "agent.progress":
                             await subagent_event_bridge(event.type, event.data)
+                        elif event.type == "item.started" and event.data["item"].get("type") == "agent_message":
+                            message_item = event.data["item"]
+                            assistant_message_started_at[message_item["id"]] = message_item.get("started_at_ms", turn_started_at)
                         elif event.type == "item.completed":
                             message_item = (
                                 event.data.get("item")
@@ -3686,12 +3708,15 @@ class TaskTool(BaseTool):
                             if message_item.get("type") == "agent_message":
                                 content = str(message_item.get("text") or "")
                                 if content:
+                                    _record_assistant_message_timing(message_item["id"])
                                     summary_parts[:] = [content]
                                     turn_state.prompt_context[
                                         "last_completed_assistant_text"
                                     ] = content
                                 await _emit_live_transcript_snapshot("item.completed")
                         elif event.type == "agent_message.delta":
+                            if event.data.get("delta"):
+                                _record_assistant_message_timing(event.data["item_id"])
                             await _emit_live_transcript_snapshot("agent_message.delta", event.data)
                         elif event.type == "approval_request":
                             if (

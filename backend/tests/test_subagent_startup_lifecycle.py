@@ -2279,3 +2279,45 @@ def test_resume_snapshot_failure_finishes_the_new_incarnation(startup_case, monk
         assert case.model.calls == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_child_message_recency_precedes_terminal_cleanup_and_survives_replay(startup_case, monkeypatch):
+    from backend.agent.message import AgentEvent
+    from backend.agent.query_engine import QueryEngine
+    from backend.agent.runtime_records import _subagent_from_dict
+    from backend.services.subagent_service import build_subagent_status_event
+    from backend.ws.agent_runner import _ui_agent_state_for_event
+
+    message_times = []
+
+    async def submit(self, submission):
+        started = AgentEvent.agent_message_started(item_id="chronology-answer")
+        message_times.append(started.data["item"]["started_at_ms"])
+        yield started
+        yield AgentEvent.agent_message_delta("Finished", item_id="chronology-answer")
+        yield AgentEvent.agent_message_completed("Finished", item_id="chronology-answer", source="model_final")
+        submission.state.reply = "Finished"
+        # Cleanup happens well after streaming began. It retains its own clock.
+        monkeypatch.setattr("backend.agent.runtime_records.epoch_ms", lambda: message_times[-1] + 120_000)
+        yield AgentEvent.done(status="completed", reason="success")
+
+    monkeypatch.setattr(QueryEngine, "submit", submit)
+    result = await startup_case.tool._run_single_subtask(
+        description="Timing fixture", prompt="Inspect chronology", agent_type="general-purpose",
+        context=startup_case.context, subagent_id="chronology-child",
+    )
+    assert not result.is_error
+    record = startup_case.runtime.get_subagent("chronology-child")
+    assert record.last_assistant_message_at == record.recency_at == message_times[-1]
+    assert record.completed_at == message_times[-1] + 120_000
+    narration = next(data for kind, data in startup_case.events
+                     if kind == "subagent.progress" and data.get("source_event_type") == "agent_message.delta")
+    terminal = next(data for kind, data in startup_case.events if kind == "subagent.done")
+    assert narration["last_assistant_message_at"] == terminal["last_assistant_message_at"] == message_times[-1]
+    persisted = startup_case.runtime._swarm_store.get_subagent(record.subagent_id)
+    restored = _subagent_from_dict(persisted)
+    status = build_subagent_status_event(restored.subagent_id, restored.to_dict(), conversation_id="owner")
+    replay = _ui_agent_state_for_event({}, status.type, status.data)["subagents"][0]
+    assert replay["lastAssistantMessageAt"] == replay["recencyAt"] == message_times[-1]
+    assert replay["completedAt"] == record.completed_at

@@ -317,6 +317,8 @@ const subagentMetadataPatch = (
   const acceptedAt = maybeNumber(value("accepted_at", "acceptedAt"));
   const startedAt = maybeNumber(value("started_at", "startedAt"));
   const completedAt = maybeNumber(value("completed_at", "completedAt"));
+  const lastAssistantMessageAt = maybeNumber(value("last_assistant_message_at", "lastAssistantMessageAt"));
+  const recencyAt = maybeNumber(value("recency_at", "recencyAt"));
   const order = maybeNumber(value("order"));
   const dependsOn = maybeStringList(value("depends_on"));
   const blockedBy = maybeStringList(value("blocked_by"));
@@ -346,6 +348,8 @@ const subagentMetadataPatch = (
   if (typeof lastProgressAt === "number") patch.lastProgressAt = lastProgressAt;
   if (typeof acceptedAt === "number") patch.acceptedAt = acceptedAt;
   if (typeof startedAt === "number") patch.startedAt = startedAt;
+  if (typeof lastAssistantMessageAt === "number") patch.lastAssistantMessageAt = lastAssistantMessageAt;
+  if (typeof recencyAt === "number") patch.recencyAt = recencyAt;
   if (typeof completedAt === "number") patch.completedAt = completedAt;
   else if ([payload.completed_at, payload.completedAt, record?.completed_at, record?.completedAt].includes(null)) patch.completedAt = undefined;
   if (typeof order === "number") patch.order = order;
@@ -1438,7 +1442,10 @@ export const handleRuntimeEvent = (e: ServerEvent, conversationId?: string): boo
       const newIncarnation = typeof metadata.mailboxEpoch === "number" && typeof existing?.mailboxEpoch === "number"
         && metadata.mailboxEpoch > existing.mailboxEpoch;
       if (duplicateTerminal && !hasTranscriptUpdate && !newIncarnation) {
-        if (Object.keys(modelMetadata).length > 0) s.updateSubagent(targetSubagentId, modelMetadata, conversationId);
+        s.updateSubagent(targetSubagentId, { ...modelMetadata,
+          ...(metadata.lastAssistantMessageAt !== undefined ? { lastAssistantMessageAt: metadata.lastAssistantMessageAt } : {}),
+          ...(metadata.recencyAt !== undefined ? { recencyAt: metadata.recencyAt } : {}),
+        }, conversationId);
         return true;
       }
       const activityLog = existing?.activityLog ?? [];

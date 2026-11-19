@@ -171,6 +171,8 @@ _SUBAGENT_RUN_PUBLIC_FIELDS = (
     "waiting_on",
     "iteration",
     "last_progress_at",
+    "last_assistant_message_at",
+    "recency_at",
     "status",
     "tool_count",
     "result_summary",
@@ -242,6 +244,8 @@ _PUBLIC_INTEGER_FIELDS = frozenset(
         "tool_count",
         "iteration",
         "last_progress_at",
+        "last_assistant_message_at",
+        "recency_at",
         "cleanup_requested_at",
         "cleanup_completed_at",
     }
@@ -330,6 +334,10 @@ def project_public_subagent_run(value: Any) -> dict[str, Any]:
         if "execution_workspace_root" in resume or "workspace_root" not in source:
             source["workspace_root"] = subagent_workspace_root(source)
     source["execution_started_at"] = source["started_at"] = subagent_execution_started_at(source)
+    # Native I9iv combines thread/turn recency, message start and creation.
+    # Cleanup completion and status observation do not advance conversation recency.
+    source["recency_at"] = max(source.get("recency_at") or source.get("accepted_at") or 0,
+                               source["started_at"], source.get("last_assistant_message_at") or 0)
     return _allowlisted_mapping(source, _SUBAGENT_RUN_PUBLIC_FIELDS)
 
 

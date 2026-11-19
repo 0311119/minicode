@@ -78,14 +78,14 @@ describe("agent view model", () => {
     expect(source.map((agent) => agent.id)).toEqual(["done", "running", "error"]);
   });
 
-  it("projects stable identity and relative completion time", () => {
+  it("projects stable identity and source conversation recency", () => {
     const now = Date.parse("2026-07-19T12:00:00Z");
     const [view] = projectAgentViews([{
       id: "subagent-review",
       role: "reviewer",
       status: "done",
       objective: "检查实现",
-      lastEventAt: now - 2 * 60 * 60 * 1000,
+      recencyAt: now - 2 * 60 * 60 * 1000,
     }], now);
 
     expect(view).toMatchObject({
@@ -95,11 +95,18 @@ describe("agent view model", () => {
     });
   });
 
-  it("uses the durable completion timestamp after status queries and session restores", () => {
+  it("uses the last assistant message start after long streaming, cleanup, and status refresh", () => {
     const now = 1_800_000_000_000;
     const [view] = projectAgentViews([{ id: "completed", role: "reviewer", status: "done", displayName: "Review layout",
-      completedAt: now - 2 * 60 * 60 * 1000, lastProgressAt: now - 100, lastEventAt: now }], now);
+      lastAssistantMessageAt: now - 2 * 60 * 60 * 1000, recencyAt: now - 60_000,
+      completedAt: now - 1000, lastProgressAt: now - 100, lastEventAt: now }], now);
     expect(view.relativeTimeLabel).toBe("2 小时");
+  });
+
+  it("leaves chronology unknown when only completion or observation time exists", () => {
+    const [view] = projectAgentViews([{ id: "unknown", role: "reviewer", status: "done",
+      completedAt: 100, lastEventAt: 200, lastProgressAt: 150 }], 300);
+    expect(view.relativeTimeLabel).toBe("");
   });
 
   it("counts accepted preflight separately from actual execution", () => {
@@ -110,10 +117,10 @@ describe("agent view model", () => {
     expect(projectAgentViews([{ ...agent, startedAt: 100 }])[0]).toMatchObject({ status: "running", statusLabel: "运行中" });
   });
 
-  it("orders completed history by actual completion while status refreshes leave it in place", () => {
+  it("sorts by source recency independently of message label, cleanup and status refresh", () => {
     expect(projectAgentViews([
-      { id: "older", role: "reviewer", status: "done", completedAt: 100, lastEventAt: 500 },
-      { id: "newer", role: "reviewer", status: "done", completedAt: 200, lastEventAt: 300 },
+      { id: "older", role: "reviewer", status: "done", recencyAt: 100, lastAssistantMessageAt: 99, completedAt: 500, lastEventAt: 600 },
+      { id: "newer", role: "reviewer", status: "done", recencyAt: 200, lastAssistantMessageAt: 90, completedAt: 300, lastEventAt: 400 },
     ]).map((view) => view.id)).toEqual(["newer", "older"]);
   });
 

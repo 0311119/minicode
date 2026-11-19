@@ -143,6 +143,8 @@ export type StreamingClientCommandType =
 // ──────────────────────────────────────────────────────────────────
 
 export interface AgentMessageItem {
+  /** Producer-recorded start of this message, independent of final cleanup. */
+  started_at_ms?: number;
   id: string;
   type: "agent_message";
   text: string;

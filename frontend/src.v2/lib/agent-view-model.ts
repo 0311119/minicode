@@ -175,7 +175,7 @@ export const agentStatusSummary = (views: AgentView[]): string => {
 };
 
 export const agentRelativeTimeLabel = (agent: SubagentState, now: number): string => {
-  const timestamp = agent.completedAt || agent.lastProgressAt || agent.lastEventAt;
+  const timestamp = agent.lastAssistantMessageAt ?? agent.recencyAt;
   if (!timestamp || !Number.isFinite(timestamp)) return "";
   const elapsedMs = Math.max(0, now - timestamp);
   if (elapsedMs < 60_000) return "刚刚";
@@ -211,10 +211,10 @@ export function projectAgentViews(
   });
   return [...agents]
     .filter((agent) => agent.role !== "message" && agent.role !== "workflow")
-    // Live work stays in place; completed history shows the newest actual
-    // completion first, without letting refresh timestamps reorder it.
+    // Native I9iv uses source conversation recency independently of lifecycle
+    // completion and status observation timestamps.
     .sort((left, right) => rank[displayStatus(left)] - rank[displayStatus(right)]
-      || (displayStatus(left) === "completed" ? (right.completedAt ?? 0) - (left.completedAt ?? 0) : 0))
+      || (displayStatus(left) === "completed" ? (right.recencyAt ?? 0) - (left.recencyAt ?? 0) : 0))
     .map((source) => {
       const effectiveStatus = effectiveSubagentStatus(source);
       const executionMode = source.background ? "background" as const : "blocking" as const;

@@ -1099,6 +1099,8 @@ class AgentRuntime:
                 if subagent_id in self._subagent_sessions or item.get("state") == "continuation"] if existing is not None else [],
             current_activity=current_activity,
             status="pending" if pending else "running",
+            last_assistant_message_at=existing.last_assistant_message_at if existing is not None else None,
+            recency_at=(existing.recency_at or existing.accepted_at) if existing is not None else None,
             accepted_at=existing.accepted_at if promoting_pending else epoch_ms(),
             started_at=0 if pending else epoch_ms(),
             runtime_instance_id=self._runtime_instance_id,
@@ -2951,6 +2953,8 @@ class AgentRuntime:
         waiting_on: str | None = None,
         iteration: int | None = None,
         last_progress_at: int | None = None,
+        last_assistant_message_at: int | None = None,
+        recency_at: int | None = None,
         permission_mode: str | None = None,
         awaiting_plan_approval: bool | None = None,
         active_plan_request_id: str | None = None,
@@ -2978,6 +2982,10 @@ class AgentRuntime:
             candidate.iteration = iteration
         if last_progress_at is not None:
             candidate.last_progress_at = last_progress_at
+        if last_assistant_message_at is not None:
+            candidate.last_assistant_message_at = last_assistant_message_at
+        if recency_at is not None or last_assistant_message_at is not None:
+            candidate.recency_at = max(candidate.recency_at or 0, recency_at or 0, last_assistant_message_at or 0)
         if permission_mode is not None:
             candidate.permission_mode = str(permission_mode or "confirm")
         if awaiting_plan_approval is not None:

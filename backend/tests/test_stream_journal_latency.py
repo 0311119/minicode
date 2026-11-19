@@ -68,7 +68,9 @@ def test_cold_replay_keeps_model_tool_preview_separate_from_the_public_output(tm
 async def test_live_deltas_do_not_wait_for_disk_and_completion_keeps_journal_order():
     journal = SlowJournal()
     owner = recorder(journal)
-    await owner.record_event_async(AgentEvent.agent_message_started())
+    started = AgentEvent.agent_message_started()
+    started_at = started.data["item"]["started_at_ms"]
+    await owner.record_event_async(started)
     await owner.record_event_async(AgentEvent.agent_message_delta("first"))
     assert await asyncio.to_thread(journal.started.wait, 2)
     try:
@@ -87,6 +89,7 @@ async def test_live_deltas_do_not_wait_for_disk_and_completion_keeps_journal_ord
         for _, payload in journal.entries[:2]] == [("running", "first", 0), ("running", " second third", 5)]
     assert journal.entries[-1][1]["content"] == "first second third"
     assert journal.entries[-1][1]["status"] == "completed"
+    assert {payload["started_at_ms"] for _, payload in journal.entries} == {started_at}
 
 
 @pytest.mark.asyncio

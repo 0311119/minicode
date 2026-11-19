@@ -1931,6 +1931,8 @@ export interface SubagentState {
   acceptedAt?: number;
   startedAt?: number;
   completedAt?: number;
+  lastAssistantMessageAt?: number;
+  recencyAt?: number;
   background?: boolean;
   needsInput?: boolean;
   teammateName?: string;

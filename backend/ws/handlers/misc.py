@@ -469,7 +469,7 @@ async def handle_subagent_transcript(session: "WebSocketSession", data: dict[str
     public_snapshot = project_public_subagent_run(snapshot)
     execution_metadata = {key: public_snapshot[key] for key in (
         "model", "provider", "reasoning_effort", "agent_path", "mailbox_epoch",
-        "workspace_root", "accepted_at", "started_at", "completed_at",
+        "workspace_root", "accepted_at", "started_at", "completed_at", "last_assistant_message_at", "recency_at",
     ) if key in public_snapshot}
     transcript = runtime.load_agent_transcript(subagent_id)
     events = transcript.get("events") if isinstance(transcript, dict) else None

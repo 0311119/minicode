@@ -43,7 +43,7 @@ class QueryJournalRecorder:
     terminal_intent_event: JournalEvent | None = None
     terminal_intent_key: tuple[str, str] | None = None
     tool_names: dict[str, str] = field(default_factory=dict)
-    agent_messages: dict[str, dict[str, str]] = field(default_factory=dict)
+    agent_messages: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_completed_answer_source: str = "retained"
     last_completed_answer_item_id: str = ""
     agent_message_receipts: dict[str, tuple[int, float]] = field(
@@ -182,6 +182,7 @@ class QueryJournalRecorder:
                 self.agent_messages[item_id] = {
                     "content": "",
                     "source": str(item.get("source") or "pending"),
+                    **({"started_at_ms": item["started_at_ms"]} if "started_at_ms" in item else {}),
                 }
                 self.agent_message_receipts.pop(item_id, None)
             elif item.get("type") == "context_compaction":
@@ -493,6 +494,7 @@ class QueryJournalRecorder:
                     "content_delta": message["content"][previous_length:],
                     "content_offset": previous_length,
                     "source": message["source"],
+                    **({"started_at_ms": message["started_at_ms"]} if "started_at_ms" in message else {}),
                     "status": "running",
                     "transcript_only": True,
                 }, now)
@@ -511,7 +513,7 @@ class QueryJournalRecorder:
         if item.get("delivery") != "async":
             self.last_completed_answer_source = source
             self.last_completed_answer_item_id = item_id
-        self.agent_messages[item_id] = {"content": content, "source": source}
+        self.agent_messages[item_id] = {**self.agent_messages.get(item_id, {}), "content": content, "source": source}
         if self.journal is None:
             return
         self.journal.append(
@@ -521,6 +523,8 @@ class QueryJournalRecorder:
                 "item_id": item_id,
                 "content": content,
                 "source": source,
+                **({"started_at_ms": self.agent_messages[item_id]["started_at_ms"]}
+                   if "started_at_ms" in self.agent_messages[item_id] else {}),
                 **{field: item[field] for field in ("delivery", "questions", "phase") if field in item},
                 "status": str(item.get("status") or "completed"),
                 "transcript_only": True,

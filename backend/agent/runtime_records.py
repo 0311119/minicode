@@ -171,6 +171,8 @@ class SubagentRunRecord:
     waiting_on: str = ""
     iteration: int = 0
     last_progress_at: int = 0
+    last_assistant_message_at: int | None = None
+    recency_at: int | None = None
     status: SubagentRunStatus = "running"
     tool_count: int = 0
     result_summary: str = ""
@@ -582,6 +584,8 @@ def _subagent_from_dict(data: dict[str, Any]) -> SubagentRunRecord:
         waiting_on=str(data.get("waiting_on") or ""),
         iteration=int(data.get("iteration") or 0),
         last_progress_at=int(data.get("last_progress_at") or 0),
+        last_assistant_message_at=data.get("last_assistant_message_at"),
+        recency_at=data.get("recency_at"),
         status=str(data.get("status") or "running"),  # type: ignore[arg-type]
         tool_count=int(data.get("tool_count") or 0),
         result_summary=str(data.get("result_summary") or ""),

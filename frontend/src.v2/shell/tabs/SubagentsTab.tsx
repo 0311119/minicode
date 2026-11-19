@@ -38,7 +38,7 @@ type TranscriptPresentationSource = "none" | "durable" | "push";
 
 type TranscriptExecutionMetadata = Pick<Partial<SubagentState>,
   "model" | "provider" | "reasoningEffort" | "workspaceRoot" | "agentPath" | "mailboxEpoch"
-  | "acceptedAt" | "startedAt" | "completedAt">;
+  | "acceptedAt" | "startedAt" | "completedAt" | "lastAssistantMessageAt" | "recencyAt">;
 
 type TranscriptPresentation = {
   ownerId: string | null;
@@ -145,7 +145,7 @@ const AgentRow = ({
 }) => {
   const { t } = useI18n();
   const active = view.canStop;
-  const now = useSharedSecondTick(active ? Boolean(view.startedAt) : Boolean(source.completedAt || source.lastProgressAt || source.lastEventAt));
+  const now = useSharedSecondTick(active ? Boolean(view.startedAt) : Boolean(source.lastAssistantMessageAt ?? source.recencyAt));
   const objective = useMemo(() => {
     if (source.objective == null) return undefined;
     const normalized = markdownNodeText(fromMarkdown(source.objective)).replace(/\s+/g, " ").trim();
@@ -160,7 +160,7 @@ const AgentRow = ({
   const preview = active ? (distinctObjective ?? (activity && activity !== view.title ? activity : t("正在执行"))) : undefined;
   const waiting = active && view.status !== "running";
   const elapsed = active ? agentElapsedText(view.startedAt, now, t) : "";
-  const recencyAt = source.completedAt || source.lastProgressAt || source.lastEventAt;
+  const messageAt = source.lastAssistantMessageAt ?? source.recencyAt;
   return (
   <button
     type="button"
@@ -178,7 +178,7 @@ const AgentRow = ({
           {waiting && <span className="subagents-row-status">{statusText(view, t)}</span>}
           {elapsed && <span className="subagents-row-time">{elapsed}</span>}
         </span> : relativeTimeLabel && (
-          <time className="subagents-row-time" dateTime={new Date(recencyAt!).toISOString()}>{relativeTimeText(relativeTimeLabel, t)}</time>
+          <time className="subagents-row-time" dateTime={new Date(messageAt!).toISOString()}>{relativeTimeText(relativeTimeLabel, t)}</time>
         )}
       </span>
       {preview && <span className="subagents-row-preview">{preview}</span>}
@@ -407,6 +407,8 @@ export const SubagentsTab = () => {
         ...(typeof responseWorkspaceRoot === "string" ? { workspaceRoot: responseWorkspaceRoot } : {}),
         ...(typeof result.data?.accepted_at === "number" ? { acceptedAt: result.data.accepted_at } : {}),
         ...(typeof result.data?.started_at === "number" ? { startedAt: result.data.started_at } : {}),
+        ...(typeof result.data?.last_assistant_message_at === "number" ? { lastAssistantMessageAt: result.data.last_assistant_message_at } : {}),
+        ...(typeof result.data?.recency_at === "number" ? { recencyAt: result.data.recency_at } : {}),
         ...(typeof result.data?.completed_at === "number" ? { completedAt: result.data.completed_at }
           : result.data?.completed_at === null ? { completedAt: undefined } : {}),
       };
@@ -585,7 +587,7 @@ export const SubagentsTab = () => {
   });
   const recencyFor = (view: AgentView) => {
     const source = subagentsById.get(view.id)!;
-    return source.completedAt ?? source.lastProgressAt ?? source.lastEventAt ?? source.startedAt ?? source.acceptedAt ?? 0;
+    return source.recencyAt ?? 0;
   };
   const activeViews = overviewViews.filter((view) => view.canStop).sort((left, right) => recencyFor(right) - recencyFor(left));
   const completedViews = overviewViews.filter((view) => !view.canStop).sort((left, right) => recencyFor(right) - recencyFor(left));

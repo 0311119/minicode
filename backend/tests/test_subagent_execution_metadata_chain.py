@@ -203,3 +203,27 @@ async def test_transcript_receipt_keeps_actual_child_execution_metadata_after_me
         assert runtime.get_subagent("child") is None
     finally:
         runtime.close(release_lease=True)
+
+
+def test_thread_recency_advances_at_turn_or_message_start_without_reusing_completion(tmp_path):
+    runtime = AgentRuntime(swarm_store_dir=tmp_path / "swarm", enable_lease_heartbeat=False)
+    try:
+        runtime.start_run(run_id="parent", conversation_id="owner")
+        child = runtime.start_subagent(subagent_id="child", parent_run_id="parent", agent_type="explore")
+        fence = {"agent_path": child.agent_path, "mailbox_epoch": child.mailbox_epoch}
+        turn_start = child.accepted_at + 10
+        message_start = turn_start + 20
+        child = runtime.update_subagent_lifecycle("child", **fence, recency_at=turn_start)
+        child = runtime.update_subagent_lifecycle("child", **fence, last_assistant_message_at=message_start)
+        runtime.update_subagent_lifecycle("child", **fence, last_progress_at=message_start + 1000)
+        child = runtime.complete_subagent("child", **fence, status="completed")
+        assert child.public_dict()["recency_at"] == child.last_assistant_message_at == message_start
+        resumed = runtime.start_subagent(subagent_id="child", parent_run_id="parent", agent_type="explore")
+        assert resumed.last_assistant_message_at == message_start
+        assert resumed.completed_at is None
+        resumed = runtime.update_subagent_lifecycle("child", agent_path=resumed.agent_path,
+            mailbox_epoch=resumed.mailbox_epoch, recency_at=message_start + 2000)
+        assert resumed.public_dict()["recency_at"] == message_start + 2000
+        assert resumed.last_assistant_message_at == message_start
+    finally:
+        runtime.close(release_lease=True)

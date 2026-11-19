@@ -938,6 +938,7 @@ def _subagent_ui_metadata(data: dict[str, Any]) -> dict[str, Any]:
         "last_progress_at": "lastProgressAt", "needs_input": "needsInput",
         "teammate_name": "teammateName", "display_name": "displayName", "team_name": "teamName",
         "accepted_at": "acceptedAt", "started_at": "startedAt", "completed_at": "completedAt",
+        "last_assistant_message_at": "lastAssistantMessageAt", "recency_at": "recencyAt",
         "workspace_root": "workspaceRoot",
         "awaiting_plan_approval": "awaitingPlanApproval", "active_plan_request_id": "activePlanRequestId",
         "is_idle": "isIdle", "cleanup_pending": "cleanupPending", "cleanup_reason": "cleanupReason",
