@@ -66,7 +66,11 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
   .exec-cell-header-button,
   .agent-loop-timeline-group-title,
   .stream-error-summary,
-  .collaboration-delegated-name
+  .collaboration-delegated-name,
+  .mc-header-thread-title,
+  .subagents-row,
+  .subagents-back,
+  .subagents-show-more
 )):focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;

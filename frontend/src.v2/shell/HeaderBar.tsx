@@ -2,7 +2,6 @@ import { useI18n } from "../i18n";
 import {
   ArrowLeft,
   ArrowRight,
-  Folder,
   Minus,
   LoaderCircle,
   Monitor,
@@ -17,28 +16,16 @@ import {
   WifiOff,
   X,
 } from "../lib/icons";
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { desktop, isDesktop, runtime, type DesktopMenuKey, type DesktopWindowState } from "../desktop/runtime";
 import { getMacTitlebarInset } from "../desktop/platform";
 import { useAppStore } from "../stores";
 import { getConnectionPresentation } from "./connectionPresentation";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
+import { ChatActionsButton } from "./ChatActionsButton";
 import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import { pushToast } from "../overlays/ToastContainer";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
-
-let threadActionsHost: HTMLSpanElement | null = null;
-const threadActionsHostListeners = new Set<() => void>();
-const setThreadActionsHost = (node: HTMLSpanElement | null) => {
-  if (threadActionsHost === node) return;
-  threadActionsHost = node;
-  for (const listener of threadActionsHostListeners) listener();
-};
-export const subscribeThreadActionsHost = (listener: () => void) => {
-  threadActionsHostListeners.add(listener);
-  return () => { threadActionsHostListeners.delete(listener); };
-};
-export const getThreadActionsHost = () => threadActionsHost;
 
 interface HeaderBarProps {
   nativeTitlebar?: boolean;
@@ -111,6 +98,11 @@ export const HeaderBar = ({
   const conversationId = useAppStore((state) => state.conversationId);
   const conversationTitle = useAppStore((state) =>
     state.conversations.find((item) => item.id === (state.pendingConversationSwitchId || state.conversationId))?.title);
+  const titleProjectName = useAppStore((state) => {
+    const root = state.conversations.find((item) => item.id === (state.pendingConversationSwitchId || state.conversationId))?.workspaceRoot;
+    return root ? state.recentWorkspaces.find((item) => item.path === root)?.name
+      || root.split(/[\\/]/).filter(Boolean).pop() : undefined;
+  });
   const activeDraftId = useAppStore((state) => state.activeConversationDraftId && state.conversationDrafts[state.activeConversationDraftId]
     ? state.activeConversationDraftId : null);
   const pendingSwitch = useAppStore((state) => state.pendingConversationSwitchId);
@@ -170,21 +162,6 @@ export const HeaderBar = ({
     browserEditTarget.current?.focus({ preventScroll: true });
     document.execCommand(command);
   };
-  const titleTextRef = useRef<HTMLSpanElement | null>(null);
-  const [titleTruncated, setTitleTruncated] = useState(false);
-  const effectiveThreadTitle = nativeTitlebar && showConversationTitle && (conversationTitle || rightPanelOpen)
-    ? (conversationTitle || tr("聊天")) : "";
-  useLayoutEffect(() => {
-    const node = titleTextRef.current;
-    if (!node) { setTitleTruncated(false); return; }
-    const update = () => setTitleTruncated(node.scrollWidth > node.clientWidth + 1);
-    update();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(update);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [effectiveThreadTitle]);
-  useEffect(() => () => setThreadActionsHost(null), []);
 
   const browserMenuItems = (key: DesktopMenuKey): ContextMenuItem[] => {
     const state = useAppStore.getState();
@@ -247,11 +224,9 @@ export const HeaderBar = ({
           }}>{label}</button>)}
         </nav>}
         {nativeTitlebar && showConversationTitle && (conversationTitle || rightPanelOpen) && (
-          <span className="mc-header-thread-title" title={conversationTitle || tr("聊天")}>
-            {conversationTitle && <Folder size={16} aria-hidden="true" />}
-            <span ref={titleTextRef} className="mc-header-thread-title-text" data-truncated={titleTruncated ? "true" : undefined}>{conversationTitle || tr("聊天")}</span>
-            {conversationTitle && <span ref={setThreadActionsHost} className="mc-header-thread-actions-host" />}
-          </span>
+          conversationTitle?.trim()
+            ? <ChatActionsButton title={conversationTitle} projectName={titleProjectName} />
+            : <span className="mc-header-thread-title">{tr("聊天")}</span>
         )}
         <span className="mc-header-project-accessible" aria-label={projectName} title={workingDirectory || "MiniCode"} />
         <div className="mc-header-drag-region" onDoubleClick={nativeTitlebar ? undefined : () => desktop()?.windowControls.maximize()} />

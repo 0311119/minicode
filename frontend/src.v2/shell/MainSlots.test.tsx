@@ -629,3 +629,18 @@ describe("MainSlots", () => {
     expect(screen.getByTestId("chat-owner-fixture")).toBe(chat);
   });
 });
+
+it("retains the native overflow menu for a blank title and removes it when the title owns the menu", async () => {
+  useAppStore.setState({ appMode: "cowork", conversationId: "blank-title", pendingConversationSwitchId: null,
+    conversations: [{ id: "blank-title", title: "", updatedAt: "today" }], activeConversationDraftId: null,
+    messages: [], panelSlots: [{ id: "chat", kind: "chat", focused: true }], rightPanelOpen: false,
+    rightPanelExpanded: false });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const view = render(<MainSlots forceChat titlebarActions={host} />);
+  try {
+    expect(await screen.findByRole("button", { name: "聊天操作" })).toBeTruthy();
+    act(() => useAppStore.setState({ conversations: [{ id: "blank-title", title: "Named chat", updatedAt: "today" }] }));
+    expect(screen.queryByRole("button", { name: "聊天操作" })).toBeNull();
+  } finally { view.unmount(); host.remove(); }
+});

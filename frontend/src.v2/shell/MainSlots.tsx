@@ -1,20 +1,22 @@
+import { WorkspaceFileTabs } from "./WorkspaceFileTabs";
+import { ChatActionsButton } from "./ChatActionsButton";
 import { LocalEnvironmentActions } from "./LocalEnvironmentActions";
 import { useI18n } from "../i18n";
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type React from "react";
-import { ArrowLeft, Columns2, Folder, Maximize2, Minimize2, Search, SlidersHorizontal, PanelRightOpen } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ArrowLeft, Columns2, Folder, List, Maximize2, Minimize2, Search, SlidersHorizontal, PanelRightOpen } from "../lib/icons";
 import { useAppStore } from "../stores";
 import type { PanelSlot } from "../stores/types";
 import { ChatPane } from "../chat/ChatPane";
+import { Tip } from "../components/Tooltip";
 import { threadSummaryDisplayMode, threadSummarySurface } from "../chat/thread-summary-layout";
 import { openNewBrowserTab, returnToBrowserPage } from "../chat/openWebInBrowser";
 import { PanelSkeleton } from "./PanelSkeleton";
 import { ChunkErrorBoundary, SafeBoundary } from "./ChunkErrorBoundary";
 import { PanelErrorFallback } from "../components/PanelErrorFallback";
 import { ChatErrorFallback } from "../components/ChatErrorFallback";
-import { ChatActionsButton } from "./ChatActionsButton";
 import { fileWorkspaceScope } from "../protocol/file-workspace";
-import { WorkspaceFileTabs } from "./WorkspaceFileTabs";
 
 const loadEditorPanel = () => import("../panels/EditorPanel").then((module) => ({ default: module.EditorPanel }));
 
@@ -25,10 +27,12 @@ const COMPACT_MAIN_WIDTH = 900;
 interface MainSlotsProps {
   mode?: "split" | "tabs";
   forceChat?: boolean;
+  titlebarActions?: HTMLDivElement | null;
 }
 
-export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = false }: MainSlotsProps) => {
+export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = false, titlebarActions }: MainSlotsProps) => {
   const { t: tr } = useI18n();
+  const nativeTitlebar = titlebarActions !== undefined;
   const floating = useAppStore((s) => s.rightPanelExpanded && s.rightPanelOpen);
   const forceChat = requestedForceChat || floating;
   const allPanelSlots = useAppStore((s) => s.panelSlots);
@@ -102,35 +106,41 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
     return () => observer.disconnect();
   }, []);
 
+  const showChatSearch = appMode === "code" && conversationTitle && !pendingConversationSwitchId && activeSlot.kind === "chat";
+  const search = showChatSearch && <button
+    type="button"
+    className="btn-ghost mc-icon-button"
+    aria-label={tr("搜索当前对话")}
+    title={tr("搜索当前对话")}
+    onClick={() => window.dispatchEvent(new Event("chat:request-search"))}
+  ><Search size={16} /></button>;
+  const taskActions = !home && <>
+    <LocalEnvironmentActions />
+    {(!nativeTitlebar || !conversationTitle?.trim()) && <ChatActionsButton />}
+    {visibleSlots.some((slot) => slot.kind === "chat") && <Tip content={tr("切换摘要")} delayDuration={250}>
+      <button type="button" className="btn-ghost mc-icon-button" aria-label={tr("切换摘要")}
+        aria-pressed={threadSummarySurface(summaryDisplayMode, contextCardPinned, !contextCardCollapsed) !== null} aria-controls="thread-summary-panel" onClick={() => {
+          const chatFrame = surfaceRef.current!.querySelector<HTMLElement>('.mc-main-slot-frame[data-panel-slot-kind="chat"]')!;
+          toggleContextCard(chatFrame.clientWidth);
+        }}>{nativeTitlebar ? <List size={16} /> : <SlidersHorizontal size={17} />}</button>
+    </Tip>}
+  </>;
+
   return (
     <div
       ref={surfaceRef}
       className="mc-main-surface"
       data-home={home || undefined}
-      style={{
-        flex: 1,
-        minWidth: 0,
-        minHeight: 0,
-        position: "relative",
-        display: "flex",
-        flexDirection: "column",
-        background: "var(--surface-base)",
-        overflow: "hidden",
-      }}
+      style={{ ...mainCanvasStyle, position: "relative", background: "var(--surface-base)" }}
     >
+      {titlebarActions && createPortal(<>{search}{taskActions}</>, titlebarActions)}
       <main style={mainCanvasStyle}>
-        {(conversationTitle || showEditorLayout || activeSlot.kind === "chat") && (
+        {(nativeTitlebar ? showEditorLayout : conversationTitle || showEditorLayout || activeSlot.kind === "chat") && (
           <div className="mc-workbench-toolbar" data-home={home || undefined}>
-            {conversationTitle && <span className="mc-workbench-title" title={conversationTitle}><Folder size={17} aria-hidden="true" />{conversationTitle}</span>}
-            {appMode === "code" && conversationTitle && !pendingConversationSwitchId && activeSlot.kind === "chat" && (
-              <button
-                type="button"
-                className="btn-ghost mc-icon-button"
-                aria-label={tr("搜索当前对话")}
-                title={tr("搜索当前对话")}
-                onClick={() => window.dispatchEvent(new Event("chat:request-search"))}
-              ><Search size={16} /></button>
-            )}
+            {!nativeTitlebar && <>
+              {conversationTitle && <span className="mc-workbench-title" title={conversationTitle}><Folder size={17} aria-hidden="true" />{conversationTitle}</span>}
+              {search}
+            </>}
             {showEditorLayout && (
               <div className="mc-workbench-layout-actions" role="group" aria-label={tr("工作区布局")}>
                 {activeSlot.kind === "editor" && previewReturnTarget && <button
@@ -165,20 +175,15 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
                 >{effectiveMaximizedSlot ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>
               </div>
             )}
-            <div className="mc-workbench-task-actions">
-              {!home && <><LocalEnvironmentActions /><ChatActionsButton /></>}
-              {!home && visibleSlots.some((slot) => slot.kind === "chat") && <button type="button" className="btn-ghost mc-icon-button" aria-label={tr("切换摘要")} title={tr("切换摘要")}
-                aria-pressed={threadSummarySurface(summaryDisplayMode, contextCardPinned, !contextCardCollapsed) !== null} aria-controls="thread-summary-panel" onClick={() => {
-                  const chatFrame = surfaceRef.current!.querySelector<HTMLElement>('.mc-main-slot-frame[data-panel-slot-kind="chat"]')!;
-                  toggleContextCard(chatFrame.clientWidth);
-                }}><SlidersHorizontal size={17} /></button>}
+            {(!nativeTitlebar || (effectiveMaximizedSlot && effectiveMaximizedSlot.kind !== "chat")) && <div className="mc-workbench-task-actions">
+              {!nativeTitlebar && taskActions}
               {(!rightPanelOpen || (effectiveMaximizedSlot && effectiveMaximizedSlot.kind !== "chat")) && <button
                 type="button" className="btn-ghost mc-icon-button" aria-label={tr("新建标签页")} title={tr("新建标签页")}
                 aria-controls="workbench-right-sidebar" onClick={() => {
                   if (effectiveMaximizedSlot && effectiveMaximizedSlot.kind !== "chat") togglePanelMaximized(effectiveMaximizedSlot.id);
                   openNewBrowserTab();
                 }}><PanelRightOpen size={17} /></button>}
-            </div>
+            </div>}
           </div>
         )}
         {fileSlots.length > 0 && !forceChat && <WorkspaceFileTabs pane="left" activeTabId={auxiliarySlot?.kind === "file" ? auxiliarySlot.fileTabId : undefined} />}

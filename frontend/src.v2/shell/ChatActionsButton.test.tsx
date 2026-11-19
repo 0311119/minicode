@@ -237,3 +237,24 @@ it("does not request a local heartbeat inventory for a remote chat", () => {
   expect(mocks.inventory).not.toHaveBeenCalled();
   expect(screen.queryByRole("menuitem", { name: /定时任务/ })).toBeNull();
 });
+
+it("keeps the title menu on its captured owner and closes it when navigation starts", async () => {
+  render(<ChatActionsButton title="Chat A" projectName="Project A" />);
+  const trigger = screen.getByRole("button", { name: "Chat A", exact: true });
+  fireEvent.click(trigger);
+  expect(await screen.findByRole("menuitem", { name: "重命名" })).toBeTruthy();
+  act(() => useAppStore.setState({ pendingConversationSwitchId: "B" }));
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(trigger).toHaveProperty("disabled", true);
+  expect(mocks.send).not.toHaveBeenCalled();
+});
+
+it("renames through the title menu while preserving the caller's draft", async () => {
+  useAppStore.setState({ draft: "Keep title-menu draft" });
+  mocks.prompt.mockResolvedValue("Renamed A");
+  render(<ChatActionsButton title="Chat A" />);
+  fireEvent.click(screen.getByRole("button", { name: "Chat A", exact: true }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "重命名" }));
+  await waitFor(() => expect(mocks.send).toHaveBeenCalledWith({ type: "conversation.rename", conversation_id: "A", title: "Renamed A" }, "conversation.rename"));
+  expect(useAppStore.getState().draft).toBe("Keep title-menu draft");
+});
