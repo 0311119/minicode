@@ -3699,7 +3699,9 @@ async def handle_conversation_agent_mode_set(session: "WebSocketSession", data: 
 
 
 async def handle_conversation_goal_set(session: "WebSocketSession", data: dict[str, Any]) -> bool:
-    from backend.services.conversation_goal_service import prepare_goal_action, resolve_goal_target
+    from backend.services.conversation_goal_service import (
+        GoalRequestError, normalize_goal_request, prepare_goal_action, resolve_goal_target,
+    )
 
     conversation_id, target = resolve_goal_target(
         session.conversation_repo,
@@ -3720,72 +3722,85 @@ async def handle_conversation_goal_set(session: "WebSocketSession", data: dict[s
         await session.emit_command_result("goal", "goals feature is disabled", level="error",
             data={"conversation_id": conversation_id})
         return True
+    effective_config = goal_config.config_layer_stack.effective_config() if goal_config.config_layer_stack is not None else {}
+    try:
+        request = normalize_goal_request(data,
+            max_token_budget=effective_config.get("goals", {}).get("max_goal_token_budget"))
+    except GoalRequestError as error:
+        await session.emit_command_result("goal", str(error), level="error", data={
+            "conversation_id": conversation_id, "goal": dict(target.goal), "revision": target.revision,
+        })
+        return True
 
-    current_goal = dict(getattr(target, "goal", {}) or {})
-    run_context = session.run_manager.context_for(conversation_id)
-    if run_context is not None:
-        from backend.services.goal_runtime import GoalTurnAccounting
-        if run_context.goal_accounting is None:
-            run_context.goal_accounting = GoalTurnAccounting(session.conversation_repo, conversation_id)
-        accounted = run_context.goal_accounting.account()
-        if accounted is not None:
-            current_goal = accounted
-    action = prepare_goal_action(
-        data,
-        conversation_id=conversation_id,
-        current_goal=current_goal,
-        source=source,
-    )
-    if not action.should_update and (
-        action.event_scope == "always"
-        or (action.event_scope == "active" and conversation_id == session.active_conversation_id)
-    ):
-        await _emit_goal_updated(
-            session,
-            conversation_id=conversation_id,
-            goal=action.event_goal,
-            source=source,
-            updated_at=str(getattr(target, "updated_at", "") or ""),
-            revision=int(getattr(target, "revision", 0) or 0),
-        )
-
-    updated = None
-    projection_errors: list[str] = []
-    if action.should_update:
-        async with session._conversation_projection_lock(conversation_id):
-            kind = str(data.get("action") or "set").strip().lower()
-            clear = kind in {"clear", "delete", "reset"}
-            context_builder = run_context.context_builder if run_context is not None else None
-            recorded, instruction = session.conversation_repo.append_user_goal_update(conversation_id,
-                objective=action.next_goal["text"] if not clear and kind not in {"pause", "resume"} else None,
-                status="paused" if kind == "pause" else "active" if kind == "resume" else None,
-                clear=clear, context_builder=context_builder)
-            if recorded is not None and run_context is not None:
-                run_context.goal_accounting.pending_user_updates.append(instruction)
-            updated = session.conversation_repo.update_goal(conversation_id, action.next_goal) if recorded is not None else None
-        if updated is None:
+    # The permit also fences automatic admission. Validate before preparing
+    # accounting, then read the actual owner and persist intent before writing.
+    async with session._conversation_projection_lock(conversation_id):
+        run_context = session.run_manager.context_for(conversation_id)
+        accounting = None
+        if run_context is not None:
+            from backend.services.goal_runtime import GoalTurnAccounting
+            if run_context.goal_accounting is None:
+                run_context.goal_accounting = GoalTurnAccounting(session.conversation_repo, conversation_id)
+            accounting = run_context.goal_accounting
+            if request.action == "show":
+                accounting.account()
+            else:
+                accounting.prepare_external_update()
+        target = session.conversation_repo.get_conversation_summary(conversation_id)
+        if target is None:
             await session.emit_command_result("goal", f"Conversation '{conversation_id}' not found.", level="error")
             return True
-        if run_context is not None:
-            run_context.goal_accounting.apply_external_update(updated.goal, current_goal)
-        if action.event_scope == "active":
-            for owner_session in _all_live_sessions(session):
-                if conversation_id != owner_session.active_conversation_id:
-                    continue
-                await _emit_goal_updated(
-                    owner_session,
-                    conversation_id=conversation_id,
-                    goal=action.event_goal,
-                    source=source,
-                    updated_at=str(getattr(updated, "updated_at", "") or ""),
-                    revision=int(getattr(updated, "revision", 0) or 0),
-                )
+        current_goal = dict(target.goal)
+        tracked_goal_id = accounting.goal_id if accounting is not None else ""
+        execution_failure_goal_id = accounting.execution_failure_goal_id if accounting is not None else ""
+        action = prepare_goal_action(request, conversation_id=conversation_id,
+            current_goal=current_goal, source=source, tracked_goal_id=tracked_goal_id,
+            execution_failure_goal_id=execution_failure_goal_id)
+        updated = target
+        if action.should_update:
+            if request.action == "clear" or request.objective is not None or request.status is not None:
+                recorded, instruction = session.conversation_repo.append_user_goal_update(conversation_id,
+                    objective=request.objective, status=request.status, clear=request.action == "clear",
+                    context_builder=run_context.context_builder if run_context is not None else None)
+                if recorded is None:
+                    await session.emit_command_result("goal", f"Conversation '{conversation_id}' not found.", level="error")
+                    return True
+                if accounting is not None:
+                    accounting.pending_user_updates.append(instruction)
+
+            previous_goal = current_goal
+
+            def mutate_goal(current):
+                nonlocal action, previous_goal
+                previous_goal = dict(current)
+                action = prepare_goal_action(request, conversation_id=conversation_id,
+                    current_goal=current, source=source, tracked_goal_id=tracked_goal_id,
+                    execution_failure_goal_id=execution_failure_goal_id)
+                return action.next_goal
+
+            updated = session.conversation_repo.mutate_goal(conversation_id, mutate_goal,
+                expected_goal_id=current_goal.get("id") if request.action != "clear" else None)
+            if updated is None:
+                await session.emit_command_result("goal",
+                    f"cannot update goal for conversation {conversation_id}: no goal exists", level="error",
+                    data={"conversation_id": conversation_id})
+                return True
+            if accounting is not None:
+                accounting.apply_external_update(updated.goal, previous_goal)
+
+    projection_errors: list[str] = []
+    if action.should_update:
+        for owner_session in _all_live_sessions(session):
+            if conversation_id == owner_session.active_conversation_id:
+                await _emit_goal_updated(owner_session, conversation_id=conversation_id,
+                    goal=updated.goal, source=source, updated_at=updated.updated_at, revision=updated.revision)
         projection_errors = await _broadcast_conversation_lists(session)
         session.schedule_next_queued_user_message(conversation_id)
+    elif action.event_scope == "always":
+        await _emit_goal_updated(session, conversation_id=conversation_id,
+            goal=updated.goal, source=source, updated_at=updated.updated_at, revision=updated.revision)
 
-    outcome_data = dict(action.outcome.data or {})
-    if updated is not None:
-        outcome_data["revision"] = int(getattr(updated, "revision", 0) or 0)
+    outcome_data = {**(action.outcome.data or {}), "goal": dict(updated.goal), "revision": updated.revision}
     if projection_errors:
         outcome_data["projection_errors"] = projection_errors
     await session.emit_command_result(
@@ -3796,7 +3811,7 @@ async def handle_conversation_goal_set(session: "WebSocketSession", data: dict[s
             else action.outcome.message
         ),
         level="warning" if projection_errors else action.outcome.level,
-        data=outcome_data or None,
+        data=outcome_data,
     )
     return True
 

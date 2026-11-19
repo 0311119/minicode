@@ -2182,6 +2182,10 @@ def store_result(
 ) -> AgentEvent:
     from backend.tools.base import MAX_TOOL_RESULT_CHARS, truncate_tool_result
 
+    owner = tool_ctx.run_context if tool_ctx is not None else None
+    if owner is not None and not owner.is_subagent and owner.goal_accounting is not None:
+        if owner.goal_accounting.conversation_id == tool_ctx.conversation_id:
+            owner.goal_accounting.record_activity()
     final_status = status_for_result(result, status)
     diff = tool_result_diff(result, diff, status=final_status)
     result_kind = result.result_kind or result_kind_for_tool(tc.name, tool_registry)

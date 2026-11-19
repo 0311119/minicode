@@ -127,12 +127,13 @@ class FixtureTool(BaseTool):
             self.finished.set()
 
 
-async def run_model(tmp_path, model, tools=(), *, mode="bypass", approval=None, limit=0, observe=None, cancel=None, context=None, session=None, code_mode_only=False, model_info=None, emit_event=None):
+async def run_model(tmp_path, model, tools=(), *, mode="bypass", approval=None, limit=0, observe=None, cancel=None, context=None, session=None, code_mode_only=False, model_info=None, emit_event=None, goal_accounting=None):
+    conversation_id = goal_accounting.conversation_id if goal_accounting is not None else "code-conv"
     registry = ToolRegistry()
     for tool in [ToolExecTool(), ToolWaitTool(), *tools]: registry.register(tool)
     registry.register(ToolSearchTool(registry))
     budget = TokenBudget(total=96000, response_reserve=4096)
-    builder = context or ContextBuilder(llm=model, token_budget=budget, conversation_id="code-conv", workspace_root=tmp_path)
+    builder = context or ContextBuilder(llm=model, token_budget=budget, conversation_id=conversation_id, workspace_root=tmp_path)
     settings_args = dict(max_iterations=8, max_turn_seconds=20, max_tool_calls=limit, stream_max_attempts=0)
     if code_mode_only is not None:
         settings_args["code_mode_only"] = code_mode_only
@@ -144,8 +145,9 @@ async def run_model(tmp_path, model, tools=(), *, mode="bypass", approval=None, 
     journal = ExecutionJournal("code", base_dir=tmp_path / "journals")
     admitted_model = (ModelExecutionSnapshot(config=AppConfig(llm=model._settings, agent=settings, token_budget=budget),
         llm=model, provider=model_info.provider, model=model_info.id, model_info=model_info) if model_info is not None else None)
-    run_context = RunContext(agent_runtime=runtime, execution_journal=journal, model_execution=admitted_model)
-    state = AgentState(user_message="Complete the fixture", conversation_id="code-conv", workspace_root=tmp_path)
+    run_context = RunContext(agent_runtime=runtime, execution_journal=journal, model_execution=admitted_model,
+        goal_accounting=goal_accounting, conversation_repository=goal_accounting.repository if goal_accounting is not None else None)
+    state = AgentState(user_message="Complete the fixture", conversation_id=conversation_id, workspace_root=tmp_path)
     if isinstance(model, ScriptModel):
         model.receipt_state = state
     events = []

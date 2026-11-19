@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from backend.conversations.models import utc_now_iso
+from backend.tools.base import ToolCallCompleted, ToolCallFailed, ToolCallOutcome
 
 
 def new_goal(objective, *, token_budget=None, source="model"):
@@ -65,32 +66,114 @@ class GoalTurnAccounting:
         self.usage = {}
         self.accounted = {}
         self.finished = False
+        self.has_activity = False
+        self.empty_final = False
+        self.failed_execution = False
+        self.successful_tool = False
+        self.execution_failure_goal_id = ""
         self.pending_steering = []
         self.pending_user_updates = []
         self.revision = None
         record = repository.get_conversation_summary(conversation_id)
-        if record is not None and record.goal.get("status") == "active":
+        if record is not None and record.goal.get("status") in {"active", "budget_limited"}:
             self.goal_id = record.goal["id"]
-            repository.mutate_goal(conversation_id, lambda goal: {**goal, "_continuation_pending": False})
+            if record.goal.get("_execution_failures", 0):
+                self.execution_failure_goal_id = self.goal_id
+            def start_turn(goal):
+                goal["_continuation_pending"] = False
+                if goal["status"] == "budget_limited":
+                    goal["_accounted_at"] = time.time()
+                return goal
+            repository.mutate_goal(conversation_id, start_turn, expected_goal_id=self.goal_id)
 
     def register_usage(self, run_id, usage):
         self.usage[run_id] = usage
         self.accounted[run_id] = usage.billable_tokens
 
     def mark_active(self, goal):
-        self.goal_id = goal["id"]
+        if self.goal_id != goal["id"]:
+            self.failed_execution = False
+            self.successful_tool = False
+            self.automatic = False
+            self.goal_id = goal["id"]
+            self.accounted = {run_id: usage.billable_tokens for run_id, usage in self.usage.items()}
+        if self.execution_failure_goal_id != goal["id"]:
+            self.execution_failure_goal_id = goal["id"] if goal.get("_execution_failures", 0) else ""
+
+    def _clear_accounting_owner(self):
+        self.goal_id = ""
         self.accounted = {run_id: usage.billable_tokens for run_id, usage in self.usage.items()}
 
+    def clear_active(self):
+        self._clear_accounting_owner()
+        self.failed_execution = False
+        self.successful_tool = False
+        self.execution_failure_goal_id = ""
+        self.automatic = False
+
+    def prepare_external_update(self):
+        self.automatic = False
+        self._mutate_tracked_goal(lambda goal: goal.update(_empty_turns=0))
+        return self.account(clear_budget_limited=True)
+
     def apply_external_update(self, goal, previous_goal):
+        self.automatic = False
         if goal.get("status") == "active":
-            if previous_goal.get("status") != "active" or previous_goal.get("id") != goal["id"]:
-                self.mark_active(goal)
-            if previous_goal.get("text") != goal["text"]:
+            self.mark_active(goal)
+            if previous_goal.get("id") == goal["id"] and previous_goal.get("text") != goal["text"]:
                 self.pending_steering.append(objective_updated_prompt(goal))
+        elif not (goal.get("status") == "budget_limited" and goal.get("id") == previous_goal.get("id") and not self.finished):
+            self.clear_active()
+
+    def _mutate_tracked_goal(self, update, *, statuses=frozenset({"active", "budget_limited"})):
+        if not self.goal_id:
+            return None
+        eligible = False
+        def mutate(goal):
+            nonlocal eligible
+            eligible = goal.get("status") in statuses
+            if eligible:
+                update(goal)
+            return goal
+        record = self.repository.mutate_goal(self.conversation_id, mutate, expected_goal_id=self.goal_id)
+        if record is not None:
+            self.revision = record.revision
+        return record if eligible else None
+
+    def record_activity(self):
+        if self.finished:
+            return
+        self.has_activity = True
+        if self.goal_id and self._mutate_tracked_goal(lambda goal: goal.update(_empty_turns=0)) is None:
+            self.clear_active()
+
+    def record_item(self, item):
+        if self.finished:
+            return
+        if item["type"] == "agent_message":
+            has_text = bool(item.get("text", "").strip())
+            if has_text or item.get("questions") is not None:
+                self.record_activity()
+            phase = item.get("phase") or ("commentary" if item.get("source") == "commentary" else "final_answer")
+            self.empty_final |= not has_text and phase in {"final_answer", "final"}
+        elif item["type"] == "reasoning":
+            if any(text.strip() for text in item.get("summary_text", [])):
+                self.record_activity()
         else:
-            # Source pauses goal accounting and automatic continuation while
-            # allowing the already admitted turn to finish.
-            self.goal_id = ""
+            self.record_activity()
+
+    def record_tool_outcome(self, outcome: ToolCallOutcome, *, default_exec=False):
+        if self.finished:
+            return
+        self.record_activity()
+        if not self.goal_id:
+            return
+        if isinstance(outcome, ToolCallCompleted) and outcome.success:
+            self.successful_tool = True
+            self.execution_failure_goal_id = ""
+            self._mutate_tracked_goal(lambda goal: goal.update(_execution_failures=0))
+        elif isinstance(outcome, ToolCallFailed) and outcome.handler_executed and default_exec:
+            self.failed_execution = True
 
     def take_steering(self):
         pending, self.pending_steering = self.pending_steering, []
@@ -100,56 +183,64 @@ class GoalTurnAccounting:
         pending, self.pending_user_updates = self.pending_user_updates, []
         return pending
 
-    def account(self):
+    def account(self, *, clear_budget_limited=False, mode="active_only"):
         if not self.goal_id:
             return None
+        statuses = {
+            "active_only": {"active", "budget_limited"},
+            "active_or_complete": {"active", "budget_limited", "complete"},
+            "active_or_stopped": {"active", "paused", "blocked", "usage_limited", "budget_limited"},
+        }[mode]
         totals = {run_id: usage.billable_tokens for run_id, usage in self.usage.items()}
-        delta = sum(total - self.accounted.get(run_id, 0) for run_id, total in totals.items())
+        delta = max(0, sum(total - self.accounted.get(run_id, 0) for run_id, total in totals.items()))
+        changed = False
         def mutate(goal):
-            if goal.get("id") != self.goal_id or goal.get("status") != "active":
-                return goal
+            nonlocal changed
+            previous_time = goal.get("time_used_seconds", 0)
             account_elapsed(goal)
+            if delta == 0 and goal["time_used_seconds"] == previous_time:
+                return
             goal["tokens_used"] = goal.get("tokens_used", 0) + delta
             goal["updated_at"] = utc_now_iso()
-            apply_budget(goal)
-            return goal
-        record = self.repository.mutate_goal(self.conversation_id, mutate)
-        self.revision = record.revision if record is not None else None
+            if mode == "active_or_stopped" or goal["status"] == "active":
+                apply_budget(goal)
+            changed = True
+        record = self._mutate_tracked_goal(mutate, statuses=statuses)
+        if record is None:
+            self.clear_active()
+            return None
         self.accounted = totals
-        return record.goal if record is not None else None
+        if changed and record.goal["status"] != "active" and (
+            record.goal["status"] != "budget_limited" or clear_budget_limited
+        ):
+            self._clear_accounting_owner()
+        return record.goal
 
-    def finish(self, *, status, content="", has_activity=False, reason=""):
+    def finish(self, *, status, reason=""):
+        if self.finished:
+            return None
         self.account()
         def mutate(goal):
-            if goal.get("id") != self.goal_id or goal.get("status") != "active":
-                return goal
-            empty = self.automatic and not content.strip() and not has_activity and status == "completed"
+            if goal["status"] == "budget_limited":
+                goal.update(_continuation_pending=False, _empty_turns=0, _execution_failures=0)
+                if status == "failed" and reason in {"usage_limit", "usage_limit_exceeded"}:
+                    goal.update(status="usage_limited", updated_at=utc_now_iso())
+                return
+            stopped = status in {"completed", "partial"}
+            interrupted = status == "cancelled" and reason in {"interrupted", "user_interrupted"}
+            empty = self.automatic and not self.has_activity and ((stopped and self.empty_final) or interrupted)
             goal["_empty_turns"] = goal.get("_empty_turns", 0) + 1 if empty else 0
-            if status in {"completed", "partial"}:
-                goal["_execution_failures"] = 0
+            if stopped and self.failed_execution and not self.successful_tool:
+                self.execution_failure_goal_id = goal["id"]
+                goal["_execution_failures"] = goal.get("_execution_failures", 0) + 1
             if status == "failed":
                 goal["status"] = "usage_limited" if reason in {"usage_limit", "usage_limit_exceeded"} else "blocked"
-            elif goal["_empty_turns"] >= 3:
+            elif goal["_empty_turns"] >= 3 or goal.get("_execution_failures", 0) >= 3:
                 goal["status"] = "blocked"
-            goal["_continuation_pending"] = status in {"completed", "partial"} and goal["status"] == "active"
+            goal["_continuation_pending"] = stopped and goal["status"] == "active"
             goal["updated_at"] = utc_now_iso()
-            return goal
-        record = self.repository.mutate_goal(self.conversation_id, mutate) if self.goal_id else None
-        self.revision = record.revision if record is not None else None
+        record = self._mutate_tracked_goal(mutate)
         self.finished = True
-        return record.goal if record is not None else None
-
-    def execution_unavailable(self):
-        def mutate(goal):
-            if goal.get("id") != self.goal_id or goal.get("status") != "active":
-                return goal
-            goal["_execution_failures"] = goal.get("_execution_failures", 0) + 1
-            if goal["_execution_failures"] >= 3:
-                goal["status"] = "blocked"
-            goal["_continuation_pending"] = goal["status"] == "active"
-            goal["updated_at"] = utc_now_iso()
-            return goal
-        record = self.repository.mutate_goal(self.conversation_id, mutate) if self.goal_id else None
-        self.revision = record.revision if record is not None else None
-        self.finished = True
+        if record is None or record.goal["status"] != "active":
+            self.clear_active()
         return record.goal if record is not None else None

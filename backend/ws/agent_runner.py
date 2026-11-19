@@ -4237,10 +4237,11 @@ class SessionAgentRunnerMixin:
             try:
                 accounting = run_context.goal_accounting
                 if accounting is not None and not accounting.finished:
-                    goal = accounting.execution_unavailable()
+                    admitted = bool(str(run_metadata.get("run_id") or "").strip())
+                    goal = accounting.finish(status="failed", reason="turn_error" if admitted else "startup_failed")
                     if goal is not None:
                         await self.send_payload(build_goal_updated_payload(conversation_id=target_conversation_id,
-                            goal=goal, source="execution_unavailable", revision=accounting.revision),
+                            goal=goal, source="turn_error" if admitted else "startup_error", revision=accounting.revision),
                             log_context="goal.updated")
             finally:
                 self.run_manager.release_query_claim(query_claim)
@@ -6058,6 +6059,16 @@ class SessionAgentRunnerMixin:
                         conversation.id,
                     )
                     break
+                accounting = run_context.goal_accounting
+                if accounting is not None:
+                    if event.type == "item.completed":
+                        accounting.record_item(event.data["item"])
+                    elif event.type == "agent.item" and event.data.get("kind") == "process_text" and event.data.get("status") == "completed" and event.data.get("content", "").strip():
+                        accounting.record_activity()
+                    elif event.type in {"thinking_delta", "thinking"} and _is_persistent_reasoning_event(event) and event.data.get("content", "").strip():
+                        accounting.record_activity()
+                    elif event.type in {"tool_result", "context_compacted", "subagent.start", "subagent.done", "turn.plan.updated", "task.update", "file.changed"}:
+                        accounting.record_activity()
                 if event.type == "agent.run.started" and (internal_turn or run_metadata.get("resume_from_checkpoint")):
                     prepared_settings = request_snapshot.turn_settings
                     if prepared_settings is not None:
@@ -6221,6 +6232,8 @@ class SessionAgentRunnerMixin:
                                 "size_bytes": len(decoded_image),
                             }
                         )
+                        if accounting is not None:
+                            accounting.record_activity()
                         await self.send_payload(
                             artifact_event,
                             log_context="artifact.preview",
@@ -6776,8 +6789,7 @@ class SessionAgentRunnerMixin:
                         )
                     )
             if terminal_conversation_committed and run_context.goal_accounting is not None:
-                goal = run_context.goal_accounting.finish(status=terminal_status, content=assistant_content,
-                    has_activity=bool(assistant_tool_calls), reason=query_terminal_reason)
+                goal = run_context.goal_accounting.finish(status=terminal_status, reason=query_terminal_reason)
                 if goal is not None:
                     current_summary = (await to_thread_cancel_safe(self.conversation_repo.publish_thread_attention,
                         conversation.id, assistant_message) if assistant_message is not None

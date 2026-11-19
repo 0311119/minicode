@@ -301,7 +301,7 @@ async def test_late_background_usage_reaches_the_existing_goal_after_foreground_
     f.run.goal_accounting = GoalTurnAccounting(repo, record.id)
     launch(f)
     await asyncio.wait_for(f.endpoint.started.wait(), 5)
-    f.run.goal_accounting.finish(status="completed", content="foreground finished")
+    f.run.goal_accounting.finish(status="completed")
     assert repo.get_conversation_summary(record.id).goal["tokens_used"] == 0
     await finish(f)
     assert repo.get_conversation_summary(record.id).goal["tokens_used"] == 730

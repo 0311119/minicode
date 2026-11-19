@@ -24,10 +24,26 @@ from backend.async_cleanup import (
     cancel_and_drain,
     cancel_and_drain_receipt,
 )
-from backend.tools.base import BaseTool, PermissionLevel, ToolResult, execution_exception_result, validate_tool_input
+from backend.tools.base import (
+    BaseTool, PermissionLevel, ToolCallAborted, ToolCallBlocked,
+    ToolCallCompleted, ToolCallFailed, ToolCallOutcome, ToolResult,
+    execution_exception_result, validate_tool_input,
+)
 
 logger = logging.getLogger(__name__)
 _SCHEMA_REVISIONS = count(1)
+
+
+def _record_goal_tool_outcome(context: ToolExecutionContext | None, tool: BaseTool | None, outcome: ToolCallOutcome) -> None:
+    if context is None or context.run_context is None or context.run_context.is_subagent:
+        return
+    accounting = context.run_context.goal_accounting
+    if accounting is None or accounting.conversation_id != context.conversation_id:
+        return
+    from backend.tools.code_execution import ToolExecTool
+
+    accounting.record_tool_outcome(outcome, default_exec=isinstance(tool, ToolExecTool))
+
 
 class CapabilityRegistry:
     """In-memory registry for tools, commands, and skills."""
@@ -767,21 +783,25 @@ class CapabilityRegistry:
         prepared_tool: BaseTool | None = None,
     ) -> ToolResult:
         tool = prepared_tool if prepared_tool is not None else self._tools.get(name)
+        def finish(result: ToolResult, outcome: ToolCallOutcome) -> ToolResult:
+            result.tool_call_outcome = outcome
+            _record_goal_tool_outcome(context, tool, outcome)
+            return result
         if tool is None:
-            return ToolResult(
+            return finish(ToolResult(
                 content=f"Tool '{name}' does not exist. Available: {', '.join(self._tools.keys())}",
                 is_error=True,
-            )
+            ), ToolCallFailed(handler_executed=False))
         if prepared_tool is not None and prepared_tool.name != name:
-            return ToolResult(content="The prepared tool does not belong to this invocation.", is_error=True,
-                status="blocked", error_kind="approval_stale")
+            return finish(ToolResult(content="The prepared tool does not belong to this invocation.", is_error=True,
+                status="blocked", error_kind="approval_stale"), ToolCallBlocked())
         if expected_policy_identity and tool.policy_identity != expected_policy_identity:
-            return ToolResult(content="The tool identity changed while this request was pending; submit the action again.",
-                is_error=True, status="blocked", error_kind="approval_stale")
+            return finish(ToolResult(content="The tool identity changed while this request was pending; submit the action again.",
+                is_error=True, status="blocked", error_kind="approval_stale"), ToolCallBlocked())
 
         validation_error = validate_tool_input(tool, args)
         if validation_error:
-            return ToolResult(
+            return finish(ToolResult(
                 content=f"Invalid input for tool '{name}': {validation_error}",
                 is_error=True,
                 status="failed",
@@ -792,10 +812,11 @@ class CapabilityRegistry:
                     f"The {name} input does not match its schema: {validation_error}. "
                     "Correct the arguments and call the tool again."
                 ),
-            )
+            ), ToolCallFailed(handler_executed=False))
 
         cancel_event = getattr(context, "cancel_event", None) if context is not None else None
         if cancel_event is not None and cancel_event.is_set():
+            _record_goal_tool_outcome(context, tool, ToolCallAborted())
             raise asyncio.CancelledError
 
         async def invoke() -> ToolResult:
@@ -861,6 +882,7 @@ class CapabilityRegistry:
                 if run_context is not None and run_context.retain_model is not None:
                     run_context.retain_model(context.llm, execution_task)
             _publish_registry_cleanup_receipt(context, name, receipt, reason=cancel_reason)
+            _record_goal_tool_outcome(context, tool, ToolCallAborted())
             raise
         except Exception as exc:
             result = execution_exception_result(exc, label=f"Tool '{name}' execution")
@@ -868,7 +890,7 @@ class CapabilityRegistry:
                 call_receipt = context.cleanup_receipts.get(context.tool_call_id or name)
                 if call_receipt and call_receipt.get("resource_cleanup"):
                     result.cleanup_receipt = call_receipt
-            return result
+            return finish(result, ToolCallFailed(handler_executed=True))
         finally:
             if cancel_wait_task is not None and not cancel_wait_task.done():
                 cancel_wait_task.cancel()
@@ -877,7 +899,7 @@ class CapabilityRegistry:
                     timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
                     label=f"registry cancellation waiter {name}",
                 )
-        return result
+        return finish(result, ToolCallCompleted(success=not result.is_error))
 
 
     def list_tools(self) -> list[str]:

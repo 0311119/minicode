@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from backend.services.conversation_goal_service import build_goal_updated_payload
-from backend.services.goal_runtime import GoalTurnAccounting, apply_budget, goal_response, new_goal
+from backend.services.goal_runtime import GoalTurnAccounting, goal_response, new_goal
 from backend.conversations.models import utc_now_iso
 from backend.tools.base import BaseTool, PermissionLevel, ToolResult, ToolSchema
 from backend.tools.contracts import ToolSpec
@@ -55,7 +55,6 @@ class GoalTool(BaseTool):
         if owner.goal_accounting is None:
             owner.goal_accounting = GoalTurnAccounting(owner.conversation_repository, context.conversation_id)
         accounting = owner.goal_accounting
-        accounting.account()
         repository = owner.conversation_repository
         if self.name == "create_goal":
             objective = args["objective"].strip()
@@ -74,20 +73,24 @@ class GoalTool(BaseTool):
                 return self._error_result(str(error))
             accounting.mark_active(record.goal)
         elif self.name == "update_goal":
+            accounting.account(mode="active_or_complete" if args["status"] == "complete" else "active_or_stopped",
+                clear_budget_limited=True)
             def update(current):
                 if not current:
                     raise ValueError("No goal exists for this conversation")
-                apply_budget(current)
-                if current["status"] not in {"budget_limited", "usage_limited"}:
-                    current.update(status=args["status"], updated_at=utc_now_iso(), _continuation_pending=False)
+                status = args["status"]
+                if current["status"] == "budget_limited" and status in {"paused", "blocked"}:
+                    status = "budget_limited"
+                current.update(status=status, updated_at=utc_now_iso(), _continuation_pending=False)
                 return current
             try:
                 record = repository.mutate_goal(context.conversation_id, update)
             except ValueError as error:
                 return self._error_result(str(error))
+            accounting.clear_active()
         else:
             record = repository.get_conversation(context.conversation_id)
-        if context.emit_event is not None:
+        if context.emit_event is not None and self.name != "get_goal":
             await context.emit_event("goal.updated", {key: value for key, value in build_goal_updated_payload(
                 conversation_id=context.conversation_id, goal=record.goal, source=self.name, revision=record.revision).items() if key != "type"})
         response = goal_response(record.goal, context.conversation_id)

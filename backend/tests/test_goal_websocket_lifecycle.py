@@ -112,10 +112,97 @@ def test_goal_setup_failure_and_cancel_publish_with_the_actual_session_sender(tm
     _run_session_scenario(session, scenario())
     current = session.conversation_repo.get_conversation(session.active_conversation_id)
     update = next(event for event in events if event["type"] == "goal.updated")
-    assert update["source"] == ("turn_cancelled" if cancelled else "execution_unavailable")
+    assert update["source"] == ("turn_cancelled" if cancelled else "startup_error")
     assert update["revision"] == current.revision
     assert update["goal"] == current.goal
-    assert current.goal["_continuation_pending"] is (not cancelled)
+    assert current.goal["_continuation_pending"] is False
+    assert current.goal["_execution_failures"] == 0
+    assert current.goal["status"] == ("active" if cancelled else "blocked")
+
+
+@pytest.mark.parametrize("activity,goal_status", [("question", "active"), ("summary", "active"),
+    ("process_text", "active"), ("raw_reasoning", "blocked"), ("transport", "blocked"), ("empty", "blocked"),
+    ("no_final_item", "active")])
+def test_automatic_goal_audit_uses_actual_items_and_summary_events(tmp_path, monkeypatch, activity, goal_status):
+    from backend.agent.loop_process_events import model_process_text_event
+
+    configure_runner(monkeypatch)
+    events = []
+    session = _PayloadSession(tmp_path, events)
+    repository = session.conversation_repo
+    repository.update_goal(session.active_conversation_id, {**new_goal("Explicit automatic goal"), "_empty_turns": 2})
+    accounting = GoalTurnAccounting(repository, session.active_conversation_id, automatic=True)
+    owner = RunContext(conversation_repository=repository, goal_accounting=accounting)
+
+    async def runner(**kwargs):
+        await _admit_runner_turn(kwargs)
+        if activity == "question":
+            yield AgentEvent(type="item.completed", data={"item": {"id": "actual-question", "type": "agent_message",
+                "text": "", "source": "async", "status": "completed", "questions": [{"title": "Actual question"}]}})
+        elif activity in {"summary", "raw_reasoning"}:
+            yield AgentEvent.thinking_chunk("Actual reasoning", source="provider",
+                provider_reasoning_type="reasoning_summary_text" if activity == "summary" else "reasoning_content")
+        elif activity == "process_text":
+            yield model_process_text_event("Actual completed commentary", [], iteration_id="actual-iteration", source="commentary")
+        elif activity == "transport":
+            yield AgentEvent.stream_event(provider="fixture", event_type="transport_activity", data={"received": True}, sdk_only=True)
+        if activity != "no_final_item":
+            yield AgentEvent.agent_message_completed("", source="model_final")
+        yield AgentEvent.done(status="completed", reason="completed")
+    session.query_engine = QueryEngine(runner=runner)
+
+    async def scenario():
+        await session._run_agent_locked("Continue the explicit goal", conversation_id=session.active_conversation_id,
+            metadata={"agent_runtime": default_runtime(), "assistant_message_id": "assistant-goal", "user_message_id": "user-goal"},
+            run_context=owner)
+        await drain(session)
+    _run_session_scenario(session, scenario())
+    current = repository.get_conversation_summary(session.active_conversation_id)
+    updated = next(event for event in events if event["type"] == "goal.updated" and event["source"] == "turn_completed")
+    assert updated["goal"]["status"] == current.goal["status"] == goal_status
+    assert current.goal["_empty_turns"] == (0 if goal_status == "active" else 3)
+    assert current.goal["_execution_failures"] == 0
+    assert next(event for event in events if event["type"] == "done")["status"] == "completed"
+    assert next(event for event in events if event["type"] == "agent.run.completed")["status"] == "completed"
+    assert not any(event.get("error_type") == "missing_final_answer" for event in events)
+
+
+@pytest.mark.parametrize("status,reason,goal_status,empty_turns", [
+    ("failed", "api_error", "blocked", 0), ("cancelled", "user_interrupted", "blocked", 3),
+])
+def test_goal_audit_preserves_actual_provider_failure_and_cancelled_terminal(tmp_path, monkeypatch, status, reason, goal_status, empty_turns):
+    configure_runner(monkeypatch)
+    events = []
+    session = _PayloadSession(tmp_path, events)
+    repository = session.conversation_repo
+    repository.update_goal(session.active_conversation_id, {**new_goal("Explicit interrupted goal"), "_empty_turns": 2})
+    accounting = GoalTurnAccounting(repository, session.active_conversation_id, automatic=True)
+    owner = RunContext(conversation_repository=repository, goal_accounting=accounting)
+
+    async def runner(**kwargs):
+        await _admit_runner_turn(kwargs)
+        yield AgentEvent.agent_message_completed("", source="model_final")
+        if status == "cancelled":
+            raise asyncio.CancelledError
+        yield AgentEvent.error("Actual provider terminal error", recoverable=True, error_type="api_error")
+        yield AgentEvent.done(status=status, reason=reason)
+    session.query_engine = QueryEngine(runner=runner)
+
+    async def scenario():
+        await session._run_agent_locked("Continue the explicit goal", conversation_id=session.active_conversation_id,
+            metadata={"agent_runtime": default_runtime(), "assistant_message_id": "assistant-goal", "user_message_id": "user-goal"},
+            run_context=owner)
+        await drain(session)
+    _run_session_scenario(session, scenario())
+    current = repository.get_conversation(session.active_conversation_id)
+    terminal = next(event for event in events if event["type"] == "done")
+    assert terminal["status"] == current.transcript[-1]["terminal_status"] == status
+    assert current.transcript[-1]["termination_reason"] == reason
+    assert current.goal["status"] == goal_status and current.goal["_empty_turns"] == empty_turns
+    assert current.goal["_execution_failures"] == 0
+    assert not any(event.get("error_type") == "missing_final_answer" for event in events)
+    if status == "failed":
+        assert any(event.get("error_type") == "api_error" and event.get("message") == "Actual provider terminal error" for event in events)
 
 
 def test_goal_delivery_failure_cannot_reclassify_a_committed_terminal_as_a_projection_failure(tmp_path, monkeypatch):

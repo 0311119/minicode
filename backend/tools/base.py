@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 import hashlib
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from jsonschema import SchemaError
 from jsonschema.validators import validator_for
@@ -25,6 +25,29 @@ class PermissionLevel(Enum):
     CONFIRM = "confirm"
     DIFF_REVIEW = "diff"
     ALWAYS_DENY = "deny"
+
+
+@dataclass(frozen=True)
+class ToolCallCompleted:
+    success: bool
+
+
+@dataclass(frozen=True)
+class ToolCallFailed:
+    handler_executed: bool
+
+
+@dataclass(frozen=True)
+class ToolCallBlocked:
+    pass
+
+
+@dataclass(frozen=True)
+class ToolCallAborted:
+    pass
+
+
+ToolCallOutcome: TypeAlias = ToolCallCompleted | ToolCallFailed | ToolCallBlocked | ToolCallAborted
 
 
 @dataclass
@@ -105,6 +128,10 @@ class ToolResult:
     # Native output produced by a host-owned tool (for example skills.list).
     # This carries no MCP or user-owned Skill authority.
     native_tool_output: str | list[dict[str, Any]] | None = field(default=None, repr=False)
+    # The host records this at the actual handler boundary, before a
+    # PostToolUse hook can change the model-facing result. It stays private
+    # alongside native_tool_output and does not enter the transcript or UI.
+    tool_call_outcome: ToolCallOutcome | None = field(default=None, repr=False)
 
     def to_context_string(self) -> str:
         """Return the compact representation injected into model context.

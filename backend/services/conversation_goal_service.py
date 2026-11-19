@@ -1,15 +1,29 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
 import time
+from typing import Any, Literal
 
 from backend.conversations.models import utc_now_iso
 from backend.services.runtime_control_service import CommandOutcome
 from backend.services.command_target import resolve_conversation_target as resolve_goal_target
-from backend.services.goal_runtime import account_elapsed, apply_budget, new_goal
+from backend.services.goal_runtime import new_goal
 
 GoalEventScope = Literal["none", "active", "always"]
+GoalStatus = Literal["active", "paused", "blocked", "usage_limited", "budget_limited", "complete"]
+
+
+class GoalRequestError(ValueError):
+    """A goal request rejected before accounting or recording user intent."""
+
+
+@dataclass(frozen=True)
+class GoalRequest:
+    action: str
+    objective: str | None = None
+    status: GoalStatus | None = None
+    update_token_budget: bool = False
+    token_budget: int | None = None
 
 
 @dataclass(frozen=True)
@@ -17,9 +31,41 @@ class GoalAction:
     should_update: bool
     next_goal: dict[str, Any]
     event_scope: GoalEventScope
-    event_goal: dict[str, Any]
     outcome: CommandOutcome
 
+
+def normalize_goal_request(data: dict[str, Any], *, max_token_budget: int | None = None) -> GoalRequest:
+    action = str(data.get("action") or "set").strip().lower()
+    if action in {"show", "status", "inspect"}:
+        return GoalRequest("show")
+    if action in {"clear", "delete", "reset"}:
+        return GoalRequest("clear")
+
+    objective = data.get("text", data.get("goal"))
+    if objective is not None:
+        if not isinstance(objective, str):
+            raise GoalRequestError("goal objective must be a string")
+        objective = objective.strip()
+        if not objective:
+            raise GoalRequestError("goal objective must not be empty")
+        if len(objective) > 4000:
+            raise GoalRequestError("Goal exceeds the 4000-character limit.")
+
+    status = "paused" if action == "pause" else "active" if action == "resume" else data.get("status")
+    if status is not None and status not in {"active", "paused", "blocked", "usage_limited", "budget_limited", "complete"}:
+        raise GoalRequestError("invalid goal status")
+
+    update_token_budget = "token_budget" in data
+    budget = data.get("token_budget")
+    if update_token_budget and budget is None:
+        budget = max_token_budget
+    if budget is not None:
+        if isinstance(budget, bool) or not isinstance(budget, int) or not 1 <= budget <= (1 << 63) - 1:
+            raise GoalRequestError("token_budget must be a positive integer")
+        if max_token_budget is not None and budget > max_token_budget:
+            raise GoalRequestError(f"token_budget exceeds the configured maximum {max_token_budget}")
+    return GoalRequest(action, objective, status, update_token_budget,
+        max_token_budget if budget is None else budget)
 
 
 def build_goal_updated_payload(
@@ -51,126 +97,55 @@ def build_goal_updated_payload(
 
 
 def prepare_goal_action(
-    data: dict[str, Any],
+    request: GoalRequest,
     *,
     conversation_id: str,
     current_goal: dict[str, Any],
     source: str,
+    tracked_goal_id: str = "",
+    execution_failure_goal_id: str = "",
 ) -> GoalAction:
-    action = str(data.get("action") or "set").strip().lower()
+    def outcome(message: str, goal: dict[str, Any], *, level: str = "info") -> CommandOutcome:
+        return CommandOutcome("goal", message, level=level,
+            data={"conversation_id": conversation_id, "goal": goal})
 
-    if action in {"show", "status", "inspect"}:
-        if current_goal.get("text"):
-            outcome = CommandOutcome(
-                "goal",
-                f"Goal is {current_goal.get('status', 'active')}: {current_goal.get('text')}",
-                data={"conversation_id": conversation_id, "goal": current_goal},
-            )
-        else:
-            outcome = CommandOutcome(
-                "goal",
-                "No goal is set for this conversation.",
-                data={"conversation_id": conversation_id, "goal": {}},
-            )
-        return GoalAction(False, current_goal, "always", current_goal, outcome)
+    if request.action == "show":
+        message = (f"Goal is {current_goal.get('status', 'active')}: {current_goal['text']}"
+            if current_goal else "No goal is set for this conversation.")
+        return GoalAction(False, current_goal, "always", outcome(message, current_goal))
+    if request.action == "clear":
+        return GoalAction(True, {}, "active", outcome("Cleared the conversation goal.", {}))
+    if not current_goal and request.objective is None:
+        return GoalAction(False, current_goal, "none", outcome(
+            f"cannot update goal for conversation {conversation_id}: no goal exists", {}, level="error"))
 
-    if action in {"clear", "delete", "reset"}:
-        return GoalAction(
-            True,
-            {},
-            "active",
-            {},
-            CommandOutcome(
-                "goal",
-                "Cleared the conversation goal.",
-                data={"conversation_id": conversation_id, "goal": {}},
-            ),
-        )
+    # External edits retain the epoch, including completed goals. Model
+    # create_goal alone starts another epoch after completion.
+    next_goal = dict(current_goal) if current_goal else new_goal(
+        request.objective, token_budget=request.token_budget, source=source)
+    if request.objective is not None:
+        next_goal["text"] = request.objective
+    if request.update_token_budget:
+        next_goal["token_budget"] = request.token_budget
 
-    if action in {"pause", "resume"}:
-        if not current_goal.get("text"):
-            return GoalAction(
-                False,
-                current_goal,
-                "none",
-                {},
-                CommandOutcome(
-                    "goal",
-                    "No goal is set for this conversation.",
-                    level="warning",
-                    data={"conversation_id": conversation_id, "goal": {}},
-                ),
-            )
-        next_goal = {
-            **current_goal,
-            "status": "paused" if action == "pause" else "active",
-            "updated_at": utc_now_iso(),
-            "source": source,
-        }
-        if current_goal.get("status") == "active":
-            account_elapsed(next_goal)
-        if action == "resume":
-            next_goal.update(_accounted_at=time.time(), _empty_turns=0, _execution_failures=0, _continuation_pending=True)
-        else:
-            next_goal["_continuation_pending"] = False
-        apply_budget(next_goal)
-        return GoalAction(
-            True,
-            next_goal,
-            "active",
-            next_goal,
-            CommandOutcome(
-                "goal",
-                f"Goal {next_goal['status']}.",
-                data={"conversation_id": conversation_id, "goal": next_goal},
-            ),
-        )
-
-    text = str(data.get("text") or data.get("goal") or "").strip()
-    if not text:
-        return GoalAction(
-            False,
-            current_goal,
-            "none",
-            {},
-            CommandOutcome(
-                "goal",
-                "Usage: /goal <target> | /goal pause | /goal resume | /goal clear",
-                level="warning",
-            ),
-        )
-
-    if len(text) > 4000:
-        return GoalAction(False, current_goal, "none", {}, CommandOutcome(
-            "goal", "Goal exceeds the 4000-character limit.", level="error",
-            data={"conversation_id": conversation_id, "goal": current_goal},
-        ))
-    budget = data.get("token_budget", current_goal.get("token_budget"))
-    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 1):
-        return GoalAction(False, current_goal, "none", {}, CommandOutcome("goal", "token_budget must be a positive integer", level="error"))
-    now = utc_now_iso()
-    next_goal = {
-        **(current_goal if current_goal and current_goal.get("status") != "complete" else new_goal(text, token_budget=budget, source=source)),
-        "text": text,
-        "status": "active",
-        "updated_at": now,
-        "source": source,
-        "token_budget": budget,
-        "_continuation_pending": True,
-        "_empty_turns": 0,
-        "_execution_failures": 0,
-    }
-    if current_goal.get("status") != "active":
+    previous_status = current_goal.get("status")
+    status = request.status if request.status is not None else next_goal["status"]
+    if previous_status == "budget_limited" and request.status in {"paused", "blocked"}:
+        status = "budget_limited"
+    elif status == "active" and (request.status is not None or request.update_token_budget or not current_goal):
+        budget = next_goal.get("token_budget")
+        if budget is not None and next_goal.get("tokens_used", 0) >= budget:
+            status = "budget_limited"
+    next_goal.update(status=status, _empty_turns=0, _continuation_pending=status == "active")
+    if request.objective is not None or request.status is not None or request.update_token_budget:
+        next_goal.update(updated_at=utc_now_iso(), source=source)
+    preserve_execution = previous_status == "active" and status == "active" or (
+        previous_status in {"active", "budget_limited"} and status in {"active", "budget_limited"}
+        and current_goal.get("id") == execution_failure_goal_id)
+    if not preserve_execution:
+        next_goal["_execution_failures"] = 0
+    if status == "active" and previous_status != "active" and current_goal.get("id") != tracked_goal_id:
         next_goal["_accounted_at"] = time.time()
-    apply_budget(next_goal)
-    return GoalAction(
-        True,
-        next_goal,
-        "active",
-        next_goal,
-        CommandOutcome(
-            "goal",
-            "Updated the conversation goal.",
-            data={"conversation_id": conversation_id, "goal": next_goal},
-        ),
-    )
+
+    message = f"Goal {status}." if request.action in {"pause", "resume"} else "Updated the conversation goal."
+    return GoalAction(True, next_goal, "active", outcome(message, next_goal))

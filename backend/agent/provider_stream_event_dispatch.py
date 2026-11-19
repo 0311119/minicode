@@ -204,6 +204,11 @@ async def dispatch_provider_event(
             ):
                 yield projected
         if event.type == StreamEventType.THINKING_CHUNK:
+            owner = tool_context.run_context
+            if (event.content.strip() and event.raw.get("provider_reasoning_type") == "reasoning_summary_text"
+                    and owner is not None and not owner.is_subagent and owner.goal_accounting is not None
+                    and owner.goal_accounting.conversation_id == tool_context.conversation_id):
+                owner.goal_accounting.record_activity()
             previous_thinking_chars = thinking_chars
             thinking_chars += len(event.content or "")
             if thinking_chars > 8000 and previous_thinking_chars <= 8000:

@@ -55,7 +55,7 @@ async def test_local_goal_create_get_update_execute_serially_without_external_ap
     results = [event.data for event in events if event.type == "tool_result"]
     assert len(results) == 3 and all(not result["is_error"] for result in results)
     assert [result["id"] for result in results] == ["create", "get", "update"]
-    assert [event["goal"]["status"] for event in goal_events] == ["active", "active", "complete"]
+    assert [event["goal"]["status"] for event in goal_events] == ["active", "complete"]
     assert repository.get_conversation(conversation.id).goal["status"] == "complete"
     for call in calls:
         tool = registry.get_tool(call.name)

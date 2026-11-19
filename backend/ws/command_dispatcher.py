@@ -1293,7 +1293,8 @@ class SessionCommandDispatcher:
                   if command.type == "user_message":
                       await self._reject_user_message(command, str(command.data.get("conversation_id") or ""), str(exc))
                   else:
-                      await emit_command_error(self._session, command.type, exc)
+                      result_command = "goal" if command.type == "conversation.goal.set" else command.type
+                      await emit_command_error(self._session, result_command, exc)
               except Exception:
                   logger.error(
                       "Could not report the failure of command %s to the client",

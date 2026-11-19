@@ -1,21 +1,23 @@
 import json
 from pathlib import Path
 
-from backend.services.conversation_goal_service import prepare_goal_action
+import pytest
+
+from backend.services.conversation_goal_service import GoalRequestError, normalize_goal_request, prepare_goal_action
 from backend.workspace.service import WorkspaceService
 from backend.workspace.text_search import WorkspaceTextSearchRequest, search_workspace_text
 
 
 def test_goal_refusal_preserves_full_current_goal_and_boundary_accepts():
     current = {"id": "goal-real", "text": "existing target", "status": "paused"}
-    too_long = prepare_goal_action({"text": "中" * 4001}, conversation_id="audit", current_goal=current, source="frontend.ui")
-    assert too_long.should_update is False
-    assert too_long.next_goal is current
-    assert too_long.outcome.level == "error"
-    assert too_long.outcome.data["goal"] == current
-    accepted = prepare_goal_action({"text": "中" * 4000}, conversation_id="audit", current_goal=current, source="frontend.ui")
+    with pytest.raises(GoalRequestError, match="4000-character"):
+        normalize_goal_request({"text": "中" * 4001})
+    assert current == {"id": "goal-real", "text": "existing target", "status": "paused"}
+    accepted = prepare_goal_action(normalize_goal_request({"text": "中" * 4000}),
+        conversation_id="audit", current_goal=current, source="frontend.ui")
     assert accepted.should_update
     assert accepted.next_goal["text"] == "中" * 4000
+    assert accepted.next_goal["id"] == current["id"] and accepted.next_goal["status"] == "paused"
 
 
 def _utf16_slice(content: str, span: dict[str, int]) -> str:

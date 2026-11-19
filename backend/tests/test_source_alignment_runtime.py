@@ -18,7 +18,7 @@ from backend.conversations.public_projection import project_public_transcript_me
 from backend.llm.base import UsageInfo
 from backend.permissions.context import PermissionContext, ToolExecutionContext
 from backend.services.goal_runtime import GoalTurnAccounting, new_goal
-from backend.services.conversation_goal_service import prepare_goal_action
+from backend.services.conversation_goal_service import normalize_goal_request, prepare_goal_action
 from backend.tools.agent_user_tools import RequestUserInputAsyncTool
 from backend.tools.collaboration_tools import ListAgentsTool, wait_for_coordination
 from backend.tools.agent_control_plane import AgentControlPlane
@@ -27,7 +27,7 @@ from backend.tools.agent_tools import _child_coordination_options
 from backend.tools.subagent_context import build_agent_execution_profile, subagent_toolset_policy
 
 
-def test_goal_tools_charge_non_cached_root_and_child_usage_and_preserve_budget_stop(tmp_path):
+def test_goal_tools_preserve_non_cached_root_and_child_usage_when_completed_after_budget_stop(tmp_path):
     async def run():
         repository = ConversationRepository(tmp_path / "conversations")
         conversation = repository.create_conversation()
@@ -51,7 +51,9 @@ def test_goal_tools_charge_non_cached_root_and_child_usage_and_preserve_budget_s
         assert goal["status"] == "budget_limited"
         assert accounting.account()["tokens_used"] == 90
         reply = await GoalTool("update_goal", config).execute({"status": "complete"}, context)
-        assert json.loads(reply.content)["goal"]["status"] == "budget_limited"
+        assert json.loads(reply.content)["goal"]["status"] == "complete"
+        assert json.loads(reply.content)["completion_budget_report"] == {"tokens_used": 90, "token_budget": 80}
+        assert not accounting.goal_id
         assert json.loads(reply.content)["remaining_tokens"] == 0
         restored = ConversationRepository(tmp_path / "conversations").get_conversation(conversation.id)
         assert restored.goal["text"] == "Finish the actual change"
@@ -59,20 +61,18 @@ def test_goal_tools_charge_non_cached_root_and_child_usage_and_preserve_budget_s
     asyncio.run(run())
 
 
-def test_goal_empty_and_execution_failure_audits_are_consecutive(tmp_path):
+def test_goal_empty_audit_requires_three_actual_empty_final_items(tmp_path):
+    from backend.agent.message import AgentEvent
+
     repository = ConversationRepository(tmp_path / "conversations")
     conversation = repository.create_conversation()
     repository.update_goal(conversation.id, new_goal("Goal with a real blocker"))
     for turn in range(3):
         accounting = GoalTurnAccounting(repository, conversation.id, automatic=True)
-        goal = accounting.finish(status="completed", content="", has_activity=False)
+        accounting.record_item(AgentEvent.agent_message_completed("").data["item"])
+        goal = accounting.finish(status="completed")
         assert goal["status"] == ("blocked" if turn == 2 else "active")
-    repository.update_goal(conversation.id, new_goal("Fresh goal"))
-    GoalTurnAccounting(repository, conversation.id).execution_unavailable()
-    GoalTurnAccounting(repository, conversation.id).finish(status="completed", content="Verified progress")
-    for _ in range(2):
-        assert GoalTurnAccounting(repository, conversation.id).execution_unavailable()["status"] == "active"
-    assert GoalTurnAccounting(repository, conversation.id).execution_unavailable()["status"] == "blocked"
+        assert goal["_execution_failures"] == 0
 
 
 def test_async_questions_return_without_a_waiter_and_survive_turn_projection():
@@ -198,7 +198,7 @@ def test_goal_external_edit_steers_current_context_and_pause_stops_goal_work_wit
     accounting.register_usage("root", usage)
     usage.output_tokens = 5
     current = accounting.account()
-    updated = prepare_goal_action({"text": "Use <module A> & keep drafts"}, conversation_id=conversation.id, current_goal=current, source="frontend.ui")
+    updated = prepare_goal_action(normalize_goal_request({"text": "Use <module A> & keep drafts", "status": "active"}), conversation_id=conversation.id, current_goal=current, source="frontend.ui")
     record = repository.update_goal(conversation.id, updated.next_goal)
     accounting.apply_external_update(record.goal, current)
     context = ContextBuilder()
@@ -214,13 +214,13 @@ def test_goal_external_edit_steers_current_context_and_pause_stops_goal_work_wit
     usage.output_tokens = 9
     assert accounting.account()["tokens_used"] == 9
     current = repository.get_conversation(conversation.id).goal
-    paused = prepare_goal_action({"action": "pause"}, conversation_id=conversation.id, current_goal=current, source="frontend.ui")
+    paused = prepare_goal_action(normalize_goal_request({"action": "pause"}), conversation_id=conversation.id, current_goal=current, source="frontend.ui")
     repository.update_goal(conversation.id, paused.next_goal)
     accounting.apply_external_update(paused.next_goal, current)
     usage.output_tokens = 40
     assert accounting.account() is None
     assert not repository.get_conversation(conversation.id).goal["_continuation_pending"]
-    resumed = prepare_goal_action({"action": "resume"}, conversation_id=conversation.id, current_goal=paused.next_goal, source="frontend.ui")
+    resumed = prepare_goal_action(normalize_goal_request({"action": "resume"}), conversation_id=conversation.id, current_goal=paused.next_goal, source="frontend.ui")
     repository.update_goal(conversation.id, resumed.next_goal)
     accounting.apply_external_update(resumed.next_goal, paused.next_goal)
     usage.output_tokens = 43
@@ -229,7 +229,7 @@ def test_goal_external_edit_steers_current_context_and_pause_stops_goal_work_wit
 
 def test_external_goal_pause_preserves_exhausted_budget():
     goal = {**new_goal("Finish only with evidence", token_budget=10), "tokens_used": 10, "status": "budget_limited"}
-    action = prepare_goal_action({"action": "pause"}, conversation_id="chat", current_goal=goal, source="frontend.ui")
+    action = prepare_goal_action(normalize_goal_request({"action": "pause"}), conversation_id="chat", current_goal=goal, source="frontend.ui")
     assert action.next_goal["status"] == "budget_limited"
     assert action.next_goal["_continuation_pending"] is False
 

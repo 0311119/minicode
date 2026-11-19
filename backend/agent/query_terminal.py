@@ -177,7 +177,10 @@ class QueryTerminalTransaction:
             terminal_event.data["error"] = {"message": abort_message,
                 "codex_error_info": abort_error["codex_error_info"]}
             self._apply_status(terminal_event, status, reason)
-        if validate:
+        accounting = self.turn_ctx.run_context.goal_accounting
+        # A bound goal owns completed-turn audits and continuation. Preserve the
+        # real terminal so its stop lifecycle can count actual empty responses.
+        if validate and not (accounting is not None and accounting.goal_id):
             validation = validate_terminal_outcome(
                 status=status,
                 reason=reason,

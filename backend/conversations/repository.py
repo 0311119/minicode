@@ -1763,8 +1763,25 @@ class ConversationRepository:
 
         return self._mutate_meta(conversation_id, mutate)
 
-    def mutate_goal(self, conversation_id, mutation):
-        return self._mutate_meta(conversation_id, lambda record: setattr(record, "goal", mutation(dict(record.goal))))
+    def mutate_goal(
+        self, conversation_id: str, mutation: Callable[[dict[str, Any]], dict[str, Any]], *,
+        expected_goal_id: str | None = None,
+    ) -> ConversationRecord | None:
+        owner_matches = True
+
+        def mutate(record: ConversationRecord) -> bool | None:
+            nonlocal owner_matches
+            if expected_goal_id is not None and record.goal.get("id") != expected_goal_id:
+                owner_matches = False
+                return False
+            current_goal = dict(record.goal)
+            next_goal = mutation(dict(current_goal))
+            if next_goal == current_goal:
+                return False
+            record.goal = next_goal
+
+        record = self._mutate_meta(conversation_id, mutate)
+        return record if owner_matches else None
 
     def update_goal(
         self,
