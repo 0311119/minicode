@@ -27,7 +27,7 @@ import {
   TerminalSquare,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { ContextMenu } from "../components/ContextMenu";
 import { usePanelVisible } from "../shell/panelVisibility";
@@ -186,13 +186,19 @@ const updateTabFromEvent = (tab: BrowserTab, event: EmbeddedBrowserState): Brows
   error: event.type === "error" ? event.error || "页面加载失败。" : undefined,
 });
 
-export const BrowserPanel = ({ tabHosts, tabInteractions, onTabsChanged, onTabClosed, onLastTabClosed }: {
+export interface BrowserPanelHandle {
+  close: (id: string) => Promise<boolean>;
+}
+
+export interface BrowserPanelProps {
   tabHosts?: Record<string, HTMLElement>;
   tabInteractions?: (id: string) => import("react").HTMLAttributes<HTMLDivElement>;
   onTabsChanged?: (tabs: BrowserTabSummary[]) => void;
   onTabClosed?: (id: string, active: boolean) => void;
   onLastTabClosed?: () => void;
-}) => {
+}
+
+export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(function BrowserPanel({ tabHosts, tabInteractions, onTabsChanged, onTabClosed, onLastTabClosed }, ref) {
   const { t } = useI18n();
   const { preferences } = useDesktopPreferences();
   const [addressFocused, setAddressFocused] = useState(false);
@@ -887,38 +893,41 @@ export const BrowserPanel = ({ tabHosts, tabInteractions, onTabsChanged, onTabCl
     });
   }, [browserHydrated, conversationId, openTab, performNativeNavigation, runNavigationAction, setTabs, syncBounds, browserVisible]);
 
-  const closeTab = async (tabId: string) => {
-    const index = tabs.findIndex((tab) => tab.id === tabId);
-    if (index < 0) return;
+  const closeTab = async (tabId: string): Promise<boolean> => {
+    const index = tabsRef.current.findIndex((tab) => tab.id === tabId);
+    if (index < 0) return false;
     const owner = ownerRef.current;
     const generation = ownerGenerationRef.current;
-    if (!owner) return;
+    if (!owner) return false;
     if (createdIdsRef.current.has(tabId) || navigationRequestsRef.current.has(tabId)) {
       try {
         const closed = await embeddedBrowserClose(owner, tabId);
-        if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return;
+        if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return false;
         if (!closed) {
           await reconcileNativeTab(tabId);
-          if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return;
+          if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return false;
           setTabs((current) => current.map((tab) => (
             tab.id === tabId ? { ...tab, error: "Desktop browser rejected the close request." } : tab
           )));
-          return;
+          return false;
         }
       } catch (error) {
-        if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return;
+        if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return false;
         await reconcileNativeTab(tabId).catch(() => false);
-        if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return;
+        if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return false;
         setTabs((current) => current.map((tab) => (
           tab.id === tabId
             ? { ...tab, error: error instanceof Error ? error.message : "关闭标签页失败。" }
             : tab
         )));
-        return;
+        return false;
       }
     }
     removeClosedTab(tabId);
+    return true;
   };
+
+  useImperativeHandle(ref, () => ({ close: closeTab }));
 
   const openRecentArtifact = (item: NewTabRecentArtifact, replaceTabId: string, owner: string) => {
     const state = useAppStore.getState();
@@ -1452,4 +1461,4 @@ export const BrowserPanel = ({ tabHosts, tabInteractions, onTabsChanged, onTabCl
       </div>
     </div>
   );
-};
+});

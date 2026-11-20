@@ -2,11 +2,12 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRef } from "react";
 import { useAppStore } from "../stores";
 import { handlePreviewEvent } from "../chat/previewEvents";
 import type { ServerEvent } from "../protocol/events";
 import type { EmbeddedBrowserState, EmbeddedBrowserSettingsSnapshot } from "../desktop/runtime";
-import { BrowserPanel, normalizeBrowserInput } from "./BrowserPanel";
+import { BrowserPanel, normalizeBrowserInput, type BrowserPanelHandle } from "./BrowserPanel";
 import { useDesktopEvents } from "../hooks/useDesktopEvents";
 import { ContextMenu } from "../components/ContextMenu";
 import { PanelVisibilityContext } from "../shell/panelVisibility";
@@ -1458,6 +1459,59 @@ describe("BrowserPanel", () => {
 
     expect(screen.queryByRole("tab", { name: "Page A" })).toBeNull();
     expect(screen.getByRole("tab", { name: "Page B" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it.each(["rejected", "error"])("returns false from a %s close and retains the native tab and error", async failure => {
+    const pages = [page("a", "Page A", "https://a.example/", true)];
+    runtimeMocks.list.mockResolvedValueOnce(pages).mockResolvedValueOnce(pages);
+    if (failure === "rejected") runtimeMocks.close.mockResolvedValueOnce(false);
+    else runtimeMocks.close.mockRejectedValueOnce(new Error("Native close failed"));
+    const ref = createRef<BrowserPanelHandle>();
+    const onLastTabClosed = vi.fn();
+    render(<BrowserPanel ref={ref} onLastTabClosed={onLastTabClosed} />);
+    await screen.findByRole("tab", { name: "Page A" });
+    let result: boolean | undefined;
+    await act(async () => { result = await ref.current!.close("a"); });
+    expect(result).toBe(false);
+    expect(runtimeMocks.close).toHaveBeenCalledExactlyOnceWith("conv-browser", "a");
+    expect(screen.getByRole("tab", { name: "Page A" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("alert").textContent).toContain(failure === "rejected" ? "Desktop browser rejected the close request." : "Native close failed");
+    expect(onLastTabClosed).not.toHaveBeenCalled();
+  });
+
+  it("acknowledges a close once when the native closed event arrives before its response", async () => {
+    runtimeMocks.list.mockResolvedValueOnce([page("a", "Page A", "https://a.example/", true), page("b", "Page B", "https://b.example/")]);
+    const closing = pending<boolean>();
+    runtimeMocks.close.mockReturnValueOnce(closing.promise);
+    const ref = createRef<BrowserPanelHandle>();
+    const onTabClosed = vi.fn();
+    render(<BrowserPanel ref={ref} onTabClosed={onTabClosed} />);
+    await screen.findByRole("tab", { name: "Page A" });
+    let result!: Promise<boolean>;
+    act(() => { result = ref.current!.close("a"); });
+    act(() => emitNative({ ...page("a", "Page A", "https://a.example/"), type: "closed" }));
+    expect(screen.queryByRole("tab", { name: "Page A" })).toBeNull();
+    await act(async () => { closing.resolve(true); expect(await result).toBe(true); });
+    expect(onTabClosed).toHaveBeenCalledExactlyOnceWith("a", true);
+    expect(screen.getByRole("tab", { name: "Page B" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it.each([false, true])("rejects a late close response (%s) after changing conversation", async success => {
+    const closing = pending<boolean>();
+    runtimeMocks.list.mockResolvedValueOnce([page("a", "Page A", "https://a.example/", true)]);
+    runtimeMocks.close.mockReturnValueOnce(closing.promise);
+    const ref = createRef<BrowserPanelHandle>();
+    const onLastTabClosed = vi.fn();
+    render(<BrowserPanel ref={ref} onLastTabClosed={onLastTabClosed} />);
+    await screen.findByRole("tab", { name: "Page A" });
+    let result!: Promise<boolean>;
+    act(() => { result = ref.current!.close("a"); });
+    runtimeMocks.list.mockResolvedValueOnce([{ ...page("a", "Page B", "https://b.example/", true), conversationId: "conv-other" }]);
+    act(() => useAppStore.setState({ conversationId: "conv-other" }));
+    await screen.findByRole("tab", { name: "Page B" });
+    await act(async () => { closing.resolve(success); expect(await result).toBe(false); });
+    expect(screen.getByRole("tab", { name: "Page B" })).toBeTruthy();
+    expect(onLastTabClosed).not.toHaveBeenCalled();
   });
 
   it("does not reconcile a failed close against a new conversation", async () => {

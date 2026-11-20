@@ -30,7 +30,7 @@ import { fileWorkspaceScope } from "../protocol/file-workspace";
 import { fileIcon } from "../lib/file-icons";
 import { workspaceFileTabMenuItems } from "./WorkspaceFileTabs";
 import { ContextMenu } from "../components/ContextMenu";
-import type { BrowserTabSummary } from "../panels/BrowserPanel";
+import type { BrowserPanelHandle, BrowserTabSummary } from "../panels/BrowserPanel";
 import type { TerminalPanelHandle, TerminalTabSummary } from "../panels/TerminalPanel";
 import { formatShortcut } from "../lib/keyboard-shortcuts";
 import { allowDebugMenu } from "../lib/desktop-debug";
@@ -179,6 +179,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const [openedPanelPosition, setOpenedPanelPosition] = useState<{ x: number; y: number } | null>(null);
   const [tabMenu, setTabMenu] = useState<{ key: string; x: number; y: number } | null>(null);
   const [tabsOverflow, setTabsOverflow] = useState(false);
+  const measuredTabsOverflow = useRef(false);
   const [viewport, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight });
   const [measuredMainContentWidth, setMeasuredMainContentWidth] = useState<number | null>(null);
   useEffect(() => {
@@ -256,6 +257,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const [browserTabs, setBrowserTabs] = useState<BrowserTabSummary[]>([]);
   const [terminalTabs, setTerminalTabs] = useState<TerminalTabSummary[]>([]);
   const terminalPanelRef = useRef<TerminalPanelHandle>(null);
+  const browserPanelRef = useRef<BrowserPanelHandle>(null);
   const [nativeTabHosts, setNativeTabHosts] = useState<Record<string, HTMLElement>>({});
   const nativeHostCallbacks = useRef(new Map<string, (node: HTMLDivElement | null) => void>());
   const nativeHostRef = (key: string) => {
@@ -397,13 +399,16 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   }, [activeTab, setActiveTab, setOpenTabIds, openTabIds, orderedTabs, tabById, closeSideChat, rightPanelOpen, toggleRightPanel, initialTab]);
   const closeSharedTabs = async (keys: string[]) => {
     setTabMenu(null);
+    const scope = tabScopeKey;
     const closing = orderedTabs.filter(tab => keys.includes(tab.key));
     const closedKeys = new Set<string>();
     for (const tab of closing) {
-      if (tab.nativeId && tab.panel.id === "terminal") {
-        if (!await terminalPanelRef.current!.close(tab.nativeId)) continue;
+      if (tab.nativeId) {
+        const panel = tab.panel.id === "terminal" ? terminalPanelRef : browserPanelRef;
+        const closed = await panel.current!.close(tab.nativeId);
+        if (tabScopeKeyRef.current !== scope) return;
+        if (!closed) continue;
       }
-      else if (tab.nativeId) browserTabHosts[tab.nativeId].querySelector<HTMLButtonElement>('button:not([role="tab"])')!.click();
       else {
         if (tab.panel.id.startsWith("file:")) useAppStore.getState().closeWorkspaceFileTab(tab.panel.id.slice(5));
         if (tab.panel.id.startsWith("mcp-app:")) closeMcpAppPanel(tab.panel.id.slice(8));
@@ -416,8 +421,11 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     const closedPanels = new Set(confirmed.filter(tab => !tab.nativeId).map(tab => tab.panel.id));
     setOpenTabIds(current => current.filter(id => !closedPanels.has(id)));
     const remaining = orderedTabs.filter(tab => !closedKeys.has(tab.key));
-    if (confirmed.some(tab => tab.panel.id === activeTab && (!tab.nativeId || nativeTabActive(tab)))) {
-      if (remaining.length) { setActiveTab(remaining[0].panel.id); scheduleTabActivation(remaining[0].key); }
+    const selectedPanel = initialTab === undefined ? useAppStore.getState().rightStackTab : activeTab;
+    if (closedPanels.has(selectedPanel)) {
+      const selectedIndex = orderedTabs.findIndex(tab => tab.panel.id === selectedPanel);
+      const adjacent = orderedTabs.slice(selectedIndex + 1).find(tab => !closedKeys.has(tab.key)) ?? remaining.at(-1);
+      if (adjacent) { setActiveTab(adjacent.panel.id); scheduleTabActivation(adjacent.key); }
       else { setActiveTab("tasks"); if (useAppStore.getState().rightPanelOpen) toggleRightPanel(); }
     }
   };
@@ -478,7 +486,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
         const tab = orderedTabs[index];
         if (event.type === "close-tab") {
           if (tab.nativeId && tab.panel.id === "terminal") void terminalPanelRef.current!.close(tab.nativeId);
-          else if (tab.nativeId) browserTabHosts[tab.nativeId].querySelector<HTMLButtonElement>('button:not([role="tab"])')!.click();
+          else if (tab.nativeId) void browserPanelRef.current!.close(tab.nativeId);
           else closeOpenTab(tab.panel.id);
         } else {
           const next = (index + (event.type === "next-tab" ? 1 : -1) + orderedTabs.length) % orderedTabs.length;
@@ -577,7 +585,10 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       const overflowed = contentWidth > 0
         ? count * 90 > availableWidth + chooserWidth
         : track.scrollWidth > width;
-      setTabsOverflow(overflowed);
+      if (overflowed !== measuredTabsOverflow.current) {
+        measuredTabsOverflow.current = overflowed;
+        setTabsOverflow(overflowed);
+      }
       if (overflowed && prevWidth !== null && width !== prevWidth && (width < prevWidth || prevWidth === 0)) {
         revealActive();
       }
@@ -922,7 +933,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
             <ChunkErrorBoundary>
               <Suspense fallback={<PanelSkeleton kind="browser" />}>
                 <SafeBoundary fallback={<PanelErrorFallback panelName={tr("浏览器")} />}>
-                  <LazyBrowserPanel tabHosts={browserTabHosts} tabInteractions={id => tabInteractions(`browser:${id}`)} onTabsChanged={setBrowserTabs} onTabClosed={(id, active) => nativeTabClosed("browser", id, active)} onLastTabClosed={() => closeOpenTab("browser")} />
+                  <LazyBrowserPanel ref={browserPanelRef} tabHosts={browserTabHosts} tabInteractions={id => tabInteractions(`browser:${id}`)} onTabsChanged={setBrowserTabs} onTabClosed={(id, active) => nativeTabClosed("browser", id, active)} onLastTabClosed={() => closeOpenTab("browser")} />
                 </SafeBoundary>
               </Suspense>
             </ChunkErrorBoundary>

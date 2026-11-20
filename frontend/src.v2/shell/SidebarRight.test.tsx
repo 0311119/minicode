@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forwardRef, Profiler, useEffect, useImperativeHandle, useState } from "react";
 import type { TerminalPanelHandle, TerminalPanelProps } from "../panels/TerminalPanel";
+import type { BrowserPanelHandle, BrowserPanelProps } from "../panels/BrowserPanel";
 import { createPortal } from "react-dom";
 
 const {
@@ -47,6 +48,7 @@ let browserFixtureMounts = 0;
 let terminalFixtureCount = 0;
 const terminalCreateMock = vi.fn();
 const terminalCloseMock = vi.fn(async (_id: string) => true);
+const browserCloseMock = vi.fn(async (_id: string) => true);
 
 vi.mock("../desktop/runtime", async load => ({
   ...await load<typeof import("../desktop/runtime")>(),
@@ -68,27 +70,33 @@ vi.mock("../protocol/api", () => ({
 }));
 
 vi.mock("../panels/BrowserPanel", () => ({
-  BrowserPanel: ({ onLastTabClosed, tabHosts = {}, onTabsChanged, tabInteractions }: {
-    onLastTabClosed?: () => void; tabHosts?: Record<string, HTMLElement>;
-    onTabsChanged?: (tabs: {id: string; title: string; active: boolean}[]) => void;
-    tabInteractions?: (id: string) => import("react").HTMLAttributes<HTMLDivElement>;
-  }) => {
+  BrowserPanel: forwardRef<BrowserPanelHandle, BrowserPanelProps>(function BrowserFixture({ onLastTabClosed, onTabClosed, tabHosts = {}, onTabsChanged, tabInteractions }, ref) {
     const [active, setActive] = useState("fixture-browser-1");
+    const [ids, setIds] = useState(() => Array.from({ length: browserFixtureCount }, (_, index) => `fixture-browser-${index + 1}`));
     const panel = useAppStore(state => state.rightStackTab);
     useEffect(() => { browserFixtureMounts++; return () => { browserFixtureMounts--; }; }, []);
-    useEffect(() => { onTabsChanged?.(Array.from({length:browserFixtureCount}, (_, index) => ({
-      id:`fixture-browser-${index + 1}`, title:index === 0 ? "浏览器" : `浏览器 ${index + 1}`, active:active === `fixture-browser-${index + 1}`,
-    }))); }, [active, onTabsChanged]);
+    useEffect(() => { onTabsChanged?.(ids.map(id => ({
+      id, title:id === "fixture-browser-1" ? "浏览器" : `浏览器 ${id.split("-").at(-1)}`, active:active === id,
+    }))); }, [active, ids, onTabsChanged]);
+    useImperativeHandle(ref, () => ({ close: async id => {
+      if (!await browserCloseMock(id)) return false;
+      const wasActive = active === id, index = ids.indexOf(id), remaining = ids.filter(value => value !== id);
+      setIds(remaining);
+      if (wasActive) setActive(remaining[Math.min(index, remaining.length - 1)] ?? "");
+      onTabClosed?.(id, wasActive);
+      if (!remaining.length) onLastTabClosed?.();
+      return true;
+    } }));
     return <><div>Browser Control panel<button onClick={onLastTabClosed}>Close last browser tab fixture</button>
       <button onClick={() => { useAppStore.getState().setRightStackTab("files"); onLastTabClosed?.(); }}>Replace new tab with files fixture</button></div>
-      {Array.from({length:browserFixtureCount}, (_, index) => {
-        const id = `fixture-browser-${index + 1}`, label = index === 0 ? "浏览器" : `浏览器 ${index + 1}`;
+      {ids.map(id => {
+        const label = id === "fixture-browser-1" ? "浏览器" : `浏览器 ${id.split("-").at(-1)}`;
         return tabHosts[id] ? createPortal(<div {...tabInteractions?.(id)} data-sidebar-tab-frame="browser">
           <button role="tab" data-sidebar-tab="browser" aria-label={`打开${label}`} aria-selected={active === id && panel === "browser"}
             onClick={() => { setActive(id); useAppStore.getState().setRightStackTab("browser"); }}>{label}</button>
         </div>,tabHosts[id],id) : null;
       })}</>;
-  },
+  }),
 }));
 
 vi.mock("../panels/PreviewPanel", () => ({
@@ -166,6 +174,7 @@ const resetSidebarState = () => {
   terminalFixtureCount = 0;
   terminalCreateMock.mockClear();
   terminalCloseMock.mockReset().mockResolvedValue(true);
+  browserCloseMock.mockReset().mockResolvedValue(true);
   useMcpAppSurfaces.setState({ entries: [] });
   Object.defineProperty(window, "innerWidth", { configurable: true, value: 1600, writable: true });
   vi.stubGlobal("ResizeObserver", class {
@@ -405,6 +414,90 @@ describe("SidebarRight activity", () => {
     expect(screen.getByRole("tab", { name: "终端 1", exact: true })).toBeTruthy();
     expect(files.getAttribute("aria-selected")).toBe("true");
     expect(useAppStore.getState()).toMatchObject({ rightStackTab: "files", rightPanelOpen: true, draft: "Keep close others draft" });
+  });
+
+  it("keeps a pending or rejected browser close selected and selects the adjacent tab after success", async () => {
+    browserFixtureCount = 3;
+    let finish!: (closed: boolean) => void;
+    browserCloseMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    useAppStore.setState({ rightStackTab: "browser", appMode: "cowork", draft: "Keep browser close draft" });
+    render(<SidebarRight />);
+    const second = await screen.findByRole("tab", { name: "打开浏览器 2", exact: true });
+    const third = await screen.findByRole("tab", { name: "打开浏览器 3", exact: true });
+    act(() => useAppStore.getState().setRightStackTab("files"));
+    const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
+    fireEvent.click(second);
+    const closeSecond = () => {
+      fireEvent.contextMenu(second, { clientX: 100, clientY: 80 });
+      fireEvent.click(screen.getByRole("menuitem", { name: "关闭", exact: true }));
+    };
+    closeSecond();
+    await waitFor(() => expect(browserCloseMock).toHaveBeenCalledExactlyOnceWith("fixture-browser-2"));
+    expect(second.getAttribute("aria-selected")).toBe("true");
+    await act(async () => finish(false));
+    expect(second.getAttribute("aria-selected")).toBe("true");
+    expect(useAppStore.getState()).toMatchObject({ rightStackTab: "browser", rightPanelOpen: true, draft: "Keep browser close draft" });
+    closeSecond();
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "打开浏览器 2", exact: true })).toBeNull());
+    await waitFor(() => expect(third.getAttribute("aria-selected")).toBe("true"));
+    await waitFor(() => expect(document.activeElement).toBe(third));
+    fireEvent(window, new Event("close-tab"));
+    await waitFor(() => expect(files.getAttribute("aria-selected")).toBe("true"));
+    expect(browserCloseMock).toHaveBeenLastCalledWith("fixture-browser-3");
+    expect(useAppStore.getState().draft).toBe("Keep browser close draft");
+  });
+
+  it("closes only confirmed browser tabs when closing other tabs", async () => {
+    browserFixtureCount = 2;
+    browserCloseMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    useAppStore.setState({ rightStackTab: "browser", appMode: "cowork", draft: "Keep close others draft" });
+    render(<SidebarRight />);
+    await screen.findByRole("tab", { name: "打开浏览器 2", exact: true });
+    act(() => useAppStore.getState().setRightStackTab("files"));
+    const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
+    fireEvent.contextMenu(files, { clientX: 100, clientY: 80 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "关闭其他标签页" }));
+    await waitFor(() => expect(browserCloseMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "打开浏览器 2", exact: true })).toBeNull());
+    expect(screen.getByRole("tab", { name: "打开浏览器", exact: true })).toBeTruthy();
+    expect(files.getAttribute("aria-selected")).toBe("true");
+    expect(useAppStore.getState()).toMatchObject({ rightStackTab: "files", rightPanelOpen: true, draft: "Keep close others draft" });
+  });
+
+  it("keeps the chosen panel when a native close first selects another panel in the same close batch", async () => {
+    useAppStore.setState({ rightStackTab: "files", appMode: "cowork", draft: "Keep mixed close draft" });
+    render(<SidebarRight />);
+    const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
+    act(() => useAppStore.getState().setRightStackTab("browser"));
+    const browser = await screen.findByRole("tab", { name: "打开浏览器", exact: true });
+    act(() => useAppStore.getState().setRightStackTab("preview"));
+    await screen.findByRole("tab", { name: "打开预览", exact: true });
+    fireEvent.click(browser);
+    fireEvent.contextMenu(files, { clientX: 100, clientY: 80 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "关闭其他标签页" }));
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
+    await waitFor(() => expect(files.getAttribute("aria-selected")).toBe("true"));
+    await waitFor(() => expect(document.activeElement).toBe(files));
+    expect(useAppStore.getState()).toMatchObject({ rightStackTab: "files", rightPanelOpen: true, draft: "Keep mixed close draft" });
+  });
+
+  it("stops a pending close-other-tabs batch when its conversation changes", async () => {
+    browserFixtureCount = 2;
+    let finish!: (closed: boolean) => void;
+    browserCloseMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    useAppStore.setState({ conversationId: "close-owner-a", rightStackTab: "browser", appMode: "cowork" });
+    render(<SidebarRight />);
+    await screen.findByRole("tab", { name: "打开浏览器 2", exact: true });
+    act(() => useAppStore.getState().setRightStackTab("files"));
+    fireEvent.contextMenu(await screen.findByRole("tab", { name: "打开文件", exact: true }), { clientX: 100, clientY: 80 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "关闭其他标签页" }));
+    await waitFor(() => expect(browserCloseMock).toHaveBeenCalledOnce());
+    act(() => useAppStore.setState({ conversationId: "close-owner-b", rightStackTab: "files", draft: "Keep new owner draft" }));
+    const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
+    await act(async () => finish(false));
+    expect(browserCloseMock).toHaveBeenCalledExactlyOnceWith("fixture-browser-1");
+    expect(files.getAttribute("aria-selected")).toBe("true");
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "close-owner-b", rightStackTab: "files", rightPanelOpen: true, draft: "Keep new owner draft" });
   });
 
   it("uses the actual mixed tab order for native next, previous and close actions", async () => {
