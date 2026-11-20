@@ -5,9 +5,11 @@ import { VoiceSettings } from "./VoiceSettings";
 import { useAppStore } from "../stores";
 import { defaultWorkbenchPreferences } from "../lib/workbench-preferences";
 import type { DictationHotkeyState } from "../desktop/runtime";
-const supported = { provider: "custom", label: "自定义服务", endpoint: "https://speech.example/v1", compatible: true, configured: true, can_attempt: true, reason: "配置未验证", last_check: null };
+import type { VoiceServiceStatus } from "../protocol/voice";
+const supported: VoiceServiceStatus = { provider: "custom", label: "自定义服务", endpoint: "https://speech.example/v1", compatible: true, configured: true, can_attempt: true, reason: "配置未验证", last_check: null };
 const recording = { id: "original-audio-id", created_at: 1792430000, mime_type: "audio/webm", language: "zh", duration_ms: 1250, status: "failed", conversation_id: "original-owner", workspace_root: "C:/original", text: "saved transcript", error: "actual earlier provider error" };
 let recordings = [recording];
+let service: VoiceServiceStatus = supported;
 function nativeBridge() {
   let state: DictationHotkeyState = { available: true, holdHotkey: "Ctrl+Shift+Space", toggleHotkey: "", error: "" };
   return { getLocalRuntime: vi.fn(async () => ({ apiBaseUrl: "http://127.0.0.1:8000", runtimeToken: "local", revision: 1 })), get: vi.fn(async () => state), onState: vi.fn(() => () => {}), suspend: vi.fn(async () => {}),
@@ -21,12 +23,13 @@ let stopMicrophone: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   bridge = undefined;
   recordings = [recording];
+  service = supported;
   stopMicrophone = vi.fn();
   mediaDevices = Object.assign(new EventTarget(), { enumerateDevices: vi.fn(async () => []),
     getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: stopMicrophone }] })) });
   Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: mediaDevices });
   useAppStore.setState({ workbenchPreferences: { ...defaultWorkbenchPreferences, speechEnabled: true, speechModel: "asr-current", dictationDictionary: ["MiniCode", "术语,保留"] }, currentProvider: "custom", currentProviderBaseUrl: "", draft: "keep current draft" });
-  vi.stubGlobal("fetch", vi.fn(async url => new Response(JSON.stringify(String(url).includes("/status") ? supported : String(url).includes("/transcribe") ? { text: "retried original recording" } : { recordings }))));
+  vi.stubGlobal("fetch", vi.fn(async url => new Response(JSON.stringify(String(url).includes("/status") ? service : String(url).includes("/transcribe") ? { text: "retried original recording" } : { recordings }))));
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
@@ -40,13 +43,16 @@ it("uses Source voice controls without custom service diagnostics or unavailable
   expect(vi.mocked(fetch).mock.calls.every(([url]) => !String(url).includes("/check"))).toBe(true);
 });
 
-it("retries the selected stored ID with current provider and dictionary without writing or sending any draft", async () => {
+it("retries the selected stored ID after a failed observation using current provider and dictionary without writing any draft", async () => {
   recordings = [{ ...recording, text: "" }];
+  service = { ...supported, last_check: { ok: false, at: 1792430100, error: "previous transcription failed" } };
   render(<VoiceSettings />);
   fireEvent.click(await screen.findByRole("button", { name: "重新转录" }));
   await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("original-audio-id/transcribe"))).toBe(true));
   const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes("/transcribe"))!;
   expect(JSON.parse(String(request[1]!.body))).toEqual({ provider: "custom", expected_endpoint: supported.endpoint, model: "asr-current", dictionary: ["MiniCode", "术语,保留"] });
+  expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/status"))).toHaveLength(2);
+  expect(mediaDevices.getUserMedia).not.toHaveBeenCalled();
   expect(useAppStore.getState().draft).toBe("keep current draft");
 });
 
@@ -225,20 +231,42 @@ it("keeps the successful native binding when registration fails and releases cap
   await waitFor(() => expect(bridge!.suspend).toHaveBeenCalledWith(false));
 });
 
-it("invalidates an observed service state after provider persistence even when provider and endpoint strings did not change", async () => {
+it("updates retry availability after provider persistence without changing provider or endpoint strings", async () => {
+  recordings = [{ ...recording, text: "" }];
   render(<VoiceSettings />);
-  await waitFor(() => expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/status"))).toHaveLength(1));
+  expect(await screen.findByRole("button", { name: "重新转录" })).toBeTruthy();
+  service = { ...supported, configured: false, can_attempt: false, reason: "Saved authentication was removed" };
+  let finishStatus!: (response: Response) => void;
+  vi.mocked(fetch).mockReturnValueOnce(new Promise(resolve => { finishStatus = resolve; }));
   act(() => window.dispatchEvent(new Event("dictation:service-changed")));
   await waitFor(() => expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/status"))).toHaveLength(2));
+  expect(screen.queryByRole("button", { name: "重新转录" })).toBeNull();
+  await act(async () => { finishStatus(new Response(JSON.stringify(service))); });
+  expect(screen.queryByRole("button", { name: "重新转录" })).toBeNull();
+  expect(screen.getByText("在提供商设置中填写音频转录模型以使用听写。")).toBeTruthy();
+  expect(screen.getByText("actual earlier provider error")).toBeTruthy();
+  expect(useAppStore.getState().draft).toBe("keep current draft");
 });
 
-
-it("reads the same local recording list again when the active voice page regains focus", async () => {
+it("refreshes service capability and the local recording list on focus only while the voice page is active", async () => {
+  recordings = [{ ...recording, text: "" }];
+  service = { ...supported, configured: false, can_attempt: false };
   const { rerender } = render(<VoiceSettings />);
-  await waitFor(() => expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/recordings"))).toHaveLength(1));
+  await screen.findByText("录音已保存");
+  expect(screen.queryByRole("button", { name: "重新转录" })).toBeNull();
+  service = supported;
+  recordings = [{ ...recording, text: "" }, { ...recording, id: "recorded-elsewhere", text: "Newly saved transcript" }];
   act(() => window.dispatchEvent(new Event("focus")));
-  await waitFor(() => expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/recordings"))).toHaveLength(2));
-  rerender(<VoiceSettings active={false} />);
-  act(() => window.dispatchEvent(new Event("focus")));
+  expect(await screen.findByRole("button", { name: "重新转录" })).toBeTruthy();
+  expect(await screen.findByText("Newly saved transcript")).toBeTruthy();
+  expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/status"))).toHaveLength(2);
   expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/recordings"))).toHaveLength(2);
+  rerender(<VoiceSettings active={false} />);
+  act(() => {
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("dictation:service-changed"));
+  });
+  expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/status"))).toHaveLength(2);
+  expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/recordings"))).toHaveLength(2);
+  expect(useAppStore.getState().draft).toBe("keep current draft");
 });

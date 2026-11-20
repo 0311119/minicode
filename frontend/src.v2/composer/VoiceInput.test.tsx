@@ -8,6 +8,7 @@ import { defaultWorkbenchPreferences, migrateWorkbenchPreferences } from "../lib
 import { useNativeDictation } from "../hooks/useNativeDictation";
 import type { NativeDictationEvent } from "../desktop/runtime";
 import { composerWindowOwnerId } from "../stores/composer-drafts";
+import { pushToast } from "../overlays/ToastContainer";
 let nativeEvent: ((event: NativeDictationEvent) => void) | undefined;
 var nativeBridge: { get: ReturnType<typeof vi.fn>; complete: ReturnType<typeof vi.fn>; insert: ReturnType<typeof vi.fn>; onEvent: (listener: (event: NativeDictationEvent) => void) => () => void } | undefined;
 vi.mock("../desktop/runtime", async original => ({ ...await original<typeof import("../desktop/runtime")>(), desktop: () => nativeBridge ? {
@@ -24,6 +25,15 @@ const available = { provider: "custom", label: "Test speech", endpoint: "https:/
 const stored = { id: "actual-recording-id", created_at: 1, mime_type: "audio/webm", language: "zh", duration_ms: 1000, status: "saved", conversation_id: "conv_voice_test", workspace_root: "C:/voice", text: "", error: "" };
 const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200 });
 const nativeFetch = async (url: RequestInfo | URL) => json(String(url).includes("/status") ? available : String(url).includes("/transcribe") ? { text: "语音草稿" } : stored);
+const statusCalls = () => vi.mocked(fetch).mock.calls.filter(([url]) => new URL(String(url)).pathname === "/api/voice/status");
+const recordingCalls = () => vi.mocked(fetch).mock.calls.filter(([url]) => new URL(String(url)).pathname === "/api/voice/recordings");
+const transcriptionCalls = () => vi.mocked(fetch).mock.calls.filter(([url]) => new URL(String(url)).pathname.endsWith("/transcribe"));
+async function readyDictationButton() {
+  const button = screen.getByRole<HTMLButtonElement>("button", { name: "开始听写" });
+  await waitFor(() => expect(button.disabled).toBe(false));
+  return button;
+}
+async function startFromButton() { fireEvent.click(await readyDictationButton()); }
 
 beforeEach(() => {
   vi.clearAllMocks(); recorders.length = 0; nativeBridge = undefined; nativeEvent = undefined;
@@ -42,7 +52,7 @@ beforeEach(() => {
   vi.stubGlobal("MediaRecorder", Recorder); vi.stubGlobal("AudioContext", Meter);
   Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
   vi.stubGlobal("fetch", vi.fn(nativeFetch));
-  useAppStore.setState({ conversationId: "conv_voice_test", workingDirectory: "C:/voice", draft: "原有内容", settingsOpen: false, sideChats: {}, activeSideChatId: null,
+  useAppStore.setState({ conversationId: "conv_voice_test", workingDirectory: "C:/voice", draft: "原有内容", settingsOpen: false, sideChats: {}, activeSideChatId: null, isStreaming: false,
     workbenchPreferences: { ...defaultWorkbenchPreferences, speechEnabled: true, speechModel: "asr-test", dictationDictionary: ["MiniCode", "词组,保留原样"] } });
 });
 
@@ -50,75 +60,207 @@ afterEach(async () => { await act(() => dictationController.settle()); cleanup()
 
 it("saves the actual audio before transcribing its ID and appending only the initiating owner's draft", async () => {
   render(<VoiceInput />);
-  fireEvent.click(screen.getByRole("button", { name: "开始听写" }));
+  await startFromButton();
   fireEvent.click(await screen.findByRole("button", { name: "结束听写并转为草稿" }));
   await waitFor(() => expect(useAppStore.getState().draft).toBe("原有内容\n语音草稿"));
-  expect(stopTrack).toHaveBeenCalled(); expect(fetch).toHaveBeenCalledTimes(3);
+  expect(stopTrack).toHaveBeenCalled(); expect(fetch).toHaveBeenCalledTimes(4);
   const calls = vi.mocked(fetch).mock.calls;
-  expect(String(calls[0][0])).toContain("/api/voice/status");
-  expect(String(calls[1][0])).toContain("/api/voice/recordings");
-  const form = calls[1][1]!.body as FormData;
+  expect(calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+    "/api/voice/status", "/api/voice/status", "/api/voice/recordings", "/api/voice/recordings/actual-recording-id/transcribe",
+  ]);
+  const form = recordingCalls()[0][1]!.body as FormData;
   expect(form.get("conversation_id")).toBe("conv_voice_test"); expect(form.get("workspace_root")).toBe("C:/voice");
   expect((form.get("audio") as Blob).size).toBe("original-audio".length);
-  expect(String(calls[2][0])).toContain("actual-recording-id/transcribe");
-  expect(JSON.parse(String(calls[2][1]!.body))).toMatchObject({ provider: "custom", expected_endpoint: available.endpoint, dictionary: ["MiniCode", "词组,保留原样"] });
+  expect(String(transcriptionCalls()[0][0])).toContain("actual-recording-id/transcribe");
+  expect(JSON.parse(String(transcriptionCalls()[0][1]!.body))).toMatchObject({ provider: "custom", expected_endpoint: available.endpoint, dictionary: ["MiniCode", "词组,保留原样"] });
 });
 
-it("opens the existing provider editor for service configuration without starting capture", async () => {
-  useAppStore.setState({ workbenchPreferences: { ...defaultWorkbenchPreferences } });
-  render(<VoiceInput />); fireEvent.click(screen.getByRole("button", { name: "配置听写" }));
-  await waitFor(() => expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, settingsTab: "provider" }));
+it.each([
+  { speechEnabled: false, speechModel: "asr-test" },
+  { speechEnabled: true, speechModel: "" },
+  { speechEnabled: true, speechModel: "   " },
+])("hides idle dictation without an enabled nonempty transcription model: %j", preferences => {
+  useAppStore.setState({ workbenchPreferences: { ...defaultWorkbenchPreferences, ...preferences } });
+  render(<VoiceInput />);
+  expect(screen.queryByRole("button")).toBeNull();
   expect(getUserMedia).not.toHaveBeenCalled(); expect(fetch).not.toHaveBeenCalled();
+  expect(useAppStore.getState().settingsOpen).toBe(false);
 });
 
-it("does not capture audio for an incompatible service", async () => {
-  vi.mocked(fetch).mockResolvedValueOnce(json({ ...available, compatible: false, can_attempt: false, reason: "Messages 服务不支持听写" }));
-  render(<VoiceInput />); fireEvent.click(screen.getByRole("button", { name: "开始听写" }));
-  await waitFor(() => expect(useAppStore.getState().settingsTab).toBe("provider"));
+it("keeps the entry disabled until the actual capability response arrives", async () => {
+  let respond!: (value: Response) => void;
+  vi.mocked(fetch).mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
+  render(<VoiceInput />);
+  const button = screen.getByRole<HTMLButtonElement>("button", { name: "开始听写" });
+  expect(button.disabled).toBe(true);
+  fireEvent.click(button);
+  expect(fetch).toHaveBeenCalledTimes(1); expect(getUserMedia).not.toHaveBeenCalled();
+  await act(async () => { respond(json(available)); });
+  expect((await readyDictationButton()).disabled).toBe(false);
+  expect(getUserMedia).not.toHaveBeenCalled();
+});
+
+it.each([
+  { compatible: false, configured: true, reason: "Messages 服务不支持听写" },
+  { compatible: true, configured: false, reason: "服务认证未配置" },
+])("hides an idle entry when the real service cannot attempt dictation: %j", async service => {
+  vi.mocked(fetch).mockResolvedValueOnce(json({ ...available, ...service, can_attempt: false }));
+  render(<VoiceInput />);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "开始听写" })).toBeNull());
   expect(getUserMedia).not.toHaveBeenCalled(); expect(fetch).toHaveBeenCalledTimes(1);
+  expect(useAppStore.getState().settingsOpen).toBe(false);
+});
+
+it("keeps a configured service usable after a failed remote check and while a chat runs", async () => {
+  useAppStore.setState({ isStreaming: true });
+  vi.mocked(fetch).mockImplementation(async url => String(url).includes("/status")
+    ? json({ ...available, last_check: { ok: false, at: 1, error: "previous remote outage" } }) : nativeFetch(url));
+  render(<VoiceInput />); await startFromButton();
+  await screen.findByRole("button", { name: "结束听写并转为草稿" });
+  expect(getUserMedia).toHaveBeenCalledOnce(); expect(statusCalls()).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "放弃录音" }));
+  await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("idle"));
+  expect(transcriptionCalls()).toHaveLength(0);
+  expect(useAppStore.getState().draft).toBe("原有内容");
+});
+
+it("rechecks current capability on click before capturing audio", async () => {
+  vi.mocked(fetch).mockResolvedValueOnce(json(available)).mockResolvedValueOnce(json({
+    ...available, configured: false, can_attempt: false, reason: "认证已移除",
+  }));
+  render(<VoiceInput />); await startFromButton();
+  await waitFor(() => expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, settingsTab: "provider" }));
+  await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("idle"));
+  expect(pushToast).toHaveBeenCalledWith("认证已移除", "error");
+  expect(statusCalls()).toHaveLength(2); expect(recordingCalls()).toHaveLength(0);
+  expect(getUserMedia).not.toHaveBeenCalled();
+});
+
+it.each([{ speechProvider: "custom" }, { speechModel: "new-asr-model" }])(
+  "ignores a late capability response after changing the selected routing: %j", async change => {
+  const pending: Array<{ url: URL; signal: AbortSignal; resolve: (value: Response) => void }> = [];
+  vi.mocked(fetch).mockImplementation((url, init) => new Promise(resolve => {
+    pending.push({ url: new URL(String(url)), signal: init!.signal!, resolve });
+  }));
+  render(<VoiceInput />);
+  await waitFor(() => expect(pending).toHaveLength(1));
+  act(() => useAppStore.getState().setWorkbenchPreferences(change));
+  await waitFor(() => expect(pending).toHaveLength(2));
+  expect(pending[0].signal.aborted).toBe(true);
+  expect(pending[1].url.searchParams.get("provider")).toBe(change.speechProvider ?? "");
+  expect(pending[1].url.searchParams.get("model")).toBe(change.speechModel ?? "asr-test");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "开始听写" }).disabled).toBe(true);
+  await act(async () => { pending[1].resolve(json({ ...available, configured: false, can_attempt: false })); });
+  await waitFor(() => expect(screen.queryByRole("button", { name: "开始听写" })).toBeNull());
+  await act(async () => { pending[0].resolve(json(available)); });
+  expect(screen.queryByRole("button", { name: "开始听写" })).toBeNull();
+  expect(getUserMedia).not.toHaveBeenCalled();
+});
+
+it.each(["dictation:service-changed", "focus"])("refreshes idle capability on %s without starting capture", async eventName => {
+  let canAttempt = true;
+  vi.mocked(fetch).mockImplementation(async url => String(url).includes("/status")
+    ? json({ ...available, configured: canAttempt, can_attempt: canAttempt }) : nativeFetch(url));
+  render(<VoiceInput />); await readyDictationButton();
+  canAttempt = false;
+  act(() => window.dispatchEvent(new Event(eventName)));
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "开始听写" }).disabled).toBe(true);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "开始听写" })).toBeNull());
+  canAttempt = true;
+  act(() => window.dispatchEvent(new Event(eventName)));
+  await readyDictationButton();
+  expect(statusCalls()).toHaveLength(3); expect(getUserMedia).not.toHaveBeenCalled();
+});
+
+it("retains recording controls when a focus refresh reports unavailable capability", async () => {
+  let canAttempt = true;
+  vi.mocked(fetch).mockImplementation(async url => String(url).includes("/status")
+    ? json({ ...available, configured: canAttempt, can_attempt: canAttempt }) : nativeFetch(url));
+  render(<VoiceInput />); await startFromButton();
+  await screen.findByRole("button", { name: "结束听写并转为草稿" });
+  canAttempt = false;
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(statusCalls()).toHaveLength(3);
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "结束听写并转为草稿" }).disabled).toBe(false);
+  expect(screen.getByRole("meter", { name: "麦克风音量" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "放弃录音" }));
+  await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("idle"));
+  await waitFor(() => expect(screen.queryByRole("button")).toBeNull());
+  expect((recordingCalls()[0][1]!.body as FormData).get("status")).toBe("cancelled");
+  expect(transcriptionCalls()).toHaveLength(0); expect(stopTrack).toHaveBeenCalled();
+});
+
+it("retains a failed-save retry and its original audio when capability becomes unavailable", async () => {
+  let canAttempt = true, failSave = true;
+  vi.mocked(fetch).mockImplementation(async url => {
+    if (String(url).includes("/status")) return json({ ...available, configured: canAttempt, can_attempt: canAttempt });
+    if (String(url).endsWith("/recordings") && failSave) { failSave = false; throw new Error("local save unavailable"); }
+    return nativeFetch(url);
+  });
+  render(<VoiceInput />); await startFromButton();
+  fireEvent.click(await screen.findByRole("button", { name: "放弃录音" }));
+  await screen.findByRole("button", { name: "重试保存录音" });
+  canAttempt = false;
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(statusCalls()).toHaveLength(3);
+  const retry = screen.getByRole<HTMLButtonElement>("button", { name: "重试保存录音" });
+  expect(retry.disabled).toBe(false); fireEvent.click(retry);
+  await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("idle"));
+  await waitFor(() => expect(screen.queryByRole("button")).toBeNull());
+  expect(recorders).toHaveLength(1); expect(recordingCalls()).toHaveLength(2);
+  const [first, second] = recordingCalls().map(([, init]) => init!.body as FormData);
+  expect((first.get("audio") as Blob).size).toBe("original-audio".length);
+  expect((second.get("audio") as Blob).size).toBe("original-audio".length);
+  expect(second.get("duration_ms")).toBe(first.get("duration_ms"));
+  expect(second.get("status")).toBe("cancelled");
+  expect(transcriptionCalls()).toHaveLength(0); expect(useAppStore.getState().draft).toBe("原有内容");
 });
 
 it.each([
   { conversationId: "conv_other_voice", draft: "另一个聊天的草稿" },
   { workingDirectory: "C:/other-workspace", draft: "隐藏工作区的草稿" },
 ])("retains interrupted audio on owner navigation without sending it to a provider: %j", async patch => {
-  render(<VoiceInput />); fireEvent.click(screen.getByRole("button", { name: "开始听写" }));
+  render(<VoiceInput />); await startFromButton();
   await screen.findByRole("button", { name: "结束听写并转为草稿" });
   act(() => useAppStore.setState(patch));
   await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("idle"));
-  const form = vi.mocked(fetch).mock.calls[1][1]!.body as FormData;
+  const form = recordingCalls()[0][1]!.body as FormData;
   expect(form.get("status")).toBe("interrupted"); expect(form.get("conversation_id")).toBe("conv_voice_test");
-  expect(fetch).toHaveBeenCalledTimes(2); expect(useAppStore.getState().draft).toBe(patch.draft);
+  expect(statusCalls()).toHaveLength(2); expect(recordingCalls()).toHaveLength(1); expect(transcriptionCalls()).toHaveLength(0);
+  expect(useAppStore.getState().draft).toBe(patch.draft);
 });
 
 it.each([{ speechProvider: "custom" }, { speechModel: "another-asr" }, { microphoneId: "another-microphone" }, { speechEnabled: false }])(
   "releases capture and retains real audio when routing preferences change: %j", async change => {
-  render(<VoiceInput />); fireEvent.click(screen.getByRole("button", { name: "开始听写" }));
+  render(<VoiceInput />); await startFromButton();
   await screen.findByRole("button", { name: "结束听写并转为草稿" });
   act(() => useAppStore.getState().setWorkbenchPreferences(change));
   await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("idle"));
-  expect(stopTrack).toHaveBeenCalled(); expect(screen.queryByRole("meter")).toBeNull(); expect(fetch).toHaveBeenCalledTimes(2);
-  expect((vi.mocked(fetch).mock.calls[1][1]!.body as FormData).get("status")).toBe("interrupted");
+  expect(stopTrack).toHaveBeenCalled(); expect(screen.queryByRole("meter")).toBeNull();
+  expect(statusCalls()).toHaveLength("speechProvider" in change || "speechModel" in change ? 3 : 2);
+  expect(recordingCalls()).toHaveLength(1); expect(transcriptionCalls()).toHaveLength(0);
+  expect((recordingCalls()[0][1]!.body as FormData).get("status")).toBe("interrupted");
 });
 
 it("retains cancelled recordings without transcription or draft insertion", async () => {
-  render(<VoiceInput />); fireEvent.click(screen.getByRole("button", { name: "开始听写" }));
+  render(<VoiceInput />); await startFromButton();
   fireEvent.click(await screen.findByRole("button", { name: "放弃录音" }));
   await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("idle"));
-  expect((vi.mocked(fetch).mock.calls[1][1]!.body as FormData).get("status")).toBe("cancelled");
-  expect(fetch).toHaveBeenCalledTimes(2); expect(useAppStore.getState().draft).toBe("原有内容");
+  expect((recordingCalls()[0][1]!.body as FormData).get("status")).toBe("cancelled");
+  expect(statusCalls()).toHaveLength(2); expect(recordingCalls()).toHaveLength(1); expect(transcriptionCalls()).toHaveLength(0);
+  expect(useAppStore.getState().draft).toBe("原有内容");
 });
 
 it("does not inject a late transcript into a newly selected conversation", async () => {
   let complete!: (value: Response) => void;
   vi.mocked(fetch).mockImplementation(async url => String(url).includes("/transcribe") ? new Promise(resolve => { complete = resolve; }) : nativeFetch(url));
-  render(<VoiceInput />); fireEvent.click(screen.getByRole("button", { name: "开始听写" }));
+  render(<VoiceInput />); await startFromButton();
   fireEvent.click(await screen.findByRole("button", { name: "结束听写并转为草稿" }));
   await waitFor(() => expect(complete).toBeTypeOf("function"));
   act(() => useAppStore.setState({ conversationId: "new-chat", draft: "keep new draft" }));
   await act(async () => { complete(json({ text: "late transcript" })); });
   expect(useAppStore.getState().draft).toBe("keep new draft");
-  expect(vi.mocked(fetch).mock.calls[2][1]!.signal!.aborted).toBe(true);
+  expect(transcriptionCalls()[0][1]!.signal!.aborted).toBe(true);
 });
 
 it("keeps the same captured audio available for a failed-save retry", async () => {
@@ -127,7 +269,7 @@ it("keeps the same captured audio available for a failed-save retry", async () =
     if (String(url).endsWith("/recordings") && failSave) { failSave = false; throw new Error("fixture local persistence unavailable"); }
     return nativeFetch(url);
   });
-  render(<VoiceInput />); fireEvent.click(screen.getByRole("button", { name: "开始听写" }));
+  render(<VoiceInput />); await startFromButton();
   fireEvent.click(await screen.findByRole("button", { name: "结束听写并转为草稿" }));
   fireEvent.click(await screen.findByRole("button", { name: "重试保存录音" }));
   await waitFor(() => expect(useAppStore.getState().draft).toBe("原有内容\n语音草稿"));

@@ -7,7 +7,8 @@ import type { DictationPreferences } from "../lib/workbench-preferences";
 import { SelectMenu } from "../components/SelectMenu";
 import { ContextMenu } from "../components/ContextMenu";
 import { desktop, type DictationHotkeyState } from "../desktop/runtime";
-import { fetchVoiceService, listDictationRecordings, deleteDictationRecording, downloadDictationRecording, transcribeDictationRecording, type DictationRecording, type VoiceServiceStatus } from "../protocol/voice";
+import { fetchVoiceService, listDictationRecordings, deleteDictationRecording, downloadDictationRecording, transcribeDictationRecording, type DictationRecording } from "../protocol/voice";
+import { useVoiceService } from "../hooks/useVoiceService";
 import { pushToast } from "./ToastContainer";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import "./VoiceSettings.css";
@@ -16,18 +17,15 @@ export function VoiceSettings({ active = true }: { active?: boolean }) {
   const { t: tr, locale } = useI18n();
   const settings = useAppStore((state) => state.workbenchPreferences);
   const update = (patch: Partial<DictationPreferences>) => { void saveDictationPreferences(patch).catch(reason => pushToast(reason instanceof Error ? reason.message : String(reason), "error")); };
-  const providerRevision = useAppStore((state) => state.currentProvider + state.currentProviderBaseUrl);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [deviceError, setDeviceError] = useState("");
   const [devicesLoading, setDevicesLoading] = useState(true);
   const [microphoneAccessPending, setMicrophoneAccessPending] = useState(false);
   const [microphoneAccessError, setMicrophoneAccessError] = useState("");
-  const [service, setService] = useState<VoiceServiceStatus | null>(null);
-  const [serviceError, setServiceError] = useState("");
+  const { service, error: serviceError, refresh: refreshService } = useVoiceService(active);
   const [history, setHistory] = useState<DictationRecording[]>([]);
   const [historyError, setHistoryError] = useState("");
   const [revision, setRevision] = useState(0);
-  const [serviceRevision, setServiceRevision] = useState(0);
   const [native, setNative] = useState<DictationHotkeyState | null>(null);
   const [advanced, setAdvanced] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -64,22 +62,6 @@ export function VoiceSettings({ active = true }: { active?: boolean }) {
   };
 
   useEffect(() => { if (!active) setMenu(null); }, [active]);
-  useEffect(() => {
-    if (!active) return;
-    const invalidate = () => setServiceRevision(value => value + 1);
-    window.addEventListener("dictation:service-changed", invalidate);
-    window.addEventListener("focus", invalidate);
-    return () => { window.removeEventListener("dictation:service-changed", invalidate); window.removeEventListener("focus", invalidate); };
-  }, [active]);
-  useEffect(() => {
-    if (!active) return;
-    const controller = new AbortController();
-    setServiceError("");
-    void fetchVoiceService(settings.speechProvider, settings.speechModel, controller.signal).then(value => {
-      if (!controller.signal.aborted) setService(value);
-    }).catch(reason => { if (!controller.signal.aborted) setServiceError(String(reason instanceof Error ? reason.message : reason)); });
-    return () => controller.abort();
-  }, [active, settings.speechProvider, settings.speechModel, providerRevision, serviceRevision]);
   useEffect(() => {
     if (!active) return;
     const native = desktop()?.dictation;
@@ -149,7 +131,7 @@ export function VoiceSettings({ active = true }: { active?: boolean }) {
     <section className="settings-group"><h3 className="settings-group-title">{tr("听写")}</h3><div className="settings-card">
       <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("听写")}</div>
         <div className="settings-row-description">{settings.speechEnabled && service?.can_attempt ? tr("录音转成草稿，发送前可以继续编辑。") : tr("在提供商设置中填写音频转录模型以使用听写。")}</div></div></div>
-      {serviceError && <div className="voice-settings-observation"><p role="alert">{serviceError}</p><button type="button" className="settings-action-button" onClick={() => setServiceRevision(value => value + 1)}>{tr("重试")}</button></div>}
+      {serviceError && <div className="voice-settings-observation"><p role="alert">{serviceError}</p><button type="button" className="settings-action-button" onClick={refreshService}>{tr("重试")}</button></div>}
       {native?.available && <>
         <DictationShortcut mode="hold" active={active} state={native} onState={setNative} />
         <div className="voice-settings-advanced"><button type="button" className="settings-text-button" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>{tr("高级")}{advanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</button></div>
