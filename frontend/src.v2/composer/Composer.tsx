@@ -1284,7 +1284,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
           const last = useAppStore.getState().selectedSkills.at(-1);
           if (last) removeSelectedSkill(last.name);
         }}
-        placeholder={selectedSlashCommand ? tr("补充指令…") : tr("随心输入")}
+        placeholder={selectedSlashCommand ? tr("补充指令…") : conversationId !== null ? tr("和 MiniCode 一起工作") : tr("随心输入")}
       />
       <MenuOverlay
         open={!hasPendingApproval && !guardianApprovalOwner && !(reviewOwner && !reviewOwner.dismissed) && (slashPanelOpen || mentionPanelOpen || skillPanelOpen)}

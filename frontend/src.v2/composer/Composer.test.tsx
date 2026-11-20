@@ -10,6 +10,7 @@ import type { SendChatMessageOptions } from "../chat/sendChatMessage";
 import { emptyComposerDraft, flushComposerDrafts } from "../stores/composer-drafts";
 import { retainFailedComposerInput, restoreRetainedComposerInput } from "./retainedComposerInputs";
 import { handleCommandResultEvent } from "../chat/commandResultEvents";
+import { translate } from "../i18n";
 
 const mocks = vi.hoisted(() => {
   Object.defineProperty(globalThis, "matchMedia", {
@@ -136,6 +137,8 @@ vi.mock("./RichComposerEditor", async () => ({ RichComposerEditor: (await import
 import { Composer } from "./Composer";
 import { appendPromptHistory } from "./prompt-history";
 
+const originalGetAnimations = Object.getOwnPropertyDescriptor(Element.prototype, "getAnimations");
+
 describe("Composer goal bar", () => {
   it("routes a template through the upload fence and sends attachments and quoted context", async () => {
     const quote = { id: "template-quote", role: "assistant" as const, content: "Quoted template context" };
@@ -160,6 +163,8 @@ describe("Composer goal bar", () => {
   });
   beforeEach(() => {
     localStorage.clear();
+    // JSDOM does not run CSS animations; keep the real spinner lifecycle with an empty native animation list.
+    Object.defineProperty(Element.prototype, "getAnimations", { configurable: true, value: () => [] });
     mocks.sendClientCommand.mockClear();
     mocks.sendClientCommandAwaitResult.mockReset();
     mocks.sendClientCommandAwaitResult.mockImplementation(async command => {
@@ -187,12 +192,15 @@ describe("Composer goal bar", () => {
       pendingDiffReview: null,
       diffReviewQueue: [],
       quotedMessage: null,
+      activeGoal: null,
       goalMode: false,
     });
   });
 
   afterEach(() => {
     cleanup();
+    if (originalGetAnimations) Object.defineProperty(Element.prototype, "getAnimations", originalGetAnimations);
+    else Reflect.deleteProperty(Element.prototype, "getAnimations");
   });
 
   it("retires a recalled failed input through its new submission and restores the newer draft", async () => {
@@ -441,10 +449,10 @@ describe("Composer goal bar", () => {
     render(<Composer />);
     mocks.sendClientCommand.mockClear();
 
-    expect(screen.getByText("追求目标")).toBeTruthy();
+    expect(screen.getByText(translate("zh-CN", "追求目标"))).toBeTruthy();
     expect(screen.getByText("Match MiniCode desktop goal mode")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "暂停目标" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "暂停目标" })); });
     expect(mocks.sendClientCommandAwaitResult).toHaveBeenCalledWith({
       type: "conversation.goal.set",
       conversation_id: "conv-1",
@@ -453,13 +461,15 @@ describe("Composer goal bar", () => {
     }, "goal");
     await waitFor(() => expect(useAppStore.getState().activeGoal?.status).toBe("paused"));
 
-    fireEvent.click(screen.getByRole("button", { name: "清除目标" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "清除目标" })); });
     expect(mocks.sendClientCommandAwaitResult).toHaveBeenCalledWith({
       type: "conversation.goal.set",
       conversation_id: "conv-1",
       action: "clear",
       source: "frontend.goal",
     }, "goal");
+    expect(useAppStore.getState().activeGoal).toBeNull();
+    expect(mocks.pushToast).not.toHaveBeenCalled();
   });
 
   it("sends resume for a paused goal", async () => {
@@ -484,14 +494,17 @@ describe("Composer goal bar", () => {
     render(<Composer />);
     mocks.sendClientCommand.mockClear();
 
-    expect(screen.getByText("已暂停目标")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "继续目标" }));
+    expect(screen.getByText(translate("zh-CN", "已暂停目标"))).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: translate("zh-CN", "继续目标") })); });
     expect(mocks.sendClientCommandAwaitResult).toHaveBeenCalledWith({
       type: "conversation.goal.set",
       conversation_id: "conv-2",
       action: "resume",
       source: "frontend.goal",
     }, "goal");
+    expect(useAppStore.getState().activeGoal).toMatchObject({ text: "Continue the desktop parity pass", status: "active" });
+    expect(screen.getByText(translate("zh-CN", "追求目标"))).toBeTruthy();
+    expect(mocks.pushToast).not.toHaveBeenCalled();
   });
 
   it("submits the original composer text in goal mode while retaining attachments and quotes", async () => {
