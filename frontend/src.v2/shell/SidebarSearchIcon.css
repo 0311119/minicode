@@ -1,0 +1,11 @@
+.mc-sidebar-search-icon { position: relative; display: inline-flex; flex-shrink: 0; width: 16px; height: 16px; }
+.mc-sidebar-search-icon[data-playing="true"] > .mc-sidebar-search-static { visibility: hidden; }
+.mc-sidebar-search-motion { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.mc-sidebar-search-lens { animation: mc-sidebar-search-lens calc(40s / 60) linear; }
+
+/* Native Kuve: 60 fps, frames 0 → 10.256 → 20 → 40, one play. */
+@keyframes mc-sidebar-search-lens {
+  0% { rx: 50px; animation-timing-function: cubic-bezier(1, 0, 1, 1); }
+  25.64% { rx: .5px; animation-timing-function: cubic-bezier(0, 0, 0, 1); }
+  50%, 100% { rx: 50px; }
+}

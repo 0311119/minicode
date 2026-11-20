@@ -18,6 +18,7 @@ import { pluginAssetResourceUrlWithToken } from "../protocol/api";
 import { formatShortcut } from "../lib/keyboard-shortcuts";
 import { currentNewConversationOptions } from "../lib/new-conversation";
 import { visitNavigationRoot } from "../lib/page-navigation";
+import { SidebarSearchIcon } from "./SidebarSearchIcon";
 import "./ShellMenus.css";
 
 export const SidebarLeft = ({
@@ -168,7 +169,7 @@ export const SidebarLeft = ({
         {globalSearchEnabled && <button type="button" className="btn-ghost mc-icon-button" aria-label={tr("搜索")} title={skillsMarketplaceOpen ? tr("搜索插件与技能") : tr("搜索任务与命令")} aria-haspopup={skillsMarketplaceOpen ? undefined : "dialog"} onClick={() => {
           if (skillsMarketplaceOpen) document.querySelector<HTMLInputElement>('.skills-workspace [role="tabpanel"]:not([hidden]) input[placeholder]')?.focus();
           else navigate(() => toggleCommandPalette());
-        }}><Search size={16} /></button>}
+        }}>{skillsMarketplaceOpen ? <Search size={16} /> : <SidebarSearchIcon />}</button>}
       </div>
       </div>
 
