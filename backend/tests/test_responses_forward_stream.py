@@ -14,15 +14,19 @@ def completed(output=None):
     return {"type":"response.completed", "response":{"id":"resp-test", "status":"completed", "model":"gpt-6.1-sol", "output":output if output is not None else [{"type":"message","id":"msg-test","role":"assistant","status":"completed","content":[{"type":"output_text","text":"verified result","annotations":[]}]}]}}
 
 
-def consume(wire, tools=None):
+def consume(wire, tools=None, *, default_headers=(), metadata=None, required_headers=()):
     async def main():
         async def respond(request):
             assert request.url.path.endswith('/responses')
+            assert request.headers.get_list('accept') == ['text/event-stream']
+            assert sum(name.lower() == b'accept' for name, _ in request.headers.raw) == 1
+            for name, values in required_headers:
+                assert request.headers.get_list(name) == values
             body=''.join('data: '+json.dumps(item)+'\n\n' for item in wire)+'data: [DONE]\n\n'
             return httpx.Response(200,headers={'content-type':'text/event-stream'},content=body.encode(),request=request)
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            adapter=OpenAIAdapter(LLMSettings(provider='custom',api_key='unit-fixture',base_url='https://example.test/v1',model='gpt-6.1-sol',wire_api='responses',proxy_mode='direct'),http_client=client)
-            events=[event async for event in adapter.stream_chat([LLMMessage(role='user',content='Return a verified result.')],tools=tools)]
+            adapter=OpenAIAdapter(LLMSettings(provider='custom',api_key='unit-fixture',base_url='https://example.test/v1',model='gpt-6.1-sol',wire_api='responses',proxy_mode='direct',default_headers=default_headers),http_client=client)
+            events=[event async for event in adapter.stream_chat([LLMMessage(role='user',content='Return a verified result.')],tools=tools,metadata=metadata)]
             await adapter.aclose()
             return events
     return asyncio.run(main())
@@ -87,3 +91,78 @@ def test_failed_provider_diagnostic_preserves_the_rejected_event_name():
     _,_,details=provider_error_details(event)
     assert details['protocol_error_code']=='missing_stream_event_type'
     assert details['provider_event_type']=='missing'
+
+
+@pytest.mark.parametrize('accept_key', ['Accept', 'accept', 'aCcEpT'])
+def test_responses_http_uses_one_native_accept_after_default_header_merge(accept_key):
+    consume([completed()], default_headers=((accept_key, 'text/html'), ('X-Default-Fixture', 'retained')),
+        required_headers=(('x-default-fixture', ['retained']),))
+
+
+@pytest.mark.parametrize('header_action', ['extra', 'override', 'delete'])
+def test_responses_http_native_accept_runs_after_request_and_header_hooks(header_action):
+    class Hooks:
+        calls = 0
+
+        async def emit_before_provider_request(self, payload):
+            payload['extra_headers'] = {'aCcEpT': 'application/json', 'X-Extra-Fixture': 'retained'}
+            return payload
+
+        async def emit_before_provider_headers(self, headers):
+            self.calls += 1
+            if header_action == 'override':
+                headers['ACCEPT'] = 'text/html'
+            elif header_action == 'delete':
+                headers['Accept'] = None
+            headers['X-Hook-Fixture'] = 'retained'
+
+    hooks = Hooks()
+    consume([completed()], default_headers=(('accept', 'text/html'), ('X-Default-Fixture', 'retained')),
+        metadata={'_lifecycle_runtime': hooks}, required_headers=(('x-default-fixture', ['retained']),
+            ('x-extra-fixture', ['retained']), ('x-hook-fixture', ['retained'])))
+    assert hooks.calls == 1
+
+
+@pytest.mark.parametrize('owner', ['prepared', 'guardian', 'nonstream'])
+def test_responses_final_accept_covers_raw_http_owners_without_mutating_prepared_headers(owner):
+    from copy import deepcopy
+
+    async def main():
+        sent = {'model': 'gpt-6.1-sol', 'stream': owner != 'nonstream'}
+        headers = {'Accept': 'text/html', 'aCcEpT': 'application/json',
+            'X-Preserved-Fixture': 'first', 'x-preserved-fixture': 'second'}
+        original = deepcopy((sent, headers))
+        request_count = 0
+
+        async def respond(request):
+            nonlocal request_count
+            request_count += 1
+            assert request.url.path.endswith('/responses')
+            expected = 'application/json' if owner == 'nonstream' else 'text/event-stream'
+            assert request.headers.get_list('accept') == [expected]
+            assert sum(name.lower() == b'accept' for name, _ in request.headers.raw) == 1
+            assert request.headers.get_list('x-preserved-fixture') == ['first', 'second']
+            if owner == 'nonstream':
+                return httpx.Response(200, json={'id': 'response-fixture', 'output': []}, request=request)
+            body = 'data: ' + json.dumps(completed()) + '\n\ndata: [DONE]\n\n'
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=body.encode(), request=request)
+
+        default_headers = (('aCcEpT', 'application/json'), ('X-Preserved-Fixture', 'first'),
+            ('x-preserved-fixture', 'second'))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            adapter = OpenAIAdapter(LLMSettings(provider='custom', api_key='', base_url='https://example.test/v1',
+                model='gpt-6.1-sol', wire_api='responses', proxy_mode='direct', default_headers=default_headers),
+                http_client=client)
+            try:
+                if owner == 'prepared':
+                    assert [event async for event in adapter._emit_responses_http_stream_events(sent, prepared=(sent, headers))]
+                elif owner == 'guardian':
+                    assert [event async for event in adapter.guardian_classification_events(sent, headers=headers)] == [completed()]
+                else:
+                    await adapter._create_responses_http(sent)
+            finally:
+                await adapter.aclose()
+        assert (sent, headers) == original
+        assert request_count == 1
+
+    asyncio.run(main())

@@ -652,6 +652,13 @@ def _adapter_error_content(prefix: str, exc: Exception) -> str:
     return f"{prefix}: {message}{suffix}"
 
 
+def _responses_sse_headers(headers: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **{name: value for name, value in headers.items() if name.lower() != "accept"},
+        "Accept": "text/event-stream",
+    }
+
+
 @asynccontextmanager
 async def _openai_http_stream(
     client: Any,
@@ -3338,7 +3345,7 @@ class OpenAIAdapter(LLMAdapter):
             self._http_client,
             "POST",
             request_url if request_url is not None else self._responses_url(),
-            headers=headers,
+            headers=_responses_sse_headers(headers),
             json_payload=sent_payload,
         ) as response:
             if update_turn_state:
@@ -3389,7 +3396,7 @@ class OpenAIAdapter(LLMAdapter):
         sent, request_headers = await self._prepare_http_request(request, metadata=metadata,
             base_headers={**self._responses_headers(), **headers})
         manager = _openai_http_stream(self._http_client, "POST", self._responses_url(),
-            headers=request_headers, json_payload=sent)
+            headers=_responses_sse_headers(request_headers), json_payload=sent)
         try:
             try:
                 response = await asyncio.wait_for(manager.__aenter__(), stream_idle_timeout)
