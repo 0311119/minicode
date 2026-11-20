@@ -1,11 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { RotateCcw } from "../lib/icons";
+import { matchesShortcut } from "../lib/keyboard-shortcuts";
 import { useAppStore } from "../stores";
 import { useI18n } from "../i18n";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { pushToast } from "../overlays/ToastContainer";
 import { prepareGoalEditor, readGoalEditor, updateGoalEditor, updateThreadGoal, useGoalEditor } from "../composer/goal-state";
+import { RichComposerEditor, type ComposerInputHandle } from "../composer/RichComposerEditor";
+import { GoalRevertIcon } from "../composer/goal-source-icons";
+import { GoalLoadingIndicator } from "../composer/GoalLoadingIndicator";
 import "../composer/goal.css";
+
+const noop = () => {};
 
 export function GoalPanel({ onClose, active }: { onClose: () => void; active: boolean }) {
   const { t: tr } = useI18n();
@@ -14,7 +19,7 @@ export function GoalPanel({ onClose, active }: { onClose: () => void; active: bo
   const enabled = useAppStore(state => capabilityFeatureEnabled(state.runtimeCapabilities, "goals"));
   const connected = useAppStore(state => state.isConnected && !state.pendingConversationSwitchId);
   const editor = useGoalEditor(owner);
-  const input = useRef<HTMLTextAreaElement>(null);
+  const input = useRef<ComposerInputHandle>(null);
   const previousObjective = useRef(goal?.text);
   const previousStatus = useRef(goal?.status);
   const [now, setNow] = useState(Date.now);
@@ -42,26 +47,38 @@ export function GoalPanel({ onClose, active }: { onClose: () => void; active: bo
     const objective = editor.draft.trim();
     updateGoalEditor(owner, { busy: "save", pendingSourceObjective: objective });
     try {
-      await updateThreadGoal(owner, "set", objective);
-      updateGoalEditor(owner, { draft: objective, savedObjective: objective, sourceObjective: objective, savedAtMs: Date.now() });
+      await updateThreadGoal(owner, "set", objective, "active");
+      updateGoalEditor(owner, { draft: objective, document: undefined, savedObjective: objective, sourceObjective: objective, savedAtMs: Date.now() });
     } catch (error) { pushToast(error instanceof Error ? error.message : tr("保存目标失败"), "error"); }
     finally { updateGoalEditor(owner, { busy: null, pendingSourceObjective: null }); }
   };
   const minutes = Math.max(0, Math.floor((now - editor.savedAtMs) / 60000));
   return <div className="goal-panel" onKeyDown={event => {
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+    if (!event.defaultPrevented && !event.nativeEvent.isComposing && matchesShortcut(event.nativeEvent, "Mod+S")) {
       event.preventDefault(); event.stopPropagation(); if (!event.repeat) void save();
     }
   }}>
     <div className="goal-panel-toolbar">
       <span>{minutes === 0 ? tr("刚刚更新") : tr("{minutes} 分钟前更新", { minutes })}</span>
       <button type="button" className="goal-panel-revert" aria-label={tr("还原目标")} title={tr("还原目标")}
-        disabled={!changed || Boolean(editor.busy)} onClick={() => updateGoalEditor(owner, { draft: editor.savedObjective })}><RotateCcw size={15} /></button>
+        disabled={!changed || Boolean(editor.busy)} onClick={() => updateGoalEditor(owner, { draft: editor.savedObjective, document: undefined })}><GoalRevertIcon size={16} /></button>
       <button type="button" className="goal-panel-save" disabled={!canSave} aria-busy={editor.busy === "save"}
-        onClick={() => void save()}>{tr("保存")}</button>
+        onClick={() => void save()}>{editor.busy === "save" && <GoalLoadingIndicator />}{tr("保存")}</button>
     </div>
-    <textarea ref={input} aria-label={tr("目标")} placeholder={tr("目标")} value={editor.draft}
-      readOnly={Boolean(editor.busy)} onChange={event => updateGoalEditor(owner, { draft: event.target.value })}
-      onKeyDown={event => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void save(); } }} />
+    <div className="goal-panel-editor">
+      <RichComposerEditor key={owner} ref={input} value={editor.draft} document={editor.document} disabled={Boolean(editor.busy)}
+        ariaLabel={tr("目标")} placeholder={tr("目标")} enterBehavior="newline" plainTextMode={false} referenceMentions={false}
+        initialSelection={editor.document?.selection ?? { start: editor.draft.length, end: editor.draft.length }} initialFocus={active}
+        onChange={(draft, _selection, document) => updateGoalEditor(owner, { draft, document })}
+        onSelectionChange={(_draft, selection) => {
+          const document = readGoalEditor(owner)?.document;
+          if (document) updateGoalEditor(owner, { document: { ...document, selection } });
+        }}
+        onKeyDown={event => {
+          if (matchesShortcut(event, "Mod+Enter")) { event.preventDefault(); if (!event.repeat) void save(); }
+        }}
+        onDrop={event => { if (event.dataTransfer?.files.length) event.preventDefault(); }}
+        onPaste={noop} onFocusChange={noop} onCompositionChange={noop} />
+    </div>
   </div>;
 }

@@ -35,6 +35,7 @@ interface Props {
   ariaLabel: string;
   enterBehavior: string;
   plainTextMode: boolean;
+  referenceMentions?: boolean;
   initialSelection: ComposerSelection;
   initialFocus: boolean;
   references?: InlineComposerReference[];
@@ -86,13 +87,13 @@ const openCodeFence: Command = (state, dispatch) => {
   dispatch?.(state.tr.delete($from.start(), $from.end()).setBlockType($from.start(), $from.start(), schema.nodes.code_block, { params: fence[1] }));
   return true;
 };
-const openTable: Command = (state, dispatch) => {
+const openTable = (referenceMentions: boolean): Command => (state, dispatch) => {
   const { $from, empty } = state.selection;
   if (!empty || $from.depth !== 1 || $from.parent.type !== schema.nodes.paragraph || $from.index(0) === 0
     || !/^[\s:|-]+$/.test($from.parent.textContent) || !$from.parent.textContent.includes("---")) return false;
   const previous = state.doc.child($from.index(0) - 1);
   if (previous.type !== schema.nodes.paragraph || !previous.textContent.includes("|")) return false;
-  const parsed = parseComposerMarkdown(previous.textContent + "\n" + $from.parent.textContent);
+  const parsed = parseComposerMarkdown(previous.textContent + "\n" + $from.parent.textContent, referenceMentions);
   if (parsed.firstChild?.type !== schema.nodes.table) return false;
   const header = parsed.firstChild.firstChild!;
   const cells = Array.from({ length: header.childCount }, () => schema.node("table_cell", null, schema.node("paragraph")));
@@ -149,9 +150,9 @@ function plugins(placeholder: () => string, plainTextMode: boolean, editorHistor
   ];
 }
 
-function convertMode(view: EditorView, plainTextMode: boolean) {
+function convertMode(view: EditorView, plainTextMode: boolean, referenceMentions: boolean) {
   const value = serializeComposerDocument(view.state.doc, !plainTextMode);
-  const document = plainTextMode ? literalComposerDocument(value) : parseComposerMarkdown(value);
+  const document = plainTextMode ? literalComposerDocument(value, referenceMentions) : parseComposerMarkdown(value, referenceMentions);
   const transaction = view.state.tr;
   // Converting to plain text retains the code body in history while adding literal fences.
   if (plainTextMode) {
@@ -205,7 +206,7 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
     if (view.composing || composing.current) return;
     // Empty drafts omit their document in the store; that echo is not a replace.
     if (current.value !== committed.current || current.document && current.document.document !== committedDocument.current?.document) {
-      const document = restoreComposerDocument(current.value, current.document, plainTextMode.current);
+      const document = restoreComposerDocument(current.value, current.document, plainTextMode.current, current.referenceMentions);
       const selection = current.document?.selection;
       view.updateState(EditorState.create({ schema, doc: document,
         plugins: plugins(() => latest.current.placeholder, plainTextMode.current, editorHistory.current!),
@@ -217,7 +218,7 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
     if (current.plainTextMode !== plainTextMode.current) {
       const selection = readSelection();
       view.updateState(view.state.reconfigure({ plugins: plugins(() => latest.current.placeholder, current.plainTextMode, editorHistory.current!) }));
-      const transaction = convertMode(view, current.plainTextMode);
+      const transaction = convertMode(view, current.plainTextMode, current.referenceMentions !== false);
       plainTextMode.current = current.plainTextMode;
       transaction.setSelection(TextSelection.between(
         transaction.doc.resolve(documentPosition(transaction.doc, selection.start, plainTextMode.current)),
@@ -271,7 +272,7 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
   }), []);
   useLayoutEffect(() => {
     let disposed = false;
-    const initial = restoreComposerDocument(props.value, props.document, props.plainTextMode);
+    const initial = restoreComposerDocument(props.value, props.document, props.plainTextMode, props.referenceMentions);
     const initialSelection = TextSelection.between(initial.resolve(documentPosition(initial, props.initialSelection.start, props.plainTextMode)),
       initial.resolve(documentPosition(initial, props.initialSelection.end, props.plainTextMode)));
     editorHistory.current = history();
@@ -291,7 +292,8 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
       handleKeyDown(view, event) {
         if (event.isComposing || view.composing || composing.current || event.keyCode === 229) return false;
         if (!plainTextMode.current && event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
-          && (closeCodeFence(view.state, view.dispatch) || openCodeFence(view.state, view.dispatch) || openTable(view.state, view.dispatch))) return true;
+          && (closeCodeFence(view.state, view.dispatch) || openCodeFence(view.state, view.dispatch)
+            || openTable(latest.current.referenceMentions !== false)(view.state, view.dispatch))) return true;
         if (!plainTextMode.current && event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey
           && latest.current.enterBehavior === "enter" && exitCode(view.state, view.dispatch)) return true;
         latest.current.onKeyDown(event);
@@ -307,14 +309,14 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
         const text = event.clipboardData!.getData("text/plain");
         const conversationId = conversationIdFromReference(text.trim());
         const inCode = view.state.selection.$from.parent.type.spec.code || view.state.selection.$from.marks().some(mark => mark.type.spec.code);
-        if (conversationId && !inCode) {
+        if (latest.current.referenceMentions !== false && conversationId && !inCode) {
           const conversation = useAppStore.getState().conversations.find(item => item.id === conversationId);
           const reference = { kind: "url" as const, name: conversation?.title || text.trim(), path: text.trim() };
           view.dispatch(view.state.tr.replaceSelectionWith(schema.nodes.context_mention.create({ reference })).insertText(" ").scrollIntoView());
           return true;
         }
         if (plainTextMode.current) {
-          if (text) view.dispatch(view.state.tr.replaceSelection(Slice.maxOpen(literalComposerDocument(text.replace(/\r\n?/g, "\n")).content))
+          if (text) view.dispatch(view.state.tr.replaceSelection(Slice.maxOpen(literalComposerDocument(text.replace(/\r\n?/g, "\n"), latest.current.referenceMentions).content))
             .scrollIntoView().setMeta("paste", true).setMeta("uiEvent", "paste"));
           return true;
         }
@@ -329,10 +331,12 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
         }
         return false;
       },
-      transformPasted: slice => new Slice(Fragment.fromArray(slice.content.content.map(convertComposerReferenceLinks)), slice.openStart, slice.openEnd),
+      transformPasted: slice => new Slice(Fragment.fromArray(slice.content.content.map(node =>
+        convertComposerReferenceLinks(node, latest.current.referenceMentions))), slice.openStart, slice.openEnd),
       clipboardTextParser(text, context, plain) {
         if (context.parent.type.spec.code) return new Slice(Fragment.from(schema.text(text)), 0, 0);
-        return Slice.maxOpen((plain || plainTextMode.current ? literalComposerDocument(text) : parseComposerMarkdown(text)).content);
+        return Slice.maxOpen((plain || plainTextMode.current ? literalComposerDocument(text, latest.current.referenceMentions)
+          : parseComposerMarkdown(text, latest.current.referenceMentions)).content);
       },
       clipboardTextSerializer: slice => slice.content.textBetween(0, slice.content.size, plainTextMode.current ? "\n" : "\n\n"),
       handleDOMEvents: {

@@ -38,6 +38,14 @@ it("leaves mention-looking Markdown literal inside actual code", () => {
   expect(inlineComposerReferences(richDocumentState(parsed))).toEqual([]);
 });
 
+it("restores a goal's formatted path links without enabling composer reference atoms", () => {
+  const markdown = "**核对** [源码](file:///tmp/goal.ts) [聊天](codex://threads/actual-owner)";
+  const parsed = parseComposerMarkdown(markdown, false);
+  expect(inlineComposerReferences(richDocumentState(parsed))).toEqual([]);
+  expect(serializeComposerDocument(parsed)).toBe(markdown);
+  expect(restoreComposerDocument(markdown, undefined, false, false).toJSON()).toEqual(parsed.toJSON());
+});
+
 it("serializes Windows filesystem separators without changing the saved original target or a deep-link href", () => {
   const reference = { kind: "file" as const, name: "notes.md", path: "C:\\项目\\(初稿) notes.md" };
   const markdown = composerReferenceMarkdown(reference);

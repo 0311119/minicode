@@ -715,6 +715,7 @@ export interface ConversationGoalSetCommand {
   action?: "set" | "show" | "status" | "inspect" | "pause" | "resume" | "clear" | "delete" | "reset" | string;
   text?: string;
   goal?: string;
+  status?: "active" | "paused" | "blocked" | "usage_limited" | "budget_limited" | "complete";
   source?: string;
 }
 

@@ -10,9 +10,11 @@ import type { Translate } from "../i18n";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { isConversationDraftMaterializing } from "../stores/conversation-drafts";
 import { isConversationMessageAwaitingReceipt } from "../chat/sendChatMessage";
+import type { RichComposerDocument } from "./rich-composer-document";
 
 export interface GoalEditorState {
   draft: string;
+  document?: RichComposerDocument;
   savedObjective: string;
   sourceObjective: string;
   pendingSourceObjective: string | null;
@@ -61,9 +63,10 @@ export function toggleGoalEditor(owner: string, goal: ConversationGoal) {
   state.setRightStackTab("goal");
 }
 
-export async function updateThreadGoal(owner: string, action: "set" | "pause" | "resume" | "clear", text?: string) {
+export async function updateThreadGoal(owner: string, action: "set" | "pause" | "resume" | "clear", text?: string,
+  status?: "active") {
   const result = await sendClientCommandAwaitResult({ type: "conversation.goal.set", conversation_id: owner,
-    action, ...(text === undefined ? {} : { text }), source: "frontend.goal" }, "goal");
+    action, ...(text === undefined ? {} : { text }), ...(status === undefined ? {} : { status }), source: "frontend.goal" }, "goal");
   if (!commandResultSucceeded(result)) throw new Error(result.message);
   const data = result.data as { goal: GoalInfo; revision: number };
   useAppStore.getState().setActiveGoal(toConversationGoal(data.goal), owner, data.revision);
@@ -82,7 +85,7 @@ export async function submitComposerGoal(tr: Translate) {
     if (!await showConfirm({ title: tr("替换当前目标？"), message: `${tr("此操作会保留聊天，并用当前输入内容替换已保存的目标。")}\n\n${text}`,
       confirmLabel: tr("替换目标"), cancelLabel: tr("取消") })) return;
   }
-  await updateThreadGoal(owner, "set", text);
+  await updateThreadGoal(owner, "set", text, "active");
   useAppStore.setState(state => {
     if (state.conversationId === owner && (captured.activeConversationDraftId
       || workspaceRootsEqual(state.workingDirectory, captured.workingDirectory))) {

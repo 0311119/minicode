@@ -332,9 +332,9 @@ function projectionOf(document: Node, plainTextMode: boolean): MarkdownProjectio
   return projection;
 }
 
-export function literalComposerDocument(value: string): Node {
+export function literalComposerDocument(value: string, referenceMentions = true): Node {
   return richComposerSchema.node("doc", null, value.split("\n").map(line =>
-    richComposerSchema.node("paragraph", null, literalInlineReferences(line))));
+    richComposerSchema.node("paragraph", null, referenceMentions ? literalInlineReferences(line) : line ? richComposerSchema.text(line) : undefined)));
 }
 
 function literalInlineReferences(value: string): Node[] {
@@ -353,13 +353,17 @@ function literalInlineReferences(value: string): Node[] {
   return nodes;
 }
 
-export function convertComposerReferenceLinks(node: Node): Node {
-  if (node.isText) {
+export function convertComposerReferenceLinks(node: Node, referenceMentions = true): Node {
+  if (!referenceMentions && node.type.name === "context_mention") {
+    const reference = node.attrs.reference as InlineComposerReference;
+    return richComposerSchema.text(composerReferenceLabel(reference), [richComposerSchema.marks.link.create({ href: reference.path })]);
+  }
+  if (referenceMentions && node.isText) {
     const link = node.marks.find(mark => mark.type.name === "link");
     const reference = link && composerReferenceFromLink(node.text!, link.attrs.href);
     return reference ? richComposerSchema.nodes.context_mention.create({ reference }) : node;
   }
-  return node.isLeaf ? node : node.copy(Fragment.fromArray(node.content.content.map(convertComposerReferenceLinks)));
+  return node.isLeaf ? node : node.copy(Fragment.fromArray(node.content.content.map(child => convertComposerReferenceLinks(child, referenceMentions))));
 }
 
 export function inlineComposerReferences(document: RichComposerDocument): InlineComposerReference[] {
@@ -374,18 +378,18 @@ export function serializeComposerDocument(document: Node, plainTextMode = false)
   return projectionOf(document, plainTextMode).markdown;
 }
 
-export function restoreComposerDocument(value: string, saved?: RichComposerDocument, plainTextMode = false): Node {
+export function restoreComposerDocument(value: string, saved?: RichComposerDocument, plainTextMode = false, referenceMentions = true): Node {
   if (saved?.markdown === value && Boolean(saved.plainTextMode) === plainTextMode) return richComposerSchema.nodeFromJSON(saved.document);
-  return plainTextMode ? literalComposerDocument(value) : parseComposerMarkdown(value);
+  return plainTextMode ? literalComposerDocument(value, referenceMentions) : parseComposerMarkdown(value, referenceMentions);
 }
 
-export function parseComposerMarkdown(value: string): Node {
-  const parsed = convertComposerReferenceLinks(richComposerParser.parse(value));
+export function parseComposerMarkdown(value: string, referenceMentions = true): Node {
+  const parsed = convertComposerReferenceLinks(richComposerParser.parse(value), referenceMentions);
   let formatted = false;
   parsed.descendants(node => {
     if (node.type.name !== "paragraph" && !node.isText || node.marks.length > 0) formatted = true;
   });
-  return formatted ? parsed : literalComposerDocument(value);
+  return formatted ? parsed : literalComposerDocument(value, referenceMentions);
 }
 
 export function markdownOffset(document: Node, position: number, plainTextMode = false): number {
