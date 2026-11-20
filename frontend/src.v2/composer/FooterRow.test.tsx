@@ -350,7 +350,6 @@ describe("FooterRow permission picker", () => {
     expect(screen.queryByText("Auto read, search, and edit workspace files")).toBeNull();
     expect(screen.queryByText("Use files, network, edits, and commands without prompts")).toBeNull();
     expect(screen.queryByText("规划")).toBeNull();
-    expect(screen.getByRole("option", { name: "请求批准" }).querySelector(".lucide-hand")).toBeTruthy();
     expect(screen.getByRole("option", { name: "完全访问" }).querySelector(".lucide-shield-alert")).toBeTruthy();
     expect(screen.getByText("编辑外部文件和使用互联网时始终询问")).toBeTruthy();
     expect(screen.queryByText("Accept")).toBeNull();
@@ -1047,12 +1046,12 @@ describe("FooterRow permission picker", () => {
     act(() => useAppStore.setState({ pendingConversationSwitchId: null }));
   });
 
-  it("closes the model list when keyboard focus moves to the next composer control", async () => {
+  it("closes the model list when keyboard focus moves to another composer control", async () => {
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByTitle("gpt-5"));
     const option = screen.getByRole("option", { name: "5", exact: true });
     await waitFor(() => expect(document.activeElement).toBe(option));
-    const next = screen.getByRole("button", { name: "配置听写" });
+    const next = screen.getByRole("button", { name: "添加文件等内容" });
     act(() => next.focus());
     expect(screen.queryByRole("listbox", { name: "选择模型" })).toBeNull();
     expect(document.activeElement).toBe(next);

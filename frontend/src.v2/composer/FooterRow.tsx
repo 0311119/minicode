@@ -1,5 +1,5 @@
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
-import { ArrowUp, Check, Folder, Globe, Hand, ListChecks, ShieldAlert, Square, TerminalSquare, X } from "../lib/icons";
+import { ArrowUp, Check, Folder, Globe, ListChecks, ShieldAlert, Square, TerminalSquare, X } from "../lib/icons";
 import { memo, useEffect, useId, useRef, useState } from "react";
 import { motion } from "motion/react";
 import type { SendButtonState } from "../lib/send-state";
@@ -43,8 +43,8 @@ interface Props {
 }
 
 const PERMISSION_MODES = [
-  { id: "auto", label: "请求批准", icon: Hand, description: "编辑外部文件和使用互联网时始终询问" },
-  { id: "bypass", label: "完全访问", icon: ShieldAlert, description: "可不受限制地访问互联网和你电脑上的任何文件" },
+  { id: "auto", label: "请求批准", icon: <PromptSourceIcon icon="approval-hand" size={18} />, description: "编辑外部文件和使用互联网时始终询问" },
+  { id: "bypass", label: "完全访问", icon: <ShieldAlert size={18} />, description: "可不受限制地访问互联网和你电脑上的任何文件" },
 ] as const;
 const PERMISSIONS_HELP_URL = "https://developers.openai.com/codex/concepts/sandboxing#how-you-control-it";
 const openPermissionsHelp = () => isDesktop() ? openExternal(PERMISSIONS_HELP_URL) : window.open(PERMISSIONS_HELP_URL, "_blank", "noopener,noreferrer");
@@ -438,7 +438,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
   const disabledReason = sendState === "disabled" && !currentModel.trim() ? tr("请先选择模型再发送") : undefined;
 
   const permLabel = permissionLabel(permissionMode, tr);
-  const PermissionIcon = permissionMode === "bypass" ? ShieldAlert : Hand;
+  const permissionIcon = permissionMode === "bypass" ? <ShieldAlert size={16} /> : <PromptSourceIcon icon="hand-light-16" />;
   const availablePermissionModes = runtimeCapabilities?.permission?.available_modes;
   const defaultPermissionMode = permissionMode !== "bypass" && availablePermissionModes?.includes(permissionMode)
     ? permissionMode : availablePermissionModes?.find(mode => mode !== "bypass");
@@ -575,7 +575,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
             }}
             label={permLabel}
             title={tr("更改权限")}
-            icon={<PermissionIcon size={15} />}
+            icon={permissionIcon}
             disabled={availablePermissionModes === undefined || Boolean(pendingConversationSwitchId) || draftControlsBusy}
             warning={permissionMode === "bypass"}
           >
@@ -585,7 +585,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
                 key={mode.id}
                 active={mode.id === "bypass" ? permissionMode === "bypass" : permissionMode !== "bypass"}
                 label={tr(mode.label)}
-                icon={<mode.icon size={17} />}
+                icon={mode.icon}
                 description={mode.id === "bypass" && !availablePermissionModes?.includes("bypass") ? tr("被 requirements.toml 禁用") : tr(mode.description)}
                 disabled={mode.id === "bypass" ? !availablePermissionModes?.includes("bypass") : !defaultPermissionMode}
                 warning={mode.id === "bypass"}
