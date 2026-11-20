@@ -681,7 +681,7 @@ describe("terminal lifecycle", () => {
     const first = mocks.instances.find(instance => instance.host?.dataset.terminalSession === "term-a")!;
     act(() => first.titleChanged!("C:/conv-a: pnpm dev"));
     await screen.findByRole("tab", { name: "pnpm dev", exact: true });
-    expect(onTabsChanged).toHaveBeenLastCalledWith([{ id: "term-a", title: "pnpm dev", active: true }]);
+    expect(onTabsChanged).toHaveBeenLastCalledWith([{ id: "term-a", title: "pnpm dev", active: true, status: "running", closing: false }]);
     expect(useAppStore.getState().terminalSessions[0].rawShellTitle).toBe("C:/conv-a: pnpm dev");
     const unchanged = useAppStore.getState();
     act(() => first.titleChanged!("C:/conv-a: pnpm dev"));
@@ -766,7 +766,7 @@ describe("terminal lifecycle", () => {
       expect(event.defaultPrevented).toBe(true);
       await waitFor(() => expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith("C:/conv-a", "conv-a"));
       await waitFor(() => expect(onTabsChanged).toHaveBeenLastCalledWith([
-        { id: "term-a", title: "conv-a 1", active: false }, { id: "conv-a-new", title: "conv-a 2", active: true },
+        { id: "term-a", title: "conv-a 1", active: false, status: "running", closing: false }, { id: "conv-a-new", title: "conv-a 2", active: true, status: "running", closing: false },
       ]));
     } finally { view.unmount(); host.remove(); }
   });

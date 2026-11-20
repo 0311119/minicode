@@ -1,8 +1,10 @@
-import { useI18n, type Translate } from "../i18n";
+import { useI18n } from "../i18n";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type HTMLAttributes } from "react";
 import { createPortal } from "react-dom";
+import { TerminalTab, type TerminalTabSummary } from "./TerminalTab";
+export type { TerminalTabSummary } from "./TerminalTab";
 import { formatHex8 } from "culori";
-import { Plus, RotateCcw, TerminalSquare, X } from "lucide-react";
+import { Plus, RotateCcw } from "lucide-react";
 import "@xterm/xterm/css/xterm.css";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { useAppStore } from "../stores";
@@ -108,9 +110,6 @@ export const terminalExitCodeLabel = (exitCode: unknown): string =>
     ? String(exitCode)
     : "unknown";
 
-const terminalStatusLabel = (tr: Translate, status: TerminalSessionInfo["status"]): string =>
-  status === "exited" ? tr("已退出") : tr("运行中");
-
 /* Font: resolve from the same tokens every other code surface uses so the
  * terminal follows --font-mono and the Appearance-tab code zoom setting. */
 const terminalFontFamily = (): string => {
@@ -148,7 +147,6 @@ const terminalTheme = (): Record<string, string> => {
   };
 };
 
-export type TerminalTabSummary = { id: string; title: string; active: boolean };
 
 export interface TerminalPanelHandle {
   create: () => Promise<void>;
@@ -159,6 +157,7 @@ export interface TerminalPanelHandle {
 
 export interface TerminalPanelProps {
   visible?: boolean;
+  externalTabs?: boolean;
   tabHosts?: Record<string, HTMLElement>;
   tabInteractions?: (id: string) => HTMLAttributes<HTMLDivElement>;
   onTabsChanged?: (tabs: TerminalTabSummary[]) => void;
@@ -170,7 +169,7 @@ export interface TerminalPanelProps {
 }
 
 export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>(function TerminalPanel({
-  visible = true, tabHosts, tabInteractions, onTabsChanged, onTabClosed, onLastTabClosed,
+  visible = true, externalTabs = false, tabHosts, tabInteractions, onTabsChanged, onTabClosed, onLastTabClosed,
   onActivateTab, tabIdPrefix = "terminal-tab", panelId = "terminal-panel",
 }, ref) {
   const { t: tr } = useI18n();
@@ -1180,9 +1179,9 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   useEffect(() => {
     onTabsChanged?.(terminalSessions.map((session, index) => ({
       id: session.id, title: terminalSessionLabel(tr, session, index, terminalSessions.length),
-      active: session.id === activeTerminalSessionId,
+      active: session.id === activeTerminalSessionId, status: session.status, closing: terminatingSessionIds.has(session.id),
     })));
-  }, [terminalSessions, activeTerminalSessionId, onTabsChanged, tr]);
+  }, [terminalSessions, activeTerminalSessionId, terminatingSessionIds, onTabsChanged, tr]);
 
   useEffect(() => {
     const clear = () => {
@@ -1206,19 +1205,10 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const renderTab = (session: TerminalSessionInfo, index: number) => {
     const selected = visible && session.id === activeTerminalSessionId;
     const label = terminalSessionLabel(tr, session, index, terminalSessions.length);
-    return <div key={session.id} {...tabInteractions?.(session.id)}
-      className="mc-sidebar-right-tab-frame mc-terminal-tab" data-sidebar-tab-frame="terminal" data-active={selected ? "true" : "false"}>
-      <button type="button" role="tab" id={`${tabIdPrefix}-${session.id}`} aria-controls={panelId}
-        aria-selected={selected} tabIndex={selected ? 0 : -1} className="mc-sidebar-right-tab"
-        title={`${label} - ${terminalStatusLabel(tr, session.status)}`} aria-label={label}
-        onClick={() => { onActivateTab?.(); useAppStore.getState().setActiveTerminalSession(session.id); }}>
-        <TerminalSquare size={16} /><span className="mc-sidebar-tab-label">{label}</span>
-      </button>
-      <button type="button" className="mc-sidebar-right-tab-close mc-icon-button mc-icon-button-compact"
-        title={tr("删除终端 {v0}", { v0: label })} aria-label={tr("删除终端 {v0}", { v0: label })}
-        disabled={terminatingSessionIds.has(session.id)} aria-busy={terminatingSessionIds.has(session.id)}
-        onClick={event => { event.stopPropagation(); void closeSession(session.id); }}><X size={14} /></button>
-    </div>;
+    return <TerminalTab key={session.id} tab={{ id: session.id, title: label, active: session.id === activeTerminalSessionId,
+      status: session.status, closing: terminatingSessionIds.has(session.id) }} selected={selected} tabIdPrefix={tabIdPrefix} panelId={panelId}
+      interactions={tabInteractions?.(session.id)} onActivate={() => { onActivateTab?.(); useAppStore.getState().setActiveTerminalSession(session.id); }}
+      onClose={() => void closeSession(session.id)} />;
   };
 
   return <div ref={panelRef} className="mc-terminal-panel"
@@ -1226,7 +1216,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     onContextMenu={event => {
       if (termRef.current?.hasSelection?.()) { event.preventDefault(); void copyTerminalSelection(); }
     }}>
-    {tabHosts ? terminalSessions.map((session, index) => tabHosts[session.id]
+    {externalTabs ? null : tabHosts ? terminalSessions.map((session, index) => tabHosts[session.id]
       ? createPortal(renderTab(session, index), tabHosts[session.id], session.id) : null)
       : <div ref={tabListRef} className="mc-terminal-tabs" role="tablist" aria-label={tr("终端会话")} onKeyDown={navigateTabs}>
         {terminalSessions.map(renderTab)}

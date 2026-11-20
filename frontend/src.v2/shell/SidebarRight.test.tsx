@@ -70,15 +70,14 @@ vi.mock("../protocol/api", () => ({
 }));
 
 vi.mock("../panels/BrowserPanel", () => ({
-  BrowserPanel: forwardRef<BrowserPanelHandle, BrowserPanelProps>(function BrowserFixture({ onLastTabClosed, onTabClosed, tabHosts = {}, onTabsChanged, tabInteractions }, ref) {
+  BrowserPanel: forwardRef<BrowserPanelHandle, BrowserPanelProps>(function BrowserFixture({ onLastTabClosed, onTabClosed, onTabsChanged }, ref) {
     const [active, setActive] = useState("fixture-browser-1");
     const [ids, setIds] = useState(() => Array.from({ length: browserFixtureCount }, (_, index) => `fixture-browser-${index + 1}`));
-    const panel = useAppStore(state => state.rightStackTab);
     useEffect(() => { browserFixtureMounts++; return () => { browserFixtureMounts--; }; }, []);
     useEffect(() => { onTabsChanged?.(ids.map(id => ({
-      id, title:id === "fixture-browser-1" ? "浏览器" : `浏览器 ${id.split("-").at(-1)}`, active:active === id,
+      id, title:id === "fixture-browser-1" ? "浏览器" : `浏览器 ${id.split("-").at(-1)}`, active:active === id, url: "", loading: false,
     }))); }, [active, ids, onTabsChanged]);
-    useImperativeHandle(ref, () => ({ close: async id => {
+    useImperativeHandle(ref, () => ({ activate: id => { setActive(id); useAppStore.getState().setRightStackTab("browser"); }, close: async id => {
       if (!await browserCloseMock(id)) return false;
       const wasActive = active === id, index = ids.indexOf(id), remaining = ids.filter(value => value !== id);
       setIds(remaining);
@@ -89,13 +88,7 @@ vi.mock("../panels/BrowserPanel", () => ({
     } }));
     return <><div>Browser Control panel<button onClick={onLastTabClosed}>Close last browser tab fixture</button>
       <button onClick={() => { useAppStore.getState().setRightStackTab("files"); onLastTabClosed?.(); }}>Replace new tab with files fixture</button></div>
-      {ids.map(id => {
-        const label = id === "fixture-browser-1" ? "浏览器" : `浏览器 ${id.split("-").at(-1)}`;
-        return tabHosts[id] ? createPortal(<div {...tabInteractions?.(id)} data-sidebar-tab-frame="browser">
-          <button role="tab" data-sidebar-tab="browser" aria-label={`打开${label}`} aria-selected={active === id && panel === "browser"}
-            onClick={() => { setActive(id); useAppStore.getState().setRightStackTab("browser"); }}>{label}</button>
-        </div>,tabHosts[id],id) : null;
-      })}</>;
+    </>;
   }),
 }));
 
@@ -112,7 +105,7 @@ vi.mock("../panels/TerminalPanel", () => ({
     const [tabs, setTabs] = useState(() => Array.from({ length: terminalFixtureCount }, (_, index) => ({ id: `fixture-terminal-${index + 1}`, title: `终端 ${index + 1}` })));
     const active = useAppStore(state => state.activeTerminalSessionId);
     const panel = useAppStore(state => state.rightStackTab);
-    useEffect(() => { props.onTabsChanged?.(tabs.map(tab => ({ ...tab, active: tab.id === active }))); }, [tabs, active, props.onTabsChanged]);
+    useEffect(() => { props.onTabsChanged?.(tabs.map(tab => ({ ...tab, status: "running" as const, closing: false, active: tab.id === active }))); }, [tabs, active, props.onTabsChanged]);
     const close = async (id: string) => {
       if (!await terminalCloseMock(id)) return false;
       const wasActive = useAppStore.getState().activeTerminalSessionId === id;
@@ -128,7 +121,7 @@ vi.mock("../panels/TerminalPanel", () => ({
         const tab = { id: `fixture-terminal-${count}`, title: `终端 ${count}` }; setTabs(current => [...current, tab]); useAppStore.getState().setActiveTerminalSession(tab.id); },
       close, refresh: async () => {}, clear: async () => {},
     }));
-    return <><div>Terminal panel<textarea aria-label="terminal fixture reading state" /></div>{tabs.map(tab => props.tabHosts?.[tab.id] ? createPortal(<div {...props.tabInteractions?.(tab.id)} data-sidebar-tab-frame="terminal">
+    return <><div>Terminal panel<textarea aria-label="terminal fixture reading state" /></div>{!props.externalTabs && tabs.map(tab => props.tabHosts?.[tab.id] ? createPortal(<div {...props.tabInteractions?.(tab.id)} data-sidebar-tab-frame="terminal">
       <button type="button" role="tab" id={`${props.tabIdPrefix}-${tab.id}`} aria-label={tab.title} aria-selected={tab.id === active && panel === "terminal"}
         onClick={() => { props.onActivateTab?.(); useAppStore.getState().setActiveTerminalSession(tab.id); }}>{tab.title}</button>
       <button type="button" aria-label={`关闭 ${tab.title}`} onClick={() => { void close(tab.id); }}>×</button>
@@ -422,8 +415,8 @@ describe("SidebarRight activity", () => {
     browserCloseMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     useAppStore.setState({ rightStackTab: "browser", appMode: "cowork", draft: "Keep browser close draft" });
     render(<SidebarRight />);
-    const second = await screen.findByRole("tab", { name: "打开浏览器 2", exact: true });
-    const third = await screen.findByRole("tab", { name: "打开浏览器 3", exact: true });
+    const second = await screen.findByRole("tab", { name: "浏览器 2", exact: true });
+    const third = await screen.findByRole("tab", { name: "浏览器 3", exact: true });
     act(() => useAppStore.getState().setRightStackTab("files"));
     const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
     fireEvent.click(second);
@@ -438,7 +431,7 @@ describe("SidebarRight activity", () => {
     expect(second.getAttribute("aria-selected")).toBe("true");
     expect(useAppStore.getState()).toMatchObject({ rightStackTab: "browser", rightPanelOpen: true, draft: "Keep browser close draft" });
     closeSecond();
-    await waitFor(() => expect(screen.queryByRole("tab", { name: "打开浏览器 2", exact: true })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "浏览器 2", exact: true })).toBeNull());
     await waitFor(() => expect(third.getAttribute("aria-selected")).toBe("true"));
     await waitFor(() => expect(document.activeElement).toBe(third));
     fireEvent(window, new Event("close-tab"));
@@ -452,14 +445,14 @@ describe("SidebarRight activity", () => {
     browserCloseMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     useAppStore.setState({ rightStackTab: "browser", appMode: "cowork", draft: "Keep close others draft" });
     render(<SidebarRight />);
-    await screen.findByRole("tab", { name: "打开浏览器 2", exact: true });
+    await screen.findByRole("tab", { name: "浏览器 2", exact: true });
     act(() => useAppStore.getState().setRightStackTab("files"));
     const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
     fireEvent.contextMenu(files, { clientX: 100, clientY: 80 });
     fireEvent.click(screen.getByRole("menuitem", { name: "关闭其他标签页" }));
     await waitFor(() => expect(browserCloseMock).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(screen.queryByRole("tab", { name: "打开浏览器 2", exact: true })).toBeNull());
-    expect(screen.getByRole("tab", { name: "打开浏览器", exact: true })).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "浏览器 2", exact: true })).toBeNull());
+    expect(screen.getByRole("tab", { name: "浏览器", exact: true })).toBeTruthy();
     expect(files.getAttribute("aria-selected")).toBe("true");
     expect(useAppStore.getState()).toMatchObject({ rightStackTab: "files", rightPanelOpen: true, draft: "Keep close others draft" });
   });
@@ -469,7 +462,7 @@ describe("SidebarRight activity", () => {
     render(<SidebarRight />);
     const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
     act(() => useAppStore.getState().setRightStackTab("browser"));
-    const browser = await screen.findByRole("tab", { name: "打开浏览器", exact: true });
+    const browser = await screen.findByRole("tab", { name: "浏览器", exact: true });
     act(() => useAppStore.getState().setRightStackTab("preview"));
     await screen.findByRole("tab", { name: "打开预览", exact: true });
     fireEvent.click(browser);
@@ -487,7 +480,7 @@ describe("SidebarRight activity", () => {
     browserCloseMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     useAppStore.setState({ conversationId: "close-owner-a", rightStackTab: "browser", appMode: "cowork" });
     render(<SidebarRight />);
-    await screen.findByRole("tab", { name: "打开浏览器 2", exact: true });
+    await screen.findByRole("tab", { name: "浏览器 2", exact: true });
     act(() => useAppStore.getState().setRightStackTab("files"));
     fireEvent.contextMenu(await screen.findByRole("tab", { name: "打开文件", exact: true }), { clientX: 100, clientY: 80 });
     fireEvent.click(screen.getByRole("menuitem", { name: "关闭其他标签页" }));
@@ -504,8 +497,8 @@ describe("SidebarRight activity", () => {
     browserFixtureCount = 2;
     useAppStore.setState({ rightStackTab: "browser", appMode: "cowork", draft: "Keep native tab draft" });
     render(<SidebarRight />);
-    const first = await screen.findByRole("tab", { name: "打开浏览器", exact: true });
-    const second = await screen.findByRole("tab", { name: "打开浏览器 2", exact: true });
+    const first = await screen.findByRole("tab", { name: "浏览器", exact: true });
+    const second = await screen.findByRole("tab", { name: "浏览器 2", exact: true });
     act(() => useAppStore.getState().setRightStackTab("files"));
     const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
     fireEvent(window, new Event("next-tab"));
@@ -522,14 +515,14 @@ describe("SidebarRight activity", () => {
     browserFixtureCount = 2;
     useAppStore.setState({ conversationId: "number-owner", rightStackTab: "browser", appMode: "cowork", settingsOpen: false, skillsMarketplaceOpen: false, projectsOpen: false, draft: "Keep numbered tab draft" });
     render(<SidebarRight />);
-    const second = await screen.findByRole("tab", { name: "打开浏览器 2", exact: true });
+    const second = await screen.findByRole("tab", { name: "浏览器 2", exact: true });
     fireEvent(window, new CustomEvent("select-numbered-tab", { detail: { index: 1, conversationId: "number-owner" } }));
     await waitFor(() => expect(second.getAttribute("aria-selected")).toBe("true"));
     const dirtyTab = { id: "kept-native", path: "C:/kept-native.ts", content: "Native focus unsaved", original: "Disk", loading: false };
     act(() => useAppStore.setState({ appMode: "code", editorTabs: [dirtyTab], activeTabPath: dirtyTab.path,
       panelSlots: [{ id: "chat", kind: "chat" }, { id: "editor", kind: "editor", focused: true }] }));
     fireEvent(window, new CustomEvent("select-numbered-tab", { detail: { index: 0, conversationId: "number-owner", surface: "sidebar" } }));
-    await waitFor(() => expect(screen.getByRole("tab", { name: "打开浏览器", exact: true }).getAttribute("aria-selected")).toBe("true"));
+    await waitFor(() => expect(screen.getByRole("tab", { name: "浏览器", exact: true }).getAttribute("aria-selected")).toBe("true"));
     expect(useAppStore.getState().editorTabs).toMatchObject([dirtyTab]);
     act(() => useAppStore.setState({ appMode: "cowork" }));
     act(() => useAppStore.getState().setRightStackTab("files"));
@@ -693,8 +686,8 @@ describe("SidebarRight activity", () => {
     browserFixtureCount = 2;
     useAppStore.setState({ rightStackTab: "browser", appMode: "cowork" });
     render(<SidebarRight />);
-    const first = await screen.findByRole("tab", {name:"打开浏览器",exact:true});
-    const second = await screen.findByRole("tab", {name:"打开浏览器 2",exact:true});
+    const first = await screen.findByRole("tab", {name:"浏览器",exact:true});
+    const second = await screen.findByRole("tab", {name:"浏览器 2",exact:true});
     act(() => useAppStore.getState().setRightStackTab("diff"));
     const changes = await screen.findByRole("tab", {name:"打开变更",exact:true});
     expect(first.getAttribute("aria-selected")).toBe("false");
@@ -710,9 +703,9 @@ describe("SidebarRight activity", () => {
     fireEvent.pointerDown(changes, { button: 0, pointerId: 1, clientX: 250, clientY: 20 });
     fireEvent.pointerMove(changes.parentElement!, { pointerId: 1, clientX: 110, clientY: 20 });
     fireEvent.pointerUp(changes.parentElement!, { pointerId: 1, clientX: 110, clientY: 20 });
-    expect(screen.getAllByRole("tab").map(tab => tab.getAttribute("aria-label"))).toEqual(["打开浏览器","打开变更","打开浏览器 2"]);
+    expect(screen.getAllByRole("tab").map(tab => tab.getAttribute("aria-label") || tab.textContent)).toEqual(["浏览器","打开变更","浏览器 2"]);
     expect(browserFixtureMounts).toBe(1);
-    expect(screen.getByRole("tab", {name:"打开浏览器 2",exact:true})).toBe(second);
+    expect(screen.getByRole("tab", {name:"浏览器 2",exact:true})).toBe(second);
     fireEvent.keyDown(first,{key:"ArrowRight"});
     expect(document.activeElement).toBe(changes);
     fireEvent.keyDown(changes,{key:"ArrowRight"});
@@ -727,11 +720,11 @@ describe("SidebarRight activity", () => {
   it("replaces the new browser tab with the requested Files surface without closing the sidebar", async () => {
     useAppStore.setState({ rightStackTab:"browser", appMode:"cowork" });
     render(<SidebarRight />);
-    await screen.findByRole("tab", {name:"打开浏览器",exact:true});
+    await screen.findByRole("tab", {name:"浏览器",exact:true});
     fireEvent.click(screen.getByText("Replace new tab with files fixture"));
     await screen.findByText("Files panel");
     expect(useAppStore.getState()).toMatchObject({rightStackTab:"files",rightPanelOpen:true,quickOpenVisible:false});
-    expect(screen.queryByRole("tab", {name:"打开浏览器",exact:true})).toBeNull();
+    expect(screen.queryByRole("tab", {name:"浏览器",exact:true})).toBeNull();
   });
 
   it("returns to the adjacent panel when the browser closes its last native tab", async () => {
@@ -744,7 +737,7 @@ describe("SidebarRight activity", () => {
     fireEvent.click(screen.getByText("Close last browser tab fixture"));
     expect(useAppStore.getState().rightStackTab).toBe("diff");
     expect(useAppStore.getState().rightPanelOpen).toBe(true);
-    expect(screen.queryByRole("tab", { name: "打开浏览器" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "浏览器" })).toBeNull();
   });
 
   it("starts with one quiet primary tab and keeps other panels in the launcher", () => {
@@ -784,7 +777,7 @@ describe("SidebarRight activity", () => {
     expect(track.style.getPropertyValue("--sidebar-tabs-width")).toBe("240px");
 
     act(() => useAppStore.getState().setRightStackTab("browser"));
-    await screen.findByRole("tab", { name: "打开浏览器" });
+    await screen.findByRole("tab", { name: "浏览器" });
     act(() => useAppStore.getState().setRightStackTab("terminal"));
     await screen.findByRole("tab", { name: "终端 1" });
     // Three old 240px frames can still occupy 720px while their new widths animate.
@@ -792,11 +785,11 @@ describe("SidebarRight activity", () => {
     Object.defineProperty(track, "clientWidth", { configurable: true, value: 480 });
     act(() => notifyTabResize());
     expect(screen.queryByRole("button", { name: "已打开的面板" })).toBeNull();
-    expect(Array.from(track.children).every(slot => slot.classList.contains("mc-sidebar-right-tab-slot"))).toBe(true);
-    expect(Array.from(track.children).map(slot => slot.querySelector("[data-sidebar-tab-frame]")?.getAttribute("data-sidebar-tab-frame"))).toEqual(["diff", "browser", "terminal"]);
+    expect(Array.from(track.querySelector(".mc-sidebar-right-tab-row")!.children).every(slot => slot.classList.contains("mc-sidebar-right-tab-slot"))).toBe(true);
+    expect(Array.from(track.querySelector(".mc-sidebar-right-tab-row")!.children).map(slot => slot.querySelector("[data-sidebar-tab-frame]")?.getAttribute("data-sidebar-tab-frame"))).toEqual(["diff", "browser", "terminal"]);
     expect(parseFloat(track.style.getPropertyValue("--sidebar-tab-width"))).toBeCloseTo(566 / 3);
     expect(track.style.getPropertyValue("--sidebar-tabs-width")).toBe("566px");
-    expect(track.dataset.animateWidth).toBe("true");
+    expect(track.dataset.animateWidth).toBe("false");
     const terminalDraft = screen.getByRole("textbox", { name: "terminal fixture reading state" });
     fireEvent.change(terminalDraft, { target: { value: "Keep terminal input" } });
 
@@ -2291,18 +2284,18 @@ describe("SidebarRight diagnostics", () => {
       rightStackTab: "browser",
     });
     render(<SidebarRight />);
-    expect(await screen.findByRole("tab", { name: "打开浏览器" })).toBeTruthy();
+    expect(await screen.findByRole("tab", { name: "浏览器" })).toBeTruthy();
 
     act(() => useAppStore.getState().setRightStackTab("files"));
     expect(await screen.findByRole("tab", { name: "打开文件" })).toBeTruthy();
-    expect(screen.getByRole("tab", { name: "打开浏览器" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "浏览器" })).toBeTruthy();
 
     act(() => useAppStore.setState({ conversationId: "conv-tab-b", rightStackTab: "tasks" }));
     await waitFor(() => expect(screen.getByRole("tab", { name: "打开上下文" })).toBeTruthy());
-    expect(screen.queryByRole("tab", { name: "打开浏览器" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "浏览器" })).toBeNull();
 
     act(() => useAppStore.setState({ conversationId: "conv-tab-a", rightStackTab: "files" }));
-    await waitFor(() => expect(screen.getByRole("tab", { name: "打开浏览器" })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole("tab", { name: "浏览器" })).toBeTruthy());
     expect(screen.getByRole("tab", { name: "打开文件" }).getAttribute("aria-selected")).toBe("true");
   });
 

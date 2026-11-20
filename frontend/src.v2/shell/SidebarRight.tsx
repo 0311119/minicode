@@ -30,6 +30,9 @@ import { fileWorkspaceScope } from "../protocol/file-workspace";
 import { fileIcon } from "../lib/file-icons";
 import { workspaceFileTabMenuItems } from "./WorkspaceFileTabs";
 import { ContextMenu } from "../components/ContextMenu";
+import { PanelTabStrip } from "./PanelTabStrip";
+import { BrowserTab } from "../panels/BrowserTab";
+import { TerminalTab } from "../panels/TerminalTab";
 import type { BrowserPanelHandle, BrowserTabSummary } from "../panels/BrowserPanel";
 import type { TerminalPanelHandle, TerminalTabSummary } from "../panels/TerminalPanel";
 import { formatShortcut } from "../lib/keyboard-shortcuts";
@@ -178,8 +181,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   }, []);
   const [openedPanelPosition, setOpenedPanelPosition] = useState<{ x: number; y: number } | null>(null);
   const [tabMenu, setTabMenu] = useState<{ key: string; x: number; y: number } | null>(null);
-  const [tabsOverflow, setTabsOverflow] = useState(false);
-  const measuredTabsOverflow = useRef(false);
+  const [draggingTab, setDraggingTab] = useState(false);
+  const reducedMotion = useAppStore(s => s.reducedMotion);
   const [viewport, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight });
   const [measuredMainContentWidth, setMeasuredMainContentWidth] = useState<number | null>(null);
   useEffect(() => {
@@ -200,10 +203,6 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => () => resizeCleanupRef.current?.(), []);
   const tabListRef = useRef<HTMLDivElement | null>(null);
-  const tabContentRef = useRef<HTMLDivElement | null>(null);
-  const tabActionsRef = useRef<HTMLDivElement | null>(null);
-  const overflowActionRef = useRef<HTMLButtonElement | null>(null);
-  const tabLayoutRef = useRef<{ track: HTMLDivElement; width: number; count: number; scope: string } | null>(null);
   const tabFocusFrame = useRef<number | null>(null);
   const cancelTabFocus = () => { if (tabFocusFrame.current !== null) window.cancelAnimationFrame(tabFocusFrame.current); tabFocusFrame.current = null; };
   useEffect(() => () => cancelTabFocus(), []);
@@ -258,23 +257,6 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const [terminalTabs, setTerminalTabs] = useState<TerminalTabSummary[]>([]);
   const terminalPanelRef = useRef<TerminalPanelHandle>(null);
   const browserPanelRef = useRef<BrowserPanelHandle>(null);
-  const [nativeTabHosts, setNativeTabHosts] = useState<Record<string, HTMLElement>>({});
-  const nativeHostCallbacks = useRef(new Map<string, (node: HTMLDivElement | null) => void>());
-  const nativeHostRef = (key: string) => {
-    if (!nativeHostCallbacks.current.has(key)) nativeHostCallbacks.current.set(key, node => {
-      setNativeTabHosts(current => {
-        const next = { ...current };
-        if (node) next[key] = node;
-        else delete next[key];
-        return next;
-      });
-    });
-    return nativeHostCallbacks.current.get(key)!;
-  };
-  const browserTabHosts = useMemo(() => Object.fromEntries(Object.entries(nativeTabHosts)
-    .filter(([key]) => key.startsWith("browser:")).map(([key, node]) => [key.slice(8), node])), [nativeTabHosts]);
-  const terminalTabHosts = useMemo(() => Object.fromEntries(Object.entries(nativeTabHosts)
-    .filter(([key]) => key.startsWith("terminal:")).map(([key, node]) => [key.slice(9), node])), [nativeTabHosts]);
   const [tabOrder, setTabOrder] = useState<string[]>([]);
   const tabPointerDrag = useRef<{ key: string; pointerId: number; x: number; y: number; active: boolean; element: HTMLDivElement } | null>(null);
   const suppressTabClick = useRef(false);
@@ -302,7 +284,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     setTabOrder(current => current.filter(key => live.has(key)));
   }, [sharedTabKeys]);
   const activateSharedTab = (key: string) => {
-    const frame = Array.from(tabListRef.current!.querySelectorAll<HTMLElement>("[data-workspace-tab-key]"))
+    const frame = Array.from(tabListRef.current!.querySelectorAll<HTMLElement>('[data-panel-tab-present="true"] [data-workspace-tab-key]'))
       .find(node => node.dataset.workspaceTabKey === key)!;
     const button = frame.querySelector<HTMLButtonElement>('button[role="tab"]')!;
     button.click(); button.focus();
@@ -315,6 +297,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     const drag = tabPointerDrag.current;
     if (!drag) return;
     tabPointerDrag.current = null;
+    setDraggingTab(false);
     suppressTabClick.current = drag.active;
     if (drag.element.hasPointerCapture(drag.pointerId)) drag.element.releasePointerCapture(drag.pointerId);
   };
@@ -322,7 +305,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const tabInteractions = (key: string): React.HTMLAttributes<HTMLDivElement> & { "data-workspace-tab-key": string } => ({
     "data-workspace-tab-key": key,
     style: { touchAction: "none" },
-    onMouseDown: cancelTabFocus,
+    onMouseDown: event => { cancelTabFocus(); if (event.button === 1) event.preventDefault(); },
+    onAuxClick: event => { if (event.button === 1) { event.preventDefault(); event.stopPropagation(); void closeSharedTabs([key]); } },
     onContextMenu: event => { event.preventDefault(); event.stopPropagation(); setTabMenu({ key, x: event.clientX, y: event.clientY }); },
     onPointerDown: event => {
       suppressTabClick.current = false;
@@ -337,10 +321,11 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       if (!drag.active) {
         if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
         drag.active = true;
+        setDraggingTab(true);
         drag.element.setPointerCapture(drag.pointerId);
       }
       event.preventDefault(); event.stopPropagation();
-      const frames = Array.from(tabListRef.current!.querySelectorAll<HTMLElement>("[data-workspace-tab-key]"));
+      const frames = Array.from(tabListRef.current!.querySelectorAll<HTMLElement>('[data-panel-tab-present="true"] [data-workspace-tab-key]'));
       const others = frames.filter(frame => frame.dataset.workspaceTabKey !== drag.key);
       const position = others.findIndex(frame => { const bounds = frame.getBoundingClientRect(); return event.clientX <= bounds.left + bounds.width / 2; });
       const keys = others.map(frame => frame.dataset.workspaceTabKey!);
@@ -353,14 +338,17 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     onClickCapture: event => { if (suppressTabClick.current && event.detail > 0) { event.preventDefault(); event.stopPropagation(); } suppressTabClick.current = false; },
     onKeyDown: event => {
       cancelTabFocus();
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      if (event.defaultPrevented || !["ArrowLeft", "ArrowRight", "Home", "End", "Delete"].includes(event.key)) return;
       const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[role="tab"]');
       if (!button) return;
+      if (event.key === "Delete") { event.preventDefault(); event.stopPropagation(); void closeSharedTabs([key]); return; }
+      if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
       event.preventDefault(); event.stopPropagation();
-      const buttons = Array.from(tabListRef.current!.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
+      const buttons = Array.from(tabListRef.current!.querySelectorAll<HTMLButtonElement>('[data-panel-tab-present="true"] button[role="tab"]'));
       const current = buttons.indexOf(button);
+      const rtl = getComputedStyle(tabListRef.current!).direction === "rtl";
       const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
-        : (current + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length;
+        : (current + ((event.key === "ArrowRight") !== rtl ? 1 : -1) + buttons.length) % buttons.length;
       buttons[next].click(); buttons[next].focus();
     },
   });
@@ -511,7 +499,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       window.removeEventListener("close-tab", run);
       window.removeEventListener("select-numbered-tab", run);
     };
-  }, [initialTab, visible, orderedTabs, browserTabs, terminalTabs, browserTabHosts, closeOpenTab]);
+  }, [initialTab, visible, orderedTabs, browserTabs, terminalTabs, closeOpenTab]);
   useEffect(() => {
     if (rightPanelOpen && (activeTab !== "sidechat" || sideChatOpen)) addOpenTab(activeTab);
   }, [activeTab, addOpenTab, rightPanelOpen, sideChatOpen]);
@@ -541,65 +529,6 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     }
   }, [conversationId, embedded, mcpAppEntries, rightPanelOpen]);
 
-  const lastRevealTargetRef = useRef<string | null>(null);
-  const lastTrackWidthRef = useRef<number | null>(null);
-  useLayoutEffect(() => {
-    const track = tabListRef.current!;
-    const content = tabContentRef.current!;
-    const actions = tabActionsRef.current!;
-    const activeBrowserId = browserTabs.find((tab) => tab.active)?.id ?? "";
-    const activeTerminalId = terminalTabs.find((tab) => tab.active)?.id ?? "";
-    const revealKey = `${tabScopeKey}|${activeTab}|${activeBrowserId}|${activeTerminalId}|${Boolean(titlebar)}`;
-    const revealActive = () => {
-      const target = track.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.closest<HTMLElement>("[data-workspace-tab-key]");
-      if (!target) return false;
-      target.scrollIntoView?.({ inline: "nearest", block: "nearest" });
-      return true;
-    };
-    if (lastRevealTargetRef.current !== revealKey) {
-      if (revealActive()) lastRevealTargetRef.current = revealKey;
-    }
-    const updateLayout = () => {
-      // Sticky actions keep their width; every tab shares the remaining space.
-      const contentWidth = parseFloat(getComputedStyle(content).width);
-      const actionStyle = getComputedStyle(actions);
-      const availableWidth = Math.round(contentWidth - parseFloat(actionStyle.width));
-      const count = orderedTabs.length;
-      const previous = tabLayoutRef.current;
-      if (contentWidth > 0 && (previous?.track !== track || previous.width !== availableWidth || previous.count !== count || previous.scope !== tabScopeKey)) {
-        const width = Math.max(90, Math.min(240, availableWidth / Math.max(1, count)));
-        const animate = previous?.track === track && previous.scope === tabScopeKey && previous.width === availableWidth && count > previous.count && !tabPointerDrag.current?.active;
-        track.dataset.animateWidth = String(animate);
-        track.style.setProperty("--sidebar-tab-width", `${width}px`);
-        track.style.setProperty("--sidebar-tabs-width", `${width * count}px`);
-        tabLayoutRef.current = { track, width: availableWidth, count, scope: tabScopeKey };
-      }
-      const width = track.clientWidth;
-      const prevWidth = lastTrackWidthRef.current;
-      lastTrackWidthRef.current = width;
-      const chooser = overflowActionRef.current;
-      const chooserWidth = chooser === null ? 0
-        : parseFloat(getComputedStyle(chooser).width) + parseFloat(actionStyle.columnGap);
-      // A width transition can temporarily overflow even when every target fits.
-      // Before the container is measurable, retain the mounted scroller's result.
-      const overflowed = contentWidth > 0
-        ? count * 90 > availableWidth + chooserWidth
-        : track.scrollWidth > width;
-      if (overflowed !== measuredTabsOverflow.current) {
-        measuredTabsOverflow.current = overflowed;
-        setTabsOverflow(overflowed);
-      }
-      if (overflowed && prevWidth !== null && width !== prevWidth && (width < prevWidth || prevWidth === 0)) {
-        revealActive();
-      }
-    };
-    updateLayout();
-    const observer = new ResizeObserver(updateLayout);
-    observer.observe(content);
-    observer.observe(actions);
-    observer.observe(track);
-    return () => observer.disconnect();
-  }, [tabScopeKey, activeTab, openTabIds, browserTabs, terminalTabs, browserTabHosts, tabOrder, titlebar, orderedTabs.length]);
 
   useEffect(() => {
     if (diffReview || gitChangeCount > 0) addOpenTab("diff");
@@ -727,10 +656,17 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
         style={titlebar ? { width: ownerVisible ? `calc(${sidebarWidth}px - var(--titlebar-panel-toggle-space))` : 0 } : undefined}>
         {expanded && <button type="button" className="mc-sidebar-return-chat" aria-label={tr("返回主聊天")} title={tr("返回主聊天")}
           onClick={() => setRightPanelExpanded(false)}><MessageCircle size={15} /><span>{mainConversationTitle}</span></button>}
-        <div ref={tabContentRef} className="mc-sidebar-right-tab-content">
-          <div ref={tabListRef} className="mc-sidebar-right-tabs" role="tablist" aria-label={tr("右侧栏面板")}>
-          {orderedTabs.map(({ panel: t, nativeId, key }) => nativeId ? <div key={key} ref={nativeHostRef(key)} className={`mc-sidebar-right-tab-slot ${t.id === "browser" ? "mc-sidebar-browser-tab-host" : "mc-terminal-tab-host"}`} /> : (
-            <div key={key} className="mc-sidebar-right-tab-slot">
+        <PanelTabStrip key={tabScopeKey} ref={tabListRef} scope={tabScopeKey} label={tr("右侧栏面板")}
+          dragging={draggingTab} reducedMotion={reducedMotion} tabs={orderedTabs.map(({ panel: t, nativeId, key }) => ({
+            key, active: t.id === activeTab && (!nativeId || Boolean(nativeTabActive({ key, panel: t, nativeId, label: t.label }))),
+            className: nativeId ? t.id === "browser" ? "mc-sidebar-browser-tab-host" : "mc-terminal-tab-host" : undefined,
+            render: disabled => nativeId ? t.id === "browser"
+              ? <BrowserTab tab={browserTabs.find(tab => tab.id === nativeId)!} selected={activeTab === "browser" && Boolean(browserTabs.find(tab => tab.id === nativeId)?.active)}
+                  shared disabled={disabled} interactions={tabInteractions(key)} onActivate={() => browserPanelRef.current!.activate(nativeId)} onClose={() => void browserPanelRef.current!.close(nativeId)} />
+              : <TerminalTab tab={terminalTabs.find(tab => tab.id === nativeId)!} selected={activeTab === "terminal" && Boolean(terminalTabs.find(tab => tab.id === nativeId)?.active)}
+                  disabled={disabled} tabIdPrefix="right-terminal-tab" panelId="right-panel-terminal" interactions={tabInteractions(key)}
+                  onActivate={() => { activateTab("terminal"); useAppStore.getState().setActiveTerminalSession(nativeId); }} onClose={() => void terminalPanelRef.current!.close(nativeId)} />
+              : (
               <div
                 {...tabInteractions(key)}
                 className="mc-sidebar-right-tab-frame"
@@ -740,6 +676,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
                 <button
                   type="button"
                   role="tab"
+                  disabled={disabled}
                   id={`right-tab-${t.id}`}
                   aria-selected={activeTab === t.id}
                   tabIndex={activeTab === t.id ? 0 : -1}
@@ -756,7 +693,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
                 </button>
                 {(
                   <button
-                    type="button"
+                    type="button" data-panel-tab-close disabled={disabled}
                     title={tr("关闭{label}标签页", { label: t.label })}
                     aria-label={tr("关闭{label}标签页", { label: t.label })}
                     onClick={(event) => {
@@ -769,12 +706,10 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
                   </button>
                 )}
               </div>
-            </div>
-          ))}
-          </div>
-          <div ref={tabActionsRef} className="mc-sidebar-right-actions mc-sidebar-right-tab-actions" data-testid="right-sidebar-tab-actions">
+            ),
+          }))} actions={tabsOverflow => <>
             {tabsOverflow && <button
-              ref={overflowActionRef}
+              data-panel-tab-overflow
               type="button"
               className="mc-sidebar-right-action mc-icon-button"
               aria-label={tr("已打开的面板")}
@@ -797,8 +732,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
             >
               <Plus size={16} aria-hidden="true" />
             </button>
-          </div>
-        </div>
+          </>} />
         <div className="mc-sidebar-right-actions" data-testid="right-sidebar-actions">
           {canExpand && <button
             type="button"
@@ -933,14 +867,14 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
             <ChunkErrorBoundary>
               <Suspense fallback={<PanelSkeleton kind="browser" />}>
                 <SafeBoundary fallback={<PanelErrorFallback panelName={tr("浏览器")} />}>
-                  <LazyBrowserPanel ref={browserPanelRef} tabHosts={browserTabHosts} tabInteractions={id => tabInteractions(`browser:${id}`)} onTabsChanged={setBrowserTabs} onTabClosed={(id, active) => nativeTabClosed("browser", id, active)} onLastTabClosed={() => closeOpenTab("browser")} />
+                  <LazyBrowserPanel ref={browserPanelRef} externalTabs onTabsChanged={setBrowserTabs} onTabClosed={(id, active) => nativeTabClosed("browser", id, active)} onLastTabClosed={() => closeOpenTab("browser")} />
                 </SafeBoundary>
               </Suspense>
             </ChunkErrorBoundary>
           )}
           {panelTab === "terminal" && (embedded || rightPanelOpen) && <Suspense fallback={<PanelSkeleton kind="terminal" />}>
-            <LazyTerminalPanel ref={terminalPanelRef} visible={ownerVisible && activeTab === "terminal"} tabHosts={terminalTabHosts}
-              tabIdPrefix="right-terminal-tab" panelId="right-panel-terminal" tabInteractions={id => tabInteractions(`terminal:${id}`)}
+            <LazyTerminalPanel ref={terminalPanelRef} visible={ownerVisible && activeTab === "terminal"} externalTabs
+              tabIdPrefix="right-terminal-tab" panelId="right-panel-terminal"
               onTabsChanged={setTerminalTabs} onActivateTab={() => activateTab("terminal")}
               onTabClosed={(id, active) => nativeTabClosed("terminal", id, active)} onLastTabClosed={() => closeOpenTab("terminal")} />
           </Suspense>}

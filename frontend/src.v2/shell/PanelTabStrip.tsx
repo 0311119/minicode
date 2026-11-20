@@ -1,0 +1,194 @@
+import { createContext, forwardRef, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { AnimatePresence, motion, useIsPresent, usePresenceData } from "motion/react";
+import { desktop } from "../desktop/runtime";
+
+const ease = [1 / 3, 2 / 3, 2 / 3, 1] as const;
+const enter = { duration: 0.2, ease };
+const exit = { duration: 0.1, ease };
+const instant = { duration: 0 };
+const MotionEnvironment = createContext({ reducedMotion: false, dragging: false });
+
+export type PanelTabItem = { key: string; active: boolean; className?: string; render: (disabled: boolean) => ReactNode };
+type CloseLock = {
+  count: number; width: number; leadingSpace: number; scrollOffset: number; scrollWidth: number;
+  stripWidth: number; scrollerExtraWidth: number;
+  pendingClose: { key: string; wasLast: boolean; width: number } | null;
+};
+
+function PanelTabSlot({ tab, width, animateLayout, animateWidth, animatePosition, transition }: {
+  tab: PanelTabItem; width: number; animateLayout: boolean; animateWidth: boolean; animatePosition: boolean;
+  transition: typeof enter;
+}) {
+  const present = useIsPresent();
+  const opening = usePresenceData() === "opening";
+  const environment = useContext(MotionEnvironment);
+  const animateExit = !environment.reducedMotion && !environment.dragging;
+  const slot = useRef<HTMLDivElement>(null);
+  const revealed = useRef(false);
+  const [completedWidth, setCompletedWidth] = useState<number | null>(null);
+  const settled = completedWidth === width;
+  if (completedWidth !== null && (!present || !settled)) setCompletedWidth(null);
+  return <motion.div ref={slot} className={`mc-sidebar-right-tab-slot ${tab.className ?? ""}`}
+    data-panel-tab-present={present} aria-hidden={!present || undefined} {...(!present ? { inert: "" } : {})}
+    initial={animateLayout ? { width: 0 } : false} animate={{ width }}
+    exit={{ width: 0, transition: animateExit ? exit : instant }} layout="position"
+    transition={{ width: animateWidth && (!present || !settled) ? transition : instant, layout: animatePosition ? transition : instant }}
+    style={{ display: !present && opening ? "none" : undefined }}
+    onAnimationComplete={() => {
+      if (!present || settled) return;
+      setCompletedWidth(width);
+      const first = !revealed.current;
+      revealed.current = true;
+      if (animateLayout && tab.active && first) slot.current!.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+    }}>
+    <div className="mc-sidebar-right-tab-face">{tab.render(!present)}</div>
+  </motion.div>;
+}
+
+/** Owns only header presentation. Browser views and terminal sessions stay with their panels. */
+export const PanelTabStrip = forwardRef<HTMLDivElement, {
+  scope: string; tabs: PanelTabItem[]; label: string; dragging: boolean; reducedMotion: boolean;
+  actions: (overflow: boolean) => ReactNode;
+}>(function PanelTabStrip({ scope, tabs, label, dragging, reducedMotion, actions }, ref) {
+  const content = useRef<HTMLDivElement>(null);
+  const track = useRef<HTMLDivElement | null>(null);
+  const row = useRef<HTMLDivElement>(null);
+  const actionBar = useRef<HTMLDivElement>(null);
+  const [measurement, setMeasurement] = useState<{ available: number | null; overflow: boolean }>({ available: null, overflow: false });
+  const [lock, setLock] = useState<CloseLock | null>(null);
+  const release = useCallback(() => setLock(null), []);
+  const [history, setHistory] = useState({ scope, count: tabs.length, opening: false });
+  const [completedCount, setCompletedCount] = useState(tabs.length);
+  const changingScope = history.scope !== scope;
+  if (tabs.length && lock?.pendingClose && !tabs.some(tab => tab.key === lock.pendingClose!.key)) {
+    const tail = lock.pendingClose.wasLast && lock.leadingSpace + lock.pendingClose.width >= lock.scrollOffset;
+    setLock({ ...lock, pendingClose: null, count: tail ? tabs.length : lock.count,
+      width: tail ? Math.min(240, (tabs.length * lock.width + lock.pendingClose.width + lock.leadingSpace - lock.scrollOffset) / tabs.length) : lock.width,
+      leadingSpace: tail ? lock.scrollOffset : lock.leadingSpace + (lock.pendingClose.wasLast ? lock.pendingClose.width : 0) });
+  }
+  if (history.count !== tabs.length || changingScope) {
+    const opening = tabs.length > history.count;
+    setHistory({ scope, count: tabs.length, opening });
+    if ((opening || changingScope) && lock) release();
+    if (opening || changingScope) setCompletedCount(tabs.length);
+  }
+  if (lock && (dragging || tabs.length === 0)) release();
+  const commonWidth = measurement.available === null ? 240 : Math.max(90, Math.min(240, measurement.available / Math.max(1, tabs.length)));
+  const width = Math.max(90, lock?.width ?? commonWidth);
+  const scrollerWidth = Math.max(0, width * tabs.length + (lock?.leadingSpace ?? 0) + (lock?.scrollerExtraWidth ?? 0) - (lock?.scrollOffset ?? 0));
+  const [layout, setLayout] = useState({ scope, available: measurement.available, width, scrollerWidth, count: tabs.length, animate: false });
+  if (layout.scope !== scope || layout.available !== measurement.available || layout.width !== width || layout.scrollerWidth !== scrollerWidth || layout.count !== tabs.length) {
+    setLayout({ scope, available: measurement.available, width, scrollerWidth, count: tabs.length,
+      animate: layout.scope === scope && layout.available === measurement.available });
+  }
+  const animateLayout = !reducedMotion && !dragging && lock === null;
+  const animateWidth = layout.animate && !reducedMotion && !dragging && !lock?.pendingClose;
+  const transition = !history.opening && tabs.length < completedCount ? exit : enter;
+  const activeKey = tabs.find(tab => tab.active)?.key;
+  const reveal = () => {
+    track.current!.querySelector<HTMLElement>('[data-panel-tab-present="true"] [role="tab"][aria-selected="true"]')?.closest<HTMLElement>("[data-workspace-tab-key]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  };
+  useLayoutEffect(reveal, [scope, activeKey]);
+  const measured = useRef(measurement);
+  const lockRef = useRef(lock);
+  lockRef.current = lock;
+  useLayoutEffect(() => {
+    const scroller = track.current!, container = content.current!, controls = actionBar.current!;
+    let lastWidth = scroller.clientWidth;
+    const measure = () => {
+      if (lockRef.current && lockRef.current.stripWidth !== container.offsetWidth) release();
+      const total = parseFloat(getComputedStyle(container).width);
+      const style = getComputedStyle(controls);
+      const available = total > 0 ? Math.round(total - parseFloat(style.width)) : null;
+      const chooser = controls.querySelector<HTMLElement>("[data-panel-tab-overflow]");
+      const chooserWidth = chooser ? parseFloat(getComputedStyle(chooser).width) + parseFloat(style.columnGap) : 0;
+      const overflow = available === null ? scroller.scrollWidth > scroller.clientWidth : tabs.length * 90 > available + chooserWidth;
+      if (available !== measured.current.available || overflow !== measured.current.overflow) {
+        measured.current = { available, overflow };
+        setMeasurement(measured.current);
+      }
+      if (overflow && scroller.clientWidth !== lastWidth && (scroller.clientWidth < lastWidth || lastWidth === 0)) reveal();
+      lastWidth = scroller.clientWidth;
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(container); observer.observe(controls); observer.observe(scroller);
+    return () => observer.disconnect();
+  }, [scope, tabs.length, release]);
+
+  const locked = lock !== null;
+  useEffect(() => {
+    if (!locked) return;
+    const strip = content.current!;
+    const region = strip.closest<HTMLElement>("header.mc-header") ?? strip;
+    const rtl = getComputedStyle(strip).direction === "rtl";
+    let timer: number | undefined;
+    const cancel = () => { window.clearTimeout(timer); timer = undefined; };
+    const leave = () => { if (timer === undefined) timer = window.setTimeout(release, 300); };
+    const unlock = () => { cancel(); release(); };
+    const move = (event: PointerEvent) => {
+      const bounds = region.getBoundingClientRect(), scale = bounds.height / region.offsetHeight;
+      if (event.clientX >= bounds.left - (rtl ? 60 * scale : 0) && event.clientX < bounds.right + (rtl ? 0 : 60 * scale)
+        && event.clientY >= bounds.top && event.clientY < bounds.bottom + 40 * scale) cancel();
+      else leave();
+    };
+    const out = (event: PointerEvent) => { if (event.relatedTarget === null) leave(); };
+    const down = (event: PointerEvent) => { cancel(); if (!strip.contains(event.target as Node)) release(); };
+    document.addEventListener("pointermove", move, true); document.addEventListener("pointerover", move, true);
+    document.addEventListener("pointerout", out, true); document.addEventListener("pointerdown", down, true);
+    document.addEventListener("keydown", unlock, true); document.addEventListener("wheel", unlock, true);
+    document.addEventListener("pointercancel", unlock, true); window.addEventListener("blur", unlock);
+    const unsubscribe = desktop()?.windowControls.onStateChanged(state => { if (!state.isFocused) unlock(); });
+    return () => {
+      cancel(); unsubscribe?.();
+      document.removeEventListener("pointermove", move, true); document.removeEventListener("pointerover", move, true);
+      document.removeEventListener("pointerout", out, true); document.removeEventListener("pointerdown", down, true);
+      document.removeEventListener("keydown", unlock, true); document.removeEventListener("wheel", unlock, true);
+      document.removeEventListener("pointercancel", unlock, true); window.removeEventListener("blur", unlock);
+    };
+  }, [locked, release]);
+
+  return <div ref={content} className="mc-sidebar-right-tab-content" onPointerCancel={release}
+    onPointerDownCapture={event => {
+      const target = event.target as Element;
+      if (event.button === 0 && (actionBar.current!.contains(target)
+        || !(event.ctrlKey && navigator.platform.startsWith("Mac")) && target.closest('[role="tab"]'))) return;
+      const closeButton = target.closest<HTMLButtonElement>("[data-panel-tab-close]");
+      if (event.button !== 1 && (event.button !== 0 || !closeButton || closeButton.disabled)) { release(); return; }
+      const slot = target.closest<HTMLElement>('[data-panel-tab-present="true"]');
+      const key = slot?.querySelector<HTMLElement>("[data-workspace-tab-key]")?.dataset.workspaceTabKey;
+      const index = tabs.findIndex(tab => tab.key === key);
+      if (!slot || index < 0) { release(); return; }
+      const scroller = track.current!;
+      const scrollOffset = Math.abs(scroller.scrollLeft);
+      const snapshot = lock ?? (() => {
+        const currentWidth = parseFloat(getComputedStyle(slot).width);
+        const leadingSpace = parseFloat(getComputedStyle(row.current!).paddingInlineStart);
+        return { count: tabs.length, width: currentWidth, leadingSpace, scrollWidth: scroller.scrollWidth,
+          stripWidth: event.currentTarget.offsetWidth,
+          scrollerExtraWidth: Math.max(0, parseFloat(getComputedStyle(scroller).width) + scrollOffset - (tabs.length * currentWidth + leadingSpace)) };
+      })();
+      setLock({ ...snapshot, scrollOffset, pendingClose: { key: tabs[index].key, wasLast: index === tabs.length - 1, width } });
+    }}>
+    <motion.div ref={node => { track.current = node; if (typeof ref === "function") ref(node); else if (ref) ref.current = node; }}
+      className="mc-sidebar-right-tabs" role="tablist" aria-label={label} layoutScroll initial={false}
+      data-pointer-close-lock={locked || undefined} data-animate-width={animateWidth}
+      animate={{ width: scrollerWidth }} transition={animateWidth ? transition : instant}
+      style={{ overflowAnchor: locked ? "none" : undefined, "--sidebar-tab-width": `${width}px`, "--sidebar-tabs-width": `${scrollerWidth}px` } as React.CSSProperties}>
+      <div ref={row} className="mc-sidebar-right-tab-row" style={{
+        minWidth: lock ? Math.max(Math.max(tabs.length, lock.count) * lock.width, lock.scrollWidth) : 0,
+        paddingInlineStart: lock?.leadingSpace ?? 0,
+        transition: animateWidth ? `min-width ${transition.duration}s cubic-bezier(${ease.join(",")}), padding-inline-start ${transition.duration}s cubic-bezier(${ease.join(",")})` : undefined,
+      }}>
+        <MotionEnvironment.Provider value={{ reducedMotion, dragging }}>
+        {tabs.length > 0 && <AnimatePresence key={scope} initial={false} custom={history.opening ? "opening" : undefined}
+          onExitComplete={() => setCompletedCount(tabs.length)}>
+          {tabs.map(tab => <PanelTabSlot key={tab.key} tab={tab} width={width} animateLayout={animateLayout}
+            animateWidth={animateWidth} animatePosition={!reducedMotion && dragging} transition={transition} />)}
+        </AnimatePresence>}
+        </MotionEnvironment.Provider>
+      </div>
+    </motion.div>
+    <div ref={actionBar} className="mc-sidebar-right-actions mc-sidebar-right-tab-actions" data-testid="right-sidebar-tab-actions">{actions(measurement.overflow)}</div>
+  </div>;
+});

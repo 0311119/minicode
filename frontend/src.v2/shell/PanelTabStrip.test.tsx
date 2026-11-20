@@ -1,0 +1,175 @@
+/* @vitest-environment jsdom */
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PanelTabStrip, type PanelTabItem } from "./PanelTabStrip";
+
+let resize: () => void;
+let containerWidth = 400;
+let scrollWidth = 360;
+let blurWindow: (state: { isFocused: boolean }) => void;
+const unsubscribe = vi.fn();
+vi.mock("../desktop/runtime", () => ({ desktop: () => ({ windowControls: {
+  onStateChanged: (listener: typeof blurWindow) => { blurWindow = listener; return unsubscribe; },
+} }) }));
+
+function items(keys: string[], active = keys[0]): PanelTabItem[] {
+  return keys.map(key => ({ key, active: key === active, render: disabled => <div data-workspace-tab-key={key}>
+    <button role="tab" aria-selected={key === active} disabled={disabled}>{key}</button>
+    <button data-panel-tab-close disabled={disabled} aria-label={`Close ${key}`}>×</button>
+  </div> }));
+}
+function strip(keys: string[], options: { scope?: string; active?: string; dragging?: boolean; reducedMotion?: boolean } = {}) {
+  return <PanelTabStrip scope={options.scope ?? "chat-a"} tabs={items(keys, options.active)} label="Panels"
+    dragging={options.dragging ?? false} reducedMotion={options.reducedMotion ?? true} actions={() => <button>Add</button>} />;
+}
+const track = () => screen.getByRole("tablist");
+const row = () => track().querySelector<HTMLElement>(".mc-sidebar-right-tab-row")!;
+const slot = (key: string) => screen.getByRole("tab", { name: key }).closest<HTMLElement>(".mc-sidebar-right-tab-slot")!;
+const locked = () => track().hasAttribute("data-pointer-close-lock");
+const pressClose = (key: string) => fireEvent.pointerDown(screen.getByRole("button", { name: `Close ${key}` }), { button: 0 });
+
+beforeEach(() => {
+  containerWidth = 400; scrollWidth = 360; unsubscribe.mockClear();
+  const actualStyle = window.getComputedStyle.bind(window);
+  vi.spyOn(window, "getComputedStyle").mockImplementation(element => {
+    const style = actualStyle(element);
+    if (element.classList.contains("mc-sidebar-right-tab-content")) return { ...style, width: `${containerWidth}px`, direction: "ltr" } as CSSStyleDeclaration;
+    if (element.classList.contains("mc-sidebar-right-tab-actions")) return { ...style, width: "40px", columnGap: "0px" } as CSSStyleDeclaration;
+    if (element.classList.contains("mc-sidebar-right-tabs")) return { ...style, width: `${Math.min(containerWidth - 40, parseFloat((element as HTMLElement).style.width))}px` } as CSSStyleDeclaration;
+    if (element.classList.contains("mc-sidebar-right-tab-row")) return { ...style, paddingInlineStart: (element as HTMLElement).style.paddingInlineStart || "0px" } as CSSStyleDeclaration;
+    return style;
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) { return containerWidth; });
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(44);
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) { return containerWidth - 40; });
+  vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(() => scrollWidth);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => ({ left: 0, top: 0, right: containerWidth, bottom: 44, x: 0, y: 0, width: containerWidth, height: 44, toJSON() {} }));
+  vi.stubGlobal("ResizeObserver", class { constructor(callback: () => void) { resize = callback; } observe() {} disconnect() {} });
+});
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+describe("shared panel tab presentation", () => {
+  it("reveals the live selection without using the browser scroll promise as effect cleanup", async () => {
+    vi.mocked(Element.prototype.scrollIntoView).mockReturnValue(Promise.resolve() as unknown as void);
+    const view = render(strip(["A", "B"]));
+    const button = screen.getByRole("tab", { name: "B" });
+    view.rerender(strip(["A", "B"], { active: "B" }));
+    expect(screen.getByRole("tab", { name: "B" })).toBe(button);
+    expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("keeps a pending or rejected tab live and commits geometry only after that key disappears", async () => {
+    const view = render(strip(["A", "B", "C"]));
+    await waitFor(() => expect(slot("A").style.width).toBe("120px"));
+    pressClose("B");
+    view.rerender(strip(["A", "B", "C"], { active: "B" }));
+    expect(locked()).toBe(true);
+    expect(screen.getByRole("tab", { name: "B" }).hasAttribute("disabled")).toBe(false);
+    expect(slot("B").dataset.panelTabPresent).toBe("true");
+    view.rerender(strip(["A", "C"]));
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "B" })).toBeNull());
+    expect(slot("A").style.width).toBe("120px");
+    expect(row().style.minWidth).toBe("360px");
+    pressClose("C");
+    view.rerender(strip(["A"]));
+    await waitFor(() => expect(slot("A").style.width).toBe("240px"));
+    expect(locked()).toBe(true);
+  });
+
+  it("retains scroll space while repeatedly closing the overflow tail", async () => {
+    scrollWidth = 540;
+    const view = render(strip(["A", "B", "C", "D", "E", "F"]));
+    await waitFor(() => expect(slot("A").style.width).toBe("90px"));
+    track().scrollLeft = 180;
+    pressClose("F");
+    view.rerender(strip(["A", "B", "C", "D", "E"]));
+    expect(row().style.paddingInlineStart).toBe("90px");
+    expect(row().style.minWidth).toBe("540px");
+    pressClose("E");
+    view.rerender(strip(["A", "B", "C", "D"]));
+    expect(row().style.paddingInlineStart).toBe("180px");
+    expect(slot("D").style.width).toBe("90px");
+    fireEvent.wheel(track());
+    expect(locked()).toBe(false);
+    expect(row().style.paddingInlineStart).toBe("0px");
+  });
+
+  it("cancels delayed pointer leave on reentry, then unlocks after a complete 300ms leave", async () => {
+    render(strip(["A", "B", "C"]));
+    await waitFor(() => expect(slot("A").style.width).toBe("120px"));
+    vi.useFakeTimers();
+    try {
+      pressClose("B");
+      fireEvent.pointerMove(document.body, { clientX: 500, clientY: 150 });
+      act(() => vi.advanceTimersByTime(299));
+      expect(locked()).toBe(true);
+      fireEvent.pointerMove(track(), { clientX: 200, clientY: 20 });
+      act(() => vi.advanceTimersByTime(301));
+      expect(locked()).toBe(true);
+      fireEvent.pointerMove(document.body, { clientX: 500, clientY: 150 });
+      act(() => vi.advanceTimersByTime(300));
+      expect(locked()).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["key", "wheel", "outside", "cancel", "native-blur", "resize", "drag", "opening", "scope"])("releases the pointer lock on %s", async kind => {
+    const view = render(strip(["A", "B", "C"]));
+    await waitFor(() => expect(slot("A").style.width).toBe("120px"));
+    pressClose("B");
+    expect(locked()).toBe(true);
+    if (kind === "key") fireEvent.keyDown(document.body, { key: "ArrowLeft" });
+    if (kind === "wheel") fireEvent.wheel(track());
+    if (kind === "outside") fireEvent.pointerDown(document.body, { button: 0 });
+    if (kind === "cancel") fireEvent.pointerCancel(track());
+    if (kind === "native-blur") act(() => blurWindow({ isFocused: false }));
+    if (kind === "resize") act(() => { containerWidth = 500; resize(); });
+    if (kind === "drag") view.rerender(strip(["A", "B", "C"], { dragging: true }));
+    if (kind === "opening") view.rerender(strip(["A", "B", "C", "D"]));
+    if (kind === "scope") view.rerender(strip(["D", "E"], { scope: "chat-b" }));
+    expect(locked()).toBe(false);
+    expect(unsubscribe).toHaveBeenCalled();
+  });
+
+  it("retains the real face as disabled and inert during exit and removes it on completion", async () => {
+    const view = render(strip(["A", "B"], { reducedMotion: false }));
+    await waitFor(() => expect(slot("A").style.width).toBe("180px"));
+    const outgoing = slot("A");
+    view.rerender(strip(["B"], { reducedMotion: false }));
+    expect(outgoing.isConnected).toBe(true);
+    expect(outgoing.hasAttribute("inert")).toBe(true);
+    expect(outgoing.querySelectorAll("button:disabled").length).toBe(2);
+    expect(screen.queryByRole("tab", { name: "A" })).toBeNull();
+    await waitFor(() => expect(outgoing.isConnected).toBe(false));
+  });
+
+  it("preserves a close lock on ordinary tab presses but releases it for macOS Control-click", async () => {
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    render(strip(["A", "B", "C"]));
+    await waitFor(() => expect(slot("A").style.width).toBe("120px"));
+    pressClose("B");
+    fireEvent.pointerDown(screen.getByRole("tab", { name: "A" }), { button: 0 });
+    expect(locked()).toBe(true);
+    fireEvent.pointerDown(screen.getByRole("tab", { name: "A" }), { button: 0, ctrlKey: true });
+    expect(locked()).toBe(false);
+  });
+
+  it("hides an outgoing face during a new opening and drops it on scope replacement", async () => {
+    const view = render(strip(["A", "B"], { reducedMotion: false }));
+    const outgoing = slot("A");
+    view.rerender(strip(["B"], { reducedMotion: false }));
+    view.rerender(strip(["B", "C"], { reducedMotion: false }));
+    expect(outgoing.style.display).toBe("none");
+    view.rerender(strip(["D", "E"], { scope: "chat-b", reducedMotion: false }));
+    expect(outgoing.isConnected).toBe(false);
+    expect(view.container.querySelector('[data-panel-tab-present="false"]')).toBeNull();
+  });
+
+  it("does not retain the final tab after its owner becomes empty", () => {
+    const view = render(strip(["A"], { reducedMotion: false }));
+    const outgoing = slot("A");
+    view.rerender(strip([], { reducedMotion: false }));
+    expect(outgoing.isConnected).toBe(false);
+    expect(locked()).toBe(false);
+  });
+});

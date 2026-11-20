@@ -37,7 +37,7 @@ vi.mock("../panels/TerminalPanel", () => ({
     const [tabs, setTabs] = useState(() => Array.from({ length: terminalFixtureCount }, (_, index) => ({ id: `fixture-terminal-${index + 1}`, title: `终端 ${index + 1}` })));
     const active = useAppStore(state => state.activeTerminalSessionId);
     const panel = useAppStore(state => state.activeBottomTab);
-    useEffect(() => { props.onTabsChanged?.(tabs.map(tab => ({ ...tab, active: tab.id === active }))); }, [tabs, active, props.onTabsChanged]);
+    useEffect(() => { props.onTabsChanged?.(tabs.map(tab => ({ ...tab, status: "running" as const, closing: false, active: tab.id === active }))); }, [tabs, active, props.onTabsChanged]);
     const close = async (id: string) => {
       if (!await terminalCloseMock(id)) return false;
       const wasActive = useAppStore.getState().activeTerminalSessionId === id;

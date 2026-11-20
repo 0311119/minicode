@@ -1,5 +1,6 @@
-import { createPortal } from "react-dom";
 import { openNewSideChat } from "../chat/openSideChat";
+import { BrowserTab as BrowserTabFace, type BrowserTabSummary } from "./BrowserTab";
+export type { BrowserTabSummary } from "./BrowserTab";
 import { useI18n } from "../i18n";
 import {
   ArrowLeft,
@@ -71,7 +72,6 @@ import { pushToast } from "../overlays/ToastContainer";
 import { formatShortcut, matchesShortcut } from "../lib/keyboard-shortcuts";
 import { browserOwnerId, browserWorkbenchLayout, currentBrowserOwnerId, readBrowserWorkbench, writeBrowserWorkbench } from "../stores/browser-workbench";
 
-export type BrowserTabSummary = { id: string; title: string; active: boolean };
 
 interface BrowserTab {
   id: string;
@@ -187,18 +187,18 @@ const updateTabFromEvent = (tab: BrowserTab, event: EmbeddedBrowserState): Brows
 });
 
 export interface BrowserPanelHandle {
+  activate: (id: string) => void;
   close: (id: string) => Promise<boolean>;
 }
 
 export interface BrowserPanelProps {
-  tabHosts?: Record<string, HTMLElement>;
-  tabInteractions?: (id: string) => import("react").HTMLAttributes<HTMLDivElement>;
+  externalTabs?: boolean;
   onTabsChanged?: (tabs: BrowserTabSummary[]) => void;
   onTabClosed?: (id: string, active: boolean) => void;
   onLastTabClosed?: () => void;
 }
 
-export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(function BrowserPanel({ tabHosts, tabInteractions, onTabsChanged, onTabClosed, onLastTabClosed }, ref) {
+export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(function BrowserPanel({ externalTabs = false, onTabsChanged, onTabClosed, onLastTabClosed }, ref) {
   const { t } = useI18n();
   const { preferences } = useDesktopPreferences();
   const [addressFocused, setAddressFocused] = useState(false);
@@ -222,7 +222,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const isConnected = useAppStore((state) => state.isConnected);
   const [tabs, setRenderedTabs] = useState<BrowserTab[]>(() => [blankTab()]);
   const [activeId, setActiveId] = useState(() => tabs[0].id);
-  useEffect(() => { onTabsChanged?.(tabs.map(({ id, title }) => ({ id, title, active: id === activeId }))); }, [onTabsChanged, tabs, activeId]);
+  useEffect(() => { onTabsChanged?.(tabs.map(({ id, title, url, loading, faviconUrl }) => ({ id, title, url, loading, faviconUrl, active: id === activeId }))); }, [onTabsChanged, tabs, activeId]);
   const placeholderTab = useRef(tabs[0].id);
   const [hydratedConversationId, setHydratedConversationId] = useState<string | null>(null);
   const browserHydrated = hydratedConversationId === conversationId;
@@ -927,7 +927,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     return true;
   };
 
-  useImperativeHandle(ref, () => ({ close: closeTab }));
+  useImperativeHandle(ref, () => ({ close: closeTab, activate: id => { useAppStore.getState().setRightStackTab("browser"); setActiveId(id); } }));
 
   const openRecentArtifact = (item: NewTabRecentArtifact, replaceTabId: string, owner: string) => {
     const state = useAppStore.getState();
@@ -1173,56 +1173,13 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       if (!(event.ctrlKey || event.metaKey) || !activeTab.url) return;
         if (matchesShortcut(event.nativeEvent, useAppStore.getState().shortcutBindings.find)) { event.preventDefault(); event.stopPropagation(); window.dispatchEvent(new CustomEvent("browser:find", { detail: activeTab.id })); }
     }}>
-      {tabHosts ? tabs.map((tab) => tabHosts[tab.id] ? createPortal(
-            <div className="mc-browser-tab" {...tabInteractions?.(tab.id)} data-sidebar-tab-frame="browser" data-active={tab.id === activeId && rightStackTab === "browser" ? "true" : "false"}>
-              <button
-                type="button"
-                role="tab"
-                id={`right-browser-tab-${tab.id}`}
-                aria-selected={tab.id === activeId && rightStackTab === "browser"}
-                tabIndex={tab.id === activeId && rightStackTab === "browser" ? 0 : -1}
-                aria-controls="right-panel-browser"
-                title={tab.title}
-                onClick={() => { useAppStore.getState().setRightStackTab("browser"); setActiveId(tab.id); }}
-              >
-                {tab.loading
-                  ? <LoaderCircle className="mc-browser-spin" size={14} />
-                  : <BrandIcon value={`${tab.title} ${tab.url}`} iconUrl={tab.faviconUrl} websiteUrl={tab.url} fallback="web" size={14} />}
-                <span>{tab.title || t("新标签页")}</span>
-              </button>
-              <button type="button" aria-label={`关闭 ${tab.title || "标签页"}`} onClick={() => void closeTab(tab.id)}>
-                <X size={14} />
-              </button>
-            </div>
-        , tabHosts[tab.id], tab.id) : null) : (
-      <div className="mc-browser-tabs" role="tablist" aria-label="浏览器标签页" onKeyDown={navigateTabList}>
+      {!externalTabs && <div className="mc-browser-tabs" role="tablist" aria-label="浏览器标签页" onKeyDown={navigateTabList}>
         <div className="mc-browser-tabs-scroll">
-          {tabs.map((tab) => (
-            <div key={tab.id} className="mc-browser-tab" data-active={tab.id === activeId ? "true" : "false"}>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab.id === activeId}
-                tabIndex={tab.id === activeId ? 0 : -1}
-                title={tab.title}
-                onClick={() => setActiveId(tab.id)}
-              >
-                {tab.loading
-                  ? <LoaderCircle className="mc-browser-spin" size={14} />
-                  : <BrandIcon value={`${tab.title} ${tab.url}`} iconUrl={tab.faviconUrl} websiteUrl={tab.url} fallback="web" size={14} />}
-                <span>{tab.title || t("新标签页")}</span>
-              </button>
-              <button type="button" aria-label={`关闭 ${tab.title || "标签页"}`} onClick={() => void closeTab(tab.id)}>
-                <X size={14} />
-              </button>
-            </div>
-          ))}
+          {tabs.map(tab => <BrowserTabFace key={tab.id} tab={{ ...tab, active: tab.id === activeId }} selected={tab.id === activeId}
+            onActivate={() => setActiveId(tab.id)} onClose={() => void closeTab(tab.id)} />)}
         </div>
-        <button type="button" className="mc-browser-new-tab" aria-label={t("新建标签页")} title={t("新建标签页")} onClick={() => openTab()}>
-          <Plus size={16} />
-        </button>
-      </div>
-      )}
+        <button type="button" className="mc-browser-new-tab" aria-label={t("新建标签页")} title={t("新建标签页")} onClick={() => openTab()}><Plus size={16} /></button>
+      </div>}
 
       <div className="mc-browser-toolbar">
         <button
