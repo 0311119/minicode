@@ -646,6 +646,8 @@ class AgentTurnState:
             ('stdout_preview', 'stdoutPreview'),
             ('stderr_preview', 'stderrPreview'),
             ('exit_code', 'exitCode'),
+            ('recipient_id', 'recipientId'),
+            ('recipient_ids', 'recipientIds'),
         ):
             if source_key in data:
                 updated_record[target_key] = deepcopy(data[source_key])
