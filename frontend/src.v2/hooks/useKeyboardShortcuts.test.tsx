@@ -98,6 +98,27 @@ describe("useKeyboardShortcuts modal routing", () => {
     expect(useAppStore.getState()).toMatchObject({ appMode, rightPanelOpen: false, draft: "Keep changes draft" });
   });
 
+  it.each([
+    { appMode: "cowork" as const, projectId: "named-project", workspaceRoot: "/work/project" },
+    { appMode: "code" as const, projectId: undefined, workspaceRoot: "" },
+  ])("routes the new-chat shortcut to the actual owner in $appMode", ({ appMode, projectId, workspaceRoot }) => {
+    const original = useAppStore.getState().startConversationDraft;
+    const start = vi.fn(() => "new-draft");
+    useAppStore.setState({ appMode, settingsOpen: false, shortcutsHelpOpen: false, skillsMarketplaceOpen: false,
+      liveArtifactsOpen: false, automationsOpen: false, agentEditorOpen: false, projectsOpen: false,
+      activeConversationDraftId: null, conversationId: "shortcut-owner", workingDirectory: "/work/editor",
+      conversations: [{ id: "shortcut-owner", title: "Current chat", projectId, executionCwd: "/work/execution" }],
+      recentWorkspaces: [{ path: "named-project", name: "Project", projectType: "node", lastOpened: 1, sourceFolders: ["/work/project"] }],
+      startConversationDraft: start });
+    try {
+      render(<ShortcutHarness />);
+      fireEvent.keyDown(window, { key: "O", code: "KeyO", ctrlKey: true, shiftKey: true });
+      expect(start).toHaveBeenCalledExactlyOnceWith({ appMode: "cowork", bindWorkspace: Boolean(workspaceRoot), workspaceRoot });
+    } finally {
+      useAppStore.setState({ startConversationDraft: original });
+    }
+  });
+
   it("leaves IME shortcuts and composition-confirm Escape with their input", () => {
     useAppStore.setState({ settingsOpen: false, shortcutsHelpOpen: false, skillsMarketplaceOpen: false, liveArtifactsOpen: false,
       agentEditorOpen: false, isStreaming: true, appMode: "code", commandPaletteOpen: false });

@@ -30,7 +30,7 @@ beforeEach(() => {
   fixture.getState.mockReset().mockImplementation(async () => state);
   fixture.changed.mockImplementation(listener => { listeners.add(listener); return () => listeners.delete(listener); });
   fixture.update.mockReset().mockImplementation(async patch => { publish({ ...state, ...patch, miniOpen: patch.petVisible }); return state; });
-  useAppStore.setState({ conversationId: "original-owner", pendingConversationSwitchId: null, settingsOpen: false, settingsTab: "general", appMode: "code",
+  useAppStore.setState({ pageNavigation: { activeRoot: "home", roots: {}, pending: null }, conversationId: "original-owner", pendingConversationSwitchId: null, settingsOpen: false, settingsTab: "general", appMode: "code",
     shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS },
     skillsMarketplaceOpen: false, skillsMarketplaceTab: "skills", skillsMarketplaceReturnTarget: "app", projectsOpen: false,
     leftSidebarWidth: 0, leftSidebarExpandedWidth: 336, draft: "Original chat draft", workingDirectory: "C:/original-workspace",
@@ -176,7 +176,7 @@ it("keeps activeRailDestinationId on settings or settings-entered plugins and on
   expect(home.getAttribute("aria-current")).toBeNull();
 
   cleanup();
-  useAppStore.setState({ appMode: "code", settingsOpen: false, skillsMarketplaceOpen: true, skillsMarketplaceReturnTarget: "settings" });
+  useAppStore.setState({ pageNavigation: { activeRoot: "home", roots: {}, pending: null }, appMode: "code", settingsOpen: false, skillsMarketplaceOpen: true, skillsMarketplaceReturnTarget: "settings" });
   render(<NavigationRail />);
   const remountedRail = screen.getByRole("navigation", { name: "应用导航" });
   expect(within(remountedRail).getByRole("button", { name: "插件" }).getAttribute("aria-current")).toBeNull();

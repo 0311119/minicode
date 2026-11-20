@@ -1,7 +1,7 @@
 import { useI18n } from "../i18n";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent, ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { BookOpenText, Check, ChevronDown, Clock3, Puzzle, Search, SquarePen } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { LEFT_SIDEBAR_DEFAULT_WIDTH, LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_RAIL_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH, visibleLeftSidebarWidth } from "../stores/shared-helpers";
@@ -9,13 +9,15 @@ import { ConfirmDialog, type ConfirmDialogState } from "./sidebarComponents";
 import { ConversationsTab } from "./ConversationsTab";
 import { ContextMenu } from "../components/ContextMenu";
 import { openPreferredWebLink } from "../lib/open-preferred-target";
-import { closeAutomations, openAutomations } from "../lib/automations-navigation";
+import { closeAutomations } from "../lib/automations-navigation";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { useComposerPlugins } from "../composer/useComposerPlugins";
 import { MenuSourceIcon } from "../lib/menu-source-icons";
 import { BrandIcon } from "../components/BrandIcon";
 import { pluginAssetResourceUrlWithToken } from "../protocol/api";
 import { formatShortcut } from "../lib/keyboard-shortcuts";
+import { currentNewConversationOptions } from "../lib/new-conversation";
+import { visitNavigationRoot } from "../lib/page-navigation";
 import "./ShellMenus.css";
 
 export const SidebarLeft = ({
@@ -36,7 +38,6 @@ export const SidebarLeft = ({
   const workingDirectory = useAppStore((s) => s.workingDirectory);
   const startConversationDraft = useAppStore((s) => s.startConversationDraft);
   const toggleCommandPalette = useAppStore((s) => s.toggleCommandPalette);
-  const toggleSkillsMarketplace = useAppStore((s) => s.toggleSkillsMarketplace);
   const skillsMarketplaceOpen = useAppStore((s) => s.skillsMarketplaceOpen);
   const toggleSettings = useAppStore((s) => s.toggleSettings);
   const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities);
@@ -112,8 +113,9 @@ export const SidebarLeft = ({
   };
 
   const startSession = () => {
+    const state = useAppStore.getState();
     leaveMarketplace();
-    startConversationDraft({ appMode: "cowork", bindWorkspace: appMode === "code" && Boolean(workingDirectory) });
+    startConversationDraft(currentNewConversationOptions(state));
     onNavigate?.();
   };
   const navigate = (action: () => void) => {
@@ -129,7 +131,7 @@ export const SidebarLeft = ({
     onNavigate?.();
   }, [leaveMarketplace, onNavigate]);
 
-  const openAutomationsPanel = () => navigate(openAutomations);
+  const openAutomationsPanel = () => navigate(() => visitNavigationRoot("automations"));
 
   const contentTotalWidth = visibleTotalWidth || visibleLeftSidebarWidth(leftSidebarExpandedWidth, shellWidth, minimumWidth);
   const navigationWidth = withGlobalRail ? `calc(${contentTotalWidth}px - var(--desktop-rail-width))` : `${contentTotalWidth}px`;
@@ -163,7 +165,7 @@ export const SidebarLeft = ({
         setModeMenu(modeMenu ? null : { x: bounds.left, y: bounds.bottom + 5 });
       }}>MiniCode<ChevronDown size={13} /></button>}</span>
       <div className="mc-sidebar-heading-actions">
-        {globalSearchEnabled && <button type="button" className="btn-ghost mc-icon-button" aria-label={tr("搜索")} title={skillsMarketplaceOpen ? tr("搜索插件与技能") : tr("搜索任务与命令")} onClick={() => {
+        {globalSearchEnabled && <button type="button" className="btn-ghost mc-icon-button" aria-label={tr("搜索")} title={skillsMarketplaceOpen ? tr("搜索插件与技能") : tr("搜索任务与命令")} aria-haspopup={skillsMarketplaceOpen ? undefined : "dialog"} onClick={() => {
           if (skillsMarketplaceOpen) document.querySelector<HTMLInputElement>('.skills-workspace [role="tabpanel"]:not([hidden]) input[placeholder]')?.focus();
           else navigate(() => toggleCommandPalette());
         }}><Search size={16} /></button>}
@@ -175,11 +177,7 @@ export const SidebarLeft = ({
           <SidebarAction icon={<SquarePen />} label={tr("新聊天")} onClick={startSession} />
         </div>
         {!withGlobalRail && <SidebarAction icon={<Clock3 />} label={tr("已安排")} onClick={openAutomationsPanel} />}
-        {!withGlobalRail && <SidebarAction icon={<Puzzle />} label={tr("插件")} active={skillsMarketplaceOpen} onClick={() => navigate(() => {
-          closeAutomations();
-          if (skillsMarketplaceOpen) useAppStore.setState({ skillsMarketplaceTab: "plugins" });
-          else toggleSkillsMarketplace("app", "plugins");
-        })} />}
+        {!withGlobalRail && <SidebarAction icon={<Puzzle />} label={tr("插件")} active={skillsMarketplaceOpen} onClick={() => navigate(() => visitNavigationRoot("plugins"))} />}
       </nav>
 
       {skillsMarketplaceOpen && <CatalogSidebar key={workingDirectory} workspaceRoot={workingDirectory} onNavigate={onNavigate} />}
@@ -247,13 +245,15 @@ function SidebarModeMenu({ position, mode, onClose, onRestoreFocus, onSelect }: 
 }) {
   const { t: tr } = useI18n();
   const menu = useRef<HTMLDivElement>(null);
+  const pointerSelection = useRef(false);
   useEffect(() => {
     menu.current!.querySelector<HTMLButtonElement>('[aria-current="true"]')!.focus();
     const outside = (event: MouseEvent) => { if (!menu.current!.contains(event.target as Node)) onClose(); };
     document.addEventListener("mousedown", outside);
     return () => document.removeEventListener("mousedown", outside);
   }, [onClose]);
-  return createPortal(<div ref={menu} className="mc-dropdown-menu mc-sidebar-mode-menu" role="menu" aria-label={tr("工作模式")} style={{ left: position.x, top: position.y }}
+  return createPortal(<div ref={menu} className="mc-sidebar-mode-menu" role="menu" aria-label={tr("工作模式")} style={{ left: position.x, top: position.y }}
+    onKeyDownCapture={() => { pointerSelection.current = false; }}
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) onClose(); }} onKeyDown={event => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); onRestoreFocus(); return; }
@@ -266,7 +266,11 @@ function SidebarModeMenu({ position, mode, onClose, onRestoreFocus, onSelect }: 
       : (index + (event.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
     buttons[next].focus();
   }}>
-    {(["cowork", "code"] as const).map(item => <button key={item} type="button" role="menuitem" aria-label={item === "cowork" ? tr("协作") : tr("代码")} aria-current={mode === item ? "true" : undefined} onClick={() => { onClose(); onSelect(item); onRestoreFocus(); }}>
+    {(["cowork", "code"] as const).map(item => <button key={item} type="button" role="menuitem" aria-label={item === "cowork" ? tr("协作") : tr("代码")} aria-current={mode === item ? "true" : undefined}
+      onPointerDown={() => { pointerSelection.current = true; }} onClick={() => {
+        if (pointerSelection.current) { flushSync(onClose); onSelect(item); }
+        else { onClose(); onSelect(item); onRestoreFocus(); }
+      }}>
       <span><span>{item === "cowork" ? tr("协作") : tr("代码")}</span><small>{item === "cowork" ? tr("创建、学习和探索") : tr("构建、调试和发布")}</small></span>
       {mode === item && <Check size={16} aria-hidden="true" />}
     </button>)}

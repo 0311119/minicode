@@ -9,6 +9,8 @@ import { sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-
 import type { ServerEvent } from "../protocol/events";
 import { ComposerTextarea } from "../composer/ComposerTextarea";
 import { richComposerSchema as schema, richDocumentState } from "../composer/rich-composer-document";
+import { NavigationRail } from "./NavigationRail";
+import { closeAutomations } from "../lib/automations-navigation";
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: null }) }));
 vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(), fetchDraftModelSelection: vi.fn(async () => ({
   current_model: "fixture", available_models: ["fixture"], available_permission_modes: ["confirm"], feature_flags: {}, composer_commands: [],
@@ -17,12 +19,16 @@ vi.mock("../protocol/ws-outbox", async load => ({ ...await load<typeof import(".
   sendClientCommand: vi.fn(() => true), sendClientCommandAwaitResult: vi.fn() }));
 const buffers = { textStreamBuffer: { destroy: vi.fn() }, thinkingStreamBuffer: { destroy: vi.fn() } } as never;
 beforeEach(async () => {
+  closeAutomations();
   await waitComposerDraftRecovery(); vi.clearAllMocks(); localStorage.clear();
-  useAppStore.setState({ ...emptyComposerDraft(), conversationId: "A", activeConversationDraftId: null, conversationDrafts: {},
+  useAppStore.setState({ pageNavigation: { activeRoot: "home", roots: {}, pending: null }, ...emptyComposerDraft(), conversationId: "A", activeConversationDraftId: null, conversationDrafts: {},
     homeConversationDraftIds: {}, conversations: [{ id: "A", title: "A", workspaceRoot: "C:/project" }, { id: "B", title: "B", workspaceRoot: "C:/project" }],
     messages: [], conversationMessages: {}, conversationStreaming: {}, conversationWorkbenchStates: {}, workspaceComposerDrafts: {},
     conversationAgentStates: {}, pendingConversationSwitchId: null, pendingConversationCreateId: null, workingDirectory: "C:/project",
-    runtimeSession: null, editorTabs: [], activeTabPath: null, activeEditorPath: null, isConnected: true, composerDraftsReady: true });
+    runtimeSession: null, editorTabs: [], activeTabPath: null, activeEditorPath: null, isConnected: true, composerDraftsReady: true,
+    appMode: "cowork", settingsOpen: false, settingsTab: "general", browserSettingsSection: "general", projectsOpen: false,
+    skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceSelectedPluginId: null,
+    skillsMarketplaceSelectedCategoryId: null });
 });
 afterEach(async () => { cleanup(); await flushComposerDrafts(); });
 
@@ -53,11 +59,11 @@ it("returns through actual Back/Forward to an independent same-project draft wit
   expect(next).not.toBe(old);
   expect(useAppStore.getState()).toMatchObject({ activeConversationDraftId: next, draft: "", selectedMentions: [], selectedSkills: [], attachments: [] });
   act(() => useAppStore.getState().setDraft("help me create a skill"));
-  fireEvent.click(screen.getByRole("button", { name: /上一条访问的对话|previous/i }));
+  fireEvent.click(screen.getByRole("button", { name: /后退|previous/i }));
   expect(useAppStore.getState()).toMatchObject({ activeConversationDraftId: old, draft: saved.markdown, richDraft: saved, selectedMentions: [reference] });
   expect(useAppStore.getState().attachments[0].localFile).toBe(file);
   expect(window.getSelection()!.anchorOffset).toBe(7);
-  fireEvent.click(screen.getByRole("button", { name: /下一条访问的对话|next/i }));
+  fireEvent.click(screen.getByRole("button", { name: /前进|next/i }));
   expect(useAppStore.getState()).toMatchObject({ activeConversationDraftId: next, draft: "help me create a skill", attachments: [] });
   expect(sendClientCommand).not.toHaveBeenCalledWith(expect.objectContaining({ type: "user_message" }));
   expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
@@ -70,9 +76,9 @@ it("returns to an authored local draft and forwards to a real conversation throu
   await act(async () => { draft = useAppStore.getState().startConversationDraft({ workspaceRoot: "C:/project", bindWorkspace: true }); });
   act(() => useAppStore.getState().setDraft("keep this history draft"));
   act(() => useAppStore.getState().applyConversationSwitched({ conversationId: "B" }));
-  fireEvent.click(screen.getByRole("button", { name: /上一条访问的对话|previous/i }));
+  fireEvent.click(screen.getByRole("button", { name: /后退|previous/i }));
   expect(useAppStore.getState()).toMatchObject({ activeConversationDraftId: draft, conversationId: null, draft: "keep this history draft" });
-  fireEvent.click(screen.getByRole("button", { name: /下一条访问的对话|next/i }));
+  fireEvent.click(screen.getByRole("button", { name: /前进|next/i }));
   const command = vi.mocked(sendClientCommand).mock.calls.find(([command]) => command.type === "conversation.switch")![0];
   expect(command).toMatchObject({ type: "conversation.switch", conversation_id: "B" });
   expect(useAppStore.getState().pendingConversationSwitchId).toBe("B");
@@ -99,4 +105,133 @@ it("opens the native conversation menu from the whole title and restores keyboar
   fireEvent.keyDown(menu, { key: "Escape" });
   expect(screen.queryByRole("menu")).toBeNull();
   expect(document.activeElement).toBe(trigger);
+});
+
+function navigation() {
+  render(<><HeaderBar leftPanelAvailable leftPanelOpen rightPanelAvailable={false} rightPanelOpen={false}
+    onToggleLeftPanel={() => {}} onToggleRightPanel={() => {}} /><NavigationRail /></>);
+  return { back: screen.getByRole("button", { name: "后退" }), forward: screen.getByRole("button", { name: "前进" }) };
+}
+
+it("visits settings and catalog pages in the active root and preserves the chat draft through Back/Forward", () => {
+  const { back, forward } = navigation();
+  act(() => { useAppStore.getState().setDraft("unsent in A"); useAppStore.getState().toggleSettings(); });
+  expect(back.hasAttribute("disabled")).toBe(false);
+  fireEvent.click(back);
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, conversationId: "A", draft: "unsent in A" });
+  fireEvent.click(forward);
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, settingsTab: "general" });
+  act(() => useAppStore.getState().setSettingsTab("skills"));
+  act(() => useAppStore.getState().toggleSkillsMarketplace("settings", "plugins"));
+  expect(screen.getByRole("button", { name: "首页", exact: true }).getAttribute("aria-current")).toBe("page");
+  fireEvent.click(back);
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, settingsTab: "skills", skillsMarketplaceOpen: false });
+  fireEvent.click(forward);
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, skillsMarketplaceOpen: true, skillsMarketplaceReturnTarget: "settings" });
+  expect(sendClientCommand).not.toHaveBeenCalledWith(expect.objectContaining({ type: "conversation.switch" }));
+});
+
+it("resumes independent Rail histories including settings and plugin detail routes", () => {
+  const { back, forward } = navigation();
+  act(() => useAppStore.getState().toggleSettings());
+  fireEvent.click(screen.getByRole("button", { name: "插件", exact: true }));
+  expect(back.hasAttribute("disabled")).toBe(true);
+  act(() => useAppStore.setState({ skillsMarketplaceSelectedPluginId: "real-plugin" }));
+  expect(back.hasAttribute("disabled")).toBe(false);
+  fireEvent.click(back);
+  expect(useAppStore.getState().skillsMarketplaceSelectedPluginId).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "首页", exact: true }));
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, skillsMarketplaceOpen: false });
+  fireEvent.click(back);
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, conversationId: "A" });
+  fireEvent.click(screen.getByRole("button", { name: "插件", exact: true }));
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, skillsMarketplaceOpen: true, skillsMarketplaceSelectedPluginId: null });
+  expect(back.hasAttribute("disabled")).toBe(true);
+  fireEvent.click(forward);
+  expect(useAppStore.getState().skillsMarketplaceSelectedPluginId).toBe("real-plugin");
+});
+
+it("waits for a real conversation ACK and retains history after a rejected switch", () => {
+  const { back, forward } = navigation();
+  act(() => useAppStore.getState().applyConversationSwitched({ conversationId: "B" }));
+  act(() => useAppStore.getState().toggleSettings());
+  fireEvent.click(back);
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, conversationId: "B" });
+  fireEvent.click(back);
+  expect(useAppStore.getState().pendingConversationSwitchId).toBe("A");
+  expect(back.hasAttribute("disabled")).toBe(true);
+  expect(forward.hasAttribute("disabled")).toBe(true);
+  act(() => useAppStore.setState({ pendingConversationSwitchId: null }));
+  expect(useAppStore.getState().conversationId).toBe("B");
+  fireEvent.click(forward);
+  expect(useAppStore.getState().settingsOpen).toBe(true);
+  fireEvent.click(back);
+  fireEvent.click(back);
+  const command = vi.mocked(sendClientCommand).mock.calls.filter(([command]) => command.type === "conversation.switch").at(-1)![0];
+  act(() => handleSessionEvent({ type: "conversation.switched", conversation_id: "A", client_command_id: command.client_command_id,
+    client_command_type: "conversation.switch", conversation: { id: "A", title: "A", workspace_root: "C:/project", messages: [] } } as ServerEvent, buffers));
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "A", pendingConversationSwitchId: null });
+  expect(back.hasAttribute("disabled")).toBe(true);
+  expect(forward.hasAttribute("disabled")).toBe(false);
+});
+
+it("keeps a normal conversation visit inside its active Rail root", () => {
+  const { back } = navigation();
+  fireEvent.click(screen.getByRole("button", { name: "插件", exact: true }));
+  act(() => {
+    useAppStore.setState({ skillsMarketplaceOpen: false });
+    useAppStore.getState().applyConversationSwitched({ conversationId: "B" });
+  });
+  expect(screen.getByRole("button", { name: "插件", exact: true }).getAttribute("aria-current")).toBe("page");
+  fireEvent.click(back);
+  expect(useAppStore.getState()).toMatchObject({ skillsMarketplaceOpen: true, conversationId: "B" });
+  fireEvent.click(screen.getByRole("button", { name: "首页", exact: true }));
+  expect(useAppStore.getState().pendingConversationSwitchId).toBe("A");
+});
+
+it("reselects Home from settings by restoring the recent Home target, then opens the draft landing from a chat", async () => {
+  const { back } = navigation();
+  act(() => useAppStore.getState().setDraft("original A draft"));
+  act(() => useAppStore.getState().toggleSettings());
+  fireEvent.click(screen.getByRole("button", { name: "首页", exact: true }));
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, conversationId: "A", draft: "original A draft" });
+  fireEvent.click(back);
+  expect(useAppStore.getState().settingsOpen).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "首页", exact: true }));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "首页", exact: true })); });
+  expect(useAppStore.getState().activeConversationDraftId).toBeTruthy();
+  expect(useAppStore.getState().conversationWorkbenchStates.A.draft).toBe("original A draft");
+});
+
+it("records first root departure and expires the separate area target after eight minutes", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+  try {
+    navigation();
+    fireEvent.click(screen.getByRole("button", { name: "插件", exact: true }));
+    expect(useAppStore.getState().pageNavigation.areas?.home?.departedAt).toBe(1_000);
+    expect(useAppStore.getState().pageNavigation.areas?.plugins?.departedAt).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "首页", exact: true }));
+    act(() => useAppStore.getState().toggleSettings());
+    clock.mockReturnValue(481_000);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "首页", exact: true })); });
+    expect(useAppStore.getState().activeConversationDraftId).toBeTruthy();
+    expect(useAppStore.getState().settingsOpen).toBe(false);
+  } finally { clock.mockRestore(); }
+});
+
+it("restores an initially empty Home as a local draft after another root visits a conversation", async () => {
+  useAppStore.setState({ conversationId: null });
+  navigation();
+  fireEvent.click(screen.getByRole("button", { name: "插件", exact: true }));
+  act(() => {
+    useAppStore.setState({ skillsMarketplaceOpen: false,
+      conversations: [{ id: "B", title: "B", workspaceRoot: "C:/other-project" }] });
+    useAppStore.getState().applyConversationSwitched({ conversationId: "B" });
+    useAppStore.setState({ workingDirectory: "C:/other-project" });
+  });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "首页", exact: true })); });
+  expect(useAppStore.getState()).toMatchObject({ conversationId: null, pageNavigation: { activeRoot: "home", pending: null } });
+  expect(useAppStore.getState().activeConversationDraftId).toBeTruthy();
+  const state = useAppStore.getState();
+  expect(state.conversationDrafts[state.activeConversationDraftId!].workspaceRoot).toBe("C:/project");
 });

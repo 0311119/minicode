@@ -81,6 +81,8 @@ describe("desktop chrome uses the existing workbench command and owner chain", (
     localStorage.clear();
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     useAppStore.setState({
+      pageNavigation: { activeRoot: "home", roots: {}, pending: null },
+      activeConversationDraftId: null, conversationDrafts: {}, homeConversationDraftIds: {},
       appMode: "cowork", isConnected: true, connectionPhase: "connected", workingDirectory: "C:\\workspace",
       conversationId: "A", pendingConversationSwitchId: null,
       conversations: ["A", "B", "C", "D"].map(id => ({ id, title: id, updatedAt: "2026-10-05" })),
@@ -180,7 +182,7 @@ describe("desktop chrome uses the existing workbench command and owner chain", (
     fireEvent.click(screen.getByRole("menuitem", { name: "新聊天" }));
     await waitFor(() => expect(useAppStore.getState().appMode).toBe("cowork"));
     const state = useAppStore.getState();
-    expect(state.conversationDrafts[state.activeConversationDraftId!]).toMatchObject({ bindWorkspace: true, workspaceRoot: "C:\\workspace" });
+    expect(state.conversationDrafts[state.activeConversationDraftId!]).toMatchObject({ bindWorkspace: false, workspaceRoot: "" });
     expect(state.conversationId).toBeNull();
     expect(popup).not.toHaveBeenCalled();
   });
@@ -274,8 +276,8 @@ describe("desktop chrome uses the existing workbench command and owner chain", (
 
   it("records only canonical conversations and blocks history navigation during a pending switch", () => {
     render(header());
-    const back = screen.getByRole("button", { name: "上一条访问的对话" }) as HTMLButtonElement;
-    const forward = screen.getByRole("button", { name: "下一条访问的对话" }) as HTMLButtonElement;
+    const back = screen.getByRole("button", { name: "后退" }) as HTMLButtonElement;
+    const forward = screen.getByRole("button", { name: "前进" }) as HTMLButtonElement;
     expect(back.disabled).toBe(true);
     act(() => useAppStore.setState({ pendingConversationSwitchId: "B" }));
     expect(back.disabled).toBe(true);
@@ -295,8 +297,8 @@ describe("desktop chrome uses the existing workbench command and owner chain", (
 
   it("truncates forward history when a new canonical branch opens after navigating back", () => {
     render(header());
-    const back = screen.getByRole("button", { name: "上一条访问的对话" });
-    const forward = screen.getByRole("button", { name: "下一条访问的对话" }) as HTMLButtonElement;
+    const back = screen.getByRole("button", { name: "后退" });
+    const forward = screen.getByRole("button", { name: "前进" }) as HTMLButtonElement;
     act(() => useAppStore.setState({ conversationId: "B" }));
     act(() => useAppStore.setState({ conversationId: "C" }));
     fireEvent.click(back);

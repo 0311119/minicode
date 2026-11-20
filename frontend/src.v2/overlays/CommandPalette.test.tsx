@@ -46,6 +46,28 @@ vi.mock("./DialogService", () => ({
 }));
 
 describe("CommandPalette pending user action guard", () => {
+  it.each([
+    { appMode: "cowork" as const, projectId: "named-project", workspaceRoot: "/work/project" },
+    { appMode: "code" as const, projectId: undefined, workspaceRoot: "" },
+  ])("routes normal new-chat to the actual owner in $appMode", ({ appMode, projectId, workspaceRoot }) => {
+    const original = useAppStore.getState().startConversationDraft;
+    const start = vi.fn(() => "new-draft");
+    useAppStore.setState({ appMode, runtimeSession: null, activeConversationDraftId: null,
+      conversationId: "palette-owner", workingDirectory: "/work/editor",
+      conversations: [{ id: "palette-owner", title: "Current chat", projectId, executionCwd: "/work/execution" }],
+      recentWorkspaces: [{ path: "named-project", name: "Project", projectType: "node", lastOpened: 1, sourceFolders: ["/work/project"] }],
+      startConversationDraft: start });
+    try {
+      render(<CommandPalette />);
+      fireEvent.change(screen.getByRole("combobox"), { target: { value: "新建会话" } });
+      fireEvent.click(screen.getByRole("option", { name: /新建会话/ }));
+      expect(start).toHaveBeenCalledExactlyOnceWith({ appMode: "cowork", bindWorkspace: Boolean(workspaceRoot), workspaceRoot });
+      expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+    } finally {
+      useAppStore.setState({ startConversationDraft: original });
+    }
+  });
+
   it("reopens the sidebar at this window's expanded width through the shared toggle", () => {
     useAppStore.setState({ commandPaletteOpen: true, leftSidebarWidth: 0, leftSidebarExpandedWidth: 373.75 });
     render(<CommandPalette />);

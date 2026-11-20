@@ -25,6 +25,8 @@ import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { ChatActionsButton } from "./ChatActionsButton";
 import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import { pushToast } from "../overlays/ToastContainer";
+import { navigatePageHistory, usePageHistory } from "../lib/page-navigation";
+import { currentNewConversationOptions } from "../lib/new-conversation";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 
 interface HeaderBarProps {
@@ -43,9 +45,6 @@ interface HeaderBarProps {
   onToggleLeftPanel: () => void;
   onToggleRightPanel: () => void;
 }
-
-type HistoryTarget = { kind: "conversation" | "draft"; id: string };
-const historyTargetKey = (target: HistoryTarget) => `${target.kind}:${target.id}`;
 
 export const HeaderBar = ({
   nativeTitlebar = false,
@@ -95,7 +94,6 @@ export const HeaderBar = ({
     connectionError,
   }, tr);
   const projectName = workingDirectory.split(/[\\/]/).filter(Boolean).pop() || "MiniCode";
-  const conversationId = useAppStore((state) => state.conversationId);
   const conversationTitle = useAppStore((state) =>
     state.conversations.find((item) => item.id === (state.pendingConversationSwitchId || state.conversationId))?.title);
   const titleProjectName = useAppStore((state) => {
@@ -103,45 +101,14 @@ export const HeaderBar = ({
     return root ? state.recentWorkspaces.find((item) => item.path === root)?.name
       || root.split(/[\\/]/).filter(Boolean).pop() : undefined;
   });
-  const activeDraftId = useAppStore((state) => state.activeConversationDraftId && state.conversationDrafts[state.activeConversationDraftId]
-    ? state.activeConversationDraftId : null);
-  const pendingSwitch = useAppStore((state) => state.pendingConversationSwitchId);
-  const [history, setHistory] = useState<{ targets: HistoryTarget[]; index: number }>({ targets: [], index: -1 });
-  const requestedHistory = useRef<{ key: string; index: number } | null>(null);
+  const { canGoBack, canGoForward } = usePageHistory();
   useEffect(() => {
-    const target: HistoryTarget | null = activeDraftId ? { kind: "draft", id: activeDraftId }
-      : conversationId ? { kind: "conversation", id: conversationId } : null;
-    if (!target) return;
-    const requested = requestedHistory.current;
-    requestedHistory.current = null;
-    setHistory((previous) => {
-      if (requested?.key === historyTargetKey(target)) return { ...previous, index: requested.index };
-      const current = previous.targets[previous.index];
-      if (current && historyTargetKey(current) === historyTargetKey(target)) return previous;
-      if (current?.kind === "draft" && target.kind === "conversation"
-        && useAppStore.getState().conversationDrafts[current.id]?.conversationId === target.id) {
-        const targets = [...previous.targets]; targets[previous.index] = target;
-        return { ...previous, targets };
-      }
-      const targets = [...previous.targets.slice(0, previous.index + 1), target];
-      return { targets, index: targets.length - 1 };
-    });
-  }, [conversationId, activeDraftId]);
-  const navigateHistory = (index: number) => {
-    const target = history.targets[index];
-    const state = useAppStore.getState();
-    const owner = target.kind === "draft" ? state.conversationDrafts[target.id]?.conversationId : target.id;
-    requestedHistory.current = { key: historyTargetKey(owner ? { kind: "conversation", id: owner } : target), index };
-    if (owner) state.requestConversationSwitch(owner);
-    else state.selectConversationDraft(target.id);
-  };
-  useEffect(() => {
-    const back = () => { if (!pendingSwitch && history.index > 0) navigateHistory(history.index - 1); };
-    const forward = () => { if (!pendingSwitch && history.index + 1 < history.targets.length) navigateHistory(history.index + 1); };
+    const back = () => navigatePageHistory(-1);
+    const forward = () => navigatePageHistory(1);
     window.addEventListener("navigate-back", back);
     window.addEventListener("navigate-forward", forward);
     return () => { window.removeEventListener("navigate-back", back); window.removeEventListener("navigate-forward", forward); };
-  }, [history, pendingSwitch]);
+  }, []);
   const [menu, setMenu] = useState<{ key: DesktopMenuKey; x: number; y: number } | null>(null);
   const [windowState, setWindowState] = useState<DesktopWindowState>(() => ({
     isMaximized: false,
@@ -166,7 +133,7 @@ export const HeaderBar = ({
   const browserMenuItems = (key: DesktopMenuKey): ContextMenuItem[] => {
     const state = useAppStore.getState();
     if (key === "file") return [
-      { label: tr("新聊天"), onClick: () => state.startConversationDraft({ appMode: "cowork", bindWorkspace: state.appMode === "code" && Boolean(state.workingDirectory) }) },
+      { label: tr("新聊天"), onClick: () => state.startConversationDraft(currentNewConversationOptions(state)) },
       { label: tr("打开文件夹…"), onClick: () => { void openWorkspaceFolder(); } },
       { label: tr("设置…"), onClick: () => { if (!state.settingsOpen) state.toggleSettings(); } },
     ];
@@ -189,8 +156,8 @@ export const HeaderBar = ({
       "--spacing-token-safe-header-left": `${getMacTitlebarInset(navigator.userAgent, windowState.isFullScreen) / windowState.zoomFactor + 6}px`,
     } as CSSProperties : undefined}>
       <div className="mc-header-start" style={nativeTitlebar ? { minWidth: leadingWidth } : undefined}>
-        <button type="button" className="mc-titlebar-navigation" aria-label={tr("上一条访问的对话")} title={tr("后退")} disabled={Boolean(pendingSwitch) || history.index <= 0} onClick={() => navigateHistory(history.index - 1)}><ArrowLeft size={16} /></button>
-        <button type="button" className="mc-titlebar-navigation" aria-label={tr("下一条访问的对话")} title={tr("前进")} disabled={Boolean(pendingSwitch) || history.index >= history.targets.length - 1} onClick={() => navigateHistory(history.index + 1)}><ArrowRight size={16} /></button>
+        <button type="button" className="mc-titlebar-navigation" aria-label={tr("后退")} title={tr("后退")} disabled={!canGoBack} onClick={() => navigatePageHistory(-1)}><ArrowLeft size={16} /></button>
+        <button type="button" className="mc-titlebar-navigation" aria-label={tr("前进")} title={tr("前进")} disabled={!canGoForward} onClick={() => navigatePageHistory(1)}><ArrowRight size={16} /></button>
         {leftPanelAvailable && (
           <IconButton
             label={leftPanelOpen ? tr("收起左侧栏") : tr("打开左侧栏")}

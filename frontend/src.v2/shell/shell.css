@@ -308,12 +308,18 @@ html[data-theme="dark"] ::selection {
 .mc-sidebar-heading { display: flex; align-items: center; gap: 4px; height: var(--sidebar-navigation-header-height); min-height: var(--sidebar-navigation-header-height); padding-inline: 8px; }
 .mc-sidebar-heading-actions { display: flex; gap: 1px; margin-left: auto; }
 .mc-sidebar-mode-toggle { display: inline-flex; align-items: center; min-height: 32px; gap: 5px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
-.mc-sidebar-mode-menu { position: fixed; width: min(280px, calc(100vw - 24px)); padding: 6px; z-index: var(--z-popover); }
-.mc-sidebar-mode-menu > button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 10px; border: 0; background: transparent; color: var(--text-primary); text-align: left; font: inherit; cursor: pointer; }
-.mc-sidebar-mode-menu > button:hover,
-.mc-sidebar-mode-menu > button:focus-visible { background: var(--workbench-hover); }
-.mc-sidebar-mode-menu > button > span { display: grid; gap: 3px; flex: 1; min-width: 0; }
-.mc-sidebar-mode-menu small { color: var(--text-muted); font-size: var(--text-xs); }
+.mc-sidebar-mode-menu { position: fixed; width: min(240px, calc(100vw - 16px)); padding: 6px; z-index: var(--z-popover); box-sizing: border-box; border-radius: 20px; corner-shape: superellipse(1.5); background: color-mix(in oklab, var(--menu-surface) 90%, transparent); box-shadow: 0 0 0 .5px var(--border-subtle), 0 0 0 .5px var(--border-subtle), 0 8px 16px -4px #0000001f; backdrop-filter: blur(8px); }
+.mc-sidebar-mode-menu > button { display: flex; align-items: center; gap: 6px; width: 100%; padding: 10px 8px; border: 0; border-radius: 15px; corner-shape: superellipse(1.5); background: transparent; color: var(--text-primary); text-align: left; font-family: var(--font-ui); font-size: calc(14px * var(--app-text-scale)); font-weight: inherit; line-height: calc(20px * var(--app-text-scale)); outline: none; cursor: pointer; }
+.mc-sidebar-mode-menu > button:focus { background: var(--codex-background-secondary-soft-alpha); }
+.mc-sidebar-mode-menu > button > span { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.mc-sidebar-mode-menu > button > span > span { font-family: var(--font-brand); font-synthesis: weight style; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mc-sidebar-mode-menu small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-muted); font-size: calc(12px * var(--app-text-scale)); line-height: calc(14px * var(--app-text-scale)); }
+.mc-sidebar-mode-menu > button > svg { flex-shrink: 0; opacity: .75; }
+.mc-sidebar-mode-menu > button:focus > svg { opacity: 1; }
+@media (hover: hover) {
+  .mc-sidebar-mode-menu > button:hover { background: var(--codex-background-secondary-soft-alpha); }
+  .mc-sidebar-mode-menu > button:hover > svg { opacity: 1; }
+}
 .mc-sidebar-catalog { display: flex; flex: 1; flex-direction: column; gap: 16px; overflow: auto; min-height: 0; }
 .mc-sidebar-catalog nav, .mc-sidebar-catalog-list { display: grid; gap: 1px; padding: 0; }
 .mc-sidebar-catalog-installed { display: flex; flex-direction: column; gap: 4px; }

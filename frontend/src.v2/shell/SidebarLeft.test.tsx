@@ -82,6 +82,7 @@ describe("SidebarLeft session status", () => {
     vi.mocked(openWorkspaceFolder).mockClear();
     useAppStore.setState({
       skillsMarketplaceOpen: false,
+      pageNavigation: { activeRoot: "home", roots: {}, pending: null },
       settingsOpen: false,
       isConnected: false,
       pendingConversationSwitchId: null,
@@ -368,6 +369,7 @@ describe("SidebarLeft session status", () => {
     expect(within(navigation).getByRole("button", { name: "新聊天" })).toBeTruthy();
     expect(within(navigation).queryByRole("button", { name: "搜索" })).toBeNull();
     expect(screen.getByRole("button", { name: "搜索" }).closest(".mc-sidebar-heading")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "搜索" }).getAttribute("aria-haspopup")).toBe("dialog");
     expect(screen.getByRole("button", { name: "添加项目" }).closest(".mc-sidebar-project-heading")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "切换项目" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "切换工作模式" }));
@@ -612,6 +614,40 @@ describe("SidebarLeft session status", () => {
     expect(useAppStore.getState().appMode).toBe("cowork");
   });
 
+  it.each(["代码", "协作"] as const)("closes the pointer-selected mode menu before opening %s without taking destination focus", (label) => {
+    useAppStore.setState({ appMode: label === "代码" ? "cowork" : "code", draft: "Retain the mode-switch draft" });
+    const onNavigate = vi.fn(() => {
+      expect(screen.queryByRole("menu", { name: "工作模式" })).toBeNull();
+      screen.getByRole("textbox", { name: "Mode destination" }).focus();
+    });
+    render(<><SidebarLeft onNavigate={onNavigate} /><input aria-label="Mode destination" /></>);
+    const trigger = screen.getByRole("button", { name: "切换工作模式" });
+    fireEvent.click(trigger);
+    const option = screen.getByRole("menuitem", { name: label, exact: true });
+    fireEvent.pointerDown(option, { pointerType: "mouse", button: 0 });
+    fireEvent.pointerUp(option, { pointerType: "mouse", button: 0 });
+    fireEvent.click(option, { detail: 1 });
+    expect(onNavigate).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Mode destination" }));
+    expect(useAppStore.getState()).toMatchObject({ appMode: label === "代码" ? "code" : "cowork", draft: "Retain the mode-switch draft" });
+  });
+
+  it.each(["Enter", " "])("restores the mode trigger after keyboard activation with %s following a pointer gesture", (key) => {
+    render(<SidebarLeft />);
+    const trigger = screen.getByRole("button", { name: "切换工作模式" });
+    fireEvent.click(trigger);
+    const option = screen.getByRole("menuitem", { name: "代码", exact: true });
+    fireEvent.pointerDown(option, { pointerType: "mouse", button: 0 });
+    fireEvent.pointerUp(option, { pointerType: "mouse", button: 0 });
+    act(() => option.focus());
+    fireEvent.keyDown(option, { key });
+    fireEvent.keyUp(option, { key });
+    fireEvent.click(option, { detail: 0 });
+    expect(screen.queryByRole("menu", { name: "工作模式" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(useAppStore.getState().appMode).toBe("code");
+  });
+
   it("keeps IME keys inside the mode picker and restores focus only on explicit Escape", () => {
     render(<SidebarLeft />);
     const trigger = screen.getByRole("button", { name: "切换工作模式" });
@@ -693,7 +729,7 @@ describe("SidebarLeft session status", () => {
     expect(screen.getByRole("button", { name: "新聊天" })).toBeTruthy();
   });
 
-  it("does not retain padding or a border when its inline width is collapsed", () => {
+  it("collapses its inline width and disables interaction without losing the sidebar content", () => {
     useAppStore.setState({ leftSidebarWidth: 0 });
 
     const { container } = render(<SidebarLeft />);
@@ -701,7 +737,21 @@ describe("SidebarLeft session status", () => {
 
     expect(sidebar?.style.width).toBe("0px");
     expect(sidebar?.style.padding).toBe("0px");
-    expect(sidebar?.style.borderRightWidth).toBe("0px");
+    expect(sidebar?.getAttribute("aria-hidden")).toBe("true");
+    expect(sidebar?.inert).toBe(true);
+    expect(sidebar?.querySelector(".mc-sidebar-left-inner")).toBeTruthy();
+  });
+
+  it.each([
+    ["已安排", "automations"], ["插件", "plugins"],
+  ] as const)("opens the explicit %s destination in its own navigation root", (label, root) => {
+    const onNavigate = vi.fn();
+    useAppStore.setState({ draft: "Keep destination draft" });
+    render(<SidebarLeft onNavigate={onNavigate} />);
+    fireEvent.click(screen.getByRole("button", { name: label, exact: true }));
+    expect(useAppStore.getState()).toMatchObject({ pageNavigation: { activeRoot: root }, draft: "Keep destination draft" });
+    expect(onNavigate).toHaveBeenCalledOnce();
+    closeAutomations();
   });
 
   it("routes scheduled tasks to the independent Scheduled page without opening Settings", () => {
@@ -744,13 +794,16 @@ describe("SidebarLeft session status", () => {
     expect(state.activeEditorPath).toBe("README.md");
   });
 
-  it("requests a workspace-bound new chat from Code and returns to the conversation UI", async () => {
+  it.each(["cowork", "code"] as const)("starts a draft in the current chat project from %s and retains unsaved input and editor", async (appMode) => {
     const editorTabs = [{ id: "kept-editor", path: "README.md", content: "unsaved code", original: "", loading: false, error: null }];
     const panelSlots = [{ id: "main-chat", kind: "chat" as const, label: "Chat", focused: false }, { id: "main-editor", kind: "editor" as const, label: "File", focused: true }];
+    const file = new File(["unsent bytes"], "retained.txt", { type: "text/plain" });
+    const attachment = { id: "retained-input", name: file.name, type: file.type, size: file.size, localFile: file, status: "ready" as const };
     useAppStore.setState({
-      appMode: "code",
-      workingDirectory: "C:\\Desktop\\MiniCode",
-      draft: "unfinished prompt", editorTabs, panelSlots, activeTabPath: "README.md", activeEditorPath: "README.md",
+      appMode, activeConversationDraftId: null, conversationDrafts: {}, homeConversationDraftIds: {}, workspaceComposerDrafts: {},
+      conversationWorkbenchStates: {}, workingDirectory: "C:\\Desktop\\MiniCode",
+      conversations: [{ id: "conv-restored", title: "Current project chat", updatedAt: "2026-05-24T00:00:00.000Z", workspaceRoot: "C:\\Desktop\\MiniCode" }],
+      draft: "unfinished prompt", attachments: [attachment], editorTabs, panelSlots, activeTabPath: "README.md", activeEditorPath: "README.md",
     });
     // Cold editor recovery is independent of the new-chat command. Capture
     // its settled array so this checks the command's ownership boundary.
@@ -770,7 +823,60 @@ describe("SidebarLeft session status", () => {
     expect(state).toMatchObject({ activeTabPath: "README.md", activeEditorPath: "README.md" });
     expect(state.editorTabs).toBe(settledEditorTabs);
     expect(state.panelSlots).toBe(panelSlots);
-    expect(state.conversations[0].workspaceRoot).toBeUndefined();
+    expect(state.conversations[0].workspaceRoot).toBe("C:\\Desktop\\MiniCode");
+    expect(state.conversationWorkbenchStates["conv-restored"].draft).toBe("unfinished prompt");
+    expect(state.conversationWorkbenchStates["conv-restored"].attachments[0].localFile).toBe(file);
+    expect(state.draft).toBe("");
+    expect(state.attachments).toEqual([]);
+    expect(sendClientCommand).not.toHaveBeenCalledWith(expect.objectContaining({ type: "conversation.create" }));
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+  });
+
+  it.each(["cowork", "code"] as const)("keeps a projectless chat projectless in %s despite its execution directory", (appMode) => {
+    const executionCwd = "C:/MiniCode/data/tasks/projectless-owner";
+    useAppStore.setState({
+      appMode, activeConversationDraftId: null, conversationDrafts: {}, homeConversationDraftIds: {}, workspaceComposerDrafts: {},
+      workingDirectory: executionCwd,
+      conversations: [{ id: "conv-restored", title: "Projectless chat", updatedAt: "2026-05-24T00:00:00.000Z", executionCwd }],
+    });
+    render(<SidebarLeft />);
+    fireEvent.click(screen.getByRole("button", { name: "新聊天", exact: true }));
+    const state = useAppStore.getState();
+    expect(state.conversationDrafts[state.activeConversationDraftId!]).toMatchObject({ bindWorkspace: false, workspaceRoot: "" });
+    expect(state.workingDirectory).toBe("");
+    expect(sendClientCommand).not.toHaveBeenCalledWith(expect.objectContaining({ type: "conversation.create" }));
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+  });
+
+  it("uses the current chat's registered project root instead of its worktree or another selected directory", () => {
+    useAppStore.setState({
+      activeConversationDraftId: null, conversationDrafts: {}, homeConversationDraftIds: {}, workspaceComposerDrafts: {},
+      workingDirectory: "C:/unrelated-editor",
+      recentWorkspaces: [{ path: "project:registered", name: "Registered project", projectType: "node", lastOpened: 1, sourceFolders: ["C:/project-source"] }],
+      conversations: [{ id: "conv-restored", title: "Named project chat", updatedAt: "2026-05-24T00:00:00.000Z",
+        projectId: "project:registered", workspaceRoot: "C:/project-source", worktreePath: "C:/worktrees/branch" }],
+    });
+    render(<SidebarLeft />);
+    fireEvent.click(screen.getByRole("button", { name: "新聊天", exact: true }));
+    const state = useAppStore.getState();
+    expect(state.conversationDrafts[state.activeConversationDraftId!]).toMatchObject({ bindWorkspace: true, workspaceRoot: "C:/project-source" });
+  });
+
+  it.each([true, false])("reuses the actual unsent draft owner with bindWorkspace=%s", (bindWorkspace) => {
+    useAppStore.setState({ conversationId: null, activeConversationDraftId: null, conversationDrafts: {}, homeConversationDraftIds: {},
+      workspaceComposerDrafts: {}, workingDirectory: "", draft: "", attachments: [] });
+    const id = useAppStore.getState().startConversationDraft({ bindWorkspace, workspaceRoot: bindWorkspace ? "C:/draft-project" : "", appMode: "cowork" });
+    const file = new File(["draft attachment"], "draft.txt", { type: "text/plain" });
+    useAppStore.setState({ draft: "Keep this exact unsent draft", attachments: [{ id: "draft-file", name: file.name, size: file.size,
+      type: file.type, localFile: file, status: "ready" }] });
+    render(<SidebarLeft />);
+    fireEvent.click(screen.getByRole("button", { name: "新聊天", exact: true }));
+    const state = useAppStore.getState();
+    expect(state.activeConversationDraftId).toBe(id);
+    expect(state.conversationDrafts[id]).toMatchObject({ bindWorkspace, workspaceRoot: bindWorkspace ? "C:/draft-project" : "" });
+    expect(state.draft).toBe("Keep this exact unsent draft");
+    expect(state.attachments[0].localFile).toBe(file);
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   });
 
   it("closes an embedded drawer after starting a session", () => {

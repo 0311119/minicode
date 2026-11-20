@@ -43,6 +43,7 @@ import { handoffConversationWorktree } from "../lib/handoff-worktree";
 import { fetchConversationDirectory, publishDirectoryPage } from "../protocol/conversation-directory";
 import { setThreadReadState } from "../chat/threadReadState";
 import { toConversationMeta } from "../chat/sessionEvents";
+import { currentNewConversationOptions } from "../lib/new-conversation";
 
 // The menu invocation owns its reply even after the reader changes chats.
 const runMenuCommand = async (command: ClientCommand): Promise<CommandResultEvent | undefined> => {
@@ -880,7 +881,7 @@ export const ConversationsTab = memo(function ConversationsTab({
           title={tr("暂无任务活动")}
           action={<button type="button" onClick={() => {
             const state = useAppStore.getState();
-            startConversationDraft({ appMode: "cowork", bindWorkspace: state.appMode === "code" && Boolean(state.workingDirectory) });
+            startConversationDraft(currentNewConversationOptions(state));
             onNavigate?.();
           }}>{tr("新建任务")}</button>}
         />}

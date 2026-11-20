@@ -20,6 +20,7 @@ import { revealConversationMessage } from "../chat/revealConversationMessage";
 import { WorkspaceSearchPanel } from "../panels/WorkspaceSearchPanel";
 import { fileWorkspaceScope } from "../protocol/file-workspace";
 import type { WorkspaceFileSearchTarget } from "../stores/types";
+import { currentNewConversationOptions } from "../lib/new-conversation";
 
 const EMPTY_CONVERSATIONS: never[] = [];
 
@@ -203,7 +204,7 @@ const CommandPaletteActions = () => {
       group: "导航",
       run: () => {
         const state = useAppStore.getState();
-        state.startConversationDraft({ appMode: state.appMode, bindWorkspace: Boolean(state.workingDirectory) });
+        state.startConversationDraft(currentNewConversationOptions(state));
       },
     },
     {

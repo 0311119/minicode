@@ -1,8 +1,8 @@
 import { useI18n } from "../i18n";
 import { Clock, ClockFill, Folder, House, HouseOutline, MoreHorizontal, Plugin, PluginFill, Settings } from "../lib/codex-source-icons";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../stores";
-import { closeAutomations, openAutomations, useAutomationsPageState } from "../lib/automations-navigation";
+import { visitNavigationRoot } from "../lib/page-navigation";
 import { ContextMenu } from "../components/ContextMenu";
 import { openPreferredWebLink } from "../lib/open-preferred-target";
 import { desktop, type DesktopPetState } from "../desktop/runtime";
@@ -14,20 +14,9 @@ import "./ShellMenus.css";
 
 export function NavigationRail({ onExpandSidebar }: { onExpandSidebar?: () => void }) {
   const { t: tr } = useI18n();
-  const settingsOpen = useAppStore((state) => state.settingsOpen);
-  const { open: automationsOpen } = useAutomationsPageState();
-  const marketplaceOpen = useAppStore((state) => state.skillsMarketplaceOpen);
-  const marketplaceReturnTarget = useAppStore((state) => state.skillsMarketplaceReturnTarget);
-  const appMode = useAppStore((state) => state.appMode);
-  const projectsOpen = useAppStore((state) => state.projectsOpen);
-  const fallbackDestination = automationsOpen ? "automations" : projectsOpen ? "projects" : appMode !== "code" ? "home" : null;
-  const destination = automationsOpen ? "automations" : marketplaceOpen ? "plugins" : projectsOpen ? "projects" : appMode !== "code" ? "home" : null;
-  const retainsDestination = settingsOpen || marketplaceOpen && marketplaceReturnTarget === "settings";
-  const lastDestination = useRef(retainsDestination ? fallbackDestination : destination);
-  useLayoutEffect(() => {
-    if (!retainsDestination) lastDestination.current = destination;
-  }, [destination, retainsDestination]);
-  const railDestination = retainsDestination ? lastDestination.current : destination;
+  const activeRoot = useAppStore(state => state.pageNavigation.activeRoot);
+  const appMode = useAppStore(state => state.appMode);
+  const railDestination = activeRoot === "home" && appMode === "code" ? null : activeRoot;
   const HomeIcon = railDestination === "home" ? House : HouseOutline;
   const AutomationsIcon = railDestination === "automations" ? ClockFill : Clock;
   const PluginsIcon = railDestination === "plugins" ? PluginFill : Plugin;
@@ -45,16 +34,6 @@ export function NavigationRail({ onExpandSidebar }: { onExpandSidebar?: () => vo
     void pets.getState().then(state => { if (current && !receivedState) setPetState(state); }).catch(error => { if (current) pushToast(String(error), "error"); });
     return () => { current = false; unsubscribe(); };
   }, [pets]);
-  const showWorkspace = () => {
-    closeAutomations();
-    const state = useAppStore.getState();
-    if (state.settingsOpen) state.toggleSettings();
-    useAppStore.setState({ skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", projectsOpen: false });
-  };
-  const showChat = () => {
-    showWorkspace();
-    useAppStore.getState().setAppMode("cowork");
-  };
   const showSettings = (tab: "workspaceGit" | "general") => {
     const state = useAppStore.getState();
     state.setSettingsTab(tab);
@@ -67,20 +46,13 @@ export function NavigationRail({ onExpandSidebar }: { onExpandSidebar?: () => vo
     onExpandSidebar?.();
   }}>
     <div className="mc-navigation-rail-main">
-      <button type="button" title={tr("首页")} aria-label={tr("首页")} aria-current={railDestination === "home" ? "page" : undefined} onClick={showChat}><HomeIcon size={20} /></button>
-      <button type="button" title={tr("定时任务")} aria-label={tr("定时任务")} aria-current={railDestination === "automations" ? "page" : undefined} onClick={openAutomations}><AutomationsIcon size={20} /></button>
-      <button type="button" title={tr("插件")} aria-label={tr("插件")} aria-current={railDestination === "plugins" ? "page" : undefined} onClick={() => {
-        closeAutomations();
-        const state = useAppStore.getState();
-        useAppStore.setState({ projectsOpen: false });
-        if (state.settingsOpen) state.toggleSettings();
-        if (!state.skillsMarketplaceOpen) state.toggleSkillsMarketplace("app", "plugins");
-        else useAppStore.setState({ skillsMarketplaceTab: "plugins", skillsMarketplaceSelectedPluginId: null, skillsMarketplaceReturnTarget: "app" });
-      }}><PluginsIcon size={20} /></button>
+      <button type="button" title={tr("首页")} aria-label={tr("首页")} aria-current={railDestination === "home" ? "page" : undefined} onClick={() => visitNavigationRoot("home")}><HomeIcon size={20} /></button>
+      <button type="button" title={tr("定时任务")} aria-label={tr("定时任务")} aria-current={railDestination === "automations" ? "page" : undefined} onClick={() => visitNavigationRoot("automations")}><AutomationsIcon size={20} /></button>
+      <button type="button" title={tr("插件")} aria-label={tr("插件")} aria-current={railDestination === "plugins" ? "page" : undefined} onClick={() => visitNavigationRoot("plugins")}><PluginsIcon size={20} /></button>
       <div className="mc-navigation-rail-more">
         <button type="button" title={tr("探索")} aria-label={tr("探索")} aria-current={railDestination === "projects" ? "page" : undefined} aria-haspopup="menu" aria-expanded={Boolean(moreMenu)} onClick={(event) => { const bounds = event.currentTarget.getBoundingClientRect(); setSettingsMenu(null); setMoreMenu(moreMenu ? null : { x: bounds.right + 4, y: bounds.top }); }}><MoreHorizontal size={20} /></button>
         {moreMenu && <ContextMenu position={moreMenu} onClose={() => setMoreMenu(null)} items={[
-          { label: tr("项目"), icon: <Folder size={15} />, onClick: () => { showWorkspace(); useAppStore.setState({ projectsOpen: true }); } },
+          { label: tr("项目"), icon: <Folder size={15} />, onClick: () => visitNavigationRoot("projects") },
         ]} />}
       </div>
     </div>

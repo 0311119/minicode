@@ -140,12 +140,17 @@ describe("useDesktopEvents open actions", () => {
   });
 
   it.each([
-    { appMode: "code" as const, workingDirectory: "C:\\CurrentProject", bindWorkspace: true },
-    { appMode: "code" as const, workingDirectory: "", bindWorkspace: false },
-    { appMode: "cowork" as const, workingDirectory: "C:\\CurrentProject", bindWorkspace: false },
-  ])("native new-conversation uses the shell policy for $appMode with workspace=$workingDirectory", ({ appMode, workingDirectory, bindWorkspace }) => {
+    { appMode: "code" as const, workspaceRoot: "C:\\ConversationProject" },
+    { appMode: "cowork" as const, workspaceRoot: "C:\\ConversationProject" },
+    { appMode: "code" as const, workspaceRoot: "" },
+    { appMode: "cowork" as const, workspaceRoot: "" },
+  ])("native new-conversation follows its conversation owner in $appMode with root=$workspaceRoot", ({ appMode, workspaceRoot }) => {
     const create = vi.fn(async () => false);
-    useAppStore.setState({ appMode, workingDirectory, createConversation: create, workspaceComposerDrafts: {},
+    const file = new File(["Keep the real attachment"], "native-draft.txt", { type: "text/plain" });
+    useAppStore.setState({ appMode, workingDirectory: "C:\\EditorProject", createConversation: create, workspaceComposerDrafts: {},
+      activeConversationDraftId: null, conversationDrafts: {}, homeConversationDraftIds: {}, recentWorkspaces: [],
+      conversations: [{ id: "native-current", title: "Current chat", workspaceRoot, executionCwd: "C:\\ExecutionOnly" }],
+      attachments: [{ id: "native-file", name: file.name, size: file.size, type: file.type, status: "ready", localFile: file }],
       conversationMessages: {}, conversationStreaming: {}, conversationAgentStates: {} });
     const original = useAppStore.getState();
     const focus = vi.fn();
@@ -160,11 +165,12 @@ describe("useDesktopEvents open actions", () => {
       const state = useAppStore.getState();
       const id = state.activeConversationDraftId!;
       expect(id).toBeTruthy();
-      expect(state.conversationDrafts[id]).toMatchObject({ bindWorkspace, workspaceRoot: bindWorkspace ? workingDirectory : "", appMode: "cowork" });
+      expect(state.conversationDrafts[id]).toMatchObject({ bindWorkspace: Boolean(workspaceRoot), workspaceRoot, appMode: "cowork" });
       expect(state).toMatchObject({ conversationId: null, pendingConversationSwitchId: null, pendingConversationCreateId: null,
-        appMode: "cowork", workingDirectory: bindWorkspace ? workingDirectory : "", draft: "", messages: [] });
+        appMode: "cowork", workingDirectory: workspaceRoot, draft: "", messages: [], attachments: [] });
       expect(state.conversations).toEqual(original.conversations);
       expect(state.conversationWorkbenchStates[original.conversationId!].draft).toBe(original.draft);
+      expect(state.conversationWorkbenchStates[original.conversationId!].attachments[0].localFile).toBe(file);
       expect(state.conversationMessages[original.conversationId!]).toEqual(original.messages);
       act(() => frames.splice(0).forEach(callback => callback(0)));
       expect(focus).toHaveBeenCalledTimes(1);

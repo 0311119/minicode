@@ -452,6 +452,7 @@ export type SettingsTab =
   | "archived";
 
 export interface UISlice {
+  pageNavigation: import("../lib/page-navigation").PageNavigationState;
   projectsOpen: boolean;
   projectEditTarget: string | null;
   compactPanel: "left" | "right" | null;

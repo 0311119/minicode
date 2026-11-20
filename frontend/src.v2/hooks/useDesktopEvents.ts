@@ -17,6 +17,7 @@ import { isModalTarget, isTopLevelModalOpen } from "../lib/shortcut-context";
 import { browserOwnerId, projectBrowserWorkbenchEvent, readBrowserWorkbench, saveBrowserWorkbenchLayout } from "../stores/browser-workbench";
 import { automaticReadHolds, setThreadReadState } from "../chat/threadReadState";
 import { commandResultSucceeded } from "../protocol/ws-outbox";
+import { currentNewConversationOptions } from "../lib/new-conversation";
 
 const markViewedConversationRead = (isWindowFocused: () => boolean, pendingReads: Set<string>) => {
   const state = useAppStore.getState();
@@ -168,7 +169,7 @@ export const useDesktopEvents = () => {
       },
       "new-conversation": () => {
         const store = useAppStore.getState();
-        store.startConversationDraft({ appMode: "cowork", bindWorkspace: store.appMode === "code" && Boolean(store.workingDirectory) });
+        store.startConversationDraft(currentNewConversationOptions(store));
       },
       "quick-chat": () => {
         useAppStore.getState().startConversationDraft({ appMode: "cowork", bindWorkspace: false });

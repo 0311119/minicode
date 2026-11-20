@@ -564,6 +564,22 @@ describe('ConversationsTab project navigation', () => {
     expect(useAppStore.getState().conversationId).toBe('conv-represented')
   })
 
+  it('uses the selected project for a new task from the empty activity page in cowork mode', () => {
+    const original = useAppStore.getState().startConversationDraft
+    const start = vi.fn(() => 'activity-draft')
+    const onNavigate = vi.fn()
+    useAppStore.setState({ appMode: 'cowork', conversationId: null, activeConversationDraftId: null,
+      conversations: [], recentWorkspaces: [], workingDirectory: '/work/selected', startConversationDraft: start })
+    try {
+      render(<ConversationsTab conversationId="" activityView onNavigate={onNavigate} onSetConfirmDialog={vi.fn()} />)
+      fireEvent.click(screen.getByRole('button', { name: '新建任务', exact: true }))
+      expect(start).toHaveBeenCalledExactlyOnceWith({ appMode: 'cowork', bindWorkspace: true, workspaceRoot: '/work/selected' })
+      expect(onNavigate).toHaveBeenCalledTimes(1)
+    } finally {
+      useAppStore.setState({ startConversationDraft: original })
+    }
+  })
+
   it('opens actual named project creation on an empty sidebar and closes compact navigation without selecting a folder', async () => {
     useAppStore.setState({ conversations: [], recentWorkspaces: [] })
     const onNavigate = vi.fn()

@@ -13,6 +13,7 @@ import { SHORTCUT_DEFINITIONS } from "../lib/keyboard-shortcuts";
 import { queueHistoryShortcutIsStandard, routeQueuedMessageHistory } from "../composer/queued-message-undo";
 import { captureThreadActionOwner, executeThreadAction, THREAD_ACTION_IDS } from "../lib/thread-actions";
 import { isModalTarget, isTopLevelModalOpen } from "../lib/shortcut-context";
+import { currentNewConversationOptions } from "../lib/new-conversation";
 
 const announceViewMode = (mode: string) => {
   pushToast(`View mode: ${mode.charAt(0).toUpperCase()}${mode.slice(1)}`, "info", 1200);
@@ -37,9 +38,6 @@ export const useKeyboardShortcuts = () => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const mod = e.metaKey || e.ctrlKey;
       const s = useAppStore.getState();
-      const createConversationInCurrentMode = () => {
-        s.startConversationDraft({ appMode: "cowork", bindWorkspace: s.appMode === "code" && Boolean(s.workingDirectory) });
-      };
       const match = (action: ShortcutActionId) => (s.appMode === "code" || !isCodeShortcut(action)) && matchesShortcut(e, s.shortcutBindings[action]);
       const editorFocused = Boolean(document.activeElement?.closest(".monaco-editor"));
       if (editorFocused && (match("saveFile") || match("saveAllFiles"))) {
@@ -183,7 +181,7 @@ export const useKeyboardShortcuts = () => {
         return;
       }
       if (match("commandPalette")) { e.preventDefault(); s.toggleCommandPalette(); return; }
-      if (match("newConversation")) { e.preventDefault(); createConversationInCurrentMode(); return; }
+      if (match("newConversation")) { e.preventDefault(); s.startConversationDraft(currentNewConversationOptions(s)); return; }
       if (match("settings")) { e.preventDefault(); s.toggleSettings(); return; }
       if (match("shortcutHelp")) { e.preventDefault(); s.toggleShortcutsHelp(); return; }
       if (match("terminal")) {

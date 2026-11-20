@@ -1,0 +1,161 @@
+import { useLayoutEffect } from "react";
+import { useAppStore } from "../stores";
+import type { AppStore } from "../stores/types";
+import { closeAutomations, getAutomationsPageState, openAutomations, useAutomationsPageState } from "./automations-navigation";
+import { currentNewConversationOptions } from "./new-conversation";
+
+export type NavigationRoot = "home" | "plugins" | "automations" | "projects";
+type PageTarget =
+  | { kind: "conversation" | "draft"; id: string }
+  | { kind: "home"; options: ReturnType<typeof currentNewConversationOptions> }
+  | { kind: "automations" | "projects" }
+  | { kind: "settings"; tab: AppStore["settingsTab"]; browserSection: AppStore["browserSettingsSection"] }
+  | { kind: "plugins"; tab: AppStore["skillsMarketplaceTab"]; plugin: string | null; category: string | null; returnTarget: AppStore["skillsMarketplaceReturnTarget"] };
+type PageHistory = { entries: PageTarget[]; index: number };
+export interface PageNavigationState {
+  activeRoot: NavigationRoot;
+  roots: Partial<Record<NavigationRoot, PageHistory>>;
+  areas?: Partial<Record<NavigationRoot, { target: PageTarget; departedAt: number | null }>>;
+  pending: { root: NavigationRoot; index: number; target: PageTarget; fromRoot: NavigationRoot; from: PageTarget } | null;
+}
+
+const key = (target: PageTarget) => JSON.stringify(target);
+const areaOf = (target: PageTarget): NavigationRoot | null => target.kind === "settings" ? null
+  : target.kind === "conversation" || target.kind === "draft" ? "home" : target.kind;
+function visitedAreas(navigation: PageNavigationState, page: PageTarget) {
+  const area = areaOf(page), areas = { ...navigation.areas };
+  for (const name of Object.keys(areas) as NavigationRoot[]) {
+    if (name !== area && areas[name]!.departedAt === null) areas[name] = { ...areas[name]!, departedAt: Date.now() };
+  }
+  if (area) areas[area] = { target: page, departedAt: null };
+  return areas;
+}
+function visiblePage(state: AppStore, automationsOpen: boolean): PageTarget {
+  if (state.settingsOpen) return { kind: "settings", tab: state.settingsTab, browserSection: state.browserSettingsSection };
+  if (automationsOpen) return { kind: "automations" };
+  if (state.projectsOpen) return { kind: "projects" };
+  if (state.skillsMarketplaceOpen) return { kind: "plugins", tab: state.skillsMarketplaceTab,
+    plugin: state.skillsMarketplaceSelectedPluginId, category: state.skillsMarketplaceSelectedCategoryId, returnTarget: state.skillsMarketplaceReturnTarget };
+  if (state.activeConversationDraftId && state.conversationDrafts[state.activeConversationDraftId]) return { kind: "draft", id: state.activeConversationDraftId };
+  if (state.conversationId) return { kind: "conversation", id: state.conversationId };
+  return { kind: "home", options: currentNewConversationOptions(state) };
+}
+
+function resolvedTarget(target: PageTarget, state: AppStore): PageTarget {
+  const owner = target.kind === "draft" && state.conversationDrafts[target.id]?.conversationId;
+  return owner ? { kind: "conversation", id: owner } : target;
+}
+
+function applyPage(target: PageTarget): PageTarget {
+  const state = useAppStore.getState();
+  if (target.kind === "automations") openAutomations();
+  else closeAutomations();
+  useAppStore.setState({
+    settingsOpen: target.kind === "settings",
+    ...(target.kind === "settings" ? { settingsTab: target.tab, browserSettingsSection: target.browserSection } : {}),
+    projectsOpen: target.kind === "projects",
+    skillsMarketplaceOpen: target.kind === "plugins",
+    ...(target.kind === "plugins" ? { skillsMarketplaceTab: target.tab, skillsMarketplaceSelectedPluginId: target.plugin,
+      skillsMarketplaceSelectedCategoryId: target.category, skillsMarketplaceReturnTarget: target.returnTarget } : {}),
+  });
+  if (target.kind === "conversation") state.requestConversationSwitch(target.id);
+  if (target.kind === "draft") state.selectConversationDraft(target.id);
+  if (target.kind === "home") return { kind: "draft", id: state.startConversationDraft(target.options) };
+  return target;
+}
+
+function requestPage(root: NavigationRoot, index: number, target: PageTarget) {
+  const state = useAppStore.getState();
+  const navigation = state.pageNavigation;
+  const departing = navigation.roots[navigation.activeRoot];
+  useAppStore.setState({ pageNavigation: { ...navigation, activeRoot: root, pending: {
+    root, index, target: resolvedTarget(target, state), fromRoot: navigation.activeRoot,
+    from: departing?.entries[departing.index] ?? visiblePage(state, getAutomationsPageState().open),
+  } } });
+  const requested = applyPage(resolvedTarget(target, state));
+  if (target.kind === "home") useAppStore.setState(current => ({ pageNavigation: {
+    ...current.pageNavigation, pending: { ...current.pageNavigation.pending!, target: requested },
+  } }));
+}
+
+/** Rail destinations resume their own route history (native MpDc), rather than pushing a global visit. */
+export function visitNavigationRoot(root: NavigationRoot) {
+  const state = useAppStore.getState();
+  if (state.pendingConversationSwitchId) return;
+  const saved = state.pageNavigation.roots[root];
+  if (root === "home") state.setAppMode("cowork");
+  if (saved && root === state.pageNavigation.activeRoot) {
+    const page = visiblePage(state, getAutomationsPageState().open);
+    const area = state.pageNavigation.areas?.[root];
+    // Native tY/oB reselect invokes the destination action; only other roots resume history.
+    if (areaOf(page) !== root && area && (area.departedAt === null || Date.now() - area.departedAt < 480_000)) {
+      applyPage(resolvedTarget(area.target, state));
+    } else if (root === "home") {
+      state.startConversationDraft(currentNewConversationOptions(state));
+    } else applyPage(root === "plugins" ? { kind: "plugins", tab: "plugins", plugin: null, category: null, returnTarget: "app" } : { kind: root });
+  }
+  else if (saved) requestPage(root, saved.index, saved.entries[saved.index]);
+  else {
+    const target: PageTarget = root === "plugins" ? { kind: "plugins", tab: "plugins", plugin: null, category: null, returnTarget: "app" }
+      : root === "home" ? state.activeConversationDraftId ? { kind: "draft", id: state.activeConversationDraftId }
+        : state.conversationId ? { kind: "conversation", id: state.conversationId } : { kind: "home", options: currentNewConversationOptions(state) }
+        : { kind: root };
+    useAppStore.setState({ pageNavigation: { ...state.pageNavigation, activeRoot: root,
+      areas: visitedAreas(state.pageNavigation, target),
+      roots: { ...state.pageNavigation.roots, [root]: { entries: [target], index: 0 } } } });
+    applyPage(target);
+  }
+}
+
+export function navigatePageHistory(delta: -1 | 1) {
+  const state = useAppStore.getState();
+  const navigation = state.pageNavigation;
+  const history = navigation.roots[navigation.activeRoot];
+  if (state.pendingConversationSwitchId || navigation.pending || !history) return;
+  const index = history.index + delta;
+  if (index < 0 || index >= history.entries.length) return;
+  requestPage(navigation.activeRoot, index, history.entries[index]);
+}
+
+/** Record visible pages after React batches navigation actions; conversation IDs remain ACK-owned. */
+export function usePageHistory() {
+  const { open: automationsOpen } = useAutomationsPageState();
+  const pageKey = useAppStore(state => key(visiblePage(state, automationsOpen)));
+  const pendingSwitch = useAppStore(state => state.pendingConversationSwitchId);
+  const navigation = useAppStore(state => state.pageNavigation);
+  useLayoutEffect(() => {
+    const state = useAppStore.getState();
+    const page = visiblePage(state, automationsOpen);
+    const current = state.pageNavigation;
+    if (pendingSwitch) return;
+    if (current.pending) {
+      const pending = current.pending;
+      if (key(page) === key(pending.target)) {
+        const history = current.roots[pending.root]!;
+        const entries = [...history.entries];
+        entries[pending.index] = page;
+        useAppStore.setState({ pageNavigation: { ...current, pending: null, areas: visitedAreas(current, page),
+          roots: { ...current.roots, [pending.root]: { entries, index: pending.index } } } });
+      } else {
+        // A rejected conversation switch leaves the prior page and history position intact.
+        useAppStore.setState({ pageNavigation: { ...current, activeRoot: pending.fromRoot, pending: null } });
+        applyPage(pending.from);
+      }
+      return;
+    }
+    const root = current.activeRoot;
+    const history = current.roots[root] ?? { entries: [], index: -1 };
+    const previous = history.entries[history.index];
+    if (previous && key(previous) === key(page)) return;
+    const replace = previous?.kind === "home" && (page.kind === "draft" || page.kind === "conversation")
+      || previous?.kind === "draft" && page.kind === "conversation" && state.conversationDrafts[previous.id]?.conversationId === page.id;
+    const entries = replace ? history.entries.map((entry, index) => index === history.index ? page : entry)
+      : [...history.entries.slice(0, history.index + 1), page];
+    useAppStore.setState({ pageNavigation: { activeRoot: root, pending: null, areas: visitedAreas(current, page),
+      roots: { ...current.roots, [root]: { entries, index: replace ? history.index : entries.length - 1 } } } });
+  }, [pageKey, automationsOpen, pendingSwitch, navigation]);
+  const history = navigation.roots[navigation.activeRoot];
+  const busy = Boolean(pendingSwitch || navigation.pending);
+  return { canGoBack: !busy && Boolean(history && history.index > 0),
+    canGoForward: !busy && Boolean(history && history.index + 1 < history.entries.length) };
+}

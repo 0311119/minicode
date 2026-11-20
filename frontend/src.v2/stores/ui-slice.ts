@@ -351,6 +351,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   remoteImagePolicy: initialRemoteImagePolicy(),
   allowedRemoteImageDomains: [],
   commandPaletteOpen: false,
+  pageNavigation: { activeRoot: "home", roots: {}, pending: null },
   settingsOpen: false,
   settingsTab: "general" as const,
   projectsOpen: false,
