@@ -833,6 +833,7 @@ export const ConversationsTab = memo(function ConversationsTab({
     return [...captured.values()];
   };
   const projectGroupsById = new Map(orderedProjectGroups.map(group => [group.projectKey, group]));
+  const workspaceMenuGroup = workspaceMenu && allProjectGroups.get(workspaceGroupIdentity(workspaceMenu.path));
 
   return (
     <>
@@ -934,7 +935,7 @@ export const ConversationsTab = memo(function ConversationsTab({
           {(filtered.filter(conversation => !conversation.pinned).length > recentLimit || directory?.nextCursor) && <button type="button" className="mc-sidebar-more-recents" disabled={loadingDirectory === "recent"} onClick={showMoreRecent}>{tr("显示更多")}</button>}
         </SidebarSectionFrame>}
       </div>
-      {workspaceMenu && <ProjectContextMenu path={workspaceMenu.path} position={workspaceMenu} anchor={workspaceMenu.anchor} onClose={() => setWorkspaceMenu(null)} />}
+      {workspaceMenu && workspaceMenuGroup && <ProjectContextMenu path={workspaceMenu.path} chats={workspaceMenuGroup.items} position={workspaceMenu} anchor={workspaceMenu.anchor} onClose={() => setWorkspaceMenu(null)} />}
     </>
   );
 });

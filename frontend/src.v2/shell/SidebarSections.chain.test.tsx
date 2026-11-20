@@ -7,6 +7,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } 
 import { beforeAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { ConversationsTab } from "./ConversationsTab";
+import { ProjectsPage } from "./ProjectsPage";
 import { SIDEBAR_SECTIONS_EVENT, useSidebarSections, type SidebarSection } from "../protocol/thread-metadata";
 import { handleControlPlaneProjectionEvent } from "../chat/controlPlaneEvents";
 
@@ -93,6 +94,53 @@ it("marks and archives every real chat in the section and its project, including
   await waitFor(() => expect(mocks.archive).toHaveBeenCalledTimes(8));
   expect(mocks.archive.mock.calls.map(([id]) => id)).toEqual(ids);
   expect(useAppStore.getState().draft).toBe("Keep the active draft");
+});
+
+it.each(["全部标记为已读", "归档聊天"])("project %s uses its full collapsed group without pinned or separately grouped chats", async label => {
+  mocks.sections = [section(["thread:separate", "project:c:/project"])];
+  const unread = (id: string) => ({ hasUnreadTurn: true, readState: { firstUnread: { type: "threadStart" as const }, revision: `unread:${id}` } });
+  useAppStore.setState({ conversationId: "reader", conversations: [
+    { id: "reader", title: "Reader", updatedAt: "2026-10-23" },
+    ...projectChats.map(chat => ({ ...chat, ...unread(chat.id) })),
+    { ...projectChats[0], id: "pinned", title: "Pinned outside group", pinned: true, ...unread("pinned") },
+    { ...projectChats[0], id: "separate", title: "Separate section member", ...unread("separate") },
+    { ...projectChats[0], id: "attached", title: "Attached record", attachedToThreadId: "project-0", ...unread("attached") },
+    { ...projectChats[0], id: "archived", title: "Archived record", archived: true, ...unread("archived") },
+  ] });
+  render(<ConversationsTab conversationId="reader" onSetConfirmDialog={vi.fn()} />);
+  const sectionRegion = await screen.findByRole("region", { name: "Source section" });
+  const group = within(sectionRegion).getByRole("region", { name: "工作区 Project" });
+  expect(within(group).getAllByRole("button", { name: /^Project task/ })).toHaveLength(5);
+  fireEvent.click(within(group).getByRole("button", { name: "项目操作：Project" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: label, exact: true }));
+  const targets = () => label === "归档聊天" ? mocks.archive.mock.calls.map(([id]) => id)
+    : mocks.command.mock.calls.filter(([command]) => command.type === "conversation.read_state.set").map(([command]) => command.conversation_id);
+  await waitFor(() => expect(targets()).toHaveLength(7));
+  expect(new Set(targets())).toEqual(new Set(projectChats.map(chat => chat.id)));
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "reader", draft: "Keep the active draft" });
+});
+
+it("catalog project archive retains pinned and section members while excluding attached records", async () => {
+  mocks.sections = [section(["thread:separate"])];
+  useAppStore.setState({ conversationId: "reader", conversations: [
+    { id: "reader", title: "Reader", updatedAt: "2026-10-23" },
+    ...projectChats,
+    { ...projectChats[0], id: "pinned", title: "Pinned outside sidebar group", pinned: true },
+    { ...projectChats[0], id: "separate", title: "Separate section member" },
+    { ...projectChats[0], id: "attached", title: "Attached record", attachedToThreadId: "project-0" },
+    { ...projectChats[0], id: "archived", title: "Archived record", archived: true },
+  ] });
+  render(<ProjectsPage />);
+  fireEvent.click(screen.getByRole("button", { name: "展开/折叠项目" }));
+  expect(screen.getByRole("button", { name: "Pinned outside sidebar group" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Separate section member" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Attached record" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Archived record" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "项目操作", exact: true }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "归档聊天", exact: true }));
+  await waitFor(() => expect(mocks.archive).toHaveBeenCalledTimes(9));
+  expect(new Set(mocks.archive.mock.calls.map(([id]) => id))).toEqual(new Set([...projectChats.map(chat => chat.id), "pinned", "separate"]));
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "reader", draft: "Keep the active draft" });
 });
 
 it("keeps the project's chats in its section when the committed project inventory unpins it, including after remount", async () => {

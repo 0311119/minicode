@@ -5,14 +5,15 @@ import { showConfirm, showPrompt } from "../overlays/DialogService";
 import { setConversationArchived } from "../chat/archiveConversation";
 import { commandResultSucceeded, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { pushToast } from "../overlays/ToastContainer";
-import { projectOwnsConversation, projectSourceFolders, saveProject } from "../lib/project-registry";
+import { projectSourceFolders, saveProject } from "../lib/project-registry";
+import type { ConversationMeta } from "../stores/types";
 import { useSidebarSections, type SidebarSection } from "../protocol/thread-metadata";
 import { threadMenuIcon } from "../shell/sidebarComponents";
 import { MenuSourceIcon } from "../lib/menu-source-icons";
 import { desktop, isDesktop } from "../desktop/runtime";
 import { setThreadReadState } from "../chat/threadReadState";
 
-export function ProjectContextMenu({ path, position, anchor, onClose, onEdit }: { path: string; position: { x: number; y: number }; anchor?: HTMLElement; onClose: () => void; onEdit?: () => void }) {
+export function ProjectContextMenu({ path, chats, position, anchor, onClose, onEdit }: { path: string; chats: readonly ConversationMeta[]; position: { x: number; y: number }; anchor?: HTMLElement; onClose: () => void; onEdit?: () => void }) {
   const { t } = useI18n();
   const state = useAppStore.getState();
   const { sections, mutate } = useSidebarSections();
@@ -31,7 +32,6 @@ export function ProjectContextMenu({ path, position, anchor, onClose, onEdit }: 
   };
   const project = state.recentWorkspaces.find(item => item.path === path)!;
   const sourceFolders = projectSourceFolders(project);
-  const chats = state.conversations.filter(chat => !chat.archived && projectOwnsConversation(project, chat));
   const unreadChats = chats.filter(chat => chat.hasUnreadTurn && chat.readState);
   const markRead = async () => {
     try {

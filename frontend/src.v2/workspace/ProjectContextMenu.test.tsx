@@ -12,12 +12,12 @@ vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { configurable:
 }));
 vi.mock("../protocol/ws-outbox", async load => ({ ...await load<typeof import("../protocol/ws-outbox")>(), sendClientCommandAwaitResult: mocks.send }));
 vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(), apiBase: () => "http://project-owner", fetchWithTimeout: mocks.fetch, authHeaders: () => ({}) }));
-vi.mock("../desktop/runtime", () => ({ isDesktop: () => mocks.native, desktop: () => ({ openPreferredPath: mocks.open }) }));
+vi.mock("../desktop/runtime", () => ({ isDesktop: () => mocks.native, desktop: () => mocks.native ? { openPreferredPath: mocks.open } : null }));
 vi.mock("../overlays/DialogService", () => ({ showConfirm: mocks.confirm, showPrompt: vi.fn() }));
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: mocks.toast }));
 
 const project = { path: "C:/A", name: "Project A", project_type: "project", last_opened: 1, source_folders: ["C:/A"], pinned: true, named: true };
-const menu = () => render(<ProjectContextMenu path="C:/A" position={{ x: 100, y: 100 }} onClose={vi.fn()} />);
+const menu = () => render(<ProjectContextMenu path="C:/A" chats={useAppStore.getState().conversations.filter(chat => ["owned", "legacy"].includes(chat.id))} position={{ x: 100, y: 100 }} onClose={vi.fn()} />);
 beforeEach(() => {
   vi.clearAllMocks(); mocks.native = false;
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
@@ -40,7 +40,7 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-it.each(["全部标记为已读", "归档聊天"])("%s uses the public project membership while preserving old workspace chats and the current reader", async label => {
+it.each(["全部标记为已读", "归档聊天"])("%s uses its caller's project group while preserving the current reader", async label => {
   expect(useAppStore.getState().conversations.find(chat => chat.id === "legacy")!.projectId).toBeNull();
   expect(useAppStore.getState().conversations.find(chat => chat.id === "removed")!.projectId).toBe("");
   menu(); fireEvent.click(screen.getByRole("menuitem", { name: label, exact: true }));

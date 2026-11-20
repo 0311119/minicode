@@ -25,11 +25,12 @@ export function ProjectsPage() {
   const [editor, setEditor] = useState<{ project?: RecentWorkspaceProjection } | null>(null);
   useEffect(() => { sendClientCommand({ type: "workspace.recent" }, { silent: true }); }, []);
   const projects = useMemo(() => workspaces.filter(workspace => `${workspace.name} ${workspace.path}`.toLowerCase().includes(query.trim().toLowerCase()))
-    .map(workspace => ({ ...workspace, chats: conversations.filter(conversation => !conversation.archived
+    .map(workspace => ({ ...workspace, chats: conversations.filter(conversation => !conversation.archived && !conversation.attachedToThreadId
       && projectOwnsConversation(workspace, conversation)) }))
     .sort((left, right) => sort === "name" ? (left.name || workspaceDisplayName(left.path)).localeCompare(right.name || workspaceDisplayName(right.path), locale)
       : right.lastOpened - left.lastOpened), [workspaces, conversations, query, sort, locale]);
   const close = () => useAppStore.setState({ projectsOpen: false });
+  const menuProject = menu && projects.find(project => project.path === menu.path);
   return <main className="mc-projects-page" aria-labelledby="projects-title">
     <div className="mc-projects-content">
       <h1 id="projects-title">{t("项目")}</h1>
@@ -53,7 +54,7 @@ export function ProjectsPage() {
         </section>)}
       </div>
     </div>
-    {menu && <ProjectContextMenu path={menu.path} position={{ x: menu.anchor.getBoundingClientRect().right, y: menu.anchor.getBoundingClientRect().bottom }} anchor={menu.anchor} onClose={() => setMenu(null)} onEdit={() => setEditor({ project: workspaces.find(project => project.path === menu.path)! })} />}
+    {menu && menuProject && <ProjectContextMenu path={menu.path} chats={menuProject.chats} position={{ x: menu.anchor.getBoundingClientRect().right, y: menu.anchor.getBoundingClientRect().bottom }} anchor={menu.anchor} onClose={() => setMenu(null)} onEdit={() => setEditor({ project: menuProject })} />}
     {editor && <ProjectDialog project={editor.project} onClose={() => setEditor(null)} onSaved={() => setEditor(null)} />}
   </main>;
 }
