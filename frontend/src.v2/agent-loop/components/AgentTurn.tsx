@@ -7,6 +7,7 @@ import { AgentTimeline, timelineOwnsLiveStatus } from "./AgentTimeline";
 import { FinalAnswer } from "./FinalAnswer";
 import { useI18n } from "../../i18n";
 import { useTranscriptSearch } from "../../chat/TranscriptSearchContext";
+import { latestReasoningSummary } from "../../lib/reasoning-summary";
 import { ProcessDetailReadingContext, useProcessDetailReading, useTranscriptReadingPreference } from "../../chat/transcriptReadingState";
 
 export type RenderAgentCellArgs = {
@@ -163,7 +164,6 @@ export const AgentTurn = memo(function AgentTurn({
                 renderCell={renderCell}
                 isRunning={turn.status === "running" && item === turn.workItems?.at(-1)}
                 expandWorkGroups={false}
-                showCompletedReasoning={processExpanded}
                 showAllOpenWork={turn.status !== "running" && !turn.hasCompleteFinalAnswer}
                 onHistoryStartReached={item === turn.workItems?.find((entry) => entry.kind === "process") ? onLoadHistory : undefined}
               />
@@ -173,7 +173,6 @@ export const AgentTurn = memo(function AgentTurn({
               renderCell={renderCell}
               isRunning={turn.status === "running"}
               expandWorkGroups={false}
-              showCompletedReasoning={processExpanded}
               showAllOpenWork={turn.status !== "running" && !turn.hasCompleteFinalAnswer}
               onHistoryStartReached={onLoadHistory}
             />
@@ -184,7 +183,7 @@ export const AgentTurn = memo(function AgentTurn({
               role="status"
               data-processing="true"
             >
-              {t("正在思考")}
+              {latestReasoningSummary(trailingProcessCells) ?? t("正在思考")}
             </div>
           )}
 

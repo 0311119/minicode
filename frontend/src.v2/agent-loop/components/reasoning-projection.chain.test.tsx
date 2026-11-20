@@ -1,0 +1,70 @@
+/* @vitest-environment jsdom */
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { AgentTurn, type RenderAgentCell } from "./AgentTurn";
+import { projectChatTurnToAgentLoop } from "../projection/project-turn";
+import { projectMessagesToTurns } from "../../chat/chatSurfaceState";
+import { ThinkingCell } from "../../chat/cells/ThinkingCell";
+import { useAppStore } from "../../stores";
+import type { ChatMessage } from "../../stores/types";
+
+const previousReducedMotion = useAppStore.getState().reducedMotion;
+beforeEach(() => {
+  useAppStore.setState({ reducedMotion: true });
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); useAppStore.setState({ reducedMotion: previousReducedMotion }); });
+
+const message: ChatMessage = {
+  id: "news-assistant", role: "assistant", content: "", timestamp: 1000, artifacts: [], terminalStatus: "interrupted",
+  blocks: [
+    { type: "thinking", content: "**Preparing source check**", source: "provider", visibility: "timeline", providerReasoningType: "reasoning_summary_text" },
+    { type: "thinking", content: "**Checking source dates**", source: "provider", visibility: "timeline", providerReasoningType: "reasoning_summary_text" },
+    { type: "process", id: "commentary", itemKind: "process_text", content: "I will check the sources. 我会核对来源。", source: "commentary", status: "completed", timestamp: 1100 },
+  ],
+};
+const renderCell: RenderAgentCell = ({ cell, key, className }) => <div key={key} className={className}>
+  {cell.kind === "thinking" ? <ThinkingCell cell={cell} /> : cell.kind === "exec" ? cell.command : cell.kind}
+</div>;
+const project = (value: ChatMessage, streaming = false) => projectChatTurnToAgentLoop(projectMessagesToTurns([value], streaming)[0]);
+
+it.each(["interrupted", "failed", "completed"] as const)("retains summary records without turning them into %s process paragraphs", (terminalStatus) => {
+  const turn = project({ ...message, terminalStatus });
+  expect(turn.processCells.filter(cell => cell.kind === "thinking" && cell.providerReasoningType === "reasoning_summary_text")).toHaveLength(2);
+  const { container } = render(<AgentTurn turn={turn} renderCell={renderCell} />);
+  expect(screen.getByText(/I will check the sources/)).toBeTruthy();
+  expect(container.querySelector(".thinking-cell-summary")).toBeNull();
+  expect(screen.queryByText("Checking source dates")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
+  fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
+  expect(container.querySelector(".thinking-cell-summary")).toBeNull();
+  expect(screen.getByText(/I will check the sources/)).toBeTruthy();
+});
+
+it("uses the latest summary once as a live status and removes it when interrupted", () => {
+  const running = project({ ...message, terminalStatus: undefined, isStreaming: true,
+    blocks: [...message.blocks!, { type: "thinking", content: "**Verifying references**", source: "provider", visibility: "timeline", providerReasoningType: "reasoning_summary_text" }] }, true);
+  const { container, rerender } = render(<AgentTurn turn={running} renderCell={renderCell} />);
+  expect(container.querySelector(".agent-loop-thinking-status")?.textContent).toBe("Verifying references");
+  expect(screen.getAllByText("Verifying references")).toHaveLength(1);
+  expect(container.querySelector(".thinking-cell-summary")).toBeNull();
+  expect(screen.queryByText("Checking source dates")).toBeNull();
+  rerender(<AgentTurn turn={{ ...running, status: "stopped" }} renderCell={renderCell} />);
+  expect(screen.queryByText("Verifying references")).toBeNull();
+  expect(screen.getByText(/I will check the sources/)).toBeTruthy();
+});
+
+it("uses the work group's status owner between tool completion and the next model response", () => {
+  const turn = projectChatTurnToAgentLoop({ id: "working", status: "streaming", userCell: null, activeCell: null, finalAnswerCell: null,
+    committedCells: [
+      { kind: "exec", id: "read", command: "cat source.txt", status: "success", stdoutPreview: ["source evidence"], stderrPreview: [], collapsed: true, createdAt: 1, segment: 0, segmentClosed: false },
+      { kind: "thinking", id: "summary", content: "**Checking dates**", source: "provider", providerReasoningType: "reasoning_summary_text", isStreaming: true, createdAt: 2 },
+    ] });
+  const { container } = render(<AgentTurn turn={turn} renderCell={renderCell} />);
+  expect(screen.getAllByText("Checking dates")).toHaveLength(1);
+  expect(container.querySelector(".agent-loop-thinking-status")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Checking dates" }));
+  expect(screen.getByText("cat source.txt")).toBeTruthy();
+  expect(container.querySelector(".thinking-cell-summary")).toBeNull();
+});

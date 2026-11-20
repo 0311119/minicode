@@ -22,6 +22,7 @@ import {
   stringArg,
 } from "../../chat/cells/activityCellHelpers";
 import { isProviderReasoningSummary } from "../../lib/provider-reasoning";
+import { latestReasoningSummary } from "../../lib/reasoning-summary";
 import { useTranscriptSearch } from "../../chat/TranscriptSearchContext";
 import { ProcessDetailReadingContext, useTranscriptReadingPreference } from "../../chat/transcriptReadingState";
 import { LiveWave } from "../../components/Particles";
@@ -63,6 +64,9 @@ const groupTimelineCells = (cells: AgentLoopProcessCell[]): TimelineGroup[] => {
   const groups: TimelineGroup[] = [];
   const groupCounts = new Map<string, number>();
   for (const cell of cells) {
+    // Native activity units exclude reasoning items. Their summary belongs to
+    // the live status; the original cell stays in the transcript projection.
+    if (cell.kind === "thinking" && isProviderReasoningSummary(cell)) continue;
     const kind = timelineGroupKind(cell);
     const segment = cellSegment(cell);
     const previous = groups.at(-1);
@@ -220,7 +224,7 @@ const liveWorkTitle = (cell: AgentLoopProcessCell, t: Translate): string => {
   return t(cell.kind === "diff" ? "正在编辑文件" : "正在思考");
 };
 
-const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups, isRunning, onHistoryStartReached }: { group: TimelineGroup; renderCell: RenderAgentCell; expandWorkGroups: boolean; isRunning: boolean; onHistoryStartReached?: () => void }) {
+const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups, isRunning, thinkingStatus, onHistoryStartReached }: { group: TimelineGroup; renderCell: RenderAgentCell; expandWorkGroups: boolean; isRunning: boolean; thinkingStatus: string | null; onHistoryStartReached?: () => void }) {
   const { t, locale } = useI18n();
   const searching = useTranscriptSearch();
   const protectDetailReading = useContext(ProcessDetailReadingContext);
@@ -267,7 +271,7 @@ const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups,
     && ["pending", "pending_approval"].includes(activeCell.status);
   const liveGroup = isRunning && !waiting;
   const thinking = !activeCell || Boolean(automaticReview);
-  const currentTitle = liveGroup ? thinking ? t("正在思考") : liveWorkTitle(activeCell!, t) : timelineGroupTitle(group, t, locale);
+  const currentTitle = liveGroup ? thinking ? thinkingStatus ?? t("正在思考") : liveWorkTitle(activeCell!, t) : timelineGroupTitle(group, t, locale);
   const summary = useActivitySummary(currentTitle, liveGroup ? thinking ? "thinking" : activeCell!.id : "summary", liveGroup);
   const title = summary.title;
   const summaryIconCell = group.cells.find((cell) => workLabel(cell) === "Edit")
@@ -302,7 +306,7 @@ const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups,
     </section>
   );
 }, (previous, next) => previous.renderCell === next.renderCell && previous.expandWorkGroups === next.expandWorkGroups
-  && previous.isRunning === next.isRunning && previous.onHistoryStartReached === next.onHistoryStartReached
+  && previous.isRunning === next.isRunning && previous.thinkingStatus === next.thinkingStatus && previous.onHistoryStartReached === next.onHistoryStartReached
   && previous.group.key === next.group.key && previous.group.kind === next.group.kind && previous.group.segment === next.group.segment
   && previous.group.cells.length === next.group.cells.length && previous.group.cells.every((cell, index) => cell === next.group.cells[index]));
 
@@ -498,14 +502,12 @@ export const timelineOwnsLiveStatus = (cells: AgentLoopProcessCell[], isRunning:
   if (!isRunning || cells.length === 0) return false;
   if (cells.some((cell) =>
     unfinishedWork(cell)
-    || (cell.kind === "thinking" && Boolean(cell.isStreaming))
+    || (cell.kind === "thinking" && !isProviderReasoningSummary(cell) && Boolean(cell.isStreaming))
     || (cell.kind === "context_compaction" && cell.status === "running")
     || (cell.kind === "status_notice" && Boolean(cell.processing))
   )) {
     return true;
   }
-  const lastCell = cells.at(-1);
-  if (lastCell?.kind === "thinking") return true;
   const lastGroup = groupTimelineCells(cells).at(-1);
   if (lastGroup?.kind !== "work") return false;
   const activeGroup = lastGroup.cells.some((cell) =>
@@ -514,14 +516,10 @@ export const timelineOwnsLiveStatus = (cells: AgentLoopProcessCell[], isRunning:
   return activeGroup && lastGroup.cells.some((cell) => cell.kind === "guardian_review" || workLabel(cell) !== undefined);
 };
 
-export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, showAllOpenWork = false, expandWorkGroups = false, showCompletedReasoning = false, isRunning = false, onHistoryStartReached }: { cells: AgentLoopProcessCell[]; renderCell: RenderAgentCell; showAllOpenWork?: boolean; expandWorkGroups?: boolean; showCompletedReasoning?: boolean; isRunning?: boolean; onHistoryStartReached?: () => void }) {
+export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, showAllOpenWork = false, expandWorkGroups = false, isRunning = false, onHistoryStartReached }: { cells: AgentLoopProcessCell[]; renderCell: RenderAgentCell; showAllOpenWork?: boolean; expandWorkGroups?: boolean; isRunning?: boolean; onHistoryStartReached?: () => void }) {
   const groups = useMemo(() => groupTimelineCells(cells), [cells]);
   const firstWorkGroup = groups.find((group) => group.kind === "work");
-  // Completed reasoning summaries stay in the expanded transcript; the live
-  // status row carries the heading while a turn is running. Rendering a
-  // settled provider heading in the ordinary process stack would create a
-  // second projection.
-  const showSettledReasoning = isRunning || showAllOpenWork || expandWorkGroups || showCompletedReasoning;
+  const thinkingStatus = useMemo(() => isRunning ? latestReasoningSummary(cells) : null, [cells, isRunning]);
   return (
     <div className="chat-turn-process-stack agent-loop-timeline" onWheelCapture={(event) => {
       if (event.deltaY < 0 && !(event.target as Element).closest(".agent-loop-timeline-group-items")) onHistoryStartReached?.();
@@ -539,7 +537,7 @@ export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, sh
           return group.cells
             .filter((cell) => (
               cell.kind === "thinking"
-              && (cell.isStreaming || (isProviderReasoningSummary(cell) && showSettledReasoning) || cell.collapsible)
+              && (cell.isStreaming || cell.collapsible)
             ))
             .map((cell) => cell.kind === "thinking" && cell.collapsible
               ? <CollapsibleThinkingCell key={cell.id} cell={cell} renderCell={renderCell} />
@@ -551,7 +549,7 @@ export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, sh
           const grouped = group.cells.length > 1 || activeGroup || group.cells.some(unfinishedWork)
             || group.cells.some(cell => workLabel(cell) === "Edit" && new Set(workFilePaths(cell)).size > 1);
           if (grouped && group.cells.some((cell) => cell.kind === "guardian_review" || workLabel(cell) !== undefined)) {
-            return <WorkGroup key={group.key} group={group} renderCell={renderCell} isRunning={activeGroup} expandWorkGroups={expandWorkGroups || showAllOpenWork} onHistoryStartReached={group === firstWorkGroup ? onHistoryStartReached : undefined} />;
+            return <WorkGroup key={group.key} group={group} renderCell={renderCell} isRunning={activeGroup} thinkingStatus={thinkingStatus} expandWorkGroups={expandWorkGroups || showAllOpenWork} onHistoryStartReached={group === firstWorkGroup ? onHistoryStartReached : undefined} />;
           }
           return withStableRenderKeys(group.cells).map(({ cell, key }) => renderCell({ key, cell, className: "chat-turn-process-cell agent-loop-process-cell" }));
         }

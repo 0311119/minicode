@@ -630,7 +630,7 @@ describe("AgentTimeline", () => {
     expect(screen.queryByText("已核对提交链路并定位重复请求。")).toBeNull();
   });
 
-  it("shows completed reasoning summaries when the transcript is explicitly expanded", () => {
+  it("keeps completed reasoning out of expanded activity groups", () => {
     const summary: AgentLoopProcessCell = {
       kind: "thinking",
       id: "reasoning-summary-expanded",
@@ -641,7 +641,7 @@ describe("AgentTimeline", () => {
       createdAt: 2,
     };
     render(<AgentTimeline cells={[summary]} renderCell={renderCell} showAllOpenWork />);
-    expect(screen.getByText("已核对提交链路并定位重复请求。")).toBeTruthy();
+    expect(screen.queryByText("已核对提交链路并定位重复请求。")).toBeNull();
   });
 
   it("continues showing raw reasoning only while it is streaming", () => {

@@ -1,5 +1,5 @@
 /* @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ChatTurn } from "./components/ChatTurn";
 import { MessageList } from "./MessageList";
@@ -75,10 +75,18 @@ it("retains the explicit open-group and file reading choices when a singleton co
   const live: ChatMessage[] = messages.map((message) => message.role === "assistant" ? { ...message,
     terminalStatus: undefined, isStreaming: true, blocks: message.blocks?.slice(0, 1) } : message);
   let view = render(<ChatTurn turn={projectMessagesToTurns(live, true)[0]} conversationId={owner} />);
-  fireEvent.click(screen.getByRole("button", { name: "正在读取 README.md" }));
+  const workGroup = screen.getByRole("region", { name: "正在读取 README.md" });
+  expect(workGroup.getAttribute("data-group-kind")).toBe("work");
+  expect(workGroup.getAttribute("data-group-open")).toBe("true");
+  expect(workGroup.getAttribute("data-processing")).toBe("true");
+  const groupToggle = within(workGroup).getByRole("button", { name: "正在读取 README.md" });
+  expect(groupToggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(groupToggle);
+  expect(groupToggle.getAttribute("aria-expanded")).toBe("true");
   fireEvent.click(screen.getByRole("button", { name: "展开活动详情" }));
   view.unmount();
   view = render(<ChatTurn turn={projectMessagesToTurns(live, true)[0]} conversationId={owner} />);
+  expect(within(screen.getByRole("region", { name: "正在读取 README.md" })).getByRole("button", { name: "正在读取 README.md" }).getAttribute("aria-expanded")).toBe("true");
   expect(screen.getByText("真实文件内容")).toBeTruthy();
   view.rerender(<ChatTurn turn={projectMessagesToTurns(messages, false)[0]} conversationId={owner} />);
   expect(screen.getByRole("button", { name: "收起处理步骤" })).toBeTruthy();
