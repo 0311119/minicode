@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
-import { appearanceColorTokens, applyAppearanceColors, colorInputDraft, completeColorInput, defaultAppearanceColors, effectiveAppearanceColors, emptyAppearanceColors, parseAppearanceColors, type AppearanceColorValues } from "./appearance-colors";
+import { appearanceColorTokens, applyAppearanceColors, colorInputDraft, completeColorInput, defaultAppearanceColors, effectiveAppearanceColors, emptyAppearanceColors, parseAppearanceColors, type AppearanceColorValues, type AppearanceVariant } from "./appearance-colors";
 import { defaultThemePreferences, type AppearanceThemeSelection } from "./appearance-themes";
 
 const darkDefaults = { codeThemeId: "codex" as const, ...defaultThemePreferences("dark"),
@@ -131,6 +131,85 @@ describe("Codex chrome color contracts", () => {
   });
 });
 
+describe("Codex primary link color ownership", () => {
+  const cases: { name: string; variant: AppearanceVariant; colors?: Partial<AppearanceColorValues>;
+    theme?: Partial<AppearanceThemeSelection>; text: string; hover: string }[] = [
+    { name: "default light", variant: "light", text: "#0169cc", hover: "#013566" },
+    { name: "default dark", variant: "dark", text: "#339cff", hover: "#0285ff" },
+    { name: "custom light accent", variant: "light", colors: { accent: "#2468ac" }, theme: { accentSource: "custom" }, text: "#1b4e81", hover: "#163e67" },
+    { name: "custom dark accent", variant: "dark", colors: { accent: "#2468ac" }, theme: { accentSource: "custom" }, text: "#b2cae2", hover: "#c8d9ea" },
+    { name: "explicit custom light source at the original accent", variant: "light", theme: { accentSource: "custom" }, text: "#1f5e99", hover: "#174673" },
+    { name: "explicit custom dark source at the original accent", variant: "dark", theme: { accentSource: "custom" }, text: "#99ceff", hover: "#b8dcff" },
+    { name: "edited default light contrast", variant: "light", theme: { contrast: 46 }, text: "#2675bf", hover: "#1f5e99" },
+    { name: "edited default dark contrast", variant: "dark", theme: { contrast: 61 }, text: "#99ceff", hover: "#b8dcff" },
+    { name: "edited light surface", variant: "light", colors: { surface: "#101010" }, text: "#99ceff", hover: "#b8dcff" },
+    { name: "edited dark ink", variant: "dark", colors: { ink: "#eeeeee" }, text: "#99ceff", hover: "#b8dcff" },
+    { name: "Github light preset", variant: "light", colors: { accent: "#0969da", surface: "#ffffff", ink: "#1f2328" }, theme: { codeThemeId: "github", accentSource: "custom" }, text: "#074fa4", hover: "#053f83" },
+    { name: "Github dark preset", variant: "dark", colors: { accent: "#1f6feb", surface: "#0d1117", ink: "#e6edf3" }, theme: { codeThemeId: "github", accentSource: "custom" }, text: "#b1cdf8", hover: "#c7dbfa" },
+    { name: "Github dark edited accent", variant: "dark", colors: { accent: "#339cff", surface: "#0d1117", ink: "#e6edf3" }, theme: { codeThemeId: "github", accentSource: "custom" }, text: "#99ceff", hover: "#b8dcff" },
+    { name: "Github light ChatGPT source", variant: "light", colors: { accent: "#0969da", surface: "#ffffff", ink: "#1f2328" }, theme: { codeThemeId: "github", accentSource: "chatgpt" }, text: "#0169cc", hover: "#013566" },
+    { name: "Github dark ChatGPT source", variant: "dark", colors: { accent: "#1f6feb", surface: "#0d1117", ink: "#e6edf3" }, theme: { codeThemeId: "github", accentSource: "chatgpt" }, text: "#339cff", hover: "#0285ff" },
+    { name: "Github dark edited surface", variant: "dark", colors: { accent: "#1f6feb", surface: "#808080", ink: "#e6edf3" }, theme: { codeThemeId: "github", accentSource: "custom" }, text: "#000000", hover: "#000000" },
+    { name: "custom mixed surface", variant: "light", colors: { accent: "#199e80", surface: "#7e8389", ink: "#f9f8f7" }, theme: { accentSource: "custom" }, text: "#000000", hover: "#000000" },
+    { name: "Absolutely light preset", variant: "light", colors: { accent: "#cc7d5e", surface: "#f9f9f7", ink: "#2d2d2b" }, theme: { codeThemeId: "absolutely", accentSource: "custom" }, text: "#7a4b38", hover: "#5c382a" },
+    { name: "Absolutely dark preset", variant: "dark", colors: { accent: "#cc7d5e", surface: "#2d2d2b", ink: "#f9f9f7" }, theme: { codeThemeId: "absolutely", accentSource: "custom" }, text: "#e6beaf", hover: "#edd2c7" },
+    { name: "Matrix raw accent link", variant: "dark", colors: { accent: "#1eff5a", surface: "#040805", ink: "#b8ffca" }, theme: { codeThemeId: "matrix", accentSource: "custom" }, text: "#1eff5a", hover: "#8fffad" },
+    { name: "Proof light preset", variant: "light", colors: { accent: "#3d755d", surface: "#f5f3ed", ink: "#2f312d" }, theme: { codeThemeId: "proof", accentSource: "custom" }, text: "#2e5846", hover: "#254638" },
+    { name: "Vercel native contrast", variant: "light", colors: { accent: "#006aff", surface: "#ffffff", ink: "#171717" }, theme: { codeThemeId: "vercel", accentSource: "custom", contrast: 40 }, text: "#0050bf", hover: "#004099" },
+  ];
+
+  it.each(cases)("uses native link colors for $name", ({ variant, colors, theme, text, hover }) => {
+    const tokens = appearanceColorTokens({ ...defaultAppearanceColors[variant], ...colors }, variant,
+      { codeThemeId: "codex", ...defaultThemePreferences(variant), ...theme });
+    expect(tokens["--codex-link-primary-text"]).toBe(text);
+    expect(tokens["--codex-link-primary-text-hover"]).toBe(hover);
+  });
+
+  it("keeps legacy authored accents without a saved source on the native custom path", () => {
+    const tokens = appearanceColorTokens({ ...defaultAppearanceColors.dark, accent: "#2468ac" }, "dark");
+    expect(tokens["--codex-link-primary-text"]).toBe("#b2cae2");
+    expect(tokens["--codex-link-primary-text-hover"]).toBe("#c8d9ea");
+  });
+
+  it.each(["light", "dark"] as const)("keeps %s links independent of typography, opacity and semantic colors", variant => {
+    const theme = { codeThemeId: "codex" as const, ...defaultThemePreferences(variant) };
+    const tokens = appearanceColorTokens(defaultAppearanceColors[variant], variant, theme);
+    const changed = appearanceColorTokens(defaultAppearanceColors[variant], variant, {
+      ...theme, fonts: { ui: "Fixture UI", code: "Fixture Mono", content: "Fixture Content" }, opaqueWindows: true,
+      semanticColors: { diffAdded: "#123456", diffRemoved: "#654321", skill: "#abcdef" },
+    });
+    expect(changed["--codex-link-primary-text"]).toBe(tokens["--codex-link-primary-text"]);
+    expect(changed["--codex-link-primary-text-hover"]).toBe(tokens["--codex-link-primary-text-hover"]);
+  });
+});
+
+describe("Codex secondary focus ring ownership", () => {
+  it.each([
+    { name: "low contrast custom accent", variant: "light", codeThemeId: "codex", colors: { accent: "#fefefe", surface: "#ffffff", ink: "#1a1c1f" }, ring: "#000000" },
+    { name: "high contrast custom accent", variant: "dark", codeThemeId: "codex", colors: { accent: "#2468ac", surface: "#181818", ink: "#ffffff" }, ring: "#2468ac" },
+    { name: "edited preset surface", variant: "dark", codeThemeId: "github", colors: { accent: "#1f6feb", surface: "#808080", ink: "#e6edf3" }, ring: "#000000" },
+  ] as const)("matches native accent projection for $name", ({ variant, codeThemeId, colors, ring }) => {
+    const theme = { ...defaultThemePreferences(variant), codeThemeId, accentSource: "custom" as const };
+    expect(appearanceColorTokens(colors, variant, theme)["--codex-ring-secondary"]).toBe(ring);
+  });
+
+  it("keeps unedited default and preset rings distinct from their raw accent", () => {
+    expect(appearanceColorTokens(defaultAppearanceColors.light, "light")["--codex-ring-secondary"]).toBe("#0169cc");
+    expect(appearanceColorTokens(defaultAppearanceColors.dark, "dark")["--codex-ring-secondary"]).toBe("#0285ff");
+    const colors = { accent: "#cc7d5e", surface: "#f9f9f7", ink: "#2d2d2b" };
+    expect(appearanceColorTokens(colors, "light", { ...defaultThemePreferences("light"), codeThemeId: "absolutely", accentSource: "custom" })["--codex-ring-secondary"]).toBe("#7a4b38");
+  });
+
+  it("resolves ChatGPT accent roles through the selected preset's actual blue palette", () => {
+    const colors = { accent: "#8839ef", surface: "#eff1f5", ink: "#4c4f69" };
+    const preset = { ...defaultThemePreferences("light"), codeThemeId: "catppuccin" as const };
+    expect(appearanceColorTokens(colors, "light", preset)).toMatchObject({
+      "--codex-link-primary-text": "#1956ce", "--codex-link-primary-text-hover": "#0b2558", "--codex-ring-secondary": "#1956ce",
+    });
+    expect(appearanceColorTokens(colors, "light", { ...preset, accentSource: "custom" })["--codex-ring-secondary"]).toBe("#8839ef");
+  });
+});
+
 describe("applied custom chrome colors", () => {
   let removeTokens: () => void;
   beforeEach(() => {
@@ -141,6 +220,39 @@ describe("applied custom chrome colors", () => {
     applyAppearanceColors("dark", emptyAppearanceColors());
     document.documentElement.style.removeProperty("--app-color-accent-purple");
     removeTokens();
+  });
+
+  it("registers the native default link pair before a saved theme is applied", () => {
+    const root = document.documentElement;
+    root.style.removeProperty("--codex-link-primary-text");
+    root.style.removeProperty("--codex-link-primary-text-hover");
+    expect(getComputedStyle(root).getPropertyValue("--codex-link-primary-text").trim()).toBe("#339cff");
+    expect(getComputedStyle(root).getPropertyValue("--codex-link-primary-text-hover").trim()).toBe("#0285ff");
+    root.dataset.theme = "light";
+    expect(getComputedStyle(root).getPropertyValue("--codex-link-primary-text").trim()).toBe("#0169cc");
+    expect(getComputedStyle(root).getPropertyValue("--codex-link-primary-text-hover").trim()).toBe("#013566");
+  });
+
+  it("replaces custom link colors when switching variants and restores the default source on reset", () => {
+    const root = document.documentElement;
+    const custom = { ...defaultAppearanceColors.dark, accent: "#2468ac" };
+    applyAppearanceColors("dark", { light: null, dark: custom }, { light: null, dark: { ...darkDefaults, accentSource: "custom" } });
+    expect(root.style.getPropertyValue("--codex-link-primary-text")).toBe("#b2cae2");
+    expect(root.style.getPropertyValue("--codex-link-primary-text-hover")).toBe("#c8d9ea");
+    expect(root.style.getPropertyValue("--accent-primary")).toBe("#2468ac");
+    root.dataset.theme = "light";
+    applyAppearanceColors("light", emptyAppearanceColors());
+    expect(root.style.getPropertyValue("--codex-link-primary-text")).toBe("#0169cc");
+    expect(root.style.getPropertyValue("--codex-link-primary-text-hover")).toBe("#013566");
+    applyAppearanceColors("light", { light: defaultAppearanceColors.light, dark: null }, {
+      light: { codeThemeId: "codex", ...defaultThemePreferences("light"), accentSource: "custom" }, dark: null,
+    });
+    expect(root.style.getPropertyValue("--codex-link-primary-text")).toBe("#1f5e99");
+    expect(root.style.getPropertyValue("--codex-link-primary-text-hover")).toBe("#174673");
+    applyAppearanceColors("light", emptyAppearanceColors());
+    expect(root.style.getPropertyValue("--codex-link-primary-text")).toBe("#0169cc");
+    expect(root.style.getPropertyValue("--codex-link-primary-text-hover")).toBe("#013566");
+    expect(root.style.getPropertyValue("--accent-primary")).toBe("#339cff");
   });
 
   it.each([
@@ -162,8 +274,8 @@ describe("applied custom chrome colors", () => {
     expect(root.style.getPropertyValue("--text-primary")).toBe("#dfdfdf");
     expect(effectiveAppearanceColors().ink).toBe("#ffffff");
     applyAppearanceColors("dark", emptyAppearanceColors());
-    expect(root.style.getPropertyValue("--codex-base-ink")).toBe("");
-    expect(root.style.getPropertyValue("--text-primary")).toBe("");
+    expect(root.style.getPropertyValue("--codex-base-ink")).toBe("#ffffff");
+    expect(root.style.getPropertyValue("--text-primary")).toBe("#dfdfdf");
     expect(effectiveAppearanceColors().ink).toBe("#ffffff");
     expect(getComputedStyle(root).getPropertyValue("--text-primary")).toBe("#dfdfdf");
   });
@@ -181,7 +293,7 @@ describe("applied custom chrome colors", () => {
     expect(root.style.getPropertyValue("--app-color-simple-scrim")).toBe("rgba(0, 0, 0, 0.098)");
     expect(root.style.getPropertyValue("--app-color-accent-purple")).toBe("#123456");
     applyAppearanceColors("light", emptyAppearanceColors());
-    expect(root.style.getPropertyValue("--app-color-simple-scrim")).toBe("");
+    expect(root.style.getPropertyValue("--app-color-simple-scrim")).toBe("rgba(0, 0, 0, 0.098)");
     expect(root.style.getPropertyValue("--app-color-accent-purple")).toBe("#123456");
   });
 });

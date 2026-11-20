@@ -68,6 +68,7 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
   .stream-error-summary,
   .collaboration-delegated-name,
   .mc-header-thread-title,
+  .mc-navigation-rail button,
   .subagents-row,
   .subagents-back,
   .subagents-show-more
@@ -1327,9 +1328,9 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   transition: background-color var(--transition-fast), color var(--transition-fast);
 }
 
-html[data-reduced-motion="true"] *,
-html[data-reduced-motion="true"] *::before,
-html[data-reduced-motion="true"] *::after {
+html[data-reduced-motion="true"] :where(:not(.mc-navigation-rail button)),
+html[data-reduced-motion="true"] :where(:not(.mc-navigation-rail button))::before,
+html[data-reduced-motion="true"] :where(:not(.mc-navigation-rail button))::after {
   scroll-behavior: auto !important;
   animation-duration: 0.01ms !important;
   animation-iteration-count: 1 !important;

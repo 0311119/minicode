@@ -10,7 +10,7 @@ import { closeAutomations, getAutomationsPageState } from "../lib/automations-na
 
 const fixture = vi.hoisted(() => {
   const api = { getState: vi.fn(), update: vi.fn(), onStateChanged: vi.fn() };
-  return { available: true, api, getState: api.getState, update: api.update, changed: api.onStateChanged, openLink: vi.fn(), toast: vi.fn() };
+  return { available: false, api, getState: api.getState, update: api.update, changed: api.onStateChanged, openLink: vi.fn(), toast: vi.fn() };
 });
 vi.mock("../desktop/runtime", async original => ({ ...await original<typeof import("../desktop/runtime")>(), desktop: () => fixture.available ? { pets: fixture.api } : null }));
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: null, error: "", update: vi.fn() }) }));
@@ -49,14 +49,19 @@ it("routes every global rail destination without borrowing the owner, expanding 
   act(() => useAppStore.setState({ settingsOpen: true }));
   fireEvent.click(within(rail).getByRole("button", { name: "首页" }));
   expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, appMode: "cowork", leftSidebarWidth: 0 });
+  expect(within(rail).getByRole("button", { name: "首页" }).querySelector("svg")?.getAttribute("data-source-icon")).toBe("home-fill-light-20");
   fireEvent.click(within(rail).getByRole("button", { name: "定时任务" }));
   expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, settingsTab: "general" });
   expect(getAutomationsPageState().open).toBe(true);
   expect(within(rail).getByRole("button", { name: "定时任务" }).getAttribute("aria-current")).toBe("page");
+  expect(within(rail).getByRole("button", { name: "定时任务" }).querySelector("svg")?.getAttribute("data-source-icon")).toBe("clock-fill-light-20");
   expect(within(rail).getByRole("button", { name: "首页" }).getAttribute("aria-current")).toBeNull();
+  expect(within(rail).getByRole("button", { name: "首页" }).querySelector("svg")?.getAttribute("data-source-icon")).toBe("home-light-20");
   fireEvent.click(within(rail).getByRole("button", { name: "插件" }));
   expect(getAutomationsPageState().open).toBe(false);
   expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, skillsMarketplaceOpen: true, skillsMarketplaceTab: "plugins" });
+  expect(within(rail).getByRole("button", { name: "定时任务" }).querySelector("svg")?.getAttribute("data-source-icon")).toBe("clock-light-20");
+  expect(within(rail).getByRole("button", { name: "插件" }).querySelector("svg")?.getAttribute("data-source-icon")).toBe("plugin-fill-light-20");
   act(() => useAppStore.setState({ skillsMarketplaceTab: "skills", skillsMarketplaceReturnTarget: "settings" }));
   fireEvent.click(within(rail).getByRole("button", { name: "插件" }));
   expect(useAppStore.getState()).toMatchObject({ skillsMarketplaceOpen: true, skillsMarketplaceTab: "plugins", skillsMarketplaceReturnTarget: "app" });
@@ -67,6 +72,21 @@ it("routes every global rail destination without borrowing the owner, expanding 
   expect(current.conversationId).toBe(original.conversationId); expect(current.workingDirectory).toBe(original.workingDirectory);
   expect(current.draft).toBe(original.draft); expect(current.messages).toBe(original.messages);
   expect(current.editorTabs).toBe(original.editorTabs); expect(current.conversationWorkbenchStates).toBe(original.conversationWorkbenchStates);
+});
+
+it("expands the owning sidebar only from non-interactive rail space when expansion is available", () => {
+  fixture.available = false;
+  const expand = vi.fn();
+  const view = render(<NavigationRail onExpandSidebar={expand} />);
+  const rail = screen.getByRole("navigation", { name: "应用导航" });
+  fireEvent.doubleClick(rail.querySelector(".mc-navigation-rail-main")!);
+  expect(expand).toHaveBeenCalledOnce();
+  fireEvent.doubleClick(within(rail).getByRole("button", { name: "首页" }).querySelector("path")!);
+  expect(expand).toHaveBeenCalledOnce();
+  view.rerender(<NavigationRail />);
+  fireEvent.doubleClick(rail);
+  expect(expand).toHaveBeenCalledOnce();
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "original-owner", draft: "Original chat draft" });
 });
 
 it("keeps profile settings and the nested Help menu on the real source destinations", () => {
@@ -131,4 +151,34 @@ it("reports a native pet update error without claiming the pet became visible", 
   await waitFor(() => expect(fixture.toast).toHaveBeenCalledWith("Error: Native pet fixture could not show", "error"));
   openProfile(); expect(screen.getByRole("menuitem", { name: "显示虚拟宠物" })).toBeTruthy();
   expect(screen.queryByRole("menuitem", { name: "隐藏虚拟宠物" })).toBeNull();
+});
+
+it("keeps activeRailDestinationId on settings or settings-entered plugins and only switches on direct rail click", () => {
+  fixture.available = false;
+  useAppStore.setState({ appMode: "cowork", settingsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app" });
+  render(<NavigationRail />);
+  const rail = screen.getByRole("navigation", { name: "应用导航" });
+  const home = within(rail).getByRole("button", { name: "首页" });
+  const plugins = within(rail).getByRole("button", { name: "插件" });
+  expect(home.getAttribute("aria-current")).toBe("page");
+  expect(plugins.getAttribute("aria-current")).toBeNull();
+
+  act(() => useAppStore.setState({ settingsOpen: true }));
+  expect(home.getAttribute("aria-current")).toBe("page");
+  expect(plugins.getAttribute("aria-current")).toBeNull();
+
+  act(() => useAppStore.setState({ settingsOpen: false, skillsMarketplaceOpen: true, skillsMarketplaceReturnTarget: "settings" }));
+  expect(home.getAttribute("aria-current")).toBe("page");
+  expect(plugins.getAttribute("aria-current")).toBeNull();
+
+  fireEvent.click(plugins);
+  expect(plugins.getAttribute("aria-current")).toBe("page");
+  expect(home.getAttribute("aria-current")).toBeNull();
+
+  cleanup();
+  useAppStore.setState({ appMode: "code", settingsOpen: false, skillsMarketplaceOpen: true, skillsMarketplaceReturnTarget: "settings" });
+  render(<NavigationRail />);
+  const remountedRail = screen.getByRole("navigation", { name: "应用导航" });
+  expect(within(remountedRail).getByRole("button", { name: "插件" }).getAttribute("aria-current")).toBeNull();
+  expect(within(remountedRail).getByRole("button", { name: "首页" }).getAttribute("aria-current")).toBeNull();
 });

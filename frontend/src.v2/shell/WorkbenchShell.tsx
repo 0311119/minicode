@@ -299,6 +299,9 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
     toggleLeftSidebar();
   };
 
+  const leftPanelControlsAvailable = !settingsOpen && (automationsOpen || leftPanelAvailable && !projectsOpen);
+  const leftPanelIsOpen = automationsOpen ? automationsSidebarOpen : compact ? compactPanel === "left" : leftSidebarWidth > 0;
+
   const toggleWorkbenchRightPanel = () => {
     if (expandedRight) { toggleRightPanel(); return; }
     if (compact) {
@@ -326,8 +329,8 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
     >
       <HeaderBar
         leftPanelControls={compact && !automationsOpen ? "left-sidebar-drawer" : undefined}
-        leftPanelAvailable={!settingsOpen && (automationsOpen || leftPanelAvailable && !projectsOpen)}
-        leftPanelOpen={automationsOpen ? automationsSidebarOpen : compact ? compactPanel === "left" : leftSidebarWidth > 0}
+        leftPanelAvailable={leftPanelControlsAvailable}
+        leftPanelOpen={leftPanelIsOpen}
         rightPanelControls={compact && !expandedRight ? "right-panel-drawer" : undefined}
         rightPanelAvailable={!settingsOpen && rightPanelAvailable}
         rightPanelOpen={expandedRight || (compact ? compactPanel === "right" : rightPanelOpen)}
@@ -337,7 +340,7 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
       <ConnectionBanner />
 
       <div className="mc-desktop-body">
-        <NavigationRail />
+        <NavigationRail onExpandSidebar={leftPanelControlsAvailable && !leftPanelIsOpen ? toggleLeftPanel : undefined} />
         <div className="workbench-mode-body mc-desktop-workspace" hidden={settingsOpen} style={{ flex: 1, minHeight: 0, display: settingsOpen ? "none" : "flex", overflow: "hidden" }}>
           <div hidden={automationsOpen} style={{ display: automationsOpen ? "none" : "flex", flex: 1, minWidth: 0, minHeight: 0 }}>
           <div hidden={projectsOpen} style={{ display: projectsOpen ? "none" : "contents" }}>

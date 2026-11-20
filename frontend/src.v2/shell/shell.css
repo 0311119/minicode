@@ -199,10 +199,50 @@ html[data-theme="dark"] ::selection {
 .workbench-stage[data-app-shell-main-divider="true"] { border-inline-start: 0.5px solid var(--border-subtle); }
 .mc-navigation-rail { display: flex; flex-direction: column; align-items: center; width: var(--desktop-rail-width); min-width: var(--desktop-rail-width); padding: 8px 0; gap: 8px; }
 .mc-navigation-rail-main { display: flex; flex-direction: column; align-items: center; gap: 8px; flex: 1; }
-.mc-navigation-rail button { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; color: var(--text-muted); }
-.mc-navigation-rail button:hover { background: var(--workbench-hover); color: var(--text-primary); }
-.mc-navigation-rail button[aria-current="page"] { background: var(--surface-selected); color: var(--text-primary); }
-.mc-navigation-rail button > svg { width: 20px; height: 20px; stroke-width: var(--mc-icon-stroke); }
+.mc-navigation-rail button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: calc(.5rem * var(--corner-radius-scale) * 1.25);
+  corner-shape: superellipse(1.5);
+  background: transparent;
+  color: var(--text-muted);
+  outline: none;
+  transition: opacity .15s ease, color .15s ease;
+}
+.mc-navigation-rail button::before,
+.mc-navigation-rail button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  corner-shape: inherit;
+}
+.mc-navigation-rail button::before {
+  background: var(--codex-background-secondary-soft-alpha);
+  opacity: 0;
+  transition: opacity .15s ease, background-color .15s ease;
+}
+.mc-navigation-rail button::after { pointer-events: none; }
+.mc-navigation-rail button:focus-visible::after {
+  outline: 2px solid var(--codex-ring-secondary);
+  outline-offset: -1px;
+}
+.mc-navigation-rail button[aria-expanded="true"],
+.mc-navigation-rail button[aria-current="page"] { color: var(--text-primary); }
+.mc-navigation-rail button[aria-expanded="true"]::before { opacity: .6; }
+.mc-navigation-rail button[aria-current="page"]::before { opacity: 1; }
+@media (hover: hover) {
+  .mc-navigation-rail button:enabled:hover { color: var(--text-primary); }
+  .mc-navigation-rail button:enabled:hover::before { opacity: 1; }
+}
+.mc-navigation-rail button:enabled:active::before {
+  background: light-dark(color-mix(in oklab, var(--text-primary) 12%, transparent), color-mix(in oklab, var(--text-primary) 16%, transparent));
+  opacity: 1;
+}
+.mc-navigation-rail button > svg { position: relative; width: 20px; height: 20px; stroke-width: var(--mc-icon-stroke); }
 .mc-rail-divider { width: 22px; height: 1px; background: var(--border-subtle); margin: 2px 0; }
 .mc-titlebar-menus { display: flex; align-items: center; gap: 2px; padding-inline: 4px 8px; -webkit-app-region: no-drag; }
 .mc-titlebar-menus > button { flex: 0 0 auto; white-space: nowrap; padding: 4px 10px; border: 1px solid transparent; border-radius: 10px; color: var(--text-muted); font-size: var(--text-sm); font-weight: var(--fw-regular); line-height: 1; }
@@ -1494,8 +1534,7 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
 .mc-workspace-actions,
 .mc-workspace-menu,
 .mc-workspace-new-session,
-.mc-sidebar-action,
-.mc-navigation-rail button {
+.mc-sidebar-action {
   transition:
     background-color var(--transition-fast),
     border-color var(--transition-fast),
@@ -1543,8 +1582,7 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
   html:not([data-reduced-motion="false"]) .mc-workspace-actions,
   html:not([data-reduced-motion="false"]) .mc-workspace-menu,
   html:not([data-reduced-motion="false"]) .mc-workspace-new-session,
-  html:not([data-reduced-motion="false"]) .mc-sidebar-action,
-  html:not([data-reduced-motion="false"]) .mc-navigation-rail button {
+  html:not([data-reduced-motion="false"]) .mc-sidebar-action {
     transition: none;
   }
 

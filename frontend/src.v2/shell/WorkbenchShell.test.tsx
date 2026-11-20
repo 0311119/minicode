@@ -514,6 +514,24 @@ describe("WorkbenchShell narrow navigation", () => {
     expect(sidebar.style.width).toBe("calc(336px - var(--desktop-rail-width))");
   });
 
+  it.each([390, 1600])("opens only the closed sidebar from empty rail space at %s px", width => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    useAppStore.setState({ appMode: "cowork", leftSidebarWidth: 0, leftSidebarExpandedWidth: 336.25 });
+    render(<WorkbenchShell />);
+    const rail = screen.getByRole("navigation", { name: "应用导航" });
+    const input = screen.getByRole("textbox", { name: "主对话输入" }) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Unsent rail expansion draft" } });
+    fireEvent.doubleClick(within(rail).getByRole("button", { name: "首页" }));
+    expect(screen.getByRole("button", { name: "打开左侧栏" })).toBeTruthy();
+    fireEvent.doubleClick(rail);
+    expect(screen.getByRole("button", { name: "收起左侧栏" })).toBeTruthy();
+    expect(width < 1024 ? useAppStore.getState().compactPanel : useAppStore.getState().leftSidebarWidth).toBe(width < 1024 ? "left" : 336.25);
+    fireEvent.doubleClick(rail);
+    expect(screen.getByRole("button", { name: "收起左侧栏" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "主对话输入" })).toBe(input);
+    expect(input.value).toBe("Unsent rail expansion draft");
+  });
+
   it("closes a narrow drawer after its content completes navigation", () => {
     render(<WorkbenchShell />);
 
@@ -629,6 +647,10 @@ describe("WorkbenchShell narrow navigation", () => {
     fireEvent.change(scheduledInput, { target: { value: "unsubmitted Scheduled task" } });
     fireEvent.click(screen.getByRole("button", { name: "收起左侧栏" }));
     expect(getAutomationsPageState().sidebarOpen).toBe(false);
+    fireEvent.doubleClick(screen.getByRole("navigation", { name: "应用导航" }));
+    expect(getAutomationsPageState().sidebarOpen).toBe(true);
+    fireEvent.doubleClick(screen.getByRole("navigation", { name: "应用导航" }));
+    expect(getAutomationsPageState().sidebarOpen).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "首页", exact: true }));
     expect(screen.getByRole("textbox", { name: "主对话输入" })).toBe(input); expect(input.value).toBe("preserved Scheduled navigation draft");
     expect(scheduledInput.isConnected).toBe(true); expect(scheduledInput.closest("[hidden]")).toBeTruthy();
