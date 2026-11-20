@@ -251,21 +251,75 @@ describe("SubagentsTab", () => {
     expect(screen.queryByText("完成 · 0")).toBeNull();
   });
 
-  it("groups concise task rows by user-facing state", () => {
+  it("groups task rows by state while retaining published objectives", () => {
     render(<SubagentsTab />);
 
     expect(screen.getByRole("region", { name: "进行中，1 项" })).toBeTruthy();
     expect(screen.getByRole("region", { name: "已完成，1 项" })).toBeTruthy();
     const activeRow = screen.getByRole("button", { name: "打开子智能体任务：验证测试结果" });
-    expect(within(activeRow).getAllByText("验证测试结果")).toHaveLength(1);
-    expect(within(activeRow).getByText("正在检查测试结果")).toBeTruthy();
+    expect(within(activeRow).getAllByText("验证测试结果")).toHaveLength(2);
+    expect(within(activeRow).queryByText("正在检查测试结果")).toBeNull();
     const doneRow = screen.getByRole("button", { name: "打开子智能体任务：定位界面问题" });
-    expect(doneRow.getAttribute("data-preview")).toBe("false");
-    expect(within(doneRow).getAllByText("定位界面问题")).toHaveLength(1);
+    expect(doneRow.getAttribute("data-preview")).toBe("true");
+    expect(within(doneRow).getAllByText("定位界面问题")).toHaveLength(2);
     expect(screen.queryByRole("heading", { name: "结论" })).toBeNull();
     expect(screen.getByText("已开启 · 1")).toBeTruthy();
     expect(screen.getByText("完成 · 1")).toBeTruthy();
     expect(screen.queryByText("已找到主要问题")).toBeNull();
+  });
+
+  it("keeps the published objective when a running child completes", () => {
+    useAppStore.setState({ subagents: [{ id: "published-objective", role: "explore", status: "running",
+      teammateName: "Layout review", objective: "检查所有区域的真实布局", currentActivity: "读取页面样式" }] });
+    render(<SubagentsTab />);
+
+    const rowName = "打开子智能体任务：Layout review";
+    expect(within(screen.getByRole("button", { name: rowName })).getByText("检查所有区域的真实布局")).toBeTruthy();
+    act(() => useAppStore.setState({ subagents: [{ id: "published-objective", role: "explore", status: "done",
+      teammateName: "Layout review", objective: "检查所有区域的真实布局", currentActivity: "完成布局检查" }] }));
+
+    const doneRow = screen.getByRole("button", { name: rowName });
+    expect(doneRow.getAttribute("data-preview")).toBe("true");
+    expect(within(doneRow).getByText("检查所有区域的真实布局")).toBeTruthy();
+    expect(within(doneRow).queryByText("完成布局检查")).toBeNull();
+  });
+
+  it("shows a V2 child's live summary and removes it when that child completes", () => {
+    const child: SubagentState = { id: "v2-child", role: "explore", status: "running", sourceSpawnVersion: "v2",
+      displayName: "layout_review", objective: "layout_review", currentActivity: "layout_review" };
+    useAppStore.setState({ subagents: [child] });
+    render(<SubagentsTab />);
+    const row = () => screen.getByRole("button", { name: "打开子智能体任务：layout_review" });
+    expect(within(row()).getAllByText("layout_review")).toHaveLength(1);
+    expect(within(row()).getByText("正在执行")).toBeTruthy();
+    child.transcriptMessages = [{ id: "child-turn", role: "assistant", timestamp: 1, artifacts: [], content: "", isStreaming: true,
+      blocks: [{ type: "thinking", content: "**Checking layout.**", providerReasoningType: "reasoning_summary_text" }] }];
+    act(() => useAppStore.setState({ subagents: [{ ...child }] }));
+    expect(within(row()).getByText("checking layout")).toBeTruthy();
+    act(() => useAppStore.setState({ subagents: [{ ...child, status: "done" }] }));
+    expect(row().getAttribute("data-preview")).toBe("false");
+    expect(within(row()).getAllByText("layout_review")).toHaveLength(1);
+  });
+
+  it.each(["running", "done"] as const)("retains a %s activity preview even when it equals the child's name", (status) => {
+    useAppStore.setState({ subagents: [{ id: "activity-preview", role: "explore", status,
+      teammateName: "Layout review", currentActivity: "Layout review" }] });
+    render(<SubagentsTab />);
+
+    const row = screen.getByRole("button", { name: "打开子智能体任务：Layout review" });
+    expect(row.getAttribute("data-preview")).toBe("true");
+    expect(within(row).getAllByText("Layout review")).toHaveLength(2);
+  });
+
+  it("keeps a completed background child on one line when no objective or activity was published", () => {
+    useAppStore.setState({ subagents: [{ id: "background-child", role: "explore", status: "done",
+      teammateName: "Layout review" }] });
+    render(<SubagentsTab />);
+
+    const row = screen.getByRole("button", { name: "打开子智能体任务：Layout review" });
+    expect(row.getAttribute("data-preview")).toBe("false");
+    expect(within(row).getAllByText("Layout review")).toHaveLength(1);
+    expect(within(row).queryByText("正在执行")).toBeNull();
   });
 
   it("uses the child's name without an extra parent-delegation button", async () => {

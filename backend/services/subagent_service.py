@@ -8,6 +8,7 @@ from backend.agent.public_projection import (
     project_public_subagent_run,
     public_text,
 )
+from backend.agent.turn_state import append_thinking_block, materialize_content_block
 from backend.conversations.public_projection import project_public_tool_call, project_public_transcript_message, merge_delegation_facts
 
 
@@ -121,6 +122,9 @@ def project_subagent_transcript_events(events: list[dict[str, Any]]) -> list[dic
                 "finished_at": payload.get("finished_at", timestamp)})
             record.pop("args")
             public_payload = {"tool_call_id": payload["tool_call_id"], "record": record}
+        elif event_type == "progress" and payload.get("kind") == "reasoning_summary":
+            public_payload = {key: payload[key] for key in ("kind", "source", "visibility", "phase", "provider_reasoning_type", "item_id", "content_index") if key in payload}
+            public_payload["content"] = public_text(payload["content"], max_chars=262_144)
         elif event_type == "progress" and payload.get("kind") == "assistant_message":
             public_payload = {key: payload[key] for key in ("kind", "item_id", "source", "status", "content_offset") if key in payload}
             for key in ("content", "content_delta"):
@@ -349,8 +353,11 @@ def build_subagent_transcript_messages(
         # Reconstruct raw deltas before applying the public text boundary; a
         # secret can straddle chunks and truncation must not change offsets.
         assistant["content"] = public_text(assistant.get("content"), max_chars=262_144)
-        for block in blocks:
-            if block.get("type") == "text":
+        for index, block in enumerate(blocks):
+            if block.get("type") == "thinking":
+                block = materialize_content_block(block)
+                blocks[index] = block
+            if block.get("type") in {"text", "thinking"}:
                 block["content"] = public_text(block.get("content"), max_chars=262_144)
         if blocks:
             assistant["blocks"] = blocks
@@ -597,6 +604,13 @@ def build_subagent_transcript_messages(
                     continue
                 superseded["temporaryRemoved"] = True
                 superseded.pop("diff", None)
+            continue
+
+        if event_type == "progress" and payload.get("kind") == "reasoning_summary":
+            assistant = _ensure_assistant(timestamp, event_id)
+            append_thinking_block(assistant["blocks"], payload["content"], {
+                key: payload[key] for key in ("source", "visibility", "phase", "provider_reasoning_type", "item_id", "content_index") if key in payload
+            })
             continue
 
         if event_type == "progress" and str(payload.get("kind") or "") == "assistant_message":

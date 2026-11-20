@@ -436,6 +436,7 @@ const normalizeSubagentsFromSnapshot = (value: unknown): SubagentState[] => {
         dependsOn: stringList(subagent.dependsOn ?? subagent.depends_on),
         blockedBy: stringList(subagent.blockedBy ?? subagent.blocked_by),
         objective: maybeString(subagent.objective as string | null | undefined),
+        sourceSpawnVersion: (subagent.sourceSpawnVersion ?? subagent.source_spawn_version) as SubagentState["sourceSpawnVersion"],
         currentActivity: normalizeDelegatedText(subagent.currentActivity ?? subagent.current_activity),
         waitingOn: maybeString((subagent.waitingOn ?? subagent.waiting_on) as string | null | undefined),
         needsInput: typeof (subagent.needsInput ?? subagent.needs_input) === "boolean"

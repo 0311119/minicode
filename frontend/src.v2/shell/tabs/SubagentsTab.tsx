@@ -16,11 +16,11 @@ import { subagentModelPatch } from "../../lib/subagent-model";
 import { formatModelLabel } from "../../lib/model-label";
 import { workspaceRootsEqual } from "../../lib/workspace-path";
 import { MarkdownRenderer } from "../../chat/messages/MarkdownRenderer";
-import { fromMarkdown, markdownNodeText } from "../../lib/markdown";
 import { useSharedSecondTick } from "../../lib/shared-tick";
 import { SubagentPlanReviewCard } from "../../chat/InlineAgentPrompt";
 import {
   projectAgentViews,
+  agentRowPreview,
   agentRelativeTimeLabel,
   type AgentView,
   type AgentLink,
@@ -146,18 +146,9 @@ const AgentRow = ({
   const { t } = useI18n();
   const active = view.canStop;
   const now = useSharedSecondTick(active ? Boolean(view.startedAt) : Boolean(source.lastAssistantMessageAt ?? source.recencyAt));
-  const objective = useMemo(() => {
-    if (source.objective == null) return undefined;
-    const normalized = markdownNodeText(fromMarkdown(source.objective)).replace(/\s+/g, " ").trim();
-    if (!normalized) return undefined;
-    return normalized.length <= 60 ? normalized : `${normalized.slice(0, 59).trimEnd()}…`;
-  }, [source.objective]);
+  const publishedPreview = useMemo(() => agentRowPreview(source), [source]);
   const relativeTimeLabel = active ? "" : agentRelativeTimeLabel(source, now);
-  // Desktop JNYD -> bw7M: completed rows stay single-line (no second-line preview);
-  // active rows show an objective distinct from the title, or live activity / Working fallback.
-  const distinctObjective = objective && objective !== view.title ? objective : undefined;
-  const activity = source.currentActivity?.trim();
-  const preview = active ? (distinctObjective ?? (activity && activity !== view.title ? activity : t("正在执行"))) : undefined;
+  const preview = publishedPreview ?? (active ? t("正在执行") : undefined);
   const waiting = active && view.status !== "running";
   const elapsed = active ? agentElapsedText(view.startedAt, now, t) : "";
   const messageAt = source.lastAssistantMessageAt ?? source.recencyAt;

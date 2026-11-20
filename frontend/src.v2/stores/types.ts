@@ -1908,6 +1908,7 @@ export interface SubagentMessageState {
 }
 
 export interface SubagentState {
+  sourceSpawnVersion?: "v1" | "v2";
   workspaceRoot?: string;
   id: string;
   model?: string;

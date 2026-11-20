@@ -159,6 +159,7 @@ _SUBAGENT_RUN_PUBLIC_FIELDS = (
     "background",
     "task_id",
     "task_name",
+    "source_spawn_version",
     "objective",
     "depends_on",
     "blocked_by",
@@ -328,7 +329,7 @@ def project_public_subagent_run(value: Any) -> dict[str, Any]:
         # TaskTool has persisted resolved child settings in resume_config.
         # Older records predate the public header fields; use those actual
         # settings, never the parent's current selection.
-        for key in ("model", "provider", "reasoning_effort"):
+        for key in ("model", "provider", "reasoning_effort", "source_spawn_version"):
             if key not in source and key in resume:
                 source[key] = resume[key]
         if "execution_workspace_root" in resume or "workspace_root" not in source:

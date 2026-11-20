@@ -191,6 +191,10 @@ class QueryJournalRecorder:
         if event.type == "agent_message.delta":
             self._record_agent_message_delta(data)
             return
+        if event.type == "thinking_delta" and data.get("provider_reasoning_type") == "reasoning_summary_text":
+            if data.get("content"):
+                self.journal.append("progress", {"kind": "reasoning_summary", **data})
+            return
         if event.type == "item.completed":
             self._record_completed_item(data)
             return
@@ -295,6 +299,10 @@ class QueryJournalRecorder:
         if self.journal is None:
             return
         data = event.data
+        if event.type == "thinking_delta" and data.get("provider_reasoning_type") == "reasoning_summary_text":
+            await self.flush_progress()
+            await to_thread_cancel_safe(self.record_event, event)
+            return
         nested = (data.get("call_source") or {}).get("kind") in {"code_mode", "extension"}
         durable_boundary = (event.type == "runtime.span" and data.get("event") == "tool.started") or (
             nested and event.type not in {"tool_call", "tool_result", "approval_request", "ask_user", "request_user_input"}

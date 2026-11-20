@@ -309,6 +309,7 @@ const subagentMetadataPatch = (
   const now = Date.now();
   const patch: Partial<SubagentState> = { lastEventAt: now, lastProgressAt: now };
   const taskId = maybeString(value("task_id"));
+  const sourceSpawnVersion = value("source_spawn_version", "sourceSpawnVersion");
   const objective = maybeString(value("objective")) ?? maybeString(value("prompt_summary"));
   const currentActivity = userVisibleSubagentProgress(maybeString(value("current_activity"))) || undefined;
   const waitingOn = userVisibleSubagentProgress(maybeString(value("waiting_on", "waitingOn"))) || undefined;
@@ -341,6 +342,7 @@ const subagentMetadataPatch = (
   if (agentPath) patch.agentPath = agentPath;
   if (typeof mailboxEpoch === "number") patch.mailboxEpoch = mailboxEpoch;
   if (taskId) patch.taskId = taskId;
+  if (sourceSpawnVersion === "v1" || sourceSpawnVersion === "v2") patch.sourceSpawnVersion = sourceSpawnVersion;
   if (objective) patch.objective = objective;
   if (currentActivity) patch.currentActivity = currentActivity;
   if (waitingOn) patch.waitingOn = waitingOn;

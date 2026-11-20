@@ -3718,6 +3718,8 @@ class TaskTool(BaseTool):
                             if event.data.get("delta"):
                                 _record_assistant_message_timing(event.data["item_id"])
                             await _emit_live_transcript_snapshot("agent_message.delta", event.data)
+                        elif event.type == "thinking_delta" and event.data.get("provider_reasoning_type") == "reasoning_summary_text":
+                            await _emit_live_transcript_snapshot(event.type)
                         elif event.type == "approval_request":
                             if (
                                 can_forward_approval

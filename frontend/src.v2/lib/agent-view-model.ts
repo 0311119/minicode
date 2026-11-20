@@ -1,4 +1,6 @@
 import { effectiveSubagentStatus } from "./collaborationDisplay";
+import { fromMarkdown, markdownNodeText } from "./markdown";
+import { isProviderReasoningSummary } from "./provider-reasoning";
 import type { SubagentState } from "../stores/types";
 
 export type AgentDisplayStatus = "attention" | "running" | "waiting" | "completed";
@@ -160,6 +162,40 @@ const rank: Record<AgentDisplayStatus, number> = {
 };
 
 const isLiveAgent = (agent: SubagentState): boolean => ["pending", "running", "blocked"].includes(agent.status);
+
+const normalizeStatusSummary = (value: string): string | undefined => {
+  let text = value.replace(/^\s*(?:>\s*|#{1,6}\s+|(?:[-*+]|\d+\.)\s+)*/u, "")
+    .replace(/\*/gu, "").replace(/\s+/gu, " ").trim();
+  for (;;) {
+    const unwrapped = text.replace(/^\*\*(.+)\*\*$/u, "$1").replace(/^__(.+)__$/u, "$1")
+      .replace(/^\*(.+)\*$/u, "$1").replace(/^_(.+)_$/u, "$1").replace(/^`(.+)`$/u, "$1").trim();
+    if (unwrapped === text) break;
+    text = unwrapped;
+  }
+  text = text.replace(/^(?:i['’]m|i am)\s+/iu, "").replace(/[.!?;,:]+$/u, "").trim();
+  if (!text.replace(/[*_`]/gu, "").trim()) return undefined;
+  return /^\p{Lu}\p{Ll}/u.test(text) ? text[0].toLowerCase() + text.slice(1) : text;
+};
+
+/** Native I9iv → JNYD: V2 activity names are not published objectives. */
+export const agentRowPreview = (agent: SubagentState): string | undefined => {
+  if (agent.sourceSpawnVersion !== "v2") {
+    const objective = agent.objective == null ? ""
+      : markdownNodeText(fromMarkdown(agent.objective)).replace(/\s+/g, " ").trim();
+    if (objective) return objective.length <= 60 ? objective : `${objective.slice(0, 59).trimEnd()}…`;
+    return agent.currentActivity?.trim() || undefined;
+  }
+  if (agent.status !== "running" || agent.isIdle) return undefined;
+  // Child journals contain admitted child turns, not the inherited model input.
+  const latest = agent.transcriptMessages?.at(-1);
+  if (latest?.role !== "assistant" || !latest.isStreaming) return undefined;
+  for (const block of latest.blocks ?? []) {
+    if (block.type !== "thinking" || !isProviderReasoningSummary(block)) continue;
+    const summary = normalizeStatusSummary(block.content);
+    if (summary) return summary;
+  }
+  return undefined;
+};
 
 const agentLink = (agent: SubagentState): AgentLink => ({
   id: agent.id,

@@ -11,6 +11,27 @@ import { mergeToolDelegations } from "../lib/tool-call-reducer";
 import type { ChatMessage } from "../stores/types";
 import type { SubagentTranscriptEventsDelta } from "../protocol/streaming-types";
 import { replacementText } from "../protocol/workspace-search";
+import { agentRowPreview } from "../lib/agent-view-model";
+
+it("projects typed child summary parts through the journal delta without turning them into assistant answers", () => {
+  const events: SubagentTranscriptEventsDelta["events"] = [
+    { seq: 1, event_id: "start", ts_ms: 1, event_type: "system", payload: { lifecycle: "turn_started", turn_id: "child-turn" } },
+    ...["**Checking", " ", "files.**", "Reading results."].map((content, i) => ({ seq: i + 2, event_id: `summary-${i}`, ts_ms: i + 2,
+      event_type: "progress", payload: { kind: "reasoning_summary", content, item_id: "reason", content_index: i < 3 ? 0 : 1,
+        source: "provider", visibility: "timeline", phase: "model", provider_reasoning_type: "reasoning_summary_text" } })),
+  ];
+  const wireEvent = normalizeInboundServerEvent({ type: "subagent.progress", conversation_id: "owner", subagent_id: "child",
+    transcript_delta: { kind: "events", base_seq: 0, seq: 5, events } });
+  expect(wireEvent?.type).toBe("subagent.progress");
+  const transcriptMessages = applySubagentTranscriptEvents([], { kind: "events", base_seq: 0, seq: 5, events })!;
+  expect(transcriptMessages[0].content).toBe("");
+  expect(transcriptMessages[0].blocks).toMatchObject([
+    { type: "thinking", content: "**Checking files.**", item_id: "reason", content_index: 0 },
+    { type: "thinking", content: "Reading results.", item_id: "reason", content_index: 1 },
+  ]);
+  expect(agentRowPreview({ id: "child", role: "explore", status: "running", sourceSpawnVersion: "v2", transcriptMessages })).toBe("checking files");
+  expect(agentRowPreview({ id: "child", role: "explore", status: "done", sourceSpawnVersion: "v2", transcriptMessages })).toBeUndefined();
+});
 
 const wire = vi.hoisted(() => ({ sent: [] as Record<string, unknown>[], accepted: true }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ send: (command: Record<string, unknown>) => {

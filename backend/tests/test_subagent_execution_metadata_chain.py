@@ -145,13 +145,15 @@ def test_legacy_record_reuses_resolved_resume_metadata_without_guessing_parent_s
     assert (cleared["model"], cleared["provider"], cleared["reasoning_effort"]) == ("", "", "")
 
 
-def test_execution_metadata_survives_persistence_live_refresh_status_and_new_incarnation(tmp_path):
+@pytest.mark.parametrize("spawn_version", ["v1", "v2"])
+def test_execution_metadata_survives_persistence_live_refresh_status_and_new_incarnation(tmp_path, spawn_version):
     runtime = AgentRuntime(swarm_store_dir=tmp_path / "swarm")
     try:
         runtime.start_run(run_id="parent", conversation_id="conversation", session_id="session")
         record = runtime.start_subagent(
             subagent_id="child", parent_run_id="parent", agent_type="explore", session_id="session",
             provider="child-provider", model="child-model", reasoning_effort="medium",
+            resume_config={"source_spawn_version": spawn_version},
         )
         fence = {"agent_path": record.agent_path, "mailbox_epoch": record.mailbox_epoch}
         runtime.update_subagent_lifecycle(
@@ -163,6 +165,7 @@ def test_execution_metadata_survives_persistence_live_refresh_status_and_new_inc
         assert stored["reasoning_effort"] == stored["resume_config"]["reasoning_effort"] == "high"
         loaded = runtime.load_persisted_subagent("child")
         assert loaded.model == "actual-next-model"
+        assert loaded.public_dict()["source_spawn_version"] == spawn_version
         for status in ("running", "completed"):
             event = build_subagent_status_event("child", {**stored, "status": status}, conversation_id="conversation")
             assert event.data["model"] == "actual-next-model"
@@ -171,6 +174,9 @@ def test_execution_metadata_survives_persistence_live_refresh_status_and_new_inc
             assert state["subagents"][0]["model"] == "actual-next-model"
             assert state["subagents"][0]["provider"] == "actual-next-provider"
             assert state["subagents"][0]["reasoningEffort"] == "high"
+            assert state["subagents"][0]["sourceSpawnVersion"] == spawn_version
+            reconciled, _ = _reconcile_ui_agent_state_with_runtime(state, runtime=runtime, conversation_id="conversation")
+            assert reconciled["subagents"][0]["sourceSpawnVersion"] == spawn_version
         runtime.complete_subagent("child", status="completed", **fence)
         restarted = runtime.start_subagent(subagent_id="child", parent_run_id="parent", agent_type="explore")
         assert restarted.mailbox_epoch == record.mailbox_epoch + 1

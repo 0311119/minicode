@@ -5,7 +5,45 @@ import {
   visibleAgentChips,
   agentStatusSummary,
   agentsForReferences,
+  agentRowPreview,
 } from "./agent-view-model";
+import type { ChatMessage, SubagentState } from "../stores/types";
+
+const summaryTurn = (content: string, isStreaming = true): ChatMessage => ({
+  id: "child-turn", role: "assistant", timestamp: 1, artifacts: [], content: "", isStreaming,
+  blocks: [{ type: "thinking", content, source: "provider", providerReasoningType: "reasoning_summary_text" }],
+});
+
+describe("V2 row previews", () => {
+  const child: SubagentState = { id: "child", role: "explore", status: "running", sourceSpawnVersion: "v2",
+    displayName: "layout_review", objective: "layout_review", currentActivity: "layout_review" };
+
+  it.each([
+    ["> ## **I'm Checking source publication dates.**", "checking source publication dates"],
+    ["1. `__I am Reading the source!__`", "reading the source"],
+    ["**UI layout**", "UI layout"],
+    ["### 正在核对真实布局。", "正在核对真实布局。"],
+  ])("projects the live typed summary %s", (content, expected) => {
+    expect(agentRowPreview({ ...child, transcriptMessages: [summaryTurn(content)] })).toBe(expected);
+  });
+
+  it("uses the first meaningful typed summary and keeps raw reasoning out of the row", () => {
+    const message = summaryTurn("***");
+    message.blocks!.push({ type: "thinking", content: "raw reasoning", source: "provider", providerReasoningType: "reasoning_text" },
+      ...summaryTurn("Checking files.").blocks!, ...summaryTurn("Checking tests.").blocks!);
+    expect(agentRowPreview({ ...child, transcriptMessages: [message] })).toBe("checking files");
+  });
+
+  it("does not reuse dispatch text or an earlier turn's summary after completion or a follow-up", () => {
+    expect(agentRowPreview(child)).toBeUndefined();
+    const transcriptMessages = [summaryTurn("Checking files.")];
+    expect(agentRowPreview({ ...child, status: "done", transcriptMessages })).toBeUndefined();
+    expect(agentRowPreview({ ...child, isIdle: true, transcriptMessages })).toBeUndefined();
+    expect(agentRowPreview({ ...child, transcriptMessages: [summaryTurn("Checking files.", false)] })).toBeUndefined();
+    expect(agentRowPreview({ ...child, transcriptMessages: [...transcriptMessages,
+      { id: "next", role: "user", content: "Review tests", timestamp: 2, artifacts: [] }] })).toBeUndefined();
+  });
+});
 
 describe("agent view model", () => {
   it("resolves large agent trees with one relationship scan and preserves exact identity over ambiguous names", () => {

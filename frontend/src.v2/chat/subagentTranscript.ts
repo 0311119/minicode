@@ -3,6 +3,7 @@ import type { SubagentProgressEvent, SubagentTranscriptEventsDelta } from "../pr
 import { getToolCallsFromMessage, isCodeCellToolFact } from "../lib/content-blocks";
 import { mergeToolDelegations, type ToolDelegation } from "../lib/tool-call-reducer";
 import { hydrateMessages, toToolCallRecord } from "./transcriptHydration";
+import { thinkingMetadataMatches } from "../stores/shared-helpers";
 
 export function applyToolDelegation(messages: ChatMessage[], messageId: string, toolCallId: string, fact: ToolDelegation): ChatMessage[] {
   const index = messages.findIndex(message => message.id === messageId);
@@ -107,6 +108,18 @@ export function applySubagentTranscriptEvents(messages: ChatMessage[], delta: Su
     }
     if (current < 0) return null;
     const message = next[current];
+    if (event.event_type === "progress" && payload.kind === "reasoning_summary") {
+      const incoming = hydrateMessages([{ id: message.id, role: "assistant", content: "",
+        blocks: [{ ...payload, type: "thinking" }] }])[0].blocks?.[0];
+      if (incoming?.type !== "thinking") continue;
+      const blocks = [...(message.blocks ?? [])];
+      const previous = blocks.at(-1);
+      if (previous?.type === "thinking" && thinkingMetadataMatches(previous, incoming)) {
+        blocks[blocks.length - 1] = { ...previous, content: previous.content + incoming.content };
+      } else blocks.push(incoming);
+      setMessage({ ...message, blocks });
+      continue;
+    }
     if (event.event_type === "progress" || event.event_type === "assistant") {
       if (event.event_type === "assistant" && payload.message_only === true) {
         setMessage({ ...message, content: String(payload.content ?? "") });

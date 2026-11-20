@@ -1,12 +1,42 @@
 import pytest
 
+from backend.agent.context import ContextBuilder
 from backend.agent.execution_journal import ExecutionJournal
+from backend.agent.message import AgentEvent
+from backend.agent.query_journal import QueryJournalRecorder
+from backend.agent.state import AgentState
 from backend.agent.loop_process_events import model_process_text_event
 from backend.services.subagent_service import (
     build_subagent_status_event,
     build_subagent_transcript_messages,
     project_subagent_transcript_events,
 )
+
+
+@pytest.mark.asyncio
+async def test_typed_child_reasoning_summary_survives_journal_live_projection_and_replay(tmp_path):
+    journal = ExecutionJournal("child-summary", base_dir=tmp_path)
+    recorder = QueryJournalRecorder(journal, {"run_id": "child-run"}, AgentState(user_message="Review"), ContextBuilder(), None, "child")
+    recorder.record_turn_started()
+    for index, text in [(0, "**Checking "), (0, "files.**"), (1, "Reading the result.")]:
+        await recorder.record_event_async(AgentEvent.thinking_chunk(text, source="provider", visibility="timeline", phase="model",
+            provider_reasoning_type="reasoning_summary_text", item_id="reason", content_index=index))
+    await recorder.record_event_async(AgentEvent.thinking_chunk("raw provider reasoning", source="provider",
+        provider_reasoning_type="reasoning_text", item_id="raw"))
+    events = [event.to_dict() for event in journal.read_events()]
+    public = project_subagent_transcript_events(events)
+    summaries = [event["payload"] for event in public if event["payload"].get("kind") == "reasoning_summary"]
+    assert [part["content"] for part in summaries] == ["**Checking ", "files.**", "Reading the result."]
+    assert [part["content_index"] for part in summaries] == [0, 0, 1]
+    live = build_subagent_transcript_messages({"events": events})[-1]
+    assert live["is_streaming"] is True
+    assert [block["content"] for block in live["blocks"]] == ["**Checking files.**", "Reading the result."]
+    assert all(block["provider_reasoning_type"] == "reasoning_summary_text" for block in live["blocks"])
+    journal.append_terminal(status="completed", summary="Reviewed")
+    restored = build_subagent_transcript_messages({"events": [event.to_dict() for event in journal.read_events()]})[-1]
+    assert restored["is_streaming"] is False
+    assert restored["blocks"][:2] == live["blocks"]
+    assert "raw provider reasoning" not in str(public) + str(restored)
 
 
 def test_subagent_provider_errors_preserve_visibility_and_original_span_in_public_and_restored_history(tmp_path) -> None:

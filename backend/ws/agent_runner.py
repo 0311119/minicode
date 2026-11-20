@@ -931,6 +931,7 @@ def _subagent_ui_metadata(data: dict[str, Any]) -> dict[str, Any]:
         "agent_path": "agentPath", "mailbox_epoch": "mailboxEpoch",
         "parent_run_id": "parentRunId", "task_id": "taskId", "turn_id": "turnId",
         "model": "model", "provider": "provider", "reasoning_effort": "reasoningEffort",
+        "source_spawn_version": "sourceSpawnVersion",
         "objective": "objective", "depends_on": "dependsOn", "blocked_by": "blockedBy",
         "background": "background", "read_only": "readOnly", "write_scope": "writeScope",
         "current_activity": "currentActivity", "waiting_on": "waitingOn",

@@ -1428,6 +1428,10 @@ const hasValidSemanticPayload = (
             && ["pending", "running", "success", "failed", "blocked", "partial", "timeout", "cancelled"].includes(String(payload.record.status))
             && hasCommandActionPayload(payload.record)
             && (!("delegations" in payload.record) || isToolDelegations(payload.record.delegations));
+          if (event.event_type === "progress" && payload.kind === "reasoning_summary") return payload.provider_reasoning_type === "reasoning_summary_text"
+            && isBoundedString(payload.content, 262_144, { allowEmpty: true })
+            && (payload.item_id === undefined || isBoundedString(payload.item_id, 1_024))
+            && (payload.content_index === undefined || isNonNegativeSafeInteger(payload.content_index));
           if (event.event_type === "progress") return payload.kind === "assistant_message" && isBoundedString(payload.item_id, 1_024)
             && (typeof payload.content === "string" || typeof payload.content_delta === "string" && isNonNegativeSafeInteger(payload.content_offset));
           if (event.event_type !== "system") return false;
