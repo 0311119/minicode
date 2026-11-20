@@ -1,7 +1,6 @@
 /* @vitest-environment jsdom */
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { readFileSync } from "node:fs";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
@@ -175,16 +174,15 @@ describe("terminal lifecycle", () => {
     document.documentElement.style.removeProperty("--font-mono");
   });
 
-  it("uses the bundled CJK face after the monospace fonts in the shared code token", async () => {
-    const tokensCss = readFileSync("src.v2/styles/tokens.css", "utf8");
-    const stack = tokensCss.match(/--font-mono:\s*([^;]+);/)?.[1];
-    expect(stack).toContain('"Noto Sans SC"');
-    expect(stack!.indexOf('"Noto Sans SC"')).toBeGreaterThan(stack!.indexOf('"JetBrains Mono"'));
-    document.documentElement.style.setProperty("--font-mono", stack!);
-
-    render(<TerminalPanel />);
-
-    await waitFor(() => expect(mocks.terminalOptions.fontFamily).toBe(stack));
+  it("uses the terminal default independently of editor and code CSS overrides", async () => {
+    document.documentElement.style.setProperty("--font-mono", '"Unrelated Code Font"');
+    document.documentElement.style.setProperty("--editor-font-family", '"Unrelated Editor Font"');
+    try {
+      render(<TerminalPanel />);
+      await waitFor(() => expect(mocks.terminalOptions.fontFamily).toBe("monospace"));
+    } finally {
+      document.documentElement.style.removeProperty("--editor-font-family");
+    }
   });
 
   it("applies the saved font and palette to every existing terminal without replacing its output or selection", async () => {
@@ -197,7 +195,7 @@ describe("terminal lifecycle", () => {
       await waitFor(() => expect(mocks.instances).toHaveLength(2));
       expect(mocks.instances.map(instance => instance.options.fontSize)).toEqual([12, 12]);
       for (const instance of mocks.instances) {
-        expect(instance.options.theme).toMatchObject({ background: "#181818ff", foreground: "#ecececff", cursor: "#ecececff" });
+        expect(instance.options.theme).toMatchObject({ background: "#181818ff", foreground: "#dfdfdfff", cursor: "#dfdfdfff" });
       }
       const first = mocks.instances[0];
       const output = first.content;
@@ -219,6 +217,18 @@ describe("terminal lifecycle", () => {
       act(() => useAppStore.setState({ codeFontBase: 14 }));
       expect(mocks.instances.map(instance => instance.options.fontSize)).toEqual([17.5, 17.5]);
       expect(mocks.instances.every(instance => instance.options.lineHeight === 1.2 && instance.options.cursorStyle === "bar")).toBe(true);
+      expect(first.content).toBe(output);
+      expect(first.selection).toEqual({ start: { x: 1, y: 0 }, end: { x: 5, y: 0 } });
+      await act(async () => useAppStore.getState().importAppearanceTheme("dark", {
+        codeThemeId: "codex", theme: { ...defaultThemePreferences("dark"), accent: "#339cff", surface: "#181818", ink: "#ffffff",
+          fonts: { ui: null, code: null } },
+      }));
+      expect(mocks.instances).toHaveLength(2);
+      for (const instance of mocks.instances) {
+        expect(instance.options.fontFamily).toBe("monospace");
+        expect(instance.options.theme).toMatchObject({ foreground: "#dfdfdfff", cursor: "#dfdfdfff" });
+        expect(instance.disposed).toBe(false);
+      }
       expect(first.content).toBe(output);
       expect(first.selection).toEqual({ start: { x: 1, y: 0 }, end: { x: 5, y: 0 } });
     } finally {

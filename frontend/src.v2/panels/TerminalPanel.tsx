@@ -12,7 +12,7 @@ import { useShallow } from "zustand/react/shallow";
 import { desktop, isDesktop, ptyAckExit, ptyClear, ptyKill, ptyList, ptyResize, ptyRestart, ptySnapshot, ptySpawn, ptyWrite } from "../desktop/runtime";
 import type { TerminalSessionInfo } from "../stores/types";
 import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
-import { codeFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
+import { terminalFontFamily as themeTerminalFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
 import { terminalSessionLabel } from "../lib/terminal-session-title";
 import "./TerminalPanel.css";
 
@@ -110,10 +110,9 @@ export const terminalExitCodeLabel = (exitCode: unknown): string =>
     ? String(exitCode)
     : "unknown";
 
-/* Font: resolve from the same tokens every other code surface uses so the
- * terminal follows --font-mono and the Appearance-tab code zoom setting. */
 const terminalFontFamily = (): string => {
-  return codeFontFamily();
+  const state = useAppStore.getState();
+  return themeTerminalFontFamily(state.appearanceThemes[state.resolvedTheme]?.fonts);
 };
 
 const terminalFontSize = (): number => {

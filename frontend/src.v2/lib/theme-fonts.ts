@@ -34,6 +34,26 @@ export function fontStack(family: string, face?: ThemeFontFace): string {
   return faceMatchesFamily(family, face) ? `${cssFontFamily(themeFontAlias(face!))}, ${authored}` : authored;
 }
 
+/** Xterm follows the saved code face, independently of editor CSS overrides. */
+export function terminalFontFamily(fonts?: ThemeFonts): string {
+  const family = fonts?.code?.trim();
+  if (!family) return "monospace";
+  const stack = fontStack(family, fonts?.codeFace);
+  let start = 0, quote = "", escaped = false;
+  for (let index = 0; index <= stack.length; index++) {
+    const character = stack[index];
+    if (escaped) { escaped = false; continue; }
+    if (character === "\\") { escaped = true; continue; }
+    if (quote) { if (character === quote) quote = ""; continue; }
+    if (character === '"' || character === "'") { quote = character; continue; }
+    if (character === "," || index === stack.length) {
+      if (stack.slice(start, index).trim().toLowerCase() === "monospace") return stack;
+      start = index + 1;
+    }
+  }
+  return `${stack}, monospace`;
+}
+
 const loading = new WeakMap<FontFaceSet, Map<string, Promise<void>>>();
 export async function prepareThemeFonts(fonts?: ThemeFonts): Promise<void> {
   if (!fonts || typeof FontFace === "undefined" || !document.fonts) return;

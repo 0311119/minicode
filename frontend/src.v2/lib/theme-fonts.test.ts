@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 import { afterEach, expect, it, vi } from "vitest";
 import { appearanceThemeSelectionSchema } from "./appearance-themes";
-import { codeFontFamily, cssFontFamily, firstFontFamily, fontStack, prepareThemeFonts, themeFontAlias } from "./theme-fonts";
+import { codeFontFamily, cssFontFamily, firstFontFamily, fontStack, prepareThemeFonts, terminalFontFamily, themeFontAlias } from "./theme-fonts";
 
 const documentFontsDescriptor = Object.getOwnPropertyDescriptor(document, "fonts");
 afterEach(() => {
@@ -41,4 +41,15 @@ it("passes real font stacks to Canvas consumers rather than unresolved CSS varia
   expect(codeFontFamily()).toBe('"MiniCode selected Fixture-Medium", "Fixture", monospace');
   document.documentElement.style.setProperty("--editor-font-family", "Authored Editor Font");
   expect(codeFontFamily()).toBe("Authored Editor Font");
+});
+
+it("resolves terminal font preferences with a generic monospace fallback and the selected native face", () => {
+  expect(terminalFontFamily()).toBe("monospace");
+  const fonts = { ui: null, code: "Fixture Mono", codeFace: { family: "Fixture Mono", fullName: "Fixture Mono Oblique", postscriptName: "FixtureMono-Oblique" } };
+  expect(terminalFontFamily(fonts)).toBe('"MiniCode selected FixtureMono-Oblique", "Fixture Mono", monospace');
+  expect(terminalFontFamily({ ...fonts, code: null })).toBe("monospace");
+  expect(terminalFontFamily({ ...fonts, code: "Other Mono" })).toBe('"Other Mono", monospace');
+  expect(terminalFontFamily({ ui: null, code: '"Comma, Mono", MONOSPACE' })).toBe('"Comma, Mono", MONOSPACE');
+  expect(terminalFontFamily({ ui: null, code: '"monospace"' })).toBe('"monospace", monospace');
+  expect(terminalFontFamily({ ui: null, code: '"Quote\\\", Font", monospace' })).toBe('"Quote\\\", Font", monospace');
 });
