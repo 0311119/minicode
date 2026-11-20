@@ -636,6 +636,7 @@ class BaseTool(ABC):
     activity_kind: str | None = None
     display_label: str | None = None
     projection_visibility: str = "timeline"
+    projection_failure_visibility: str | None = None
     private_model_only: bool = False
     # Max characters of result content kept inline before the global truncation
     # backstop fires. Tools that already self-bound and store overflow as an
@@ -760,6 +761,7 @@ class BaseTool(ABC):
             "activity_kind": self.activity_kind,
             "display_label": self.display_label,
             "visibility": self.projection_visibility,
+            "failure_visibility": self.projection_failure_visibility,
             "private_model_only": self.private_model_only,
         }
         return {key: value for key, value in metadata.items() if value}

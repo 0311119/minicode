@@ -2235,7 +2235,7 @@ def store_result(
     visibility = (
         tool_projection.visibility
         if final_status == "success" and not truncated.is_error
-        else "timeline"
+        else tool_projection.failure_visibility
     )
     side_effect_kind = _tool_side_effect_kind(tc.name, tool_registry, tc.arguments, tool=_tool_for_call(tc, tool_registry))
     idempotent = (

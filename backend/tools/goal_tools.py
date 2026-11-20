@@ -11,12 +11,17 @@ from backend.tools.contracts import ToolSpec
 
 
 class GoalTool(BaseTool):
+    names = frozenset({"get_goal", "create_goal", "update_goal"})
     should_defer = False
     permission = PermissionLevel.AUTO
     read_only = False
     mutates_workspace = False
     idempotent = False
     result_kind = "status"
+    # Goal handlers publish goal.updated, not ordinary tool UI items. Their
+    # model outputs and failures remain in the execution journal.
+    projection_visibility = "debug"
+    projection_failure_visibility = "debug"
 
     def __init__(self, name, config):
         self.name = name

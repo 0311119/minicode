@@ -18,6 +18,7 @@ class ToolProjection:
     display_hint: str
     activity_kind: str = ""
     visibility: str = "timeline"
+    failure_visibility: str = "timeline"
     private_model_only: bool = False
 
 
@@ -35,6 +36,7 @@ def projection_for_tool(
         display_hint=str(metadata.get("display_label") or tool_name),
         activity_kind=str(metadata.get("activity_kind") or "genericTool"),
         visibility=str(metadata.get("visibility") or "timeline"),
+        failure_visibility=str(metadata.get("failure_visibility") or "timeline"),
         private_model_only=bool(metadata.get("private_model_only", False)),
     )
 

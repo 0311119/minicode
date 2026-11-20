@@ -283,6 +283,7 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
     for key, maximum in (
         ("id", 1_024),
         ("name", 512),
+        ("namespace", 512),
         ("status", 64),
         ("transition", 128),
         ("waitingOn", 2_048),
@@ -408,6 +409,14 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
             files.append(item)
         if files:
             projected["outputFiles"] = files
+    # Older transcripts recorded goal controls as ordinary activity. Reapply
+    # the tool owner's projection at read time without rewriting raw history.
+    from backend.tools.goal_tools import GoalTool
+
+    if projected.get("name") in GoalTool.names and projected.get("namespace", "") in {"", "functions"}:
+        projected["visibility"] = (GoalTool.projection_failure_visibility
+            if projected.get("status") in {"failed", "blocked", "partial", "timeout", "cancelled", "error"}
+            else GoalTool.projection_visibility)
     return projected
 
 
