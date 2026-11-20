@@ -82,6 +82,19 @@ it("projects real unread metadata and clears it when the user opens that row", a
   expect(send).toHaveBeenLastCalledWith({ type: "conversation.read_state.set", conversation_id: "task", has_unread_turn: false, expected_revision: "initial:task" }, "conversation.read_state.set");
 });
 
+it.each([false, true])("keeps the unread background task pinnable with pinned=%s", async pinned => {
+  publish({ revision: 2, has_unread_turn: true, pinned, ...(pinned ? { pinned_at: "2026-10-14T02:00:00Z" } : {}) });
+  show();
+  const region = screen.getByRole("region", { name: pinned ? "已固定" : "工作区 A" });
+  const row = within(region).getByText("Actual task").closest('[data-session-row="true"]')! as HTMLElement;
+  fireEvent.click(within(row).getByRole("button", { name: pinned ? "取消固定" : "固定", exact: true }));
+  await waitFor(() => expect(send).toHaveBeenCalledWith({ type: "conversation.pin.set", conversation_id: "task", pinned: !pinned }, "conversation.pin.set", expect.anything()));
+  expect(send.mock.calls.some(([command]) => command.type === "conversation.read_state.set")).toBe(false);
+  expect(useAppStore.getState().conversationId).toBe("reader");
+  expect(useAppStore.getState().draft).toBe("Original reader draft");
+  expect(within(row).getByLabelText("未读")).toBeTruthy();
+});
+
 it("moves the pinned task to a real project then removes membership while preserving execution and the reader", async () => {
   publish({ revision: 2, pinned: true, pinned_at: "2026-10-14T02:00:00Z" });
   show();

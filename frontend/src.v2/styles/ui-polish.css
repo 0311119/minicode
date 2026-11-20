@@ -1374,7 +1374,7 @@ html[data-reduced-motion="true"] *::after {
 /* Controls that only exist while their row is hovered fade in and out
    rather than switching on. */
 :where(
-  .scheduled-task-actions, .mc-diff-context-actions, .session-row-pin,
+  .scheduled-task-actions, .mc-diff-context-actions,
   .stream-error-chevron, .inline-request-option-enter
 ) {
   transition: opacity var(--transition-fast);

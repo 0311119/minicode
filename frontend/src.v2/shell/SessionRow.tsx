@@ -90,6 +90,7 @@ const SessionRowComponent = ({
       data-session-row="true"
       data-session-presentation={presentationId}
       data-active={active || undefined}
+      data-menu-open={menuOpen || undefined}
       onContextMenu={event => {
         if (renaming || deleting) return;
         event.preventDefault(); event.stopPropagation();
@@ -201,7 +202,7 @@ const SessionRowComponent = ({
       )}
 
       {c.hasUnreadTurn && !active && !deleting && <span className="mc-session-unread-dot" aria-label={tr("未读")} />}
-      {!c.hasUnreadTurn && !deleting && <span className="session-row-pin" data-pinned={c.pinned || undefined}>
+      {!deleting && <span className="session-row-pin">
         <IconAction hasPopup={false} label={tr(c.pinned ? "取消固定" : "固定")} onClick={event => { event.stopPropagation(); onPin(c.id, !c.pinned); }}>
           {threadMenuIcon(c.pinned ? "pin-row-filled" : "pin-row")}
         </IconAction>
