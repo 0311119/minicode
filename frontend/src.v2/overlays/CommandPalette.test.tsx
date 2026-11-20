@@ -46,6 +46,13 @@ vi.mock("./DialogService", () => ({
 }));
 
 describe("CommandPalette pending user action guard", () => {
+  it("reopens the sidebar at this window's expanded width through the shared toggle", () => {
+    useAppStore.setState({ commandPaletteOpen: true, leftSidebarWidth: 0, leftSidebarExpandedWidth: 373.75 });
+    render(<CommandPalette />);
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "切换左侧栏" } });
+    fireEvent.click(screen.getByRole("option", { name: /切换左侧栏/ }));
+    expect(useAppStore.getState().leftSidebarWidth).toBe(373.75);
+  });
   it.each([
     ["搜索项目内容", "search"],
     ["查看代码问题", "problems"],

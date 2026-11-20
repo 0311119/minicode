@@ -199,7 +199,7 @@ export const useKeyboardShortcuts = () => {
       }
       if (match("leftSidebar")) {
         e.preventDefault();
-        s.setLeftSidebarWidth(s.leftSidebarWidth > 0 ? 0 : s.leftSidebarExpandedWidth);
+        s.toggleLeftSidebar();
         return;
       }
       if (match("sideChat")) { e.preventDefault(); s.toggleSideChat(); return; }

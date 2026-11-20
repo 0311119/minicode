@@ -12,6 +12,7 @@ import type {
 } from "./types";
 import { clamp } from "../lib/clamp";
 import { isMacDesktop } from "../desktop/platform";
+import { desktop } from "../desktop/runtime";
 import { applyAppearanceColors, emptyAppearanceColors } from "../lib/appearance-colors";
 import { emptyAppearanceThemes } from "../lib/appearance-themes";
 import { APPEARANCE_STORAGE_KEYS, readAppearanceStorage } from "../lib/appearance-storage";
@@ -276,7 +277,15 @@ export const persistPanelSlots = (slots: PanelSlot[]) => {
 // ── Layout initialization ──────────────────────────────────────────
 
 export const loadInitialLayout = () => {
-  const left = Number(readLS(LS.layout.leftWidth) ?? LEFT_SIDEBAR_DEFAULT_WIDTH);
+  const savedLeft = readLS(LS.layout.leftWidth);
+  const legacyLeft = savedLeft === null ? undefined : Number(savedLeft);
+  const savedExpanded = readLS(LS.layout.leftExpandedWidth);
+  const legacyExpanded = savedExpanded === null ? undefined : Number(savedExpanded);
+  const initialSidebar = desktop()?.preferences.initializeSidebarWidth(
+    legacyLeft && legacyLeft > 0 ? legacyLeft : legacyExpanded,
+  );
+  if (initialSidebar?.error) console.error("Sidebar width migration failed", initialSidebar.error);
+  const left = initialSidebar?.width ?? legacyLeft ?? LEFT_SIDEBAR_DEFAULT_WIDTH;
   const right = parseInt(readLS(LS.layout.rightWidth) ?? "", 10);
   const dock = parseInt(readLS(LS.layout.dockHeight) ?? "", 10);
   const rightOpenRaw = readLS(LS.layout.rightOpen);

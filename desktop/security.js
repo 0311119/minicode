@@ -346,6 +346,7 @@ const IPC_CAPABILITIES = new Set([
   "minicode:realtimeVoice:ready", "minicode:realtimeVoice:reply",
   "minicode:preferences:get", "minicode:preferences:getTargets", "minicode:preferences:set", "minicode:openPreferredPath", "minicode:saveFile",
   "minicode:preferences:getDockIconPreviews",
+  "minicode:preferences:initializeSidebarWidth",
   "minicode:taskPresence:update", "minicode:taskPresence:clear",
   "minicode:preferences:chooseTaskDirectory",
   "minicode:browser:history", "minicode:browser:removeHistory",

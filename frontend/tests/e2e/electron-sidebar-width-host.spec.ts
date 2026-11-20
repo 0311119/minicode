@@ -1,0 +1,194 @@
+import { _electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
+import { createRequire } from "node:module";
+import { createServer } from "node:net";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const root = path.resolve(import.meta.dirname, "../../..");
+const electron = createRequire(path.join(root, "desktop/package.json"))("electron") as string;
+const input = (page: Page) => page.getByRole("textbox", { name: "消息输入", exact: true });
+const snapshot = (page: Page) => page.evaluate(() => {
+  const state = (window as any).__zustandStore.getState();
+  const sidebar = document.querySelector(".mc-sidebar-left")!;
+  const rail = document.querySelector(".mc-navigation-rail")!;
+  return { width: state.leftSidebarWidth, expanded: state.leftSidebarExpandedWidth,
+    conversationId: state.conversationId, draft: state.draft,
+    attachments: state.attachments.map((item: any) => ({ id: item.id, name: item.name, status: item.status })),
+    owner: window.__MINICODE_RUNTIME__!.windowOwnerId,
+    editorDrafts: state.editorTabs.map((tab: any) => ({ path: tab.path, content: tab.content, dirty: tab.dirty })),
+    geometry: { sidebar: sidebar.getBoundingClientRect().width, rail: rail.getBoundingClientRect().width,
+      viewport: innerWidth, dpr: devicePixelRatio, uiFont: getComputedStyle(sidebar).fontFamily },
+    legacy: localStorage.getItem("minicode.layout.left-expanded-width") };
+});
+
+async function settle(page: Page) {
+  await page.evaluate(async () => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await Promise.allSettled(document.getAnimations().filter(animation =>
+      animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished));
+  });
+}
+
+test("host width survives legacy migration, independent windows, settings and cold restart with drafts", async ({}, testInfo) => {
+  test.setTimeout(180_000);
+  const profile = await realpath(await mkdtemp(path.join(tmpdir(), "minicode-sidebar-host-e2e-")));
+  const workspace = path.join(profile, "workspace");
+  const preferenceFile = path.join(profile, "desktop-preferences.json");
+  await mkdir(workspace); await mkdir(path.join(profile, "data"));
+  await writeFile(path.join(profile, "data/trusted_workspaces.json"), JSON.stringify({ version: 1, roots: [workspace] }));
+  await writeFile(preferenceFile, JSON.stringify({ localeOverride: "zh-CN", defaultTaskDirectory: workspace, confirmBeforeClose: "never" }));
+  await writeFile(path.join(workspace, "sidebar-draft.ts"), "export const saved = true;\n");
+  const evidence: Record<string, any> = { pageErrors: [], snapshots: {}, hostWrites: [] };
+  let app: ElectronApplication | undefined, primary: Page | undefined;
+  const preferences = async () => JSON.parse(await readFile(preferenceFile, "utf8"));
+  const capture = async (page: Page, name: string) => {
+    await settle(page);
+    evidence.snapshots[name] = await snapshot(page);
+    const nativeWindow = await app!.browserWindow(page);
+    const image = await nativeWindow.evaluate(async window => (await window.webContents.capturePage()).toPNG().toString("base64"));
+    await writeFile(testInfo.outputPath(`${name}.png`), Buffer.from(image, "base64"));
+  };
+  const ready = async (page: Page) => {
+    page.on("pageerror", error => evidence.pageErrors.push(error.message));
+    // Electron's will-prevent-unload owner already handles this after committing drafts.
+    page.on("dialog", dialog => { if (dialog.type() !== "beforeunload") void dialog.dismiss(); });
+    await page.waitForFunction(() => (window as any).__zustandStore?.getState().isConnected);
+    await settle(page);
+  };
+  const start = async () => {
+    const socket = createServer(); await new Promise<void>(resolve => socket.listen(0, "127.0.0.1", resolve));
+    const port = (socket.address() as { port: number }).port;
+    await new Promise<void>(resolve => socket.close(() => resolve()));
+    const { ELECTRON_RUN_AS_NODE: _nodeMode, ...environment } = process.env;
+    app = await _electron.launch({ executablePath: electron,
+      args: [path.join(root, "frontend/tests/e2e/fixtures/offscreen-desktop.cjs")], cwd: path.join(root, "desktop"),
+      env: { ...environment, MINICODE_PYTHON: path.join(root, process.platform === "win32" ? ".venv/Scripts/python.exe" : ".venv/bin/python"),
+        MINICODE_USER_DATA_DIR: profile, MINICODE_BACKEND_PORT: String(port),
+        MINICODE_FRONTEND_URL: pathToFileURL(path.join(root, "frontend/dist/index.html")).href,
+        MINICODE_CONFIG_DIR: path.join(profile, "config"), MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "absent.toml"),
+        MINICODE_REQUIREMENTS_FILE: path.join(profile, "absent-requirements.toml"), MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"),
+        LLM_PROVIDER: "custom", CUSTOM_API_KEY: "", CUSTOM_BASE_URL: "", CUSTOM_MODEL: "", OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "",
+      } });
+    primary = await app.firstWindow();
+    await ready(primary);
+    return primary;
+  };
+  const openWindow = async (page: Page) => {
+    const next = app!.waitForEvent("window");
+    await page.evaluate(async () => {
+      await window.__MINICODE_RUNTIME__!.desktop!.windowControls.openConversation((window as any).__zustandStore.getState().conversationId);
+    });
+    const opened = await next; await ready(opened); return opened;
+  };
+  const reload = async (page: Page) => {
+    const loaded = page.waitForEvent("domcontentloaded");
+    await (await app!.browserWindow(page)).evaluate(window => window.webContents.reload());
+    await loaded; await ready(page);
+  };
+  const drag = async (page: Page, delta: number) => {
+    const handle = page.locator(".mc-sidebar-left-resize-handle:visible").first();
+    const box = (await handle.boundingBox())!;
+    const before = await preferences();
+    await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width - 2 + delta, box.y + box.height / 2, { steps: 5 });
+    expect((await preferences()).sidebarWidth).toBe(before.sidebarWidth);
+    await page.mouse.up(); await settle(page);
+    const state = await snapshot(page);
+    await expect.poll(() => preferences().then(value => value.sidebarWidth)).toBe(state.expanded);
+    evidence.hostWrites.push(state.expanded);
+    return state.expanded;
+  };
+  try {
+    const first = await start();
+    expect((await snapshot(first)).width).toBe(340);
+    // Seed an existing pre-migration profile; subsequent writes use actual pointer/IPC paths.
+    await first.evaluate(() => {
+      localStorage.setItem("minicode.layout.left-width", "0");
+      localStorage.setItem("minicode.layout.left-expanded-width", "373.75");
+    });
+    await reload(first);
+    expect((await snapshot(first)).width).toBe(373.75);
+    expect((await preferences()).sidebarWidth).toBe(373.75);
+    await first.evaluate(workspace => (window as any).__zustandStore.getState().createConversation({
+      bindWorkspace: true, workspaceRoot: workspace, appMode: "cowork",
+    }), workspace);
+    await expect.poll(() => snapshot(first).then(value => Boolean(value.conversationId))).toBe(true);
+    await first.evaluate(() => {
+      const state = (window as any).__zustandStore.getState();
+      state.setAppMode("code"); state.openEditorFile("sidebar-draft.ts");
+    });
+    await first.waitForFunction(() => (window as any).__zustandStore.getState().editorTabs.some((tab: any) => tab.content === "export const saved = true;\n" && !tab.loading));
+    await first.evaluate(() => {
+      const state = (window as any).__zustandStore.getState();
+      state.updateTabContent("sidebar-draft.ts", "export const unsaved = '保留编辑器草稿';\n");
+      state.setAppMode("cowork");
+    });
+    await input(first).fill("主窗口未发送草稿 — R01 012345");
+    const transfer = await first.evaluateHandle(() => {
+      const data = new DataTransfer(); data.items.add(new File(["Sidebar draft attachment"], "sidebar-draft.txt", { type: "text/plain" })); return data;
+    });
+    await first.locator(".composer-container").first().dispatchEvent("drop", { dataTransfer: transfer }); await transfer.dispose();
+    await expect.poll(() => snapshot(first).then(value => value.attachments)).toMatchObject([{ name: "sidebar-draft.txt", status: "ready" }]);
+    const authored = await snapshot(first);
+    const second = await openWindow(first);
+    expect((await snapshot(second)).width).toBe(373.75);
+    expect((await snapshot(second)).owner).not.toBe(authored.owner);
+    await input(second).fill("第二窗口的独立草稿");
+    await (await app!.browserWindow(first)).evaluate(window => window.webContents.setZoomFactor(1.25));
+    await settle(first);
+    const firstWidth = await drag(first, 17.5);
+    expect(Number.isInteger(firstWidth)).toBe(false);
+    expect((await snapshot(second)).width).toBe(373.75);
+    await second.getByRole("button", { name: "收起左侧栏", exact: true }).click();
+    await second.getByRole("button", { name: "打开左侧栏", exact: true }).click();
+    expect((await preferences()).sidebarWidth).toBe(firstWidth);
+    await capture(second, "existing-window-independent");
+    await first.getByRole("button", { name: "打开个人资料菜单", exact: true }).click();
+    await first.getByRole("menuitem", { name: "设置", exact: true }).click();
+    await first.waitForFunction(() => (window as any).__zustandStore.getState().settingsOpen);
+    const settingsWidth = await drag(first, 13.5);
+    await capture(first, "settings-shared-width");
+    await first.keyboard.press("Escape");
+    await first.waitForFunction(() => !(window as any).__zustandStore.getState().settingsOpen);
+    await expect(input(first)).toHaveText(authored.draft);
+    expect((await snapshot(first)).attachments).toEqual(authored.attachments);
+    expect((await snapshot(first)).editorDrafts).toEqual(authored.editorDrafts);
+    await reload(second);
+    expect((await snapshot(second)).width).toBe(settingsWidth);
+    await expect(input(second)).toHaveText("第二窗口的独立草稿");
+    const secondWidth = await drag(second, 21.25);
+    expect((await snapshot(first)).width).toBe(settingsWidth);
+    const third = await openWindow(second);
+    expect((await snapshot(third)).width).toBe(secondWidth);
+    await capture(third, "new-window-host-width");
+    await first.getByRole("button", { name: "收起左侧栏", exact: true }).click();
+    expect((await preferences()).sidebarWidth).toBe(secondWidth);
+    await app!.close(); app = undefined;
+    const restarted = await start();
+    expect((await snapshot(restarted)).width).toBe(secondWidth);
+    await expect(input(restarted)).toHaveText(authored.draft);
+    expect((await snapshot(restarted)).attachments).toEqual(authored.attachments);
+    await expect.poll(() => snapshot(restarted).then(value => value.editorDrafts)).toEqual(authored.editorDrafts);
+    expect(await readFile(path.join(workspace, "sidebar-draft.ts"), "utf8")).toBe("export const saved = true;\n");
+    expect((await snapshot(restarted)).legacy).toBe("373.75");
+    await capture(restarted, "cold-restart-draft-and-attachment");
+    expect(await app!.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(window => window.isVisible()))).toBe(false);
+    expect(evidence.pageErrors).toEqual([]);
+    evidence.passed = true;
+  } catch (error) {
+    evidence.failure = String(error);
+    throw error;
+  } finally {
+    try {
+      evidence.preferences = await preferences();
+      await writeFile(testInfo.outputPath("evidence.json"), JSON.stringify(evidence, null, 2));
+      if (!evidence.passed && primary && !primary.isClosed()) await capture(primary, "failure");
+    } finally {
+      try { await app?.close(); }
+      finally { await rm(profile, { recursive: true, force: true }); }
+    }
+  }
+});

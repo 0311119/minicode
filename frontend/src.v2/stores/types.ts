@@ -900,6 +900,7 @@ export interface WorkspaceSlice {
   activeEditorOpenRequestId: string | null;
   activeEditorPath: string | null;
   setLeftSidebarWidth: (w: number, options?: { persist?: boolean }) => void;
+  toggleLeftSidebar: () => void;
   setRightSidebarWidth: (w: number, options?: { mainContentWidth?: number; persist?: boolean }) => void;
   toggleRightPanel: () => void;
   setRightPanelExpanded: (expanded: boolean) => void;

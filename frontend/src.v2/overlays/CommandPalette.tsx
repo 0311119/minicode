@@ -1,7 +1,6 @@
 import { useI18n } from "../i18n";
 import { Fragment, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useAppStore } from "../stores";
-import { LEFT_SIDEBAR_DEFAULT_WIDTH } from "../stores/shared-helpers";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { sendChatMessage } from "../chat/sendChatMessage";
 import { toBackendPermissionMode } from "../protocol/permissions";
@@ -418,7 +417,7 @@ const CommandPaletteActions = () => {
       group: "导航",
       run: () => {
         const store = useAppStore.getState();
-        store.setLeftSidebarWidth(store.leftSidebarWidth > 0 ? 0 : LEFT_SIDEBAR_DEFAULT_WIDTH);
+        store.toggleLeftSidebar();
       },
     },
     {

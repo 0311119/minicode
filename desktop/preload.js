@@ -138,6 +138,7 @@ const runtimeConfig = {
       previewNotificationSound: sound => ipcRenderer.invoke("minicode:preferences:previewNotificationSound", sound),
       chooseTaskDirectory: () => ipcRenderer.invoke("minicode:preferences:chooseTaskDirectory"),
       get: () => ipcRenderer.invoke("minicode:preferences:get"),
+      initializeSidebarWidth: legacyWidth => ipcRenderer.sendSync("minicode:preferences:initializeSidebarWidth", legacyWidth),
       getTargets: () => ipcRenderer.invoke("minicode:preferences:getTargets"),
       getDockIconPreviews: () => ipcRenderer.invoke("minicode:preferences:getDockIconPreviews"),
       set: (patch) => ipcRenderer.invoke("minicode:preferences:set", patch),

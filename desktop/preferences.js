@@ -107,8 +107,18 @@ function getPreferences() {
     taskDirectoryOverride: preferences.defaultTaskDirectory };
 }
 
+function initializeSidebarWidth(legacyWidth) {
+  if (preferences.sidebarWidth === undefined && Number.isFinite(legacyWidth) && legacyWidth > 0) {
+    const width = Math.max(240, Math.min(legacyWidth, 520));
+    try { setPreferences({ sidebarWidth: width }); }
+    catch (error) { return { width, error: error.message }; }
+  }
+  return { width: Number.isFinite(preferences.sidebarWidth) ? Math.max(240, Math.min(preferences.sidebarWidth, 520)) : 340 };
+}
+
 function setPreferences(patch) {
   for (const [key, value] of Object.entries(patch)) {
+    if (key === "sidebarWidth" && Number.isFinite(value) && value >= 240 && value <= 520) continue;
     if (key === "popoutWindowShortcut" && (value === null || typeof value === "string" && value.trim())) continue;
     if (key === "defaultTaskDirectory" && (value === null || typeof value === "string" && path.isAbsolute(value))) continue;
     if (key === "notificationSound" && isNotificationSound(value)) continue;
@@ -260,4 +270,4 @@ function needsCloseConfirmation(source) {
     || preferences.confirmBeforeClose === "keyboardOnly" && source === "keyboard";
 }
 
-module.exports = { init, getPreferences, setPreferences, migrateDictationPreferences, preferredFileOpenTarget, setPreferredFileOpenTarget, fileOpenTarget, fileOpenTargets, terminalShellTargets, resolveTerminalShell, shouldNotify, needsCloseConfirmation, DEFAULT_PREFERENCES };
+module.exports = { init, getPreferences, initializeSidebarWidth, setPreferences, migrateDictationPreferences, preferredFileOpenTarget, setPreferredFileOpenTarget, fileOpenTarget, fileOpenTargets, terminalShellTargets, resolveTerminalShell, shouldNotify, needsCloseConfirmation, DEFAULT_PREFERENCES };

@@ -464,6 +464,11 @@ function registerIpcHandlers() {
   }));
   ipcMain.handle("minicode:taskPresence:clear", withMainSender("minicode:taskPresence:clear", event => ctx.taskPresence.releaseOwner(event.sender.id)));
   ipcMain.handle("minicode:preferences:getTargets", withMainSender("minicode:preferences:getTargets", () => preferenceTargets()));
+  ipcMain.on("minicode:preferences:initializeSidebarWidth", withMainSender("minicode:preferences:initializeSidebarWidth", (event, legacyWidth) => {
+    const result = ctx.desktopPreferences.initializeSidebarWidth(legacyWidth);
+    if (result.error) appendDesktopLog(`[desktop] Sidebar width migration failed: ${result.error}`);
+    event.returnValue = result;
+  }));
   ipcMain.handle("minicode:preferences:getDockIconPreviews", withMainSender("minicode:preferences:getDockIconPreviews", () => ctx.dockIcon.getPreviews()));
   ipcMain.handle("minicode:dictation:get", withMainSender("minicode:dictation:get", () => ctx.dictationHotkeys.get()));
   ipcMain.handle("minicode:dictation:getLocalRuntime", withMainSender("minicode:dictation:getLocalRuntime", () => {

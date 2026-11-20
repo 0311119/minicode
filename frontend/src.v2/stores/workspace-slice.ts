@@ -2,7 +2,8 @@ import type { StateCreator } from "zustand";
 import type { AppStore, PanelKind, PanelSlot, UISlice, WorkspaceSlice } from "./types";
 import { clamp } from "../lib/clamp";
 import { rightPanelMaximumWidth, rightPanelWidthRatio } from "../shell/right-panel-width";
-import { isDesktop, openPath } from "../desktop/runtime";
+import { desktop, isDesktop, openPath } from "../desktop/runtime";
+import { pushToast } from "../overlays/ToastContainer";
 import {
   LS,
   LEFT_SIDEBAR_DEFAULT_WIDTH,
@@ -152,12 +153,21 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
     editorOpenRequests: [],
     activeEditorOpenRequestId: null,
     activeEditorPath: null,
+    toggleLeftSidebar: () => {
+      const state = get();
+      state.setLeftSidebarWidth(state.leftSidebarWidth > 0 ? 0 : state.leftSidebarExpandedWidth, { persist: !desktop() });
+    },
     setLeftSidebarWidth: (w, options) => {
       const v = w <= 0 ? 0 : clamp(LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH, w);
       const persist = options?.persist !== false;
       if (persist) {
-        writeLS(LS.layout.leftWidth, String(v));
-        if (v > 0) writeLS(LS.layout.leftExpandedWidth, String(v));
+        const host = desktop();
+        if (host) {
+          if (v > 0) void host.preferences.set({ sidebarWidth: v }).catch(error => pushToast(String(error), "error"));
+        } else {
+          writeLS(LS.layout.leftWidth, String(v));
+          if (v > 0) writeLS(LS.layout.leftExpandedWidth, String(v));
+        }
       }
       set({ leftSidebarWidth: v, ...(persist && v > 0 ? { leftSidebarExpandedWidth: v } : {}) });
     },

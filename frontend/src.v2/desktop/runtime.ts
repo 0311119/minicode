@@ -361,6 +361,7 @@ export const registeredSettingsEditorOwner = (path: string, workspaceRoot: strin
   registeredSettingsEditorRoutes.get(registeredSettingsEditorKey(path, workspaceRoot));
 
 export interface DesktopPreferences extends DictationPreferences {
+  sidebarWidth?: number;
   autoArchiveAfterDays: 0 | 1 | 7 | 14 | 30 | 90;
   localHistoryCompression: boolean;
   notificationSound: NotificationSound;
@@ -527,6 +528,7 @@ export interface MiniCodeDesktop {
     previewNotificationSound(sound: NotificationSound): Promise<void>;
     chooseTaskDirectory(): Promise<DesktopPreferences | null>;
     get(): Promise<DesktopPreferences>;
+    initializeSidebarWidth(legacyWidth?: number): { width: number; error?: string };
     getTargets(): Promise<DesktopPreferenceTargets>;
     getDockIconPreviews(): Promise<DockIconPreviews | null>;
     set(patch: DesktopPreferencesPatch): Promise<DesktopPreferences>;

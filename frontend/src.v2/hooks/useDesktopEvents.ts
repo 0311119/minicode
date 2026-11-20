@@ -203,7 +203,7 @@ export const useDesktopEvents = () => {
       "toggle-side-panel": toggleChangesPanel,
       "toggle-sidebar": () => {
         const store = useAppStore.getState();
-        store.setLeftSidebarWidth(store.leftSidebarWidth > 0 ? 0 : store.leftSidebarExpandedWidth);
+        store.toggleLeftSidebar();
       },
       "toggle-context": () => {
         const store = useAppStore.getState();

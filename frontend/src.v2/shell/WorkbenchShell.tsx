@@ -225,14 +225,13 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
   useEffect(() => { if (automationsOpen) setAutomationsVisited(true); }, [automationsOpen]);
   const projectsOpen = useAppStore((s) => s.projectsOpen);
   const leftSidebarWidth = useAppStore((s) => s.leftSidebarWidth);
-  const leftSidebarExpandedWidth = useAppStore((s) => s.leftSidebarExpandedWidth);
   const panelSlots = useAppStore((s) => s.panelSlots);
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
   const rightPanelExpanded = useAppStore((s) => s.rightPanelExpanded);
   const setRightPanelExpanded = useAppStore((s) => s.setRightPanelExpanded);
   const editorOpenRequestId = useAppStore((s) => s.activeEditorOpenRequestId);
   const rightStackTab = useAppStore((s) => s.rightStackTab);
-  const setLeftSidebarWidth = useAppStore((s) => s.setLeftSidebarWidth);
+  const toggleLeftSidebar = useAppStore((s) => s.toggleLeftSidebar);
   const toggleRightPanel = useAppStore((s) => s.toggleRightPanel);
   const compact = useCompactWorkbench();
   const compactPanel = useAppStore((s) => s.compactPanel);
@@ -297,7 +296,7 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
       setCompactPanel(compactPanel === "left" ? null : "left");
       return;
     }
-    setLeftSidebarWidth(leftSidebarWidth > 0 ? 0 : leftSidebarExpandedWidth);
+    toggleLeftSidebar();
   };
 
   const toggleWorkbenchRightPanel = () => {
