@@ -57,7 +57,11 @@ beforeEach(() => {
   useAppStore.setState({ appMode: "cowork", settingsOpen: false, skillsMarketplaceOpen: false, projectsOpen: false,
     conversationId: "summary-shell", pendingConversationSwitchId: null, conversationHydration: {},
     conversations: [{ id: "summary-shell", title: "Summary shell", updatedAt: "2026-10-24T00:00:00Z" }],
-    workingDirectory: "C:/summary-workspace", messages: [], subagents: [], backgroundTasks: [],
+    workingDirectory: "C:/summary-workspace", messages: [{
+      id: "summary-input", role: "user", content: "Review the attached file", timestamp: 1,
+      attachmentRefs: [{ id: "summary-reference", name: "reference.txt", kind: "file",
+        mediaType: "text/plain", sizeBytes: 128 }],
+    }], subagents: [], backgroundTasks: [],
     rightPanelOpen: false, rightPanelExpanded: false, rightStackTab: "subagents", sideChatOpen: false,
     rightSidebarWidth: 420, rightSidebarWidthRatio: null, leftSidebarWidth: 0, dockCollapsed: true,
     panelSlots: [{ id: "main-chat", kind: "chat", focused: true }], editorTabs: [], workspaceFileTabs: [],
@@ -74,6 +78,7 @@ describe("thread summary through WorkbenchShell, MainSlots and ChatPane", () => 
     const composer = screen.getByRole("textbox", { name: "Summary test composer" });
     fireEvent.click(toggle());
     expect(summary()?.getAttribute("data-display-mode")).toBe("shift");
+    expect(screen.getByText("reference.txt")).toBeTruthy();
     expect(toggle().getAttribute("aria-pressed")).toBe("true");
     act(() => useAppStore.getState().setRightStackTab("subagents"));
     expect(summary()).toBeNull();

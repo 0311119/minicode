@@ -71,7 +71,8 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
   .mc-navigation-rail button,
   .subagents-row,
   .subagents-back,
-  .subagents-show-more
+  .subagents-show-more,
+  .mc-chat-context-card button
 )):focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
@@ -1123,11 +1124,11 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   font-family: var(--font-ui);
 }
 
-#root :where(.modal-content, [role="dialog"]) {
+#root :where(.modal-content, [role="dialog"]):not(.mc-chat-context-card) {
   border-radius: var(--radius-lg);
 }
 
-#root :where(.modal-content, [role="dialog"]) :where(button, input, select, textarea) {
+#root :where(.modal-content, [role="dialog"]):not(.mc-chat-context-card) :where(button, input, select, textarea) {
   font-size: var(--mc-font-body);
 }
 

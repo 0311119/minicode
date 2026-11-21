@@ -160,20 +160,27 @@ describe("ChatContextCard", () => {
     expect(onRender).toHaveBeenCalled();
   });
 
-  it("renders a focused context summary with shared sources and compact workspace", () => {
+  it("renders a focused context summary without a default workspace header", () => {
     const { container } = render(<ChatContextCard />);
 
     expect(screen.getByRole("dialog", { name: "工作区上下文摘要" })).toBeTruthy();
-    expect(container.querySelector(".mc-chat-context-card-header")?.textContent).toContain("MiniCode");
+    expect(container.querySelector(".mc-chat-context-card-header")).toBeNull();
     expect(screen.queryByText("附件")).toBeNull();
     expect(screen.getByRole("region", { name: "来源摘要" })).toBeTruthy();
     expect(screen.getByText("layout-reference.png")).toBeTruthy();
     expect(screen.getByText("Layout guide")).toBeTruthy();
     expect(screen.getByText("后台任务")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "查看工作区：MiniCode" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "查看工作区：MiniCode" }).title).toContain("codex/ui-polish");
+    expect(screen.queryByRole("button", { name: "查看工作区：MiniCode" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "摘要操作" })).toBeNull();
     expect(container.querySelector('.brand-icon-remote')?.getAttribute('src')).toContain('https://www.google.com/s2/favicons?domain=');
     expect(container.querySelector('[data-brand="generic"] svg')).toBeTruthy();
+  });
+
+  it("does not create summary content from the workspace path alone", () => {
+    useAppStore.setState({ messages: [], subagents: [], backgroundTasks: [], workingDirectory: "/Volumes/D/MiniCode" });
+    const { container } = render(<ChatContextCard />);
+    expect(useAppStore.getState().workingDirectory).toBe("/Volumes/D/MiniCode");
+    expect(container.firstChild).toBeNull();
   });
 
   it("closes the summary without leaving a second toolbar glyph in Cowork", () => {
@@ -636,20 +643,14 @@ describe("ChatContextCard", () => {
     expect(screen.getByText("1 个等待输入")).toBeTruthy();
   });
 
-  it("opens the summary and its real project actions beside another right pane after the user reopens it", () => {
+  it("reopens and dismisses the summary beside another right pane without changing that pane", () => {
     useAppStore.setState({ rightPanelOpen: true, rightStackTab: "subagents" });
     render(<ChatContextCard />);
     expect(screen.queryByRole("dialog", { name: "工作区上下文摘要" })).toBeNull();
     act(() => useAppStore.getState().toggleContextCard(700));
     expect(screen.getByRole("dialog", { name: "工作区上下文摘要" })).toBeTruthy();
     expect(screen.getByText("layout-reference.png")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "摘要操作" }));
-    expect(screen.getAllByRole("menuitem").map(item => item.textContent)).toEqual(["设置本地环境", "打开终端", "移动到工作树"]);
-    const terminal = screen.getByRole("menuitem", { name: "打开终端" });
-    fireEvent.pointerDown(terminal);
-    expect(screen.getByRole("dialog", { name: "工作区上下文摘要" })).toBeTruthy();
-    fireEvent.click(terminal);
-    expect(useAppStore.getState()).toMatchObject({ activeBottomTab: "terminal", dockCollapsed: false });
+    expect(screen.queryByRole("button", { name: "摘要操作" })).toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(useAppStore.getState()).toMatchObject({ contextCardCollapsed: true, rightPanelOpen: true, rightStackTab: "subagents" });
   });

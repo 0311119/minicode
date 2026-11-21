@@ -4,9 +4,7 @@ import {
   SquarePlus,
   FileImage,
   FileText,
-  MoreHorizontal,
   ListChecks,
-  Plus,
   Terminal,
 } from "../lib/icons";
 import { useEffect, useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
@@ -23,7 +21,7 @@ import {
 } from "../desktop/runtime";
 import { agentStatusSummary, projectAgentViews } from "../lib/agent-view-model";
 import { fileIcon } from "../lib/file-icons";
-import { ContextMenu } from "../components/ContextMenu";
+import { ThreadSummarySourceIcon } from "../lib/thread-summary-source-icons";
 import { getToolCallsFromMessage } from "../lib/content-blocks";
 import { mediaTypeForPath } from "../lib/media-types";
 import type { ToolCallRecord } from "../lib/tool-call-reducer";
@@ -50,8 +48,6 @@ import { openWebTarget } from "./openWebTarget";
 import { useTurnChanges } from "./useTurnChanges";
 import { chatContextInputsKey, collectConversationSources } from "./conversationSources";
 import { threadSummaryDisplayMode, threadSummarySurface } from "./thread-summary-layout";
-import { openSettings } from "../lib/settings-navigation";
-import { handoffConversationWorktree } from "../lib/handoff-worktree";
 import "./ChatContextCard.css";
 
 const SUMMARY_MOTION = {
@@ -379,8 +375,6 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
   const subagents = useAppStore((state) => state.subagents);
   const backgroundTasks = useAppStore((state) => state.backgroundTasks);
   const conversationId = useAppStore((state) => state.conversationId);
-  const workingDirectory = useAppStore((state) => state.workingDirectory);
-  const workspaceGit = useAppStore((state) => state.workspaceGit);
   const { summary: changes, openReview } = useTurnChanges();
   const collapsed = useAppStore((state) => state.contextCardCollapsed);
   const setCollapsed = useAppStore((state) => state.setContextCardCollapsed);
@@ -388,7 +382,6 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
   const setRightStackTab = useAppStore((state) => state.setRightStackTab);
   const setFocusedSubagentId = useAppStore((state) => state.setFocusedSubagentId);
   const [browserTargets, setBrowserTargets] = useState<EmbeddedBrowserState[]>([]);
-  const [summaryMenu, setSummaryMenu] = useState<{ x: number; y: number } | null>(null);
   const [showAllSources, setShowAllSources] = useState(false);
   const surface = threadSummarySurface(displayMode, pinned, !collapsed);
   const popover = surface === "popover";
@@ -399,13 +392,13 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
       if (!target.closest('#thread-summary-panel, [aria-controls="thread-summary-panel"], #workbench-right-sidebar, [aria-controls="workbench-right-sidebar"], #right-panel-drawer, [aria-controls="right-panel-drawer"], .context-menu-surface')) setCollapsed(true);
     };
     const escape = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented && !summaryMenu) setCollapsed(true);
+      if (event.key === "Escape" && !event.defaultPrevented) setCollapsed(true);
     };
     document.addEventListener("pointerdown", dismiss);
     document.addEventListener("keydown", escape);
     return () => { document.removeEventListener("pointerdown", dismiss); document.removeEventListener("keydown", escape); };
-  }, [popover, setCollapsed, summaryMenu]);
-  useEffect(() => { setSummaryMenu(null); setShowAllSources(false); }, [conversationId]);
+  }, [popover, setCollapsed]);
+  useEffect(() => { setShowAllSources(false); }, [conversationId]);
   const agentViews = useMemo(() => projectAgentViews(subagents), [subagents]);
   // Collect final Markdown link labels without recomputing on every stream delta.
   const { sources, attachments } = useMemo(() => {
@@ -486,8 +479,7 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
           ? tr("已取消")
           : tr("已完成");
   const hasBackgroundTasks = scopedBackgroundTasks.length > 0;
-  const hasWorkspace = Boolean(conversationId && workingDirectory);
-  const contextCount = attachments.length + sources.length + browserTargets.length + agentViews.length + (hasBackgroundTasks ? 1 : 0) + (hasWorkspace ? 1 : 0) + (changes ? 1 : 0);
+  const contextCount = attachments.length + sources.length + browserTargets.length + agentViews.length + (hasBackgroundTasks ? 1 : 0) + (changes ? 1 : 0);
 
   const openAgent = (agentId?: string) => {
     setFocusedSubagentId(agentId ?? null);
@@ -557,32 +549,24 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
       displayMode={displayMode}
       label={tr("工作区上下文摘要")}
     >
-      <header className="mc-chat-context-card-header">
-        {hasWorkspace ? <button type="button" className="mc-chat-context-project-name" aria-label={tr("查看工作区：{v0}", { v0: shortPath(workingDirectory) })}
-          title={`${workingDirectory}${workspaceGit?.branch ? `\n${workspaceGit.branch}` : ""}`}
-          onClick={() => useAppStore.getState().requestFileTreeReveal(workingDirectory, "folder")}>{shortPath(workingDirectory)}</button> : <span>{tr("上下文")}</span>}
-        <span className="mc-chat-context-card-header-actions">
-          {hasWorkspace && <button type="button" aria-label={tr("摘要操作")} title={tr("摘要操作")} aria-haspopup="menu" aria-expanded={Boolean(summaryMenu)} onClick={(event) => {
-            const rect = event.currentTarget.getBoundingClientRect();
-            setSummaryMenu(summaryMenu ? null : { x: rect.right - 220, y: rect.bottom + 4 });
-          }}>
-            <MoreHorizontal size={16} />
-          </button>}
-        </span>
-      </header>
-
+      <div className="mc-chat-context-card-scroll">
       <div className="mc-chat-context-card-body">
         {changes && <section className="mc-chat-context-card-section" aria-label={tr("环境信息")}>
+          <div className="mc-chat-context-section-content">
           {changes && <button type="button" className="mc-chat-context-environment-row" onClick={openReview} title={tr("审阅本轮文件更改")}>
             <SquarePlus size={16} aria-hidden="true" />
             <span>{tr("变更")}</span>
             <span className="mc-chat-context-change-stats"><RollingNumber className="chat-change-added" prefix="+" value={changes.additions} /><RollingNumber className="chat-change-deleted" prefix="-" value={changes.deletions} /></span>
           </button>}
+          </div>
         </section>}
         {agentViews.length > 0 && <section className="mc-chat-context-card-section" aria-label={tr("子智能体摘要")}>
+          <header className="mc-chat-context-section-header">
           <button type="button" className="mc-chat-context-section-title" onClick={() => openAgent()}>
             <span>{tr("子智能体")}</span>
           </button>
+          </header>
+          <div className="mc-chat-context-section-content">
           <div className="mc-chat-context-agents" aria-label={tr("最近的子智能体")}>
             {avatarViews.slice(0, 4).map((agent) => (
               <button
@@ -601,12 +585,14 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
               {terminalAgentViews.length > 0 && <span className="mc-chat-context-agent-finished">{agentStatusSummary(terminalAgentViews)}</span>}
             </button>
           </div>
+          </div>
         </section>}
 
         {(attachments.length > 0 || sources.length > 0) && <section className="mc-chat-context-card-section" aria-label={tr("来源摘要")}>
-            <div className="mc-chat-context-sources-heading"><button type="button" className="mc-chat-context-section-title" onClick={() => setShowAllSources((value) => !value)} aria-expanded={showAllSources}>
+            <header className="mc-chat-context-section-header mc-chat-context-sources-heading"><button type="button" className="mc-chat-context-section-title" onClick={() => setShowAllSources((value) => !value)} aria-expanded={showAllSources}>
               <span>{tr("来源")}</span><ChevronRight size={14} aria-hidden="true" className="mc-chat-context-source-disclosure" data-expanded={showAllSources} />
-            </button><button type="button" className="mc-chat-context-source-add" aria-label={tr("添加来源")} title={tr("添加来源")} onClick={() => window.dispatchEvent(new Event("composer:open-add-menu"))}><Plus size={16} /></button></div>
+            </button><button type="button" className="mc-chat-context-source-add" aria-label={tr("添加来源")} title={tr("添加来源")} onClick={() => window.dispatchEvent(new Event("composer:open-add-menu"))}><ThreadSummarySourceIcon icon="add" /></button></header>
+          <div className="mc-chat-context-section-content">
             {(showAllSources ? attachments : attachments.slice(0, 3)).map((attachment) => {
               const label = attachment.executionResult ? tr("执行结果") : attachment.source === "attachment" ? tr("附件") : tr("生成文件");
               const executionTime = attachment.executionResult && attachment.occurredAt
@@ -625,7 +611,7 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
                     {attachment.kind === "image" && attachment.source !== "workspace"
                       ? <ContextAttachmentThumbnail attachment={attachment} />
                       : attachment.executionResult ? <Terminal size={16} aria-hidden="true" />
-                      : fileIcon(attachment.label, { size: 16, className: "mc-chat-context-file-icon" })}
+                      : fileIcon(attachment.label, { size: 18, className: "mc-chat-context-file-icon" })}
                   </span>
                   <span className="mc-chat-context-source-content">
                     <span>{attachment.label}</span>
@@ -655,7 +641,7 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
                   value={`${source.label} ${source.url}`}
                   websiteUrl={source.url}
                   fallback="web"
-                  size={15}
+                  size={18}
                 />
               </span>
               <span className="mc-chat-context-source-content">
@@ -670,7 +656,7 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
               role="note"
               title={source.detail}
             >
-              <span><FileText size={15} aria-hidden="true" /></span>
+              <span><FileText size={18} aria-hidden="true" /></span>
               <span className="mc-chat-context-source-content">
                 <span>{source.label}</span>
                 <small>{source.detail}</small>
@@ -679,13 +665,16 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
           ))}
           {attachments.length + sources.length > 3 && (
             <button type="button" className="mc-chat-context-more" onClick={() => setShowAllSources((value) => !value)}>
-              {showAllSources ? tr("收起") : tr("查看全部")}<ChevronRight size={14} />
+              <span className="mc-chat-context-more-leading"><ThreadSummarySourceIcon icon="viewAll" /></span>
+              <span>{showAllSources ? tr("收起") : tr("查看全部")}</span>
             </button>
           )}
+          </div>
         </section>}
 
         {browserTargets.length > 0 && (
           <section className="mc-chat-context-card-section" aria-label={tr("浏览器摘要")}>
+            <header className="mc-chat-context-section-header">
             <button
               type="button"
               className="mc-chat-context-section-title"
@@ -694,6 +683,8 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
               <span>{tr("浏览器")}</span>
               <small>{browserTargets.length}</small>
             </button>
+            </header>
+            <div className="mc-chat-context-section-content">
             {browserTargets.slice(0, 2).map((target) => (
               <button
                 key={target.id}
@@ -708,7 +699,7 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
                     iconUrl={target.faviconUrl}
                     websiteUrl={target.url}
                     fallback="web"
-                    size={15}
+                    size={18}
                   />
                 </span>
                 <span className="mc-chat-context-source-content">
@@ -717,26 +708,26 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
                 </span>
               </button>
             ))}
+            </div>
           </section>
         )}
 
         {hasBackgroundTasks && (
           <section className="mc-chat-context-card-section" aria-label={tr("后台任务摘要")}>
+            <header className="mc-chat-context-section-header">
             <button type="button" className="mc-chat-context-section-title" onClick={openBackgroundTasks}>
               <span>{tr("后台任务")}</span>
               <small>{backgroundTaskSummary}</small>
             </button>
+            </header>
+            <div className="mc-chat-context-section-content">
             <button type="button" className="mc-chat-context-task-row" onClick={openBackgroundTasks}>
               <ListChecks size={16} /> {tr("查看后台任务")}</button>
+            </div>
           </section>
         )}
       </div>
-      {summaryMenu && <ContextMenu position={summaryMenu} onClose={() => setSummaryMenu(null)} items={[
-        { label: tr("设置本地环境"), onClick: () => openSettings("advanced") },
-        { label: tr("打开终端"), onClick: () => useAppStore.getState().openTerminal() },
-        { label: workspaceGit?.isWorktree ? tr("移到本地") : tr("移动到工作树"), disabled: !workspaceGit?.branch,
-          onClick: () => { void handoffConversationWorktree(conversationId!, shortPath(workingDirectory), workspaceGit?.isWorktree ? "local" : "worktree"); } },
-      ]} />}
+      </div>
     </ContextCardSurface>}
     </AnimatePresence>
   );

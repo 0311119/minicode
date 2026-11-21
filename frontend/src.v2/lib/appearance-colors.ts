@@ -274,6 +274,7 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
     "--surface-soft": soft,
     "--surface-selected": selected,
     "--codex-background-secondary-soft-alpha": alpha(ink, light ? .04 + contrast * .03 : .06 + contrast * .03),
+    "--codex-background-control-opaque": control,
     "--surface-panel": solid(mix(surface, light ? white : ink, light ? .18 + contrast * .008 : .03 + contrast * .03)),
     "--surface-raised": elevated,
     "--surface-hover": hover,
