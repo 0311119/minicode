@@ -22,6 +22,69 @@ const message = (
   ...overrides,
 });
 
+describe("image view grouping and tool image ownership", () => {
+  it("keeps a consecutive image group intact through process cells with every call's artifact owner", () => {
+    const first = { id: "image-first", name: "view_image", args: { path: "first.png" }, status: "success" as const, startedAt: 1,
+      activityKind: "imageView", resultKind: "image_view", artifactId: "artifact-first", artifactKind: "image", artifactMediaType: "image/png",
+      callSource: { kind: "code_mode" as const, parent_call_id: "exec-first", cell_id: "cell-first", runtime_call_id: "0" } };
+    const second = { ...first, id: "image-second", args: { path: "second.png" }, artifactId: "artifact-second",
+      callSource: { ...first.callSource, parent_call_id: "exec-second", cell_id: "cell-second", runtime_call_id: "1" } };
+    const assistant = message("assistant-2", "assistant", [
+      { type: "tool_call", record: first }, { type: "tool_call", record: second },
+      { type: "text", itemId: "answer", source: "model_final", content: "Done", status: "completed" },
+    ], { artifacts: [
+      { artifactId: "artifact-first", kind: "image", summary: "First image", source: "tool", toolCallId: first.id, callSource: first.callSource },
+      { artifactId: "artifact-second", kind: "image", summary: "Second image", source: "tool", toolCallId: second.id, callSource: second.callSource },
+      { artifactId: "generated", kind: "image", summary: "Generated image", source: "image_generation" },
+    ] });
+    const turn = projectMessagesToTurns([message("user-1", "user"), assistant], false)[0];
+    expect(turn.committedCells).toHaveLength(1);
+    expect(turn.committedCells[0]).toMatchObject({ kind: "activity", id: first.id, toolCallRecords: [first, second], artifacts: [
+      { artifactId: "artifact-first", toolCallId: first.id, callSource: first.callSource },
+      { artifactId: "artifact-second", toolCallId: second.id, callSource: second.callSource },
+    ] });
+    expect(turn.finalAnswerCell?.artifacts?.map(artifact => artifact.artifactId)).toEqual(["generated"]);
+  });
+
+  it("updates a cached image group from a later record result and a late owned artifact without changing its first id", () => {
+    const first: Extract<ContentBlock, { type: "tool_call" }> = { type: "tool_call", record: {
+      id: "image-first", name: "view_image", args: { path: "first.png" }, status: "success", startedAt: 1,
+      artifactId: "artifact-first", artifactKind: "image", artifactMediaType: "image/png", seq: 99,
+    } };
+    const second: Extract<ContentBlock, { type: "tool_call" }> = { type: "tool_call", record: {
+      id: "image-second", name: "view_image", args: { path: "second.png" }, status: "success", startedAt: 2, seq: 10,
+    } };
+    const firstImage = { artifactId: "artifact-first", kind: "image" as const, summary: "First image", source: "tool" as const, toolCallId: first.record.id };
+    const secondImage = { ...firstImage, artifactId: "artifact-second", summary: "Second image", toolCallId: second.record.id };
+    const user = message("user-1", "user");
+    const assistant = message("assistant-2", "assistant", [first, second], { artifacts: [firstImage], isStreaming: true });
+    const cache = createRecentTurnProjectionCache();
+    const before = projectRecentMessagesToTurns([user, assistant], true, 1, cache, "gallery-owner").turns[0];
+    expect(before.committedCells).toHaveLength(1);
+    expect(before.committedCells[0]).toMatchObject({ id: first.record.id, artifacts: [{ artifactId: "artifact-first" }] });
+
+    const completed = { ...assistant, blocks: [first, { ...second, record: { ...second.record, seq: 90, finishedAt: 5,
+      artifactId: "artifact-second", artifactKind: "image", artifactMediaType: "image/png", outputPreview: "Second image inspected" } }],
+      artifacts: [firstImage, secondImage] };
+    recordStreamingToolUpdate(assistant, completed, 1);
+    const updated = projectRecentMessagesToTurns([user, completed], true, 1, cache, "gallery-owner").turns[0];
+    expect(updated.committedCells).toHaveLength(1);
+    expect(updated.committedCells[0]).toMatchObject({ id: first.record.id, toolCallRecords: [
+      first.record, expect.objectContaining({ id: second.record.id, seq: 90, outputPreview: "Second image inspected" }),
+    ], artifacts: [{ artifactId: "artifact-first", toolCallId: first.record.id }, { artifactId: "artifact-second", toolCallId: second.record.id }] });
+
+    const late = { ...completed, artifacts: [...completed.artifacts, { ...secondImage, artifactId: "artifact-extra", summary: "Later image output" }] };
+    const withLateArtifact = projectRecentMessagesToTurns([user, late], true, 1, cache, "gallery-owner").turns[0];
+    expect(withLateArtifact.committedCells).toHaveLength(1);
+    expect(withLateArtifact.committedCells[0]).toMatchObject({ id: first.record.id, artifacts: [
+      { artifactId: "artifact-first", toolCallId: first.record.id },
+      { artifactId: "artifact-second", toolCallId: second.record.id },
+      { artifactId: "artifact-extra", toolCallId: second.record.id },
+    ] });
+    expect(withLateArtifact.finalAnswerCell).toBeNull();
+  });
+});
+
 describe("chat surface explicit projection", () => {
   it("does not rescan 512 unchanged tool blocks for input references on each of 64 text frames", () => {
     let reads = 0;

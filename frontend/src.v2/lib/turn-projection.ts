@@ -5,7 +5,7 @@ import {
   isFinalAnswerBlock,
   isLegacyTextBlock,
 } from "./content-blocks";
-import { isTerminalToolCallStatus, isToolCallExecuting, type ToolCallRecord } from "./tool-call-reducer";
+import { isImageViewToolRecord, isTerminalToolCallStatus, isToolCallExecuting, type ToolCallRecord } from "./tool-call-reducer";
 import { isBrowserScreenshotRecord } from "./artifact-projection";
 import { isProviderRequestProgress, isProviderStreamError, providerProgressLabel, providerRetryCounter } from "./provider-progress";
 import { codeModeOwnError, commandActionKind, getRecordOutputText, isAgentWaitRecord, isHiddenAgentWaitRecord, taskResultAgentIds } from "../chat/cells/activityCellHelpers";
@@ -447,7 +447,27 @@ export function projectTurn(
   const activityItems: TurnActivityItem[] = [];
   const userInputs: Array<{ userMessageId: string; segment: number }> = [];
   let segment = 0;
+  let imageGroup: TurnActivityItem | null = null;
   blocks.forEach((block, index) => {
+    // A typed lifecycle owns its persisted progress mirror.
+    if (block.type === "progress" && block.toolCallId && typedToolIds.has(block.toolCallId)) return;
+    const codeModeWrapper = block.type === "tool_call" && ["tool_exec", "tool_wait"].includes(block.record.name);
+    let codeModeError = "";
+    if (codeModeWrapper) {
+      const leaves = (block.record.name === "tool_exec" ? composedParents.get(block.record.id)
+        : composedCells.get(String(block.record.args.cell_id || ""))) ?? [];
+      const ownError = codeModeOwnError(block.record);
+      if (ownError && !leaves.some((leaf) => [
+        getRecordOutputText(leaf).trim(), leaf.userSummary?.trim(), leaf.errorInfo?.user_message?.trim(), leaf.errorInfo?.user_summary?.trim(),
+      ].includes(ownError))) codeModeError = ownError;
+    }
+    const imageView = block.type === "tool_call" && block.record.status === "success" && isImageViewToolRecord(block.record);
+    const transientProgress = block.type === "progress"
+      && (isProviderRequestProgress(block) || ["tool_exec", "tool_wait"].includes(block.toolName || ""))
+      && !isProviderStreamError(block) && !(block.status === "failed" && block.errorMessage?.trim());
+    // Canonical non-image items close a gallery before presentation filtering.
+    // Transport receipts have no independent transcript item.
+    if (!imageView && !(codeModeWrapper && !codeModeError) && !transientProgress) imageGroup = null;
     if (block.type === "user_input") {
       segment += 1;
       userInputs.push({ userMessageId: block.userMessageId, segment });
@@ -486,25 +506,33 @@ export function projectTurn(
       // nested results. They never create transcript output rows. Nested
       // operations own the trace; an independent runtime failure still owns
       // a diagnostic row, while the original receipts stay in history.
-      if (!options.includeHiddenActivity && ["tool_exec", "tool_wait"].includes(block.record.name)) {
-        const leaves = (block.record.name === "tool_exec" ? composedParents.get(block.record.id)
-          : composedCells.get(String(block.record.args.cell_id || ""))) ?? [];
-        const ownError = codeModeOwnError(block.record);
-        const independentError = ownError && !leaves.some((leaf) => [
-          getRecordOutputText(leaf).trim(), leaf.userSummary?.trim(), leaf.errorInfo?.user_message?.trim(), leaf.errorInfo?.user_summary?.trim(),
-        ].includes(ownError));
-        if (independentError) {
-          activityItems.push({ ...projectToolBlock(block, segment), title: "运行", summary: "", outputText: ownError });
+      if (!options.includeHiddenActivity && codeModeWrapper) {
+        if (codeModeError) {
+          activityItems.push({ ...projectToolBlock(block, segment), title: "运行", summary: "", outputText: codeModeError });
         }
         return;
       }
-      if (!block.record.temporaryRemoved) activityItems.push({ ...projectToolBlock(block, segment), automaticApprovalReviews: attachedReviews.get(block.record.id), guardianPatchFiles: attachedPatchFiles.get(block.record.id) });
+      if (!block.record.temporaryRemoved) {
+        const item = { ...projectToolBlock(block, segment), automaticApprovalReviews: attachedReviews.get(block.record.id), guardianPatchFiles: attachedPatchFiles.get(block.record.id) };
+        if (imageView && imageGroup) {
+          imageGroup.blocks.push(block);
+          imageGroup.records!.push(block.record);
+          imageGroup.status = activityStatusFromToolRecords(imageGroup.records!);
+          imageGroup.hasFailure ||= item.hasFailure;
+          imageGroup.hasPendingUserAction ||= item.hasPendingUserAction;
+          if (item.startedAt !== undefined) imageGroup.startedAt = Math.min(imageGroup.startedAt ?? item.startedAt, item.startedAt);
+          if (item.finishedAt !== undefined) imageGroup.finishedAt = Math.max(imageGroup.finishedAt ?? item.finishedAt, item.finishedAt);
+          if (imageGroup.startedAt !== undefined && imageGroup.finishedAt !== undefined) {
+            imageGroup.durationMs = Math.max(0, imageGroup.finishedAt - imageGroup.startedAt);
+          } else if (item.durationMs !== undefined) imageGroup.durationMs = Math.max(imageGroup.durationMs ?? 0, item.durationMs);
+        } else {
+          activityItems.push(item);
+          if (imageView) imageGroup = item;
+        }
+      }
       return;
     }
     if (block.type === "progress") {
-      // Older persisted turns can contain an agent.progress mirror for a
-      // typed tool call. The tool lifecycle is authoritative.
-      if (block.toolCallId && typedToolIds.has(block.toolCallId)) return;
       if (!options.includeHiddenActivity && block.toolName === "wait_agent") {
         if (block.status === "failed" || block.status === "partial" && (block.errorMessage?.trim() || block.detail?.trim())) {
           activityItems.push(progressItem(block, segment));

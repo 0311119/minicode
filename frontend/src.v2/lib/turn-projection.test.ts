@@ -26,6 +26,101 @@ const streamingAssistantMessage = (id: string, blocks: ContentBlock[]): ChatMess
   isStreaming: true,
 });
 
+describe("image view canonical grouping", () => {
+  it("joins six consecutive completed image calls across scopes in their source order and keeps elapsed duration", () => {
+    const blocks = Array.from({ length: 6 }, (_, index) => toolBlock({
+      id: `image-${index}`, name: "view_image", activityKind: "imageView", resultKind: "image_view",
+      args: { path: `image-${index}.png` }, startedAt: 1000 + index * 100, finishedAt: 4000 + index * 400,
+      durationMs: 3000 + index * 300, seq: 900 - index,
+      groupId: `batch-${index}`, iterationId: `iteration-${index}`,
+      callSource: { kind: "code_mode", parent_call_id: `exec-${index % 2}`, cell_id: `cell-${index}`, runtime_call_id: String(index) },
+    }));
+    const original = JSON.stringify(blocks);
+    const projection = projectTurn(blocks);
+    expect(projection.activityItems).toHaveLength(1);
+    expect(projection.activityItems[0]).toMatchObject({
+      id: "image-0", startedAt: 1000, finishedAt: 6000,
+      records: blocks.map(block => (block as Extract<ContentBlock, { type: "tool_call" }>).record),
+      blocks,
+    });
+    expect(projection.durationMs).toBe(5000);
+    expect(JSON.stringify(blocks)).toBe(original);
+  });
+
+  it.each([
+    { label: "debug tool", boundary: toolBlock({ id: "hidden-read", name: "read_file", visibility: "debug" }) },
+    { label: "hidden reasoning", boundary: { type: "thinking", content: "retained reasoning item", source: "provider", visibility: "debug" } as ContentBlock },
+    { label: "hidden process", boundary: { type: "process", id: "hidden-note", itemKind: "process_text", content: "Checking the next image", source: "model", visibility: "debug", status: "completed", timestamp: 2 } as ContentBlock },
+    { label: "filtered commentary", boundary: { type: "text", itemId: "empty-commentary", content: "...", source: "commentary", status: "completed", isStreaming: false } as ContentBlock },
+  ])("keeps two image groups across a retained canonical $label even when it renders no cell", ({ boundary }) => {
+    const blocks = [
+      toolBlock({ id: "image-before", name: "view_image", args: { path: "before.png" }, seq: 900 }),
+      boundary,
+      toolBlock({ id: "image-after", name: "view_image", args: { path: "after.png" }, seq: 10 }),
+    ];
+    const original = JSON.stringify(blocks);
+    expect(projectTurn(blocks).activityItems.map(item => item.records?.map(record => record.id)))
+      .toEqual([["image-before"], ["image-after"]]);
+    expect(JSON.stringify(blocks)).toBe(original);
+  });
+
+  it("does not split image adjacency on a typed progress mirror or yielded and running execute/wait transport", () => {
+    const source = { kind: "code_mode", parent_call_id: "exec", cell_id: "cell", runtime_call_id: "0" };
+    const first = toolBlock({ id: "image-before", name: "view_image", args: { path: "before.png" }, callSource: source });
+    const second = toolBlock({ id: "image-after", name: "view_image", args: { path: "after.png" },
+      callSource: { ...source, parent_call_id: "next-exec", cell_id: "next-cell", runtime_call_id: "1" } });
+    const blocks: ContentBlock[] = [
+      toolBlock({ id: "exec", name: "tool_exec", outputPreview: '{"cell_id":"cell","status":"running","output":[],"pending_tools":["view_image"]}' }),
+      first,
+      { type: "progress", id: "tool:image-before", stage: "tool", status: "running", message: "Running view_image", toolCallId: "image-before" },
+      toolBlock({ id: "wait", name: "tool_wait", status: "running", args: { cell_id: "cell" } }),
+      toolBlock({ id: "next-exec", name: "tool_exec", outputPreview: '{"cell_id":"next-cell","status":"completed","output":["model receipt"]}' }),
+      second,
+    ];
+    const original = JSON.stringify(blocks);
+    const projection = projectTurn(blocks);
+    expect(projection.activityItems).toHaveLength(1);
+    expect(projection.activityItems[0]).toMatchObject({ id: "image-before", blocks: [first, second] });
+    expect(projection.activityItems[0].records?.map(record => record.id)).toEqual(["image-before", "image-after"]);
+    expect(JSON.stringify(blocks)).toBe(original);
+  });
+
+  it("keeps a real non-image nested leaf between images even when all calls share one code cell", () => {
+    const source = { kind: "code_mode", parent_call_id: "exec", cell_id: "cell", runtime_call_id: "0" };
+    const projection = projectTurn([
+      toolBlock({ id: "image-before", name: "view_image", args: { path: "before.png" }, callSource: source, seq: 90 }),
+      toolBlock({ id: "read", name: "read_file", args: { file_path: "notes.txt" }, callSource: { ...source, runtime_call_id: "1" }, seq: 100 }),
+      toolBlock({ id: "image-after", name: "view_image", args: { path: "after.png" }, callSource: { ...source, runtime_call_id: "2" }, seq: 10 }),
+    ]);
+    expect(projection.activityItems.map(item => item.id)).toEqual(["image-before", "read", "image-after"]);
+  });
+
+  it("keeps an independent script error as a boundary and real evidence between images", () => {
+    const script = toolBlock({ id: "script-error", name: "tool_exec", status: "failed",
+      outputPreview: '{"cell_id":"failed-cell","status":"failed","error":"TypeError: report is undefined","output":["computed 42"]}' });
+    const projection = projectTurn([
+      toolBlock({ id: "image-before", name: "view_image", args: { path: "before.png" } }), script,
+      toolBlock({ id: "image-after", name: "view_image", args: { path: "after.png" } }),
+    ]);
+    expect(projection.activityItems.map(item => item.id)).toEqual(["image-before", "script-error", "image-after"]);
+    expect(projection.activityItems[1]).toMatchObject({ outputText: "TypeError: report is undefined", blocks: [script] });
+    expect(projection.hasFailure).toBe(true);
+  });
+
+  it.each(["failed", "blocked", "partial"])("keeps a real %s image call separate from completed image groups", (status) => {
+    const failure = toolBlock({ id: "image-error", name: "view_image", args: { path: "unavailable.png" }, status,
+      outputPreview: "The image bytes could not be read", userSummary: "Image could not be loaded" });
+    const projection = projectTurn([
+      toolBlock({ id: "image-before", name: "view_image", args: { path: "before.png" } }), failure,
+      toolBlock({ id: "image-after", name: "view_image", args: { path: "after.png" } }),
+    ]);
+    expect(projection.activityItems.map(item => item.id)).toEqual(["image-before", "image-error", "image-after"]);
+    expect(projection.activityItems[1]).toMatchObject({ status, blocks: [failure], records: [
+      expect.objectContaining({ status, outputPreview: "The image bytes could not be read" }),
+    ] });
+  });
+});
+
 describe("projectTurn explicit event contract", () => {
   it("projects real delegated identities instead of routine agent polling, while retaining standalone task output", () => {
     const blocks = [

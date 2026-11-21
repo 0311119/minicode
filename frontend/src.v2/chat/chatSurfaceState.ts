@@ -33,7 +33,7 @@ import type {
   CollaborationCellState,
   TurnWorkItem,
 } from "./cells/cellTypes";
-import { isToolCallAwaitingApproval, isToolCallExecuting, type ToolCallRecord } from "../lib/tool-call-reducer";
+import { isImageViewToolRecord, isToolCallAwaitingApproval, isToolCallExecuting, type ToolCallRecord } from "../lib/tool-call-reducer";
 import { shallow } from "zustand/shallow";
 import { getRecordOutputText, knownFilePathsForCell, recordInputTarget, recordOutcomeMeta, taskResultAgentIds } from "./cells/activityCellHelpers";
 import { readableToolLabel } from "./toolDisplayName";
@@ -315,11 +315,12 @@ const activityCell = (item: TurnActivityItem, message: ChatMessage): ActivityCel
 
 /**
  * A provider may persist several tool records under one activity envelope.
- * Every tool call retains its own chronological row and mutation patch.
+ * Image views keep their canonical consecutive gallery; other calls retain
+ * their own chronological row and mutation patch.
  */
 const splitActivityRecords = (item: TurnActivityItem): TurnActivityItem[] => {
   const records = item.records ?? [];
-  if (records.length <= 1) return [item];
+  if (records.length <= 1 || records.every(record => record.status === "success" && isImageViewToolRecord(record))) return [item];
   return records.map((record, index) => ({
     ...item,
     id: `${item.id}-${record.id || index}`,

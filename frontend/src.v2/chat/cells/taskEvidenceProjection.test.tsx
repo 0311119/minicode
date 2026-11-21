@@ -5,7 +5,7 @@ import { ActivityCell } from "./ActivityCell";
 import { ExecCell } from "./ExecCell";
 import { ToolCallCard } from "../tool-calls/ToolCallCard";
 import { InspectorTab } from "../../shell/tabs/InspectorTab";
-import { getRecordOutputText, getRecordOutputPreview, recordInputTarget } from "./activityCellHelpers";
+import { getRecordOutputText, getRecordOutputPreview, readableRecordLabel, readableTimelineTitle, recordInputTarget } from "./activityCellHelpers";
 import { useAppStore } from "../../stores";
 import type { ActivityCellState } from "./cellTypes";
 import type { ToolCallRecord } from "../../lib/tool-call-reducer";
@@ -266,5 +266,14 @@ describe("tool protocol result presentation", () => {
   it("does not hide first lines of a long explicit disclosure", () => {
     const output = Array.from({ length: 80 }, (_, index) => `evidence line ${index}`).join("\n");
     expect(getRecordOutputPreview(record({ name: "grep_files", outputPreview: output }))).toBe(output);
+  });
+  it("counts repeated image paths from distinct calls without double-counting one call's args and output alias", () => {
+    const first = record({ id: "image-first", name: "view_image", activityKind: "imageView", resultKind: "image_view",
+      args: { path: "same.png" }, outputPreview: undefined, outputFiles: [{ path: "same.png", size: 12, isImage: true }] });
+    const second = record({ ...first, id: "image-second", outputFiles: undefined });
+    const grouped = { ...cell(first), toolCallRecords: [first, second] };
+    expect(readableRecordLabel(first)).toBe("已查看 1 张图像");
+    expect(readableTimelineTitle(grouped, key => key, "zh-CN")).toBe("已查看 2 张图像");
+    expect(readableTimelineTitle(grouped, key => key, "en-US")).toBe("Viewed 2 images");
   });
 });

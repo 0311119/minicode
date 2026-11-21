@@ -2,8 +2,8 @@ import type { ActivityCellState, HistoryCellState } from "./cellTypes";
 import { purifyToolErrorText } from "../errorMessages";
 import { readableToolLabel } from "../toolDisplayName";
 import { safeJsonParse } from "../../lib/safe-parse";
-import { isCommandToolRecord, isToolCallExecuting } from "../../lib/tool-call-reducer";
-import type { Translate } from "../../i18n";
+import { isCommandToolRecord, isImageViewToolRecord, isToolCallExecuting } from "../../lib/tool-call-reducer";
+import type { Locale, Translate } from "../../i18n";
 
 export interface ActivityDetail {
   label: string;
@@ -162,13 +162,59 @@ export function readableFallback(value: string | undefined): string {
   return String(value || "").trim();
 }
 
-export function readableTimelineTitle(cell: ActivityCellState, t: Translate = key => key): string {
+export const isImageViewRecord = isImageViewToolRecord;
+
+export function imageViewTargets(record: ActivityToolRecord): string[] {
+  const args = record.args && typeof record.args === "object"
+    ? record.args as Record<string, unknown>
+    : {};
+  const raw = Array.isArray(args.paths)
+    ? args.paths
+    : Array.isArray(args.image_paths)
+      ? args.image_paths
+      : Array.isArray(args.images)
+        ? args.images
+        : [args.path ?? args.file_path ?? args.image_path ?? args.file];
+  const seen = new Set<string>();
+  const targets: string[] = [];
+  for (const item of raw) {
+    const value = typeof item === "string" ? item.trim() : "";
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    targets.push(value);
+  }
+  for (const file of record.outputFiles ?? []) {
+    if (!file.isImage) continue;
+    const value = String(file.path || "").trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    targets.push(value);
+  }
+  return targets;
+}
+
+export function readableTimelineTitle(cell: ActivityCellState, t: Translate = key => key, locale: Locale = "zh-CN"): string {
   const records = cell.toolCallRecords ?? [];
   if (records.length > 0 && records.every(isBrowserRecord)) {
     return [...new Set(records.map(record => readableRecordLabel(record, t)))].join(" · ");
   }
   const running = records.length > 0 ? records.some(isToolCallExecuting) : cell.status === "running";
   const completed = records.length > 0 ? records.every((record) => recordPresentationStatus(record) === "success") : cell.status === "done";
+  if (records.length > 0 && records.every(isImageViewRecord)) {
+    const imageCount = records.reduce((count, record) => count + Math.max(imageViewTargets(record).length, 1), 0);
+    const allFailed = records.every((record) =>
+      ["failed", "blocked", "timeout", "cancelled"].includes(recordPresentationStatus(record)),
+    );
+    if (running) {
+      return locale === "en-US"
+        ? (imageCount > 1 ? `Viewing ${imageCount} images` : "Viewing image")
+        : (imageCount > 1 ? `正在查看 ${imageCount} 张图像` : "正在查看图像");
+    }
+    if (allFailed) return locale === "en-US" ? "View image" : "查看图像";
+    return locale === "en-US"
+      ? (imageCount === 1 ? "Viewed an image" : `Viewed ${imageCount} images`)
+      : `已查看 ${imageCount} 张图像`;
+  }
   // The projection owns classification; persisted render summaries must not
   // replace the operation with a success receipt or a shortened target.
   if (cell.activityKind === "fileRead") return t(running ? "正在读取" : completed ? "已读取" : "读取文件");
@@ -189,6 +235,17 @@ export function readableRecordLabel(record: ActivityToolRecord, t: Translate = k
   if (record.name === "followup_task") return t("发送后续任务");
   if (record.name === "task_stop" || record.name === "interrupt_agent") return t("停止子智能体");
   if (record.name === "update_plan") return t("更新计划");
+  if (isImageViewRecord(record)) {
+    const targets = imageViewTargets(record);
+    const count = Math.max(targets.length, record.artifactId ? 1 : 0, 1);
+    if (isToolCallExecuting(record)) {
+      return count > 1 ? `正在查看 ${count} 张图像` : "正在查看图像";
+    }
+    if (["failed", "blocked", "timeout", "cancelled"].includes(recordPresentationStatus(record))) {
+      return "查看图像";
+    }
+    return `已查看 ${count} 张图像`;
+  }
   if (isBrowserRecord(record)) {
     const action = stringArg(record.args.action).toLowerCase();
     return BROWSER_ACTION_LABELS[action] || action || "Browser";
