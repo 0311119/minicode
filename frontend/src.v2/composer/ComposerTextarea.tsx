@@ -261,7 +261,6 @@ export const ComposerTextarea = ({
         fontFamily: "var(--font-prose)",
         fontSize: "var(--text-md)",
         lineHeight: "var(--leading-relaxed)",
-        fontWeight: "var(--fw-regular)",
         letterSpacing: 0,
         padding: 0,
       }}

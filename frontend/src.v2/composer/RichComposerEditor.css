@@ -1,5 +1,5 @@
 .composer-rich-host { flex: 1 1 140px; min-width: 0; max-width: 100%; }
-.composer-rich-text { min-height: 28px; outline: none; overflow-wrap: anywhere; font-family: var(--font-prose); color: var(--text-primary); font-size: var(--text-md); line-height: var(--leading-relaxed); font-weight: var(--fw-regular); }
+.composer-rich-text { min-height: 28px; outline: none; overflow-wrap: anywhere; font-family: var(--font-prose); color: var(--text-primary); font-size: var(--text-md); line-height: var(--leading-relaxed); }
 .composer-rich-text[data-placeholder]::before { content: attr(data-placeholder); position: absolute; pointer-events: none; color: var(--text-muted); }
 .composer-rich-text p { margin: 0; }
 .composer-rich-text h1, .composer-rich-text h2, .composer-rich-text h3, .composer-rich-text h4, .composer-rich-text h5, .composer-rich-text h6 { margin: 0.4em 0; font-size: 1em; font-weight: var(--fw-semibold); }

@@ -122,7 +122,6 @@
 .cjk-copy,
 .md-prose {
   font-family: var(--font-prose);
-  font-weight: var(--fw-regular);
   letter-spacing: 0;
   font-synthesis-weight: none;
   text-rendering: optimizeLegibility;
@@ -160,7 +159,6 @@
 
 .md-prose .md-body {
   font-family: inherit;
-  font-weight: var(--fw-regular);
   letter-spacing: 0;
 }
 
@@ -188,6 +186,10 @@
 .md-prose li.task-list-item input[type="checkbox"] {
   margin-right: 6px;
   vertical-align: middle;
+}
+
+.md-prose blockquote > p {
+  font-weight: var(--fw-regular);
 }
 
 .md-prose strong {
@@ -427,6 +429,7 @@ html[data-theme="dark"] .md-body .md-web-link-icon > img:not([data-icon-kind="mo
 
 /* Explicit CJK copy can opt into document rhythm. */
 .cjk-copy {
+  font-weight: var(--fw-regular);
   line-height: var(--cjk-leading, 1.65);
   letter-spacing: var(--cjk-spacing, 0.02em);
 }

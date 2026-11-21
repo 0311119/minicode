@@ -1361,7 +1361,7 @@ html[data-theme="dark"] .mc-sidebar-right {
   -webkit-app-region: no-drag;
 }
 
-/* Keep the separator outside the native browser view; clip only panel content. */
+/* Resizer and bordered content share the aside boundary; only content clips. */
 .mc-sidebar-right-content {
   display: flex;
   flex: 1 1 auto;
@@ -1378,24 +1378,39 @@ html[data-theme="dark"] .mc-sidebar-right {
   min-height: 0;
 }
 
+.mc-sidebar-right-resize-handle::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  right: 50%;
+  pointer-events: auto;
+}
+
 .mc-sidebar-right-resize-handle::after {
   content: "";
   position: absolute;
   top: 0;
   bottom: 0;
-  right: 0;
+  left: 50%;
   width: 1px;
-  background: transparent;
-  transition: background var(--transition-fast), width var(--transition-fast);
+  transform: translateX(-50%);
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, color-mix(in oklab, var(--text-primary) 25%, transparent), transparent);
+  opacity: 0;
 }
 
 .mc-sidebar-right-resize-handle:hover::after,
-.layout-dragging .mc-sidebar-right-resize-handle::after {
-  width: 2px;
-  background: var(--border-strong);
+.mc-sidebar-right-resize-handle:active::after,
+.mc-sidebar-right-resize-handle:focus-visible::after,
+.mc-sidebar-right-resize-handle[data-resizing="true"]::after {
+  opacity: 1;
 }
 
-.mc-sidebar-right-resize-handle:focus-visible,
+.mc-sidebar-right-resize-handle:focus-visible {
+  outline: 2px solid var(--codex-ring-secondary);
+  outline-offset: -2px;
+}
+
 .mc-main-resize-handle:focus-visible {
   outline: 2px solid var(--focus-ring, var(--accent-primary));
   outline-offset: -2px;

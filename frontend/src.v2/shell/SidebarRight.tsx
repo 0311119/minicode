@@ -612,6 +612,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       document.body.style.cursor = previousCursor;
       document.body.style.userSelect = previousUserSelect;
       if (!previouslyDragging) document.body.classList.remove("layout-dragging");
+      delete handle.dataset.resizing;
       resizeCleanupRef.current = null;
     };
     const finishResize = () => {
@@ -627,6 +628,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
     document.body.classList.add("layout-dragging");
+    handle.dataset.resizing = "true";
     handle.setPointerCapture(pointerId);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
@@ -781,7 +783,6 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
         flex: expanded || embedded ? "1 1 auto" : "0 0 auto",
         background: "var(--surface-base)",
         border: 0,
-        borderLeft: expanded || embedded || !rightPanelOpen ? 0 : "1px solid var(--border-subtle)",
         borderRadius: 0,
         boxShadow: "none",
         opacity: embedded || rightPanelOpen ? 1 : 0,
@@ -927,11 +928,11 @@ const resizeHandleStyle: React.CSSProperties = {
   position: "absolute",
   top: 0,
   bottom: 0,
-  // The native browser is composited above the renderer and can drift left
-  // under host zoom. Keep the hit area in the main stage so every vertical
-  // point remains draggable even when the view overlaps the sidebar edge.
-  left: -20,
-  width: 12,
+  // FHYD left/outside keeps a centered 16px root and its leading 8px hit area.
+  left: 0,
+  width: 16,
+  transform: "translateX(-50%)",
+  pointerEvents: "none",
   cursor: "col-resize",
   zIndex: "var(--z-composer)",
   background: "transparent",
