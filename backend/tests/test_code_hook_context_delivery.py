@@ -7,13 +7,15 @@ import pytest
 from backend.agent.code_execution import CodeExecutionRuntime
 from backend.agent.code_execution_store import CodeCellReceipt, CodeExecutionStore
 from backend.agent.context import ContextBuilder
+from backend.agent.model_execution import ModelExecutionSnapshot
 from backend.agent.state import AgentState
 from backend.agent.tool_execution import store_result
 from backend.artifact.store import ArtifactStore
-from backend.config import TokenBudget
+from backend.config import AppConfig, LLMSettings, TokenBudget
 from backend.llm.base import ToolCallEvent
 from backend.permissions.context import PermissionContext, ToolExecutionContext
 from backend.tools.code_execution import _present_result
+from backend.tests.test_code_execution import ScriptModel
 
 
 @pytest.mark.parametrize("output", ["small output", "x" * 1000])
@@ -26,8 +28,14 @@ async def test_nested_hook_context_reaches_model_once_independent_of_selected_ou
         output=[{"kind": "text", "text": output}], hook_context=["NESTED_HOOK_FIXTURE"],
     )
     runtime.state = AgentState(user_message="fixture")
+    model = ScriptModel("")
+    config = AppConfig(llm=LLMSettings(api_key="", model="hook-context-fixture",
+        truncation_policy={"mode": "tokens", "limit": 200000}))
+    issuing = ModelExecutionSnapshot(config=config, llm=model,
+        provider="custom", model="hook-context-fixture")
     context = ToolExecutionContext(
         permission=PermissionContext(), conversation_id="owner", workspace_root=tmp_path,
+        llm=model, model_execution=issuing,
         artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts"),
     )
     runtime.tool_context = context

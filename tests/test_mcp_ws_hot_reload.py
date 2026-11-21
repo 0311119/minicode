@@ -382,6 +382,9 @@ def test_mcp_status_broadcast_invalidates_status_and_capability_caches(monkeypat
             self.events.append(event)
 
     class _LifecycleManager:
+        def get_all_status(self) -> list[dict[str, object]]:
+            return [{"name": "demo", "status": "connected", "tools_count": 1}]
+
         def get_server_lifecycle(self, name: str) -> dict[str, object]:
             return {"server_name": name, "status": "connected", "phase": "connected"}
 

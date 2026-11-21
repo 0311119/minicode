@@ -79,7 +79,8 @@ def test_host_native_json_retains_cold_checkpoint_journal_and_all_three_provider
     builder.append_tool_result("native-call", "list_mcp_resources", ToolResult("display", native_tool_output=body))
     message = builder._history[-1]
     assert message.content == body and message.mcp_output is None and message.code_mode_output is None
-    assert estimate_llm_message_tokens(message) == (len(body.encode("utf-8")) + 3) // 4
+    assert message.tool_call_id == "native-call"
+    assert estimate_llm_message_tokens(message) == (len(body.encode("utf-8")) + len(message.tool_call_id.encode("utf-8")) + 3) // 4
     _assert_provider_outputs(message, body)
     snapshot = builder.export_snapshot()
     restored = ContextBuilder(workspace_root=tmp_path)

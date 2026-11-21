@@ -1,18 +1,15 @@
 from pathlib import Path
 
 import pytest
-from fastapi import HTTPException, Response
+from fastapi import Response
 
 from backend.api import routes_llm
 from backend.api.models import PersonalizationUpdateRequest
 
 
 def test_personalization_settings_round_trip_and_clear(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # MiniCode owns its own instruction file: the route now stores user
-    # instructions in ``<minicode config home>/INSTRUCTIONS.md`` behind
-    # ``USER_INSTRUCTIONS_FILE``/``INSTRUCTIONS_MAX_BYTES``. The old
-    # ``.codex/AGENTS.md`` + ``USER_AGENTS_FILE``/``AGENTS_MD_MAX_BYTES``
-    # names were a foreign-harness leftover and no longer exist.
+    # Local user instructions use MiniCode's own file and have no save limit.
+    # The project's instruction-read budget does not constrain this route.
     instructions_file = tmp_path / ".minicode" / "INSTRUCTIONS.md"
     clear_cache = []
     monkeypatch.setattr(routes_llm, "USER_INSTRUCTIONS_FILE", instructions_file)
@@ -23,7 +20,6 @@ def test_personalization_settings_round_trip_and_clear(tmp_path: Path, monkeypat
         "instructions": "",
         "path": str(instructions_file),
         "exists": False,
-        "max_bytes": routes_llm.INSTRUCTIONS_MAX_BYTES,
     }
 
     saved = routes_llm.update_personalization_settings_api(
@@ -44,18 +40,26 @@ def test_personalization_settings_round_trip_and_clear(tmp_path: Path, monkeypat
     assert clear_cache == [True, True]
 
 
-def test_personalization_settings_reject_oversized_instructions(
+@pytest.mark.parametrize("instructions", ["x" * 65537, "九" * 25000],
+                         ids=["ascii-above-cloud-limit", "utf8-above-cloud-limit"])
+def test_personalization_settings_accepts_instructions_above_project_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    instructions: str,
 ) -> None:
-    monkeypatch.setattr(routes_llm, "USER_INSTRUCTIONS_FILE", tmp_path / "INSTRUCTIONS.md")
-    monkeypatch.setattr(routes_llm, "INSTRUCTIONS_MAX_BYTES", 8)
-
-    with pytest.raises(HTTPException) as exc_info:
-        routes_llm.update_personalization_settings_api(
-            PersonalizationUpdateRequest(instructions="九个字节以上"),
-            Response(),
-        )
-
-    assert exc_info.value.status_code == 422
-    assert not routes_llm.USER_INSTRUCTIONS_FILE.exists()
+    instructions_file = tmp_path / "INSTRUCTIONS.md"
+    clears = []
+    monkeypatch.setattr(routes_llm, "USER_INSTRUCTIONS_FILE", instructions_file)
+    monkeypatch.setattr(routes_llm, "clear_guideline_cache", lambda: clears.append(True))
+    response = Response()
+    saved = routes_llm.update_personalization_settings_api(
+        PersonalizationUpdateRequest(instructions=instructions), response,
+    )
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    assert instructions_file.read_bytes() == instructions.encode("utf-8")
+    assert saved == {"instructions": instructions, "path": str(instructions_file), "exists": True}
+    get_response = Response()
+    assert routes_llm.get_personalization_settings_api(get_response) == saved
+    assert get_response.headers["Cache-Control"] == "no-store"
+    assert clears == [True]

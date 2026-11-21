@@ -143,8 +143,10 @@ class OrdinaryRead(BaseTool):
 
 
 @asynccontextmanager
-async def sdk_fixture(tmp_path, server, *, ordinary_error=False, captured=True, session_id="notes-source-sdk"):
+async def sdk_fixture(tmp_path, server, *, ordinary_error=False, captured=True, session_id="notes-source-sdk", truncation_policy=None):
     model_runtime, model, storage = notes_runtime(tmp_path, server.url)
+    if truncation_policy is not None:
+        model = replace(model, truncation_policy=truncation_policy)
     await model_runtime.refresh_provider_auth(model.provider, publish_snapshot=False)
     spec = model_runtime.resolve_adapter_spec(model.provider, model.id)
     settings = LLMSettings(api_key=spec.api_key, provider=model.provider, model=model.id,
@@ -336,7 +338,7 @@ def test_notes_are_model_only_and_absent_from_actual_code_vm_inventory(tmp_path)
     item = {"type": "custom_tool_call", "id": "cell-item", "call_id": "cell-call", "name": "tool_exec", "input": script, "status": "completed"}
     with service_chain([[response([item], "code")], [final()]], note_result={"encrypted_output": PRIVATE_CIPHER}) as server:
         async def scenario():
-            async with sdk_fixture(tmp_path, server) as fixture:
+            async with sdk_fixture(tmp_path, server, truncation_policy={"mode": "tokens", "limit": 4096}) as fixture:
                 state, events = await submit(fixture)
                 assert_public(events, fixture.registry, allow_ordinary=False)
                 assert PRIVATE_NAMES <= set(fixture.registry.list_tools())

@@ -71,7 +71,10 @@ def environment_directory(root: Path) -> Path:
 
 
 def source_checkout_root(root: Path) -> Path:
-    return next((path for path in (root, *root.parents) if (path / ".git").exists()), root)
+    for path in (root, *root.parents):
+        if (path / ".git").exists():
+            return path if _is_valid_git_root(path) else root
+    return root
 
 
 def _is_valid_git_root(cursor: Path) -> bool:

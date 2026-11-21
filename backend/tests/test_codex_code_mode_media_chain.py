@@ -141,7 +141,8 @@ def test_selected_raw_body_is_private_and_cold_replay_keeps_only_admitted_native
         assert len(record.result_payload["code_mode_raw_output"][0]["text"]) == 20008
         assert record.result_payload["code_mode_output"] == wire
         assert all("code_mode_raw_output" not in event.data and "code_mode_output" not in event.data for event in events)
-        assert estimate_llm_message_tokens(message) == (mcp_output_visible_bytes(wire) + 3) // 4
+        assert message.tool_call_id == "script-parent"
+        assert estimate_llm_message_tokens(message) == (mcp_output_visible_bytes(wire) + len(message.tool_call_id.encode("utf-8")) + 3) // 4
         replayed = journal.reconstruct_history()
         receipt = next(item for item in replayed if item.get("name") == "tool_exec" and item["role"] == "tool")
         assert receipt["code_mode_output"] == wire

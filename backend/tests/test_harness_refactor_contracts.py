@@ -30,7 +30,7 @@ from backend.llm.base import ToolCallEvent
 from backend.permissions.checker import PermissionChecker
 from backend.permissions.context import PermissionContext, ToolExecutionContext
 from backend.tools.edit_file import EditFileTool
-from backend.tools.file_tools_common import content_hash
+from backend.tools.file_tools_common import content_hash, record_file_hash
 from backend.tools.registry import ToolRegistry
 from backend.tools.write_file import WriteFileTool
 
@@ -47,9 +47,7 @@ def test_runtime_guard_is_injected_only_into_detached_execution_args(tmp_path):
     target = tmp_path / "target.py"
     target.write_text("before\n", encoding="utf-8")
     ctx = _ctx(tmp_path)
-    ctx.metadata["_read_file_hashes"][
-        str(target.resolve()).lower()
-    ] = content_hash("before\n")
+    record_file_hash(ctx, target, content_hash("before\n"))
     tc = ToolCallEvent(
         id="write-1",
         name="write_file",
