@@ -5,12 +5,14 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import HTTPException
 
 from backend.agent.context import CompactionNoopError, ContextBuilder
+from backend.agent.context_window import ContextWindowConfig
+from backend.agent.provider_attempt import ProviderAttempt
 from backend.agent.provider_protocol import provider_raw_for_projection
 from backend.agent.provider_stream_error_event import provider_error_details
 from backend.agent.provider_stream_settlement import settle_provider_stream
@@ -75,25 +77,25 @@ def test_transient_429_retains_retry_semantics():
     assert classification.retryable and not classification.fatal
 
 
-def test_compaction_noop_does_not_poison_across_turn_failure_counter():
-    class Context:
-        consecutive_autocompact_failures = 0
-        hook_manager = None
-        calls = 0
-        def get_budget_snapshot(self, *args, **kwargs): return {"used": 950, "total": 1000, "breakdown": {}}
-        def context_ledger(self): return {"estimated_tokens": 900, "entries": []}
-        async def compact(self, **kwargs):
-            self.calls += 1
-            raise CompactionNoopError()
-        def record_autocompact_failure(self): self.consecutive_autocompact_failures += 1
-    ctx = Context()
+def test_compaction_noop_does_not_poison_across_turn_failure_counter(monkeypatch):
+    ctx = ContextBuilder(token_budget=TokenBudget(total=1000))
+    ctx.configure_context_window(ContextWindowConfig(
+        model_context_window=1000, model_auto_compact_token_limit=900,
+    ))
+    # The model window still applies when the optional token-budget tool
+    # surface is disabled. Exercise that real normal-compaction owner.
+    ctx.configure_context_window(None)
+    ctx.record_actual_usage(UsageInfo(input_tokens=950))
+    compact = AsyncMock(side_effect=CompactionNoopError())
+    monkeypatch.setattr(ctx, "compact", compact)
     async def run():
         for _ in range(4):
             state = AgentState(user_message="continue")
+            assert ctx.context_window_status(state)["token_limit_reached"]
             events = [event async for event in manage_context_budget(ctx, state, TokenBudget(total=1000), [])]
             assert not events and state.stopped_reason is None
     asyncio.run(run())
-    assert ctx.calls == 4 and ctx.consecutive_autocompact_failures == 0
+    assert compact.await_count == 4 and ctx.consecutive_autocompact_failures == 0
 
 
 @pytest.mark.parametrize("change", ["renamed", "disabled", "deleted"])
@@ -138,14 +140,19 @@ def test_memory_citation_survives_hidden_text_settlement_and_cold_transcript(tmp
     assert "citation_entries" not in visible
     raw = {"finish_reason": "stop"}
     used = []
+    context = ContextBuilder(memory_manager=SimpleNamespace(
+        record_citation_usage=lambda ids: used.extend(ids) or 1,
+    ))
+    attempt = ProviderAttempt(iteration_id="citation-turn", retry_index=0,
+        span_id="citation-provider", started_at=0)
     async def close(*args, **kwargs): pass
     async def run():
         return [item async for item in settle_provider_stream(
             retry_budget_boundary=None, budget_runtime=SimpleNamespace(), turn_kernel=SimpleNamespace(close_provider_attempt=close),
-            provider_attempt=object(), finish_reason="stop", provider_stream_steered=False, rebuild_context_and_retry=False,
+            provider_attempt=attempt, finish_reason="stop", provider_stream_steered=False, rebuild_context_and_retry=False,
             state=AgentState(user_message="continue"), pending_tool_calls=[], provider_raw_done=raw, provider_done=True,
             visible_text_sanitizer=sanitizer, stream_state=SimpleNamespace(finish_reason="stop"), stream_text=SimpleNamespace(sanitize=lambda scrub: None),
-            context_builder=SimpleNamespace(record_memory_citation_usage=lambda ids: used.extend(ids)), usage=UsageInfo(), turn_usage=UsageInfo(),
+            context_builder=context, usage=UsageInfo(), turn_usage=UsageInfo(),
         )]
     asyncio.run(run())
     projected = provider_raw_for_projection(raw)

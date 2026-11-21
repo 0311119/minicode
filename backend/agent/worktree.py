@@ -185,10 +185,11 @@ def has_worktree_changes(worktree: AgentWorktree) -> bool:
         return True
 
 
-def remove_agent_worktree(worktree: AgentWorktree, *, environment_runner=None) -> bool:
+def remove_agent_worktree(worktree: AgentWorktree, *, environment_runner=None, environment_git_runner=None) -> bool:
     """Remove a clean agent worktree and delete its temporary branch."""
     from backend.workspace.local_environment_lifecycle import run_worktree_environment
-    run_worktree_environment(worktree.git_root, worktree.worktree_path, "cleanup", runner=environment_runner)
+    run_worktree_environment(worktree.git_root, worktree.worktree_path, "cleanup",
+        runner=environment_runner, git_runner=environment_git_runner)
     result = _git(
         worktree.git_root, "worktree", "remove", "--force", str(worktree.worktree_path)
     )
@@ -205,7 +206,7 @@ def remove_agent_worktree(worktree: AgentWorktree, *, environment_runner=None) -
     return True
 
 
-def cleanup_agent_worktree(worktree: AgentWorktree, *, environment_runner=None) -> tuple[bool, str]:
+def cleanup_agent_worktree(worktree: AgentWorktree, *, environment_runner=None, environment_git_runner=None) -> tuple[bool, str]:
     """Remove the worktree when unchanged; keep it (with its path) otherwise.
 
     Returns ``(kept, worktree_path_if_kept)``.
@@ -214,7 +215,8 @@ def cleanup_agent_worktree(worktree: AgentWorktree, *, environment_runner=None) 
     if has_worktree_changes(worktree):
         logger.info("Agent worktree has changes, keeping: %s", worktree.worktree_path)
         return True, str(worktree.worktree_path)
-    if not remove_agent_worktree(worktree, environment_runner=environment_runner):
+    if not remove_agent_worktree(worktree, environment_runner=environment_runner,
+        environment_git_runner=environment_git_runner):
         return True, str(worktree.worktree_path)
     return False, ""
 

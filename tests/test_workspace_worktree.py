@@ -1,11 +1,13 @@
 from pathlib import Path
 import asyncio
-from types import SimpleNamespace
+import subprocess
 from unittest.mock import ANY, patch
 import pytest
 
 from backend.agent.run_context import RunContext
 from backend.hooks.manager import HookEvent, HookResult
+from backend.permissions.context import PermissionContext, ToolExecutionContext
+from backend.services.local_environment_settings import select_environment
 from backend.tools import worktree_tools
 from backend.tools.worktree_tools import CreateWorktreeTool, RemoveWorktreeTool
 from backend.workspace.worktree import WorktreeInfo, WorktreeManager, summarize_worktree_status
@@ -118,6 +120,7 @@ def test_summarize_worktree_status_marks_primary_checkout_as_non_worktree(tmp_pa
 def test_worktree_manager_create_and_remove_use_isolated_branch_commands(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
+    select_environment(repo, "")
     target = tmp_path / "repo" / ".minicode" / "worktrees" / "conv_123"
     with patch.object(WorktreeManager, "_is_git_repo", return_value=True):
         manager = WorktreeManager(repo)
@@ -134,6 +137,7 @@ def test_worktree_manager_create_and_remove_use_isolated_branch_commands(tmp_pat
             encoding="utf-8",
             check=True,
             timeout=ANY,
+            stdin=subprocess.DEVNULL,
         )
 
     with patch("backend.workspace.worktree.subprocess.run") as run, patch.object(
@@ -150,6 +154,7 @@ def test_worktree_manager_create_and_remove_use_isolated_branch_commands(tmp_pat
             encoding="utf-8",
             check=True,
             timeout=ANY,
+            stdin=subprocess.DEVNULL,
         )
 
 
@@ -170,7 +175,8 @@ def test_hook_owned_worktree_works_without_git_and_routes_remove_back_to_hook(mo
             return HookResult()
 
     worktree_tools._HOOK_CREATED_WORKTREES.clear()
-    context = SimpleNamespace(
+    context = ToolExecutionContext(
+        permission=PermissionContext(workspace_root=tmp_path),
         workspace_root=tmp_path,
         run_context=RunContext(hook_manager=_HookManager()),
     )

@@ -1966,7 +1966,7 @@ def test_run_agent_loop_skips_simple_chat_fallback_for_realtime_search_queries()
 
     error_events = [event for event in events if event.type == "error"]
     assert error_events
-    assert error_events[0].data["message"] == "模型服务网络请求失败，请稍后重试。"
+    assert error_events[0].data["message"] == "Connection error."
     assert error_events[0].data["provider_error_type"] == "network"
     assert llm.simple_chat_calls == 0
 

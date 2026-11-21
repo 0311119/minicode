@@ -233,23 +233,24 @@ class WorktreeManager:
                 timeout=WORKTREE_GIT_TIMEOUT_SECONDS,
             )
 
-            logger.info(f"Created worktree at {path}")
-            logger.debug(result.stdout)
-            from backend.services.worktree_settings_service import register_managed_worktree
-            owner_root = self.list_worktrees()[0].path if (self.repo_root / ".git").is_file() else self.repo_root
-            register_managed_worktree(path, owner_root, branch=branch or "")
-            if run_environment:
-                self.run_environment(path, "setup", source_root=self.repo_root)
-            return True
-
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             logger.error(f"Failed to create worktree: {e.stderr}")
             return False
 
+        logger.info(f"Created worktree at {path}")
+        logger.debug(result.stdout)
+        from backend.services.worktree_settings_service import register_managed_worktree
+        owner_root = self.list_worktrees()[0].path if (self.repo_root / ".git").is_file() else self.repo_root
+        register_managed_worktree(path, owner_root, branch=branch or "")
+        if run_environment:
+            self.run_environment(path, "setup", source_root=self.repo_root)
+        return True
+
     def run_environment(self, path: Path, phase: str, *, source_root: Path | None = None) -> str:
         from backend.workspace.local_environment_lifecycle import run_worktree_environment
 
-        return run_worktree_environment(source_root or self.list_worktrees()[0].path, path, phase, runner=self._environment_runner)
+        return run_worktree_environment(source_root or self.list_worktrees()[0].path, path, phase,
+            runner=self._environment_runner, git_runner=self._git_runner)
 
     def remove_worktree(self, path: Path, force: bool = False, *, run_environment: bool = True) -> bool:
         """

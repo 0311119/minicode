@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import json
 import os
@@ -111,14 +112,14 @@ def captured_shell_delta(directory: Path) -> dict:
         "exclude": [name for name, value in before.items() if allowed(name, value) and key(name) not in current]}
 
 
-def run_worktree_environment(root: Path, worktree: Path, phase: str, *, runner=None) -> str:
+def run_worktree_environment(root: Path, worktree: Path, phase: str, *, runner=None, git_runner=None) -> str:
     from backend.workspace.trust import is_workspace_trusted
 
     root, worktree = root.resolve(), worktree.resolve()
     if phase == "setup":
-        bind_worktree_environment(root, worktree)
+        bind_worktree_environment(root, worktree, git_runner=git_runner)
         store_worktree_shell_environment(worktree, {"set": {}, "exclude": []})
-    selected = effective_environment(root, worktree)
+    selected = effective_environment(root, worktree, git_runner=git_runner)
     if selected["environment"] is None:
         return ""
     if not is_workspace_trusted(root):
@@ -129,8 +130,9 @@ def run_worktree_environment(root: Path, worktree: Path, phase: str, *, runner=N
     if not script.strip():
         return ""
     project_root = Path(selected["config_path"]).parents[2]
-    cwd = project_root if project_root.is_relative_to(worktree) else worktree / project_root.relative_to(source_checkout_root(root))
-    variables = {"CODEX_SOURCE_TREE_PATH": str(root), "CODEX_WORKTREE_PATH": str(worktree / root.relative_to(source_checkout_root(root)))} if phase == "setup" else {}
+    checkout = source_checkout_root(root, git_runner=git_runner)
+    cwd = project_root if project_root.is_relative_to(worktree) else worktree / project_root.relative_to(checkout)
+    variables = {"CODEX_SOURCE_TREE_PATH": str(root), "CODEX_WORKTREE_PATH": str(worktree / root.relative_to(checkout))} if phase == "setup" else {}
     directory = Path(tempfile.mkdtemp(prefix="minicode-local-environment-"))
     wrapped = capture_wrapper(script, directory)
     try:
@@ -157,8 +159,29 @@ def context_environment_runner(context, loop, *, application_config=None):
     return run
 
 
+def context_environment_git_runner(context, loop, *, root: Path):
+    """Keep lifecycle metadata on its captured read-only Git execution."""
+    from backend.sandbox.policy import sandbox_policy_for_permission_context
+    from backend.tools.git_support import _run_git
+
+    root = Path(root)
+    policy = context.sandbox_policy or sandbox_policy_for_permission_context(root, context.permission)
+
+    def run(argv, *, cwd, timeout, **_options):
+        operation = asyncio.run_coroutine_threadsafe(_run_git(
+            argv, root=root, cwd=cwd, context=context, sandbox_policy=policy, timeout=timeout,
+        ), loop)
+        try:
+            return operation.result()
+        except concurrent.futures.CancelledError:
+            raise asyncio.CancelledError
+    return run
+
+
 async def run_context_worktree_environment(root: Path, worktree: Path, phase: str, context, *, application_config=None) -> str:
     from backend.async_cleanup import to_thread_cancel_safe
 
+    loop = asyncio.get_running_loop()
     return await to_thread_cancel_safe(run_worktree_environment, root, worktree, phase,
-        runner=context_environment_runner(context, asyncio.get_running_loop(), application_config=application_config))
+        runner=context_environment_runner(context, loop, application_config=application_config),
+        git_runner=context_environment_git_runner(context, loop, root=root))

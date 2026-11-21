@@ -102,7 +102,9 @@ def _register_worktree(runtime, child, root: Path):
     return worktree.worktree_path
 
 
-def test_recovery_retains_cleanup_intents_beyond_default_history_limit(runtime_factory, tmp_path):
+def test_recovery_retains_cleanup_intents_beyond_default_history_limit(runtime_factory, tmp_path, monkeypatch):
+    from itertools import count
+
     original = runtime_factory("original")
     parent, child = _start_records(original)
     assert original.register_subagent_cleanup_resource(
@@ -112,6 +114,10 @@ def test_recovery_retains_cleanup_intents_beyond_default_history_limit(runtime_f
         metadata={"git_root": str(tmp_path)},
     )
     parent, child = _mark_pending(original, parent, child)
+    # History hydration orders the database's update revisions, not each
+    # payload's completion timestamp. Give these writes distinct revisions.
+    ticks = count(epoch_ms())
+    monkeypatch.setattr("backend.agent.swarm_store.epoch_ms", lambda: next(ticks))
     for index in range(1001):
         original._swarm_store.upsert_agent_run({
             **parent.to_dict(),

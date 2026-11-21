@@ -2516,11 +2516,14 @@ class TaskTool(BaseTool):
                 retirement.worktree_cleanup_error = exc
                 raise
 
-            from backend.workspace.local_environment_lifecycle import context_environment_runner
-            environment_runner = context_environment_runner(context, asyncio.get_running_loop())
+            from backend.workspace.local_environment_lifecycle import context_environment_runner, context_environment_git_runner
+            loop = asyncio.get_running_loop()
+            environment_runner = context_environment_runner(context, loop)
+            environment_git_runner = context_environment_git_runner(context, loop, root=info.git_root)
             def cleanup() -> tuple[bool, str, bool]:
                 had_changes = has_worktree_changes(info)
-                kept, kept_path = cleanup_agent_worktree(info, environment_runner=environment_runner)
+                kept, kept_path = cleanup_agent_worktree(info, environment_runner=environment_runner,
+                    environment_git_runner=environment_git_runner)
                 return kept, kept_path, had_changes
 
             try:

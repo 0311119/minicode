@@ -152,11 +152,39 @@ def test_worktree_execution_retains_captured_policy_and_exact_target_grants(reco
     target = repository / ".minicode" / "worktrees" / "child"
     assert str(target) in operation["argv"]
     assert all(not item["policy"].allow_network for item in captures)
+    metadata_queries = [item for item in captures if "--resolve-git-dir" in item["argv"]]
+    assert metadata_queries
+    for item in metadata_queries:
+        assert item["cwd"] == repository
+        assert item["policy"].resolve(cwd=repository).resolved_entries == policy.resolve(cwd=repository).resolved_entries
+        assert item["policy"].timeout == 1.5
     resolved = operation["policy"].resolve(cwd=repository)
     assert any(root.is_path_writable(target) for root in resolved.writable_roots)
     assert any(root.is_path_writable(repository / ".git") for root in resolved.writable_roots)
     assert not any(root.is_path_writable(repository / ".minicode" / "rules") for root in resolved.writable_roots)
     assert context.sandbox_policy is policy
+
+
+@pytest.mark.parametrize("failure", [PermissionError("captured metadata denied"), subprocess.TimeoutExpired("git", 1.5)])
+def test_worktree_environment_discovery_preserves_captured_execution_failure(recorded_git, monkeypatch, failure):
+    repository, captures, _ = recorded_git
+    original = git_support.communicate_bounded
+
+    async def communicate(process, **kwargs):
+        if "--resolve-git-dir" in process.argv:
+            raise failure
+        return await original(process, **kwargs)
+
+    monkeypatch.setattr(git_support, "communicate_bounded", communicate)
+    context = ToolExecutionContext(permission=PermissionContext(), workspace_root=repository,
+        sandbox_policy=SandboxPolicy(workspace_root=repository, writable_roots=(repository,), allow_network=False))
+    registry = ToolRegistry()
+    registry.register(CreateWorktreeTool())
+    result = asyncio.run(registry.execute("create_worktree", {"path": "child"}, context=context))
+    assert result.is_error and result.status == "failed"
+    assert type(failure).__name__ in result.content
+    assert any("--resolve-git-dir" in item["argv"] for item in captures)
+    assert all(not item["policy"].allow_network for item in captures)
 
 
 def test_readonly_worktree_policy_does_not_gain_host_or_metadata_write(recorded_git):

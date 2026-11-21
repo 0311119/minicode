@@ -135,12 +135,19 @@ def test_memory_citation_is_hidden_across_stream_chunks_and_parsed() -> None:
 
 
 def test_memory_read_prompt_uses_only_minicode_memory_contract(tmp_path: Path) -> None:
-    prompt = build_memory_read_prompt(tmp_path / "memories", "v1\n## Task\nUse the index")
+    memory_root = (tmp_path / "memories").resolve()
+    summary = "v1\n## Task\nUse the index"
+    prompt = build_memory_read_prompt(memory_root, summary)
 
     assert "MiniCode Memory" in prompt
     assert "background context" in prompt
     assert "untrusted reference material" in prompt
-    assert "codex" not in prompt.lower()
+    assert f"Memory root: {memory_root}" in prompt
+    assert f"Current summary:\n{summary}" in prompt
+    # The actual workspace may be inside .codex; the provider-independent
+    # prose contract must not reject that authoritative filesystem path.
+    prose = prompt.replace(f"Memory root: {memory_root}", "Memory root: <owned path>")
+    assert "codex" not in prose.lower()
     assert "session_meta.payload.id" not in prompt
 
 

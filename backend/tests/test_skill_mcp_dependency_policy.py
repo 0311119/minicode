@@ -44,6 +44,10 @@ class _McpManager:
         self.connected = False
         self.admitted = []
         self.registry_version = 0
+        self.catalog_captures = 0
+
+    async def capture_tool_catalogs(self):
+        self.catalog_captures += 1
 
     def get_server_instructions(self):
         return {}
@@ -292,6 +296,7 @@ def test_agent_loop_preserves_originator_and_desktop_dependency_install_entry(tm
     events = asyncio.run(run())
     assert bool(installed) is expect_install
     assert manager.admitted == (["docs"] if expect_install else [])
+    assert manager.catalog_captures == 1
     assert not any(event.type == "request_user_input" for event in events)
     assert any("Use the docs server." in str(message.content) for message in messages_seen)
     assert any("MCP dependency unavailable" in str(message.content) for message in messages_seen) is not expect_install

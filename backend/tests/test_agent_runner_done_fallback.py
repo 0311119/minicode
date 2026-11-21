@@ -493,8 +493,8 @@ def test_reply_attachments_are_deduplicated_from_persisted_tool_outputs() -> Non
     ])
 
     assert attachments == [
-        {"path": r"C:\Desktop\report.pdf", "size": 4096, "is_image": False},
-        {"path": r"C:\Desktop\chart.png", "size": 512, "is_image": True},
+        {"path": r"C:\Desktop\report.pdf", "size": 4096, "is_image": False, "purpose": "tool_result"},
+        {"path": r"C:\Desktop\chart.png", "size": 512, "is_image": True, "purpose": "tool_result"},
     ]
 
 
@@ -1047,6 +1047,7 @@ def test_ui_agent_snapshot_reconciles_stale_running_child_from_durable_runtime()
         # This old result has no retained execution-start timestamp. Its
         # duration and completion cannot invent one during restoration.
         "startedAt": 0,
+        "recencyAt": 0,
     }]
     refreshed, changed_again = _reconcile_ui_agent_state_with_runtime(
         state, runtime=_Runtime(), conversation_id="conv-weather",
@@ -2241,6 +2242,7 @@ def test_runner_persists_presented_file_and_suppresses_deleted_helper(tmp_path, 
                     "size": 4096,
                     "mime_type": "application/pdf",
                     "is_image": False,
+                    "purpose": "output",
                 }],
                 superseded_tool_call_ids=["write-helper"],
                 removed_file_paths=["create_report.py"],
@@ -2283,6 +2285,7 @@ def test_runner_persists_presented_file_and_suppresses_deleted_helper(tmp_path, 
         "path": output_path,
         "size": 4096,
         "is_image": False,
+        "purpose": "output",
     }]
     helper, deliverable = assistant["tool_calls"]
     assert helper["temporaryRemoved"] is True
