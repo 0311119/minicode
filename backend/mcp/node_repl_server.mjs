@@ -175,8 +175,12 @@ debuggerSession.on('NodeWorker.receivedMessageFromWorker', ({params}) => {
     const command = commands.get(message.id);
     if (command) {
       commands.delete(message.id);
-      if (message.error) command.reject(new Error(message.error.message));
-      else command.resolve(message.result);
+      // Inspector can deliver this reply from a native interrupt callback.
+      // Settle on the supervisor loop so await continuations get a checkpoint.
+      setImmediate(() => {
+        if (message.error) command.reject(new Error(message.error.message));
+        else command.resolve(message.result);
+      });
     }
     return;
   }

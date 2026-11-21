@@ -6,7 +6,7 @@ import { promptDraftKey } from "../stores/prompt-drafts";
 import { deriveSendState } from "../lib/send-state";
 import { sendChatMessage } from "../chat/sendChatMessage";
 import { captureSteerTurnId } from "../lib/steer-command";
-import type { AppStore, ComposerQuote, FollowUpBehavior, MessageAttachmentRef } from "../stores/types";
+import type { AppStore, ChatMessage, ComposerQuote, FollowUpBehavior, MessageAttachmentRef } from "../stores/types";
 import { ContextChipRegion } from "./ActionChipRegion";
 import { AttachmentStrip } from "./AttachmentStrip";
 import { ComposerTextarea } from "./ComposerTextarea";
@@ -430,6 +430,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
       userMessageId?: string;
       awaitAdmission?: boolean;
       onPreparing?: () => void;
+      onPrepared?: (backendContent: string) => void;
       onAdmission?: (event: CommandResultEvent) => void;
       onModelAccepted?: () => void;
       onSubmitted?: () => void;
@@ -470,10 +471,12 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     const mergedAttachmentRefs = [...(options?.attachmentRefs ?? []), ...outgoing.attachmentRefs];
     const effectiveContent = [outgoing.prefix, content].filter(Boolean).join("\n\n").trim();
     if (!effectiveContent && mergedAttachments.length === 0 && outgoing.comments.length === 0) return false;
+    const backendContent = formatDiffCommentsPrompt([outgoing.prefix, options?.backendContent ?? content].filter(Boolean).join("\n\n").trim(), outgoing.comments);
+    options?.onPrepared?.(backendContent);
     return sendChatMessage({
       queuedEdit: outgoing.stateAtSend.queuedEdit,
       displayContent: options?.displayContent ?? content,
-      backendContent: formatDiffCommentsPrompt([outgoing.prefix, options?.backendContent ?? content].filter(Boolean).join("\n\n").trim(), outgoing.comments),
+      backendContent,
       attachments: mergedAttachments,
       attachmentRefs: mergedAttachmentRefs,
       conversationId: outgoing.conversationId,
@@ -833,7 +836,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     const submittedContextRefs = [...selectedContextReferences(capturedComposer),
       ...submittedComments.map(comment => ({ kind: "diff_comment" as const, name: comment.position.path,
         path: comment.position.path, comment }))];
-    const submittedUserMessage = {
+    const submittedUserMessage: ChatMessage = {
       id: submittedUserMessageId, role: "user" as const, content: displayContent, timestamp: Date.now(), artifacts: [],
       attachmentRefs, quotedMessage, contextRefs: submittedContextRefs, deliveryStatus: "sending" as const,
     };
@@ -908,6 +911,13 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
       awaitAdmission: true,
       userMessageId: submittedUserMessageId,
       onPreparing: capturedComposer.queuedEdit ? undefined : consumeDraft,
+      onPrepared: capturedComposer.queuedEdit ? undefined : backendContent => {
+        submittedUserMessage.backendContent = backendContent;
+        useAppStore.setState(state => ({ retainedComposerInputs: { ...state.retainedComposerInputs,
+          [submittedUserMessageId]: { ...state.retainedComposerInputs[submittedUserMessageId],
+            message: { ...state.retainedComposerInputs[submittedUserMessageId].message, backendContent } },
+        } }));
+      },
       onAdmission: event => {
         accepted.result = event;
         if (typeof event.data?.conversation_id === "string") admittedConversationId = event.data.conversation_id;
