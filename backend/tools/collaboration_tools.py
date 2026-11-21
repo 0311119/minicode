@@ -106,6 +106,10 @@ class CollaborationTool(BaseTool):
     def get_spec(self):
         return ToolSpec(name=self.name, capability="agent.coordinate", toolset="agent", exposure="core")
 
+    def _error_result(self, message):
+        result = super()._error_result(message)
+        return replace(result, native_tool_output=result.content)
+
 
 class SpawnAgentTool(CollaborationTool):
     name = "spawn_agent"
@@ -156,7 +160,7 @@ class SpawnAgentTool(CollaborationTool):
             "task_name": task_name, "fork_turns": fork, "run_in_background": True,
             **{name: args[name] for name in ("agent_type", "model", "reasoning_effort") if name in args}}, child_context)
         if result.is_error:
-            return result
+            return replace(result, native_tool_output=result.content)
         agent_id = result.runtime_metadata["subagent_id"]
         control = AgentControlPlane(context, source_v2=True)
         output = {"task_name": control.public_tree_path(agent_id)}
@@ -164,7 +168,8 @@ class SpawnAgentTool(CollaborationTool):
         options = policy.coordination_options if policy is not None else None
         if options is not None and not options["hide_spawn_agent_metadata"]:
             output["nickname"] = control.runtime.get_subagent(agent_id).nickname
-        return replace(result, content=json.dumps(output))
+        body = json.dumps(output)
+        return replace(result, content=body, native_tool_output=body)
 
 
 class ListAgentsTool(CollaborationTool):
@@ -196,7 +201,8 @@ class ListAgentsTool(CollaborationTool):
             root = control.root_tree_record()
             if root is not None:
                 agents.insert(0, {"agent_name": "/root", "agent_status": source_agent_status(root, control)})
-        return ToolResult(content=json.dumps({"agents": agents}), result_kind="subagent")
+        body = json.dumps({"agents": agents})
+        return ToolResult(content=body, native_tool_output=body, result_kind="subagent")
 
 
 class WaitAgentTool(CollaborationTool):
@@ -226,7 +232,8 @@ class WaitAgentTool(CollaborationTool):
         message = "Wait timed out." if outcome is None else "Wait interrupted by new input." if outcome["kind"] == "steer" else "Wait completed."
         if requested < timeout:
             message += f"\n\nRequested timeout of {requested}ms was clamped to the minimum of {timeout}ms."
-        return ToolResult(content=json.dumps({"message": message, "timed_out": outcome is None}), result_kind="subagent")
+        body = json.dumps({"message": message, "timed_out": outcome is None})
+        return ToolResult(content=body, native_tool_output=body, result_kind="subagent")
 
 
 class InterruptAgentTool(CollaborationTool):
@@ -251,5 +258,6 @@ class InterruptAgentTool(CollaborationTool):
             return self._error_result("An agent cannot interrupt itself; return the result to its parent")
         previous_status = source_agent_status(target.record, control)
         outcome = control.interrupt(target, reason="interrupted")
-        return ToolResult(content=json.dumps({"previous_status": previous_status}), result_kind="subagent",
+        body = json.dumps({"previous_status": previous_status})
+        return ToolResult(content=body, native_tool_output=body, result_kind="subagent",
             runtime_metadata={"recipient_id": target.subagent_id, "previous_status": outcome.previous_status})

@@ -453,6 +453,10 @@ class SendMessageTool(_AgentCoordinationTool):
         )
 
 class SourceSendMessageTool(SendMessageTool):
+    async def execute(self, args, context=None):
+        result = await super().execute(args, context)
+        return replace(result, native_tool_output=result.content)
+
     def get_schema(self):
         return ToolSchema(name=self.name, description=self.description, parameters={"type": "object", "properties": {
             "target": {"type": "string", "description": "Agent id or canonical task name."},
@@ -480,7 +484,10 @@ class FollowupTaskTool(SendMessageTool):
         })
 
     async def execute(self, args: dict[str, Any], context: ToolExecutionContext | None = None) -> ToolResult:
-        return await super().execute({"recipient": args["target"], "message": args["message"]}, context=context)
+        result = await super().execute({"recipient": args["target"], "message": args["message"]}, context=context)
+        if AgentControlPlane(context).source_v2:
+            return replace(result, native_tool_output=result.content)
+        return result
 
 
 class MessageListTool(_AgentCoordinationTool):
