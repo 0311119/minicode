@@ -212,7 +212,8 @@ def test_model_context_delta_preserves_owner_metadata_and_removes_cleared_model_
         delta, _ = builder.export_snapshot_delta(previous, since_revision=revision)
         after = apply_context_snapshot_delta(previous, delta)
         assert {key: after.get(key) for key in ownership} == ownership
-        assert not {"context_window_state", "inactive_context_windows", "history_notes_hint"}.intersection(after)
+        assert after["context_window_state"] == builder.export_snapshot()["context_window_state"]
+        assert not {"inactive_context_windows", "history_notes_hint"}.intersection(after)
 
 
 @pytest.mark.asyncio

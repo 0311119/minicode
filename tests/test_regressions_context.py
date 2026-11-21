@@ -16,6 +16,7 @@ from backend.agent.context import (
     ContextBuilder,
 )
 from backend.agent.context_ledger import estimate_native_attachments
+from backend.agent.context_window import ContextWindowConfig
 from backend.agent.loop import AgentLoopSessionContext, run_agent_loop
 from backend.agent.message import AgentEvent, UserCommand
 from backend.agent.state import AgentState
@@ -165,52 +166,38 @@ def test_native_attachment_estimates_follow_minicode_fixed_contract() -> None:
     assert sources == ["image/png", "paper.pdf"]
 
 
-def test_context_builder_uses_minicode_reserve_boundary() -> None:
+def test_context_builder_uses_native_model_auto_compact_boundary() -> None:
     builder = ContextBuilder()
+    config = ContextWindowConfig(model_context_window=1_000_000)
+    builder.configure_context_window(config)
     builder.append_user("x" * 800)
     state = AgentState(user_message="short", iterations=1)
     usage = builder.get_budget_snapshot(state)["used"]
-    builder._budget = replace(  # type: ignore[attr-defined]
-        builder._budget,
-        total=usage + 100,
-        system_prompt=0,
-        active_skills=0,
-        memory_index=0,
-        tool_schemas=0,
-        agent_state=0,
-        response_reserve=100,
-    )
+    builder.configure_context_window(replace(config, model_auto_compact_token_limit=usage + 1))
 
-    assert (
-        builder.needs_compaction(state) is False
-    )
+    assert builder.context_window_status(state)["active_context_tokens"] == usage
+    assert builder.needs_compaction(state) is False
 
-    builder._budget = replace(builder._budget, total=usage + 99)  # type: ignore[attr-defined]
-    assert (
-        builder.needs_compaction(state) is True
-    )
+    builder.configure_context_window(replace(config, model_auto_compact_token_limit=usage))
+    assert builder.needs_compaction(state) is True
 
 
 def test_context_builder_compaction_boundary_uses_rendered_request_shape() -> None:
     builder = ContextBuilder()
+    config = ContextWindowConfig(model_context_window=1_000_000)
+    builder.configure_context_window(config)
     builder.append_user("x" * 800)
     state = AgentState(user_message="tools", iterations=5)
     for index in range(11):
         state.record_tool_call(f"tool_{index}", {"index": index}, "ok")
     builder._compaction_count = 3  # type: ignore[attr-defined]
     usage = builder.get_budget_snapshot(state)["used"]
-    builder._budget = replace(  # type: ignore[attr-defined]
-        builder._budget,
-        total=usage + 100,
-        system_prompt=0,
-        active_skills=0,
-        memory_index=0,
-        tool_schemas=0,
-        agent_state=0,
-        response_reserve=100,
-    )
+    builder.configure_context_window(replace(config, model_auto_compact_token_limit=usage + 1))
 
+    assert builder.context_window_status(state)["active_context_tokens"] == usage
     assert builder.needs_compaction(state) is False
+    builder.configure_context_window(replace(config, model_auto_compact_token_limit=usage))
+    assert builder.needs_compaction(state) is True
 
 
 def test_context_builder_compaction_counts_tool_schema_budget() -> None:
@@ -226,10 +213,19 @@ def test_context_builder_compaction_counts_tool_schema_budget() -> None:
         )
     )
     tool_schemas = [{"function": {"name": "very_large_tool", "description": "x" * 900}}]
+    config = ContextWindowConfig(model_context_window=1_000_000)
+    builder.configure_context_window(config)
+    state = AgentState(user_message="schema", iterations=4)
+    without_tools = builder.get_budget_snapshot(state)["used"]
+    with_tools = builder.get_budget_snapshot(state, tool_schemas)
+    assert with_tools["breakdown"]["tools"] > 0
+    assert with_tools["used"] == without_tools + with_tools["breakdown"]["tools"]
+    builder.configure_context_window(replace(config, model_auto_compact_token_limit=with_tools["used"]))
 
+    assert builder.needs_compaction(state) is False
     assert (
         builder.needs_compaction(
-            AgentState(user_message="schema", iterations=4),
+            state,
             tool_schemas=tool_schemas,
         )
         is True
@@ -238,6 +234,8 @@ def test_context_builder_compaction_counts_tool_schema_budget() -> None:
 
 def test_context_builder_uses_actual_provider_usage_as_budget_floor() -> None:
     builder = ContextBuilder(token_budget=TokenBudget(total=100_000, response_reserve=16_384))
+    config = ContextWindowConfig(model_context_window=200_000, model_auto_compact_token_limit=90_100)
+    builder.configure_context_window(config)
     state = AgentState(user_message="continue")
 
     before = builder.get_budget_snapshot(state)["used"]
@@ -247,7 +245,10 @@ def test_context_builder_uses_actual_provider_usage_as_budget_floor() -> None:
     assert before < 90_000
     assert after["used"] == 90_000
     assert after["breakdown"]["observed_actual"] == 90_000
+    assert builder.context_window_status(state)["active_context_tokens"] == 90_100
     assert builder.needs_compaction(state) is True
+    builder.configure_context_window(replace(config, model_auto_compact_token_limit=90_101))
+    assert builder.needs_compaction(state) is False
 
 
 def test_budget_snapshot_counts_the_rendered_provider_request_once() -> None:
@@ -320,7 +321,7 @@ def test_context_builder_compact_preserves_recent_message_objects() -> None:
 def test_context_builder_compact_summarizes_split_turn_prefix() -> None:
     llm = _SummaryLLM(model="model-a", response="summary checkpoint")
     builder = ContextBuilder(
-        agent_settings=AgentSettings(compaction_keep_recent_tokens=7), llm=llm
+        agent_settings=AgentSettings(compaction_keep_recent_tokens=12), llm=llm
     )
     tool_call = LLMMessage(
         role="assistant",

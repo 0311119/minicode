@@ -440,7 +440,7 @@ async def test_runtime_compaction_signal_recovery_reuses_deadline_exactly_once(t
 async def test_oversized_fresh_checkpoint_fails_without_second_restart_or_summary(tmp_path, reviewer):
     ctx, action = guardian_context(tmp_path)
     owner = GuardianEvidenceOwner()
-    owner.capture_parent_compaction(raw_checkpoint(encrypted_content="x" * 800000), origin="real-origin", model_hash="real-producer")
+    owner.capture_parent_compaction(raw_checkpoint(encrypted_content="x" * 2000000), origin="real-origin", model_hash="real-producer")
     before = owner.checkpoint()
     service = GuardianReviewService(owner.snapshot, runtime_factory=reviewer)
     try:

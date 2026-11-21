@@ -329,9 +329,10 @@ async def test_real_spawn_keeps_actual_agent_id_in_runtime_metadata_and_source_m
             native_namespace="collaboration", native_name="spawn_agent", encrypted_function_args=[]), registry, context)
         assert not result.is_error, result.content
         output = json.loads(result.content)
-        assert output == ({"task_name": "/root/worker"} if hide else {"task_name": "/root/worker", "nickname": None})
         agent_id = result.runtime_metadata["subagent_id"]
-        assert runtime.get_subagent(agent_id) is not None
+        record = runtime.get_subagent(agent_id)
+        assert record is not None and record.nickname
+        assert output == ({"task_name": "/root/worker"} if hide else {"task_name": "/root/worker", "nickname": record.nickname})
         await runtime.wait_for_subagent_execution(agent_id)
         assert runtime.get_subagent(agent_id).status == "completed"
         rendered = "\n".join(str(message.content) for message in requests[0])
