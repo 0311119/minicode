@@ -41,9 +41,10 @@ interface ContextMenuProps {
   side?: "top" | "bottom" | "left" | "right";
   align?: "start" | "end";
   alignOffset?: number;
+  focusFirst?: boolean;
 }
 
-export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className, style, itemFontSize, returnFocusTo, anchor, side = "bottom", align = "end", alignOffset = 0 }: ContextMenuProps) => {
+export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className, style, itemFontSize, returnFocusTo, anchor, side = "bottom", align = "end", alignOffset = 0, focusFirst = false }: ContextMenuProps) => {
   const visible = usePanelVisible();
   const surfaces = useRef(new Set<HTMLElement>());
   const surfaceRef = useRef<HTMLDivElement>(null);
@@ -86,7 +87,7 @@ export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className
   const dismiss = () => { if (!closeMenu()) return false; triggerRef.current?.focus({ preventScroll: true }); return true; };
   const select = (item: ContextMenuItem) => { if (dismiss()) item.onClick?.(); };
   return visible ? createPortal(<MenuSurface items={items} position={position} surfaces={surfaces.current} onDismiss={dismiss} onSelect={select}
-    id={id} ariaLabel={ariaLabel} className={className} style={style} itemFontSize={itemFontSize} trigger={anchor} side={side} align={align} alignOffset={alignOffset} surfaceRef={surfaceRef} />, document.body) : null;
+    id={id} ariaLabel={ariaLabel} className={className} style={style} itemFontSize={itemFontSize} trigger={anchor} side={side} align={align} alignOffset={alignOffset} focusFirst={focusFirst} surfaceRef={surfaceRef} />, document.body) : null;
 };
 
 const surfaceStyle: CSSProperties = {
@@ -269,8 +270,11 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
 
   // Focus the menu so keyboard events work
   useEffect(() => {
-    if (!anchor || focusFirst) (focusFirst ? ref.current!.querySelector<HTMLElement>('button[role^="menuitem"]:not(:disabled)') ?? ref.current : ref.current)?.focus({ preventScroll: true });
-  }, [anchor, focusFirst]);
+    const surface = ref.current!;
+    if (focusFirst && (document.activeElement === surface || !surface.contains(document.activeElement))) {
+      (surface.querySelector<HTMLElement>('button[role^="menuitem"]:not(:disabled)') ?? surface).focus({ preventScroll: true });
+    } else if (!anchor && !focusFirst) surface.focus({ preventScroll: true });
+  }, [anchor, focusFirst, focusFirst ? items : null]);
 
   return <>
     <div

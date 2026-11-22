@@ -6,10 +6,12 @@ import { createServer } from "node:http";
 import { createServer as createPortServer } from "node:net";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { electronFrontendEnv, hostShellCommand, frontendFile, pickComposerFiles, pythonExecutable } from "./electron-fixtures";
 
 type WireMessage = { role: string; content: string | Array<{ text?: string }>; tool_call_id?: string };
 type ProviderRequest = { model: string; messages: WireMessage[]; tools?: Array<{ function: { name: string } }> };
@@ -98,7 +100,7 @@ class ControlledProvider {
       calls = [{ id: `controlled-${route}-${index}`, type: "function", function: { name, arguments: JSON.stringify(args) } }];
     };
     if (this.version === "approval-timeout" && route === "approval-parent") {
-      if (index === 0) call("run_command", { command: 'Set-Content -LiteralPath approval-must-not-run.txt -Value "unexpected"', login: false });
+      if (index === 0) call("run_command", { command: hostShellCommand("Set-Content -LiteralPath approval-must-not-run.txt -Value \"unexpected\"", "printf '%s\\n' unexpected > approval-must-not-run.txt"), login: false });
       else content = "CONTROLLED_APPROVAL_FINAL";
     } else if (this.version === "question-input" && route === "question-parent") {
       if (index === 0) call("request_user_input", { questions: [{ id: "detail", header: "Detail",
@@ -188,6 +190,12 @@ class ControlledProvider {
   async close() { this.releaseChildren(); await new Promise<void>((resolve, reject) => this.server.close((error) => error ? reject(error) : resolve())); }
 }
 
+async function workspaceFixtureRoot(prefix: string) {
+  const tempRoot = await realpath(process.platform === "win32"
+    ? path.join(process.env.SystemRoot!, "Temp") : tmpdir());
+  return mkdtemp(path.join(tempRoot, prefix));
+}
+
 async function availablePort() {
   const server = createPortServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -202,16 +210,20 @@ async function launch(profile: string, providerUrl: string, offscreen = false) {
   await mkdir(sandboxTemp, { recursive: true });
   const entry = offscreen ? path.join(profile, "offscreen-entry.cjs") : path.join(desktopRoot, "main.js");
   if (offscreen) await writeFile(entry, `const { app } = require('electron');\napp.on('browser-window-created', (_, win) => { win.setPosition(-16000, -16000); win.show = win.showInactive.bind(win); });\nrequire(${JSON.stringify(path.join(desktopRoot, "main.js"))});\n`);
-  return electron.launch({ executablePath: electronExecutable, args: [entry], cwd: desktopRoot,
+  const app = await electron.launch({ executablePath: electronExecutable, args: [entry], cwd: desktopRoot,
     env: { ...environment, TEMP: sandboxTemp, TMP: sandboxTemp, TMPDIR: sandboxTemp,
       MINICODE_USER_DATA_DIR: profile, MINICODE_BACKEND_PORT: String(await availablePort()),
-      MINICODE_FRONTEND_URL: "", MINICODE_FRONTEND_DIST_FILE: process.env.MINICODE_CONTROLLED_FRONTEND_FILE || "",
+      ...electronFrontendEnv("", process.env.MINICODE_CONTROLLED_FRONTEND_FILE),
       MINICODE_CONFIG_DIR: path.join(profile, "config"),
       MINICODE_DISABLE_HARDWARE_ACCELERATION: "1", MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "absent-system.toml"),
       MINICODE_REQUIREMENTS_FILE: path.join(profile, "absent-requirements.toml"), MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"),
       LLM_PROVIDER: "custom", CUSTOM_API_KEY: "controlled-loopback-key", CUSTOM_BASE_URL: providerUrl, CUSTOM_MODEL: fixtureModel,
       CUSTOM_WIRE_API: "chat", CUSTOM_REASONING_EFFORT: "", CUSTOM_SMALL_FAST_MODEL: "", CUSTOM_RESPONSES_REASONING_SUMMARY: "off",
       OPENAI_API_KEY: "", OPENAI_BASE_URL: "", OPENAI_MODEL: "", ANTHROPIC_API_KEY: "", ANTHROPIC_BASE_URL: "", ANTHROPIC_MODEL: "" } });
+  // The production main process settles renderer unload after draft commits.
+  // Observing prevents Playwright from also dismissing that same native dialog.
+  app.context().on("dialog", dialog => { expect(dialog.type()).toBe("beforeunload"); });
+  return app;
 }
 
 async function isolateQaWindow(app: ElectronApplication) {
@@ -254,7 +266,7 @@ async function attachWireEvidence(page: Page, incoming: Fact[], outgoing: Fact[]
 }
 
 async function sendPrompt(page: Page, content: string, final: string) {
-  const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+  const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
   await expect(composer).toBeVisible();
   await expect(composer).toHaveAttribute("data-rich-composer", "");
   await composer.fill(content);
@@ -285,7 +297,7 @@ test("CONTROLLED environment: real multi-agent start, follow-up, refusal, failur
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
   // The user home can itself be a Git checkout; its AppData temp tree is not
   // a non-Git workspace. Windows Temp is outside that actual repository.
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-controlled-workspace-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-controlled-workspace-");
   const workspace = path.join(fixtureRoot, "workspace");
   await mkdir(data, { recursive: true });
   await mkdir(path.join(profile, "config"), { recursive: true });
@@ -311,7 +323,7 @@ test("CONTROLLED environment: real multi-agent start, follow-up, refusal, failur
     await isolateQaWindow(app);
     expect(await app.evaluate(({ app }) => app.getPath("userData"))).toBe(profile);
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
-    expect(new URL(page.url()).protocol).toBe("file:");
+    expect(page.url()).toBe(pathToFileURL(frontendFile(process.env.MINICODE_CONTROLLED_FRONTEND_FILE)).href);
     await attachWireEvidence(page, incoming, outgoing);
     // These are the ordinary production workspace/conversation/permission
     // actions. Agent and message state is only read, never populated by tests.
@@ -322,7 +334,7 @@ test("CONTROLLED environment: real multi-agent start, follow-up, refusal, failur
     }, workspace);
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId), { timeout: 30_000 }).toBeTruthy();
     expect(await page.evaluate(() => (window as any).__zustandStore.getState().setPermissionMode("bypass"))).toBe(true);
-    const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await expect(composer).toBeVisible();
     await expect(composer).toHaveAttribute("data-rich-composer", "");
     await composer.fill("CONTROLLED_MAIN: Exercise the local deterministic multi-agent audit.");
@@ -485,9 +497,17 @@ test("CONTROLLED environment: real multi-agent start, follow-up, refusal, failur
     // A real project was registered by the workspace lifecycle. Open its
     // ordinary new-chat action; do not seed recent projects for screenshots.
     await expect.poll(() => page.evaluate((root) => (window as any).__zustandStore.getState().recentWorkspaces.some((project: any) => project.path.replaceAll("\\", "/").toLowerCase() === root.replaceAll("\\", "/").toLowerCase()), workspace), { timeout: 30_000 }).toBe(true);
-    await page.getByRole("button", { name: "在 workspace 中新建任务", exact: true }).click();
+    const newTask = page.getByRole("button", { name: "在 workspace 中新建任务", exact: true });
+    await newTask.locator("xpath=ancestor::*[contains(@class, 'mc-workspace-group-header')]").hover();
+    await newTask.focus();
+    await expect(newTask).toBeFocused();
+    await expect.poll(() => newTask.evaluate(element => {
+      const style = getComputedStyle(element.closest(".mc-workspace-actions")!);
+      return { opacity: style.opacity, pointerEvents: style.pointerEvents };
+    })).toEqual({ opacity: "1", pointerEvents: "auto" });
+    await newTask.click();
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId), { timeout: 30_000 }).not.toBe(conversationId);
-    await expect(page.getByRole("textbox", { name: "消息输入", exact: true })).toBeVisible();
+    await expect(page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "选择项目", exact: true }).click();
     const projectPicker = page.getByRole("dialog", { name: "选择项目", exact: true });
     await expect(projectPicker).toBeVisible();
@@ -498,7 +518,9 @@ test("CONTROLLED environment: real multi-agent start, follow-up, refusal, failur
     provider.releaseChildren();
     if (app) await app.close();
     await provider.close();
-    await writeFile(path.join(evidenceRoot, "controlled-evidence.json"), JSON.stringify({ environment: "CONTROLLED V1: deterministic loopback Provider, production frontend, real MiniCode desktop/backend/harness; no external Provider or V2 claim", testRoot, verdicts, providerRequests: provider.requests, fixtureFailures: provider.failures, outgoingCommands: outgoing, incomingEvents: incoming }, null, 2));
+    await writeFile(path.join(evidenceRoot, "controlled-evidence.json"), JSON.stringify({ environment: "CONTROLLED V1: deterministic loopback Provider, production frontend, real MiniCode desktop/backend/harness; no external Provider or V2 claim", testRoot, profile, fixtureRoot, workspace,
+      gitProbe: { exitCode: gitProbe.status, stdout: gitProbe.stdout, stderr: gitProbe.stderr },
+      verdicts, providerRequests: provider.requests, fixtureFailures: provider.failures, outgoingCommands: outgoing, incomingEvents: incoming }, null, 2));
   }
 });
 
@@ -506,7 +528,7 @@ test("CONTROLLED V2: real waiting survives renderer reload and desktop restart w
   test.setTimeout(180_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-controlled-wait-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-controlled-wait-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-controlled-wait-");
   const workspace = path.join(fixtureRoot, "workspace");
   const evidence = path.join(evidenceRoot, "v2-wait");
   await mkdir(data, { recursive: true });
@@ -539,7 +561,7 @@ test("CONTROLLED V2: real waiting survives renderer reload and desktop restart w
     app = await launch(profile, providerUrl, true);
     let page = await app.firstWindow();
     await isolateQaWindow(app);
-    expect(new URL(page.url()).protocol).toBe("file:");
+    expect(page.url()).toBe(pathToFileURL(frontendFile(process.env.MINICODE_CONTROLLED_FRONTEND_FILE)).href);
     expect(await app.evaluate(({ app }) => app.getPath("userData"))).toBe(profile);
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
     await attachWireEvidence(page, incoming, outgoing);
@@ -549,7 +571,7 @@ test("CONTROLLED V2: real waiting survives renderer reload and desktop restart w
       await store.getState().createConversation({ bindWorkspace: true, workspaceRoot: root, appMode: "cowork" });
       store.getState().setPermissionMode("bypass");
     }, workspace);
-    const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await composer.fill("CONTROLLED_WAIT_PARENT: Wait for the actual child to read its file and return the result.");
     await composer.press("Enter");
     await expect.poll(() => provider.gates.has("wait-child"), { timeout: 45_000 }).toBe(true);
@@ -629,7 +651,7 @@ test("CONTROLLED V2: real wait error remains readable after desktop restart", as
   test.setTimeout(180_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-controlled-wait-error-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-controlled-wait-error-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-controlled-wait-error-");
   const workspace = path.join(fixtureRoot, "workspace"), evidence = path.join(evidenceRoot, "v2-wait-error");
   await mkdir(data, { recursive: true });
   await mkdir(path.join(profile, "config"), { recursive: true });
@@ -709,7 +731,7 @@ test("CONTROLLED: queued follow-ups survive regeneration and desktop restart", a
   test.setTimeout(180_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-controlled-regeneration-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-controlled-regeneration-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-controlled-regeneration-");
   const workspace = path.join(fixtureRoot, "workspace"), evidence = path.join(evidenceRoot, "queue-regeneration");
   await mkdir(data, { recursive: true });
   await mkdir(path.join(profile, "config"), { recursive: true });
@@ -746,16 +768,13 @@ test("CONTROLLED: queued follow-ups survive regeneration and desktop restart", a
       store.getState().setPermissionMode("bypass");
     }, workspace);
     await sendPrompt(page, "CONTROLLED_QUEUE_FIRST: Produce the first answer.", "CONTROLLED_QUEUE_FIRST_FINAL");
-    const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await composer.fill("CONTROLLED_QUEUE_BLOCK: Hold this turn while two follow-ups arrive.");
     await composer.press("Enter");
     await expect.poll(() => provider.gates.has("queue-block"), { timeout: 45_000 }).toBe(true);
     for (const content of expectedContents) {
       if (content === expectedContents[0]) {
-        await page.locator(".composer-container:visible").getByRole("button", { name: "添加文件等内容" }).click();
-        const chooser = page.waitForEvent("filechooser");
-        await page.getByRole("menuitem", { name: "文件和文件夹" }).click();
-        await (await chooser).setFiles(path.join(repoRoot, "docs/assets/screenshot-chat.png"));
+        await pickComposerFiles(app, page, [path.join(repoRoot, "docs/assets/screenshot-chat.png")], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
         await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
       }
       await composer.fill(content);
@@ -792,7 +811,7 @@ test("CONTROLLED: queued follow-ups survive regeneration and desktop restart", a
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId)).toBe(conversation);
     await expect.poll(async () => (await queued(page)).map((item: Fact) => item.content)).toEqual(expectedContents);
     expect(await queued(page)).toEqual(before);
-    await expect(page.getByRole("textbox", { name: "消息输入", exact: true })).toHaveText("CONTROLLED_UNSENT_DRAFT");
+    await expect(page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true })).toHaveText("CONTROLLED_UNSENT_DRAFT");
     await expect(page.locator(".queued-message-row")).toHaveCount(2);
     await expect.poll(() => page.locator(".queued-message-row img").first().evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
     expect(provider.failures).toEqual([]);
@@ -813,7 +832,7 @@ test("CONTROLLED: Escape closes a narrow queued attachment preview without inter
   test.setTimeout(120_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-preview-escape-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-preview-escape-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-preview-escape-");
   const workspace = path.join(fixtureRoot, "workspace"), evidence = path.join(evidenceRoot, "preview-escape");
   await mkdir(data, { recursive: true });
   await mkdir(path.join(profile, "config"), { recursive: true });
@@ -849,14 +868,11 @@ test("CONTROLLED: Escape closes a narrow queued attachment preview without inter
       await store.getState().createConversation({ bindWorkspace: true, workspaceRoot: root, appMode: "cowork" });
       store.getState().setPermissionMode("bypass");
     }, workspace);
-    const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await composer.fill("CONTROLLED_QUEUE_BLOCK: Hold the actual turn while its attachment preview opens.");
     await composer.press("Enter");
     await expect.poll(() => provider.gates.has("queue-block"), { timeout: 45_000 }).toBe(true);
-    await page.locator(".composer-container:visible").getByRole("button", { name: "添加文件等内容" }).click();
-    const chooser = page.waitForEvent("filechooser");
-    await page.getByRole("menuitem", { name: "文件和文件夹" }).click();
-    await (await chooser).setFiles(path.join(repoRoot, "docs/assets/screenshot-chat.png"));
+    await pickComposerFiles(app, page, [path.join(repoRoot, "docs/assets/screenshot-chat.png")], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
     await composer.fill("Queued attachment must survive preview");
     await composer.press("Enter");
@@ -890,7 +906,7 @@ test("CONTROLLED: first draft failure restores its error, capabilities and unsen
   test.setTimeout(120_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-first-denial-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-first-denial-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-first-denial-");
   const workspace = path.join(fixtureRoot, "workspace");
   await mkdir(data, { recursive: true });
   await mkdir(path.join(profile, "config"), { recursive: true });
@@ -910,7 +926,7 @@ test("CONTROLLED: first draft failure restores its error, capabilities and unsen
     await isolateQaWindow(app);
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
     await attachWireEvidence(page, incoming, outgoing);
-    const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await composer.fill("CONTROLLED_ROOT_PROVIDER_ERROR: First draft provider denial.");
     await composer.press("Enter");
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().messages
@@ -931,7 +947,7 @@ test("CONTROLLED: first draft failure restores its error, capabilities and unsen
     await isolateQaWindow(app);
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId)).toBe(conversation);
-    await expect(page.getByRole("textbox", { name: "消息输入", exact: true })).toContainText("保留尚未发送的下一条输入");
+    await expect(page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true })).toContainText("保留尚未发送的下一条输入");
     const restoredExpand = page.getByRole("button", { name: "展开处理步骤" });
     if (await restoredExpand.isVisible()) await restoredExpand.click();
     await expect(page.locator(".error-cell-notice")).toHaveCount(1);
@@ -946,7 +962,7 @@ test("CONTROLLED: root provider denial retains the real reason through restart",
   test.setTimeout(120_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-provider-denial-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-provider-denial-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-provider-denial-");
   const workspace = path.join(fixtureRoot, "workspace"), evidence = path.join(evidenceRoot, "provider-denial");
   await mkdir(data, { recursive: true });
   await mkdir(path.join(profile, "config"), { recursive: true });
@@ -982,7 +998,7 @@ test("CONTROLLED: root provider denial retains the real reason through restart",
       await store.getState().createConversation({ bindWorkspace: true, workspaceRoot: root, appMode: "cowork" });
       store.getState().setPermissionMode("bypass");
     }, workspace);
-    const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await composer.fill("CONTROLLED_ROOT_PROVIDER_ERROR: Preserve the gateway denial reason.");
     await composer.press("Enter");
     await expect.poll(() => provider.counts.get("root-provider-error"), { timeout: 45_000 }).toBe(1);
@@ -1007,11 +1023,11 @@ test("CONTROLLED: root provider denial retains the real reason through restart",
   }
 });
 
-test("CONTROLLED: root provider retry retains the real reason through restart", async () => {
+test("CONTROLLED: root provider retry preserves the opened row, latest reason and full durable evidence through restart", async () => {
   test.setTimeout(120_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-provider-retry-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-provider-retry-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-provider-retry-");
   const workspace = path.join(fixtureRoot, "workspace"), evidence = path.join(evidenceRoot, "provider-retry");
   await mkdir(data, { recursive: true });
   await mkdir(path.join(profile, "config"), { recursive: true });
@@ -1023,17 +1039,62 @@ test("CONTROLLED: root provider retry retains the real reason through restart", 
     turnCompletionNotifications: "never", permissionNotifications: false, questionNotifications: false }));
   await writeFile(path.join(profile, "settings.json"), JSON.stringify({ agent: { code_mode_only: false, max_iterations: 12 },
     features: { memories: false, multi_agent: true } }));
-  const provider = new ControlledProvider("root-provider-retry"), incoming: Fact[] = [], outgoing: Fact[] = [];
+  const provider = new ControlledProvider("root-provider-retry"), incoming: Fact[] = [], outgoing: Fact[] = [], observations: Fact[] = [];
   const providerUrl = await provider.start();
   let app: ElectronApplication | undefined;
-  const showReason = async (page: Page) => {
+  const rateLimitReason = "CONTROLLED_RATE_LIMIT_REASON: regional quota is exhausted";
+  const gatewayReason = "CONTROLLED_RETRY_GATEWAY_REASON: upstream queue was reset";
+  const readReasons = (page: Page) => page.evaluate(() => (window as any).__zustandStore.getState().messages
+    .flatMap((message: any) => message.blocks ?? [])
+    .filter((block: any) => block.type === "progress" && block.providerState === "reconnecting" && block.errorMessage)
+    .map((block: any) => ({ id: block.id, retryAttempt: block.retryAttempt, errorMessage: block.errorMessage })));
+  let testFailure: string | undefined;
+  const rawMessages = async (page: Page): Promise<{ conversationId: string; messages: Fact[] }> => page.evaluate(() => {
+    const state = (window as any).__zustandStore.getState();
+    return { conversationId: state.conversationId, messages: state.messages };
+  });
+  const durableTranscript = (conversationId: string): Fact[] => {
+    // Use the backend reader so committed manifest projection records are included.
+    const script = [
+      "import json, sys",
+      "from pathlib import Path",
+      "from backend.conversations.repository import ConversationRepository",
+      "record = ConversationRepository(Path(sys.argv[1]) / 'conversations').get_conversation(sys.argv[2])",
+      "print(json.dumps(record.transcript, ensure_ascii=False))",
+    ].join("\n");
+    const result = spawnSync(pythonExecutable(), ["-c", script, data, conversationId], {
+      cwd: repoRoot, encoding: "utf8", windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+      env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    return JSON.parse(result.stdout) as Fact[];
+  };
+  const retryFields = (block: Fact) => ({ type: block.type, id: block.id, stage: block.stage, phase: block.phase,
+    status: block.status, message: block.message, summary: block.summary, visibility: block.visibility,
+    detail: block.detail, providerState: block.providerState, retryAttempt: block.retryAttempt,
+    maxRetries: block.maxRetries, retryAfterMs: block.retryAfterMs, errorMessage: block.errorMessage,
+    operationId: block.operationId, statusCode: block.statusCode, providerErrorCode: block.providerErrorCode });
+  const retryBlocks = (message: Fact): Fact[] => message.blocks.filter((block: Fact) =>
+    block.type === "progress" && block.providerState === "reconnecting" && block.errorMessage);
+  const showReason = async (page: Page, attempt = 2, reason = gatewayReason, mustBeOpen = false) => {
     const toggle = page.getByRole("button", { name: "展开处理步骤" });
     if (await toggle.isVisible()) await toggle.click();
     const process = page.getByRole("region", { name: "Agent 处理进度", exact: true });
     await expect(process).toBeVisible();
-    for (const disclosure of await process.locator("button[aria-expanded=false]").all()) await disclosure.click();
-    await expect(process).toContainText("CONTROLLED_RATE_LIMIT_REASON: regional quota is exhausted");
-    await expect(process).toContainText("CONTROLLED_RETRY_GATEWAY_REASON: upstream queue was reset");
+    // Native KnMC folds consecutive numbered retries into one stable row;
+    // StreamError's disclosure belongs to the latest additionalDetails.
+    const row = process.locator(".stream-error-cell");
+    await expect(row).toHaveCount(1);
+    await expect(row).toHaveAttribute("data-retry-attempt", String(attempt));
+    await expect(row.locator('[data-source-icon="wifi-light-16"]')).toHaveCount(1);
+    const disclosure = row.getByRole("button", { name: `${attempt === 1 ? "服务器繁忙，正在重连" : "正在重连"} ${attempt} /5`, exact: true });
+    await expect(disclosure).toBeVisible();
+    if (mustBeOpen) await expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    if (await disclosure.getAttribute("aria-expanded") === "false") await disclosure.click();
+    await expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    await expect(process.locator(".stream-error-details")).toHaveCount(1);
+    await expect(row.locator(".stream-error-details")).toBeVisible();
+    await expect(row.locator(".stream-error-details")).toHaveText(reason);
   };
   try {
     app = await launch(profile, providerUrl, true);
@@ -1047,22 +1108,120 @@ test("CONTROLLED: root provider retry retains the real reason through restart", 
       await store.getState().createConversation({ bindWorkspace: true, workspaceRoot: root, appMode: "cowork" });
       store.getState().setPermissionMode("bypass");
     }, workspace);
-    await sendPrompt(page, "CONTROLLED_ROOT_PROVIDER_RETRY: Preserve the real retry reason.", "CONTROLLED_ROOT_PROVIDER_RETRY_FINAL");
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
+    await composer.fill("CONTROLLED_ROOT_PROVIDER_RETRY: Preserve the real retry reason.");
+    await composer.press("Enter");
+    await expect.poll(() => provider.gates.has("retry-second-error"), { timeout: 45_000 }).toBe(true);
+    await showReason(page, 1, rateLimitReason);
+    observations.push({ phase: "first-reason-opened", reasons: await readReasons(page) });
+    provider.releaseChildren();
+    await expect.poll(() => provider.gates.has("retry-final-answer"), { timeout: 45_000 }).toBe(true);
+    await showReason(page, 2, gatewayReason, true);
+    observations.push({ phase: "opened-row-retains-latest-reason", reasons: await readReasons(page) });
+    provider.releaseChildren();
+    await expect(page.getByText("CONTROLLED_ROOT_PROVIDER_RETRY_FINAL", { exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().isStreaming)).toBe(false);
     expect(provider.counts.get("root-provider-retry")).toBe(3);
     const conversation = await page.evaluate(() => (window as any).__zustandStore.getState().conversationId);
     await showReason(page);
+    const beforeRestart = await readReasons(page);
+    expect(beforeRestart.map((reason: Fact) => reason.errorMessage)).toEqual([rateLimitReason, gatewayReason]);
+    const commands = outgoing.filter(event => event.type === "user_message"
+      && event.content === "CONTROLLED_ROOT_PROVIDER_RETRY: Preserve the real retry reason.");
+    expect(commands).toHaveLength(1);
+    const command = commands[0];
+    expect(command.conversation_id).toBe(conversation);
+    const starts = incoming.filter(event => event.type === "agent.run.started" && event.role === "main"
+      && event.client_command_id === command.client_command_id && event.conversation_id === conversation);
+    expect(starts).toHaveLength(1);
+    const started = starts[0];
+    expect(started.run_id).toMatch(/^run_/);
+    expect(started).toMatchObject({ message_id: command.assistant_message_id, turn_id: started.run_id,
+      client_command_type: "user_message" });
+    const retries = incoming.filter(event => event.type === "agent.progress"
+      && event.provider_state === "reconnecting" && event.error_message);
+    expect(retries).toHaveLength(2);
+    expect(retries.map(event => ({ retry_attempt: event.retry_attempt, error_message: event.error_message,
+      status_code: event.status_code, provider_error_code: event.provider_error_code }))).toEqual([
+      { retry_attempt: 1, error_message: "CONTROLLED_RATE_LIMIT_REASON: regional quota is exhausted",
+        status_code: 429, provider_error_code: "controlled_quota" },
+      { retry_attempt: 2, error_message: "CONTROLLED_RETRY_GATEWAY_REASON: upstream queue was reset",
+        status_code: 503, provider_error_code: "controlled_retry" },
+    ]);
+    const operationId = `provider:connection:${started.turn_id}:iter:1`;
+    for (const [index, event] of retries.entries()) {
+      expect(event).toMatchObject({ conversation_id: conversation, message_id: command.assistant_message_id,
+        turn_id: started.turn_id, client_command_id: command.client_command_id, client_command_type: "user_message",
+        operation_id: operationId, id: `${operationId}:error:provider:${started.turn_id}:iter:1:${index + 1}:reconnecting`,
+        max_retries: 5, retry_after_ms: 0 });
+    }
+    const expectedRetryBlocks = retries.map(event => ({ type: "progress", id: event.id, stage: event.stage,
+      phase: event.phase, status: event.status, message: event.message, summary: event.summary,
+      visibility: event.visibility, detail: event.detail, providerState: event.provider_state,
+      retryAttempt: event.retry_attempt, maxRetries: event.max_retries, retryAfterMs: event.retry_after_ms,
+      errorMessage: event.error_message, operationId: event.operation_id, statusCode: event.status_code,
+      providerErrorCode: event.provider_error_code }));
+    await expect.poll(() => durableTranscript(conversation)
+      .filter(message => message.id === command.assistant_message_id && message.terminal_status === "completed")).toHaveLength(1);
+    const durableBefore = durableTranscript(conversation), terminal = await rawMessages(page);
+    observations.push({ phase: "terminal", ...terminal, materializedDurableTranscript: durableBefore });
+    const durableOwners = durableBefore.filter(message => message.id === command.assistant_message_id);
+    expect(durableOwners).toHaveLength(1);
+    const durableOwner = durableOwners[0];
+    expect(durableOwner).toMatchObject({ role: "assistant", turn_id: started.turn_id,
+      terminal_status: "completed", content: "CONTROLLED_ROOT_PROVIDER_RETRY_FINAL" });
+    expect(durableBefore.filter(message => message.id === command.user_message_id)).toHaveLength(1);
+    expect(retryBlocks(durableOwner).map(retryFields)).toEqual(expectedRetryBlocks);
+    for (const block of retryBlocks(durableOwner)) {
+      expect(Number.isInteger(block.timestamp)).toBe(true);
+      expect(block.timestamp).toBeGreaterThan(0);
+    }
+    expect(terminal.conversationId).toBe(conversation);
+    const liveOwners = terminal.messages.filter(message => message.id === command.assistant_message_id);
+    expect(liveOwners).toHaveLength(1);
+    const liveOwner = liveOwners[0];
+    expect(liveOwner).toMatchObject({ role: "assistant", turnId: started.turn_id,
+      terminalStatus: "completed", content: "CONTROLLED_ROOT_PROVIDER_RETRY_FINAL" });
+    expect(retryBlocks(liveOwner).map(retryFields)).toEqual(expectedRetryBlocks);
+    // Live blocks use wire ISO clocks; durable blocks use producer now_ms.
+    // Preserve both full records and verify each clock against its real owner.
+    expect(retryBlocks(liveOwner).map(block => block.timestamp)).toEqual(retries.map(event => Date.parse(event.timestamp)));
+    await capture(app, page, "provider-retry-01-latest-disclosure-original-blocks-retained");
     await app.close();
     app = await launch(profile, providerUrl, true);
     page = await app.firstWindow();
     await isolateQaWindow(app);
+    await attachWireEvidence(page, incoming, outgoing);
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId)).toBe(conversation);
     await expect(page.getByText("CONTROLLED_ROOT_PROVIDER_RETRY_FINAL", { exact: true })).toBeVisible();
+    // Native reconnect detail owns the latest notification. The durable
+    // transcript must also retain both actual source events after restart.
     await showReason(page);
+    const afterRestart = await readReasons(page);
+    expect(afterRestart).toEqual(beforeRestart);
+    const durableAfter = durableTranscript(conversation), restored = await rawMessages(page);
+    observations.push({ phase: "restored", beforeRestart, afterRestart, ...restored, materializedDurableTranscript: durableAfter });
+    expect(durableAfter).toEqual(durableBefore);
+    expect(restored.conversationId).toBe(conversation);
+    const restoredOwners = restored.messages.filter(message => message.id === command.assistant_message_id);
+    expect(restoredOwners).toHaveLength(1);
+    const restoredOwner = restoredOwners[0];
+    expect(restoredOwner).toMatchObject({ role: "assistant", turnId: started.turn_id,
+      terminalStatus: "completed", content: "CONTROLLED_ROOT_PROVIDER_RETRY_FINAL" });
+    expect(restoredOwner.blocks).toEqual(durableOwner.blocks);
+    expect(retryBlocks(restoredOwner).map(retryFields)).toEqual(expectedRetryBlocks);
+    await capture(app, page, "provider-retry-02-restored-disclosure-and-full-durable-owner");
+    expect(provider.counts.get("root-provider-retry")).toBe(3);
+    expect(provider.failures).toEqual([]);
+  } catch (error) {
+    testFailure = error instanceof Error ? error.stack || error.message : String(error);
+    throw error;
   } finally {
     if (app) await app.close();
     await provider.close();
-    await writeFile(path.join(evidence, "controlled-evidence.json"), JSON.stringify({ testRoot,
+    await writeFile(path.join(evidence, "controlled-evidence.json"), JSON.stringify({ testRoot, observations,
+      passed: !testFailure && observations.length === 4, testFailure,
       providerRequests: provider.requests, incomingEvents: incoming, outgoingCommands: outgoing }, null, 2));
   }
 });
@@ -1071,7 +1230,7 @@ test("CONTROLLED: uploaded Markdown opens its real rendered attachment preview",
   test.setTimeout(120_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-document-preview-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-document-preview-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-document-preview-");
   const workspace = path.join(fixtureRoot, "workspace"), evidence = path.join(evidenceRoot, "document-preview");
   const name = "controlled-report.md", heading = "受控文档预览", paragraph = "这段内容来自真实上传的 Markdown 附件。";
   const markdown = `# ${heading}\n\n${paragraph}\n\n## 详细内容\n\n- 保留原始文本和附件归属\n- 验证源码与渲染切换\n`;
@@ -1105,10 +1264,7 @@ test("CONTROLLED: uploaded Markdown opens its real rendered attachment preview",
       await store.getState().createConversation({ bindWorkspace: true, workspaceRoot: root, appMode: "cowork" });
       store.getState().setPermissionMode("bypass");
     }, workspace);
-    await page.locator(".composer-container:visible").getByRole("button", { name: "添加文件等内容" }).click();
-    const chooser = page.waitForEvent("filechooser");
-    await page.getByRole("menuitem", { name: "文件和文件夹" }).click();
-    await (await chooser).setFiles(path.join(fixtureRoot, name));
+    await pickComposerFiles(app, page, [path.join(fixtureRoot, name)], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
     await sendPrompt(page, "CONTROLLED_QUEUE_FIRST: Review the attached report.", "CONTROLLED_QUEUE_FIRST_FINAL");
     await page.getByRole("button", { name, exact: true }).click();
@@ -1134,7 +1290,7 @@ test("CONTROLLED: workspace Markdown stays usable in the narrow drawer without s
   test.setTimeout(120_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-document-preview-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-document-preview-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-document-preview-");
   const workspace = path.join(fixtureRoot, "workspace"), evidence = path.join(evidenceRoot, "workspace-markdown-narrow");
   const name = "controlled-report.md", heading = "受控文档预览", paragraph = "这段内容来自真实上传的 Markdown 附件。";
   const markdown = `# ${heading}\n\n${paragraph}\n\n## 详细内容\n\n- 保留原始文本和附件归属\n- 验证源码与渲染切换\n`;
@@ -1171,10 +1327,7 @@ test("CONTROLLED: workspace Markdown stays usable in the narrow drawer without s
       await store.getState().createConversation({ bindWorkspace: true, workspaceRoot: root, appMode: "cowork" });
       store.getState().setPermissionMode("bypass");
     }, workspace);
-    await page.locator(".composer-container:visible").getByRole("button", { name: "添加文件等内容" }).click();
-    const chooser = page.waitForEvent("filechooser");
-    await page.getByRole("menuitem", { name: "文件和文件夹" }).click();
-    await (await chooser).setFiles(path.join(fixtureRoot, name));
+    await pickComposerFiles(app, page, [path.join(fixtureRoot, name)], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
     await sendPrompt(page, "CONTROLLED_QUEUE_FIRST: Review the attached report and include the workspace reference.", "CONTROLLED_QUEUE_FIRST_FINAL");
     const editorPath = path.join(workspace, "draft-source.ts");
@@ -1191,32 +1344,135 @@ test("CONTROLLED: workspace Markdown stays usable in the narrow drawer without s
     const fileLink = page.locator(".md-file-chip").filter({ hasText: "工作区文件" });
     await expect(fileLink).toBeVisible();
     await fileLink.click();
-    await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "查看源代码", exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "复制文件内容", exact: true })).toBeVisible();
+    const viewer = page.getByRole("region", { name: "文件查看器：工作区文件", exact: true });
+    await expect(viewer.getByRole("heading", { name: heading, exact: true })).toBeVisible();
+    await viewer.getByRole("button", { name: "文件查看选项", exact: true }).click();
+    await expect(page.getByRole("menuitem", { name: "复制文件内容", exact: true })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "禁用富文本视图", exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
     const resize = page.getByRole("separator", { name: "调整右侧栏宽度" });
+    await expect(resize).toBeVisible();
+    const layoutUnitsPerCssPixel = 64 * await app.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()[0].webContents.getZoomFactor());
+    const waitForSidebarLayout = async (reason: string) => {
+      let previous: string | null = null;
+      for (;;) {
+        const layout = await resize.evaluate(async (element, scale) => {
+          await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+          const rect = (owner: Element) => {
+            const box = owner.getBoundingClientRect();
+            return { x: box.x, y: box.y, width: box.width, height: box.height };
+          };
+          const handle = element as HTMLElement;
+          const sidebar = handle.closest<HTMLElement>(".mc-sidebar-right")!;
+          const owners = Array.from(document.querySelectorAll(".mc-sidebar-left, .mc-sidebar-right"));
+          const animations = owners.flatMap(owner => owner.getAnimations().filter(animation =>
+            animation.effect!.getComputedTiming().iterations !== Infinity
+            && (animation.pending || !["finished", "idle"].includes(animation.playState))));
+          const root = rect(handle), right = rect(sidebar);
+          const overlay = Array.from(document.querySelectorAll<HTMLElement>(".mc-sidebar-right-resize-overlay"))
+            .find(owner => owner.style.positionAnchor === handle.style.anchorName)!;
+          const hitOwner = overlay.querySelector<HTMLElement>(".mc-sidebar-right-resize-target")!;
+          const hitAnchor = rect(hitOwner);
+          const target = getComputedStyle(hitOwner, "::after");
+          const targetBox = { x: hitAnchor.x + hitAnchor.width * parseFloat(target.translate) / 100,
+            y: hitAnchor.y, width: hitAnchor.width, height: hitAnchor.height };
+          const indicator = overlay.querySelector<HTMLElement>(".mc-sidebar-right-resize-line")!;
+          const indicatorBox = rect(indicator);
+          const line = { ...indicatorBox, centerX: indicatorBox.x + indicatorBox.width / 2 };
+          const declaredWidth = parseFloat(sidebar.style.width);
+          const ariaWidth = Number(handle.getAttribute("aria-valuenow"));
+          const synchronized = ariaWidth === Math.round(declaredWidth)
+            && Math.abs(right.width - Math.floor(declaredWidth * scale) / scale) < 1 / scale;
+          return { viewport: { width: innerWidth, height: innerHeight }, sidebars: owners.map(rect),
+            stage: rect(sidebar.closest(".workbench-stage")!), root, right, target: targetBox, line,
+            hitAnchor, overlay: rect(overlay), anchorName: handle.style.anchorName,
+            positionAnchor: overlay.style.positionAnchor,
+            targetCss: { translate: target.translate, pointerEvents: target.pointerEvents,
+              ownerPointerEvents: getComputedStyle(hitOwner).pointerEvents,
+              separatorPointerEvents: getComputedStyle(handle).pointerEvents,
+              direction: getComputedStyle(hitOwner).direction },
+            declaredWidth, ariaWidth, maximum: handle.getAttribute("aria-valuemax"), synchronized,
+            idle: animations.length === 0 && !document.body.classList.contains("layout-dragging")
+              && handle.dataset.resizing !== "true" };
+        }, layoutUnitsPerCssPixel);
+        const signature = JSON.stringify(layout);
+        const stable = layout.idle && layout.synchronized && signature === previous;
+        observations.push({ phase: `sidebar-layout-${reason}`, ...layout, stable });
+        if (stable) return layout;
+        previous = layout.idle && layout.synchronized ? signature : null;
+      }
+    };
     await resize.focus();
+    await expect(resize).toBeFocused();
     await resize.press("Home");
+    const afterHome = await waitForSidebarLayout("keyboard-Home");
+    const rightMinimum = Number(await resize.getAttribute("aria-valuemin"));
+    const keyboardMaximum = Number(await resize.getAttribute("aria-valuemax"));
+    expect(afterHome.ariaWidth).toBe(Math.round(rightMinimum));
     for (let i = 0; i < 7; i++) await resize.press("ArrowLeft");
-    await page.getByRole("button", { name: "查看源代码", exact: true }).click();
-    await expect(page.getByText(`# ${heading}`, { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "查看预览", exact: true }).click();
-    await page.getByRole("button", { name: "切换文件树", exact: true }).click();
+    await expect.poll(async () => Number(await resize.getAttribute("aria-valuenow")))
+      .toBe(Math.round(Math.min(keyboardMaximum, rightMinimum + 7 * 10)));
+    await waitForSidebarLayout("keyboard-seven-ArrowLeft");
+    const beforeRightDrag = await waitForSidebarLayout("before-right-drag");
+    expect(beforeRightDrag.anchorName).toBe(beforeRightDrag.positionAnchor);
+    expect(beforeRightDrag.targetCss.separatorPointerEvents).toBe("none");
+    expect(beforeRightDrag.targetCss.ownerPointerEvents).toBe("none");
+    expect(beforeRightDrag.targetCss.pointerEvents).toBe("auto");
+    expect(parseFloat(beforeRightDrag.targetCss.translate))
+      .toBe(beforeRightDrag.targetCss.direction === "rtl" ? -50 : 50);
+    expect(Math.abs(beforeRightDrag.line.centerX - beforeRightDrag.right.x)).toBeLessThan(0.05);
+    const rightBefore = Number(await resize.getAttribute("aria-valuenow"));
+    const rightMaximum = Number(await resize.getAttribute("aria-valuemax"));
+    const resizeBox = beforeRightDrag.target;
+    const rightPoint = { x: resizeBox.x + resizeBox.width / 2, y: resizeBox.y + resizeBox.height / 2 };
+    const rightHit = await page.evaluate(({ x, y, anchorName }) => {
+      const hit = document.elementFromPoint(x, y)!;
+      const overlay = hit.closest<HTMLElement>(".mc-sidebar-right-resize-overlay")!;
+      return { isTarget: hit.matches(".mc-sidebar-right-resize-target"),
+        ariaHidden: hit.getAttribute("aria-hidden"), positionAnchor: overlay.style.positionAnchor,
+        anchorName, documentBoundary: overlay.parentElement!.parentElement === document.body };
+    }, { ...rightPoint, anchorName: beforeRightDrag.anchorName });
+    observations.push({ phase: "right-document-hit-owner", ...rightHit, point: rightPoint });
+    expect(rightHit.isTarget).toBe(true);
+    expect(rightHit.ariaHidden).toBe("true");
+    expect(rightHit.positionAnchor).toBe(rightHit.anchorName);
+    expect(rightHit.documentBoundary).toBe(true);
+    await page.mouse.move(rightPoint.x, rightPoint.y);
+    await page.mouse.down();
+    await page.mouse.move(resizeBox.x + resizeBox.width / 2 - 70, resizeBox.y + resizeBox.height / 2, { steps: 7 });
+    await page.mouse.up();
+    await waitForSidebarLayout("after-right-drag");
+    await expect.poll(async () => Number(await resize.getAttribute("aria-valuenow"))).toBe(Math.round(Math.min(rightMaximum, rightBefore + 70)));
+    observations.push({ phase: "wide-markdown-resized", ...await page.evaluate(() => ({
+      width: innerWidth, dpr: devicePixelRatio,
+      leftSidebarWidth: (window as any).__zustandStore.getState().leftSidebarWidth,
+      rightSidebarWidth: (window as any).__zustandStore.getState().rightSidebarWidth,
+      rightSidebarWidthRatio: (window as any).__zustandStore.getState().rightSidebarWidthRatio,
+    })) });
+    await viewer.getByRole("button", { name: "文件查看选项", exact: true }).click();
+    await page.getByRole("menuitem", { name: "禁用富文本视图", exact: true }).click();
+    await expect(viewer.locator(".mc-file-viewer-code")).toContainText(`# ${heading}`);
+    await viewer.getByRole("button", { name: "文件查看选项", exact: true }).click();
+    await page.getByRole("menuitem", { name: "启用富文本视图", exact: true }).click();
+    await expect(viewer.getByRole("heading", { name: heading, exact: true })).toBeVisible();
+    await viewer.getByRole("button", { name: "显示文件", exact: true }).click();
     await expect(page.getByRole("treeitem", { name: /controlled-workspace.md/ })).toBeVisible();
-    await page.getByRole("button", { name: "切换文件树", exact: true }).click();
-    await page.getByRole("button", { name: "打开选项菜单", exact: true }).click();
+    await viewer.getByRole("button", { name: "隐藏文件", exact: true }).click();
+    await viewer.getByRole("button", { name: "打开选项菜单", exact: true }).click();
     await expect(page.getByRole("menuitem", { name: "另存为…" })).toBeVisible();
     await page.keyboard.press("Escape");
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(440, 850));
     await expect.poll(() => page.evaluate(() => innerWidth)).toBeLessThanOrEqual(420);
     await fileLink.click();
     await expect(page.getByRole("dialog", { name: "右侧面板" })).toBeVisible();
-    await expect(page.locator(".mc-file-viewer-header")).toBeVisible();
-    const boxes = await page.evaluate(() => {
-      const header = document.querySelector(".mc-file-viewer-header")!.getBoundingClientRect();
-      const controls = [...document.querySelectorAll(".mc-file-viewer-header button")].map(element => {
+    await expect(viewer.locator(".mc-file-browser-header")).toBeVisible();
+    const boxes = await viewer.evaluate(element => {
+      const headerElement = element.querySelector(".mc-file-browser-header")!;
+      const header = headerElement.getBoundingClientRect();
+      const controls = [...headerElement.querySelectorAll("button")].filter(element => element.getClientRects().length).map(element => {
         const rect = element.getBoundingClientRect();
-        return { left: rect.left, right: rect.right };
+        return { name: element.getAttribute("aria-label") ?? element.textContent, left: rect.left, right: rect.right };
       });
       return { header: { left: header.left, right: header.right }, controls };
     });
@@ -1242,7 +1498,7 @@ test("CONTROLLED: question response keeps exact whitespace and the unsent draft"
   test.setTimeout(120_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-question-input-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-question-input-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-question-input-");
   const workspace = path.join(fixtureRoot, "workspace"), evidence = path.join(evidenceRoot, "question-input");
   await mkdir(data, { recursive: true });
   await mkdir(path.join(profile, "config"), { recursive: true });
@@ -1271,14 +1527,11 @@ test("CONTROLLED: question response keeps exact whitespace and the unsent draft"
       store.getState().setPermissionMode("bypass");
       store.getState().setAgentMode("plan");
     }, workspace);
-    const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await composer.fill("CONTROLLED_QUESTION_PARENT: Ask a structured question.");
     await composer.press("Enter");
     await expect.poll(() => provider.gates.has("question-parent"), { timeout: 45_000 }).toBe(true);
-    await page.locator(".composer-container:visible").getByRole("button", { name: "添加文件等内容" }).click();
-    const chooser = page.waitForEvent("filechooser");
-    await page.getByRole("menuitem", { name: "文件和文件夹" }).click();
-    await (await chooser).setFiles(path.join(repoRoot, "docs/assets/screenshot-chat.png"));
+    await pickComposerFiles(app, page, [path.join(repoRoot, "docs/assets/screenshot-chat.png")], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
     await composer.fill("UNSENT_QUESTION_DRAFT");
     const draftAttachment = await page.evaluate(() => (window as any).__zustandStore.getState().attachments[0].artifactId);
@@ -1304,7 +1557,7 @@ test("CONTROLLED: question response keeps exact whitespace and the unsent draft"
     await isolateQaWindow(app);
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId)).toBe(conversation);
-    await expect(page.getByRole("textbox", { name: "消息输入", exact: true })).toHaveText("UNSENT_QUESTION_DRAFT");
+    await expect(page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true })).toHaveText("UNSENT_QUESTION_DRAFT");
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.artifactId)).toBe(draftAttachment);
     const restored = await page.evaluate(() => (window as any).__zustandStore.getState().messages);
     const restoredRecord = restored.flatMap((message: Fact) => message.blocks ?? [])
@@ -1326,7 +1579,7 @@ test("CONTROLLED: native command approval timeout retains its diagnostic and dra
   test.setTimeout(120_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-approval-timeout-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const fixtureRoot = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-approval-timeout-"));
+  const fixtureRoot = await workspaceFixtureRoot("minicode-approval-timeout-");
   const workspace = path.join(fixtureRoot, "workspace"), evidence = path.join(evidenceRoot, "approval-timeout");
   await mkdir(data, { recursive: true });
   await mkdir(path.join(profile, "config"), { recursive: true });
@@ -1363,14 +1616,11 @@ test("CONTROLLED: native command approval timeout retains its diagnostic and dra
       await store.getState().createConversation({ bindWorkspace: true, workspaceRoot: root, appMode: "cowork" });
       if (!await store.getState().setPermissionMode("confirm")) throw new Error("Fixture permission mode was not accepted");
     }, workspace);
-    const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await composer.fill("CONTROLLED_APPROVAL_PARENT: Ask before running the exact command.");
     await composer.press("Enter");
     await expect.poll(() => provider.gates.has("approval-parent"), { timeout: 45_000 }).toBe(true);
-    await page.locator(".composer-container:visible").getByRole("button", { name: "添加文件等内容" }).click();
-    const chooser = page.waitForEvent("filechooser");
-    await page.getByRole("menuitem", { name: "文件和文件夹" }).click();
-    await (await chooser).setFiles(path.join(repoRoot, "docs/assets/screenshot-chat.png"));
+    await pickComposerFiles(app, page, [path.join(repoRoot, "docs/assets/screenshot-chat.png")], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
     await composer.fill("UNSENT_APPROVAL_DRAFT");
     const draftAttachment = await page.evaluate(() => (window as any).__zustandStore.getState().attachments[0].artifactId);
@@ -1379,7 +1629,7 @@ test("CONTROLLED: native command approval timeout retains its diagnostic and dra
     await expect(page.getByRole("button", { name: "允许使用工具", exact: true })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText("CONTROLLED_APPROVAL_FINAL", { exact: true })).toBeVisible({ timeout: 60_000 });
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().isStreaming)).toBe(false);
-    const result = incoming.find(event => event.type === "tool_result" && event.id === "controlled-approval-parent-0");
+    const result = incoming.find(event => event.type === "tool_result" && event.id === "controlled-approval-parent-0")!;
     expect(result).toMatchObject({ status: "blocked", error_kind: "approval_rejected" });
     expect(result.summary).toContain("approval timed out after 4 seconds");
     expect(result.execution_started_at).toBeUndefined();
@@ -1397,7 +1647,7 @@ test("CONTROLLED: native command approval timeout retains its diagnostic and dra
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId)).toBe(conversation);
     await expect(page.getByText("CONTROLLED_APPROVAL_FINAL", { exact: true })).toBeVisible();
     await showDiagnostic(page);
-    await expect(page.getByRole("textbox", { name: "消息输入", exact: true })).toHaveText("UNSENT_APPROVAL_DRAFT");
+    await expect(page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true })).toHaveText("UNSENT_APPROVAL_DRAFT");
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.artifactId)).toBe(draftAttachment);
     observations.push({ phase: "restored", draftAttachment });
     expect(provider.failures).toEqual([]);

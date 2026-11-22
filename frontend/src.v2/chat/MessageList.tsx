@@ -62,6 +62,8 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   const isStreaming = useAppStore((s) => !previewConversationId && s.isStreaming);
   const reducedMotion = useAppStore((s) => s.reducedMotion);
   const conversationId = useAppStore((s) => previewConversationId ?? s.conversationId);
+  const renderedConversationIdRef = useRef(conversationId);
+  renderedConversationIdRef.current = conversationId;
   const readingState = useMemo(() => conversationId ? conversationReadingState(conversationId) : undefined, [conversationId]);
   const historyPage = useAppStore((s) => !previewConversationId && conversationId ? s.conversationHistoryPages[conversationId] : undefined);
   const revealTarget = useAppStore((s) => previewConversationId ? null : s.messageRevealTarget);
@@ -401,7 +403,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
 
   const captureHistoryScroll = useCallback(() => {
     const el = ref.current;
-    if (!el) return;
+    if (!el || renderedConversationIdRef.current !== conversationId) return;
     historyScrollRef.current = { conversationId, scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
     isNearBottom.current = false;
     setIsFollowing(false);
@@ -631,7 +633,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
                     >
                       <SafeBoundary fallback={<TurnRenderFallback />}>
                         <Suspense fallback={null}>
-                        <ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} />
+                        <ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} onBeforeHistoryPrepend={previewConversationId ? undefined : captureHistoryScroll} />
                         </Suspense>
                       </SafeBoundary>
                     </div>
@@ -655,7 +657,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
                 >
                 <SafeBoundary fallback={<TurnRenderFallback />}>
                   <Suspense fallback={null}>
-                  <ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} />
+                  <ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} onBeforeHistoryPrepend={previewConversationId ? undefined : captureHistoryScroll} />
                   </Suspense>
                 </SafeBoundary>
                 </div>

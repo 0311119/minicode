@@ -58,7 +58,9 @@ it("imports contrast and semantic colors, restores them on startup and never wri
   const selectedBackground = document.documentElement.style.getPropertyValue("--surface-base");
   applyAppearanceColors("dark", emptyAppearanceColors());
   expect(document.documentElement.dataset.codeTheme).toBeUndefined();
-  expect(document.documentElement.style.getPropertyValue("--text-info")).toBe("");
+  expect(document.documentElement.style.getPropertyValue("--text-info")).not.toBe("");
+  expect(effectiveAppearanceColors()).toEqual(defaultAppearanceColors.dark);
+  expect(document.documentElement.style.getPropertyValue("--codex-link-primary-text")).toBe("#339cff");
   applyTheme("dark", readAppearanceStorage());
   expect(document.documentElement.dataset.codeTheme).toBe("github");
   expect(document.documentElement.style.getPropertyValue("--surface-base")).toBe(selectedBackground);
@@ -184,7 +186,7 @@ it.each(defaultThemeChanges)("repaints the complete chrome after a $change edit,
   expect(effectiveAppearanceColors().ink).toBe("#ffffff");
   await state.setCodeThemeId("dark", "codex");
   expect(readAppearanceVariant("dark")).toEqual({ colors: null, theme: null });
-  expect(root.style.getPropertyValue("--codex-base-ink")).toBe("");
+  expect(root.style.getPropertyValue("--codex-base-ink")).toBe("#ffffff");
   expect(getComputedStyle(root).getPropertyValue("--text-primary")).toBe("#dfdfdf");
   expect(effectiveAppearanceColors()).toEqual(defaultAppearanceColors.dark);
   for (const key of ["draft", "attachments", "workspaceComposerDrafts", "editorTabs", "conversationWorkbenchStates"] as const) {

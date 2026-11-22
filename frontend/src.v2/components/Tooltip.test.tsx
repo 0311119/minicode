@@ -42,6 +42,29 @@ it("waits for pointer intent and dismisses the open hint before the enclosing su
   expect(escape).toHaveBeenCalledOnce();
 });
 
+it("positions a scoped context hint with its native gap while keeping other hint geometry", () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    return (this.classList.contains("mc-tip")
+      ? { left: 200, right: 212, top: 100, bottom: 112, width: 12, height: 12 }
+      : { left: 0, right: 176, top: 0, bottom: 68, width: 176, height: 68 }) as DOMRect;
+  });
+  render(<TipProvider><Tip content="Context hint" sideOffset={4} contentClassName="mc-context-usage-tooltip"><button>Context</button></Tip>
+    <Tip content="Ordinary hint"><button>Ordinary</button></Tip></TipProvider>);
+  const contextTrigger = screen.getByRole("button", { name: "Context" });
+  const ordinaryTrigger = screen.getByRole("button", { name: "Ordinary" });
+  vi.spyOn(contextTrigger, "matches").mockReturnValue(true);
+  vi.spyOn(ordinaryTrigger, "matches").mockReturnValue(true);
+  act(() => contextTrigger.focus());
+  const contextHint = screen.getByText("Context hint");
+  expect(contextHint.classList.contains("mc-context-usage-tooltip")).toBe(true);
+  expect(contextHint.style.top).toBe("28px");
+  act(() => ordinaryTrigger.focus());
+  const ordinaryHint = screen.getByText("Ordinary hint");
+  expect(ordinaryHint.classList.contains("mc-context-usage-tooltip")).toBe(false);
+  expect(ordinaryHint.style.top).toBe("30px");
+  expect(screen.queryByText("Context hint")).toBeNull();
+});
+
 it("shares the short skip window between neighbouring hints", () => {
   vi.useFakeTimers();
   render(<TipProvider><Tip content="First hint"><button>First</button></Tip><Tip content="Second hint"><button>Second</button></Tip></TipProvider>);

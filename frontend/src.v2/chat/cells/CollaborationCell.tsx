@@ -1,8 +1,9 @@
 import { memo, useMemo } from "react";
-import { MessageCircle } from "lucide-react";
+import { MessageCircle } from "../../lib/icons";
 import { useShallow } from "zustand/react/shallow";
 import { AgentAvatar } from "../../components/AgentAvatar";
 import { agentsForReferences, projectAgentViews } from "../../lib/agent-view-model";
+import { collaborationAgentDisplayName } from "./collaborationAgentDisplayName";
 import type { CollaborationCellState } from "./cellTypes";
 import { useAppStore } from "../../stores";
 import "./cells.css";
@@ -32,34 +33,30 @@ export const CollaborationCell = memo(function CollaborationCell({
     const named = views.filter((agent) => agent.teammateName === id);
     return named.length === 1 ? named[0] : undefined;
   };
-  const opaqueIdentity = /^(?:(?:subagent|agent|thread|call|session|run)[-_:][\w-]+|[a-f0-9]{8,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
   const agentNames = new Map(agentIds.map((id) => {
-    const label = cell.entries.find((entry) => entry.agentId === id)!.agentLabel;
-    const agent = agentFor(id);
-    const namedLabel = label && !opaqueIdentity.test(label) && !["Agent", "子智能体", "子任务"].includes(label) ? label : "";
-    const title = agent?.title && agent.title !== "子任务" ? agent.title : "";
-    const identity = cell.entries.find((entry) => entry.agentId === id)?.agentIdentity;
-    const name = id ? title || namedLabel || identity?.split("/").filter(Boolean).at(-1) || id : "";
-    return [id, name] as const;
+    const entry = cell.entries.find((candidate) => candidate.agentId === id)!;
+    return [id, collaborationAgentDisplayName(entry, agentFor(id)?.title)] as const;
   }));
-  const openAgent = (id: string) => {
+  const openAgent = (id: string, displayName?: string) => {
     const store = useAppStore.getState();
-    store.setFocusedSubagentId(id);
+    store.setFocusedSubagentId(id, displayName);
     store.setRightStackTab("subagents");
   };
 
   if (cell.action !== "completed") {
     const parentMessage = isTranscriptMode && cell.action === "sent_message"
       && cell.entries.some((entry) => entry.agentId === "parent");
-    const started = cell.entries.filter((entry, index, entries) => entry.agentId.trim()
-      && (agentFor(entry.agentId) || entry.agentStatus)
+    const recipients = cell.entries.filter((entry, index, entries) => entry.agentId.trim()
+      && !["parent", "*", "all"].includes(entry.agentId)
+      && (agentFor(entry.agentId) || entry.agentStatus
+        || (cell.status === "success" && cell.action !== "delegated" && entry.agentRecipientConfirmed))
       && entries.findIndex((candidate) => candidate.agentId === entry.agentId) === index);
     return <div className="collaboration-cell collaboration-delegated" data-action={cell.action} data-status={cell.status}>
       {parentMessage && <div className="collaboration-parent-message" data-status={cell.status}>
         <MessageCircle size={16} strokeWidth={1.6} aria-hidden="true" />
         <span>{cell.status === "running" ? "正在向父代理发送消息" : cell.status === "success" ? "已向父代理发送消息" : "向父代理发送消息"}</span>
       </div>}
-      {started.map((entry) => {
+      {recipients.map((entry) => {
         const agent = agentFor(entry.agentId);
         const label = agentNames.get(entry.agentId);
         const canOpen = conversationId === activeConversationId;
@@ -68,13 +65,15 @@ export const CollaborationCell = memo(function CollaborationCell({
           ? entry.agentStartedAt > 0
           : cell.status === "success" && startedAt !== undefined && startedAt > 0);
         const open = () => {
-          if (!agent) useAppStore.getState().addSubagent({ id: entry.agentId, role: "subagent", status: entry.agentStatus!,
+          if (!agent && entry.agentStatus) useAppStore.getState().addSubagent({ id: entry.agentId, role: "subagent", status: entry.agentStatus,
             displayName: label, agentPath: entry.agentIdentity }, conversationId);
-          openAgent(agent?.id ?? entry.agentId);
+          openAgent(agent?.id ?? entry.agentId, label);
         };
         return <div key={entry.agentId} className="collaboration-delegated-row"
           data-agent-status={agent?.effectiveStatus || entry.agentStatus} data-started={hasStarted}>
-          <AgentAvatar identityKey={entry.agentIdentity || agent?.identityKey || entry.agentId} size="small" showStatus={false} />
+          <span className="collaboration-delegated-avatar">
+            <AgentAvatar identityKey={agent?.avatarSeed ?? entry.agentId} size="small" showStatus={false} />
+          </span>
           <span className="collaboration-delegated-label">
             {canOpen ? <span className="collaboration-delegated-name" role="button" tabIndex={0}
               aria-label={`打开子智能体：${label}`} title={`查看 ${label} 的工作记录${agent ? ` · ${agent.statusLabel}` : ""}`}
@@ -101,15 +100,15 @@ export const CollaborationCell = memo(function CollaborationCell({
       {cell.entries.map((entry) => {
         const agent = agentFor(entry.agentId);
         const label = agentNames.get(entry.agentId);
-        const content = <><AgentAvatar identityKey={entry.agentIdentity || agent?.identityKey || entry.agentId} size="small" showStatus={false} />
+        const content = <><AgentAvatar identityKey={agent?.avatarSeed ?? entry.agentId} size="small" showStatus={false} />
           <span className="collaboration-completion-label">{label} {statusLabel}</span></>;
         const canOpen = entry.agentId.trim() && (agent || entry.agentStatus) && conversationId === activeConversationId;
         return canOpen
           ? <button key={entry.agentId} type="button" className="collaboration-completion-row" aria-label={`打开子智能体：${label}`}
             aria-controls="right-panel-drawer" title={`查看 ${label} 的工作记录`} onClick={() => {
-              if (!agent) useAppStore.getState().addSubagent({ id: entry.agentId, role: "subagent", status: entry.agentStatus!,
-                displayName: entry.agentLabel, agentPath: entry.agentIdentity }, conversationId);
-              openAgent(agent?.id ?? entry.agentId);
+              if (!agent && entry.agentStatus) useAppStore.getState().addSubagent({ id: entry.agentId, role: "subagent", status: entry.agentStatus,
+                displayName: label, agentPath: entry.agentIdentity }, conversationId);
+              openAgent(agent?.id ?? entry.agentId, label);
             }}>{content}</button>
           : <div key={entry.agentId} className="collaboration-completion-row">{content}</div>;
       })}

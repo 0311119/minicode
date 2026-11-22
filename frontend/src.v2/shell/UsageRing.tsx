@@ -1,95 +1,69 @@
 import { useI18n } from "../i18n";
-import { useId, type CSSProperties } from "react";
-import type { BudgetBucket, ContextLedgerCategory, ContextUsage } from "../stores/types";
+import { Tip } from "../components/Tooltip";
+import { useAppStore } from "../stores";
+import type { ContextUsage } from "../stores/types";
 import "./UsageRing.css";
 
-const categoryColors: Record<ContextLedgerCategory, string> = {
-  system_runtime: "var(--agent-identity-violet)",
-  guidelines: "var(--agent-identity-blue)",
-  skills: "var(--agent-identity-rose)",
-  files_attachments: "var(--agent-identity-amber)",
-  history: "var(--agent-identity-green)",
-  tool_results: "var(--agent-identity-teal)",
-  memory: "var(--state-warning)",
-  compaction_summaries: "var(--state-success)",
-};
-const bucketColors = ["var(--agent-identity-violet)", "var(--agent-identity-green)", "var(--agent-identity-teal)", "var(--agent-identity-rose)", "var(--agent-identity-amber)", "var(--agent-identity-blue)"];
+export interface ContextUsageProjection {
+  percent: number;
+  usedTokens: number;
+  contextWindow: number;
+  remainingTokens: number;
+}
 
-export const UsageRing = ({
-  buckets,
-  contextUsage,
-  totalBudgetPercent,
-}: {
-  buckets: BudgetBucket[];
-  contextUsage: ContextUsage | null;
-  totalBudgetPercent: number;
-}) => {
-  const { t: tr } = useI18n();
-  const detailsId = useId();
-  const hasContextUsage = Boolean(contextUsage && contextUsage.limit > 0);
-  const hasBudgetUsage = !hasContextUsage && (
-    buckets.some((bucket) => bucket.limit > 0)
-    || Number(totalBudgetPercent) > 0
-  );
-  const usageKnown = hasContextUsage || hasBudgetUsage;
-  const contextPercent = hasContextUsage && contextUsage
-    ? contextUsage.used / contextUsage.limit
-    : 0;
-  // budget_update buckets describe prompt use, not a task spending limit.
-  const percent = clampPercent(hasContextUsage ? contextPercent : (totalBudgetPercent ?? 0));
-  const label = usageKnown ? `${Math.round(percent * 100)}%` : tr("暂无数据");
-  const ledger = contextUsage?.ledger;
-  const segments = (ledger ? ledger.entries.map((entry) => ({
-    key: entry.category, label: entry.label, tokens: entry.estimated_tokens, color: categoryColors[entry.category],
-  })) : buckets.map((bucket, index) => ({
-    key: bucket.name, label: bucket.name, tokens: bucket.used, color: bucketColors[index % bucketColors.length],
-  }))).filter((segment) => segment.tokens > 0);
-  const segmentTotal = segments.reduce((sum, segment) => sum + segment.tokens, 0);
+export function projectContextUsage(contextUsage: ContextUsage | null): ContextUsageProjection | null {
+  if (!contextUsage || contextUsage.limit <= 0 || contextUsage.used < 0) return null;
+  const usedTokens = Math.min(contextUsage.used, contextUsage.limit);
+  const percent = usedTokens / contextUsage.limit * 100;
+  if (!Number.isFinite(percent)) return null;
+  return {
+    percent,
+    usedTokens,
+    contextWindow: contextUsage.limit,
+    remainingTokens: Math.max(contextUsage.limit - usedTokens, 0),
+  };
+}
 
-  return (
-    <span className="mc-usage-ring">
-      <span
-        aria-label={usageKnown ? tr("会话用量 {label}", { label }) : tr("用量暂无数据")}
-        aria-valuetext={usageKnown ? tr("已使用 {label}", { label }) : tr("暂无用量数据")}
-        aria-describedby={detailsId}
-        role="meter"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={usageKnown ? Math.round(percent * 100) : undefined}
-        className="mc-usage-ring-meter"
-        style={{ background: `conic-gradient(var(--text-secondary) ${Math.round(percent * 360)}deg, var(--surface-soft) 0deg)` }}
-      >
-        <span className="mc-usage-ring-inner" />
-      </span>
-      <span className="mc-usage-ring-label">{label}</span>
-      <span id={detailsId} className="mc-usage-details" role="tooltip">
-        <span className="mc-usage-details-heading"><strong>{tr("用量")}</strong><span>{label}</span></span>
-        {hasContextUsage && contextUsage && <span className="mc-usage-details-total">{formatCount(contextUsage.used)} / {formatCount(contextUsage.limit)} tokens</span>}
-        {segments.length > 0 && <>
-          <span className="mc-usage-details-bar" aria-hidden="true">
-            {segments.map((segment) => <span key={segment.key} style={{ width: `${segment.tokens / segmentTotal * 100}%`, background: segment.color }} />)}
-          </span>
-          <span className="mc-usage-details-caption">{ledger ? tr("组成 · 后端估算") : tr("组成")}</span>
-          <span className="mc-usage-details-segments">
-            {segments.map((segment) => <span key={segment.key} className="mc-usage-details-segment" style={{ "--usage-segment-color": segment.color } as CSSProperties}>
-              <span className="mc-usage-details-dot" aria-hidden="true" />
-              <span>{segment.label}</span>
-              <span>{formatCount(segment.tokens)} tokens</span>
-            </span>)}
-          </span>
-        </>}
-      </span>
+export function ContextUsageGlyph({ percent, size = 12, strokeWidth = 2 }: {
+  percent: number | null;
+  size?: number;
+  strokeWidth?: number;
+}) {
+  const reducedMotion = useAppStore(state => state.reducedMotion);
+  const value = percent === null || !Number.isFinite(percent) ? 0 : Math.max(0, Math.min(percent, 100));
+  const center = size / 2;
+  const radius = (size - strokeWidth) / 2;
+  return <svg className="mc-context-usage-glyph" aria-hidden="true" width={size} height={size} viewBox={"0 0 " + size + " " + size}>
+    <circle cx={center} cy={center} r={radius} stroke="currentColor" strokeWidth={strokeWidth} fill="none" opacity={0.16} />
+    <circle className="mc-context-usage-progress" cx={center} cy={center} r={radius} stroke="currentColor" strokeWidth={strokeWidth}
+      strokeLinecap="round" fill="none" pathLength={100} strokeDasharray={100} strokeDashoffset={100 - value} opacity={Number(value !== 0)}
+      transform={"rotate(-90 " + center + " " + center + ")"}
+      style={{ transition: reducedMotion ? "none" : "stroke-dashoffset 120ms ease-out, opacity 120ms ease-out" }} />
+  </svg>;
+}
+
+export function UsageRing({ contextUsage }: { contextUsage: ContextUsage | null }) {
+  const { t: tr, locale } = useI18n();
+  const usage = projectContextUsage(contextUsage);
+  if (!usage) return null;
+  const percent = Math.round(usage.percent);
+  const full = percent >= 50;
+  const format = new Intl.NumberFormat(locale, { maximumFractionDigits: 0 });
+  const content = <span className="mc-context-usage-details">
+    <span className="mc-context-usage-muted">{tr("背景信息窗口：")}</span>
+    <span className={full ? "mc-context-usage-muted" : undefined}>
+      {full ? tr("{usage}% 已用", { usage: format.format(percent) })
+        : tr("{usage}% 已用（剩余 {remaining}%）", { usage: format.format(percent), remaining: format.format(100 - percent) })}
     </span>
-  );
-};
-
-const clampPercent = (value: number): number => {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(1, value));
-};
-
-const formatCount = (value: number): string => {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 1000) return `${(value / 1000).toFixed(1)}k`;
-  return String(Math.round(value));
-};
+    <span>{tr("已用 {usedTokens}k 标记，共 {contextWindow}k", {
+      usedTokens: format.format(Math.round(usage.usedTokens / 1000)),
+      contextWindow: format.format(Math.round(usage.contextWindow / 1000)),
+    })}</span>
+  </span>;
+  return <Tip content={content} sideOffset={4} contentClassName="mc-context-usage-tooltip">
+    <span role="img" className="mc-usage-ring-indicator"
+      aria-label={tr("上下文占用：{v0}%", { v0: format.format(percent) })}>
+      <ContextUsageGlyph percent={usage.percent} />
+    </span>
+  </Tip>;
+}

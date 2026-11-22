@@ -1,4 +1,6 @@
 {
+  "正在重新连接": "Reconnecting",
+  "服务器繁忙，正在重新连接": "Server is busy, reconnecting",
   "正在优化对话": "Optimizing the conversation",
   "正在优化对话 · 可能需要几分钟": "Optimizing the conversation · This can take a few minutes",
   "正在压缩上下文": "Compacting context",

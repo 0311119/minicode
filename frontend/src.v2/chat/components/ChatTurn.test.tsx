@@ -21,6 +21,7 @@ vi.hoisted(() => {
 import type { ChatTurnState, HistoryCellState } from "../cells/cellTypes";
 import { ChatTurn, HistoryCellRenderer } from "./ChatTurn";
 import { useAppStore } from "../../stores";
+import { projectChatTurnToAgentLoop } from "../../agent-loop/projection/project-turn";
 
 const previousReducedMotion = useAppStore.getState().reducedMotion;
 beforeEach(() => useAppStore.setState({ reducedMotion: true }));
@@ -317,9 +318,18 @@ describe("ChatTurn reasoning summary", () => {
 
     render(<ChatTurn turn={turn} defaultProcessExpanded />);
 
-    expect(screen.getByText("已核对提交链路并定位重复请求。")).toBeTruthy();
+    expect(turn.committedCells).toEqual([expect.objectContaining({
+      id: "reasoning-summary",
+      content: "已核对提交链路并定位重复请求。",
+      providerReasoningType: "reasoning_summary_text",
+      isStreaming: false,
+    })]);
+    expect(projectChatTurnToAgentLoop(turn).processCells).toBe(turn.committedCells);
+    expect(screen.getByRole("button", { name: "收起处理步骤" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.queryByText("已核对提交链路并定位重复请求。")).toBeNull();
     expect(screen.getByText("修复完成。")).toBeTruthy();
-    expect(document.querySelector(".thinking-cell-summary")).toBeTruthy();
+    expect(document.querySelector(".thinking-cell-summary")).toBeNull();
+    expect(document.querySelector(".agent-loop-thinking-status")).toBeNull();
   });
 });
 
@@ -365,7 +375,10 @@ describe("ChatTurn", () => {
     expect(container.querySelectorAll(".activity-cell-running")).toHaveLength(0);
     expect(screen.getByRole("button", { name: "收起处理步骤" }).textContent).toMatch(/^已处理 /);
     rerender(<ChatTurn turn={{ ...turn, committedCells: [cells[0], { ...cells[1], kind: "activity", status: "running" }] }} />);
-    fireEvent.click(screen.getByRole("button", { name: "已读取文件" }));
+    const searching = screen.getByRole("button", { name: "正在搜索文件" });
+    expect(searching.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(searching);
+    expect(searching.getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelectorAll(".activity-cell-running")).toHaveLength(1);
     expect(screen.getByRole("button", { name: "收起处理步骤" }).textContent).toMatch(/^已处理 /);
   });
@@ -479,7 +492,7 @@ describe("ChatTurn", () => {
 
     render(<ChatTurn turn={turn} defaultProcessExpanded />);
 
-    expect(screen.getByText("已编辑 1 个文件")).toBeTruthy();
+    expect(screen.getByText("已编辑 app.ts")).toBeTruthy();
   });
 
   it("projects parent messages and closed agents as actual glyph and name rows without worker instructions", () => {
@@ -702,7 +715,7 @@ describe("ChatTurn", () => {
 
     expect(screen.getByRole("button", { name: "收起处理步骤" })).toBeTruthy();
     expect(screen.queryByRole("status", { name: "处理中" })).toBeNull();
-    expect(screen.getByText("Inspecting projection", { selector: ".activity-cell-name" })).toBeTruthy();
+    expect(screen.getByText("Inspecting projection", { selector: ".activity-cell-name:not(.process-shimmer-sweep .activity-cell-name)" })).toBeTruthy();
     const workArea = screen.getByLabelText("Agent 处理进度");
     const summary = workArea.querySelector('[data-position="top"]');
     const timeline = workArea.querySelector(".agent-loop-timeline");
@@ -734,7 +747,7 @@ describe("ChatTurn", () => {
 
     expect(screen.getByRole("button", { name: "展开处理步骤" }).getAttribute("aria-expanded")).toBe("false");
     expect(screen.getByText("已处理 2秒")).toBeTruthy();
-    expect(screen.queryByText("Inspecting projection", { selector: ".activity-cell-name" })).toBeNull();
+    expect(screen.queryByText("Inspecting projection", { selector: ".activity-cell-name:not(.process-shimmer-sweep .activity-cell-name)" })).toBeNull();
   });
 
   it("keeps elapsed processing above settled tools while awaiting the next output", () => {

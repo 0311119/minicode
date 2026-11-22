@@ -347,7 +347,37 @@ async function mockCellWebSocket(page: Page) {
               evidence_type: "file",
               extraction_status: "ok",
               activity_kind: "fileChange",
-              diff: { plus: 15, minus: 5, patch: "@@ -1,5 +1,15 @@\n+added lines\n-deleted lines" },
+              diff: {
+                plus: 15,
+                minus: 5,
+                patch: [
+                  "diff --git a/src.v2/App.tsx b/src.v2/App.tsx",
+                  "--- a/src.v2/App.tsx",
+                  "+++ b/src.v2/App.tsx",
+                  "@@ -1,5 +1,15 @@",
+                  "-import React from \"react\";",
+                  "-export function App() {",
+                  "-  return <main>deleted lines</main>;",
+                  "-}",
+                  "-export default App;",
+                  "+import React, { useState } from \"react\";",
+                  "+",
+                  "+export function App() {",
+                  "+  const [expanded, setExpanded] = useState(false);",
+                  "+  return (",
+                  "+    <main>",
+                  "+      <h1>added lines</h1>",
+                  "+      <button onClick={() => setExpanded(value => !value)}>",
+                  "+        {expanded ? \"Collapse\" : \"Expand\"}",
+                  "+      </button>",
+                  "+      {expanded && <section>Updated workspace</section>}",
+                  "+    </main>",
+                  "+  );",
+                  "+}",
+                  "+export default App;",
+                  "",
+                ].join("\n"),
+              },
               duration_ms: 200,
               ...owner,
             });
@@ -373,7 +403,21 @@ async function mockCellWebSocket(page: Page) {
               evidence_type: "file",
               extraction_status: "ok",
               activity_kind: "fileChange",
-              diff: { plus: 3, minus: 1, patch: "@@ -1,2 +1,3 @@\n+welcome text" },
+              diff: {
+                plus: 3,
+                minus: 1,
+                patch: [
+                  "diff --git a/index.html b/index.html",
+                  "--- a/index.html",
+                  "+++ b/index.html",
+                  "@@ -1,1 +1,3 @@",
+                  "-<html><body>Old welcome</body></html>",
+                  "+<html>",
+                  "+  <body>welcome text</body>",
+                  "+</html>",
+                  "",
+                ].join("\n"),
+              },
               duration_ms: 80,
               ...owner,
             });
@@ -620,7 +664,9 @@ test.describe("MiniCode New Cell UI & Interactive Flow E2E Tests", () => {
     await expect(page.getByText("先核对生成文件与预览入口。")).toBeHidden();
     await expect(page.getByRole("region", { name: "附件摘要" })).toHaveCount(0);
     const generatedFiles = page.locator('[aria-label="生成文件"]');
-    await expect(generatedFiles.getByRole("button", { name: "diagram.svg 200 B" })).toBeVisible();
+    const generatedSvg = generatedFiles.getByRole("button", { name: "diagram.svg", exact: true });
+    await expect(generatedSvg).toBeVisible();
+    await expect(generatedSvg.locator(".assistant-cell-output-file-size")).toHaveText("200 B");
     await page.screenshot({ path: "../output/playwright/codex-layout-collapsed.png", fullPage: true });
     await page.getByRole("button", { name: "展开处理步骤" }).click();
     await expect(page.getByText("先核对生成文件与预览入口。")).toBeVisible();
@@ -644,7 +690,7 @@ test.describe("MiniCode New Cell UI & Interactive Flow E2E Tests", () => {
     await expect(page.locator('[data-zone="diff"] .diff-cell')).toHaveCount(1);
     await expect(page.locator('[data-zone="diff"] .diff-cell-header-stats')).toHaveText("+2-0");
     await page.screenshot({ path: "../output/playwright/codex-layout-expanded.png", fullPage: true });
-    await generatedFiles.getByRole("button", { name: "diagram.svg 200 B" }).click();
+    await generatedSvg.click();
     await expect(page.getByRole("img", { name: "diagram.svg" })).toBeVisible();
     await expect.poll(() => previewRequests).toBe(1);
     expect(artifactRequests).toBe(0);
@@ -802,7 +848,7 @@ test.describe("MiniCode New Cell UI & Interactive Flow E2E Tests", () => {
     expect(readPanelStyle.borderTopWidth).toBe("1px");
     expect(readPanelStyle.borderRadius).toBe("16px");
     expect(readPanelStyle.boxShadow).toBe("none");
-    expect(readPanelStyle.copyFontSize).toBeGreaterThanOrEqual(14);
+    expect(readPanelStyle.copyFontSize).toBe(14);
     expect(readPanelStyle.rowFontSize).toBeGreaterThanOrEqual(14);
 
     await page.evaluate(() => (window as any).__zustandStore.getState().setThemeMode("dark"));
@@ -833,6 +879,15 @@ test.describe("MiniCode New Cell UI & Interactive Flow E2E Tests", () => {
   });
 
   test("keeps one inline aggregate diff at the end of the process trace", async ({ page }) => {
+    const workspacePreviewRequests: string[] = [];
+    await page.route(/\/api\/workspace\/browser-preview/, async route => {
+      const requestedPath = new URL(route.request().url()).searchParams.get("path") || "";
+      workspacePreviewRequests.push(requestedPath);
+      await route.fulfill({ json: {
+        path: requestedPath, file_name: requestedPath.split(/[\\/]/).pop(), kind: "code", media_type: "text/plain",
+        content: `// workspace diff preview: ${requestedPath}`, content_hash: `preview-${requestedPath}`, has_native: false,
+      } });
+    });
     const composer = page.locator('textarea, input[placeholder*="message" i], [contenteditable="true"]').first();
     await composer.fill("分析前端输出，不要修改文件");
     await composer.press("Enter");
@@ -858,10 +913,66 @@ test.describe("MiniCode New Cell UI & Interactive Flow E2E Tests", () => {
     await expect(outcome.getByText("src.v2/App.tsx", { exact: true })).toBeVisible();
     await expect(outcome.getByText("index.html", { exact: true })).toBeVisible();
     await expect(outcome.locator(".diff-file-section")).toHaveCount(2);
-    await expect(outcome.locator(".diff-file-toggle")).toHaveCount(0);
+    const fileDisclosures = outcome.locator(".diff-file-toggle");
+    await expect(fileDisclosures).toHaveCount(2);
+    for (const disclosure of await fileDisclosures.all()) {
+      await expect(disclosure).toHaveAttribute("aria-expanded", "false");
+      expect(await disclosure.evaluate(node => getComputedStyle(node).opacity)).toBe("0");
+    }
+    await expect(outcome.locator(".diff-file-section-body, .inline-diff")).toHaveCount(0);
     await expect(outcome.locator(".inline-diff-line-added")).toHaveCount(0);
     await expect(outcome.getByRole("button", { name: "查看变更", exact: true })).toBeVisible();
     await expect(outcome.getByRole("button", { name: "撤销" })).toBeVisible();
+
+    const firstFileRow = outcome.locator(".diff-file-section-header").first();
+    const measureFileRow = () => firstFileRow.evaluate(node => {
+      const style = getComputedStyle(node);
+      const rect = (selector: string) => {
+        const value = node.querySelector(selector)!.getBoundingClientRect();
+        return { x: value.x, y: value.y, width: value.width, height: value.height, right: value.right };
+      };
+      return { height: node.getBoundingClientRect().height, gap: style.gap,
+        padding: [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft],
+        path: rect(".diff-cell-file-path"), stats: rect(".diff-cell-stats"), disclosure: rect(".diff-file-toggle") };
+    });
+    await outcome.screenshot({ path: test.info().outputPath("aggregate-default.png"), animations: "disabled" });
+    const defaultFileRow = await measureFileRow();
+    expect(defaultFileRow.height).toBe(36);
+    expect(defaultFileRow.gap).toBe("8px");
+    expect(defaultFileRow.padding).toEqual(["4px", "12px", "4px", "12px"]);
+    await firstFileRow.hover();
+    await outcome.screenshot({ path: test.info().outputPath("aggregate-hover.png"), animations: "disabled" });
+    const hoveredFileRow = await measureFileRow();
+    expect(hoveredFileRow.height).toBe(defaultFileRow.height);
+    expect(hoveredFileRow.gap).toBe(defaultFileRow.gap);
+    expect(hoveredFileRow.padding).toEqual(defaultFileRow.padding);
+    expect(hoveredFileRow.stats.x).toBe(defaultFileRow.stats.x);
+    expect(hoveredFileRow.stats.right).toBe(defaultFileRow.stats.right);
+    expect(hoveredFileRow.path.x).toBe(defaultFileRow.path.x);
+    expect(hoveredFileRow.path.width).toBe(defaultFileRow.path.width);
+    await test.info().attach("diff-row-geometry", { body: JSON.stringify({ defaultFileRow, hoveredFileRow,
+      statsRightDelta: hoveredFileRow.stats.right - defaultFileRow.stats.right }, null, 2), contentType: "application/json" });
+    await page.mouse.move(0, 0);
+
+    const reviewBeforeDisclosure = await page.evaluate(() => (window as any).__zustandStore.getState().diffReview);
+    await firstFileRow.hover();
+    await expect(fileDisclosures.first()).toHaveCSS("opacity", "1");
+    await expect(fileDisclosures.first()).toHaveCSS("pointer-events", "auto");
+    expect(await fileDisclosures.first().evaluate(element => {
+      const box = element.getBoundingClientRect();
+      return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest(".diff-file-toggle") === element;
+    })).toBe(true);
+    await fileDisclosures.first().click();
+    await expect(fileDisclosures.first()).toHaveAttribute("aria-expanded", "true");
+    await expect(fileDisclosures.nth(1)).toHaveAttribute("aria-expanded", "false");
+    await expect(outcome.locator(".diff-file-section-body")).toHaveCount(1);
+    await expect(outcome.locator(".inline-diff-line-added").first()).toBeVisible();
+    expect(await page.evaluate(() => (window as any).__zustandStore.getState().diffReview)).toEqual(reviewBeforeDisclosure);
+    await fileDisclosures.first().click();
+    await expect(fileDisclosures.first()).toHaveAttribute("aria-expanded", "false");
+    await expect(outcome.locator(".diff-file-section-body, .inline-diff")).toHaveCount(0);
+    await page.getByRole("button", { name: "收起处理步骤", exact: true }).focus();
+    await page.mouse.move(0, 0);
 
     const outcomeStyle = await outcome.evaluate((node) => {
       const style = getComputedStyle(node);
@@ -874,10 +985,180 @@ test.describe("MiniCode New Cell UI & Interactive Flow E2E Tests", () => {
         fileFontSize: Number.parseFloat(file.fontSize),
       };
     });
-    expect(outcomeStyle.borderWidth).toBe("1px");
-    expect(outcomeStyle.boxShadow).toBe("none");
+    expect(outcomeStyle.borderWidth).toBe("0px");
+    expect(outcomeStyle.boxShadow).toMatch(/0px 0px 0px 0\.5px$/);
     expect(outcomeStyle.titleFontSize).toBe(14);
     expect(outcomeStyle.fileFontSize).toBeGreaterThanOrEqual(14);
+
+    const fileSections = outcome.locator(".diff-file-section");
+    const firstFile = fileSections.nth(0);
+    const secondFile = fileSections.nth(1);
+    const firstToggle = firstFile.locator(".diff-file-toggle");
+    const secondToggle = secondFile.locator(".diff-file-toggle");
+    const firstFileNode = await firstFile.elementHandle();
+    const secondFileNode = await secondFile.elementHandle();
+    const collapsedGeometry = await outcome.evaluate((node) => {
+      const rect = node.getBoundingClientRect();
+      return { width: rect.width, height: rect.height };
+    });
+
+    await firstFile.locator(".diff-file-section-header").hover();
+    await firstToggle.click();
+    await expect(firstToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(secondToggle).toHaveAttribute("aria-expanded", "false");
+    await expect(firstFile.locator(".inline-diff")).toBeVisible();
+    await expect(firstFile.locator(".inline-diff-file")).toHaveAttribute("data-file-path", "src.v2/App.tsx");
+    await expect(secondFile.locator(".inline-diff")).toHaveCount(0);
+
+    await secondFile.locator(".diff-file-section-header").hover();
+    await secondToggle.click();
+    await expect(firstToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(secondToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(secondFile.locator(".inline-diff")).toBeVisible();
+    await expect(secondFile.locator(".inline-diff-file")).toHaveAttribute("data-file-path", "index.html");
+
+    await firstFile.locator(".diff-file-section-header").hover();
+    await firstToggle.click();
+    await expect(firstToggle).toHaveAttribute("aria-expanded", "false");
+    await expect(secondToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(firstFile.locator(".inline-diff")).toHaveCount(0);
+    await expect(secondFile.locator(".inline-diff")).toBeVisible();
+
+    await secondFile.locator(".diff-file-section-header").hover();
+    await secondToggle.click();
+    await expect(outcome.locator('.diff-file-toggle[aria-expanded="false"]')).toHaveCount(2);
+    await expect(outcome.locator(".inline-diff-line-added")).toHaveCount(0);
+    await expect(outcome.locator(".diff-cell")).toHaveCount(1);
+    await expect(processArea.locator(".diff-cell")).toHaveCount(0);
+    expect(await firstFileNode!.evaluate((node) => node === document.querySelectorAll('[data-zone="diff"] .diff-file-section')[0])).toBe(true);
+    expect(await secondFileNode!.evaluate((node) => node === document.querySelectorAll('[data-zone="diff"] .diff-file-section')[1])).toBe(true);
+    expect(await outcome.evaluate((node) => {
+      const rect = node.getBoundingClientRect();
+      return { width: rect.width, height: rect.height };
+    })).toEqual(collapsedGeometry);
+
+    await page.getByRole("button", { name: "收起处理步骤", exact: true }).focus();
+    await page.mouse.move(0, 0);
+
+    const firstFilePath = outcome.getByRole("button", { name: "src.v2/App.tsx", exact: true });
+    const secondFilePath = outcome.getByRole("button", { name: "index.html", exact: true });
+    const preview = page.locator(".diff-cell-hover-preview");
+    const reviewSelection = () => page.evaluate(() => {
+      const state = (window as any).__zustandStore.getState();
+      return { path: state.diffReview?.selectedPath, tab: state.rightStackTab };
+    });
+    await secondFilePath.click();
+    await expect.poll(reviewSelection).toEqual({ path: "index.html", tab: "diff" });
+    await expect(preview).toHaveCount(0);
+    await firstFileRow.locator(".diff-cell-stats").click();
+    await expect.poll(reviewSelection).toEqual({ path: "src.v2/App.tsx", tab: "diff" });
+    await expect(preview).toHaveCount(0);
+
+    const permanentTabState = (path: string) => page.evaluate(path => {
+      const state = (window as any).__zustandStore.getState();
+      const tab = state.workspaceFileTabs.find((value: any) => value.path === path);
+      return tab ? { path: tab.path, owner: tab.owner.conversationId, cwd: tab.owner.executionCwd.replaceAll("\\", "/"),
+        open: tab.open, preview: tab.isPreview, active: state.rightStackTab === `file:${tab.id}` } : null;
+    }, path);
+    await secondFilePath.click({ modifiers: ["Meta"] });
+    await expect.poll(() => permanentTabState("index.html")).toEqual({ path: "index.html", owner: "conv-cells",
+      cwd: "C:/Desktop/MiniCode", open: true, preview: false, active: true });
+    await expect(preview).toHaveCount(0);
+    await expect.poll(() => workspacePreviewRequests.some(path => path.replaceAll("\\", "/").endsWith("index.html"))).toBe(true);
+    await expect(page.getByRole("tabpanel").filter({ hasText: "workspace diff preview: index.html" })).toBeVisible();
+
+    const isMac = await page.evaluate(() => navigator.platform.includes("Mac"));
+    const beforeControl = await page.evaluate(() => {
+      const state = (window as any).__zustandStore.getState();
+      return { owner: state.conversationId, reviewPath: state.diffReview?.selectedPath, tab: state.rightStackTab, tabs: state.workspaceFileTabs };
+    });
+    await page.evaluate(() => {
+      (window as any).__diffControlEvents = [];
+      for (const type of ["click", "contextmenu"]) document.addEventListener(type, event => {
+        const mouse = event as MouseEvent;
+        (window as any).__diffControlEvents.push({ type, ctrl: mouse.ctrlKey, meta: mouse.metaKey,
+          target: (event.target as Element).closest(".diff-cell-file-path")?.getAttribute("aria-label") });
+      }, true);
+    });
+    await firstFilePath.click({ modifiers: ["Control"] });
+    const controlEvents = await page.evaluate(() => (window as any).__diffControlEvents);
+    if (isMac) {
+      // macOS translates Control + primary click to a contextmenu gesture without dispatching click.
+      expect(controlEvents).toEqual([{ type: "contextmenu", ctrl: true, meta: false, target: "src.v2/App.tsx" }]);
+      expect(await page.evaluate(() => {
+        const state = (window as any).__zustandStore.getState();
+        return { owner: state.conversationId, reviewPath: state.diffReview?.selectedPath, tab: state.rightStackTab, tabs: state.workspaceFileTabs };
+      })).toEqual(beforeControl);
+      await expect(preview).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await firstFilePath.click({ modifiers: ["Meta"] });
+    } else {
+      expect(controlEvents).toEqual([{ type: "click", ctrl: true, meta: false, target: "src.v2/App.tsx" }]);
+    }
+    await test.info().attach("diff-control-platform-events", { body: JSON.stringify({ isMac, controlEvents }, null, 2), contentType: "application/json" });
+    await expect.poll(() => permanentTabState("src.v2/App.tsx")).toEqual({ path: "src.v2/App.tsx", owner: "conv-cells",
+      cwd: "C:/Desktop/MiniCode", open: true, preview: false, active: true });
+    await expect(preview).toHaveCount(0);
+    await expect.poll(() => workspacePreviewRequests.some(path => path.replaceAll("\\", "/").endsWith("src.v2/App.tsx"))).toBe(true);
+    await expect(page.getByRole("tabpanel").filter({ hasText: "workspace diff preview: src.v2/App.tsx" })).toBeVisible();
+    const permanentIds = await page.evaluate(() => (window as any).__zustandStore.getState().workspaceFileTabs
+      .filter((tab: any) => tab.owner.conversationId === "conv-cells").map((tab: any) => ({ id: tab.id, path: tab.path })));
+    expect(permanentIds).toHaveLength(2);
+    await secondFilePath.click({ modifiers: ["Meta"] });
+    await expect.poll(() => permanentTabState("index.html")).toEqual({ path: "index.html", owner: "conv-cells",
+      cwd: "C:/Desktop/MiniCode", open: true, preview: false, active: true });
+    expect(await page.evaluate(() => (window as any).__zustandStore.getState().workspaceFileTabs
+      .filter((tab: any) => tab.owner.conversationId === "conv-cells").map((tab: any) => ({ id: tab.id, path: tab.path })))).toEqual(permanentIds);
+
+    // Real keyboard navigation must retain immediate focus previews and each file's independent disclosure.
+    await page.mouse.move(0, 0);
+    await fileDisclosures.first().focus();
+    await page.keyboard.press("Shift+Tab");
+    await expect(firstFilePath).toBeFocused();
+    await expect(preview).toBeVisible();
+    await expect(preview).toHaveAttribute("aria-label", "src.v2/App.tsx");
+    await page.keyboard.press("Tab");
+    await expect(fileDisclosures.first()).toBeFocused();
+    await expect(preview).toHaveCount(0);
+    await page.keyboard.press("Shift+Tab");
+    await expect(firstFilePath).toBeFocused();
+    await expect(preview).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect.poll(reviewSelection).toEqual({ path: "src.v2/App.tsx", tab: "diff" });
+    await expect(preview).toHaveCount(0);
+    await page.keyboard.press("Tab");
+    await expect(fileDisclosures.first()).toBeFocused();
+    await expect(preview).toHaveCount(0);
+    await page.keyboard.press("Enter");
+    await expect(fileDisclosures.first()).toHaveAttribute("aria-expanded", "true");
+    await expect(fileDisclosures.nth(1)).toHaveAttribute("aria-expanded", "false");
+    await expect(outcome.locator(".diff-file-section-body")).toHaveCount(1);
+    await expect(preview).toHaveCount(0);
+    await page.keyboard.press("Space");
+    await expect(fileDisclosures.first()).toHaveAttribute("aria-expanded", "false");
+    await expect(outcome.locator(".diff-file-section-body")).toHaveCount(0);
+    await expect.poll(reviewSelection).toEqual({ path: "src.v2/App.tsx", tab: "diff" });
+    await page.keyboard.press("Tab");
+    await expect(secondFilePath).toBeFocused();
+    await expect(preview).toBeVisible();
+    await expect(preview).toHaveAttribute("aria-label", "index.html");
+    await page.keyboard.press("Space");
+    await expect.poll(reviewSelection).toEqual({ path: "index.html", tab: "diff" });
+    await expect(preview).toHaveCount(0);
+
+    // Pointer hover remains delayed, and clicking inside the portal still opens its selected file.
+    await page.getByRole("button", { name: "收起处理步骤", exact: true }).focus();
+    await page.mouse.move(0, 0);
+    const hoverStartedAt = Date.now();
+    await firstFileRow.hover();
+    await expect(preview).toHaveCount(0);
+    await expect(preview).toBeVisible({ timeout: 2000 });
+    expect(Date.now() - hoverStartedAt).toBeGreaterThanOrEqual(700);
+    await preview.locator(".diff-cell-hover-header > span").first().click();
+    await expect.poll(reviewSelection).toEqual({ path: "src.v2/App.tsx", tab: "diff" });
+    await expect(preview).toHaveCount(0);
+    await test.info().attach("diff-interaction-state", { body: JSON.stringify({ permanentIds, workspacePreviewRequests,
+      review: await reviewSelection(), keyboardDisclosure: await fileDisclosures.first().getAttribute("aria-expanded") }, null, 2), contentType: "application/json" });
   });
 
   test("projects Search, Fetch, and git status in one ordered expandable tool stream", async ({ page }) => {

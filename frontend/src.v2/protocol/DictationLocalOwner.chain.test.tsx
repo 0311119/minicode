@@ -27,7 +27,7 @@ const nativePreferences = {
   set: vi.fn(async (patch: Partial<DesktopPreferences>) => { preferences = { ...preferences, ...patch }; preferenceListeners.forEach(listener => listener(preferences)); return preferences; }),
   onChanged: (listener: (value: DesktopPreferences) => void) => { preferenceListeners.add(listener); return () => { preferenceListeners.delete(listener); }; },
 };
-var nativeDesktop = { dictation: bridge, preferences: nativePreferences };
+var nativeDesktop = { dictation: bridge, preferences: nativePreferences, platformInfo: { isDesktop: true, platform: "darwin", arch: "arm64" } };
 vi.mock("../desktop/runtime", async original => ({
   ...await original<typeof import("../desktop/runtime")>(),
   desktop: () => nativeDesktop, isDesktop: () => true,

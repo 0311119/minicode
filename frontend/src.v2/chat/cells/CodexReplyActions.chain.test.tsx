@@ -8,7 +8,10 @@ import type { ClientCommand } from "../../protocol/events";
 import { AssistantMarkdownCell } from "./AssistantMarkdownCell";
 
 const mocks = vi.hoisted(() => ({ clipboard: vi.fn(async () => {}), toast: vi.fn() }));
-vi.mock("../messages/MarkdownRenderer", () => ({ MarkdownRenderer: ({ content }: { content: string }) => <p>{content}</p> }));
+vi.mock("../messages/MarkdownRenderer", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../messages/MarkdownRenderer")>(),
+  MarkdownRenderer: ({ content }: { content: string }) => <p>{content}</p>,
+}));
 vi.mock("../../overlays/ToastContainer", () => ({ pushToast: mocks.toast }));
 const initial = useAppStore.getState();
 const commands: ClientCommand[] = [];

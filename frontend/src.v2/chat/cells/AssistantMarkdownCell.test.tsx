@@ -678,6 +678,56 @@ describe("AssistantMarkdownCell generated files", () => {
     expect(screen.getByRole("button", { name: "test.docx" })).toBeTruthy();
     expect(screen.queryByLabelText("生成文件")).toBeNull();
   });
+
+  it("groups standalone links to actual deliverables into one resource card block", () => {
+    const markdownSource = "三份成稿已完成。\n\n[Milmer](outputs/Milmer.pptx)\n\n[CLMER](outputs/CLMER.pptx)\n\n[FetchEEG](outputs/FetchEEG.pptx)\n\n表格和文字可编辑。";
+    const answer = cell({
+      markdownSource,
+      attachments: ["Milmer", "CLMER", "FetchEEG"].map(name => ({ path: `outputs/${name}.pptx`, size: 2048, isImage: false })),
+    });
+    const { container } = render(<AssistantMarkdownCell cell={answer} workspaceRoot="/work/decks" conversationId="conv-decks" />);
+
+    expect(container.querySelectorAll(".assistant-cell-output-files")).toHaveLength(1);
+    expect(container.querySelectorAll(".assistant-cell-output-file-row")).toHaveLength(3);
+    expect(container.querySelectorAll(".md-file-chip")).toHaveLength(0);
+    expect(screen.getByText("三份成稿已完成。")).toBeTruthy();
+    expect(screen.getByText("表格和文字可编辑。")).toBeTruthy();
+    expect(answer.markdownSource).toBe(markdownSource);
+    fireEvent.click(screen.getByRole("button", { name: "CLMER.pptx", exact: true }));
+    expect(openWorkspaceFilePreviewMock).toHaveBeenCalledWith(expect.objectContaining({
+      path: "outputs/CLMER.pptx", workspaceRoot: "/work/decks", conversationId: "conv-decks",
+    }));
+  });
+
+  it("matches reference links by workspace identity while retaining unrelated prose and code", () => {
+    const { container } = render(<AssistantMarkdownCell workspaceRoot="C:/work/decks" cell={cell({
+      markdownSource: "[演示稿][deck]\n\n[deck]: outputs/Result.pptx\n\n[说明](outputs/notes.md)\n\n```md\n[示例](outputs/Result.pptx)\n```",
+      attachments: [{ path: "C:\\work\\decks\\outputs\\result.pptx", size: 1024, isImage: false }],
+    })} />);
+
+    expect(container.querySelectorAll(".assistant-cell-output-file-row")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "result.pptx", exact: true })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "说明", exact: true })).toBeTruthy();
+    expect(container.querySelector("code")?.textContent).toContain("[示例](outputs/Result.pptx)");
+  });
+
+  it("keeps embedded images in the answer and projects file links on both sides of artifacts", () => {
+    const { container } = render(<AssistantMarkdownCell workspaceRoot="/work" cell={cell({
+      markdownSource: "",
+      markdownBeforeArtifacts: "![Chart](outputs/chart.png)\n\n[Deck](outputs/deck.pptx)",
+      markdownAfterArtifacts: "[Report](outputs/report.pdf)",
+      attachments: [
+        { path: "/work/outputs/chart.png", size: 2048, isImage: true },
+        { path: "/work/outputs/deck.pptx", size: 1024, isImage: false },
+        { path: "/work/outputs/report.pdf", size: 512, isImage: false },
+      ],
+    })} />);
+
+    expect(screen.getByRole("img", { name: "Chart", exact: true })).toBeTruthy();
+    expect(container.querySelectorAll(".assistant-cell-output-file-row")).toHaveLength(2);
+    expect(container.querySelectorAll(".md-file-chip")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "chart.png", exact: true })).toBeNull();
+  });
 });
 
 describe("AssistantMarkdownCell run cancellation", () => {

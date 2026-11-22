@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { FooterRow } from "./FooterRow";
+import { ComposerTextarea } from "./ComposerTextarea";
 import { uploadComposerFiles } from "./uploads";
 import { showChoice, showConfirm } from "../overlays/DialogService";
 import { handleSessionEvent } from "../chat/sessionEvents";
@@ -55,6 +56,35 @@ vi.mock("../overlays/DialogService", () => ({
 vi.mock("../overlays/ToastContainer", () => ({
   pushToast: vi.fn(),
 }));
+
+function reasoningControl() {
+  return screen.getByRole("menuitem", { name: "推理强度" });
+}
+
+function reasoningThumb() {
+  return document.querySelector<HTMLElement>(".composer-effort-thumb-input")!;
+}
+
+function prepareSliderPointer() {
+  const thumb = reasoningThumb();
+  const root = thumb.closest<HTMLElement>(".composer-effort-root")!;
+  for (const element of [root, thumb]) {
+    const captured = new Set<number>();
+    Object.defineProperties(element, {
+      setPointerCapture: { configurable: true, value: vi.fn((id: number) => captured.add(id)) },
+      hasPointerCapture: { configurable: true, value: vi.fn((id: number) => captured.has(id)) },
+      releasePointerCapture: { configurable: true, value: vi.fn((id: number) => captured.delete(id)) },
+    });
+  }
+  return { root, thumb, bounds: root.getBoundingClientRect() };
+}
+
+function chooseEffortIndex(index: number) {
+  const { root, thumb, bounds } = prepareSliderPointer();
+  const clientX = bounds.left + bounds.width * index / Number(thumb.getAttribute("aria-valuemax"));
+  fireEvent.pointerDown(root, { pointerId: 1, button: 0, buttons: 1, clientX, clientY: bounds.top + bounds.height / 2 });
+  fireEvent.pointerUp(root, { pointerId: 1, button: 0, buttons: 0, clientX });
+}
 
 describe("FooterRow permission picker", () => {
   it.each(["conversation.switched", "session.restored", "session.synced", "conversation.list", "task.update", "runtime.capabilities"])(
@@ -145,6 +175,27 @@ describe("FooterRow permission picker", () => {
     await waitFor(() => expect(sendClientCommand).toHaveBeenCalledWith({ type: "git.pr_automation.set", conversation_id: "conv-footer", workspace_root: "C:/project", auto_fix: true }));
   });
   beforeEach(() => {
+    vi.stubGlobal("PointerEvent", class extends MouseEvent {
+      pointerId: number;
+      pointerType: string;
+      constructor(type: string, init: PointerEventInit = {}) {
+        super(type, init);
+        this.pointerId = init.pointerId ?? 0;
+        this.pointerType = init.pointerType ?? "mouse";
+      }
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("composer-effort-root") ? 230 : this.classList.contains("composer-model-select") ? 128 : 254;
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("composer-model-view-panel") ? this.querySelector(".composer-model-options") ? 220 : 96 : 28;
+    });
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.classList.contains("composer-model-select")) return new DOMRect(850, 700, 128, 28);
+      if (this.classList.contains("composer-effort-root")) return new DOMRect(736, 658, 230, 28);
+      return new DOMRect(0, 0, 254, 96);
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     reasoningPreference.enabled = ["low", "medium", "high", "xhigh", "max", "ultra"];
     useAppStore.setState({
       permissionMode: "auto",
@@ -153,6 +204,9 @@ describe("FooterRow permission picker", () => {
       defaultModelSelection: null,
       modelSelectionMode: null,
       availableModelOptions: [],
+      availableModelLabels: {},
+      modelsSource: "live",
+      reducedMotion: true,
       currentProvider: "openai",
       currentProviderId: "openai_official",
       currentProviderBaseUrl: "https://api.openai.com/v1",
@@ -182,6 +236,7 @@ describe("FooterRow permission picker", () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.clearAllMocks();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -253,7 +308,7 @@ describe("FooterRow permission picker", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "选择模型" }));
     expect(screen.getByText("尚未配置模型")).toBeTruthy();
-    fireEvent.click(screen.getByRole("option", { name: "配置模型…" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "配置模型…" }));
     expect(useAppStore.getState().settingsOpen).toBe(true);
     expect(useAppStore.getState().settingsTab).toBe("provider");
   });
@@ -269,22 +324,25 @@ describe("FooterRow permission picker", () => {
     expect(onSend).toHaveBeenCalledTimes(1);
   });
 
-  it("shows the context budget control in compact code mode", () => {
+  it("shows the actual context glyph in compact code mode", () => {
     useAppStore.setState({ contextUsage: { used: 1_000, limit: 10_000 } });
 
     render(<FooterRow sendState="idle" onSend={() => {}} compact />);
 
-    expect(screen.getByLabelText("查看会话用量详情")).toBeTruthy();
+    expect(screen.getByRole("img", { name: "上下文占用：10%" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "查看会话用量详情" })).toBeNull();
   });
 
-  it("shows a known scalar budget feed without context or buckets and inspects its current owner", () => {
+  it("does not use a task budget as context usage or expose a manual inspect button", () => {
     useAppStore.setState({ totalBudgetPercent: 0 });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     expect(screen.queryByRole("meter")).toBeNull();
     act(() => useAppStore.getState().setBudget([], 0.75));
-    expect(screen.getByRole("meter", { name: "会话用量 75%" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "查看会话用量详情" }));
-    expect(sendClientCommand).toHaveBeenCalledWith({ type: "session.usage.inspect", conversation_id: "conv-footer", source: "usage_ring" });
+    expect(screen.queryByRole("img", { name: /^上下文占用：/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "查看会话用量详情" })).toBeNull();
+    act(() => useAppStore.setState({ contextUsage: { used: 0, limit: 128_000 } }));
+    expect(screen.getByRole("img", { name: "上下文占用：0%" })).toBeTruthy();
+    expect(sendClientCommand).toHaveBeenCalledWith({ type: "session.usage.inspect", conversation_id: "conv-footer", source: "usage_ring_auto", silent: true });
   });
 
   it("refreshes context usage automatically when the app mode changes", async () => {
@@ -325,13 +383,13 @@ describe("FooterRow permission picker", () => {
     });
     expect(usageRequests()).toHaveLength(0);
     expect(useAppStore.getState().contextUsage).toMatchObject({ used: 19791, limit: 0 });
-    expect(screen.getByRole("meter", { name: "用量暂无数据" })).toBeTruthy();
+    expect(screen.queryByRole("img", { name: /^上下文占用：/ })).toBeNull();
     act(() => { handleSessionEvent({ type: "conversation.switched", conversation_id: conversation.id, conversation, is_hydrating: false } as never, buffers); });
     expect(usageRequests()).toHaveLength(1);
     expect(usageRequests()[0][0]).toEqual({ type: "session.usage.inspect", conversation_id: conversation.id, source: "usage_ring_auto", silent: true });
     act(() => { handleRuntimeEvent({ type: "context_usage", conversation_id: conversation.id, used: 19791, limit: 720000,
       ledger: conversation.context_snapshot.context_ledger } as never); });
-    expect(screen.getByRole("meter", { name: "会话用量 3%" })).toBeTruthy();
+    expect(screen.getByRole("img", { name: "上下文占用：3%" })).toBeTruthy();
     expect(useAppStore.getState().contextUsage).toMatchObject({ used: 19791, limit: 720000 });
     act(() => { handleSessionEvent({ type: "session.synced", active_conversation_id: conversation.id, active_conversation: conversation,
       session: { active_conversation_id: conversation.id }, synced: true } as never, buffers); });
@@ -441,7 +499,7 @@ describe("FooterRow permission picker", () => {
 
     fireEvent(document, new CustomEvent("open-model-menu"));
 
-    expect(screen.getByRole("option", { name: "5" })).toBeTruthy();
+    expect(screen.getByRole("menuitemradio", { name: "5" })).toBeTruthy();
     expect(screen.queryByText("配置模型…")).toBeNull();
   });
 
@@ -460,7 +518,8 @@ describe("FooterRow permission picker", () => {
 
     fireEvent(document, new CustomEvent("open-model-menu"));
 
-    expect(screen.getAllByText("mimo-v2.5-pro")).toHaveLength(2);
+    expect(screen.getByRole("menuitemradio", { name: "mimo-v2.5-pro", exact: true })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "选择模型" }).querySelectorAll('[role="menuitemradio"]')).toHaveLength(1);
     expect(screen.queryByText("gpt-5.5")).toBeNull();
     expect(screen.queryByText("gpt-5.4")).toBeNull();
     expect(screen.queryByText("配置模型…")).toBeNull();
@@ -478,7 +537,7 @@ describe("FooterRow permission picker", () => {
     render(<FooterRow sendState="disabled" onSend={() => {}} />);
 
     fireEvent(document, new CustomEvent("open-model-menu"));
-    fireEvent.click(screen.getByRole("option", { name: "5" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "5" }));
 
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
       type: "llm.model.set",
@@ -486,6 +545,69 @@ describe("FooterRow permission picker", () => {
       model: "gpt-5",
       selection_mode: "model",
     }, "model.set"));
+  });
+
+  it.each(["model", "default"] as const)("reselects the current %s option without rewriting configuration or the composer draft", async (mode) => {
+    const attachments = [{ id: "retained-image", name: "retained.png", type: "image/png", size: 123, status: "ready" as const }];
+    useAppStore.setState({
+      workingDirectory: "C:/model-selection", modelSelectionMode: mode,
+      defaultModelSelection: { provider: "openai", model: "gpt-5", reasoningEffort: "high", conversationId: "conv-footer", workingDirectory: "C:/model-selection" },
+      availableModels: ["gpt-5"], availableModelLabels: {}, modelsSource: "live",
+      availableModelOptions: [{ model: "gpt-5", reasoningEffortLevels: ["low", "high"], defaultReasoningEffort: "high" }],
+      runtimeCapabilities: { provider_capabilities: { model: "gpt-5", reasoning_effort_supported: true, reasoning_effort_levels: ["low", "high"] } },
+      draft: "菜单键盘保留内容", attachments,
+    });
+    render(<FooterRow sendState="idle" onSend={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "模型与推理强度：5，高" }));
+    const menu = screen.getByRole("menu", { name: "模型与推理强度" });
+    await waitFor(() => expect(document.activeElement).toBe(reasoningControl()));
+    fireEvent.click(screen.getByRole("menuitem", { name: "选择模型" }));
+    const selected = screen.getByRole("menuitemradio", { name: mode === "default" ? "默认" : "5", exact: true });
+    await waitFor(() => expect(document.activeElement).toBe(selected));
+    fireEvent.click(selected);
+    await waitFor(() => expect(document.activeElement).toBe(reasoningControl()));
+    expect(screen.getByRole("menu", { name: "模型与推理强度" })).toBe(menu);
+    expect(selected.getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByRole("group", { name: "选择模型" })).toBeNull();
+    expect(useAppStore.getState()).toMatchObject({ currentModel: "gpt-5", modelSelectionMode: mode, effortLevel: "high", draft: "菜单键盘保留内容" });
+    expect(useAppStore.getState().attachments).toBe(attachments);
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+    expect(showChoice).not.toHaveBeenCalled();
+    expect(showConfirm).not.toHaveBeenCalled();
+  });
+
+  it("persists an explicit selection when its model matches the current Default model", async () => {
+    const attachments = [{ id: "retained-file", name: "notes.txt", type: "text/plain", size: 23, status: "ready" as const }];
+    useAppStore.setState({
+      workingDirectory: "C:/model-selection", modelSelectionMode: "default",
+      defaultModelSelection: { provider: "openai", model: "gpt-5", reasoningEffort: "high", conversationId: "conv-footer", workingDirectory: "C:/model-selection" },
+      availableModels: ["gpt-5"], availableModelLabels: {}, modelsSource: "live",
+      availableModelOptions: [{ model: "gpt-5", reasoningEffortLevels: ["low", "high"], defaultReasoningEffort: "high" }],
+      runtimeCapabilities: { provider_capabilities: { model: "gpt-5", reasoning_effort_supported: true, reasoning_effort_levels: ["low", "high"] } },
+      draft: "Keep the model-mode draft", attachments,
+    });
+    const buffers = { textStreamBuffer: { destroy: vi.fn() }, thinkingStreamBuffer: { destroy: vi.fn() } } as Parameters<typeof handleSessionEvent>[1];
+    vi.mocked(sendClientCommandAwaitResult).mockImplementationOnce(async () => {
+      handleSessionEvent({ type: "llm.model.updated", conversation_id: "conv-footer", current_model: "gpt-5", effective_reasoning_effort: "high", model_selection_mode: "model" }, buffers);
+      return { type: "command.result", command: "model.set", level: "success", message: "", data: {} };
+    });
+    render(<FooterRow sendState="idle" onSend={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "模型与推理强度：5，高" }));
+    const menu = screen.getByRole("menu", { name: "模型与推理强度" });
+    await waitFor(() => expect(document.activeElement).toBe(reasoningControl()));
+    fireEvent.click(screen.getByRole("menuitem", { name: "选择模型" }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("menuitemradio", { name: "默认", exact: true })));
+    const selected = screen.getByRole("menuitemradio", { name: "5", exact: true });
+    fireEvent.click(selected);
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledExactlyOnceWith({
+      type: "llm.model.set", model: "gpt-5", selection_mode: "model", conversation_id: "conv-footer",
+    }, "model.set"));
+    expect(useAppStore.getState()).toMatchObject({ currentModel: "gpt-5", modelSelectionMode: "model", draft: "Keep the model-mode draft" });
+    expect(useAppStore.getState().attachments).toBe(attachments);
+    await waitFor(() => expect(document.activeElement).toBe(reasoningControl()));
+    expect(screen.getByRole("menu", { name: "模型与推理强度" })).toBe(menu);
+    expect(selected.getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByRole("group", { name: "选择模型" })).toBeNull();
   });
 
   it("offers configuration when no models are available and retains an open settings dialog", async () => {
@@ -512,7 +634,7 @@ describe("FooterRow permission picker", () => {
     fireEvent.click(screen.getByTitle("gpt-5"));
 
     expect(document.querySelector(".mc-dropdown-menu.composer-picker-menu")).toBeTruthy();
-    expect(screen.getByRole("option", { name: "5 Mini" })).toBeTruthy();
+    expect(screen.getByRole("menuitemradio", { name: "5 Mini" })).toBeTruthy();
   });
 
   it("keeps runtime sandbox metadata out of the permission control", () => {
@@ -581,8 +703,8 @@ describe("FooterRow permission picker", () => {
     const trigger = screen.getByTitle("fixed-model");
     expect(trigger.querySelector(".composer-model-trigger-effort")).toBeNull();
     fireEvent.click(trigger);
-    expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
-    expect(screen.queryByRole("slider")).toBeNull();
+    expect(screen.getByRole("group", { name: "选择模型" })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: "推理强度" })).toBeNull();
   });
 
   it("hides reasoning effort until the runtime confirms model support", () => {
@@ -606,26 +728,21 @@ describe("FooterRow permission picker", () => {
     expect(screen.queryByTitle(/推理强度：/)).toBeNull();
   });
 
-  it("shows only runtime-supported reasoning effort levels", () => {
+  it("uses only the real reasoning ladder, including provider-defined levels", async () => {
     reasoningPreference.enabled = ["low", "focused", "ultra"];
-    useAppStore.setState({
-      effortLevel: "focused",
-      runtimeCapabilities: {
-        provider_capabilities: {
-          reasoning_effort: true,
-          reasoning_effort_levels: ["low", "focused", "ultra"],
-        },
-      },
-    });
-
+    useAppStore.setState({ effortLevel: "focused", runtimeCapabilities: { provider_capabilities: {
+      reasoning_effort: true, reasoning_effort_levels: ["low", "focused", "ultra"],
+    } } });
     render(<FooterRow sendState="disabled" onSend={() => {}} />);
-
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
-    const slider = screen.getByRole("slider");
-    expect(slider.getAttribute("max")).toBe("2");
-    for (const [index, label] of ["轻度", "focused", "Ultra"].entries()) {
-      fireEvent.change(slider, { target: { value: String(index) } });
-      expect(slider.getAttribute("aria-valuetext")).toBe(label);
+    const thumb = reasoningThumb();
+    expect(thumb.getAttribute("aria-valuemax")).toBe("2");
+    expect(document.querySelectorAll(".composer-effort-dot")).toHaveLength(3);
+    for (const [index, level, label] of [[0, "low", "轻度"], [1, "focused", "focused"], [2, "ultra", "Ultra"]] as const) {
+      chooseEffortIndex(index);
+      expect(thumb.getAttribute("aria-valuetext")).toBe(label);
+      await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenLastCalledWith(
+        expect.objectContaining({ reasoning_effort: level }), "effort"));
     }
     expect(screen.queryByRole("button", { name: "恢复中等推理强度" })).toBeNull();
   });
@@ -644,8 +761,8 @@ describe("FooterRow permission picker", () => {
     render(<FooterRow sendState="idle" onSend={() => {}} />);
 
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
-    fireEvent.change(screen.getByRole("slider"), { target: { value: "3" } });
-    fireEvent.pointerUp(screen.getByRole("slider"));
+    chooseEffortIndex(3);
+    fireEvent.pointerUp(reasoningThumb());
 
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
       type: "llm.config.set",
@@ -670,14 +787,14 @@ describe("FooterRow permission picker", () => {
     render(<FooterRow sendState="idle" onSend={() => {}} />);
 
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
-    const slider = screen.getByRole("slider");
+    const slider = reasoningThumb();
     expect(slider.getAttribute("aria-valuetext")).toBe("Ultra");
-    expect(slider.getAttribute("max")).toBe("5");
-    fireEvent.change(slider, { target: { value: "4" } });
+    expect(slider.getAttribute("aria-valuemax")).toBe("5");
+    chooseEffortIndex(4);
     fireEvent.pointerUp(slider);
-    expect(screen.getByRole("slider")).toBe(slider);
+    expect(reasoningThumb()).toBe(slider);
     expect(slider.getAttribute("aria-valuetext")).toBe("Max");
-    fireEvent.change(slider, { target: { value: "5" } });
+    chooseEffortIndex(5);
     fireEvent.pointerUp(slider);
     expect(slider.getAttribute("aria-valuetext")).toBe("Ultra");
   });
@@ -692,22 +809,22 @@ describe("FooterRow permission picker", () => {
     const control = screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，Ultra" });
     expect(control.title).toBe("选择推理强度");
     fireEvent.click(control);
-    expect(screen.getByRole("slider").getAttribute("aria-valuetext")).toBe("Ultra");
-    expect(screen.getByRole("slider").getAttribute("max")).toBe("5");
+    expect(reasoningThumb().getAttribute("aria-valuetext")).toBe("Ultra");
+    expect(reasoningThumb().getAttribute("aria-valuemax")).toBe("5");
   });
 
-  it("filters every declared level through visibility preferences while preserving the real current effort and capability data", () => {
+  it("opens the model page when the saved effort is hidden without substituting another slider position", () => {
     const capability = { model: "gpt-6.1-sol", reasoning_effort_supported: true, reasoning_effort_levels: ["low", "focused", "high", "max", "ultra"] };
     reasoningPreference.enabled = ["low", "medium", "high", "xhigh"];
     useAppStore.setState({ currentModel: "gpt-6.1-sol", effortLevel: "max", draft: "Keep the current input", runtimeCapabilities: { provider_capabilities: capability } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，Max" }));
-    expect(screen.queryByRole("slider")).toBeNull();
-    expect(screen.queryByRole("option", { name: "focused" })).toBeNull();
-    expect(screen.getByRole("option", { name: "轻度" })).toBeTruthy();
-    expect(screen.getByRole("option", { name: "高" })).toBeTruthy();
-    expect(screen.queryByRole("option", { name: "Max" })).toBeNull();
-    expect(screen.queryByRole("option", { name: "Ultra" })).toBeNull();
+    const trigger = screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，Max" });
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("menuitem", { name: "推理强度" })).toBeNull();
+    expect(document.querySelector(".composer-effort-thumb-input")).toBeNull();
+    expect(screen.getByRole("group", { name: "选择模型" })).toBeTruthy();
+    expect(screen.getByRole("menuitemradio", { name: "6.1 Sol", exact: true })).toBeTruthy();
+    expect(trigger.querySelector(".composer-model-trigger-effort")?.textContent).toBe("Max");
     expect(useAppStore.getState()).toMatchObject({ currentModel: "gpt-6.1-sol", effortLevel: "max", draft: "Keep the current input" });
     expect(useAppStore.getState().runtimeCapabilities?.provider_capabilities).toBe(capability);
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
@@ -719,16 +836,16 @@ describe("FooterRow permission picker", () => {
     } } });
     const view = render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，高" }));
-    expect(screen.getByRole("slider").getAttribute("max")).toBe("5");
+    expect(reasoningThumb().getAttribute("aria-valuemax")).toBe("5");
     reasoningPreference.enabled = ["low", "medium", "high", "xhigh"];
     view.rerender(<FooterRow sendState="idle" onSend={() => {}} />);
-    expect(screen.getByRole("slider").getAttribute("max")).toBe("3");
-    expect(screen.getByRole("slider").getAttribute("aria-valuetext")).toBe("高");
+    expect(reasoningThumb().getAttribute("aria-valuemax")).toBe("3");
+    expect(reasoningThumb().getAttribute("aria-valuetext")).toBe("高");
     expect(useAppStore.getState().effortLevel).toBe("high");
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   });
 
-  it("filters Off, Minimal and ordinary levels by the same preference as Max and Ultra", () => {
+  it("filters Off, Minimal and ordinary levels through the same real visibility preference", async () => {
     const capability = { model: "gpt-6.1-sol", reasoning_effort_supported: true,
       reasoning_effort_levels: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "focused"] };
     reasoningPreference.enabled = ["off", "minimal", "high"];
@@ -736,15 +853,18 @@ describe("FooterRow permission picker", () => {
       runtimeCapabilities: { provider_capabilities: capability } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，最低" }));
-    const slider = screen.getByRole("slider");
-    expect(slider.getAttribute("max")).toBe("2");
-    for (const [index, label] of ["无", "最低", "高"].entries()) {
-      fireEvent.change(slider, { target: { value: String(index) } });
-      expect(slider.getAttribute("aria-valuetext")).toBe(label);
+    const thumb = reasoningThumb();
+    expect(thumb.getAttribute("aria-valuemax")).toBe("2");
+    expect(document.querySelectorAll(".composer-effort-dot")).toHaveLength(3);
+    for (const [index, level, label] of [[0, "off", "无"], [1, "minimal", "最低"]] as const) {
+      chooseEffortIndex(index);
+      expect(thumb.getAttribute("aria-valuetext")).toBe(label);
+      await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenLastCalledWith(
+        expect.objectContaining({ reasoning_effort: level }), "effort"));
     }
     expect(useAppStore.getState()).toMatchObject({ currentModel: "gpt-6.1-sol", effortLevel: "minimal", draft: "Keep all-level input" });
     expect(useAppStore.getState().runtimeCapabilities?.provider_capabilities).toBe(capability);
-    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2);
   });
 
   it("keeps declared efforts available when no native visibility preference has been produced", () => {
@@ -754,7 +874,7 @@ describe("FooterRow permission picker", () => {
     } } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，高" }));
-    expect(screen.getByRole("slider").getAttribute("max")).toBe("5");
+    expect(reasoningThumb().getAttribute("aria-valuemax")).toBe("5");
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   });
 
@@ -765,9 +885,9 @@ describe("FooterRow permission picker", () => {
     } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /^模型与推理强度：/ }));
-    const slider = screen.getByRole("slider");
-    expect(slider.getAttribute("max")).toBe("5");
-    fireEvent.change(slider, { target: { value: String(levels.indexOf(level)) } });
+    const slider = reasoningThumb();
+    expect(slider.getAttribute("aria-valuemax")).toBe("5");
+    chooseEffortIndex(levels.indexOf(level));
     fireEvent.pointerUp(slider);
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
       type: "llm.config.set", provider: "custom", conversation_id: "conv-footer",
@@ -798,12 +918,12 @@ describe("FooterRow permission picker", () => {
     expect(screen.queryByText("中（不支持）")).toBeNull();
 
     fireEvent.click(pill);
-    const slider = screen.getByRole("slider");
+    const slider = reasoningThumb();
     expect(slider.getAttribute("aria-valuetext")).toBe("最低");
-    fireEvent.change(slider, { target: { value: "2" } });
+    chooseEffortIndex(2);
     fireEvent.pointerUp(slider);
-    expect(screen.getByRole("slider")).toBe(slider);
-    fireEvent.change(slider, { target: { value: "0" } });
+    expect(reasoningThumb()).toBe(slider);
+    chooseEffortIndex(0);
     fireEvent.pointerUp(slider);
     expect(slider.getAttribute("aria-valuetext")).toBe("最低");
   });
@@ -824,24 +944,27 @@ describe("FooterRow permission picker", () => {
     expect(screen.getByRole("button", { name: /模型与推理强度：/ })).toBeTruthy();
   });
 
-  it("commits a supported slider value once after dragging, not on every move", async () => {
-    useAppStore.setState({ effortLevel: "medium", runtimeCapabilities: { provider_capabilities: { reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high", "xhigh"] } } });
+  it("saves each real track step once without another mutation on pointer-up", async () => {
+    useAppStore.setState({ effortLevel: "medium", runtimeCapabilities: { provider_capabilities: {
+      reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high", "xhigh"],
+    } } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     const modelControl = screen.getByRole("group", { name: "模型与推理强度" });
-    expect(modelControl.querySelectorAll('button')).toHaveLength(1);
-    expect(screen.queryByText("选择强度")).toBeNull();
-    expect(modelControl.querySelector('.composer-model-trigger-label')?.textContent).toBeTruthy();
-    expect(modelControl.querySelector('.composer-model-trigger-effort')?.textContent).toBe("中");
-    expect(screen.queryByRole("button", { name: "中", exact: true })).toBeNull();
+    expect(modelControl.querySelectorAll("button")).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：.*，中/ }));
-    const slider = screen.getByRole("slider", { name: "推理强度" });
-    fireEvent.change(slider, { target: { value: "2" } });
-    fireEvent.change(slider, { target: { value: "3" } });
-    expect(slider.getAttribute("aria-valuetext")).toBe("极高");
-    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
-    fireEvent.pointerUp(slider);
-    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({ reasoning_effort: "xhigh" }), "effort"));
-    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1);
+    const { root, thumb, bounds } = prepareSliderPointer();
+    fireEvent.pointerDown(root, { pointerId: 1, button: 0, buttons: 1, clientX: bounds.left + bounds.width * 2 / 3 });
+    expect(thumb.getAttribute("aria-valuetext")).toBe("高");
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1));
+    fireEvent.pointerMove(root, { pointerId: 1, buttons: 1, clientX: bounds.right });
+    expect(thumb.getAttribute("aria-valuetext")).toBe("极高");
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2));
+    fireEvent.pointerUp(root, { pointerId: 1, buttons: 0, clientX: bounds.right });
+    await act(async () => {});
+    expect(sendClientCommandAwaitResult).toHaveBeenNthCalledWith(1, expect.objectContaining({ reasoning_effort: "high" }), "effort");
+    expect(sendClientCommandAwaitResult).toHaveBeenNthCalledWith(2, expect.objectContaining({ reasoning_effort: "xhigh" }), "effort");
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2);
+    expect(root.hasPointerCapture(1)).toBe(false);
   });
 
   it("shows the selected model and effort together on the single trigger", () => {
@@ -857,7 +980,7 @@ describe("FooterRow permission picker", () => {
     act(() => useAppStore.setState({ effortLevel: "medium" }));
     expect(trigger.querySelector(".composer-model-trigger-effort")?.textContent).toBe("中");
     fireEvent.click(trigger);
-    expect(screen.getByRole("dialog", { name: "模型与推理强度" })).toBeTruthy();
+    expect(screen.getByRole("menu", { name: "模型与推理强度" })).toBeTruthy();
   });
 
   it.each([
@@ -892,48 +1015,86 @@ describe("FooterRow permission picker", () => {
     expect(screen.queryByRole("button", { name: "高", exact: true })).toBeNull();
     const trigger = screen.getByRole("button", { name: "模型与推理强度：5，高" });
     fireEvent.click(trigger);
-    const dialog = screen.getByRole("dialog", { name: "模型与推理强度" });
-    const modelList = screen.getByRole("listbox", { name: "选择模型" });
-    expect(dialog.contains(modelList)).toBe(true);
-    expect(dialog.contains(screen.getByRole("slider", { name: "推理强度" }))).toBe(true);
+    const menu = screen.getByRole("menu", { name: "模型与推理强度" });
+    expect(menu.contains(reasoningControl())).toBe(true);
+    expect(screen.queryByRole("group", { name: "选择模型" })).toBeNull();
     expect(screen.queryByRole("button", { name: "高", exact: true })).toBeNull();
     expect(document.querySelector('.composer-effort-value')?.tagName).toBe("SPAN");
     expect(screen.queryByRole("listbox", { name: "推理档位" })).toBeNull();
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("option", { name: "5", exact: true })));
-    fireEvent.click(screen.getByRole("option", { name: label, exact: true }));
+    await waitFor(() => expect(document.activeElement).toBe(reasoningControl()));
+    fireEvent.click(screen.getByRole("menuitem", { name: "选择模型" }));
+    const modelList = screen.getByRole("group", { name: "选择模型" });
+    expect(menu.contains(modelList)).toBe(true);
+    expect(screen.queryByRole("menuitem", { name: "推理强度" })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("menuitemradio", { name: "5", exact: true })));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: label, exact: true }));
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({ type: "llm.model.set", model, selection_mode: "model", conversation_id: "conv-footer" }, "model.set"));
     expect(useAppStore.getState()).toMatchObject({ currentModel: model, effortLevel: effort, modelSelectionMode: "model" });
     if (levels.filter(level => enabled.includes(level)).length > 1) {
-      expect(screen.getByRole("slider").getAttribute("max")).toBe(String(levels.filter(level => enabled.includes(level)).length - 1));
-      expect(screen.getByRole("dialog", { name: "模型与推理强度" })).toBe(dialog);
-      expect(screen.getByRole("listbox", { name: "选择模型" })).toBe(modelList);
-      expect(screen.getByRole("option", { name: label, exact: true }).getAttribute("aria-selected")).toBe("true");
-      await waitFor(() => expect(screen.getByRole("slider")).toBe(document.activeElement));
+      expect(reasoningThumb().getAttribute("aria-valuemax")).toBe(String(levels.filter(level => enabled.includes(level)).length - 1));
+      expect(screen.getByRole("menu", { name: "模型与推理强度" })).toBe(menu);
+      expect(document.querySelector(".composer-model-options")).toBe(modelList);
+      expect(screen.queryByRole("group", { name: "选择模型" })).toBeNull();
+      expect(modelList.querySelector('[role="menuitemradio"][aria-checked="true"]')?.textContent).toBe(label);
+      await waitFor(() => expect(reasoningControl()).toBe(document.activeElement));
     } else {
-      await waitFor(() => expect(document.activeElement).toBe(trigger));
-      expect(screen.queryByRole("dialog", { name: "模型与推理强度" })).toBeNull();
-      expect(screen.queryByRole("slider")).toBeNull();
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("menuitemradio", { name: label, exact: true })));
+      expect(screen.getByRole("menu", { name: "模型与推理强度" })).toBe(menu);
+      expect(screen.queryByRole("menuitem", { name: "推理强度" })).toBeNull();
       expect(trigger.querySelector(".composer-model-trigger-effort")).toBeNull();
     }
   });
 
-  it("uses one trigger for the model and reasoning picker and restores its focus", async () => {
+  it("opens the effort page, keeps the model page inert, and restores trigger focus on Escape", async () => {
     useAppStore.setState({ availableModels: ["gpt-5", "gpt-5.5"], runtimeCapabilities: {
       provider_capabilities: { reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high"] },
     } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     const trigger = screen.getByRole("button", { name: "模型与推理强度：5，高" });
-    expect(screen.getByRole("group", { name: "模型与推理强度" }).querySelectorAll('button')).toHaveLength(1);
+    expect(screen.getByRole("group", { name: "模型与推理强度" }).querySelectorAll("button")).toHaveLength(1);
     fireEvent.click(trigger);
-    expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
-    expect(screen.getByRole("dialog", { name: "模型与推理强度" })).toBeTruthy();
-    expect(screen.getByRole("slider", { name: "推理强度" })).toBeTruthy();
-    const selectedModel = screen.getByRole("option", { name: "5", exact: true });
-    await waitFor(() => expect(document.activeElement).toBe(selectedModel));
-    fireEvent.keyDown(selectedModel, { key: "Escape" });
-    await waitFor(() => expect(document.activeElement).toBe(trigger));
+    const menu = screen.getByRole("menu", { name: "模型与推理强度" });
+    const control = reasoningControl();
+    expect(menu.querySelector('.composer-model-view-track[data-active="false"]')?.hasAttribute("inert")).toBe(true);
+    expect(screen.queryByRole("group", { name: "选择模型" })).toBeNull();
     expect(screen.queryByRole("slider")).toBeNull();
-    expect(screen.queryByRole("listbox", { name: "选择模型" })).toBeNull();
+    expect(trigger.querySelector(".composer-model-open-label")?.textContent).toBe("选择推理强度");
+    expect(reasoningThumb().getAttribute("aria-hidden")).toBe("true");
+    await waitFor(() => expect(document.activeElement).toBe(control));
+    fireEvent.keyDown(control, { key: "Escape" });
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+    expect(screen.queryByRole("menu", { name: "模型与推理强度" })).toBeNull();
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("focuses the visible page after placement and preserves navigation across geometry updates: %s", async reasoningSupported => {
+    const nativeFocus = HTMLElement.prototype.focus;
+    const hiddenFocusRequests: HTMLElement[] = [];
+    vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement, options?: FocusOptions) {
+      if (this.closest<HTMLElement>(".composer-model-menu")?.style.visibility === "hidden") {
+        hiddenFocusRequests.push(this);
+        return;
+      }
+      nativeFocus.call(this, options);
+    });
+    useAppStore.setState({ availableModels: ["gpt-5", "gpt-5.5"], runtimeCapabilities: { provider_capabilities: {
+      reasoning_effort: reasoningSupported, reasoning_effort_levels: reasoningSupported ? ["low", "medium", "high"] : [],
+    } } });
+    const view = render(<FooterRow sendState="idle" onSend={() => {}} />);
+    const trigger = view.container.querySelector<HTMLButtonElement>(".composer-model-select")!;
+    fireEvent.click(trigger);
+    const target = reasoningSupported ? reasoningControl() : screen.getByRole("menuitemradio", { name: "5", exact: true });
+    await waitFor(() => expect(document.activeElement).toBe(target));
+    expect(hiddenFocusRequests).toHaveLength(0);
+    const next = reasoningSupported ? screen.getByRole("menuitem", { name: "选择模型" })
+      : screen.getByRole("menuitemradio", { name: "5.5", exact: true });
+    act(() => next.focus());
+    const menu = screen.getByRole("menu", { name: "模型与推理强度" });
+    expect(menu.getAttribute("data-side")).toBe("top");
+    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(new DOMRect(850, 100, 128, 28));
+    fireEvent.resize(window);
+    expect(menu.getAttribute("data-side")).toBe("bottom");
+    expect(document.activeElement).toBe(next);
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   });
 
@@ -943,8 +1104,8 @@ describe("FooterRow permission picker", () => {
     const view = render(<FooterRow sendState="idle" onSend={() => {}} />);
     const trigger = view.container.querySelector<HTMLButtonElement>(".composer-model-select")!;
     fireEvent.click(trigger);
-    const first = screen.getByRole("option", { name: "5", exact: true });
-    const last = screen.getByRole("option", { name: "5.5", exact: true });
+    const first = screen.getByRole("menuitemradio", { name: "5", exact: true });
+    const last = screen.getByRole("menuitemradio", { name: "5.5", exact: true });
     await waitFor(() => expect(document.activeElement).toBe(first));
     fireEvent.keyDown(first, { key: "ArrowUp" });
     expect(document.activeElement).toBe(last);
@@ -953,7 +1114,7 @@ describe("FooterRow permission picker", () => {
       expect(document.activeElement).toBe(first);
       expect(fireEvent.keyDown(first, { key: "Tab", shiftKey: true })).toBe(false);
       expect(document.activeElement).toBe(last);
-      expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
+      expect(screen.getByRole("group", { name: "选择模型" })).toBeTruthy();
     }
     fireEvent.keyDown(last, { key: "Home" });
     expect(document.activeElement).toBe(first);
@@ -961,7 +1122,7 @@ describe("FooterRow permission picker", () => {
     expect(document.activeElement).toBe(last);
     fireEvent.keyDown(last, { key: "Escape" });
     await waitFor(() => expect(document.activeElement).toBe(trigger));
-    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.queryByRole("group", { name: "选择模型" })).toBeNull();
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   });
 
@@ -971,62 +1132,72 @@ describe("FooterRow permission picker", () => {
       runtimeCapabilities: { provider_capabilities: { reasoning_effort: false, reasoning_effort_levels: [] } } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByTitle("model-59"));
-    const selected = screen.getByRole("option", { name: "model-59", exact: true });
+    const selected = screen.getByRole("menuitemradio", { name: "model-59", exact: true });
     await waitFor(() => expect(document.activeElement).toBe(selected));
     expect(scroll).toHaveBeenCalledWith({ block: "nearest" });
     expect(scroll.mock.contexts.at(-1)).toBe(selected);
     fireEvent.keyDown(selected, { key: "Home", isComposing: true });
     fireEvent.keyDown(selected, { key: "Escape", keyCode: 229 });
     expect(document.activeElement).toBe(selected);
-    expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "选择模型" })).toBeTruthy();
     fireEvent.keyDown(selected, { key: "Home" });
-    expect(document.activeElement).toBe(screen.getByRole("option", { name: "model-0", exact: true }));
+    expect(document.activeElement).toBe(screen.getByRole("menuitemradio", { name: "model-0", exact: true }));
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   });
 
-  it("does not close or commit the reasoning control during IME Enter or navigation", async () => {
+  it("leaves IME Enter, Escape and effort navigation to composition", async () => {
     useAppStore.setState({ effortLevel: "medium", runtimeCapabilities: { provider_capabilities: {
       reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high"],
     } } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: /模型与推理强度/ }));
-    const slider = screen.getByRole("slider");
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("option", { name: "5", exact: true })));
-    act(() => slider.focus());
-    fireEvent.change(slider, { target: { value: "2" } });
-    fireEvent.keyUp(slider, { key: "ArrowRight", isComposing: true });
-    fireEvent.keyUp(slider, { key: "Home", keyCode: 229 });
-    fireEvent.keyDown(slider, { key: "Enter", isComposing: true });
-    fireEvent.keyDown(slider, { key: "Escape", keyCode: 229 });
-    expect(screen.getByRole("slider")).toBe(slider);
-    expect(document.activeElement).toBe(slider);
+    fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
+    const control = reasoningControl();
+    await waitFor(() => expect(document.activeElement).toBe(control));
+    for (const event of [{ key: "ArrowRight", isComposing: true }, { key: "ArrowLeft", keyCode: 229 },
+      { key: "Enter", isComposing: true }, { key: "Escape", keyCode: 229 }]) fireEvent.keyDown(control, event);
+    expect(reasoningControl()).toBe(control);
+    expect(document.activeElement).toBe(control);
+    expect(reasoningThumb().getAttribute("aria-valuetext")).toBe("中");
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
-    fireEvent.pointerCancel(slider);
-    expect(slider.getAttribute("aria-valuetext")).toBe("中");
   });
 
-  it("wraps model-menu Tab through the model and slider without intercepting native range navigation", async () => {
-    useAppStore.setState({ runtimeCapabilities: { provider_capabilities: { reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high"] } } });
-    render(<FooterRow sendState="idle" onSend={() => {}} />);
+  it("cycles only the active effort page and preserves the composer draft, attachments and selection on confirmation", async () => {
+    const draft = "保留菜单确认前的输入";
+    const attachments = [{ id: "menu-image", name: "menu.png", type: "image/png", size: 123, status: "ready" as const }];
+    const submit = vi.fn();
+    useAppStore.setState({ composerDraftsReady: true, draft, attachments, effortLevel: "medium",
+      runtimeCapabilities: { provider_capabilities: { reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high"] } } });
+    render(<><ComposerTextarea value={draft} onChange={vi.fn()} onSubmit={submit} /><FooterRow sendState="idle" onSend={submit} /></>);
+    const composer = screen.getByRole("textbox") as HTMLTextAreaElement;
+    composer.setSelectionRange(3, 7);
+    fireEvent.select(composer);
     const trigger = screen.getByRole("button", { name: /模型与推理强度/ });
     fireEvent.click(trigger);
-    const slider = screen.getByRole("slider");
-    const model = screen.getByRole("option", { name: "5", exact: true });
-    await waitFor(() => expect(document.activeElement).toBe(model));
-    fireEvent.keyDown(model, { key: "Tab" });
-    expect(document.activeElement).toBe(slider);
-    fireEvent.keyDown(slider, { key: "Tab" });
-    expect(document.activeElement).toBe(model);
-    fireEvent.keyDown(model, { key: "Tab", shiftKey: true });
-    expect(document.activeElement).toBe(slider);
-    for (const key of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]) {
-      expect(fireEvent.keyDown(slider, { key })).toBe(true);
-      expect(document.activeElement).toBe(slider);
-    }
-    fireEvent.keyDown(slider, { key: "Enter" });
+    const control = reasoningControl();
+    const modelToggle = screen.getByRole("menuitem", { name: "选择模型" });
+    await waitFor(() => expect(document.activeElement).toBe(control));
+    fireEvent.keyDown(control, { key: "Tab" });
+    expect(document.activeElement).toBe(modelToggle);
+    fireEvent.keyDown(modelToggle, { key: "Tab" });
+    expect(document.activeElement).toBe(control);
+    fireEvent.keyDown(control, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(modelToggle);
+    fireEvent.keyDown(modelToggle, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(control);
+    expect(fireEvent.keyDown(control, { key: "ArrowRight" })).toBe(false);
+    expect(document.activeElement).toBe(control);
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reasoning_effort: "high" }), "effort"));
+    fireEvent.keyDown(control, { key: "Enter" });
     await waitFor(() => expect(document.activeElement).toBe(trigger));
-    expect(screen.queryByRole("slider")).toBeNull();
-    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+    expect(screen.queryByRole("menu", { name: "模型与推理强度" })).toBeNull();
+    expect(screen.getByRole("textbox")).toBe(composer);
+    expect(composer.value).toBe(draft);
+    expect([composer.selectionStart, composer.selectionEnd]).toEqual([3, 7]);
+    expect(useAppStore.getState().draft).toBe(draft);
+    expect(useAppStore.getState().attachments).toBe(attachments);
+    expect(submit).not.toHaveBeenCalled();
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1);
   });
 
   it("closes stale controls during conversation switches and contains menu Escape before the global interrupt handler", async () => {
@@ -1035,11 +1206,11 @@ describe("FooterRow permission picker", () => {
     window.addEventListener("keydown", interrupt);
     const view = render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度/ }));
-    fireEvent.keyDown(screen.getByRole("slider"), { key: "Escape" });
+    fireEvent.keyDown(reasoningThumb(), { key: "Escape" });
     expect(interrupt).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度/ }));
     act(() => useAppStore.setState({ pendingConversationSwitchId: "other-owner" }));
-    expect(screen.queryByRole("dialog", { name: "模型与推理强度" })).toBeNull();
+    expect(screen.queryByRole("menu", { name: "模型与推理强度" })).toBeNull();
     expect(screen.getByRole("button", { name: /模型与推理强度/ })).toHaveProperty("disabled", true);
     window.removeEventListener("keydown", interrupt);
     view.unmount();
@@ -1049,30 +1220,127 @@ describe("FooterRow permission picker", () => {
   it("closes the model list when keyboard focus moves to another composer control", async () => {
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByTitle("gpt-5"));
-    const option = screen.getByRole("option", { name: "5", exact: true });
+    const option = screen.getByRole("menuitemradio", { name: "5", exact: true });
     await waitFor(() => expect(document.activeElement).toBe(option));
     const next = screen.getByRole("button", { name: "添加文件等内容" });
     act(() => next.focus());
-    expect(screen.queryByRole("listbox", { name: "选择模型" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "选择模型" })).toBeNull();
     expect(document.activeElement).toBe(next);
   });
 
-  it("cancels a slider preview and commits keyboard changes once", async () => {
+  it("keeps continuous thumb movement and saves only crossed steps, including cancellation", async () => {
+    useAppStore.setState({ effortLevel: "medium", runtimeCapabilities: { provider_capabilities: {
+      reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high", "xhigh"],
+    } } });
+    render(<FooterRow sendState="idle" onSend={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：.*，中/ }));
+    const { root, thumb, bounds } = prepareSliderPointer();
+    const start = bounds.left + 13 + (bounds.width - 26) / 3;
+    const visual = root.querySelector<HTMLElement>(".composer-effort-thumb")!;
+    const initialLeft = visual.style.left;
+    fireEvent.pointerDown(thumb, { pointerId: 7, button: 0, buttons: 1, clientX: start, clientY: bounds.top + 14 });
+    fireEvent.pointerMove(thumb, { pointerId: 7, buttons: 1, clientX: start + 24, clientY: bounds.top + 14 });
+    await waitFor(() => expect(visual.style.left).not.toBe(initialLeft));
+    expect(root.getAttribute("data-dragging")).toBe("true");
+    expect(thumb.getAttribute("aria-valuetext")).toBe("中");
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+    fireEvent.pointerMove(thumb, { pointerId: 7, buttons: 1, clientX: start + 40, clientY: bounds.top + 14 });
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reasoning_effort: "high" }), "effort"));
+    fireEvent.pointerCancel(thumb, { pointerId: 7 });
+    expect(thumb.getAttribute("aria-valuetext")).toBe("高");
+    expect(root.getAttribute("data-dragging")).toBe("false");
+    expect(thumb.hasPointerCapture(7)).toBe(false);
+    fireEvent.keyDown(reasoningControl(), { key: "ArrowLeft" });
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2));
+    fireEvent.blur(reasoningControl());
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2);
+  });
+
+  it("accumulates real wheel deltas and resets on direction, pause, or a blocked endpoint", async () => {
     useAppStore.setState({ effortLevel: "medium", runtimeCapabilities: { provider_capabilities: {
       reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high"],
     } } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：.*，中/ }));
-    const slider = screen.getByRole("slider");
-    fireEvent.change(slider, { target: { value: "2" } });
-    fireEvent.pointerCancel(slider);
-    expect(slider.getAttribute("aria-valuetext")).toBe("中");
+    fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
+    const control = reasoningControl();
+    const wheel = (deltaY: number, timeStamp: number, extra: WheelEventInit = {}) => {
+      const event = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY, ...extra });
+      Object.defineProperty(event, "timeStamp", { value: timeStamp });
+      fireEvent(control, event);
+      return event;
+    };
+    expect(wheel(-14, 100).defaultPrevented).toBe(true);
+    wheel(15, 110);
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
-    fireEvent.change(slider, { target: { value: "0" } });
-    fireEvent.keyUp(slider, { key: "Home" });
-    fireEvent.blur(slider);
-    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({ reasoning_effort: "low" }), "effort"));
+    wheel(15, 120);
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reasoning_effort: "low" }), "effort"));
+    wheel(100, 130);
+    wheel(-14, 140);
+    wheel(-16, 310);
+    await act(async () => {});
     expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1);
+    wheel(-14, 320);
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2));
+    expect(sendClientCommandAwaitResult).toHaveBeenLastCalledWith(expect.objectContaining({ reasoning_effort: "medium" }), "effort");
+    expect(wheel(-60, 330, { ctrlKey: true }).defaultPrevented).toBe(false);
+    await act(async () => {});
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the dominant wheel axis, one non-pixel step, and the actual WebKit direction", async () => {
+    useAppStore.setState({ effortLevel: "medium", runtimeCapabilities: { provider_capabilities: {
+      reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    } } });
+    render(<FooterRow sendState="idle" onSend={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
+    const control = reasoningControl();
+    fireEvent.wheel(control, { deltaX: 1, deltaY: -0.2, deltaMode: WheelEvent.DOM_DELTA_LINE });
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reasoning_effort: "high" }), "effort"));
+    const event = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaX: 30, deltaY: -5 });
+    Object.defineProperty(event, "webkitDirectionInvertedFromDevice", { value: true });
+    fireEvent(control, event);
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2));
+    expect(sendClientCommandAwaitResult).toHaveBeenLastCalledWith(expect.objectContaining({ reasoning_effort: "medium" }), "effort");
+  });
+
+  it("retains the model page on quick reopening and resets after the native close delay", () => {
+    vi.useFakeTimers();
+    useAppStore.setState({ effortLevel: "medium", runtimeCapabilities: { provider_capabilities: {
+      reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high"],
+    } } });
+    render(<FooterRow sendState="idle" onSend={() => {}} />);
+    const trigger = screen.getByRole("button", { name: /模型与推理强度：/ });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: "选择模型" }));
+    expect(screen.getByRole("group", { name: "选择模型" })).toBeTruthy();
+    fireEvent.mouseDown(document.body);
+    act(() => vi.advanceTimersByTime(349));
+    fireEvent.click(trigger);
+    expect(screen.getByRole("group", { name: "选择模型" })).toBeTruthy();
+    fireEvent.mouseDown(document.body);
+    act(() => vi.advanceTimersByTime(350));
+    fireEvent.click(trigger);
+    expect(reasoningControl()).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "选择模型" })).toBeNull();
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+  });
+
+  it("keeps a named Max level ordinary until a real Ultra selection activates maximum effects", () => {
+    useAppStore.setState({ effortLevel: "max", runtimeCapabilities: { provider_capabilities: {
+      reasoning_effort: true, reasoning_effort_levels: ["high", "max", "ultra"],
+    } } });
+    render(<FooterRow sendState="idle" onSend={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
+    expect(reasoningThumb().getAttribute("aria-valuetext")).toBe("Max");
+    expect(document.querySelector(".composer-effort-max-fill")).toBeNull();
+    act(() => useAppStore.setState({ effortLevel: "ultra" }));
+    expect(reasoningThumb().getAttribute("aria-valuetext")).toBe("Ultra");
+    expect(document.querySelector(".composer-effort-max-fill")).toBeTruthy();
+    expect(document.querySelector(".composer-effort-track-particles")).toBeNull();
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   });
 
   it("hides the retained effort when the current model does not declare it", () => {
@@ -1082,8 +1350,8 @@ describe("FooterRow permission picker", () => {
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     const trigger = screen.getByTitle("gpt-5");
     fireEvent.click(trigger);
-    expect(screen.queryByRole("slider")).toBeNull();
-    expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: "推理强度" })).toBeNull();
+    expect(screen.getByRole("group", { name: "选择模型" })).toBeTruthy();
     expect(screen.queryByText("Max（不支持）")).toBeNull();
   });
 
@@ -1097,11 +1365,11 @@ describe("FooterRow permission picker", () => {
     } } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：.*，中/ }));
-    const slider = screen.getByRole("slider");
-    fireEvent.change(slider, { target: { value: "0" } });
+    const slider = reasoningThumb();
+    chooseEffortIndex(0);
     fireEvent.pointerUp(slider);
     expect(screen.getByRole("button", { name: /模型与推理强度：.*，轻度/ })).toBeTruthy();
-    fireEvent.change(slider, { target: { value: "2" } });
+    chooseEffortIndex(2);
     fireEvent.pointerUp(slider);
     expect(screen.getByRole("button", { name: /模型与推理强度：.*，高/ })).toBeTruthy();
     await waitFor(() => expect(replies).toHaveLength(2));
@@ -1109,13 +1377,13 @@ describe("FooterRow permission picker", () => {
       useAppStore.setState({ effortLevel: "low" });
       replies[0]({ type: "command.result", command: "effort", level: "success" });
     });
-    expect(screen.getByRole("slider")).toBe(slider);
+    expect(reasoningThumb()).toBe(slider);
     expect(slider.getAttribute("aria-valuetext")).toBe("高");
     await act(async () => {
       replies[1]({ type: "command.result", command: "effort", level: "success" });
       useAppStore.setState({ effortLevel: "high" });
     });
-    expect(screen.getByRole("slider")).toBe(slider);
+    expect(reasoningThumb()).toBe(slider);
     expect(slider.getAttribute("aria-valuetext")).toBe("高");
   });
 
@@ -1126,10 +1394,10 @@ describe("FooterRow permission picker", () => {
     } } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：.*，中/ }));
-    fireEvent.change(screen.getByRole("slider"), { target: { value: "2" } });
-    fireEvent.pointerUp(screen.getByRole("slider"));
+    chooseEffortIndex(2);
+    fireEvent.pointerUp(reasoningThumb());
     await waitFor(() => expect(screen.getByRole("button", { name: /模型与推理强度：.*，中/ })).toBeTruthy());
-    expect(screen.getByRole("slider").getAttribute("aria-valuetext")).toBe("中");
+    expect(reasoningThumb().getAttribute("aria-valuetext")).toBe("中");
   });
 
   it("does not display an unknown usage placeholder in the footer", () => {
@@ -1141,8 +1409,8 @@ describe("FooterRow permission picker", () => {
     useAppStore.setState({ effortLevel: "high", runtimeCapabilities: { provider_capabilities: { reasoning_effort: true, reasoning_effort_levels: ["low", "medium", "high"] } } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：.*，高/ }));
-    expect(screen.queryByRole("option", { name: "默认", exact: true })).toBeNull();
-    expect(screen.getByRole("slider", { name: "推理强度" })).toBeTruthy();
+    expect(screen.queryByRole("menuitemradio", { name: "默认", exact: true })).toBeNull();
+    expect(reasoningThumb()).toBeTruthy();
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   });
 
@@ -1224,15 +1492,17 @@ describe("FooterRow permission picker", () => {
     });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
-    fireEvent.click(screen.getByRole("option", { name: "默认", exact: true }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "选择模型" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "默认", exact: true }));
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({ type: "llm.model.set", selection_mode: "default", conversation_id: "conv-footer" }, "model.set"));
     await waitFor(() => expect(useAppStore.getState()).toMatchObject({ currentModel: "model-a", effortLevel: "low", modelSelectionMode: "default", draft: "unsaved draft" }));
-    expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
-    expect(screen.getByRole("option", { name: "默认", exact: true }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByRole("option", { name: "model-b", exact: true })).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "选择模型" })).toBeNull();
+    const modelList = document.querySelector(".composer-model-options")!;
+    expect(modelList.querySelector('[role="menuitemradio"][aria-checked="true"]')?.getAttribute("aria-label")).toBe("默认");
+    expect(modelList.textContent).toContain("model-b");
     expect(useAppStore.getState()).toMatchObject({ availableModels: ["model-a", "model-b"], modelsSource });
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("slider", { name: "推理强度" })));
-    expect(screen.queryByText("推荐模型集")).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(reasoningControl()));
+    expect(screen.getByText("推荐模型集")).toBeTruthy();
   });
 
   it.each([true, false, null] as const)("uses the real Ultra and Full access choice %s", async (choice) => {
@@ -1244,8 +1514,8 @@ describe("FooterRow permission picker", () => {
     vi.mocked(showChoice).mockResolvedValueOnce(choice);
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
-    const slider = screen.getByRole("slider");
-    fireEvent.change(slider, { target: { value: "1" } });
+    const slider = reasoningThumb();
+    chooseEffortIndex(1);
     fireEvent.pointerUp(slider);
     await waitFor(() => expect(showChoice).toHaveBeenCalledWith(expect.objectContaining({ title: "要将 Ultra 与完全访问搭配使用吗？", cancelDisabled: false })));
     await act(async () => {});
@@ -1269,8 +1539,8 @@ describe("FooterRow permission picker", () => {
     });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /模型与推理强度：/ }));
-    const slider = screen.getByRole("slider");
-    fireEvent.change(slider, { target: { value: "1" } });
+    const slider = reasoningThumb();
+    chooseEffortIndex(1);
     fireEvent.pointerUp(slider);
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1));
     await act(async () => {});

@@ -57,26 +57,33 @@ export async function loadEarlierConversationMessages(
   });
 }
 
-const toolHistoryRequests = new Map<string, { page: ToolHistoryPage; promise: Promise<void> }>();
+const toolHistoryRequests = new Map<string, { page: ToolHistoryPage; promise: Promise<void>; beforePrependCallbacks: Set<() => void> }>();
 
-export function loadEarlierToolItems(conversationId: string, messageId: string): Promise<void> {
+export function loadEarlierToolItems(conversationId: string, messageId: string, beforePrepend?: () => void): Promise<void> {
   const state = useAppStore.getState();
   const original = state.getVisibleMessages(conversationId).find((message) => message.id === messageId);
   const page = original?.toolPage;
   if (!page?.remaining) return Promise.resolve();
   const key = JSON.stringify([conversationId, messageId]);
   const running = toolHistoryRequests.get(key);
-  if (running?.page === page) return running.promise;
+  if (running?.page === page) {
+    if (beforePrepend) running.beforePrependCallbacks.add(beforePrepend);
+    return running.promise;
+  }
   // Virtual rows and detail views can request the same page concurrently.
   // Share only that exact owner/cursor; a new authoritative cursor starts fresh.
-  const promise = loadToolHistoryPage(conversationId, messageId, page).finally(() => {
+  const beforePrependCallbacks = new Set<() => void>();
+  if (beforePrepend) beforePrependCallbacks.add(beforePrepend);
+  const promise = loadToolHistoryPage(conversationId, messageId, page, () => {
+    for (const callback of beforePrependCallbacks) callback();
+  }).finally(() => {
     if (toolHistoryRequests.get(key)?.promise === promise) toolHistoryRequests.delete(key);
   });
-  toolHistoryRequests.set(key, { page, promise });
+  toolHistoryRequests.set(key, { page, promise, beforePrependCallbacks });
   return promise;
 }
 
-async function loadToolHistoryPage(conversationId: string, messageId: string, page: ToolHistoryPage): Promise<void> {
+async function loadToolHistoryPage(conversationId: string, messageId: string, page: ToolHistoryPage, beforePrepend: () => void): Promise<void> {
   const url = new URL(`${apiBase()}/api/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/tools`);
   url.searchParams.set("session_id", getWebSocket()?.sessionId ?? "");
   url.searchParams.set("before", String(page.before));
@@ -99,6 +106,7 @@ async function loadToolHistoryPage(conversationId: string, messageId: string, pa
       else blocks.set(block.transcriptIndex, block);
     }
     const updated = { ...latest, blocks: [...blocks].sort(([left], [right]) => left - right).map(([, block]) => block).concat(appended), toolPage: payload.tool_page };
+    beforePrepend();
     current.hydrateConversationMessages(conversationId, messages.map((message) => message === latest ? updated : message), {
       activate: current.conversationId === conversationId, isStreaming: current.conversationStreaming[conversationId],
       historyPage: current.conversationHistoryPages[conversationId],

@@ -441,7 +441,7 @@ describe("SelectMenu", () => {
     fireEvent(trigger, new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
     const menu = screen.getByRole("listbox");
     const check = screen.getByRole("option", { name: "User" }).querySelector(".mc-select-check svg");
-    expect(check?.getAttribute("viewBox")).toBe("0 0 24 24");
+    expect(check?.getAttribute("viewBox")).toBe("0 0 16 16");
     expect(check?.getAttribute("width")).toBe("16");
     expect(onOpen).toHaveBeenCalledTimes(1);
     fireEvent.click(trigger, { detail: 1 });
@@ -570,6 +570,7 @@ describe("SelectMenu", () => {
     const { container } = render(<ControlledSelect />);
 
     const trigger = screen.getByRole("button", { name: "推理强度，当前：自动" });
+    expect(trigger.querySelector("svg")?.getAttribute("data-source-icon")).toBe("chevron-down-md-light-16");
     expect(trigger.querySelector("svg")?.getAttribute("viewBox")).toBe("0 0 16 16");
     expect(trigger.querySelector("svg")?.getAttribute("width")).toBe("15");
     fireEvent.click(trigger);

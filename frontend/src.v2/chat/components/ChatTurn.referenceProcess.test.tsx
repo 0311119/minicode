@@ -30,7 +30,9 @@ it("projects the reference read/run group, parent message and subsequent thinkin
   const { container } = render(<ChatTurn turn={projectMessagesToTurns(messages, true)[0]} isTranscriptMode conversationId={owner} />);
   const summary = screen.getByRole("button", { name: "已读取文件运行了命令" });
   const parentMessage = screen.getByText("已向父代理发送消息");
-  const thinking = screen.getByText("正在思考");
+  const thinking = screen.getByText("正在思考", { selector: ".thinking-cell-commentary .md-paragraph" });
+  expect(screen.getByRole("status").querySelector(".process-shimmer-sweep")?.getAttribute("aria-hidden")).toBe("true");
+  expect(thinking.closest(".thinking-cell")?.getAttribute("data-source")).toBe("model_preamble");
   expect(summary.querySelector(".lucide-book-open-text")).toBeTruthy();
   expect(parentMessage.closest(".agent-loop-timeline-group-work")).toBeNull();
   expect(parentMessage.parentElement?.querySelector(".lucide-message-circle")).toBeTruthy();
@@ -50,6 +52,6 @@ it("projects the reference read/run group, parent message and subsequent thinkin
   fireEvent.click(summary);
   expect(screen.queryByText("AGENTS.md")).toBeNull();
   expect(screen.getByText("已向父代理发送消息")).toBeTruthy();
-  expect(screen.getByText("正在思考")).toBeTruthy();
+  expect(screen.getByText("正在思考", { selector: ".thinking-cell-commentary .md-paragraph" })).toBeTruthy();
   expect(useAppStore.getState().draft).toBe("保留的主聊天草稿");
 });

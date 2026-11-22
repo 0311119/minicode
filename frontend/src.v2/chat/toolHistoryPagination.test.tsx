@@ -9,12 +9,13 @@ import { AgentTimeline } from "../agent-loop/components/AgentTimeline";
 import { projectChatTurnToAgentLoop } from "../agent-loop/projection/project-turn";
 import * as outbox from "../protocol/ws-outbox";
 import { ChatTurn } from "./components/ChatTurn";
+import { MessageList } from "./MessageList";
 import { releaseConversationReadingState } from "./transcriptReadingState";
 import { pushToast } from "../overlays/ToastContainer";
 
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: "session" }) }));
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: vi.fn() }));
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); releaseConversationReadingState("conv"); releaseConversationReadingState("history-preview"); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 const tool = (index: number) => ({ type: "tool_call", transcriptIndex: index,
   record: { id: `t${index}`, name: "read_file", args: { file_path: `f${index}.py` }, status: "success", startedAt: index } });
@@ -27,21 +28,31 @@ it("shares concurrent views of the same history cursor and admits a replacement 
   const replies: Array<(response: Response) => void> = [];
   const fetch = vi.fn(() => new Promise<Response>(resolve => { replies.push(resolve); }));
   vi.stubGlobal("fetch", fetch);
-  const first = loadEarlierToolItems("conv", "old");
+  const expiredCapture = vi.fn();
+  const first = loadEarlierToolItems("conv", "old", expiredCapture);
   expect(loadEarlierToolItems("conv", "old")).toBe(first);
   expect(fetch).toHaveBeenCalledOnce();
   const freshPage = { ...message.toolPage!, revision: "fresh" };
   useAppStore.setState({ messages: [{ ...message, toolPage: freshPage }] });
-  const fresh = loadEarlierToolItems("conv", "old");
+  const freshCapture = vi.fn(() => expect(useAppStore.getState().messages[0].blocks!.map(block => block.transcriptIndex)).toEqual([4, 5]));
+  const fresh = loadEarlierToolItems("conv", "old", freshCapture);
+  const sharedCapture = vi.fn();
+  expect(loadEarlierToolItems("conv", "old", sharedCapture)).toBe(fresh);
+  expect(loadEarlierToolItems("conv", "old", sharedCapture)).toBe(fresh);
   expect(fetch).toHaveBeenCalledTimes(2);
   replies[0](new Response(JSON.stringify({ message_id: "old", blocks: [tool(1)], tool_page: { before: 1, remaining: 1, total: 5 } })));
   await first;
   expect(useAppStore.getState().messages[0].toolPage).toBe(freshPage);
+  expect(expiredCapture).not.toHaveBeenCalled();
+  expect(freshCapture).not.toHaveBeenCalled();
+  expect(sharedCapture).not.toHaveBeenCalled();
   expect(loadEarlierToolItems("conv", "old")).toBe(fresh);
   expect(fetch).toHaveBeenCalledTimes(2);
   replies[1](new Response(JSON.stringify({ message_id: "old", blocks: [tool(2), tool(3)], tool_page: { before: 2, remaining: 2, total: 5, revision: "fresh" } })));
   await fresh;
   expect(useAppStore.getState().messages[0].blocks!.map(block => block.transcriptIndex)).toEqual([2, 3, 4, 5]);
+  expect(freshCapture).toHaveBeenCalledOnce();
+  expect(sharedCapture).toHaveBeenCalledOnce();
 });
 
 it("keeps a history disclosure when all currently loaded steps are hidden", () => {
@@ -147,6 +158,150 @@ const prepareHistory = (toolsLoaded = true) => {
     conversationHistoryPages: {}, isStreaming: false, pendingConversationSwitchId: null, draft: "保留的用户草稿", viewMode: "normal",
   });
 };
+
+const prepareMainHistory = () => {
+  prepareHistory();
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  useAppStore.setState({ conversations: [{ id: "conv", title: "History", updatedAt: "" }],
+    workingDirectory: "", turnDiffs: {}, conversationHydration: {}, messageRevealTarget: null });
+};
+
+it("preserves the main transcript's latest reading position when a delayed tool page commits", async () => {
+  prepareMainHistory();
+  let complete!: (response: Response) => void;
+  const fetch = vi.fn(() => new Promise<Response>(resolve => { complete = resolve; }));
+  vi.stubGlobal("fetch", fetch);
+  render(<MessageList />);
+  const scroll = screen.getByTestId("message-list-scroll");
+  Object.defineProperties(scroll, {
+    clientHeight: { configurable: true, value: 400 },
+    scrollHeight: { configurable: true, get: () => 1000 + scroll.querySelectorAll(".agent-loop-process-cell").length * 32 },
+  });
+  const toggle = await screen.findByRole("button", { name: "展开处理步骤" });
+  await waitFor(() => expect(scroll.scrollTop).toBe(1000));
+  await act(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+  fireEvent.click(toggle);
+  expect(fetch).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "已读取文件" }));
+  const retained = screen.getByText("f4.py");
+  fireEvent.wheel(scroll, { deltaY: -100 });
+  scroll.scrollTop = 430;
+  fireEvent.scroll(scroll);
+  const height = scroll.scrollHeight;
+  await act(async () => complete(pagingResponse(2, 2)));
+  await waitFor(() => expect(scroll.scrollTop).toBe(430 + scroll.scrollHeight - height));
+  expect(screen.getByText("f4.py")).toBe(retained);
+  expect(screen.getByText("f2.py")).toBeTruthy();
+  expect(screen.getByText("f5.py")).toBeTruthy();
+  expect(scroll.scrollHeight).toBe(height + 64);
+  expect(screen.getByText("Final answer")).toBeTruthy();
+  expect(useAppStore.getState().draft).toBe("保留的用户草稿");
+});
+
+it("preserves preview placement when an old tool request finishes and follows the target after activation", async () => {
+  prepareMainHistory();
+  const [{ handleSessionEvent }, { conversationReadingState }] = await Promise.all([
+    import("./sessionEvents"), import("./transcriptReadingState"),
+  ]);
+  let complete!: (response: Response) => void;
+  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(resolve => { complete = resolve; })));
+  const previewUser = { id: "preview-user", role: "user" as const, content: "Preview owner", artifacts: [], timestamp: 10 };
+  useAppStore.setState(state => ({ conversations: [...state.conversations, { id: "history-preview", title: "Preview", updatedAt: "" }],
+    conversationMessages: { "history-preview": [previewUser] } }));
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextFrame = 0;
+  const requestFrame = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation(callback => {
+    const id = ++nextFrame;
+    frames.set(id, callback);
+    return id;
+  });
+  const cancelFrame = vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(id => { frames.delete(id); });
+  const flushFrame = async () => {
+    const pending = [...frames.keys()];
+    await act(async () => {
+      for (const id of pending) {
+        const callback = frames.get(id);
+        frames.delete(id);
+        callback?.(performance.now());
+      }
+    });
+  };
+  const view = render(<MessageList />);
+  const scroll = screen.getByTestId("message-list-scroll");
+  Object.defineProperties(scroll, {
+    clientHeight: { configurable: true, value: 400 },
+    scrollHeight: { configurable: true, get: () => scroll.textContent?.includes("Target reply") ? 1400
+      : scroll.textContent?.includes("Preview reply") ? 1200 : scroll.textContent?.includes("Preview owner") ? 1100 : 1000 },
+  });
+  try {
+    const toggle = await screen.findByRole("button", { name: "展开处理步骤" });
+    await flushFrame();
+    await flushFrame();
+    expect(scroll.scrollTop).toBe(1000);
+    fireEvent.click(toggle);
+    const previousFrames = new Set(frames.keys());
+    act(() => {
+      useAppStore.setState({ pendingConversationSwitchId: "history-preview" });
+      view.rerender(<MessageList previewConversationId="history-preview" />);
+    });
+    expect(await screen.findByText("Preview owner")).toBeTruthy();
+    const previewPlacementFrames = [...frames.keys()].filter(id => !previousFrames.has(id));
+    expect(previewPlacementFrames.length).toBeGreaterThan(0);
+    expect(scroll.scrollTop).toBe(1000);
+    await act(async () => complete(pagingResponse(2, 2)));
+    expect(useAppStore.getState().messages[0].toolPage?.before).toBe(2);
+    for (const id of previewPlacementFrames) {
+      expect(cancelFrame).not.toHaveBeenCalledWith(id);
+      expect(frames.has(id)).toBe(true);
+    }
+    await flushFrame();
+    await flushFrame();
+    const previewPosition = scroll.scrollTop;
+    expect(previewPosition).toBe(1100);
+    expect(conversationReadingState("conv").viewport).toMatchObject({ scrollTop: 1000, isFollowing: true });
+    act(() => useAppStore.setState({ conversationMessages: { ...useAppStore.getState().conversationMessages,
+      "history-preview": [previewUser, { id: "preview-answer", role: "assistant", content: "Preview reply", artifacts: [], timestamp: 11 }] } }));
+    expect(await screen.findByText("Preview reply")).toBeTruthy();
+    await flushFrame();
+    await flushFrame();
+    expect(scroll.scrollHeight).toBe(1200);
+    expect(scroll.scrollTop).toBe(previewPosition);
+    expect(useAppStore.getState().conversationId).toBe("conv");
+    expect(useAppStore.getState().draft).toBe("保留的用户草稿");
+
+    act(() => {
+      const buffer = () => ({ push: vi.fn(), flush: vi.fn(), destroy: vi.fn() });
+      expect(handleSessionEvent({ type: "conversation.switched", conversation_id: "history-preview", context_pending: true,
+        conversation: { id: "history-preview", title: "Preview", transcript: [previewUser,
+          { id: "preview-answer", role: "assistant", content: "Preview reply", terminal_status: "completed" }] },
+      }, { textStreamBuffer: buffer(), thinkingStreamBuffer: buffer() })).toBe(true);
+      view.rerender(<MessageList />);
+    });
+    await flushFrame();
+    await flushFrame();
+    expect(useAppStore.getState().conversationId).toBe("history-preview");
+    expect(useAppStore.getState().pendingConversationSwitchId).toBeNull();
+    expect(scroll.scrollTop).toBe(1200);
+    expect(useAppStore.getState().conversationWorkbenchStates.conv.draft).toBe("保留的用户草稿");
+    act(() => {
+      const state = useAppStore.getState();
+      state.hydrateConversationMessages("history-preview", [...state.messages,
+        { id: "target-answer", role: "assistant", content: "Target reply", artifacts: [], timestamp: 12, terminalStatus: "completed" }],
+      { activate: true, isStreaming: false, confirmedUserMessageIds: [] });
+    });
+    expect(await screen.findByText("Target reply")).toBeTruthy();
+    await flushFrame();
+    await flushFrame();
+    expect(scroll.scrollTop).toBe(1400);
+    expect(useAppStore.getState().conversationMessages.conv[0].toolPage?.before).toBe(2);
+    expect(conversationReadingState("conv").viewport).toMatchObject({ scrollTop: 1000, isFollowing: true });
+  } finally {
+    view.unmount();
+    frames.clear();
+    requestFrame.mockRestore();
+    cancelFrame.mockRestore();
+  }
+});
 
 it("loads a real tool page on process disclosure, then loads older pages by scrolling without extra controls", async () => {
   prepareHistory();

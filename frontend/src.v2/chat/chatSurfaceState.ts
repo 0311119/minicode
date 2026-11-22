@@ -147,6 +147,7 @@ const execCell = (record: ToolCallRecord, item?: TurnActivityItem): ExecCellStat
     ? rawStdout
     : rawStdout.replace(/^Exit code:\s*-?\d+(?:\s*\(failed\))?\s*/i, "").trimStart();
   const stderr = record.stderrPreview || "";
+  const exitCode = exitCodeFor(record);
   return {
     kind: "exec",
     id: record.id,
@@ -165,14 +166,14 @@ const execCell = (record: ToolCallRecord, item?: TurnActivityItem): ExecCellStat
       : record.status === "running" || record.status === "pending"
       ? isToolCallAwaitingApproval(record) ? "pending_approval" : isToolCallExecuting(record) ? "running" : "pending"
       : record.status === "success"
-        ? "success"
+        ? exitCode == null || exitCode === 0 ? "success" : "failed"
         : record.status === "partial"
           ? "partial"
         : record.status === "cancelled"
           ? "cancelled"
           : "failed",
     transition: record.transition,
-    exitCode: exitCodeFor(record),
+    exitCode,
     stdoutPreview: outputLines(stdout),
     stderrPreview: outputLines(stderr),
     stdoutFull: stdout,
@@ -294,6 +295,7 @@ const activityCell = (item: TurnActivityItem, message: ChatMessage): ActivityCel
         providerErrorCode: item.progress.at(-1)?.providerErrorCode,
         providerState: item.progress.at(-1)?.providerState,
         errorMessage: item.progress.at(-1)?.errorMessage,
+        previousErrorMessages: item.progress.slice(0, -1).flatMap(block => block.errorMessage ? [block.errorMessage] : []),
         detail: item.progress.at(-1)?.detail,
       }
     : undefined,
@@ -532,7 +534,8 @@ const collaborationCells = (item: TurnActivityItem): CollaborationCellState[] =>
     cells.push({
       kind: "collaboration", id: progress.id, action: "completed",
       status: progress.subagentStatus === "cancelled" ? "cancelled" : progress.status === "failed" ? "failed" : progress.status === "partial" ? "partial" : "success",
-      entries: [{ agentId: progress.subagentId, agentLabel: progress.subagentName || progress.label || "子智能体", agentIdentity: progress.subagentIdentity, agentStatus: progress.subagentStatus }],
+      entries: [{ agentId: progress.subagentId, agentLabel: progress.subagentName || progress.label || "子智能体",
+        agentDisplayName: progress.subagentName, agentIdentity: progress.subagentIdentity, agentStatus: progress.subagentStatus }],
       collapsed: true, createdAt: progress.timestamp,
     });
   }
@@ -546,23 +549,34 @@ const collaborationCells = (item: TurnActivityItem): CollaborationCellState[] =>
     if (name === "send_message" || name === "followup_task") {
       if (record.status !== "success") continue;
       const requestedRecipient = stringArg(name === "followup_task" ? record.args?.target : record.args?.target ?? record.args?.recipient);
-      const recipients = record.recipientIds ?? (record.recipientId ? [record.recipientId] : requestedRecipient ? [requestedRecipient] : []);
+      const recipients = record.recipientId ? [record.recipientId]
+        : record.recipientIds ?? (requestedRecipient ? [requestedRecipient] : []);
+      const recipientConfirmed = record.recipientIds !== undefined || Boolean(record.recipientId);
       const content = (record.args.message as string | undefined) ?? "";
       cells.push(collaborationCell(record, "sent_message", recipients.map((recipient) => {
         // Messages address the root by its canonical path while the receipt
         // calls that same mailbox `parent`; keep one view identity for both
         // live receipts and saved native calls.
         const agentId = recipient === "/root" || recipient === "team-lead" ? "parent" : recipient;
-        return { agentId, agentLabel: collaborationAgentLabel(agentId), content };
+        const namedTarget = recipients.length === 1 && requestedRecipient && !["*", "all", "/root", "team-lead", "parent"].includes(requestedRecipient)
+          ? requestedRecipient : agentId;
+        return { agentId, agentLabel: recipientConfirmed && namedTarget === agentId && agentId !== "parent"
+          ? "子智能体" : collaborationAgentLabel(namedTarget),
+          agentIdentity: namedTarget.startsWith("/") ? namedTarget : undefined,
+          agentRecipientConfirmed: recipientConfirmed, content };
       })));
       continue;
     }
     if (name === "task_stop" || name === "interrupt_agent") {
       if (record.status !== "success") continue;
-      const target = record.recipientId || stringArg(name === "interrupt_agent" ? record.args?.target : record.args?.subagent_id) || "子智能体";
+      const requestedTarget = stringArg(name === "interrupt_agent" ? record.args?.target : record.args?.subagent_id);
+      const target = record.recipientId || requestedTarget || "子智能体";
       cells.push(collaborationCell(record, "closed", [{
         agentId: target,
-        agentLabel: collaborationAgentLabel(target),
+        agentLabel: record.recipientId && (!requestedTarget || requestedTarget === target)
+          ? "子智能体" : collaborationAgentLabel(requestedTarget || target),
+        agentIdentity: requestedTarget.startsWith("/") ? requestedTarget : undefined,
+        agentRecipientConfirmed: Boolean(record.recipientId),
         ...(record.args.reason ? { content: record.args.reason as string } : {}),
       }]));
       continue;
@@ -637,7 +651,7 @@ const collaborationAgentLabel = (value: string): string => {
   if (label === "parent") return "主智能体";
   if (label === "*" || label === "all") return "所有智能体";
   if (/^(?:(?:subagent|agent|thread|call|session|run)[-_:][\w-]+|[a-f0-9]{8,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(label)) return "Agent";
-  return label.split("@")[0];
+  return label.split("@")[0].split("/").filter(Boolean).at(-1) || label;
 };
 
 const userCell = (message: ChatMessage | null): UserMessageCellState | null => message

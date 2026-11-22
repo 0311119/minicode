@@ -65,7 +65,12 @@ it.each(["model_final", "pending"])("streams %s store text into ChatTurn without
   expect(screen.getByText("admitted-user")).toBeTruthy();
   expect(workCells(latest)).toHaveLength(128);
   expect(workCells(latest).map(cell => cell.id)).toEqual(initial.committedCells.map(cell => cell.id));
-  for (const button of screen.getAllByRole("button", { name: "已读取文件" })) fireEvent.click(button);
+  const disclosures = screen.getAllByRole("button", { name: /^(?:已读取文件|正在读取 after-63\.ts)$/ });
+  expect(disclosures).toHaveLength(2);
+  for (const button of disclosures) {
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(button);
+  }
   expect(screen.getByTitle("before-0.ts")).toBeTruthy();
   expect(screen.getByTitle("after-63.ts")).toBeTruthy();
   expect(latest).toEqual(cold());

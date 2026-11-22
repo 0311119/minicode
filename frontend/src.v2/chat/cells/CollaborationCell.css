@@ -1,10 +1,44 @@
-.collaboration-delegated { gap: 2px; font-family: var(--font-ui); font-size: var(--mc-font-reading); font-weight: inherit; }
-.collaboration-delegated-row { display: flex; align-items: flex-start; gap: 6px; width: fit-content; max-width: 100%; padding: 0; border: 0; background: transparent; color: var(--text-secondary); font: inherit; line-height: 20px; text-align: left; }
-.collaboration-delegated-row .mc-agent-avatar { --agent-avatar-size: 16px; margin-block: 2px; }
-.collaboration-delegated-label { min-width: 0; overflow-wrap: break-word; }
-.collaboration-delegated-name { display: inline; }
+.collaboration-delegated {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-block: 0;
+  font-family: var(--font-ui);
+  font-size: var(--mc-font-reading);
+  font-weight: inherit;
+}
+.collaboration-delegated-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  line-height: 20px;
+  text-align: start;
+  user-select: none;
+}
+.collaboration-delegated-avatar {
+  display: inline-flex;
+  height: 20px;
+  flex-shrink: 0;
+  align-items: center;
+}
+.collaboration-delegated-row .mc-agent-avatar { --agent-avatar-size: 16px; }
+.collaboration-delegated-label { min-width: 0; overflow-wrap: break-word; color: var(--text-secondary); }
+.collaboration-delegated-name { display: inline; font-weight: inherit; transition: none; }
+.collaboration-delegated-start { color: var(--text-secondary); font-weight: inherit; }
 .collaboration-completion-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-muted); }
-.collaboration-delegated-name[role="button"] { cursor: pointer; border-radius: calc(.25rem * 1.25); }
+.collaboration-delegated-name[role="button"] {
+  cursor: pointer;
+  border-radius: calc(0.25rem * 1.25);
+  text-align: start;
+  transition: none;
+}
 @media (hover: hover) {
   .collaboration-delegated-name[role="button"]:hover { color: var(--text-primary); }
 }

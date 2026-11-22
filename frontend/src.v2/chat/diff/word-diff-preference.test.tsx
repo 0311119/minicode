@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InlineDiff } from "./InlineDiff";
+import { queryAllDiffElements } from "../../../test/diff-shadow-dom";
 import {
   readWordDiffsEnabled,
   setWordDiffsEnabled,
@@ -52,15 +53,16 @@ describe("app-wide Source word diff preference", () => {
       <InlineDiff patch={patch} filePath="first.ts" />
       <InlineDiff patch={patch} filePath="second.ts" />
     </>);
+    expect(container.querySelectorAll(".inline-diff-render-scope")).toHaveLength(2);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "unsaved draft" } });
-    expect(container.querySelectorAll("[data-diff-span]")).toHaveLength(4);
+    expect(queryAllDiffElements(container, "[data-diff-span]")).toHaveLength(4);
     fireEvent.click(screen.getByRole("switch", { name: "first" }));
     expect(screen.getByRole("switch", { name: "second" }).getAttribute("aria-checked")).toBe("false");
-    expect(container.querySelectorAll("[data-diff-span]")).toHaveLength(0);
-    expect(container.querySelectorAll(".syntax-token")).toHaveLength(4);
+    expect(queryAllDiffElements(container, "[data-diff-span]")).toHaveLength(0);
+    expect(queryAllDiffElements(container, ".syntax-token")).toHaveLength(4);
     expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("unsaved draft");
     fireEvent.click(screen.getByRole("switch", { name: "second" }));
-    expect(container.querySelectorAll("[data-diff-span]")).toHaveLength(4);
+    expect(queryAllDiffElements(container, "[data-diff-span]")).toHaveLength(4);
   });
 
   it("reads the latest other-window value, deletion and clear instead of replaying an old payload", () => {

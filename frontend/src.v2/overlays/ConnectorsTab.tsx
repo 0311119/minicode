@@ -345,6 +345,8 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
       const editingServer = mcpServers.find((server) => server.name === editingServerName);
       const shared = {
         name,
+        conversation_id: conversationId || undefined,
+        workspace_root: workingDirectory || undefined,
         auto_start: editingServer?.autoStart !== false,
         ...(editingServer?.environmentId !== undefined ? { environment_id: editingServer.environmentId } : {}),
       };

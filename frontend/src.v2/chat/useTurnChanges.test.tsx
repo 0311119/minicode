@@ -75,6 +75,40 @@ it("does not open an old browser review after the reader switches conversation w
   expect(pushToast).not.toHaveBeenCalled();
 });
 
+it("retires a captured review when a different assistant resumes without a turn-start notification", () => {
+  seedDeferredReview();
+  const prior = { ...useAppStore.getState().turnDiffs.A, diff: historicalPatch, deferred: false };
+  useAppStore.getState().setTurnDiff("A", prior);
+  const hook = renderHook(useTurnChanges);
+  const capturedOpen = hook.result.current.openReview;
+  expect(hook.result.current.summary?.files[0].path).toBe("main.ts");
+  act(() => useAppStore.getState().resumeStreaming("A", [], "assistant-next", "turn-next", []));
+  expect(useAppStore.getState().turnDiffs.A).toBe(prior);
+  expect(hook.result.current.summary).toBeNull();
+  expect(hook.result.current.isTurnInProgress).toBe(false);
+  act(capturedOpen);
+  expect(useAppStore.getState().diffReview).toBeNull();
+  expect(useAppStore.getState().messages[0].turnDiff).toBe(prior);
+});
+
+it("opens the chosen hover-list file after loading that turn's historical patch", async () => {
+  seedDeferredReview();
+  const secondPatch = "diff --git a/src/second.ts b/src/second.ts\n--- a/src/second.ts\n+++ b/src/second.ts\n@@ -1 +1 @@\n-before\n+second\n";
+  const deferred = { ...useAppStore.getState().turnDiffs.A, files: [
+    { path: "main.ts", additions: 1, deletions: 1 }, { path: "src/second.ts", additions: 1, deletions: 1 },
+  ] };
+  useAppStore.getState().setTurnDiff("A", deferred);
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ conversation_id: "A", thread_id: "A",
+    message_id: "assistant-A", turn_id: "turn-A", revision: 3, diff: historicalPatch + secondPatch }), { status: 200 })));
+  const hook = renderHook(useTurnChanges);
+  await act(async () => hook.result.current.openReview("src/second.ts"));
+  await waitFor(() => expect(useAppStore.getState().diffReview?.selectedPath).toBe("src/second.ts"));
+  expect(useAppStore.getState().diffReview).toMatchObject({ conversationId: "A", turnId: "turn-A",
+    messageId: "assistant-A", diff: secondPatch, files: expect.arrayContaining([
+      expect.objectContaining({ path: "main.ts" }), expect.objectContaining({ path: "src/second.ts" }),
+    ]) });
+});
+
 it("reports historical loading failures without publishing an incomplete review", async () => {
   seedDeferredReview();
   vi.stubGlobal("fetch", vi.fn(async () => new Response("retained patch unavailable", { status: 500 })));

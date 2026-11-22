@@ -48,7 +48,7 @@ import {
   openExternal,
   type EmbeddedBrowserState,
 } from "../desktop/runtime";
-import { parseHttpUrl } from "../lib/network-target";
+import { parseHttpUrl, parseLocalFileUrl } from "../lib/network-target";
 import { previewUrlsShareOrigin } from "../lib/preview-projection";
 import { workspaceRootsEqual } from "../lib/workspace-path";
 import { BrandIcon } from "../components/BrandIcon";
@@ -89,7 +89,8 @@ type InspectorKind = "console" | "network";
 
 const RENDERER_OVERLAYS = '[role="menu"], [role="listbox"], [role="dialog"], [role="tooltip"]';
 const COMPOSER_REGION = ".workbench-primary .chat-pane-composer-region";
-const RENDERER_BOUNDS_ELEMENTS = `${RENDERER_OVERLAYS}, ${COMPOSER_REGION}`;
+const SIDEBAR_RESIZE_TARGET = ".mc-sidebar-right-resize-target";
+const RENDERER_BOUNDS_ELEMENTS = `${RENDERER_OVERLAYS}, ${COMPOSER_REGION}, ${SIDEBAR_RESIZE_TARGET}`;
 
 const navigateTabList = (event: KeyboardEvent<HTMLDivElement>) => {
   if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -162,7 +163,7 @@ function createTabId(): string {
 export function normalizeBrowserInput(value: string): string {
   const input = value.trim();
   if (!input) return "";
-  if (/^https?:\/\//i.test(input)) return input;
+  if (/^(?:https?:\/\/|file:)/i.test(input)) return input;
   if (/^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(input)) {
     return `http://${input}`;
   }
@@ -264,6 +265,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const activeDeviceLayout = deviceFrame?.id === activeId && deviceFrame.owner === conversationId ? deviceFrame.layout : null;
   const occlusion = useRef<{ id: string; owner: string; url: string; ready: boolean } | null>(null);
   const [occludedSnapshot, setOccludedSnapshot] = useState<{ id: string; owner: string; url: string; src: string; height: number; token: { id: string; owner: string; url: string; ready: boolean } } | null>(null);
+  const [nativeStageInset, setNativeStageInset] = useState(0);
   const overlaysRef = useRef(new Set<HTMLElement>());
   const addressRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -455,7 +457,22 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     const bottom = composerRect && composerRect.width > 0
       && composerRect.left < rect.right && composerRect.right > rect.left
       ? Math.min(rect.bottom, composerRect.top - 8) : rect.bottom;
-    const stage = { x: rect.left, y: rect.top, width: rect.width, height: Math.max(0, bottom - rect.top) };
+    // FHYD after hits extend from the real separator into the pane. The native
+    // surface must leave those actual pixels available to its renderer owner.
+    let left = rect.left;
+    let sidebarResizing = false;
+    for (const target of trackedElements.filter(item => item.matches(SIDEBAR_RESIZE_TARGET))) {
+      const bounds = target.getBoundingClientRect();
+      if (bounds.width === 0 || bounds.height === 0 || getComputedStyle(target).visibility === "hidden") continue;
+      const translate = Number.parseFloat(getComputedStyle(target, "::after").translate) / 100;
+      const hitLeft = bounds.left + bounds.width * translate;
+      const hitRight = hitLeft + bounds.width;
+      if (bounds.top >= bottom || bounds.bottom <= rect.top || hitLeft >= rect.right || hitRight <= rect.left) continue;
+      if (hitLeft <= rect.left) left = Math.max(left, hitRight);
+      if (target.dataset.resizing === "true") sidebarResizing = true;
+    }
+    const stage = { x: left, y: rect.top, width: Math.max(0, rect.right - left), height: Math.max(0, bottom - rect.top) };
+    setNativeStageInset(current => current === left - rect.left ? current : left - rect.left);
     const device = viewportRef.current ? browserDeviceLayout(stage, viewportRef.current) : null;
     const frame = device?.visualBounds || stage;
     if (device) setDeviceFrame(current => current?.id === id && current.owner === owner
@@ -466,8 +483,8 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     // WebContentsView sits above the renderer, regardless of CSS z-index.
     // Yield its surface to overlapping menus and modal backdrops; retain the
     // same tab and navigation state when the renderer overlay closes.
-    const obscured = deviceResizeActive.current || trackedElements.some((overlay) => {
-      if (overlay.matches(COMPOSER_REGION) || overlay.contains(element)) return false;
+    const obscured = deviceResizeActive.current || sidebarResizing || trackedElements.some((overlay) => {
+      if (overlay.matches(COMPOSER_REGION) || overlay.matches(SIDEBAR_RESIZE_TARGET) || overlay.contains(element)) return false;
       const bounds = overlay.getBoundingClientRect();
       return bounds.width > 0 && bounds.height > 0 && getComputedStyle(overlay).visibility !== "hidden"
         && (overlay.getAttribute("aria-modal") === "true"
@@ -607,14 +624,15 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     const overlayObserver = new MutationObserver((mutations) => {
       let changed = false;
       for (const mutation of mutations) {
+        if (mutation.type === "attributes" && mutation.target instanceof HTMLElement && mutation.target.matches(SIDEBAR_RESIZE_TARGET)) changed = true;
         for (const node of mutation.addedNodes) changed = trackOverlays(node, true) || changed;
         for (const node of mutation.removedNodes) changed = trackOverlays(node, false) || changed;
       }
       if (changed) syncBounds();
     });
-    // Only overlay mount/unmount triggers IPC. Streaming text updates do not
+    // Overlay mount/unmount and actual resize lifecycle trigger IPC. Text updates do not
     // scan the document or resize the native browser.
-    overlayObserver.observe(document.body, { childList: true, subtree: true });
+    overlayObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-resizing"] });
     window.addEventListener("resize", syncBounds);
     document.addEventListener("scroll", syncBounds, true);
     const animationFrame = window.requestAnimationFrame(syncBounds);
@@ -779,10 +797,10 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const navigate = async (tabId: string, rawValue: string) => {
     const normalized = normalizeBrowserInput(rawValue);
     if (!normalized) return;
-    const target = parseHttpUrl(normalized);
+    const target = parseHttpUrl(normalized) ?? parseLocalFileUrl(normalized);
     if (!target) {
       setTabs((current) => current.map((tab) => (
-        tab.id === tabId ? { ...tab, error: "仅支持不包含登录凭据的 HTTP(S) 地址。" } : tab
+        tab.id === tabId ? { ...tab, error: "支持 HTTP(S) 地址和本地文件地址，地址不能包含登录凭据。" } : tab
       )));
       return;
     }
@@ -1374,6 +1392,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       )}
 
       <div ref={surfaceRef} className="mc-browser-surface" data-empty={!activeTab.url ? "true" : "false"} data-device={Boolean(viewport && activeTab.url)}>
+        <div className="mc-browser-native-stage" style={{ position: "absolute", top: 0, bottom: 0, left: nativeStageInset, right: 0, pointerEvents: "none" }}>
         {viewport && activeTab.url && activeDeviceLayout && (viewport.presetId || "responsive") === "responsive" && <BrowserDeviceResizeHandles key={pageKey}
           viewport={viewport} layout={activeDeviceLayout} onChange={setViewport} onResizeActiveChange={setDeviceResizeActive} />}
         {occludedSnapshot?.id === activeTab.id && occludedSnapshot.owner === conversationId && occludedSnapshot.url === activeTab.url && <img
@@ -1386,6 +1405,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
               syncBounds();
             }
           }} />}
+        </div>
         {!activeTab.url && (
           <div className="mc-browser-empty" data-new-tab-scroll-root>
             <div className="mc-browser-new-tools" aria-label={t("工具")}>

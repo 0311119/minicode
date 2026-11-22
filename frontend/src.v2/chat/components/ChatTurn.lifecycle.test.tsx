@@ -155,7 +155,7 @@ describe("real item/terminal disclosure and child roles", () => {
     expect(useAppStore.getState().draft).toBe("保留的草稿");
   });
 
-  it.each([false,true])("preserves explicitly opened tool details through completion until the parent is manually folded, transcript=%s", (child) => {
+  it.each([false,true])("retains opened tool details when the completed parent is reopened and manually folded, transcript=%s", (child) => {
     useAppStore.setState((state) => ({ messages: state.messages.map((message) => message.role === "assistant" ? { ...message,
       blocks: message.blocks?.map((block) => block.type === "tool_call" ? { ...block, record: { ...block.record, outputPreview: "Actual file contents" } } : block) } : message) }));
     closeToolSegment();
@@ -163,7 +163,14 @@ describe("real item/terminal disclosure and child roles", () => {
     fireEvent.click(screen.getByRole("button",{name:"展开活动详情"}));
     expect(screen.getByText("Actual file contents")).toBeTruthy();
     complete();rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
-    expect(screen.getByRole("button",{name:"收起处理步骤"})).toBeTruthy();
+    expect(screen.getByRole("button", { name:"收起处理步骤" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("Actual file contents")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name:"收起处理步骤" }));
+    expect(screen.getByRole("button", { name:"展开处理步骤" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("Actual file contents")).toBeNull();
+    expect(screen.getByText("完成验证。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name:"展开处理步骤" }));
+    expect(screen.getByRole("button", { name:"收起处理步骤" })).toBeTruthy();
     expect(screen.getByText("我会先查询来源并核对日期。")).toBeTruthy();
     expect(screen.getByText("Actual file contents")).toBeTruthy();
     expect(screen.getByText("完成验证。")).toBeTruthy();
@@ -184,15 +191,16 @@ describe("real item/terminal disclosure and child roles", () => {
     expect(screen.getByText("完成验证。")).toBeTruthy();
   });
 
-  it.each([false,true])("keeps a completed group's reading choice visible through completion and manual folding, transcript=%s", (child) => {
+  it.each([false,true])("keeps an opened work group's reading choice visible through completion and manual folding, transcript=%s", (child) => {
     useAppStore.setState((state) => ({ messages: state.messages.map((message) => message.role === "assistant" ? { ...message,
       blocks: [...message.blocks!, { type: "tool_call", record: { id: "read-two", name: "read_file", args: { file_path: "second.md" },
         status: "success", startedAt: 4, finishedAt: 5, outputPreview: "Second file contents" } }] } : message) }));
     const {rerender}=render(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
-    const completedGroup = screen.getByRole("button", { name: "已读取文件" });
-    expect(completedGroup.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(completedGroup);
-    expect(completedGroup.getAttribute("aria-expanded")).toBe("true");
+    // The tool segment is still active until the following assistant item.
+    const workGroup = screen.getByRole("button", { name: "正在读取 second.md" });
+    expect(workGroup.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(workGroup);
+    expect(workGroup.getAttribute("aria-expanded")).toBe("true");
     complete();rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
     expect(screen.getByRole("button", { name: "收起处理步骤" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "已读取文件" }).getAttribute("aria-expanded")).toBe("true");
@@ -238,13 +246,20 @@ describe("real item/terminal disclosure and child roles", () => {
     expect(restored?.getAttribute("aria-expanded")).toBe(String(!closeDetail));
   });
 
-  it.each([false,true])("preserves explicitly opened generic evidence regardless of the tool name, transcript=%s", (child) => {
+  it.each([false,true])("retains opened generic evidence when the completed parent is reopened regardless of the tool name, transcript=%s", (child) => {
     replaceTool({ id:"read", name:"mcp__pretend__lookup", activityKind:"genericTool", resultKind:"generic", args:{},
       status:"success", startedAt:3, finishedAt:4, outputPreview:"Ordinary generic evidence" });
     const {rerender}=render(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
     fireEvent.click(screen.getByRole("button", { name:"展开活动详情" }));
     expect(screen.getByText("Ordinary generic evidence")).toBeTruthy();
     complete();rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
+    expect(screen.getByRole("button", { name:"收起处理步骤" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("Ordinary generic evidence")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name:"收起处理步骤" }));
+    expect(screen.getByRole("button", { name:"展开处理步骤" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("Ordinary generic evidence")).toBeNull();
+    expect(screen.getByText("完成验证。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name:"展开处理步骤" }));
     expect(screen.getByRole("button", { name:"收起处理步骤" })).toBeTruthy();
     expect(screen.getByText("我会先查询来源并核对日期。")).toBeTruthy();
     expect(screen.getByText("Ordinary generic evidence")).toBeTruthy();
@@ -311,7 +326,7 @@ describe("real item/terminal disclosure and child roles", () => {
     expect(screen.getByRole("button",{name:"收起处理步骤"})).toBeTruthy();
   });
 
-  it.each([[false,false],[false,true],[true,false],[true,true]])("preserves detail reading and explicit parent folding across virtual remount, offscreen=%s transcript=%s", (offscreen, child) => {
+  it.each([[false,false],[false,true],[true,false],[true,true]])("preserves independent detail reading and explicit parent folding across virtual remount, offscreen=%s transcript=%s", (offscreen, child) => {
     useAppStore.setState((state) => ({ messages: state.messages.map((message) => message.role === "assistant" ? { ...message,
       blocks: message.blocks?.map((block) => block.type === "tool_call" ? { ...block, record: { ...block.record, outputPreview: "Remounted details" } } : block) } : message) }));
     closeToolSegment();
@@ -322,13 +337,19 @@ describe("real item/terminal disclosure and child roles", () => {
     complete();
     if (!offscreen) {
       first.rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
-      expect(screen.getByRole("button", { name:"收起处理步骤" })).toBeTruthy();
+      expect(screen.getByRole("button", { name:"收起处理步骤" }).getAttribute("aria-expanded")).toBe("true");
       expect(screen.getByText("Remounted details")).toBeTruthy();
       expect(screen.getByText("完成验证。")).toBeTruthy();
       first.unmount();
     }
     const restored = render(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
-    expect(screen.getByRole("button", { name:"收起处理步骤" })).toBeTruthy();
+    expect(screen.getByRole("button", { name:"收起处理步骤" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("Remounted details")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name:"收起处理步骤" }));
+    expect(screen.getByRole("button", { name:"展开处理步骤" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("Remounted details")).toBeNull();
+    expect(screen.getByText("完成验证。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name:"展开处理步骤" }));
     expect(screen.getByRole("button", { name:"收起活动详情" }).getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByText("我会先查询来源并核对日期。")).toBeTruthy();
     expect(screen.getByText("Remounted details")).toBeTruthy();

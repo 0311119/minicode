@@ -97,6 +97,21 @@ html[data-diff-marker-style="color"] :is(.inline-diff-line-added, .inline-diff-l
   padding-left: 30px;
 }
 
+.inline-diff-hunk-separator {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  min-height: 1lh;
+}
+
+.inline-diff-hunk-separator::after {
+  content: "";
+  grid-column: 3;
+  align-self: center;
+  margin-inline: 1ch;
+  border-top: 1px solid color-mix(in srgb, var(--diff-view-foreground) 18%, transparent);
+}
+
 .inline-diff-file-title {
   display: flex;
   align-items: center;

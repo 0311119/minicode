@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 import type React from "react";
 import type { HistoryCellState } from "../../chat/cells/cellTypes";
 import type { AgentLoopTurnProjection } from "../projection/project-turn";
+import { ProcessShimmer } from "../../components/ProcessShimmer";
 import { AgentProcessSummary } from "./AgentProcessSummary";
 import { AgentTimeline, timelineOwnsLiveStatus } from "./AgentTimeline";
 import { FinalAnswer } from "./FinalAnswer";
@@ -40,8 +41,8 @@ export const AgentTurn = memo(function AgentTurn({
   collapsedContent?: React.ReactNode;
 }) {
   // Live and incomplete work starts open. Only a complete final answer folds
-  // it automatically. The parent's toggle and explicit raw exec/MCP reading
-  // retain the parent; ordinary child groups keep independent preferences.
+  // it automatically. The parent's toggle and explicitly opened evidence
+  // retain the parent; child details keep their independent reading choices.
   const { t } = useI18n();
   const initialProcessExpanded = !turn.hasCompleteFinalAnswer
     ? true
@@ -51,6 +52,13 @@ export const AgentTurn = memo(function AgentTurn({
     expanded: initialProcessExpanded,
   });
   const searching = useTranscriptSearch();
+  const [openingUserItems, workItems] = useMemo(() => {
+    const items = turn.workItems;
+    if (!items) return [[], undefined] as const;
+    const firstProcess = items.findIndex((item) => item.kind === "process");
+    const boundary = firstProcess === -1 ? items.length : firstProcess;
+    return [items.slice(0, boundary), items.slice(boundary)] as const;
+  }, [turn.workItems]);
   const [protectedDetailReading, protectDetailReading] = useProcessDetailReading(turn.id);
   const reachedCompleteAnswer = turn.hasCompleteFinalAnswer && !processPreference.complete;
   const lostCompleteAnswer = !turn.hasCompleteFinalAnswer && processPreference.complete;
@@ -93,8 +101,8 @@ export const AgentTurn = memo(function AgentTurn({
   const visibleTimelineCells = useMemo(() => processExpanded
     ? timelineCells
     : [], [processExpanded, timelineCells]);
-  const lastWorkItem = turn.workItems?.at(-1);
-  const trailingProcessCells = turn.workItems
+  const lastWorkItem = workItems?.at(-1);
+  const trailingProcessCells = workItems
     ? (lastWorkItem?.kind === "process" ? lastWorkItem.cells : [])
     : visibleTimelineCells;
   const showAwaitingThinking = turn.status === "running"
@@ -108,7 +116,7 @@ export const AgentTurn = memo(function AgentTurn({
   const showProcessStack =
     turn.hasProcessContent &&
     processExpanded && (visibleTimelineCells.length > 0 || hasMoreHistory);
-  const standaloneNotice = !turn.userCell && turn.status === "completed"
+  const standaloneNotice = !turn.userCell && openingUserItems.length === 0 && turn.status === "completed"
     && turn.processCells.length > 0
     && turn.processCells.every((cell) => cell.kind === "status_notice" || cell.kind === "context_compaction");
   const processSummary = standaloneNotice ? null : (
@@ -142,8 +150,13 @@ export const AgentTurn = memo(function AgentTurn({
         cell: turn.userCell,
         className: "chat-turn-user-cell agent-loop-user-cell",
       })}
+      {openingUserItems.map((item) => item.kind === "user" && renderCell({
+        key: item.id,
+        cell: item.cell,
+        className: "chat-turn-user-cell agent-loop-user-cell",
+      }))}
 
-      {(turn.hasProcessContent || Boolean(turn.workItems?.length)) && (
+      {(turn.hasProcessContent || Boolean(workItems?.length)) && (
         <ProcessDetailReadingContext.Provider value={protectDetailReading}>
         <section
           className="chat-turn-process agent-loop-process agent-loop-work-area"
@@ -155,17 +168,17 @@ export const AgentTurn = memo(function AgentTurn({
           {turn.hasProcessContent && processSummary}
           {!processExpanded && collapsedContent}
 
-          {turn.workItems ? turn.workItems.map((item) => item.kind === "user"
+          {workItems ? workItems.map((item) => item.kind === "user"
             ? renderCell({ key: item.id, cell: item.cell, className: "chat-turn-user-cell agent-loop-user-cell" })
             : processExpanded && (
               <AgentTimeline
                 key={item.id}
                 cells={item.cells}
                 renderCell={renderCell}
-                isRunning={turn.status === "running" && item === turn.workItems?.at(-1)}
+                isRunning={turn.status === "running" && item === workItems.at(-1)}
                 expandWorkGroups={false}
                 showAllOpenWork={turn.status !== "running" && !turn.hasCompleteFinalAnswer}
-                onHistoryStartReached={item === turn.workItems?.find((entry) => entry.kind === "process") ? onLoadHistory : undefined}
+                onHistoryStartReached={item === workItems.find((entry) => entry.kind === "process") ? onLoadHistory : undefined}
               />
             )) : showProcessStack && (
             <AgentTimeline
@@ -183,7 +196,7 @@ export const AgentTurn = memo(function AgentTurn({
               role="status"
               data-processing="true"
             >
-              {latestReasoningSummary(trailingProcessCells) ?? t("正在思考")}
+              <ProcessShimmer>{latestReasoningSummary(trailingProcessCells) ?? t("正在思考")}</ProcessShimmer>
             </div>
           )}
 

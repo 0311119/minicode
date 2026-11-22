@@ -3,8 +3,10 @@ import { pushToast } from "../overlays/ToastContainer";
 import { desktop, isDesktop } from "../desktop/runtime";
 
 type Sender = (command: ClientCommand) => boolean;
-type SendClientCommandOptions = { silent?: boolean };
+type SendClientCommandOptions = { silent?: boolean; sender?: Sender };
 export type AwaitCommandResultOptions = {
+  /** A caller may retain the actual session sender across confirmation. */
+  sender?: Sender;
   timeoutMs?: number;
   silent?: boolean;
   /** The local transport accepted this captured command; no server receipt is implied. */
@@ -68,13 +70,14 @@ const shouldNotifyOffline = (command: ClientCommand, options?: SendClientCommand
   !options?.silent && !(command as ClientCommand & { silent?: boolean }).silent;
 
 export const sendClientCommand = (command: ClientCommand, options?: SendClientCommandOptions): boolean => {
-  if (!sender) {
+  const transportSender = options?.sender ?? sender;
+  if (!transportSender) {
     if (shouldNotifyOffline(command, options)) {
       pushToast("操作失败：连接已断开。", "error", 3000);
     }
     return false;
   }
-  const sent = sender(command);
+  const sent = transportSender(command);
   if (!sent && shouldNotifyOffline(command, options)) {
     pushToast(`操作失败：${sendFailureMessage()}。`, "error", 3000);
   }
@@ -141,7 +144,7 @@ export const sendClientCommandAwaitResult = (
       onReceived: options.onReceived,
     });
     try {
-      if (sendClientCommand(commandWithId, { silent: options.silent })) {
+      if (sendClientCommand(commandWithId, { silent: options.silent, sender: options.sender })) {
         options.onSubmitted?.();
         return;
       }

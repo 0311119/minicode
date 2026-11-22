@@ -120,7 +120,7 @@ export function ConversationFilesTreeBody({ owner, connected, tree, entries = tr
   const renderEntries = (values: ConversationBrowserEntry[], depth = depthOffset): React.ReactNode => values.map((entry) => {
     const open = tree.expanded.has(entry.path);
     const status = getChangeStatus?.(entry);
-    const selected = tree.selected === entry.path && (!entry.is_dir || preserveFolderSelection);
+    const selected = tree.selected === entry.path;
     const select = () => { if (!entry.is_dir || preserveFolderSelection) tree.setSelected(entry.path); entry.is_dir ? tree.toggle(entry) : onSelectFile(entry); };
     return <div key={`${entry.is_dir ? "directory" : "file"}:${entry.path}`}>
       <div role="treeitem" tabIndex={connected ? 0 : -1} aria-level={depth + 1} aria-expanded={entry.is_dir ? open : undefined}

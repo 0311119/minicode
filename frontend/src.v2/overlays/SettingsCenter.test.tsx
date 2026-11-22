@@ -21,7 +21,14 @@ const desktopPreferences = vi.hoisted(() => ({ value: null as Record<string, unk
 const pluginsFeature = vi.hoisted(() => ({ enabled: true as boolean | undefined }));
 const memoryFixture = vi.hoisted(() => ({ value: { feature_enabled: true, memories: { generate_memories: true, use_memories: true, disable_on_external_context: false }, path: "/config/settings.json", feature_locked: false, locked_fields: [] as string[] }, calls: [] as Array<{ url: string; body: Record<string, boolean> }> }));
 const computerUseFixture = vi.hoisted(() => ({ sessionId: null as string | null, data: null as ComputerUseSettingsSnapshot | null }));
-vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => computerUseFixture.sessionId ? { sessionId: computerUseFixture.sessionId } : null }));
+const websocketSubscribers = vi.hoisted(() => new Set<(data: unknown) => void>());
+vi.mock("../hooks/useWebSocket", () => ({
+  getWebSocket: () => computerUseFixture.sessionId ? { sessionId: computerUseFixture.sessionId } : null,
+  subscribeWebSocketEvents: (handler: (data: unknown) => void) => {
+    websocketSubscribers.add(handler);
+    return () => { websocketSubscribers.delete(handler); };
+  },
+}));
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: desktopPreferences.value, error: "", update: vi.fn() }) }));
 vi.mock("../hooks/useDesktopPreferenceTargets", () => ({ useDesktopPreferenceTargets: () => ({ targets: { fileOpenTargets: [], terminalShellTargets: [] }, error: "" }) }));
 vi.mock("../hooks/usePluginsFeature", () => ({ usePluginsFeature: () => ({ enabled: pluginsFeature.enabled, locked: false, error: "" }), setPluginsFeatureEnabled: vi.fn() }));

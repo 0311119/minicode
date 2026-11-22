@@ -25,7 +25,7 @@ afterEach(() => {
   localStorage.clear(); removeTokens(); vi.clearAllMocks();
 });
 
-it("leaves default colors and typography alone, commits complete hex and restores incomplete drafts", () => {
+it("applies native default colors while preserving typography, commits complete hex and restores incomplete drafts", () => {
   const original = getComputedStyle(document.documentElement).getPropertyValue("--surface-base");
   const fontValues = { family: "User Font", prose: "17px", weight: "625", scale: "1.125" };
   document.documentElement.style.setProperty("--font-app", fontValues.family);
@@ -36,7 +36,9 @@ it("leaves default colors and typography alone, commits complete hex and restore
   const authoredPreferences = localStorage.getItem(LS.textScale);
   render(<AppearanceColors />);
   expect(screen.getByRole("button", { name: "浅色代码主题" }).textContent).toContain("ChatGPT");
-  expect(document.documentElement.style.getPropertyValue("--surface-base")).toBe("");
+  expect(document.documentElement.style.getPropertyValue("--surface-base")).toBe("#ffffff");
+  expect(useAppStore.getState().appearanceColors).toEqual(emptyAppearanceColors());
+  expect(localStorage.getItem(LS.appearanceLight)).toBeNull();
   const background = screen.getByRole("textbox", { name: "浅色背景颜色" });
   fireEvent.change(background, { target: { value: "#ab" } });
   expect((background as HTMLInputElement).value).toBe("#AB");
@@ -144,7 +146,8 @@ it("keeps both variants and follows system changes without leaking the old varia
     act(() => useAppStore.getState().setThemeMode("dark"));
     fireEvent.change(screen.getByRole("textbox", { name: "深色前景颜色" }), { target: { value: "#BBDDEE" } });
     act(() => useAppStore.getState().setThemeMode("light"));
-    expect(document.documentElement.style.getPropertyValue("--text-primary")).toBe("");
+    expect(document.documentElement.style.getPropertyValue("--text-primary")).toBe("#1a1c1f");
+    expect(useAppStore.getState().appearanceColors.light).toBeNull();
     fireEvent.change(screen.getByRole("textbox", { name: "浅色背景颜色" }), { target: { value: "#F3E8D7" } });
     act(() => useAppStore.getState().setThemeMode("system"));
     expect(document.documentElement.style.getPropertyValue("--text-primary")).toBe("#bbddee");

@@ -1,9 +1,12 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, FileDiff, RotateCcw } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { ChevronDown } from "../../lib/icons";
+import { DiffFileChevron, DiffResourceIcon, DiffUndoIcon } from "../../lib/output-file-source-icons";
+import { DiffHoverPreview } from "./DiffHoverPreview";
 import type { DiffCellState, DiffFileChange } from "./cellTypes";
 import { diffCellTitle, diffFileChangeType } from "./diffCellLabels";
 import { useAppStore } from "../../stores";
-import { RollingNumber } from "../../components/RollingNumber";
+import { useI18n } from "../../i18n";
+import { basename } from "../../lib/workspace-display";
 import { workspaceRelativeDiffPath } from "../diffPaths";
 import { initialDiffReviewPatch } from "../diffReviewState";
 import { commandResultSucceeded, sendClientCommandAwaitResult } from "../../protocol/ws-outbox";
@@ -11,12 +14,15 @@ import { pushToast } from "../../overlays/ToastContainer";
 import { showConfirm } from "../../overlays/DialogService";
 import { normalizeWorkspaceRoot, workspaceRootsEqual } from "../../lib/workspace-path";
 import "./cells.css";
+import "./DiffCell.css";
 import { useTranscriptReadingPreference } from "../transcriptReadingState";
 import { loadMessageTurnDiff } from "../loadMessageTurnDiff";
 import { summarizeTurnDiff } from "../../lib/turn-diff";
 import { InlineDiff } from "../diff/InlineDiff";
+import { openWorkspaceFilePreview } from "../openAttachmentPreview";
 
 export function DiffCell({ cell, showActions = true, allowRevert = true, conversationId, workspaceRoot }: { cell: DiffCellState; showActions?: boolean; allowRevert?: boolean; conversationId?: string; workspaceRoot?: string }) {
+  const { t: tr, locale } = useI18n();
   const [showAllFiles, setShowAllFiles, userChangedFiles] = useTranscriptReadingPreference(`diff-files:${cell.id}`, false);
   const [reverting, setReverting] = useState(false);
   const [reverted, setReverted] = useState(false);
@@ -43,6 +49,11 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
       ? workspaceRelativeDiffPath(file.oldPath, workingDirectory) || file.oldPath
       : undefined,
   })), [cell.files, workingDirectory]);
+  const title = cell.historical || cell.source === "workspace_snapshot"
+    ? `${diffCellTitle(cell)} ${cell.files.length} 个文件`
+    : files.length === 1
+      ? tr("已编辑 {filename}", { filename: basename(files[0].path) })
+      : tr("已编辑 {count} 个文件", { count: files.length.toLocaleString(locale) });
   const visibleFiles = showAllFiles ? files : files.slice(0, 3);
   const hiddenFileCount = Math.max(0, files.length - visibleFiles.length);
   const canRevert = !cell.deferredDiff && !cell.truncated && cell.source !== "workspace_snapshot"
@@ -114,6 +125,14 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
     if (loaded) showDiffReview(loaded.files, path, loaded.truncated);
   };
 
+  const openDiffFile = (path: string, event: { ctrlKey?: boolean; metaKey?: boolean }) => {
+    if (event.ctrlKey || event.metaKey) {
+      openWorkspaceFilePreview({ path, workspaceRoot: workingDirectory, conversationId: ownerConversationId ?? null, isPreview: false });
+      return;
+    }
+    void openDiffReview(path);
+  };
+
   const revertDiffFiles = async () => {
     const isSameCell = () => {
       const scope = visibleScope.current;
@@ -163,14 +182,18 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
   return (
     <div className="diff-cell">
       <div className="diff-cell-header-row">
+        {showActions && <button type="button" className="diff-cell-header-review-hit" aria-label="查看这一轮的变更"
+          onClick={() => void openDiffReview()}
+          disabled={loadingDiff || (!cell.deferredDiff && !files.some(file => Boolean(file.patch)))} />}
         <div className="diff-cell-header-button diff-cell-header-static">
-          <span className="diff-cell-icon-tile" aria-hidden="true"><FileDiff size={18} /></span>
+          <span className="diff-cell-icon-tile" aria-hidden="true"><DiffResourceIcon size={24} /></span>
           <span className="diff-cell-heading">
-            <span className="diff-cell-title" title={cell.historical ? "后续操作可能改变文件；这里展示编辑完成时的记录。" : undefined}>{diffCellTitle(cell)} {cell.files.length} 个文件</span>
-            <span className="diff-cell-stats diff-cell-header-stats">
-              <RollingNumber value={cell.summary.added} prefix="+" className="diff-cell-added" />
-              <RollingNumber value={cell.summary.deleted} prefix="-" className="diff-cell-removed" />
+            <span className="diff-cell-title" title={cell.historical ? "后续操作可能改变文件；这里展示编辑完成时的记录。" : undefined}>{title}</span>
+            <span className="diff-cell-stats diff-cell-header-stats diff-cell-header-default-subtitle">
+              <span className="diff-cell-added">+{cell.summary.added.toLocaleString(locale)}</span>
+              <span className="diff-cell-removed">-{cell.summary.deleted.toLocaleString(locale)}</span>
             </span>
+            {showActions && <span className="diff-cell-header-hover-subtitle">查看变更</span>}
           </span>
         </div>
         {showActions && !cell.historical && (
@@ -183,7 +206,7 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
               title="撤销这些更改"
             >
               <span>{reverted ? "已撤销" : reverting ? "正在撤销" : "撤销"}</span>
-              <RotateCcw size={14} aria-hidden="true" />
+              <DiffUndoIcon size={16} aria-hidden="true" />
             </button>}
             <button
               type="button"
@@ -203,7 +226,7 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
         {visibleFiles.map((file, index) => <DiffFileSection key={`${ownerConversationId}:${cell.id}:${file.path || index}`} file={file} disabled={loadingDiff}
           readingKey={`diff-file:${cell.id}:${file.path || index}`}
           onLoad={cell.deferredDiff ? () => void loadDiffFiles() : undefined}
-          onOpen={showActions && (file.patch || cell.deferredDiff) ? () => void openDiffReview(file.path) : undefined} />)}
+          onOpen={showActions && (file.patch || cell.deferredDiff) ? event => openDiffFile(file.path, event) : undefined} />)}
       </div>
       {files.length > 3 && (
         <button
@@ -213,7 +236,7 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
           onClick={() => { userChangedFiles.current = true; setShowAllFiles((value) => !value); }}
         >
           <span>{showAllFiles ? "收起文件列表" : `再显示 ${hiddenFileCount} 个文件`}</span>
-          {showAllFiles ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+          <DiffFileChevron size={16} className="diff-cell-more-chevron" data-expanded={showAllFiles} aria-hidden="true" />
         </button>
       )}
     </div>
@@ -221,8 +244,9 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
 }
 
 function DiffFileSection({ file, onOpen, onLoad, disabled, readingKey }: {
-  file: DiffFileChange; onOpen?: () => void; onLoad?: () => void; disabled?: boolean; readingKey: string;
+  file: DiffFileChange; onOpen?: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => void; onLoad?: () => void; disabled?: boolean; readingKey: string;
 }) {
+  const { locale } = useI18n();
   const bodyId = useId();
   const [expanded, setExpanded, userChanged] = useTranscriptReadingPreference(readingKey, false);
   const changeType = diffFileChangeType(file);
@@ -230,11 +254,14 @@ function DiffFileSection({ file, onOpen, onLoad, disabled, readingKey }: {
     ? `${file.oldPath.split(/[\\/]/).pop()} → ${file.path.split(/[\\/]/).pop()}`
     : file.path;
   return <section className="diff-file-section">
-    <div className="diff-file-section-header">
+    <DiffHoverPreview file={file} displayPath={displayPath} disabled={disabled} onOpen={onOpen} readingKey={readingKey}>
+    <div className="diff-file-section-header" onClick={event => {
+      if (!(event.target as Element).closest("button")) onOpen?.(event);
+    }}>
+      <span className="diff-file-path-controls">
       {onOpen
-        ? <button type="button" className="diff-cell-file-path" title={file.path} onClick={onOpen} disabled={disabled}>{displayPath}</button>
-        : <span className="diff-cell-file-path" title={file.path}>{displayPath}</span>}
-      <span className="diff-cell-stats"><RollingNumber value={file.additions} prefix="+" className="diff-cell-added" /><RollingNumber value={file.deletions} prefix="-" className="diff-cell-removed" /></span>
+        ? <button type="button" className="diff-cell-file-path" title={file.path} aria-label={displayPath} onClick={onOpen} disabled={disabled}><DiffFilePath path={displayPath} /></button>
+        : <span className="diff-cell-file-path" title={file.path}><DiffFilePath path={displayPath} /></span>}
       {(file.patch || onLoad) && <button type="button" className="diff-file-toggle"
         aria-label={`${expanded ? "收起" : "展开"} ${displayPath} 的差异`} aria-expanded={expanded} aria-controls={bodyId}
         disabled={disabled && !expanded}
@@ -245,9 +272,23 @@ function DiffFileSection({ file, onOpen, onLoad, disabled, readingKey }: {
         }}>
         <ChevronDown size={14} className="diff-file-disclosure" data-expanded={expanded} aria-hidden="true" />
       </button>}
+      </span>
+      <span className="diff-cell-stats"><span className="diff-cell-added">+{file.additions.toLocaleString(locale)}</span><span className="diff-cell-removed">-{file.deletions.toLocaleString(locale)}</span></span>
     </div>
+    </DiffHoverPreview>
     {expanded && <div className="diff-file-section-body" id={bodyId} aria-busy={disabled && !file.patch}>
       {file.patch && <InlineDiff patch={file.patch} filePath={file.path} readingKey={`${readingKey}:patch`} />}
     </div>}
   </section>;
+}
+
+function DiffFilePath({ path }: { path: string }) {
+  const normalized = path.replace(/\\/g, "/");
+  const separator = normalized.lastIndexOf("/");
+  if (separator < 0) return <span className="diff-cell-file-name">{path}</span>;
+  const directory = separator >= 0 ? normalized.slice(0, separator + 1) : "";
+  const filename = separator >= 0 ? normalized.slice(separator + 1) : normalized;
+  return <><span className="diff-cell-sr-only">{path}</span><span className="diff-cell-file-path-visual" aria-hidden="true">
+    {directory && <span className="diff-cell-file-dir">{directory}</span>}<span className="diff-cell-file-name">{filename}</span>
+  </span></>;
 }

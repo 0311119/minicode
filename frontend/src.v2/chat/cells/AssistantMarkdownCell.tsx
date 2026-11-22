@@ -2,26 +2,30 @@ import { LiveWave } from "../../components/Particles";
 import { useI18n } from "../../i18n";
 import { AlertTriangle, ChevronDown, ChevronUp, Copy, Download, Image as ImageIcon, LoaderCircle, Maximize2, Quote, RotateCw, X } from "lucide-react";
 import { fileIcon } from "../../lib/file-icons";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type React from "react";
 import { createPortal } from "react-dom";
 import type { AssistantMarkdownCellState, AssistantReplyAttachment } from "./cellTypes";
 import type { ArtifactPreview, ProgressContentBlock } from "../../stores/types";
-import { MarkdownRenderer } from "../messages/MarkdownRenderer";
+import { MarkdownRenderer, projectStandaloneFileResources } from "../messages/MarkdownRenderer";
 import { citationUrl } from "../citationProjection";
 import { BrandIcon } from "../../components/BrandIcon";
 import { ReplyActionIcon } from "../../components/ReplyActionIcon";
 import { useAppStore } from "../../stores";
 import { openWebTarget } from "../openWebTarget";
 import { commandResultSucceeded, sendClientCommandAwaitResult } from "../../protocol/ws-outbox";
-import { isDesktop, openPath, revealPath } from "../../desktop/runtime";
+import { isDesktop, openPath, revealPath, runtime } from "../../desktop/runtime";
+import { ContextMenu, type ContextMenuItem } from "../../components/ContextMenu";
+import { MenuControlSourceIcon } from "../../lib/menu-control-source-icons";
+import { PowerPointResourceIcon } from "../../lib/output-file-source-icons";
+import { fileWorkspaceOwner, workspaceFileAbsolutePath } from "../../protocol/file-workspace";
 import { useContextMenu } from "../../components/useContextMenu";
 import { copyContent, copyText } from "../../lib/clipboard";
 import { readMarkdownClipboard, writeMarkdownSelection } from "../../lib/markdown-clipboard";
 import { saveBlobFile } from "../../lib/save-blob";
 import { openArtifactPreview, openWorkspaceFilePreview } from "../openAttachmentPreview";
 import { sendChatMessage } from "../sendChatMessage";
-import { isWindowsLikeWorkspacePath, normalizeWorkspacePath, workspaceRootsEqual } from "../../lib/workspace-path";
+import { workspaceFilePathComparisonKey, workspaceRootsEqual } from "../../lib/workspace-path";
 import { mediaTypeForPath } from "../../lib/media-types";
 import { pushToast } from "../../overlays/ToastContainer";
 import { getWebSocket } from "../../hooks/useWebSocket";
@@ -40,6 +44,7 @@ import {
 import { markdownArtifactImageIds } from "../../lib/markdown-artifact-images";
 import { extractInlineCitationIndexes } from "../../lib/markdown";
 import "./cells.css";
+import "./OutputFileCards.css";
 import { ProposedPlanAnswer } from "./ProposedPlanAnswer";
 
 export function AssistantMarkdownCell({
@@ -87,19 +92,22 @@ export function AssistantMarkdownCell({
   // "reply" marks an explicit BriefTool reply; "stream" (default) is
   // final-answer text streamed after the tool work.
   const replySource = cell.source === "reply" ? "reply" : "stream";
+  const fileMarkdown = useMemo(() => {
+    const paths = (cell.attachments ?? []).map(attachment => attachment.path);
+    return {
+      before: projectStandaloneFileResources(cell.markdownBeforeArtifacts ?? rawMarkdown, paths, workspaceRoot),
+      after: projectStandaloneFileResources(cell.markdownAfterArtifacts ?? "", paths, workspaceRoot),
+    };
+  }, [cell.attachments, cell.markdownBeforeArtifacts, cell.markdownAfterArtifacts, rawMarkdown, workspaceRoot]);
   const visibleGeneratedFiles = useMemo(() => {
-    const normalizedMarkdown = rawMarkdown.replace(/\\/g, "/");
+    const seen = new Set<string>();
     return (cell.attachments ?? []).filter((attachment) => {
-      const normalizedPath = normalizeWorkspacePath(attachment.path);
-      const caseInsensitive = isWindowsLikeWorkspacePath(workspaceRoot)
-        || isWindowsLikeWorkspacePath(attachment.path);
-      const markdownKey = caseInsensitive ? normalizedMarkdown.toLowerCase() : normalizedMarkdown;
-      const pathKey = caseInsensitive
-        ? normalizedPath.toLowerCase()
-        : normalizedPath;
-      return !pathKey || !markdownKey.includes(pathKey);
+      const key = workspaceFilePathComparisonKey(attachment.path, workspaceRoot);
+      if (seen.has(key) || fileMarkdown.before.inlineFileKeys.has(key) || fileMarkdown.after.inlineFileKeys.has(key)) return false;
+      seen.add(key);
+      return true;
     });
-  }, [cell.attachments, rawMarkdown, workspaceRoot]);
+  }, [cell.attachments, fileMarkdown, workspaceRoot]);
   const normalizedArtifacts = useMemo(
     () => (cell.artifacts ?? []).map(normalizeArtifactPreview),
     [cell.artifacts],
@@ -299,8 +307,8 @@ export function AssistantMarkdownCell({
     }
   }, [cell.messageId, conversationId, workspaceRoot, forking]);
 
-  if (!cell.isStreaming && !(cell.markdownBeforeArtifacts ?? rawMarkdown).trim()
-    && !cell.markdownAfterArtifacts?.trim() && imageRows.length === 0 && otherArtifacts.length === 0
+  if (!cell.isStreaming && !fileMarkdown.before.markdown.trim()
+    && !fileMarkdown.after.markdown.trim() && imageRows.length === 0 && otherArtifacts.length === 0
     && visibleGeneratedFiles.length === 0 && sources.length === 0 && !afterContent) return null;
 
   return (
@@ -313,10 +321,10 @@ export function AssistantMarkdownCell({
       <div className="assistant-cell-content md-prose" ref={contentRef} onCopy={(event) => {
         if (!isChatMode && !event.defaultPrevented && writeMarkdownSelection(event.currentTarget, event.clipboardData)) event.preventDefault();
       }}>
-        {(cell.markdownBeforeArtifacts ?? rawMarkdown) && (
+        {fileMarkdown.before.markdown.trim() && (
           <ProposedPlanAnswer
           failed={cell.source === "partial" || Boolean(cell.failureMessage)}
-          content={cell.markdownBeforeArtifacts ?? rawMarkdown}
+          content={fileMarkdown.before.markdown}
           isStreaming={cell.isStreaming || false}
           citations={cell.citations}
           knownFilePaths={knownFilePaths}
@@ -351,9 +359,9 @@ export function AssistantMarkdownCell({
             ))}
           </div>
         )}
-        {cell.markdownAfterArtifacts && (
+        {fileMarkdown.after.markdown.trim() && (
           <MarkdownRenderer
-          content={cell.markdownAfterArtifacts}
+          content={fileMarkdown.after.markdown}
           isStreaming={cell.isStreaming || false}
           citations={cell.citations}
           knownFilePaths={knownFilePaths}
@@ -796,6 +804,15 @@ function GeneratedFileLink({
   const { t: tr } = useI18n();
   const fileName = attachment.path.split(/[/\\]/).filter(Boolean).pop() || attachment.path;
   const mediaType = mediaTypeForPath(attachment.path);
+  const [openMenu, setOpenMenu] = useState(false);
+  const openMenuId = useId();
+  const openMenuButton = useRef<HTMLButtonElement>(null);
+  const extension = fileName.split(".").pop()?.toLowerCase() || "";
+  const isPowerPoint = /^(?:pptx?|ppsx?|potx?)$/.test(extension);
+  const formatLabel = isPowerPoint ? "PowerPoint" : outputFileFormatName(extension, tr("文件"));
+  const hasLocalShell = isDesktop() && !runtime()?.remoteHost;
+  const owner = fileWorkspaceOwner(useAppStore.getState(), conversationId ?? null, workspaceRoot);
+  const absolutePath = workspaceFileAbsolutePath({ ...owner, browserRoot: workspaceRoot }, attachment.path);
   const openAttachment = () => {
     openWorkspaceFilePreview({
       path: attachment.path,
@@ -808,34 +825,69 @@ function GeneratedFileLink({
   };
 
   const sizeLabel = formatFileSize(attachment.size);
-  const { onContextMenu, menu } = useContextMenu(() => [
-    // OS shell actions have no meaning in browser mode; offering them there
-    // produced a menu entry that did nothing at all.
-    ...(isDesktop() ? [
-      { label: tr("使用默认应用打开"), onClick: () => { void openPath(attachment.path); } },
-      { label: tr("在资源管理器中显示"), onClick: () => { void revealPath(attachment.path); } },
+  const openMenuItems: ContextMenuItem[] = [
+    { label: tr("预览"), onClick: openAttachment },
+    ...(hasLocalShell ? [
+      { label: tr("使用默认应用打开"), onClick: () => { void openPath(absolutePath); } },
+      { label: tr("在文件管理器中显示"),
+        onClick: () => { void revealPath(absolutePath); } },
     ] : []),
+  ];
+  const { onContextMenu, menu } = useContextMenu(() => [
+    ...openMenuItems,
     { label: "", separator: true },
     { label: tr("复制路径"), onClick: () => { void copyText(attachment.path, tr("路径")); } },
   ]);
 
   return (
-      <span onContextMenu={onContextMenu}>
+      <div className="assistant-cell-output-file-row" onContextMenu={onContextMenu}>
         <button
           type="button"
           className="assistant-cell-output-file"
           title={attachment.path}
           onClick={openAttachment}
+          aria-label={fileName}
         >
           <span className="assistant-cell-output-file-icon" aria-hidden="true">
-            {fileIcon(attachment.path, { size: 16, className: "assistant-cell-output-file-icon-svg" })}
+            {isPowerPoint
+              ? <PowerPointResourceIcon size={24} className="assistant-cell-output-file-icon-svg" />
+              : fileIcon(attachment.path, { size: 24, className: "assistant-cell-output-file-icon-svg" })}
           </span>
-          <span className="assistant-cell-output-file-name">{fileName}</span>
-          <span className="assistant-cell-output-file-size">{sizeLabel}</span>
+          <span className="assistant-cell-output-file-copy">
+            <span className="assistant-cell-output-file-name">{fileName}</span>
+            <span className="assistant-cell-output-file-format">{formatLabel}</span>
+          </span>
+          <span className="assistant-cell-output-file-size assistant-cell-output-file-sr-only">{sizeLabel}</span>
         </button>
+        <div className="assistant-cell-output-file-open">
+          <button type="button" className="assistant-cell-output-file-open-primary" aria-label={tr("打开")}
+            onClick={() => { if (hasLocalShell) void openPath(absolutePath); else openAttachment(); }}>Open</button>
+          <button ref={openMenuButton} type="button" className="assistant-cell-output-file-open-menu" aria-label={tr("打开方式")}
+            aria-haspopup="menu" aria-expanded={openMenu} aria-controls={openMenu ? openMenuId : undefined}
+            onMouseDown={event => event.preventDefault()}
+            onClick={() => setOpenMenu(value => !value)}
+            onKeyDown={event => {
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault(); setOpenMenu(true);
+              }
+            }}>
+            <MenuControlSourceIcon icon="chevronDown" size={16} />
+          </button>
+        </div>
+        {openMenu && <ContextMenu id={openMenuId} ariaLabel={tr("打开方式")} items={openMenuItems}
+          anchor={openMenuButton.current ?? undefined} returnFocusTo={openMenuButton.current ?? undefined}
+          position={{ x: 0, y: 0 }} side="bottom" align="end" onClose={() => setOpenMenu(false)} />}
         {menu}
-      </span>
+      </div>
   );
+}
+
+function outputFileFormatName(extension: string, fallback: string): string {
+  if (/^(?:docx?|dotx?)$/.test(extension)) return "Word";
+  if (/^(?:xlsx?|xltx?)$/.test(extension)) return "Excel";
+  if (extension === "pdf") return "PDF";
+  if (extension === "tex") return "LaTeX";
+  return extension ? extension.toUpperCase() : fallback;
 }
 
 function formatFileSize(bytes: number): string {

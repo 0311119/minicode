@@ -95,7 +95,7 @@ describe("platform shortcut routing through actual menu and recorder inputs", ()
     expect(restored.settings).toEqual(["Ctrl+P"]);
     expect(nativeMenuBindings(restored).settings).toEqual(["Ctrl+P"]);
     expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, quickOpenVisible: false, draft: "Keep the unsent draft" });
-    expect(screen.getByRole("button", { name: "编辑 设置" }).textContent).toContain("⌃+P");
+    expect(document.querySelector('[data-shortcut-id="settings"] kbd')?.textContent).toBe("⌃P");
   });
 
   it("finds and rejects the real nonmacOS terminal shortcut through keystroke search and recording", () => {

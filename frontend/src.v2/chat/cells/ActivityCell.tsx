@@ -1,9 +1,9 @@
+import { ProcessShimmer } from "../../components/ProcessShimmer";
 import { GuardianReviewGlyph, GuardianToolReviews } from "./GuardianReviewCell";
 import { GuardianPatchCell } from "./GuardianPatchCell";
-import { memo, useContext, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { Check, Circle, Copy, Pencil } from "lucide-react";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type SyntheticEvent } from "react";
+import { Blocks, Check, Circle, ImageView } from "../../lib/icons";
 import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
-import { Blocks } from "../../lib/icons";
 import type { ActivityCellState } from "./cellTypes";
 import type { ArtifactPreview } from "../../stores/types";
 import { useAppStore } from "../../stores";
@@ -18,6 +18,8 @@ import {
   getRecordOutputText,
   isHttpUrl,
   fileLabel,
+  imageViewTargets,
+  isImageViewRecord,
   recordInputTarget,
   readableRecordLabel,
   planUpdateSteps,
@@ -38,13 +40,19 @@ import { readableToolLabel } from "../toolDisplayName";
 import { ToolGlyph } from "../toolUtils";
 import { openWebTarget } from "../openWebTarget";
 import { normalizeAgentErrorMessage, normalizeToolErrorMessage, purifyToolErrorText } from "../errorMessages";
-import { RollingNumber } from "../../components/RollingNumber";
-import { InlineDiff } from "../diff/InlineDiff";
+import { extractFilePathFromDiff, parseUnifiedDiffLines } from "../../lib/unified-diff";
+import { FileChangeEvidenceCard, FileChangeRecordEvidence, FileChangeStats, FullOutputEvidenceButton, fileChangeLabels, fileChangeOpenLine } from "./FileChangeEvidenceCard";
+import { diffFileChangeType } from "./diffCellLabels";
 import { getWebSocket } from "../../hooks/useWebSocket";
-import { openArtifactPreview, openWorkspaceFilePreview } from "../openAttachmentPreview";
+import { openArtifactPreview, openLocalFilePreview, openWorkspaceFileLink, openWorkspaceFilePreview } from "../openAttachmentPreview";
 import { workspaceRootsEqual } from "../../lib/workspace-path";
+import { workspaceRawResourceUrlWithToken } from "../../protocol/api";
+import { workspaceRequestOwner } from "../../protocol/workspace-owner";
+import { ImageViewDialog } from "../../components/image-preview/ImageViewDialog";
+import { ImageViewContextMenu, getGeneratedImageContextMenuItems } from "../../components/image-preview/image-view-context-menu";
 import {
   artifactResourceUrl,
+  inlineImageResourceUrl,
   withPreviewCacheBust,
 } from "../../lib/artifact-resource";
 import {
@@ -83,8 +91,9 @@ export const ActivityCell = memo(function ActivityCell({
   conversationId?: string;
   workspaceRoot?: string;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const developerMode = useAppStore((s) => s.viewMode === "verbose");
+  const isConnected = useAppStore((s) => s.isConnected);
   const workingDirectory = useAppStore((s) => workspaceRoot ?? s.workingDirectory);
   const ownerConversationId = String(conversationId || "").trim();
   const records = useMemo(() => cell.toolCallRecords ?? [], [cell.toolCallRecords]);
@@ -112,6 +121,7 @@ export const ActivityCell = memo(function ActivityCell({
   const { browserRecords, planRecords, nonPlanRecords, questionRecords, fetchBodyRecords, fullOutputRecords, recordStatuses } = recordCollections;
   const isBrowserAction = browserRecords.length > 0;
   const isFileChange = cell.activityKind === "fileChange";
+  const isImageView = hasRecords && records.every(isImageViewRecord);
   const guardianReviewing = cell.automaticApprovalReviews?.some(review => review.status === "in_progress") === true;
   const isRead = cell.activityKind === "fileRead";
   const isWorkspaceSearch = cell.activityKind === "workspaceSearch";
@@ -124,23 +134,14 @@ export const ActivityCell = memo(function ActivityCell({
     : cell.status;
   const status = activityCellStatus(presentationStatus);
   const isRunning = hasRecords ? records.some(isToolCallExecuting) : isRunningCellStatus(status);
-  const fileChangeStats = useMemo(() => {
-    if (!isFileChange || !records.some(record => record.diff)) return undefined;
-    return records.reduce((stats, record) => {
-      if (!record.diff) return stats;
-      const diff = getToolDiffStats(record.diff);
-      return { plus: stats.plus + diff.plus, minus: stats.minus + diff.minus };
-    }, { plus: 0, minus: 0 });
-  }, [isFileChange, records]);
-  const fileChangeTarget = isFileChange && records.length === 1
-    ? recordInputTarget(records[0])
-    : "";
-  const shouldAutoExpand = !cell.collapsed;
+  const shouldAutoExpand = (isImageView && recordStatuses.every(status => status === "success")) || !cell.collapsed;
   const [expansionPreference, setIsExpanded, userToggled] = useTranscriptReadingPreference(`activity:${cell.id}`, shouldAutoExpand);
   const isExpanded = useTranscriptSearch() || expansionPreference;
   const protectDetailReading = useContext(ProcessDetailReadingContext);
   const disclosure = useProcessDisclosure(isExpanded);
   const previousId = useRef(cell.id);
+  const imageViewGalleryRef = useRef<HTMLDivElement>(null);
+  const [hasLoadedImage, setHasLoadedImage] = useState(false);
 
   useEffect(() => {
     if (previousId.current !== cell.id) userToggled.current = false;
@@ -173,6 +174,7 @@ export const ActivityCell = memo(function ActivityCell({
   }, [records, cell.artifacts]);
   const showOutputPreview = !isInlineAction
     && !isFileChange
+    && !isImageView
     && !isFailed
     && !isPartial
     && !isRunning
@@ -193,14 +195,14 @@ export const ActivityCell = memo(function ActivityCell({
   const questionCount = canonicalQuestions ? records.reduce((count, record) => count + (Array.isArray(record.args.questions) ? record.args.questions.length : 0), 0) : 0;
   const name = canonicalQuestions ? isRunning || presentationStatus === "pending" ? t("正在提问")
     : records.some(record => ["failed", "blocked", "timeout"].includes(record.status)) ? t("提问")
-    : t("已询问 {v0} 个问题", { v0: questionCount }) : readableTimelineTitle(cell, t);
+    : t("已询问 {v0} 个问题", { v0: questionCount }) : readableTimelineTitle(cell, t, locale);
   const concreteToolTarget = records.length === 1
     ? recordInputTarget(records[0])
     : isBrowserAction ? [...new Set(browserRecords.map(recordInputTarget).filter(Boolean))].join(", ") : "";
-  const detailValue = cell.outputText !== undefined ? "" : hasRecords ? concreteToolTarget : cell.subtitle?.trim();
+  const detailValue = cell.outputText !== undefined || isImageView ? "" : hasRecords ? concreteToolTarget : cell.subtitle?.trim();
   const detail = detailValue === name ? undefined : detailValue;
   const visibleRecordDetails = recordDetails.filter((row) => row.label !== name || row.target !== (detail || "") || row.lineInfo || row.count > 1);
-  const showDetailRows = !isFileChange && !isInlineAction
+  const showDetailRows = !isFileChange && !isInlineAction && !isImageView
     && (visibleRecordDetails.length > 0 || planRecords.length > 0);
   const singleInlineDetail = isInlineAction && records.length === 1 ? describeRecordDetail(records[0], developerMode) : null;
   const changeDetails = useMemo(
@@ -227,18 +229,105 @@ export const ActivityCell = memo(function ActivityCell({
     const detail = originalDetail.trim() !== error.trim() ? originalDetail : "";
     return error.trim() ? [{ error, detail, label: readableRecordLabel(record), record }] : [];
   });
-  const hasChangeEvidence = isFileChange && changeDetails.length > 0;
   const hasInlineEvidence = isInlineAction && inlineDisclosureRecords.length > 0;
-  const hasArtifactEvidence = !isFileChange && imageArtifacts.length > 0;
+  const hasArtifactEvidence = !isFileChange && !isImageView && imageArtifacts.length > 0;
   const hasGenericEvidence = !isFileChange
     && !isInlineAction
+    && !isImageView
     && (showDetailRows || showOutputPreview || questionRecords.length > 0);
   const progressError = cell.progress?.errorMessage?.trim();
   const progressDetail = cell.progress?.detail?.trim();
   const hasErrorEvidence = (!hasInlineEvidence && errorDetails.length > 0) || Boolean(progressError || (isFailed && progressDetail));
   const hasSkillEvidence = Boolean(cell.skill?.reason || cell.skill?.content);
   const glyphKind = activityGlyphKind(cell.activityKind, records[0]);
-  const useToolIcon = !isFileChange && cell.activityKind !== "genericTool";
+  const sessionId = isConnected ? getWebSocket()?.sessionId?.trim() || "" : "";
+  const imageViewEntries = useMemo<ImageViewGalleryEntry[]>(() => {
+    if (!isImageView || records.some(record => recordPresentationStatus(record) !== "success")) return [];
+    const entries: ImageViewGalleryEntry[] = [];
+    const defaultAlt = locale === "en-US" ? "Inspected image" : "已检查的图像";
+    const owner = workspaceRequestOwner();
+    for (const record of records) {
+      const targets = imageViewTargets(record);
+      const inlineUrl = inlineImageResourceUrl(record.sourceUrl);
+      const mediaType = record.artifactMediaType || "image/png";
+      if (record.artifactId) {
+        const url = artifactResourceUrl({
+          artifactId: record.artifactId,
+          conversationId: ownerConversationId,
+          sessionId,
+          source: "artifact",
+          originalUrl: inlineUrl,
+          isConnected,
+        });
+        entries.push({
+          id: `${record.id}:${record.artifactId}`,
+          artifactId: record.artifactId,
+          src: url,
+          alt: targets[0] ? fileLabel(targets[0]) : defaultAlt,
+          title: targets[0] || record.displaySummary || defaultAlt,
+          mediaType,
+          source: "artifact",
+          localPath: absoluteImagePath(targets[0]),
+          originalUrl: isHttpUrl(targets[0]) ? targets[0] : undefined,
+        });
+        continue;
+      }
+      if (inlineUrl) {
+        entries.push({
+          id: record.id,
+          src: inlineUrl,
+          alt: targets[0] ? fileLabel(targets[0]) : defaultAlt,
+          title: targets[0] || record.displaySummary || defaultAlt,
+          mediaType,
+          source: "local",
+          localPath: absoluteImagePath(targets[0]),
+          originalUrl: isHttpUrl(targets[0]) ? targets[0] : undefined,
+        });
+        continue;
+      }
+      for (let i = 0; i < targets.length; i += 1) {
+        const targetPath = targets[i];
+        if (!workingDirectory) continue;
+        const rawUrl = workspaceRawResourceUrlWithToken(
+          targetPath,
+          workingDirectory,
+          undefined,
+          owner ? { ...owner, conversation_id: ownerConversationId || owner.conversation_id } : undefined,
+        );
+        entries.push({
+          id: `${record.id}:${i}:${targetPath}`,
+          src: rawUrl,
+          alt: fileLabel(targetPath) || defaultAlt,
+          title: targetPath,
+          mediaType,
+          source: "workspace",
+          localPath: absoluteImagePath(targetPath),
+        });
+      }
+    }
+    return entries;
+  }, [isImageView, isConnected, locale, ownerConversationId, records, sessionId, workingDirectory]);
+
+  const hasImageViewGallery = isImageView && imageViewEntries.length > 0;
+  const hasGalleryDisclosure = hasImageViewGallery && hasLoadedImage;
+  const isGalleryExpanded = isExpanded && hasGalleryDisclosure;
+
+  useLayoutEffect(() => {
+    const gallery = imageViewGalleryRef.current;
+    if (!gallery) return;
+    const updateReady = () => {
+      setHasLoadedImage(gallery.querySelector('img[data-loaded="true"]') !== null);
+    };
+    const observer = new MutationObserver(updateReady);
+    observer.observe(gallery, {
+      subtree: true,
+      childList: true,
+      attributeFilter: ["data-loaded"],
+    });
+    updateReady();
+    return () => observer.disconnect();
+  }, [hasImageViewGallery]);
+
   const providerProgress: ProviderProgressSnapshot | undefined = cell.progress && {
     id: cell.id,
     status: isRunning
@@ -265,11 +354,20 @@ export const ActivityCell = memo(function ActivityCell({
           0,
         ) || undefined,
   );
-  const canToggle = Boolean(cell.automaticApprovalReviews?.length) || hasChangeEvidence || hasInlineEvidence || hasArtifactEvidence
+  const canToggleEvidence = !isImageView && (
+    Boolean(cell.automaticApprovalReviews?.length) || hasInlineEvidence || hasArtifactEvidence
     || hasGenericEvidence || hasErrorEvidence || hasSkillEvidence
     || fetchBodyRecords.length > 0 || browserDetails.length > 0
     || fullOutputRecords.length > 0
-    || Boolean(hasRecords && settledDuration);
+    || Boolean(hasRecords && !isFileChange && settledDuration)
+  ) || (isImageView && hasErrorEvidence);
+  const canToggle = canToggleEvidence || hasGalleryDisclosure;
+
+  const toggleDetails = () => {
+    userToggled.current = true;
+    if (!isExpanded) protectDetailReading?.();
+    setIsExpanded((value) => !value);
+  };
 
   const cellStateClass = isRunning
     ? "activity-cell-running"
@@ -291,7 +389,7 @@ export const ActivityCell = memo(function ActivityCell({
     const outputLabel = presentationStatus === "interrupted" ? t("代码执行已中断") : t("错误详情");
     return <div className={`activity-cell activity-cell-code-output ${cellStateClass}`} data-status={presentationStatus}>
       <button type="button" className="activity-cell-main-button" aria-label={t(isExpanded ? "收起活动详情" : "展开活动详情")}
-        aria-expanded={isExpanded} onClick={() => { userToggled.current = true; setIsExpanded(value => !value); }}>
+        aria-expanded={isExpanded} onClick={toggleDetails}>
         <span>{outputLabel}</span><ProcessDisclosureChevron expanded={isExpanded} />
       </button>
       {disclosure.mounted && <div ref={disclosure.element} aria-hidden={!isExpanded} style={{ pointerEvents: isExpanded ? "auto" : "none", overflow: "hidden" }}><pre className="activity-cell-expanded activity-cell-output-pre">{cell.outputText}</pre></div>}
@@ -310,7 +408,7 @@ export const ActivityCell = memo(function ActivityCell({
     return <div className="activity-cell activity-cell-user-input" data-status={presentationStatus}>
       <div className="activity-cell-line">
         {completed ? <button type="button" className="activity-cell-main-button" aria-expanded={isExpanded}
-          aria-label={name} onClick={() => { userToggled.current = true; setIsExpanded(value => !value); }}>
+          aria-label={name} onClick={toggleDetails}>
           <span className="activity-cell-name">{name}</span><ProcessDisclosureChevron expanded={isExpanded} />
         </button> : <span className="activity-cell-name" data-processing="true">{name}</span>}
       </div>
@@ -322,12 +420,22 @@ export const ActivityCell = memo(function ActivityCell({
   }
 
   if (isFileChange && cell.guardianPatchFiles) {
-    return <GuardianPatchCell cell={cell} workspaceRoot={workingDirectory} />;
+    return <GuardianPatchCell cell={cell} workspaceRoot={workingDirectory} conversationId={conversationId}
+      errors={errorDetails} fullOutputRecords={fullOutputRecords} />;
+  }
+
+  if (isFileChange && hasRecords) {
+    return <div className="activity-cell activity-cell-file-changes" data-status={presentationStatus} data-activity-kind="fileChange">
+      {changeDetails.map(change => <ActivityFileChange key={`file:${change.record.id}:${change.path}`}
+        cell={cell} change={change} workspaceRoot={workingDirectory} conversationId={conversationId}
+        errors={errorDetails.filter(({ record }) => record.id === change.record.id)}
+        fullOutputRecord={fullOutputRecords.find(record => record.id === change.record.id)} />)}
+    </div>;
   }
 
   return (
     <div
-      className={`activity-cell ${cellStateClass}`}
+      className={`activity-cell ${cellStateClass}${isImageView ? " activity-cell-image-view" : ""}`}
       data-status={needsApproval && !isRunning ? "pending_approval" : presentationStatus}
       data-activity-kind={cell.activityKind}
       data-web-action={isWebAction ? (isWebFetchAction ? "fetch" : "search") : undefined}
@@ -341,61 +449,17 @@ export const ActivityCell = memo(function ActivityCell({
           data-clickable={canToggle}
           data-processing={isRunning && !isProviderRequest ? "true" : undefined}
           className="activity-cell-main-button"
-          onClick={() => {
-            if (!canToggle) return;
-            userToggled.current = true;
-            if (!isExpanded && hasRecords && (cell.activityKind === "mcpToolCall"
-              || records.some(record => record.activityKind === "mcpToolCall"))) protectDetailReading?.();
-            setIsExpanded((value) => !value);
-          }}
+          onClick={toggleDetails}
         >
-          {cell.activityKind === "skill" ? <Blocks size={15} className="activity-cell-tool-icon" aria-hidden="true" /> : isFileChange ? (
-            <span className="activity-cell-file-change-icon" aria-hidden="true">
-              <Pencil size={14} />
-            </span>
-          ) : useToolIcon ? (
-            <span
-              className="activity-cell-tool-icon"
-              data-running={isRunning}
-              data-failed={isFailed}
-              data-partial={isPartial}
-              aria-hidden="true"
-            >
-              <ToolGlyph kind={glyphKind} size={15} />
-            </span>
-          ) : (
-            <span
-              className="activity-cell-dot"
-              data-running={isRunning}
-              data-failed={isFailed}
-              data-partial={isPartial}
-              data-completed={presentationStatus === "done"}
-            >
-              ●
-            </span>
-          )}
+          {cell.activityKind === "skill" ? <Blocks size={15} className="activity-cell-tool-icon" aria-hidden="true" /> : isImageView ? <ImageView size={16} className="activity-cell-tool-icon" aria-hidden="true" />
+            : <ToolGlyph kind={glyphKind} size={16} className="activity-cell-tool-icon" />}
 
-          {isFileChange ? (
-            <>
-              <span className="activity-cell-name" data-failed={isFailed}>{name}</span>
-              {fileChangeTarget && <span className="activity-cell-file-change-target" title={fileChangeTarget}>{fileLabel(fileChangeTarget)}</span>}
-              {fileChangeStats && (
-                <span className="activity-cell-file-change-stats">
-                  <RollingNumber value={fileChangeStats?.plus ?? 0} prefix="+" className="activity-cell-added" />
-                  <RollingNumber value={fileChangeStats?.minus ?? 0} prefix="-" className="activity-cell-removed" />
-                </span>
-              )}
-            </>
-          ) : (
-            <span
-              className="activity-cell-name"
-              data-failed={isFailed}
-            >
-              {progressError && isProviderRequest ? t("错误详情") : name}
-            </span>
-          )}
+          <ProcessShimmer active={isRunning && !isProviderRequest} className="process-line-summary">
+          <span className="activity-cell-name" data-failed={isFailed}>
+            {progressError && isProviderRequest ? t("错误详情") : name}
+          </span>
 
-          {!isFileChange && detail && (
+          {!isFileChange && !isImageView && detail && (
             <span className={`activity-cell-detail${isRead ? " activity-cell-read-target" : ""}`} title={detail}>
               {isRead ? fileLabel(detail) : detail}
             </span>
@@ -411,6 +475,7 @@ export const ActivityCell = memo(function ActivityCell({
             <span className="activity-cell-progress">{progressLabel}</span>
           )}
 
+          </ProcessShimmer>
           {canToggle && (
             <span className="activity-cell-toggle">
               <ProcessDisclosureChevron expanded={isExpanded} />
@@ -420,6 +485,25 @@ export const ActivityCell = memo(function ActivityCell({
 
       </div>
 
+      {hasImageViewGallery && (
+        <div
+          className="activity-cell-image-view-disclosure"
+          data-ready={hasGalleryDisclosure || undefined}
+          aria-hidden={!isGalleryExpanded}
+          {...(!isGalleryExpanded ? { inert: "" } : {})}
+        >
+          <div className="activity-cell-image-view-disclosure-content">
+            <div className="activity-cell-image-view-steps" ref={imageViewGalleryRef}>
+              <ImageViewGallery
+                entries={imageViewEntries}
+                conversationId={ownerConversationId}
+                workspaceRoot={workingDirectory}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
       {records.map((record) => {
         const notice = toolCleanupNotice(record.cleanupReceipt);
         return notice ? <div key={`cleanup-${record.id}`} className="activity-cell-detail-meta" role="status">{notice}</div> : null;
@@ -427,10 +511,9 @@ export const ActivityCell = memo(function ActivityCell({
 
       {/* Disclosure is task evidence, not runtime provenance. Canonical call
           ids, source, script and raw envelopes remain in Inspector/replay. */}
-      {disclosure.mounted && canToggle && (
+      {disclosure.mounted && canToggleEvidence && (
         <div ref={disclosure.element} aria-hidden={!isExpanded} style={{ pointerEvents: isExpanded ? "auto" : "none" }} className={[
           "activity-cell-expanded",
-          hasChangeEvidence ? "activity-cell-file-change-expanded" : "",
           hasInlineEvidence ? "activity-cell-tool-expanded" : "",
           hasArtifactEvidence ? "activity-cell-artifact-gallery" : "",
         ].filter(Boolean).join(" ")}>
@@ -439,8 +522,6 @@ export const ActivityCell = memo(function ActivityCell({
             {cell.skill?.reason && <p>{cell.skill.reason}</p>}
             {cell.skill?.content && <div className="activity-cell-output-text tool-result-text">{cell.skill.content}</div>}
           </div>}
-          {hasChangeEvidence && changeDetails.map((change, index) => <ActivityChangeEvidence key={`${change.path}-${index}`} change={change} readingKey={`change:${cell.id}:${index}`} />)}
-
           {hasInlineEvidence && inlineDisclosureRecords.map(({ record, target, output }, index) => {
             const recordDetail = describeRecordDetail(record, developerMode);
             return (
@@ -522,7 +603,7 @@ export const ActivityCell = memo(function ActivityCell({
               ))}
             </div>
           )}
-          {(fetchBodyRecords.length > 0 || fullOutputRecords.length > 0 || settledDuration) && (
+          {(fetchBodyRecords.length > 0 || fullOutputRecords.length > 0 || !isFileChange && settledDuration) && (
             <div className="activity-cell-evidence-footer">
               {fetchBodyRecords.map((record) => (
                 <button key={`fetch-body-${record.id}`} type="button" className="activity-cell-evidence-button" onClick={() => openArtifactPreview({
@@ -530,11 +611,8 @@ export const ActivityCell = memo(function ActivityCell({
                   mediaType: record.artifactMediaType || "text/plain", conversationId: ownerConversationId,
                 })}>{t("查看页面正文")}</button>
               ))}
-              {fullOutputRecords.map((record) => <button key={`full-output-${record.id}`} type="button" className="activity-cell-evidence-button" onClick={() => openArtifactPreview({
-                artifactId: record.artifactId!, name: t("完整输出"), kind: canonicalArtifactKind(record.artifactKind, record.artifactMediaType, record),
-                mediaType: record.artifactMediaType || "text/plain", conversationId: ownerConversationId,
-              })}>{t("查看完整输出")}</button>)}
-              {settledDuration && <span className="activity-cell-detail-duration">{settledDuration}</span>}
+              {fullOutputRecords.map((record) => <FullOutputEvidenceButton key={`full-output-${record.id}`} record={record} conversationId={ownerConversationId} />)}
+              {!isFileChange && settledDuration && <span className="activity-cell-detail-duration">{settledDuration}</span>}
             </div>
           )}
         </div>
@@ -548,6 +626,176 @@ export const ActivityCell = memo(function ActivityCell({
  * type.  Keep those screenshots in the browser activity instead of silently
  * dropping them from the projection.
  */
+type ImageViewGalleryEntry = {
+  id: string;
+  artifactId?: string;
+  src: string;
+  alt: string;
+  title: string;
+  mediaType: string;
+  source: "artifact" | "local" | "workspace";
+  localPath?: string;
+  originalUrl?: string;
+};
+
+const absoluteImagePath = (path?: string): string | undefined =>
+  path && /^(?:\/|[a-z]:[\\/])/i.test(path) ? path : undefined;
+
+function imageViewLoadCapture(event: SyntheticEvent<HTMLDivElement>) {
+  const image = event.target;
+  if (image instanceof HTMLImageElement && event.currentTarget.contains(image)
+    && image.closest(".activity-cell-image-view-button")) {
+    image.dataset.loaded = "true";
+  }
+}
+
+function imageViewErrorCapture(event: SyntheticEvent<HTMLDivElement>) {
+  const image = event.target;
+  if (image instanceof HTMLImageElement && event.currentTarget.contains(image)) {
+    delete image.dataset.loaded;
+  }
+}
+
+function ImageViewGallery({
+  entries,
+  conversationId,
+  workspaceRoot,
+}: {
+  entries: ImageViewGalleryEntry[];
+  conversationId: string;
+  workspaceRoot?: string;
+}) {
+  const { t } = useI18n();
+  const buttonRefs = useRef(new Map<string, HTMLButtonElement | null>());
+  const focusReturnEntryId = useRef<string | null>(null);
+  const [activeEntryId, setActiveEntryId] = useState<string | null>(null);
+  const [unavailableSources, setUnavailableSources] = useState<Map<string, string>>(() => new Map());
+
+  const markUnavailable = useCallback((entry: ImageViewGalleryEntry) => {
+    setUnavailableSources((previous) => {
+      if (previous.get(entry.id) === entry.src) return previous;
+      return new Map(previous).set(entry.id, entry.src);
+    });
+  }, []);
+
+  const previewEntries = useMemo(
+    () => entries.filter((entry) => Boolean(entry.src) && unavailableSources.get(entry.id) !== entry.src),
+    [entries, unavailableSources],
+  );
+  const activeIndex = previewEntries.findIndex((entry) => entry.id === activeEntryId);
+  const activeEntry = previewEntries[activeIndex];
+
+  const closePreview = useCallback(() => {
+    setActiveEntryId(null);
+    queueMicrotask(() => {
+      const entryId = focusReturnEntryId.current;
+      if (entryId !== null) buttonRefs.current.get(entryId)?.focus();
+    });
+  }, []);
+
+  useEffect(() => {
+    if (activeEntryId !== null && activeEntry === undefined) closePreview();
+  }, [activeEntry, activeEntryId, closePreview]);
+
+  const activateEntry = (index: number) => {
+    const entry = previewEntries[index];
+    if (!entry) return;
+    focusReturnEntryId.current = entry.id;
+    setActiveEntryId(entry.id);
+  };
+
+  const openEntry = (entry: ImageViewGalleryEntry) => {
+    const index = previewEntries.findIndex((candidate) => candidate.id === entry.id);
+    if (index >= 0) activateEntry(index);
+  };
+
+  return (
+    <div
+      className="activity-cell-artifact-gallery activity-cell-image-view-gallery"
+      data-image-view-gallery="true"
+      data-horizontal-scroll="true"
+      onLoadCapture={imageViewLoadCapture}
+      onErrorCapture={imageViewErrorCapture}
+    >
+      {entries.map((entry, index) => {
+        const failed = unavailableSources.get(entry.id) === entry.src;
+        return (
+          <div
+            key={`${index}:${entry.src}`}
+            className="activity-cell-artifact-card activity-cell-image-view-card"
+            data-artifact-id={entry.artifactId || undefined}
+            data-artifact-conversation-id={conversationId || undefined}
+          >
+            {entry.src && !failed ? (
+              <ImageViewContextMenu getItems={() => getGeneratedImageContextMenuItems({
+                image: { src: entry.src, alt: entry.alt, filename: fileLabel(entry.title) || entry.alt,
+                  localPath: entry.localPath, originalUrl: entry.originalUrl },
+                conversationId, t,
+                onOpenInNewTab: () => entry.artifactId ? openArtifactPreview({ artifactId: entry.artifactId,
+                  name: entry.alt, kind: "image", mediaType: entry.mediaType, conversationId })
+                  : entry.source === "workspace" && entry.localPath ? openWorkspaceFilePreview({ path: entry.localPath,
+                    name: entry.alt, kind: "image", mediaType: entry.mediaType, conversationId, workspaceRoot })
+                    : openLocalFilePreview({ id: entry.id, name: entry.alt, kind: "image", mediaType: entry.mediaType,
+                      conversationId, url: entry.src }),
+              })}><button
+                ref={(element) => {
+                  if (element) buttonRefs.current.set(entry.id, element);
+                  else buttonRefs.current.delete(entry.id);
+                }}
+                type="button"
+                className="activity-cell-artifact-button activity-cell-image-view-button"
+                aria-label={t("打开{name}", { name: entry.alt })}
+                aria-haspopup="dialog"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  openEntry(entry);
+                }}
+              >
+                <img
+                  key={entry.src}
+                  className="activity-cell-artifact-image"
+                  src={entry.src}
+                  alt={entry.alt}
+                  referrerPolicy="no-referrer"
+                  onLoad={() => setUnavailableSources((previous) => {
+                    if (!previous.has(entry.id)) return previous;
+                    const next = new Map(previous);
+                    next.delete(entry.id);
+                    return next;
+                  })}
+                  onError={() => markUnavailable(entry)}
+                />
+              </button></ImageViewContextMenu>
+            ) : (
+              <div
+                className="activity-cell-image-view-button activity-cell-artifact-placeholder"
+                role={failed ? "img" : "status"}
+                aria-label={failed ? t("截图加载失败。") : entry.alt}
+                aria-busy={failed ? undefined : true}
+              >
+                <span aria-hidden="true">
+                  {t(entry.artifactId && !conversationId
+                    ? "截图未关联到会话，暂时无法预览。"
+                    : failed
+                      ? "截图加载失败。"
+                      : "连接已断开，重连后可预览截图。")}
+                </span>
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {activeEntry && (
+        <ImageViewDialog key={activeEntry.id + ":" + activeEntry.src}
+          occurrenceKey={activeEntry.id} src={activeEntry.src} alt={activeEntry.alt}
+          downloadFileName={activeEntry.title} onClose={closePreview} onImageError={() => markUnavailable(activeEntry)}
+          onPreviousImage={activeIndex > 0 ? () => activateEntry(activeIndex - 1) : undefined}
+          onNextImage={activeIndex < previewEntries.length - 1 ? () => activateEntry(activeIndex + 1) : undefined} />
+      )}
+    </div>
+  );
+}
+
 const isImageArtifactRecord = (record: ActivityToolRecord): boolean => {
   return recordHasImageArtifact(record);
 };
@@ -671,6 +919,7 @@ function activityGlyphKind(
   activityKind: ActivityCellState["activityKind"],
   record?: ActivityToolRecord,
 ): string {
+  if (record && isBrowserRecord(record)) return "browser";
   if (activityKind === "webSearch" && record && isWebFetchRecord(record)) {
     return "web";
   }
@@ -678,35 +927,91 @@ function activityGlyphKind(
 }
 
 type ChangeDetail = {
+  record: ActivityToolRecord;
   path: string;
   patch?: string;
-  additions: number;
-  deletions: number;
+  stats?: ReturnType<typeof getToolDiffStats>;
+  changeType: ReturnType<typeof diffFileChangeType>;
 };
 
-function ActivityChangeEvidence({ change, readingKey }: { change: ChangeDetail; readingKey: string }) {
-  const { t } = useI18n();
+function ActivityFileChange({ cell, change, workspaceRoot, conversationId, errors, fullOutputRecord }: {
+  cell: ActivityCellState;
+  change: ChangeDetail;
+  workspaceRoot: string;
+  conversationId?: string;
+  errors: Array<{ error: string; detail: string }>;
+  fullOutputRecord?: ActivityToolRecord;
+}) {
+  const { t, locale } = useI18n();
+  const { record, path, patch, stats } = change;
+  const readingKey = `file:${record.id}:${path}`;
   const [expansionPreference, setExpanded, userToggled] = useTranscriptReadingPreference(readingKey, false);
   const expanded = useTranscriptSearch() || expansionPreference;
-  const [copied, setCopied] = useState(false);
-  return <div className="activity-cell-change-card">
-    <div className="activity-cell-change-card-header">
-      <button type="button" className="activity-cell-change-disclosure" aria-label={t("{action} {path} 的修改", { action: t(expanded ? "收起" : "展开"), path: change.path })} aria-expanded={expanded} disabled={!change.patch} onClick={() => {
-        userToggled.current = true;
-        setExpanded((value) => !value);
-      }}>
-        <span className="activity-cell-change-card-path" title={change.path}>{change.path}</span>
-        {change.patch && <ProcessDisclosureChevron expanded={expanded} />}
+  const protectDetailReading = useContext(ProcessDetailReadingContext);
+  const disclosure = useProcessDisclosure(expanded);
+  const status = recordPresentationStatus(record);
+  const running = isToolCallExecuting(record);
+  const reviews = cell.automaticApprovalReviews?.filter(review => review.target_item_id === record.id);
+  const reviewing = reviews?.some(review => review.status === "in_progress") === true;
+  const needsApproval = !reviewing && isToolCallAwaitingApproval(record);
+  const duration = formatCellDuration(record.durationMs ?? (record.finishedAt != null ? record.finishedAt - record.startedAt : undefined));
+  const canToggle = patch !== undefined || errors.length > 0 || Boolean(reviews?.length || duration || fullOutputRecord);
+  const detailedSummary = expanded && status === "success" && patch !== undefined;
+  const labels = fileChangeLabels(change.changeType, locale);
+  const label = running ? labels.running : status === "success" ? detailedSummary ? labels.detail : labels.completed : labels.operation;
+  const interrupted = status === "cancelled" || (cell.status === "interrupted" && status !== "success");
+  const cleanupNotice = toolCleanupNotice(record.cleanupReceipt);
+  const openFile = (gesture?: { button?: number; ctrlKey?: boolean; metaKey?: boolean }) => {
+    const openLine = patch ? fileChangeOpenLine(patch) : null;
+    const createdHtml = change.changeType === "created" && /\.html?$/i.test(path);
+    openWorkspaceFileLink({ path, name: fileLabel(path), workspaceRoot, conversationId, isPreview: true,
+      ...(createdHtml || openLine === null ? {} : { line: openLine }) }, gesture, undefined,
+    { browserEnabled: createdHtml, openInSidePanel: createdHtml });
+  };
+  return <div className="activity-cell-file-change-row" data-record-id={record.id} data-file-path={path}
+    data-status={needsApproval && !running ? "pending_approval" : status}>
+    <div className="activity-cell-line">
+      <button type="button" className="activity-cell-main-button" data-clickable={canToggle}
+        data-processing={running || undefined} disabled={!canToggle}
+        aria-expanded={canToggle ? expanded : undefined}
+        aria-label={canToggle ? path ? t("{action} {path} 的修改", { action: t(expanded ? "收起" : "展开"), path })
+          : t(expanded ? "收起活动详情" : "展开活动详情") : undefined}
+        onClick={() => {
+          userToggled.current = true;
+          if (!expanded) protectDetailReading?.();
+          setExpanded(value => !value);
+        }}>
+        <ToolGlyph kind="fileChange" size={16} className="activity-cell-tool-icon" />
+        <ProcessShimmer active={running} className="activity-cell-file-change-summary">
+          <span className="activity-cell-name">{label}</span>
+          {!detailedSummary && path && <span role="link" tabIndex={0} data-agent-activity-file-link="true"
+            className="activity-cell-file-change-target" title={path}
+            onClick={event => { event.stopPropagation(); openFile({ button: event.button, ctrlKey: event.ctrlKey, metaKey: event.metaKey }); }}
+            onAuxClick={event => {
+              if (event.button !== 1) return;
+              event.preventDefault(); event.stopPropagation();
+              openFile({ button: event.button, ctrlKey: event.ctrlKey, metaKey: event.metaKey });
+            }}
+            onKeyDown={event => {
+              if (event.key !== "Enter") return;
+              event.preventDefault(); event.stopPropagation(); openFile();
+            }}>{fileLabel(path)}</span>}
+          {!detailedSummary && stats && (stats.plus > 0 || stats.minus > 0) && <FileChangeStats stats={stats} variant="agent-activity" />}
+        </ProcessShimmer>
+        {(needsApproval || interrupted) && <span className="activity-cell-detail-meta" role="status">{t(needsApproval ? "等待批准" : "已中断")}</span>}
+        {Boolean(reviews?.length) && <GuardianReviewGlyph warning={cell.guardianDeclined} />}
+        {canToggle && <span className="activity-cell-toggle"><ProcessDisclosureChevron expanded={expanded} /></span>}
       </button>
-      <span className="activity-cell-file-change-stats"><span className="activity-cell-added">+{change.additions}</span><span className="activity-cell-removed">-{change.deletions}</span></span>
-      {expanded && change.patch && <button type="button" className="cell-action-btn activity-cell-copy-patch" aria-label={t(copied ? "已复制修改" : "复制修改")} onClick={() => void navigator.clipboard.writeText(change.patch!).then(() => {
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1200);
-      })}>
-        {copied ? <Check size={14} /> : <Copy size={14} />}
-      </button>}
     </div>
-    {expanded && change.patch && <InlineDiff patch={change.patch} contextLines={1} filePath={change.path} readingKey={`${readingKey}:diff`} />}
+    {cleanupNotice && <div className="activity-cell-detail-meta" role="status">{cleanupNotice}</div>}
+    {disclosure.mounted && canToggle && <div ref={disclosure.element} className="activity-cell-file-change-expanded"
+      aria-hidden={!expanded} style={{ overflow: "hidden", pointerEvents: expanded ? "auto" : "none" }}>
+      <GuardianToolReviews reviews={reviews} declined={cell.guardianDeclined} />
+      {patch && stats && <FileChangeEvidenceCard path={path} patch={patch} stats={stats}
+        workspaceRoot={workspaceRoot} conversationId={conversationId} readingKey={readingKey} changeType={change.changeType} />}
+      {patch === "" && <div className="activity-cell-file-change-notice">{labels.empty}</div>}
+      <FileChangeRecordEvidence record={record} errors={errors} fullOutputRecord={fullOutputRecord} conversationId={conversationId} />
+    </div>}
   </div>;
 }
 
@@ -723,24 +1028,21 @@ function buildChangeDetails(records: ActivityToolRecord[]): ChangeDetail[] {
           patch: file.patch,
         });
         details.push({
+          record,
           path: file.path,
           patch: file.patch,
-          additions: stats.plus,
-          deletions: stats.minus,
+          stats,
+          changeType: diffFileChangeType({ path: file.path, patch: file.patch, additions: stats.plus, deletions: stats.minus,
+            changeType: file.status === "added" ? "created" : file.status === "deleted" ? "deleted" : file.status === "renamed" ? "renamed" : undefined }),
         });
       }
       continue;
     }
-    const path = recordInputTarget(record);
-    if (record.diff) {
-      const stats = getToolDiffStats(record.diff);
-      details.push({
-        path: path || "Edited file",
-        patch: record.diff?.patch,
-        additions: stats.plus,
-        deletions: stats.minus,
-      });
-    }
+    const patch = record.diff?.patch;
+    const stats = record.diff ? getToolDiffStats(record.diff) : undefined;
+    const path = recordInputTarget(record) || (patch ? extractFilePathFromDiff(parseUnifiedDiffLines(patch)) : "");
+    details.push({ record, path, patch, stats,
+      changeType: diffFileChangeType({ path, patch, additions: stats?.plus ?? 0, deletions: stats?.minus ?? 0 }) });
   }
   return details;
 }

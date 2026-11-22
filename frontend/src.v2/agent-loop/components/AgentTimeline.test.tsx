@@ -279,7 +279,7 @@ describe("AgentTimeline", () => {
     const { container } = render(<AgentTimeline cells={[fileChange("edit"), exec("test", "npm test")]} renderCell={renderCell} />);
 
     expect(screen.getByText("编辑了文件运行了命令")).toBeTruthy();
-    expect(screen.getByText("编辑了文件运行了命令").parentElement?.getAttribute("data-group-kind")).toBe("work");
+    expect(screen.getByText("编辑了文件运行了命令").closest("[data-group-kind]")?.getAttribute("data-group-kind")).toBe("work");
     expect(container.querySelector(".agent-loop-timeline-group-icon svg")).toBeTruthy();
     expect(container.querySelector(".agent-loop-timeline-group-chevron svg")).toBeTruthy();
     expect(screen.queryByText("npm test")).toBeNull();
@@ -349,22 +349,6 @@ describe("AgentTimeline", () => {
     expect(screen.getByText("npm test")).toBeTruthy();
   });
 
-  it("fades only a real scroll overflow and clears that fade when the reader reaches the bottom", () => {
-    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
-    const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(200);
-    try {
-      const { container } = render(<AgentTimeline cells={[exec("one", "rg process"), exec("two", "npm test")]} renderCell={renderCell} expandWorkGroups />);
-      const list = container.querySelector<HTMLElement>(".agent-loop-timeline-group-items")!;
-      expect(list.getAttribute("data-overflow-bottom")).toBe("true");
-      list.scrollTop = 100;
-      fireEvent.scroll(list);
-      expect(list.getAttribute("data-overflow-bottom")).toBe("false");
-    } finally {
-      height.mockRestore();
-      scrollHeight.mockRestore();
-    }
-  });
-
   it("keeps compaction as its own process item", () => {
     const notice: AgentLoopProcessCell = {
       kind: "status_notice",
@@ -405,7 +389,7 @@ describe("AgentTimeline", () => {
     );
 
     const latest = container.querySelector(".agent-loop-timeline-group-live-title");
-    expect(latest?.textContent).toBe("正在运行 npm run build");
+    expect(latest?.querySelector(".process-shimmer")?.firstChild?.textContent).toBe("正在运行 npm run build");
     expect(screen.getByRole("region", { name: "正在运行 npm run build" })).toBeTruthy();
     expect(screen.queryByText("npm test")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "正在运行 npm run build" }));
@@ -434,7 +418,7 @@ describe("AgentTimeline", () => {
     fireEvent.click(screen.getByRole("button", { name: "正在列出文件" }));
     expect(screen.getByText("read")).toBeTruthy();
     expect(screen.getByText("search")).toBeTruthy();
-    expect(container.querySelector(".agent-loop-timeline-group-live-title")?.textContent).toBe("正在列出文件");
+    expect(container.querySelector(".agent-loop-timeline-group-live-title .process-shimmer")?.firstChild?.textContent).toBe("正在列出文件");
   });
 
   it("holds the displayed activity and its icon before Thinking, then completes the same open group immediately", () => {
@@ -717,28 +701,6 @@ it("uses the retained reasoning's own first line for its disclosure", () => {
   expect(screen.queryByText("思考过程")).toBeNull();
 });
 
-it("preserves the reading position when a real earlier tool page is prepended", () => {
-  const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(100);
-  const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function () {
-    return (this as HTMLElement).querySelectorAll(".agent-loop-process-cell").length * 30;
-  });
-  try {
-    const cells = Array.from({ length: 6 }, (_, index) => exec(String(index), `command ${index}`));
-    const view = render(<AgentTimeline cells={cells.slice(2)} renderCell={renderCell} expandWorkGroups />);
-    const list = view.container.querySelector<HTMLElement>(".agent-loop-timeline-group-items")!;
-    const retained = screen.getByText("command 2");
-    list.scrollTop = 20;
-    fireEvent.scroll(list);
-    view.rerender(<AgentTimeline cells={cells} renderCell={renderCell} expandWorkGroups />);
-    expect(list.scrollTop).toBe(80);
-    expect(screen.getByText("command 2")).toBe(retained);
-    expect(screen.getByText("command 0")).toBeTruthy();
-  } finally {
-    height.mockRestore();
-    scrollHeight.mockRestore();
-  }
-});
-
 it("merges consecutive completed subagent collaboration rows into one inline sentence with per-agent navigation", () => {
   useAppStore.setState({
     conversationId: "subagent-owner",
@@ -799,7 +761,7 @@ it("shows single-line Thinking below settled subagent completion while awaiting 
   const { container, rerender } = render(<AgentTurn turn={baseTurn} renderCell={renderCell} />);
   expect(container.querySelector('[data-testid="subagent-activity-inline-group"]')?.textContent).toBe("Surface reference review已完成");
   const status = container.querySelector(".agent-loop-thinking-status");
-  expect(status?.textContent).toBe("正在思考");
+  expect(status?.querySelector(".process-shimmer")?.firstChild?.textContent).toBe("正在思考");
   expect(status?.getAttribute("data-processing")).toBe("true");
 
   const withReply = projectChatTurnToAgentLoop({

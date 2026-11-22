@@ -162,11 +162,16 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
       && performance.now() - previewState.loadedAt < FILE_PREVIEW_FRESHNESS_MS) return;
     const operation = new AbortController();
     setLoading(true); setError({ key: refreshKey, message: "" });
-    const pending = tab.comparisonTarget
-      ? readFileWorkspaceComparisonPreview(tab.owner, tab.path, tab.comparisonTarget, tab.isDeleted ? "old" : "new", operation.signal, comparisonRoot)
-      : readFileWorkspacePreview(tab.owner, tab.path, operation.signal);
+    // StrictMode replaces the initial effect before the first microtask. A
+    // retired lease must not send a workspace read before its cleanup runs.
+    const pending = Promise.resolve().then(() => {
+      if (operation.signal.aborted) return;
+      return tab.comparisonTarget
+        ? readFileWorkspaceComparisonPreview(tab.owner, tab.path, tab.comparisonTarget, tab.isDeleted ? "old" : "new", operation.signal, comparisonRoot)
+        : readFileWorkspacePreview(tab.owner, tab.path, operation.signal);
+    });
     void pending.then(value => {
-      if (!operation.signal.aborted) {
+      if (!operation.signal.aborted && value !== undefined) {
         previewCheckedAfterConnection.current = true;
         setPreview({ key: fileKey, version, loadedAt: performance.now(), value });
       }

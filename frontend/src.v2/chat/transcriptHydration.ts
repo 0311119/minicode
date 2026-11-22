@@ -1,5 +1,7 @@
 import { isGuardianAssessment } from "../protocol/guardian-types";
 import { isMcpAppReceipt } from "../protocol/mcp-app-types";
+import { isMcpToolSource } from "../protocol/mcp-tool-source";
+import { isMcpToolResult } from "../protocol/mcp-tool-result";
 import { isRealtimeItem } from "../protocol/realtime-types";
 import { isTerminalToolCallStatus, normalizeToolDiff, isToolDelegations, type ToolCallRecord } from "../lib/tool-call-reducer";
 import { workspacePathComparisonKey } from "../lib/workspace-path";
@@ -278,6 +280,7 @@ const toOutputFiles = (value: unknown): ToolCallRecord["outputFiles"] => {
     if (!path) return [];
     const size = Number(item.size ?? 0);
     return [{
+      ...(item.purpose === "output" ? { purpose: "output" as const } : {}),
       path,
       name: stringValue(item.name),
       size: Number.isFinite(size) && size > 0 ? size : 0,
@@ -374,6 +377,8 @@ export const toToolCallRecord = (value: unknown): ToolCallRecord | null => {
       : typeof tool.display_summary === "string"
         ? tool.display_summary
         : undefined,
+    mcpSource: isMcpToolSource(tool.mcpSource ?? tool.mcp_source) ? (tool.mcpSource ?? tool.mcp_source) as ToolCallRecord["mcpSource"] : undefined,
+    mcpResult: isMcpToolResult(tool.mcpResult ?? tool.mcp_result) ? (tool.mcpResult ?? tool.mcp_result) as ToolCallRecord["mcpResult"] : undefined,
     mcpApp: isMcpAppReceipt(tool.mcpApp ?? tool.mcp_app) ? (tool.mcpApp ?? tool.mcp_app) as ToolCallRecord["mcpApp"] : undefined,
     mcpAppResourceUri: (tool.mcpAppResourceUri ?? tool.mcp_app_resource_uri) as string | undefined,
     mcpAppUi: (tool.mcpAppUi ?? tool.mcp_app_ui) as ToolCallRecord["mcpAppUi"],
@@ -839,6 +844,7 @@ const toReplyAttachments = (value: unknown): ChatMessage["replyAttachments"] => 
     seenPaths.add(pathKey);
     const size = Number(item.size ?? 0);
     return [{
+      ...(item.purpose === "output" || item.purpose === "tool_result" ? { purpose: item.purpose as "output" | "tool_result" } : {}),
       path,
       size: Number.isFinite(size) && size > 0 ? size : 0,
       isImage: item.isImage === true || item.is_image === true,

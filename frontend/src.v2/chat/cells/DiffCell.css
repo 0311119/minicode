@@ -1,0 +1,303 @@
+/* Aligns DiffCell action pills, tabular diff stats, and dimmed-dir/bright-file paths with Codex TurnDiff & 图 3 capsule tokens. */
+.diff-cell .diff-cell-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-feature-settings: "cv01" on, "cv02" on;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.025em;
+  line-height: 1;
+  font-size: var(--mc-font-secondary);
+}
+
+.diff-cell .diff-cell-added {
+  color: var(--diff-added-foreground);
+}
+
+.diff-cell .diff-cell-removed {
+  color: var(--diff-removed-foreground);
+}
+
+.diff-cell .diff-cell-action-button {
+  height: 28px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: calc(.5rem * var(--corner-radius-scale, 1));
+  font-size: calc(13px * var(--app-text-scale));
+  font-weight: var(--font-ui-weight);
+  line-height: 18px;
+}
+
+.diff-cell .diff-cell-action-button-accent {
+  border: 1px solid color-mix(in oklab, var(--border-subtle) 85%, transparent);
+  background: var(--workbench-tool);
+  color: var(--text-primary);
+}
+
+.diff-cell .diff-cell-action-button-accent:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-soft);
+}
+
+.diff-cell .diff-cell-action-button:focus-visible,
+.diff-cell .diff-file-toggle:focus-visible,
+.diff-cell .diff-cell-more-files:focus-visible,
+.diff-cell button.diff-cell-file-path:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+}
+
+.diff-cell .diff-cell-file-path {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
+  border-radius: 5px;
+  flex: 1 1 auto;
+  font-size: var(--mc-font-reading);
+}
+
+.diff-cell .diff-cell-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.diff-cell .diff-cell-file-path-visual {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.diff-cell .diff-cell-file-dir {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-cell .diff-cell-file-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-cell button.diff-cell-file-path:hover .diff-cell-file-dir,
+.diff-cell button.diff-cell-file-path:hover .diff-cell-file-name {
+  color: var(--text-primary);
+}
+
+.diff-cell .diff-cell-more-chevron {
+  flex-shrink: 0;
+  transition: transform var(--transition-fast);
+}
+
+.diff-cell .diff-cell-more-chevron[data-expanded="true"] {
+  transform: rotate(180deg);
+}
+
+/* AoaQ.ev → MyoZ.Ni/y7 → fLcv; source radius-lg is .625rem. */
+.diff-cell {
+  gap: 0;
+  padding: 0;
+  font-size: var(--mc-font-reading);
+}
+
+.agent-loop-diff-area {
+  border: 0;
+  border-radius: calc(.625rem * var(--corner-radius-scale, 1));
+  background: color-mix(in oklab, var(--codex-surface-elevated-secondary) 50%, transparent);
+  box-shadow: 0 0 0 .5px var(--border-strong);
+}
+
+.agent-loop-diff-area .diff-cell { padding: 0; }
+
+.diff-cell .diff-cell-header-row {
+  position: relative;
+  padding: 12px;
+  gap: 10px;
+}
+
+.diff-cell-header-review-hit {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.diff-cell-header-review-hit:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--codex-background-secondary-ghost-hover) 30%, transparent);
+}
+
+.diff-cell .diff-cell-header-button {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+  gap: 10px;
+}
+
+.diff-cell .diff-cell-header-actions {
+  position: relative;
+  z-index: 1;
+  gap: 8px;
+}
+
+.diff-cell .diff-cell-icon-tile {
+  width: 40px;
+  height: 40px;
+  border-radius: calc(.625rem * var(--corner-radius-scale, 1));
+  background: color-mix(in oklab, var(--codex-surface-secondary) 92%, transparent);
+  color: var(--text-secondary);
+}
+
+.diff-cell .diff-cell-heading { gap: 0; }
+.diff-cell .diff-cell-title {
+  font-size: var(--mc-font-reading);
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.diff-cell .diff-cell-header-stats,
+.diff-cell-header-hover-subtitle {
+  margin-left: 0;
+  font-size: var(--mc-font-secondary);
+  font-weight: inherit;
+  line-height: 1.5;
+}
+
+.diff-cell-header-hover-subtitle { display: none; color: var(--text-secondary); }
+.diff-cell-header-row:has(.diff-cell-header-review-hit:not(:disabled)):is(:hover, :focus-within) .diff-cell-header-default-subtitle { display: none; }
+.diff-cell-header-row:has(.diff-cell-header-review-hit:not(:disabled)):is(:hover, :focus-within) .diff-cell-header-hover-subtitle { display: inline-flex; }
+
+.diff-cell .diff-cell-files { margin: 0; }
+.diff-cell .diff-file-section-header {
+  position: relative;
+  height: 36px;
+  min-height: 36px;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+
+.diff-file-section-header:hover {
+  background: color-mix(in oklab, var(--codex-background-secondary-ghost-hover) 60%, transparent);
+}
+
+.diff-cell .diff-file-section-header > .diff-cell-stats { gap: 4px; }
+
+/* Keep per-file disclosure inside the path so statistics retain their position. */
+.diff-file-path-controls {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.diff-cell .diff-file-toggle {
+  position: absolute;
+  inset-inline-end: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.diff-file-section-header:is(:hover, :focus-within) .diff-file-path-controls > .diff-file-toggle {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.diff-file-section-header:is(:hover, :focus-within) .diff-file-path-controls:has(> .diff-file-toggle) > .diff-cell-file-path {
+  padding-inline-end: 24px;
+}
+
+.diff-cell .diff-cell-more-files {
+  height: 36px;
+  min-height: 36px;
+  padding: 4px 12px;
+  gap: 8px;
+  color: var(--text-primary);
+  font-size: var(--mc-font-reading);
+}
+
+.diff-cell-hover-anchor { min-width: 0; }
+.diff-cell-hover-preview {
+  position: fixed;
+  z-index: var(--z-context-menu);
+  display: flex;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: calc(.75rem * var(--corner-radius-scale, 1));
+  background: var(--codex-surface-elevated-secondary);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--mc-font-reading);
+}
+
+.diff-cell-hover-content {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-height: inherit;
+  width: 100%;
+  cursor: pointer;
+}
+
+.diff-cell-hover-header {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 4px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--codex-surface-elevated-secondary);
+}
+
+.diff-cell-hover-header > span:first-child {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-cell-hover-header .diff-cell-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--mc-font-secondary);
+  font-feature-settings: "cv01" on, "cv02" on;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.025em;
+  line-height: 1;
+}
+
+.diff-cell-hover-scroll {
+  min-height: 0;
+  max-height: 384px;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  contain: layout paint;
+}
+
+.diff-cell-hover-scroll .inline-diff { margin: 0; border: 0; border-radius: 0; }
+.diff-cell-hover-content:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--focus-ring); }
+
+#root .diff-cell :is(.diff-cell-action-button, .diff-file-toggle, .diff-cell-more-files, .diff-cell-file-path, .diff-cell-header-review-hit):focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+}

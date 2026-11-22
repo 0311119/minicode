@@ -60,7 +60,7 @@ it.each([
   ["src", [".", "src"], "src"],
   ["styles", ["src", "src/styles"], "src/styles"],
   ["global.css", ["src/styles"], file],
-] as const)("opens the %s breadcrumb's parent tree with its native selected and expanded paths", async (label, reads, selectedPath) => {
+] as const)("opens the %s breadcrumb's parent tree with focused folders and a selected file", async (label, reads, selectedPath) => {
   show();
   fireEvent.click(trigger(label));
   await within(popup()).findByRole("tree");
@@ -68,6 +68,11 @@ it.each([
   mocks.tree.mock.calls.forEach(call => expect(call[0]).toBe(owner));
   const selected = within(popup()).queryAllByRole("treeitem").filter(row => row.getAttribute("aria-selected") === "true");
   expect(selected.map(row => row.dataset.browserPath)).toEqual(selectedPath === null ? [] : [selectedPath]);
+  if (label === "src" || label === "styles") {
+    const folder = await popupRow(label);
+    expect(folder.getAttribute("aria-selected")).toBe("true");
+    await waitFor(() => expect(document.activeElement).toBe(folder));
+  }
   if (label === "src") {
     expect((await popupRow("src")).getAttribute("aria-expanded")).toBe("true");
     expect((await popupRow("styles")).getAttribute("aria-expanded")).toBe("false");

@@ -964,32 +964,6 @@
   opacity: 1;
 }
 
-.activity-cell-dot {
-  flex-shrink: 0;
-  color: var(--text-muted);
-  font-size: var(--text-xs);
-  line-height: 1;
-  transition: var(--transition-fast);
-}
-
-.activity-cell-dot[data-running="true"] {
-  color: var(--state-info);
-  animation: activity-pulse 1.5s ease-in-out infinite;
-}
-
-.activity-cell-dot[data-failed="true"] {
-  color: var(--text-muted);
-}
-
-.activity-cell-dot[data-partial="true"] {
-  color: var(--text-muted);
-}
-
-.activity-cell-dot[data-completed="true"] {
-  color: var(--text-muted);
-  opacity: 0.6;
-}
-
 .activity-cell-name {
   flex-shrink: 0;
   color: var(--text-secondary);
@@ -1002,14 +976,15 @@
 
 /* File edits stay lightweight in the process timeline. The patch is a
    disclosure detail for that one edit, never the aggregate result card. */
-.activity-cell-file-change-icon {
-  display: inline-flex;
-  flex: 0 0 auto;
+.activity-cell-file-changes {
+  gap: 4px;
+}
+
+.activity-cell-file-change-summary {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  color: var(--text-muted);
+  gap: 4px;
+  min-width: 0;
 }
 
 .activity-cell-file-change-target {
@@ -1017,7 +992,7 @@
   overflow: hidden;
   color: var(--text-secondary);
   font-family: var(--font-ui);
-  font-size: var(--text-xs);
+  font-size: inherit;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1025,15 +1000,17 @@
 .activity-cell-file-change-stats {
   display: inline-flex;
   flex: 0 0 auto;
-  gap: 7px;
+  gap: 4px;
   margin-left: 0;
   font-family: var(--font-ui);
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.025em;
+  line-height: 1;
 }
 
-.activity-cell-file-change-stats .activity-cell-added,
-.activity-cell-file-change-stats .activity-cell-removed {
-  color: var(--text-muted);
+.activity-cell-file-change-stats[data-variant="agent-activity"] > span {
+  color: inherit;
 }
 
 .activity-cell-detail {
@@ -1095,9 +1072,8 @@
   white-space: pre-wrap;
 }
 
-/* Expanded evidence follows the transcript axis with one quiet left edge. */
-.activity-cell-tool-expanded,
-.activity-cell-file-change-expanded {
+/* Expanded tool evidence follows the transcript axis. */
+.activity-cell-tool-expanded {
   gap: 7px;
   margin: 6px 0 7px 22px;
   padding: 6px 10px;
@@ -1109,8 +1085,7 @@
   animation: expand-detail var(--duration-base) var(--easing-enter);
 }
 
-.activity-cell-tool-detail-card,
-.activity-cell-change-card {
+.activity-cell-tool-detail-card {
   min-width: 0;
   overflow: hidden;
   border: 0;
@@ -1136,33 +1111,161 @@
   white-space: nowrap;
 }
 
-.activity-cell-tool-detail-card + .activity-cell-tool-detail-card,
-.activity-cell-change-card + .activity-cell-change-card {
+.activity-cell-tool-detail-card + .activity-cell-tool-detail-card {
   margin-top: 5px;
+}
+
+.activity-cell-file-change-expanded {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 6px 0 0;
+}
+
+.activity-cell-change-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: calc(.625rem * var(--corner-radius-scale));
+  corner-shape: var(--codex-corner-shape);
+}
+
+.activity-cell-change-card-body {
+  min-width: 0;
+  background: var(--app-color-background-editor-opaque);
 }
 
 .activity-cell-change-card-header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
   min-width: 0;
-  min-height: 30px;
-  padding: 5px 8px;
-  border-bottom: 0;
-  color: var(--text-secondary);
+  padding: 2px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in oklab, var(--codex-background-secondary-ghost-hover) 60%, transparent);
+  color: color-mix(in oklab, color-mix(in srgb, var(--text-primary) 70%, transparent) 80%, transparent);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  line-height: 20px;
+}
+
+.activity-cell-change-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.activity-cell-change-file-link {
+  display: flex;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: calc(.25rem * var(--corner-radius-scale));
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.activity-cell-change-file-link:hover {
+  color: var(--text-primary);
+}
+
+.activity-cell-change-file-link:focus-visible,
+.activity-cell-copy-patch:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 0;
 }
 
 .activity-cell-change-card-path {
   min-width: 0;
+  max-width: 100%;
   flex: 0 1 auto;
   overflow: hidden;
-  font-family: var(--font-ui);
-  font-size: var(--text-xs);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.activity-cell[data-activity-kind="fileChange"]:is([data-status="pending"], [data-status="pending_approval"]) .inline-diff {
+.activity-cell-change-card-header .activity-cell-file-change-stats {
+  gap: 4px;
+  font-size: inherit;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.025em;
+}
+
+.activity-cell-change-card-header .activity-cell-added {
+  color: var(--state-success);
+}
+
+.activity-cell-change-card-header .activity-cell-removed {
+  color: var(--state-danger);
+}
+
+.activity-cell-change-card-header > .mc-tip {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.activity-cell-copy-patch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 4px;
+  border: 1px solid transparent;
+  border-radius: calc(.5rem * var(--corner-radius-scale));
+  corner-shape: var(--codex-corner-shape);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.activity-cell-copy-patch:not([aria-disabled]):hover {
+  background: var(--codex-background-secondary-ghost-hover);
+}
+
+.activity-cell-copy-patch[data-copied] {
+  color: var(--text-primary);
+}
+
+.activity-cell-copy-patch[aria-disabled] {
+  opacity: .4;
+  cursor: default;
+}
+
+#root .activity-cell-copy-patch:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+.activity-cell-file-change-notice {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  padding: 28px 8px 32px;
+  background: var(--surface-base);
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--font-ui-size, 14px);
+  line-height: 20px;
+}
+
+.activity-cell[data-activity-kind="fileChange"]:is([data-status="pending"], [data-status="pending_approval"]) .inline-diff,
+.activity-cell-file-change-row:is([data-status="pending"], [data-status="pending_approval"]) .inline-diff {
   max-height: 100px;
 }
 
@@ -1209,21 +1312,8 @@
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 18px;
-  height: 18px;
-  color: var(--text-muted);
-}
-
-.activity-cell-tool-icon[data-running="true"] {
-  color: var(--state-info);
-  animation: activity-pulse 1.5s ease-in-out infinite;
-}
-
-.activity-cell-tool-icon[data-failed="true"] {
-  color: var(--text-muted);
-}
-
-.activity-cell-tool-icon[data-partial="true"] {
+  width: 16px;
+  height: 16px;
   color: var(--text-muted);
 }
 
@@ -1274,7 +1364,6 @@
   background: var(--workbench-tool);
 }
 
-.activity-cell-file-change-expanded,
 .activity-cell-artifact-gallery {
   background: var(--surface-base);
 }
@@ -1316,10 +1405,6 @@
 
 .activity-cell-removed {
   color: var(--state-danger);
-}
-
-.activity-cell-copy-patch {
-  margin-left: auto;
 }
 
 .activity-cell-artifact-gallery {
@@ -2804,3 +2889,223 @@ html[data-theme="dark"] .error-cell-raw-error {
   font-size: var(--text-xs);
 }
 .context-compaction-cell svg { flex-shrink: 0; }
+.activity-cell [data-agent-activity-file-link="true"] {
+  text-decoration: none;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .activity-cell [data-agent-activity-file-link="true"]:hover {
+    color: var(--text-primary);
+  }
+}
+
+.activity-cell [data-agent-activity-file-link="true"]:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+  border-radius: calc(0.25rem * 1.25);
+}
+
+
+/* Native inspected-image gallery and its disclosure owner. */
+.activity-cell-image-view {
+  --transition-duration-moderate: .2s;
+  position: relative;
+  overflow: clip;
+}
+
+.activity-cell-image-view .activity-cell-tool-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.activity-cell-image-view-disclosure {
+  display: grid;
+  grid-template-rows: 1fr;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.activity-cell-image-view-disclosure:not([data-ready]) {
+  position: absolute;
+  inset: 0;
+}
+
+.activity-cell-image-view-disclosure[aria-hidden="true"] {
+  visibility: hidden;
+}
+
+.activity-cell-image-view-disclosure[data-ready][aria-hidden="true"] {
+  grid-template-rows: 0fr;
+}
+
+.activity-cell-image-view-disclosure-content {
+  min-height: 0;
+  overflow: clip;
+}
+
+:root[data-reduced-motion="false"] .activity-cell-image-view-disclosure {
+  transition: grid-template-rows var(--transition-duration-moderate) ease-out;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduced-motion]) .activity-cell-image-view-disclosure {
+    transition: grid-template-rows var(--transition-duration-moderate) ease-out;
+  }
+}
+
+:is(.agent-loop-process-steps, .activity-cell-image-view-steps) {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+:is(.agent-loop-process-steps, .activity-cell-image-view-steps):not(:is(.agent-loop-process-steps, .activity-cell-image-view-steps) *) {
+  min-width: 0;
+  padding-block-start: 12px;
+  padding-inline-start: 24px;
+  position: relative;
+}
+
+:is(.agent-loop-process-steps, .activity-cell-image-view-steps):not(:is(.agent-loop-process-steps, .activity-cell-image-view-steps) *)::before {
+  content: "";
+  inset-block: 12px 0;
+  inset-inline-start: 8px;
+  border-inline-start: 1px solid var(--border-subtle);
+  pointer-events: none;
+  position: absolute;
+}
+
+.activity-cell-image-view-gallery {
+  display: grid;
+  min-width: 0;
+  grid-auto-columns: max-content;
+  grid-auto-flow: column;
+  align-items: start;
+  justify-content: start;
+  gap: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0 0 4px;
+  position: relative;
+  container-type: inline-size;
+  background: transparent;
+  scrollbar-width: none;
+}
+
+.activity-cell-image-view-gallery::-webkit-scrollbar {
+  display: none;
+}
+
+.activity-cell-image-view-gallery > :not(:has(img[data-loaded="true"])) {
+  visibility: hidden;
+  display: flex !important;
+  position: absolute !important;
+}
+
+@property --edge-fade-distance {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 1rem;
+}
+
+@property --left-fade {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --right-fade {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@keyframes edge-fade-horizontal {
+  0% {
+    --left-fade: 0;
+    --right-fade: var(--edge-fade-distance, 1rem);
+  }
+  .1%, 99.9% {
+    --left-fade: var(--edge-fade-distance, 1rem);
+    --right-fade: var(--edge-fade-distance, 1rem);
+  }
+  to {
+    --left-fade: var(--edge-fade-distance, 1rem);
+    --right-fade: 0;
+  }
+}
+
+@supports (animation-timeline: --scroll-fade) {
+  .activity-cell-image-view-gallery {
+    -webkit-mask: linear-gradient(to right in oklch, oklch(60% 0 0 / 0), oklch(85% 0 0) var(--left-fade) calc(100% - var(--right-fade)), oklch(60% 0 0 / 0));
+    mask: linear-gradient(to right in oklch, oklch(60% 0 0 / 0), oklch(85% 0 0) var(--left-fade) calc(100% - var(--right-fade)), oklch(60% 0 0 / 0));
+    animation-name: edge-fade-horizontal;
+    animation-timing-function: linear;
+    animation-fill-mode: both;
+    animation-timeline: scroll(self x);
+  }
+
+  .activity-cell-image-view-gallery:dir(rtl) {
+    animation-direction: reverse;
+  }
+}
+
+.activity-cell-image-view-card {
+  width: auto;
+  flex: 0 0 auto;
+}
+
+.activity-cell-image-view-button {
+  width: auto;
+  height: auto;
+  display: block;
+  max-width: min(20rem, 100cqi);
+  border: 1px solid var(--border-strong);
+  border-radius: calc(0.625rem * var(--corner-radius-scale));
+  overflow: clip;
+  background: var(--surface-sunken);
+}
+
+#root .activity-cell-image-view-button:focus {
+  outline: none;
+}
+
+#root .activity-cell-image-view-button:focus-visible {
+  outline-offset: 0;
+  box-shadow: 0 0 0 2px var(--codex-ring-secondary);
+}
+
+.activity-cell-image-view-button .activity-cell-artifact-image {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: 80px !important;
+  border-radius: 0;
+  background: transparent;
+  object-fit: cover;
+}
+
+.activity-cell-image-view-button img:not([data-loaded="true"]) {
+  opacity: 0;
+  min-width: 1px;
+  min-height: 1px;
+}
+
+:root[data-reduced-motion="false"] .activity-cell-image-view-button img[data-loaded="true"] {
+  animation: activity-cell-image-view-reveal var(--transition-duration-moderate) ease-out;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduced-motion]) .activity-cell-image-view-button img[data-loaded="true"] {
+    animation: activity-cell-image-view-reveal var(--transition-duration-moderate) ease-out;
+  }
+}
+
+@keyframes activity-cell-image-view-reveal {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.activity-cell-tool-icon[data-source-icon="pencil-light-16"] {
+  opacity: 1;
+}

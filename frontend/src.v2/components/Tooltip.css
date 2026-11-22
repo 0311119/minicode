@@ -9,21 +9,37 @@
   display: inline-flex;
 }
 
+.mc-tip-inline {
+  display: inline;
+}
+
+.mc-tip-bubble[data-interactive] {
+  pointer-events: auto;
+}
+
 .mc-tip-bubble {
+  --mc-tooltip-text: light-dark(var(--workbench-tool), var(--text-primary));
   position: fixed;
   z-index: var(--z-tooltip);
-  padding: 4px 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  background: var(--surface-raised);
-  color: var(--text-primary);
-  font-size: var(--text-2xs);
-  line-height: var(--leading-snug);
+  padding: 5px 12px;
+  border: 1px solid color-mix(in oklab, var(--mc-tooltip-text) 5%, transparent);
+  border-radius: calc(1rem * var(--corner-radius-scale));
+  corner-shape: var(--codex-corner-shape);
+  background: light-dark(var(--text-primary), var(--workbench-tool));
+  color: var(--mc-tooltip-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: var(--font-ui-weight);
+  letter-spacing: -.15px;
+  line-height: 18px;
   width: max-content;
   box-sizing: border-box;
+  max-height: 100dvh;
   max-width: calc(100vw - 16px);
-  overflow-wrap: anywhere;
+  overflow: clip;
+  overflow-wrap: break-word;
+  text-align: center;
   white-space: normal;
-  box-shadow: var(--shadow-refined);
+  box-shadow: 0 8px 18px #0f172a33;
   pointer-events: none;
 }

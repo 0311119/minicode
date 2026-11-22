@@ -1,0 +1,76 @@
+.process-shimmer {
+  --process-shimmer-base: color-mix(in srgb, var(--text-tertiary) 55%, transparent);
+  --process-shimmer-highlight: #ffffffbf;
+  position: relative;
+  display: inline-block;
+  vertical-align: top;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: inherit;
+  -webkit-text-fill-color: currentColor;
+}
+
+.process-shimmer,
+.process-shimmer * {
+  color: var(--process-shimmer-base) !important;
+}
+
+.process-shimmer .process-shimmer-highlight,
+.process-shimmer .process-shimmer-highlight * {
+  color: var(--process-shimmer-highlight) !important;
+}
+
+.process-shimmer-sweep {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: inherit;
+  pointer-events: none;
+  transform: translateX(-50%);
+  mask-image: linear-gradient(90deg, transparent 0%, black 20% 30%, transparent 50% 100%);
+}
+
+.process-shimmer-highlight {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: inherit;
+  -webkit-text-fill-color: currentColor;
+  transform: translateX(50%);
+}
+
+.process-shimmer[data-sweeping] > .process-shimmer-sweep,
+.process-shimmer[data-sweeping] > .process-shimmer-sweep > .process-shimmer-highlight {
+  animation-duration: 1s;
+  animation-timing-function: steps(48, end);
+  animation-iteration-count: 1;
+}
+
+.process-shimmer[data-sweeping] > .process-shimmer-sweep { animation-name: process-shimmer-sweep; }
+.process-shimmer[data-sweeping] > .process-shimmer-sweep > .process-shimmer-highlight { animation-name: process-shimmer-highlight; }
+
+@keyframes process-shimmer-sweep {
+  from { transform: translateX(-50%); }
+  to { transform: translateX(125%); }
+}
+
+@keyframes process-shimmer-highlight {
+  from { transform: translateX(50%); }
+  to { transform: translateX(-125%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduced-motion="false"]) .process-shimmer[data-sweeping] > .process-shimmer-sweep,
+  html:not([data-reduced-motion="false"]) .process-shimmer[data-sweeping] > .process-shimmer-sweep > .process-shimmer-highlight { animation: none; }
+}
+
+.process-line-summary,
+.process-line-summary > .process-shimmer-sweep > .process-shimmer-highlight {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: inherit;
+  overflow: hidden;
+}

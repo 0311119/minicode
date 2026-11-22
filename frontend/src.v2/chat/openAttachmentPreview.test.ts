@@ -7,12 +7,18 @@ import {
   openAttachmentPreview,
   openArtifactPreview,
   openLocalFilePreview,
+  openWorkspaceFileLink,
 } from "./openAttachmentPreview";
 import { releasePreviewScope, resetPreviewRequestScopesForTests } from "./previewRequestScope";
 
 const mocks = vi.hoisted(() => ({
   fetchAttachmentPreview: vi.fn(),
   fetchWorkspaceFilePreview: vi.fn(),
+  openPreferredFile: vi.fn(),
+  browserSettings: vi.fn(),
+  browserFileUrl: vi.fn(),
+  openLocalFileInBrowser: vi.fn(),
+  desktopEnabled: false,
 }));
 
 vi.mock("../hooks/useWebSocket", () => ({
@@ -37,6 +43,20 @@ vi.mock("../protocol/ws-outbox", () => ({
 }));
 
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: vi.fn() }));
+vi.mock("../lib/open-preferred-target", () => ({ openPreferredFile: mocks.openPreferredFile }));
+vi.mock("../desktop/runtime", async load => ({
+  ...await load<typeof import("../desktop/runtime")>(),
+  isDesktop: () => mocks.desktopEnabled,
+  desktop: () => mocks.desktopEnabled ? { embeddedBrowser: {} } : null,
+  embeddedBrowserGetSettings: mocks.browserSettings,
+  embeddedBrowserFileUrl: mocks.browserFileUrl,
+}));
+vi.mock("./openWebInBrowser", async load => ({
+  ...await load<typeof import("./openWebInBrowser")>(),
+  openLocalFileInBrowser: mocks.openLocalFileInBrowser,
+}));
+
+const originalOpenWorkspaceFileTab = useAppStore.getState().openWorkspaceFileTab;
 
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
@@ -190,5 +210,161 @@ describe("attachment preview request generation", () => {
     expect(useAppStore.getState().previewArtifact).toMatchObject({
       artifactId: "local:new", content: "current", loading: false,
     });
+  });
+});
+
+describe("workspace file link native options", () => {
+  const openWorkspaceFileTab = vi.fn();
+  const nativeFileOptions = { browserEnabled: false, openInSidePanel: false };
+  const target = { path: "page.html", workspaceRoot: "/project", conversationId: "conv-file" };
+
+  beforeEach(() => {
+    mocks.desktopEnabled = true;
+    mocks.openPreferredFile.mockReset();
+    mocks.openPreferredFile.mockImplementation(async (_path: string, _root?: string, _line?: number, onOpenInApp?: () => void) => {
+      onOpenInApp?.();
+    });
+    mocks.browserSettings.mockReset().mockResolvedValue({ browserEnabled: true });
+    mocks.browserFileUrl.mockReset().mockResolvedValue("file:///project/page.html");
+    mocks.openLocalFileInBrowser.mockReset();
+    openWorkspaceFileTab.mockReset();
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    useAppStore.setState({
+      conversationId: "conv-file", activeConversationDraftId: null, pendingConversationSwitchId: null,
+      workingDirectory: "/project", conversations: [], draft: "保留草稿",
+      openWorkspaceFileTab,
+    });
+  });
+
+  afterEach(() => {
+    mocks.desktopEnabled = false;
+    useAppStore.setState({ openWorkspaceFileTab: originalOpenWorkspaceFileTab });
+    vi.restoreAllMocks();
+  });
+
+  it("allows a created HTML caller to use the real browser setting and the file's conversation owner", async () => {
+    const onOpenInApp = vi.fn();
+    expect(openWorkspaceFileLink({ ...target, conversationId: "historical-owner" }, undefined, onOpenInApp,
+      { browserEnabled: true, openInSidePanel: true })).toBe(true);
+    await vi.waitFor(() => expect(mocks.openLocalFileInBrowser)
+      .toHaveBeenCalledWith("file:///project/page.html", "historical-owner"));
+    expect(mocks.browserSettings).toHaveBeenCalledWith("");
+    expect(mocks.browserFileUrl).toHaveBeenCalledExactlyOnceWith("/project/page.html");
+    expect(mocks.openPreferredFile).not.toHaveBeenCalled();
+    expect(onOpenInApp).not.toHaveBeenCalled();
+    expect(openWorkspaceFileTab).not.toHaveBeenCalled();
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "conv-file", draft: "保留草稿" });
+  });
+
+  it("independently disables HTML browser routing without changing the default side panel", () => {
+    openWorkspaceFileLink(target, undefined, undefined, { browserEnabled: false });
+    expect(openWorkspaceFileTab).toHaveBeenCalledWith(
+      expect.objectContaining({ conversationId: "conv-file", executionCwd: "/project" }),
+      "/project/page.html", "page.html", undefined,
+      { column: undefined, endLine: undefined, endColumn: undefined, isPreview: true },
+    );
+    expect(mocks.browserSettings).not.toHaveBeenCalled();
+    expect(mocks.browserFileUrl).not.toHaveBeenCalled();
+    expect(mocks.openPreferredFile).not.toHaveBeenCalled();
+  });
+
+  it.each(["page.html", "page.HTM", "source.ts"])("uses the preferred-file owner for an unmodified native file request: %s", path => {
+    const onOpenInApp = vi.fn();
+    openWorkspaceFileLink({ ...target, path, line: 84 }, undefined, onOpenInApp, nativeFileOptions);
+    expect(mocks.openPreferredFile).toHaveBeenCalledExactlyOnceWith(
+      "/project/" + path, "/project", 84, expect.any(Function), { column: undefined },
+    );
+    expect(onOpenInApp).toHaveBeenCalledTimes(1);
+    expect(openWorkspaceFileTab).not.toHaveBeenCalled();
+    expect(mocks.browserSettings).not.toHaveBeenCalled();
+    expect(mocks.browserFileUrl).not.toHaveBeenCalled();
+  });
+
+  it("keeps the exact execution owner and location in the preferred receipt's file-view fallback", () => {
+    const fileOwner = { scopeId: "conversation:historical-owner", conversationId: "historical-owner",
+      executionCwd: "/historical/run", browserRoot: "/historical/browser", environmentId: "historical-environment" };
+    openWorkspaceFileLink({ path: "src/page.html", name: "page.html", fileOwner, pathRoot: fileOwner.executionCwd, line: 84 },
+      undefined, undefined, nativeFileOptions);
+    expect(mocks.openPreferredFile).toHaveBeenCalledExactlyOnceWith(
+      "/historical/run/src/page.html", "/historical/run", 84, expect.any(Function), { column: undefined },
+    );
+    expect(openWorkspaceFileTab).toHaveBeenCalledExactlyOnceWith(
+      fileOwner, "/historical/run/src/page.html", "page.html", 84,
+      { column: undefined, endLine: undefined, endColumn: undefined, isPreview: false },
+    );
+  });
+
+  it("resolves the projectless conversation's actual cwd when an absolute file has an empty workspace parameter", () => {
+    useAppStore.setState({ workingDirectory: "", conversations: [
+      { id: "conv-file", title: "Projectless", updatedAt: "", executionCwd: "/projectless/run",
+        projectlessBrowserRoot: "/projectless/browser" },
+    ] });
+    openWorkspaceFileLink({ ...target, path: "/projectless/run/source.ts", workspaceRoot: "", line: 42 },
+      undefined, undefined, nativeFileOptions);
+    expect(mocks.openPreferredFile).toHaveBeenCalledExactlyOnceWith(
+      "/projectless/run/source.ts", "/projectless/run", 42, expect.any(Function), { column: undefined },
+    );
+    expect(openWorkspaceFileTab).toHaveBeenCalledExactlyOnceWith(
+      { scopeId: "conversation:conv-file", conversationId: "conv-file", executionCwd: "/projectless/run", browserRoot: "/projectless/browser" },
+      "/projectless/run/source.ts", "source.ts", 42,
+      { column: undefined, endLine: undefined, endColumn: undefined, isPreview: false },
+    );
+  });
+
+  it("sends an absolute native file through the existing preferred opener without requiring a cwd", () => {
+    useAppStore.setState({ conversationId: null, workingDirectory: "", conversations: [] });
+    const onOpenInApp = vi.fn();
+    openWorkspaceFileLink({ path: "/tmp/source.ts", workspaceRoot: "", conversationId: null, line: 42 },
+      undefined, onOpenInApp, nativeFileOptions);
+    expect(mocks.openPreferredFile).toHaveBeenCalledExactlyOnceWith(
+      "/tmp/source.ts", undefined, 42, expect.any(Function), { column: undefined },
+    );
+    expect(onOpenInApp).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains existing generic-link defaults for a modified HTML file and a modified source file", () => {
+    openWorkspaceFileLink({ ...target, line: 27, column: 4 }, { metaKey: true });
+    expect(openWorkspaceFileTab).toHaveBeenCalledWith(expect.any(Object), "/project/page.html", "page.html", 27,
+      { column: 4, endLine: undefined, endColumn: undefined, isPreview: false });
+    expect(mocks.openPreferredFile).not.toHaveBeenCalled();
+    openWorkspaceFileLink({ ...target, path: "source.ts", line: 7 }, { metaKey: true });
+    expect(mocks.openPreferredFile).toHaveBeenCalledExactlyOnceWith(
+      "/project/source.ts", "/project", 7, expect.any(Function), { column: undefined },
+    );
+  });
+
+  it.each([
+    { conversationId: "other" },
+    { activeConversationDraftId: "other-draft" },
+    { pendingConversationSwitchId: "other" },
+  ])("retains the existing preferred receipt guard after an owner boundary changes: %j", async boundary => {
+    const receipt = deferred<void>();
+    mocks.openPreferredFile.mockImplementation((_path: string, _root: string, _line: number, onOpenInApp: () => void) =>
+      receipt.promise.then(onOpenInApp));
+    const onOpenInApp = vi.fn();
+    openWorkspaceFileLink({ ...target, line: 84 }, undefined, onOpenInApp, nativeFileOptions);
+    useAppStore.setState({ ...boundary, draft: "仍保留草稿" });
+    receipt.resolve(undefined);
+    await receipt.promise;
+    expect(onOpenInApp).not.toHaveBeenCalled();
+    expect(openWorkspaceFileTab).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draft).toBe("仍保留草稿");
+  });
+
+  it.each([
+    { conversationId: "other" },
+    { activeConversationDraftId: "other-draft" },
+    { pendingConversationSwitchId: "other" },
+  ])("retains the disabled-browser receipt guard after an owner boundary changes: %j", async boundary => {
+    const settings = deferred<{ browserEnabled: boolean }>();
+    mocks.browserSettings.mockReturnValue(settings.promise);
+    openWorkspaceFileLink(target, undefined, undefined, { browserEnabled: true, openInSidePanel: true });
+    useAppStore.setState({ ...boundary, draft: "仍保留草稿" });
+    settings.resolve({ browserEnabled: false });
+    await settings.promise;
+    await Promise.resolve();
+    expect(openWorkspaceFileTab).not.toHaveBeenCalled();
+    expect(mocks.openLocalFileInBrowser).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draft).toBe("仍保留草稿");
   });
 });

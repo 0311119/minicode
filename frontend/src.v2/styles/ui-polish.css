@@ -683,7 +683,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   caret-color: var(--brand-ember);
   font-family: var(--font-prose) !important;
   font-size: var(--mc-font-reading) !important;
-  font-weight: var(--fw-regular) !important;
+  font-weight: var(--font-ui-weight) !important;
   line-height: 20px !important;
   outline: none !important;
   box-shadow: none !important;
@@ -903,7 +903,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
    their trigger grow from their bottom edge. */
 
 .mc-process-disclosure { transition: transform var(--transition-fast); }
-.mc-process-disclosure[data-source-icon="Hc2f"] { transition: transform 300ms cubic-bezier(.4, 0, .2, 1); }
+.mc-process-disclosure[data-source-icon="Hc2f"] { transition: transform var(--duration-slow) var(--easing-in-out); }
 .mc-process-disclosure[data-expanded="true"] { transform: rotate(90deg); }
 
 .composer-floating-model-icon { display: none; }

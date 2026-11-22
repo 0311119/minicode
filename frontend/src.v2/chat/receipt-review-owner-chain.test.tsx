@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, within } from "@testing-library/react";
+import { diffRenderContainer, queryAllDiffElements } from "../../test/diff-shadow-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ToolCallEvent, ToolResultEvent } from "../protocol/events";
 import type { ChatMessage } from "../stores/types";
@@ -153,9 +154,9 @@ it("preserves renamed source identity from actual Git patch metadata", () => {
 
 it("marks elided context and never fabricates source coordinates for fragments", () => {
   const view = render(<InlineDiff patch={"@@ -1,8 +1,8 @@\n a\n b\n c\n-old\n+new\n d\n e\n f\n g"} contextLines={0} />);
-  expect([...view.container.querySelectorAll(".inline-diff-context-toggle")].map((node) => node.textContent)).toEqual(["3 行未修改", "4 行未修改"]);
+  expect(queryAllDiffElements(view.container, ".inline-diff-context-toggle").map((node) => node.textContent)).toEqual(["3 行未修改", "4 行未修改"]);
   view.rerender(<InlineDiff patch={"-old\n+new"} />);
-  expect([...view.container.querySelectorAll(".inline-diff-number")].map((node) => node.textContent)).toEqual(["", ""]);
+  expect(queryAllDiffElements(view.container, ".inline-diff-number").map((node) => node.textContent)).toEqual(["", ""]);
 });
 
 it("invalidates the streaming projection fast path when canonical group ownership changes", () => {
@@ -166,9 +167,10 @@ it("invalidates the streaming projection fast path when canonical group ownershi
 });
 
 it("retains actual file boundaries when a multi-file tool patch is shown inline", () => {
-  render(<InlineDiff patch={patch("first").replaceAll("file.ts", "first.ts") + patch("second").replaceAll("file.ts", "second.ts")} />);
-  expect(screen.getByText("文件：first.ts")).toBeTruthy();
-  expect(screen.getByText("文件：second.ts")).toBeTruthy();
+  const { container } = render(<InlineDiff patch={patch("first").replaceAll("file.ts", "first.ts") + patch("second").replaceAll("file.ts", "second.ts")} />);
+  const diff = within(diffRenderContainer(container));
+  expect(diff.getByRole("button", { name: "文件：first.ts" })).toBeTruthy();
+  expect(diff.getByRole("button", { name: "文件：second.ts" })).toBeTruthy();
 });
 
 it("does not commit a previous workspace's Git response before React effect cleanup", async () => {

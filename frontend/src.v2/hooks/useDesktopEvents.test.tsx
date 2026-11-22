@@ -375,7 +375,7 @@ describe("useDesktopEvents open actions", () => {
     } } as never;
     render(<><Harness /><div className="monaco-editor"><textarea aria-label="native editor" /></div></>);
     expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ terminalEnabled: false, bottomPanelToggleEnabled: true, newProjectEnabled: true, editorFocused: false,
-      shortcutRecording: false, accelerators: expect.objectContaining({ terminal: "CommandOrControl+`", zoomIn: "CommandOrControl+Shift+=" }),
+      shortcutRecording: false, accelerators: expect.objectContaining({ terminal: "Ctrl+`", zoomIn: "CommandOrControl+Shift+=" }),
       acceleratorBindings: expect.objectContaining({ zoomIn: ["CommandOrControl+Shift+=", "CommandOrControl+="] }) }));
     act(() => useAppStore.setState({ appMode: "code", isConnected: true }));
     expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ terminalEnabled: true, bottomPanelToggleEnabled: true }));

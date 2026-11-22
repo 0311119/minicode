@@ -1,4 +1,4 @@
-import type { PendingApproval, PendingAskUser, PendingDiffReview } from "../stores/types";
+import type { AppStore, PendingApproval, PendingAskUser, PendingDiffReview } from "../stores/types";
 import type { PromptOwner } from "../protocol/prompt-responses";
 
 type PendingPrompt = PendingApproval | PendingDiffReview | PendingAskUser | null | undefined;
@@ -34,3 +34,11 @@ export const hasLocalPendingPromptForConversation = (
   targetConversationId: string | null | undefined,
 ): boolean =>
   prompts.some((prompt) => pendingPromptTargetsConversation(prompt, targetConversationId));
+
+export const hasBlockingComposerPrompt = (state: Pick<AppStore,
+  "conversationId" | "pendingConversationSwitchId" | "pendingApproval" | "approvalQueue"
+  | "pendingDiffReview" | "diffReviewQueue" | "pendingAskUser" | "askUserQueue"
+>): boolean => !state.pendingConversationSwitchId && hasLocalPendingPromptForConversation([
+  state.pendingApproval, ...state.approvalQueue, state.pendingDiffReview, ...state.diffReviewQueue,
+  ...[state.pendingAskUser, ...state.askUserQueue].filter(request => request?.requestUserInput || request?.elicitation || request?.planReview),
+], state.conversationId);

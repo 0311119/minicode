@@ -1465,6 +1465,7 @@ test.describe("Conversation history scrolling", () => {
 
     const scroller = page.getByTestId("message-list-scroll");
     await expect(scroller).toBeVisible();
+    await expect(scroller.locator('[data-message-id="scroll-regression-35"]').first()).toBeVisible();
     await expect
       .poll(() =>
         scroller.evaluate((el) => el.scrollHeight - el.clientHeight),
@@ -1482,10 +1483,24 @@ test.describe("Conversation history scrolling", () => {
     expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight + 500);
     expect(metrics.rectHeight).toBeLessThan(900);
 
-    await scroller.evaluate((el) => {
-      el.scrollTop = 0;
+    // A real upward wheel gesture disengages the production auto-follow owner.
+    await scroller.evaluate(async (el) => {
+      el.scrollTop = el.scrollHeight;
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
     });
-    await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBe(0);
+    const beforeUserScroll = await scroller.evaluate((el) => el.scrollTop);
+    await scroller.hover();
+    await page.mouse.wheel(0, -600);
+    await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBeLessThan(beforeUserScroll);
+
+
+    // Measure upstream rows through the real wheel until history reaches its top.
+    await expect.poll(async () => {
+      await page.mouse.wheel(0, -await scroller.evaluate((el) => el.scrollHeight));
+      return scroller.evaluate((el) => new Promise<number>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(el.scrollTop)));
+      }));
+    }).toBe(0);
 
     await scroller.evaluate((el) => {
       el.scrollTop = el.scrollHeight;

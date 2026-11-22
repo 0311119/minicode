@@ -1,0 +1,136 @@
+/* AApl.eM → ek → J9ML → MyoZ.Ni/y7 → fLcv: one divided resource container. */
+.assistant-cell-output-files {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  gap: 0;
+  width: 100%;
+  margin-top: 12px;
+  overflow: hidden;
+  border-radius: calc(.625rem * var(--corner-radius-scale, 1));
+  background: color-mix(in oklab, var(--codex-surface-elevated-secondary) 50%, transparent);
+  box-shadow: 0 0 0 .5px var(--border-strong);
+}
+
+.assistant-cell-output-file-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px;
+}
+
+.assistant-cell-output-file-row + .assistant-cell-output-file-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.assistant-cell-output-file-row:hover {
+  background: color-mix(in oklab, var(--codex-background-secondary-ghost-hover) 30%, transparent);
+}
+
+.assistant-cell-output-files .assistant-cell-output-file {
+  flex: 1 1 auto;
+  gap: 10px;
+  padding: 0;
+  color: var(--text-primary);
+  text-align: start;
+}
+
+.assistant-cell-output-files .assistant-cell-output-file:hover {
+  color: var(--text-primary);
+}
+
+.assistant-cell-output-files .assistant-cell-output-file-icon {
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: calc(.625rem * var(--corner-radius-scale, 1));
+  background: color-mix(in oklab, var(--codex-surface-secondary) 92%, transparent);
+  color: var(--text-secondary);
+}
+
+.assistant-cell-output-file-copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.assistant-cell-output-files .assistant-cell-output-file-name,
+.assistant-cell-output-file-format {
+  max-width: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.assistant-cell-output-files .assistant-cell-output-file-name {
+  font-size: var(--mc-font-reading);
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.assistant-cell-output-file-format {
+  color: var(--text-secondary);
+  font-size: var(--mc-font-secondary);
+  font-weight: inherit;
+  line-height: 1.5;
+}
+
+.assistant-cell-output-file-open {
+  display: inline-flex;
+  align-self: center;
+  flex: 0 0 auto;
+  overflow: hidden;
+  border-radius: calc(.5rem * var(--corner-radius-scale, 1));
+}
+
+.assistant-cell-output-file-open > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding-block: 0;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: calc(13px * var(--app-text-scale));
+  font-weight: var(--font-ui-weight);
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.assistant-cell-output-file-open-primary {
+  padding-inline: 8px 4px;
+  border-inline-end: 0 !important;
+  border-radius: calc(.5rem * var(--corner-radius-scale, 1)) 0 0 calc(.5rem * var(--corner-radius-scale, 1));
+}
+
+.assistant-cell-output-file-open-menu {
+  padding-inline: 2px 6px;
+  border-inline-start: 0 !important;
+  border-radius: 0 calc(.5rem * var(--corner-radius-scale, 1)) calc(.5rem * var(--corner-radius-scale, 1)) 0;
+}
+
+.assistant-cell-output-file-open-menu svg { opacity: .5; }
+.assistant-cell-output-file-open > button:hover { background: var(--surface-hover); }
+
+#root .assistant-cell-output-files .assistant-cell-output-file:focus-visible,
+#root .assistant-cell-output-file-open > button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+}
+
+.assistant-cell-output-file-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}

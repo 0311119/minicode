@@ -6,6 +6,7 @@ import { ComposerTextarea } from "./ComposerTextarea";
 import { MAX_EDITABLE_PASTE_CHARS } from "./pastedText";
 import { useAppStore } from "../stores";
 import { useState } from "react";
+import { readFileSync } from "node:fs";
 
 afterEach(cleanup);
 
@@ -191,7 +192,9 @@ describe("ComposerTextarea paste-to-attachment", () => {
     expect(textarea.style.fontFamily).toBe("var(--font-prose)");
     expect(textarea.style.fontSize).toBe("var(--text-md)");
     expect(textarea.style.lineHeight).toBe("var(--leading-relaxed)");
-    expect(textarea.style.fontWeight).toBe("var(--fw-regular)");
+    expect(textarea.style.fontWeight).toBe("");
+    const nativeTextareaStyle = readFileSync("src.v2/styles/ui-polish.css", "utf8").match(/#root \.composer-textarea \{([^}]*)\}/)![1];
+    expect(nativeTextareaStyle.match(/font-weight:\s*([^;]+);/)![1]).toBe("var(--font-ui-weight) !important");
     expect(textarea.style.letterSpacing).toBe("0px");
   });
 

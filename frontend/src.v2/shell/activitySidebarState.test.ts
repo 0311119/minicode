@@ -115,6 +115,12 @@ describe("buildActivitySidebarState", () => {
       isStreaming: true,
       messages: [
         message({
+          id: "user-used-source",
+          role: "user",
+          content: "Use https://docs.example/used for this task.",
+          timestamp: 0,
+        }),
+        message({
           id: "assistant-1",
           role: "assistant",
           content: "Done with source [2].",
@@ -172,8 +178,10 @@ describe("buildActivitySidebarState", () => {
       },
     ]);
     expect(state.sources).toMatchObject([
-      { url: "https://docs.example/used", label: "Used docs", title: "Used docs" },
+      { url: "https://docs.example/used", label: "Used docs", title: "Used docs", messageId: "user-used-source" },
     ]);
+    expect(state.sources).toHaveLength(1);
+    expect(state.sources.map((item) => item.url)).not.toContain("https://unused.example/a");
     expect(state.sources.map((item) => item.url)).not.toContain("https://candidate.example/not-cited");
   });
 
@@ -435,10 +443,16 @@ describe("buildActivitySidebarState", () => {
     expect(state.sources.map((item) => item.path)).not.toContain("C:/Desktop/MiniCode/package.json");
   });
 
-  it("still shows only the explicitly cited citation indexes", () => {
+  it("decorates a provided URL without creating sources from other citation indexes", () => {
     const state = buildActivitySidebarState({
       conversationId: "conv-1",
       messages: [
+        message({
+          id: "user-beijing-source",
+          role: "user",
+          content: "请使用 https://nmc.example/beijing",
+          timestamp: 0,
+        }),
         message({
           id: "assistant-cited",
           role: "assistant",
@@ -460,6 +474,7 @@ describe("buildActivitySidebarState", () => {
     });
 
     expect(state.sources.map((item) => item.url)).toEqual(["https://nmc.example/beijing"]);
+    expect(state.sources[0]).toMatchObject({ label: "Beijing forecast", title: "Beijing forecast", messageId: "user-beijing-source" });
   });
 
   it("compresses plan and compact agent progress into the runtime activity state", () => {

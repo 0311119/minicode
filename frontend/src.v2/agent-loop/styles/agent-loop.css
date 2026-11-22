@@ -233,20 +233,9 @@
   color: var(--text-muted);
 }
 
-/* 每轮只从左向右刷新；不反向、不呼吸，末段短暂停在主文字色。 */
-@keyframes agent-loop-processing-sheen {
-  0%, 8% {
-    background-position: 100% 0;
-  }
-
-  82%, 100% {
-    background-position: 0 0;
-  }
-}
-
 /* ── Timeline ────────────────────────────────────────────────────────── */
 
-.agent-loop-timeline {
+.chat-turn-process-stack.agent-loop-timeline {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -311,7 +300,6 @@
 .agent-loop-process-cell :is(.activity-cell-main-button, .exec-cell-header-button) > :is(
   .activity-cell-tool-icon,
   .activity-cell-file-change-icon,
-  .activity-cell-dot,
   .exec-cell-status-badge
 ) {
   margin-right: 4px;
@@ -339,6 +327,14 @@
 
   .agent-loop-process-cell :is(.activity-cell-main-button, .exec-cell-header-button):enabled:hover:not(:has([data-agent-activity-file-link]:hover)) .mc-process-disclosure {
     opacity: 1;
+  }
+
+  .agent-loop-process-cell .activity-cell-main-button:hover:not(:has([data-agent-activity-file-link]:hover)) .activity-cell-file-change-stats[data-variant="agent-activity"] > .activity-cell-added {
+    color: var(--diff-added-foreground);
+  }
+
+  .agent-loop-process-cell .activity-cell-main-button:hover:not(:has([data-agent-activity-file-link]:hover)) .activity-cell-file-change-stats[data-variant="agent-activity"] > .activity-cell-removed {
+    color: var(--diff-removed-foreground);
   }
 }
 
@@ -570,32 +566,6 @@
   user-select: none;
 }
 
-.agent-loop-timeline-group-work[data-processing="true"] > .agent-loop-timeline-group-title .agent-loop-timeline-group-live-title,
-.agent-loop-process-cell .activity-cell-main-button[data-processing="true"],
-.agent-loop-process-cell .exec-cell-header-button[data-processing="true"],
-.agent-loop-process-cell .status-notice-cell[data-processing="true"] .status-notice-title,
-.agent-loop-process-cell .context-compaction-cell[data-processing="true"] > span,
-.agent-loop-process-cell .thinking-cell[data-processing="true"],
-.agent-loop-thinking-status[data-processing="true"] {
-  background-image: linear-gradient(
-    90deg,
-    var(--text-primary) 0%,
-    var(--text-primary) 30%,
-    var(--brand-ember) 36%,
-    var(--brand-coral) 40%,
-    var(--text-muted) 46%,
-    var(--text-muted) 100%
-  );
-  background-position: 100% 0;
-  background-size: 300% 100%;
-  background-repeat: no-repeat;
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  animation: agent-loop-processing-sheen var(--duration-status-sweep) var(--easing-status-sweep) infinite both;
-}
-
-.agent-loop-process-cell .activity-cell-dot[data-running="true"],
 .agent-loop-process-cell .activity-cell-tool-icon[data-running="true"],
 .agent-loop-process-cell .exec-cell-status-info {
   color: var(--text-muted);
@@ -745,7 +715,7 @@
   white-space: nowrap;
 }
 
-.agent-loop-timeline-group-items {
+.agent-loop-thinking-disclosure .agent-loop-timeline-group-items {
   display: grid;
   gap: 2px;
   margin: 4px 0 0;
@@ -756,23 +726,73 @@
   overflow: hidden;
 }
 
-.agent-loop-timeline-group-work .agent-loop-timeline-group-items {
-  max-height: min(14rem, 55vh);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-}
-
-.agent-loop-timeline-group-work .agent-loop-timeline-group-items[data-overflow-bottom="true"] {
-  mask-image: linear-gradient(to bottom, var(--text-primary) calc(100% - 20px), transparent);
-}
-
-.agent-loop-process-cell .activity-cell-main-button .activity-cell-file-change-stats {
+.agent-loop-process-cell .activity-cell-main-button .activity-cell-file-change-stats[data-variant="agent-activity"] {
   color: var(--text-muted);
 }
 
-.agent-loop-process-cell .activity-cell-main-button .activity-cell-file-change-stats > span {
+.agent-loop-process-cell [data-agent-activity-file-link="true"] {
+  border: 0;
+  padding: 0;
+  background: transparent;
   color: inherit;
+  font: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .agent-loop-process-cell [data-agent-activity-file-link="true"]:hover {
+    color: var(--text-primary);
+  }
+}
+
+.agent-loop-process-cell [data-agent-activity-file-link="true"]:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+  border-radius: calc(0.25rem * 1.25);
+}
+
+.tool-call-file-created-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 9999px;
+  background: color-mix(in oklab, var(--accent-primary) 70%, transparent);
+}
+
+.agent-loop-process-cell .activity-cell-artifact-gallery:not(.activity-cell-image-view-gallery) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 4px 0 6px;
+}
+
+.agent-loop-process-cell .activity-cell-artifact-card:not(.activity-cell-image-view-card) {
+  width: auto;
+  flex: 0 0 auto;
+}
+
+.agent-loop-process-cell .activity-cell-artifact-button:not(.activity-cell-image-view-button) {
+  width: 80px;
+  height: 80px;
+  display: block;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  background: var(--surface-soft);
+}
+
+.agent-loop-process-cell .activity-cell-artifact-button:not(.activity-cell-image-view-button) .activity-cell-artifact-image {
+  width: 80px;
+  height: 80px;
+  max-height: 80px;
+  object-fit: cover;
+}
+
+.agent-loop-process-cell .activity-cell-artifact-caption {
+  display: none;
 }
 
 .agent-loop-process-cell .activity-cell-detail-path {

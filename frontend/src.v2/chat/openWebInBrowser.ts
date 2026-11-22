@@ -1,5 +1,5 @@
 import { useAppStore } from "../stores";
-import { parseHttpUrl } from "../lib/network-target";
+import { parseHttpUrl, parseLocalFileUrl } from "../lib/network-target";
 import type { EmbeddedBrowserState } from "../desktop/runtime";
 import { browserOwnerId } from "../stores/browser-workbench";
 
@@ -31,13 +31,20 @@ export function isPreviewableHttpUrl(value: string): boolean {
 export function openWebInBrowser(url: string): boolean {
   const parsedUrl = parseHttpUrl(url);
   if (!parsedUrl) return false;
-  const normalizedUrl = parsedUrl.toString();
   const conversationId = browserOwnerId(useAppStore.getState());
+  return openBrowserUrl(parsedUrl, conversationId);
+}
+
+export function openLocalFileInBrowser(url: string, conversationId: string): boolean {
+  const parsedUrl = parseLocalFileUrl(url);
+  return parsedUrl ? openBrowserUrl(parsedUrl, conversationId) : false;
+}
+
+function openBrowserUrl(parsedUrl: URL, conversationId: string): boolean {
   if (!conversationId) return false;
-
-  useAppStore.getState().setRightStackTab("browser");
-
-  const request: BrowserRequest = { kind: "open", id: ++requestSequence, url: normalizedUrl, conversationId };
+  const state = useAppStore.getState();
+  if (conversationId === browserOwnerId(state)) state.setRightStackTab("browser");
+  const request: BrowserRequest = { kind: "open", id: ++requestSequence, url: parsedUrl.toString(), conversationId };
   pendingRequests.set(request.id, request);
   listeners.forEach((listener) => listener(request));
   return true;

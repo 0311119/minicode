@@ -258,7 +258,7 @@ describe("actual composer durable admission boundary", () => {
     if (method === "enter") fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
     else submit();
     expect(input.value).toBe("");
-    expect(view.container.querySelector(".user-cell-bubble")?.textContent).toBe("first input");
+    await waitFor(() => expect(view.container.querySelector(".user-cell-bubble")?.textContent).toBe("first input"));
     expect(wire.commands).toHaveLength(0);
     fireEvent.change(input, { target: { value: "next unsent input" } });
     await waitFor(() => expect(finish).toBeTypeOf("function"));

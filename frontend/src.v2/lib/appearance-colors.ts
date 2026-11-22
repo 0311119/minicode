@@ -51,6 +51,14 @@ const onAccent = (color: RGB) => {
 // Links and focus rings retain each native UI preset's colors until color or contrast edits
 // activate the contrast selection shared by plain and tinted link surfaces.
 type AccentTheme = readonly [accent: string, surface: string, ink: string, contrast: number, text: string, hover: string, ring: string];
+type ChartColors = readonly [blue: string, purple: string];
+const nativeChartColors: Partial<Record<AppearanceThemeSelection["codeThemeId"], Record<AppearanceVariant, ChartColors>>> = {
+  "catppuccin": { light: ["#1e66f5", "#8839ef"], dark: ["#89b4fa", "#cba6f7"] },
+  "everforest": { light: ["#3a94c5", "#df69ba"], dark: ["#7fbbb3", "#d699b6"] },
+  "nord": { light: ["#81a1c1", "#b48ead"], dark: ["#81a1c1", "#b48ead"] },
+  "rose-pine": { light: ["#56949f", "#907aa9"], dark: ["#9ccfd8", "#c4a7e7"] },
+  "tokyo-night": { light: ["#7aa2f7", "#9d7cd8"], dark: ["#7aa2f7", "#9d7cd8"] },
+};
 const nativeAccentThemes: Record<AppearanceThemeSelection["codeThemeId"], Partial<Record<AppearanceVariant, AccentTheme>>> = {
   "codex": {
     light: ["#339cff", "#ffffff", "#1a1c1f", 45, "#0169cc", "#013566", "#0169cc"],
@@ -226,6 +234,7 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
   const defaults = defaultThemePreferences(variant);
   const original = defaultAppearanceColors[variant];
   const preferences = { ...defaults, ...theme };
+  const [chartBlue, chartPurple] = nativeChartColors[theme?.codeThemeId ?? "codex"]?.[variant] ?? ["#0285ff", "#924ff7"];
   const baseline = defaults.contrast;
   const authoredContrast = preferences.contrast;
   const strength = authoredContrast / 100 + (authoredContrast - baseline) / 60 * .7;
@@ -242,19 +251,24 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
   // with gray-fixed-150. Theme identity and skill color do not enter this check.
   const foregroundColor = defaultDark ? "#dfdfdf" : colors.ink;
   const foreground = rgb(foregroundColor);
+  const editorOpaque = solid(mix(surface, light ? white : ink, light ? .12 : .07));
   const under = solid(mix(surface, light ? ink : black, (light ? .04 : .16) + (authoredContrast - baseline) * (light ? .0012 : .0015)));
-  const control = solid(mix(surface, light ? white : ink, light ? .09 + contrast * .04 : .06 + contrast * .05));
-  const elevated = solid(mix(surface, light ? white : ink, light ? .16 + contrast * .12 : .08 + contrast * .08));
+  const controlColor = mix(surface, light ? white : ink, light ? .09 + contrast * .04 : .06 + contrast * .05);
+  const control = solid(controlColor);
+  const elevatedColor = mix(surface, light ? white : ink, light ? .16 + contrast * .12 : .08 + contrast * .08);
+  const elevated = solid(elevatedColor);
   // Soft actions and segmented state use foreground alpha, independently of
   // the elevated secondary surface (which can be pure white).
   const soft = alpha(foreground, .025);
   const selected = alpha(foreground, .05);
+  const neutralSoft = light ? alpha(mix(surface, white, .08 + contrast * .08), .96) : alpha(ink, .02 + contrast * .02);
   const hover = alpha(ink, light ? .08 + contrast * .04 : .05 + contrast * .03);
   const active = alpha(ink, light ? .16 + contrast * .08 : .07 + contrast * .05);
   const accentText = light ? colors.accent : solid(mix(accent, white, .3 + contrast * .15));
   const [linkText, linkTextHover, ring] = appearanceAccentColors(colors, variant, authoredContrast, theme);
   const accentSoft = solid(mix(light ? surface : black, accent, light ? .11 + contrast * .04 : .2 + contrast * .08));
   const accentSelected = solid(mix(light ? surface : black, accent, light ? .13 + contrast * .05 : .22 + contrast * .12));
+  const accentHover = solid(mix(light ? surface : black, accent, light ? .12 + contrast * .045 : .21 + contrast * .1));
   const border = alpha(ink, .06 + contrast * .04);
   const borderHeavy = alpha(ink, light ? .09 + contrast * .06 : .12 + contrast * .06);
   const borderLight = alpha(ink, light ? .04 + contrast * .02 : .03 + contrast * .02);
@@ -266,6 +280,7 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
     "--codex-base-surface": colors.surface,
     "--codex-base-ink": colors.ink,
     "--desktop-shell-background": under,
+    "--app-color-background-editor-opaque": editorOpaque,
     "--desktop-frame-border": border,
     "--surface-sunken": under,
     "--surface-base": colors.surface,
@@ -273,10 +288,18 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
     "--surface-page": colors.surface,
     "--surface-soft": soft,
     "--surface-selected": selected,
+    "--codex-surface-secondary": colors.surface === original.surface && authoredContrast === baseline
+      ? light ? "#f9f9f9" : "#000000" : under,
+    "--codex-background-secondary-ghost-hover": alpha(ink, light ? .05 : .08),
     "--codex-background-secondary-soft-alpha": alpha(ink, light ? .04 + contrast * .03 : .06 + contrast * .03),
+    "--codex-background-neutral-soft-alpha": neutralSoft,
+    "--codex-background-control": alpha(controlColor, .96),
     "--codex-background-control-opaque": control,
+    "--codex-background-primary-solid-hover": light ? "#303030" : "#ededed",
     "--surface-panel": solid(mix(surface, light ? white : ink, light ? .18 + contrast * .008 : .03 + contrast * .03)),
     "--surface-raised": elevated,
+    "--codex-surface-tertiary": light ? solid(mix(mix(surface, white, .08 + contrast * .08), ink, .04 + contrast * .02)) : editorOpaque,
+    "--codex-surface-elevated": alpha(elevatedColor, .96),
     "--surface-hover": hover,
     "--surface-active": active,
     "--workbench-sidebar": under,
@@ -286,6 +309,7 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
     "--workbench-active": active,
     "--app-color-simple-scrim": alpha(light ? black : ink, .08 + .04 * contrast),
     "--text-primary": foregroundColor,
+    "--codex-icon-primary": light ? colors.ink : alpha(ink, .82 + contrast * .14),
     "--text-secondary": alpha(foreground, .65),
     "--text-muted": muted,
     "--text-disabled": alpha(ink, light ? .45 + contrast * .1 : .42 + contrast * .13),
@@ -302,10 +326,14 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
     "--accent-secondary": accentText,
     "--codex-link-primary-text": linkText,
     "--codex-link-primary-text-hover": linkTextHover,
+    "--codex-chart-blue": chartBlue,
+    "--codex-chart-purple": chartPurple,
+    "--codex-text-chat-accent-purple": light ? "#7e14d0" : "#c8a4fb",
     "--accent-strong": colors.accent,
     "--accent-hover": colors.accent,
     "--accent-active": colors.accent,
     "--accent-soft": accentSoft,
+    "--codex-editor-find-match-background": accentHover,
     "--state-info": accentText,
     "--state-info-soft": accentSoft,
     "--command-accent": colors.accent,
@@ -359,7 +387,7 @@ export function applyAppearanceColors(variant: AppearanceVariant, saved: Appeara
   const fonts = theme?.fonts;
   for (const [property, key, base] of [
     ["--font-ui", "ui", "var(--font-app)"], ["--font-prose", "content", "var(--font-app)"],
-    ["--font-mono", "code", '"SFMono-Regular", Menlo, Consolas, monospace'],
+    ["--font-mono", "code", "var(--font-mono-default)"],
   ] as const) {
     const family = fonts?.[key];
     if (family) root.style.setProperty(property, `${fontStack(family, fonts?.[`${key}Face`])}, ${base}`);

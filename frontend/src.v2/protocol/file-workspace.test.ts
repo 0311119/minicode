@@ -6,7 +6,7 @@ vi.mock("./api", () => ({ apiBase: () => "http://127.0.0.1:8000", authHeaders: (
   ApiError: class extends Error { constructor(public status: number, message: string) { super(message); } }, errorMessageFromResponseText: (body: string) => JSON.parse(body).detail }));
 import { fileWorkspaceOwner, readFileWorkspaceApplyPatch, readFileWorkspaceBranches, readFileWorkspaceChanges, readFileWorkspaceDiff,
   readFileWorkspaceComparisonDiff, readFileWorkspaceComparisonOriginal, readFileWorkspaceComparisonPreview,
-  readFileWorkspaceOriginal, readFileWorkspacePreview, readFileWorkspaceTree, reconcileWorkspaceFileTab, searchFileWorkspace, workspaceFileAbsolutePath } from "./file-workspace";
+  readFileWorkspaceOriginal, readFileWorkspacePreview, readFileWorkspaceTree, reconcileWorkspaceFileTab, searchFileWorkspace, workspaceFileAbsolutePath, workspaceFileSystemRoot } from "./file-workspace";
 import type { WorkspaceFileOwner, WorkspaceFileTab } from "../stores/types";
 
 const home: WorkspaceFileOwner = { scopeId: "home:C:/home", conversationId: null, executionCwd: "C:/home", browserRoot: "C:/home" };
@@ -43,6 +43,7 @@ describe("captured file workspace HTTP ownership", () => {
     await readFileWorkspaceApplyPatch(chat, { source: "branch", baseBranch: "origin/main" });
     expect(urlAt(0).pathname).toBe("/api/workspace/browser-tree");
     expect(urlAt(0).searchParams.get("execution_cwd")).toBe(chat.executionCwd);
+    expect(urlAt(0).searchParams.get("browser_root")).toBe(chat.browserRoot);
     for (const call of mocks.fetch.mock.calls) {
       const params = new URL(String(call[0])).searchParams;
       expect(params.get("conversation_id")).toBe("a"); expect(params.get("session_id")).toBe("session-a");
@@ -84,13 +85,21 @@ describe("captured file workspace HTTP ownership", () => {
     expect(Object.fromEntries(urlAt(1).searchParams)).toMatchObject({ file: "notes/a # 100%.md", side: "new", format: "raw" });
   });
 
-  it("keeps an independently chosen browser repository detached from the current conversation", async () => {
+  it("keeps the captured executor when selecting a browser repository outside its cwd", async () => {
     await readFileWorkspaceComparisonOriginal(chat, "deleted.txt", { source: "staged" }, "old", undefined, chat.browserRoot);
-    const params = urlAt(0).searchParams;
-    expect(urlAt(0).pathname).toBe("/api/workspace/git/file");
-    expect(Object.fromEntries(params)).toEqual({ workspace_root: chat.browserRoot, file: "deleted.txt", source: "staged", side: "old", format: "raw" });
-    expect(params.has("session_id")).toBe(false);
-    expect(params.has("environment_id")).toBe(false);
+    const url = urlAt(0);
+    expect(url.pathname).toBe("/api/workspace/git/file");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      workspace_root: chat.executionCwd,
+      path: chat.browserRoot,
+      session_id: "session-a",
+      conversation_id: "a",
+      environment_id: "local-a",
+      file: "deleted.txt",
+      source: "staged",
+      side: "old",
+      format: "raw",
+    });
   });
 
   it("preserves actual selected-content errors without reading the working file", async () => {
@@ -115,7 +124,10 @@ describe("captured file workspace HTTP ownership", () => {
     await readFileWorkspaceBranches(owner, undefined, "origin/main");
     await readFileWorkspaceDiff(owner, path, "origin/main");
     expect(urlAt(0).pathname).toBe("/api/workspace/browser-preview");
-    for (let index = 0; index < 4; index++) expect(urlAt(index).searchParams.get("execution_cwd")).toBe(state.workingDirectory);
+    for (let index = 0; index < 4; index++) {
+      expect(urlAt(index).searchParams.get("execution_cwd")).toBe(state.workingDirectory);
+      expect(urlAt(index).searchParams.get("browser_root")).toBe(owner.browserRoot);
+    }
     expect(urlAt(0).searchParams.get("path")).toBe(path);
     expect(urlAt(1).searchParams.get("path")).toBe(path);
     expect(urlAt(2).searchParams.get("path")).toBe("2026-10-25/report");
@@ -146,5 +158,27 @@ describe("captured file workspace HTTP ownership", () => {
     expect(workspaceFileAbsolutePath(remote, "outputs/a#b %.md")).toBe("file:///remote/work/outputs/a%23b%20%25.md");
     const uri = "file:///remote/work/outputs/a%23b%20%25.md";
     expect(workspaceFileAbsolutePath(remote, uri)).toBe(uri);
+  });
+
+  it("keeps an explicitly selected Source browser root through canonical projectless reconciliation and all browser reads", async () => {
+    const owner = { ...chat, executionCwd: "file:///tasks/original", browserRoot: "file:///outside%20%23%25" };
+    const tab: WorkspaceFileTab = { id: "selected-source", owner, path: "a # %.md", title: "a # %.md", open: true, pinned: true, pane: "left" };
+    const state = { workingDirectory: owner.executionCwd, conversations: [{ id: "a", title: "A", updatedAt: "", executionCwd: owner.executionCwd,
+      projectlessBrowserRoot: "file:///tasks" }] };
+    expect(reconcileWorkspaceFileTab(tab, state)).toBe(tab);
+    await readFileWorkspaceTree(owner); await readFileWorkspacePreview(owner, tab.path);
+    await readFileWorkspaceOriginal(owner, tab.path); await searchFileWorkspace(owner, "a #");
+    for (const call of mocks.fetch.mock.calls) {
+      const params = new URL(String(call[0])).searchParams;
+      expect(Object.fromEntries(params)).toMatchObject({ execution_cwd: owner.executionCwd, browser_root: owner.browserRoot,
+        conversation_id: "a", session_id: "session-a", environment_id: "local-a" });
+    }
+    expect(urlAt(1).searchParams.get("path")).toBe("a # %.md");
+    expect(workspaceFileAbsolutePath(owner, tab.path)).toBe("file:///outside%20%23%25/a%20%23%20%25.md");
+  });
+
+  it("shows the native static filesystem root for a null Files path", () => {
+    expect(workspaceFileSystemRoot("")).toBe("/"); expect(workspaceFileSystemRoot("/tasks/original")).toBe("/");
+    expect(workspaceFileSystemRoot("C:/tasks/original")).toBe("C:"); expect(workspaceFileSystemRoot("file:///C:/tasks/original")).toBe("C:");
   });
 });

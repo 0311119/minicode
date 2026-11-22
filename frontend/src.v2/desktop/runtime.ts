@@ -433,6 +433,19 @@ export interface RemoteDirectoryEntries {
   entries: Array<{ name: string; path: string; type: "directory" | "file" }>;
 }
 
+export interface ImageContextMenuItem {
+  id: "open-image-in-new-tab" | "copy-image-address" | "add-to-chat" | "copy-image" | "open-in-file-manager" | "download-a-copy";
+  label: string;
+  enabled: boolean;
+}
+
+export interface DesktopWindowState {
+  isMaximized: boolean;
+  isFocused: boolean;
+  isFullScreen: boolean;
+  zoomFactor: number;
+}
+
 export interface WindowAppearanceState {
   supportsTranslucency: boolean;
   opaque: boolean;
@@ -536,6 +549,7 @@ export interface MiniCodeDesktop {
   };
   openPreferredPath(target: string, line?: number, options?: OpenPreferredPathOptions): Promise<{ openInEditor: boolean; path: string }>;
   saveFile(filename: string, bytes: Uint8Array): Promise<boolean>;
+  imageContextMenu: { popup(items: ImageContextMenuItem[], position: { x: number; y: number }): Promise<ImageContextMenuItem["id"] | null> };
   attachments: {
     pickFiles(pickerTitle: string): Promise<DesktopPickedAttachment[]>;
     countFolderFiles(folderPath: string): Promise<number | null>;
@@ -547,14 +561,14 @@ export interface MiniCodeDesktop {
     listFonts(): Promise<string[]>;
     consumeInitialNavigation(): boolean;
     openConversation(conversationId: string): Promise<{ windowOwnerId: string; windowInstanceId: string }>;
-    getState(): Promise<{ isMaximized: boolean; isFocused: boolean }>;
+    getState(): Promise<DesktopWindowState>;
     getAppearance(): Promise<WindowAppearanceState>;
     setAppearance(options: { themeMode: "system" | "light" | "dark"; opaqueWindows: boolean }): Promise<WindowAppearanceState>;
     onAppearanceChanged(callback: (state: WindowAppearanceState) => void): () => void;
-    onStateChanged(callback: (state: { isMaximized: boolean; isFocused: boolean }) => void): () => void;
+    onStateChanged(callback: (state: DesktopWindowState) => void): () => void;
     minimize(): Promise<void>;
     maximize(): Promise<void>;
-    close(): Promise<void>;
+    close(source?: DesktopWindowCloseSource): Promise<void>;
     captureUnloadIntent(): { id: string; action: "close" | "reload"; ignoreCache: boolean };
     resumeUnload(id: string): Promise<boolean>;
   };
@@ -633,7 +647,7 @@ export interface MiniCodeDesktop {
   menu: {
     popup(key: DesktopMenuKey): Promise<void>;
     execute(action: string): Promise<boolean>;
-    setState(state: { terminalEnabled: boolean; bottomPanelToggleEnabled: boolean; newProjectEnabled: boolean; editorFocused: boolean;
+    setState(state: { terminalEnabled: boolean; bottomPanelToggleEnabled: boolean; newProjectEnabled: boolean; editorFocused: boolean; imagePreviewOpen: boolean;
       accelerators: Record<string, string | null>; acceleratorBindings: Record<string, string[]>; shortcutOverrides: string[]; shortcutRecording: boolean; workspaceRoot: string }): Promise<void>;
   };
   browserProfileImport: {
@@ -650,6 +664,7 @@ export interface MiniCodeDesktop {
     type(endpoint: string | undefined, targetId: string, selector: string, text: string): Promise<BrowserActionResult>;
   };
   embeddedBrowser: {
+    fileUrl(path: string): Promise<string>;
     getSitePolicy(): Promise<BrowserSitePolicy>;
     setSitePolicy(request: { origin?: string; category: BrowserSiteCategory; setting: BrowserSiteDecision | "default" }): Promise<BrowserSitePolicy>;
     removeSiteDevice(request: { id: string }): Promise<BrowserSitePolicy>;
@@ -678,6 +693,8 @@ export interface MiniCodeDesktop {
     onEvent(callback: (payload: EmbeddedBrowserState) => void): (() => void) | void;
   };
 }
+
+export type DesktopWindowCloseSource = "button" | "keyboard";
 
 export type DesktopPickedAttachment = { kind: "folder"; name: string; path: string }
   | { kind: "file"; name: string; path: string; bytes: Uint8Array; lastModified: number };
@@ -1133,6 +1150,7 @@ export const embeddedBrowserRunAction = (
 export const embeddedBrowserInspect = (conversationId: string, id: string, kind: "console" | "network" | "element" | "region") =>
   desktop()?.embeddedBrowser.inspect({ id, kind, conversationId });
 export const embeddedBrowserGetSettings = (url: string) => desktop()?.embeddedBrowser.getSettings({ url });
+export const embeddedBrowserFileUrl = (path: string) => desktop()!.embeddedBrowser.fileUrl(path);
 export const onEmbeddedBrowserSettingsChanged = (callback: (settings: EmbeddedBrowserSettingsSnapshot) => void) =>
   desktop()?.embeddedBrowser.onSettingsChanged(callback);
 export const embeddedBrowserSetSettings = (payload: {

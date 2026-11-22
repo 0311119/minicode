@@ -19,6 +19,8 @@ export {
   MicOff,
   Volume2,
   VolumeX,
+  Wifi,
+  WifiOff,
   AppWindow,
   BarChart3,
   Book,
@@ -59,10 +61,8 @@ export {
   Bug,
   CalendarClock,
   Cable,
-  Check,
   CheckCircle,
   CheckCircle2,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
@@ -152,7 +152,6 @@ export {
   RotateCw,
   Rows3,
   Save,
-  Search,
   Send,
   Settings,
   ServerOff,
@@ -200,3 +199,8 @@ export { OpenFile } from "./file-source-icons";
 
 export { List } from "./codex-source-icons";
 export { SlidersHorizontal } from "lucide-react";
+
+export { AlertTriangle, Crosshair, Network, Scan, Smartphone } from "lucide-react";
+export { ImageView } from "./codex-source-icons";
+
+export { Check, ChevronDown, Search } from "./codex-source-icons";

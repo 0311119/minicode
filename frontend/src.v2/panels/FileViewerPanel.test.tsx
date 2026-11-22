@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { StrictMode, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -19,7 +20,7 @@ vi.mock("../protocol/file-workspace", async importOriginal => ({ ...await import
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: { fileOpenTarget: "cursor", fileOpenTargetPerPath: {} } }) }));
 vi.mock("../hooks/useDesktopPreferenceTargets", () => ({ useDesktopPreferenceTargets: () => ({ targets: { fileOpenTargets: [
   { id: "cursor", label: "Cursor", kind: "editor" }, { id: "fileManager", label: "Files", kind: "fileManager" }], terminalShellTargets: [] } }) }));
-vi.mock("../desktop/runtime", async importOriginal => ({ ...await importOriginal<typeof import("../desktop/runtime")>(), desktop: () => ({ openPreferredPath: mocks.external }), runtime: () => ({}) }));
+vi.mock("../desktop/runtime", async importOriginal => ({ ...await importOriginal<typeof import("../desktop/runtime")>(), desktop: () => ({ preferences: sidebarWidthHost, openPreferredPath: mocks.external }), runtime: () => ({}) }));
 vi.mock("../shell/tabs/ConversationFilesTree", () => ({ ConversationFilesTree: ({ renderFrame }: { renderFrame?: (tree: ReactNode, navigation: ReactNode) => ReactNode }) => {
   const tree = <div role="tree" aria-label="captured file tree" />;
   return renderFrame ? renderFrame(tree, null) : tree;
@@ -288,7 +289,7 @@ it("retains the execution comparison when only the authoritative browsing root i
   await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith(owner, workspaceFileAbsolutePath(owner, "file.ts"), "feature", expect.any(AbortSignal), owner.executionCwd));
   act(() => useAppStore.setState({ conversations: [{ id: "a", title: "A", updatedAt: "", executionCwd: cwd, projectlessBrowserRoot: "C:/tasks" }] }));
   await waitFor(() => expect(mocks.preview).toHaveBeenLastCalledWith({ ...owner, browserRoot: "C:/tasks" }, "run/file.ts", expect.any(AbortSignal)));
-  await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith({ ...owner, browserRoot: "C:/tasks" }, workspaceFileAbsolutePath(owner, "file.ts"), "feature", expect.any(AbortSignal), owner.executionCwd));
+  await waitFor(() => expect(mocks.diff).toHaveBeenLastCalledWith(owner, workspaceFileAbsolutePath(owner, "file.ts"), "feature", expect.any(AbortSignal), owner.executionCwd));
   expect(mocks.branches).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole("button", { name: "文件比较基线" })).toBeNull();
   expect(workspaceFileAbsolutePath(useAppStore.getState().workspaceFileTabs[0].owner, useAppStore.getState().workspaceFileTabs[0].path)).toBe("C:/tasks/run/file.ts");
@@ -534,6 +535,7 @@ it("reveals an initial file location after its real shadow rows mount", async ()
   const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts", "source.ts", 60);
   const view = render(<FileViewerPanel tabId={id} />);
   expect(observations).toEqual([]);
+  await waitFor(() => expect(mocks.preview).toHaveBeenCalledTimes(1));
   await act(async () => complete({ path: "source.ts", file_name: "source.ts", content: source, media_type: "text/plain", kind: "text", truncated: false }));
   await findFileText("source line 60", view.container);
   expect(fileBody(view.container).querySelectorAll(".mc-file-viewer-line")).toHaveLength(80);
@@ -674,4 +676,15 @@ it("retains a hidden Monaco source registration and removes its local styles whe
   view.unmount();
   expect(lastRegistration.dispose).toHaveBeenCalledTimes(1);
   expect(lastStyle.isConnected).toBe(false);
+});
+
+
+it("starts one workspace preview read during the StrictMode initial effect replay", async () => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.ts");
+  render(<StrictMode><FileViewerPanel tabId={id} /></StrictMode>);
+  await findFileText("saved source.ts");
+  await act(async () => {});
+  expect(mocks.preview).toHaveBeenCalledTimes(1);
+  expect((mocks.preview.mock.calls[0][2] as AbortSignal).aborted).toBe(false);
 });

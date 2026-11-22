@@ -524,7 +524,7 @@ test("real Electron composer deletes reference spacing without a caret jump and 
     expect(draftOwner.id).toBeTruthy();
     expect(draftOwner.conversationId).toBeNull();
     expect(draftOwner.isStreaming).toBe(false);
-    const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await expect(composer).toHaveAttribute("data-rich-composer", "");
     await expect(composer).toHaveAttribute("aria-disabled", "false");
 

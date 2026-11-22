@@ -200,7 +200,8 @@ describe("Source user items remain in their original physical turn", () => {
     const actualUser = hydrateMessages([input()])[0];
     const live = [user("original-user"), assistant([read("before-collapse"), { type: "user_input", userMessageId: actualUser.id }, read("after-collapse")]), actualUser];
     const view = render(<ChatTurn turn={projectMessagesToTurns(live, true)[0]} conversationId={owner} />);
-    expect(screen.getByTitle("after-collapse.ts")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "正在读取 after-collapse.ts" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTitle("after-collapse.ts")).toBeNull();
     const final = live.map((message) => message.id === "physical-answer" ? { ...message,
       isStreaming: false, terminalStatus: "completed" as const, blocks: [...message.blocks!, answer] } : message);
     view.rerender(<ChatTurn turn={projectMessagesToTurns(final, false)[0]} conversationId={owner} />);

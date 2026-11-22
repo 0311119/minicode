@@ -1,58 +1,36 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n";
 
 export function RollingNumber({
   value,
   prefix = "",
   className = "",
+  variant = "diff-stat",
 }: {
   value: number;
   prefix?: string;
   className?: string;
+  variant?: "diff-stat" | "inline";
 }) {
-  const lastValue = useRef(value);
-  const [previous, setPrevious] = useState<number | null>(null);
-  const [sequence, setSequence] = useState(0);
-
-  useLayoutEffect(() => {
-    if (value === lastValue.current) return;
-    setPrevious(lastValue.current);
-    lastValue.current = value;
-    setSequence((current) => current + 1);
-  }, [value]);
-
-  useEffect(() => {
-    if (previous == null) return undefined;
-    const timer = window.setTimeout(() => setPrevious(null), 240);
-    return () => window.clearTimeout(timer);
-  }, [previous, sequence]);
-
-  const direction = previous == null || value >= previous ? "up" : "down";
-  const text = `${prefix}${value.toLocaleString()}`;
-  const previousText = previous == null ? "" : `${prefix}${previous.toLocaleString()}`;
+  const { locale } = useI18n();
+  const formatted = value.toLocaleString(locale);
+  const characters = Array.from(formatted);
+  let place = characters.filter(isDigit).length;
 
   return (
     <span
       className={["rolling-number", className].filter(Boolean).join(" ")}
-      data-direction={direction}
-      data-animating={previous != null ? "true" : "false"}
-      aria-label={text}
+      aria-label={`${prefix}${formatted}`}
     >
-      {previous != null && (
-        <span
-          key={`old-${sequence}-${previous}`}
-          className="rolling-number-value rolling-number-old"
-          aria-hidden="true"
-          onAnimationEnd={() => setPrevious(null)}
-        >
-          {previousText}
+      {prefix && <span className="rolling-number-separator" aria-hidden="true">{prefix}</span>}
+      {characters.map((character, index) => isDigit(character) ? (
+        <span key={`digit-${--place}`} className="rolling-number-column" data-variant={variant} aria-hidden="true">
+          <span className="rolling-number-window">
+            <span className="rolling-number-stack" style={{ transform: `translateY(-${character}lh)` }}>{"0\n1\n2\n3\n4\n5\n6\n7\n8\n9"}</span>
+          </span>
         </span>
-      )}
-      <span
-        key={`new-${sequence}-${value}`}
-        className="rolling-number-value rolling-number-new"
-      >
-        {text}
-      </span>
+      ) : <span key={`separator-${index}`} className="rolling-number-separator" aria-hidden="true">{character}</span>)}
     </span>
   );
 }
+
+function isDigit(character: string) { return character >= "0" && character <= "9"; }

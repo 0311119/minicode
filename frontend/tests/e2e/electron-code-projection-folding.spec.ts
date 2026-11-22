@@ -7,6 +7,8 @@ import { createRequire } from "node:module";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { electronFrontendEnv, hostShellCommand, frontendFile } from "./electron-fixtures";
 
 type Fact = Record<string, any>;
 type WireMessage = { role: string; content: string | Array<{ text?: string }>; name?: string };
@@ -17,9 +19,36 @@ const electronExecutable = createRequire(path.join(desktopRoot, "package.json"))
 const evidenceRoot = path.resolve(process.env.MINICODE_PROJECTION_E2E_EVIDENCE_ROOT || path.join(repoRoot, "artifacts", "code-projection-folding-e2e"));
 const fixtureModel = "minicode-code-projection-loopback";
 const mainFinal = "PROJECTION_MAIN_FINAL";
+const parentStdoutCommand = [
+  "Write-Output 'PROJECTION_COMMAND_STDOUT'; Start-Sleep -Seconds 5",
+  "printf '%s\\n' PROJECTION_COMMAND_STDOUT; sleep 5",
+] as const;
+const parentNonzeroCommand = [
+  "Write-Error 'PROJECTION_COMMAND_STDERR' -ErrorAction Continue; exit 7",
+  "printf '%s\\n' PROJECTION_COMMAND_STDERR >&2; exit 7",
+] as const;
+const childNonzeroCommand = [
+  "Write-Error 'PROJECTION_CHILD_COMMAND_STDERR' -ErrorAction Continue; exit 7",
+  "printf '%s\\n' PROJECTION_CHILD_COMMAND_STDERR >&2; exit 7",
+] as const;
+
+function commandCode(windowsCommand: string, posixCommand: string): string {
+  const command = hostShellCommand(windowsCommand, posixCommand);
+  return `text(await tools.run_command(${JSON.stringify({ command, yield_time_ms: 10000 })}));`;
+}
 
 function messageText(message: WireMessage): string {
   return typeof message.content === "string" ? message.content : message.content.map((part) => part.text || "").join("\n");
+}
+
+function codeModeReport(toolText: string): Fact | undefined {
+  const header = /^(?:Script running with cell ID ([^\n]+)|Script (completed|failed|terminated))\nWall time [^\n]+\nOutput:\n/.exec(toolText);
+  if (!header) return undefined;
+  const output = toolText.slice(header[0].length);
+  return {
+    status: header[1] ? "running" : header[2], cell_id: header[1], output,
+    error: /(?:^|\n)Script error:\n([\s\S]*)$/.exec(output)?.[1],
+  };
 }
 
 class ProjectionProvider {
@@ -45,11 +74,10 @@ class ProjectionProvider {
     const index = this.requests.filter((item) => item.route === route).length;
     const stage = this.stages.get(route) || 0;
     const toolMessage = body.messages.findLast((message) => message.role === "tool");
-    // Production context wraps the report in function_call_result XML. The
-    // report itself is the actual runtime JSON returned by tool_exec/tool_wait.
+    // The model receives the native Code Mode body. JSON display receipts
+    // remain independent in the production tool_result events below.
     const toolText = toolMessage ? messageText(toolMessage) : "";
-    const report = toolText.includes("\"cell_id\"")
-      ? JSON.parse(toolText.slice(toolText.indexOf("{"), toolText.lastIndexOf("}") + 1)) as Fact : undefined;
+    const report = codeModeReport(toolText);
     this.requests.push({ at: Date.now(), route, index, stage, model: body.model, tools, report });
     let content = "";
     let contractFailure = "";
@@ -68,20 +96,20 @@ class ProjectionProvider {
     else if (tools.includes("read_file") || tools.includes("task")) {
       contractFailure = `${route}: code_mode_only unexpectedly exposed direct nested tools`;
     } else if (report?.status === "running") {
-      call("tool_wait", { cell_id: report.cell_id, yield_time_ms: 10000, max_chars: route === "parent" && stage === 1 && index === 1 ? 256 : 8000 });
+      call("tool_wait", { cell_id: report.cell_id, yield_time_ms: 10000, max_tokens: route === "parent" && stage === 1 && index === 1 ? 256 : 8000 });
     } else if (route === "parent" && stage === 0) {
       this.stages.set(route, 1);
-      call("tool_exec", { yield_time_ms: 0, max_chars: 256, code: [
+      call("tool_exec", { yield_time_ms: 0, max_output_tokens: 256, code: [
         'text(await tools.read_file({file_path:"fact-parent.txt"}));',
         'text(await tools.list_files({path:"."}));',
-        'text(await tools.run_command({command:"Get-Content -LiteralPath fact-parent.txt -Raw", yield_time_ms:10000}));',
-        'text(await tools.run_command({command:"Write-Output \'PROJECTION_COMMAND_STDOUT\'; Start-Sleep -Seconds 5", yield_time_ms:10000}));',
-        'text(await tools.run_command({command:"Write-Error \'PROJECTION_COMMAND_STDERR\' -ErrorAction Continue; exit 7", yield_time_ms:10000}));',
+        commandCode("Get-Content -LiteralPath fact-parent.txt -Raw", "cat fact-parent.txt"),
+        commandCode(...parentStdoutCommand),
+        commandCode(...parentNonzeroCommand),
         'text(await tools.edit_file({file_path:"fact-parent.txt",old_string:"PROJECTION_FILE_PARENT=actual file bytes",new_string:"PROJECTION_FILE_PARENT=edited file bytes"}));',
         'await new Promise(resolve => setTimeout(resolve, 300)); text("computed 42");',
       ].join("\n") });
     } else if (route === "parent" && stage === 1) {
-      if (report?.status !== "completed" || !this.requests.some((item) => item.route === "parent" && item.stage === 1 && (item.report?.output?.includes("computed 42") || item.report?.output_preview?.includes("computed 42")))) {
+      if (report?.status !== "completed" || !this.requests.some((item) => item.route === "parent" && item.stage === 1 && item.report?.output?.includes("computed 42"))) {
         contractFailure = "The production JavaScript VM did not retain its actual computation for the model";
       } else {
         this.stages.set(route, 2);
@@ -104,9 +132,9 @@ class ProjectionProvider {
       this.stages.set(route, 1);
       const childCode = [`text(await tools.read_file({file_path:"fact-${route}.txt"}));`];
       if (route === "child-a") childCode.push(
-        'text(await tools.run_command({command:"Get-Content -LiteralPath fact-child-a.txt -Raw", yield_time_ms:10000}));',
-        'text(await tools.run_command({command:"Write-Output \'PROJECTION_CHILD_COMMAND_STDOUT\'; Start-Sleep -Seconds 8", yield_time_ms:10000}));',
-        'text(await tools.run_command({command:"Write-Error \'PROJECTION_CHILD_COMMAND_STDERR\' -ErrorAction Continue; exit 7", yield_time_ms:10000}));',
+        commandCode("Get-Content -LiteralPath fact-child-a.txt -Raw", "cat fact-child-a.txt"),
+        commandCode("Write-Output 'PROJECTION_CHILD_COMMAND_STDOUT'; Start-Sleep -Seconds 8", "printf '%s\\n' PROJECTION_CHILD_COMMAND_STDOUT; sleep 8"),
+        commandCode(...childNonzeroCommand),
       );
       childCode.push('await new Promise(resolve => setTimeout(resolve, 300));');
       call("tool_exec", { yield_time_ms: 0, code: childCode.join("\n") });
@@ -152,12 +180,12 @@ async function availablePort() {
 async function launch(profile: string, providerUrl: string) {
   const { ELECTRON_RUN_AS_NODE: _nodeMode, ...environment } = process.env;
   const entry = process.env.MINICODE_PROJECTION_E2E_OFFSCREEN === "1"
-    ? path.join(repoRoot, "output/playwright/codex-control-audit-20261013/offscreen-desktop-entry.cjs")
+    ? path.join(import.meta.dirname, "fixtures/offscreen-desktop.cjs")
     : path.join(desktopRoot, "main.js");
   return electron.launch({ executablePath: electronExecutable, args: [entry], cwd: desktopRoot,
     env: { ...environment, MINICODE_USER_DATA_DIR: profile, MINICODE_BACKEND_PORT: String(await availablePort()),
       // Exercise the current production build, including replay after restart.
-      MINICODE_FRONTEND_URL: "", MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",
+      ...electronFrontendEnv(), MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",
       MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "absent-system.toml"), MINICODE_REQUIREMENTS_FILE: path.join(profile, "absent-requirements.toml"),
       MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"), LLM_PROVIDER: "custom", CUSTOM_API_KEY: "controlled-loopback-key",
       CUSTOM_BASE_URL: providerUrl, CUSTOM_MODEL: fixtureModel, CUSTOM_WIRE_API: "chat", CUSTOM_REASONING_EFFORT: "", CUSTOM_SMALL_FAST_MODEL: "",
@@ -208,6 +236,17 @@ async function readAgents(page: Page): Promise<Fact[]> {
   })));
 }
 
+async function openSubagentsList(page: Page) {
+  const summaryToggle = page.getByRole("button", { name: "切换摘要", exact: true });
+  const summaryWasOpen = await summaryToggle.getAttribute("aria-pressed") === "true";
+  if (!summaryWasOpen) await summaryToggle.click();
+  const summary = page.locator("#thread-summary-panel");
+  await expect(summary).toBeVisible();
+  await summary.getByRole("button", { name: "子智能体", exact: true }).click();
+  await expect(page.getByRole("tab", { name: "打开子智能体", exact: true })).toHaveAttribute("aria-selected", "true");
+  if (!summaryWasOpen && await summaryToggle.getAttribute("aria-pressed") === "true") await summaryToggle.click();
+}
+
 async function openChild(page: Page, agent: Fact) {
   await page.getByRole("button", { name: `打开子智能体任务：${agent.displayName || agent.objective}`, exact: true }).click();
   await expect(page.locator(".subagents-detail")).toBeVisible();
@@ -226,11 +265,40 @@ async function expandOperationEvidence(region: Locator) {
   }
 }
 
+function completedCommandReceipt(incoming: Fact[], command: string, exitCode: number) {
+  const calls = incoming.filter(event => event.type === "tool_call" && event.name === "run_command"
+    && event.call_source?.kind === "code_mode" && event.args?.command === command);
+  expect(calls).toHaveLength(1);
+  const callId = calls[0].id;
+  const results = incoming.filter(event => event.type === "tool_result" && event.id === callId);
+  expect(results).toHaveLength(1);
+  expect(results[0]).toMatchObject({ id: callId, exit_code: exitCode, status: "success", is_error: false });
+  return { callId, command, exitCode };
+}
+
+function completedTranscriptCommandReceipt(transcript: Fact, command: string, exitCode: number) {
+  expect(transcript.level).toBe("info");
+  const commands = transcript.data.messages.flatMap((message: Fact) => (message.blocks ?? [])
+    .filter((block: Fact) => block.type === "tool_call").map((block: Fact) => block.record))
+    .filter((record: Fact) => record.name === "run_command" && record.activityKind === "commandExecution"
+      && record.args?.command === command);
+  expect(commands).toHaveLength(1);
+  expect(commands[0]).toMatchObject({ callSource: { kind: "code_mode" }, status: "success", exitCode });
+  return { callId: commands[0].id, command: commands[0].args.command, exitCode: commands[0].exitCode };
+}
+
+function commandCellFor(region: Locator, command: string) {
+  return region.locator(".exec-cell").filter({ has: region.page().getByRole("button", {
+    name: `展开完整命令：${command}`, exact: true,
+  }) });
+}
+
 test("CODE PROJECTION: real code VM results and child process disclosures in the production desktop", async () => {
   test.setTimeout(240_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-code-projection-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const workspace = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-code-projection-workspace-"));
+  const workspaceBase = process.platform === "win32" ? path.join(process.env.SystemRoot!, "Temp") : tmpdir();
+  const workspace = await mkdtemp(path.join(workspaceBase, "minicode-code-projection-workspace-"));
   await mkdir(data, { recursive: true });
   await mkdir(evidenceRoot, { recursive: true });
   await writeFile(path.join(profile, "desktop-preferences.json"), JSON.stringify({ localeOverride: "zh-CN", questionNotifications: false, turnCompletionNotifications: "never" }));
@@ -238,7 +306,7 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
   await writeFile(path.join(data, "active_workspace.json"), JSON.stringify({ root: workspace }));
   await writeFile(path.join(data, "trusted_workspaces.json"), JSON.stringify({ version: 1, roots: [workspace] }));
   await writeFile(path.join(profile, "settings.json"), JSON.stringify({ agent: { code_mode_only: true, max_iterations: 30 }, memory: { enabled: false } }));
-  const provider = new ProjectionProvider(), incoming: Fact[] = [], verdicts: Fact[] = [], rawArtifacts: Fact[] = [];
+  const provider = new ProjectionProvider(), incoming: Fact[] = [], restoredIncoming: Fact[] = [], verdicts: Fact[] = [], rawArtifacts: Fact[] = [];
   const providerUrl = await provider.start();
   let app: ElectronApplication | undefined;
   try {
@@ -247,7 +315,7 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     await isolateQaWindow(app);
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
-    expect(page.url()).toContain("/dist/index.html");
+    expect(page.url()).toBe(pathToFileURL(frontendFile()).href);
     await attachWireEvidence(page, incoming);
     // Ordinary production actions; no message, tool, child or event is seeded.
     await page.evaluate((root) => {
@@ -256,12 +324,13 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
       state.createConversation({ bindWorkspace: true, workspaceRoot: root, appMode: "cowork" });
     }, workspace);
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId), { timeout: 30_000 }).toBeTruthy();
+    const conversationId = await page.evaluate(() => (window as any).__zustandStore.getState().conversationId);
     await expect.poll(() => page.locator('.mc-workspace-group-header').count(), { timeout: 30_000 }).toBeGreaterThan(0);
     await expect.poll(() => page.locator('.session-row-hover[data-active=true]').count()).toBeGreaterThan(0);
     await expect(page.locator('.mc-workspace-group-header[data-active=true]')).toHaveCount(0);
     await capture(app, page, "00-workspace-conversation-has-only-chat-selection");
     expect(await page.evaluate(() => (window as any).__zustandStore.getState().setPermissionMode("bypass"))).toBe(true);
-    const composer = page.locator(".composer-input-region textarea").first();
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await composer.fill("PROJECTION_PARENT: Exercise code mode output and the child processing disclosure.");
     await composer.press("Enter");
     await expect.poll(() => incoming.some((event) => event.type === "tool_call" && event.name === "run_command" && event.status === "running"), { timeout: 45_000 }).toBe(true);
@@ -271,11 +340,17 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     const groupToggle = runningGroup.locator("button.agent-loop-timeline-group-title");
     await expect(groupToggle).toHaveAttribute("aria-expanded", "false");
     await expect(groupToggle).toContainText("正在运行");
-    expect(await runningGroup.locator(".agent-loop-timeline-group-live-title").evaluate((element) => getComputedStyle(element).animationName)).toBe("agent-loop-processing-sheen");
+    await expect.poll(() => runningGroup.locator(".agent-loop-timeline-group-live-title > .process-shimmer").evaluate(element => [
+      getComputedStyle(element.querySelector(".process-shimmer-sweep")!).animationName,
+      getComputedStyle(element.querySelector(".process-shimmer-highlight")!).animationName,
+    ])).toEqual(["process-shimmer-sweep", "process-shimmer-highlight"]);
     await capture(app, page, "00a-real-running-mixed-group-collapsed-scanning");
     await groupToggle.click();
     await expect(runningGroup).toHaveAttribute("data-processing", "true");
-    expect(await runningGroup.locator(".agent-loop-timeline-group-live-title").evaluate((element) => getComputedStyle(element).animationName)).toBe("agent-loop-processing-sheen");
+    await expect.poll(() => runningGroup.locator(".agent-loop-timeline-group-live-title > .process-shimmer").evaluate(element => [
+      getComputedStyle(element.querySelector(".process-shimmer-sweep")!).animationName,
+      getComputedStyle(element.querySelector(".process-shimmer-highlight")!).animationName,
+    ])).toEqual(["process-shimmer-sweep", "process-shimmer-highlight"]);
     const runningCommand = runningGroup.locator(".exec-cell-header-button[data-processing=true]");
     await expect(runningCommand).toBeVisible();
     expect(await runningCommand.evaluate((element) => getComputedStyle(element).animationName)).toBe("none");
@@ -283,16 +358,19 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     await expect.poll(() => incoming.some(event => event.type === "tool_call" && event.command_actions?.[0]?.type === "read" && event.command_actions[0].name === "fact-parent.txt"), { timeout: 30_000 }).toBe(true);
     await expect.poll(() => incoming.some(event => event.type === "subagent.progress" && event.transcript_delta?.events?.some((item: Fact) => item.event_type === "tool_use"
       && item.payload.tool_call?.args?.command?.includes("PROJECTION_CHILD_COMMAND_STDOUT"))), { timeout: 60_000 }).toBe(true);
-    await page.getByRole("button", { name: "更多工作区视图", exact: true }).click();
-    await page.getByRole("menuitem", { name: "子智能体", exact: true }).click();
+    await openSubagentsList(page);
     const activeChildA = (await readAgents(page)).find(agent => agent.objective === "Projection A")!;
-    await openChild(page, activeChildA);
+    await page.locator(".collaboration-delegated").getByRole("button", { name: `打开子智能体：${activeChildA.displayName || activeChildA.objective}`, exact: true }).click();
+    await expect(page.locator(".subagents-detail")).toBeVisible();
     const activeChildGroup = page.locator('.subagents-detail .agent-loop-timeline-group-work[data-group-open=true]').first();
     await expect(activeChildGroup).toBeVisible();
     await expect(activeChildGroup.locator('.agent-loop-timeline-group-live-title')).toContainText("PROJECTION_CHILD_COMMAND_STDOUT");
     await activeChildGroup.locator('button.agent-loop-timeline-group-title').click();
     await expect(activeChildGroup).toHaveAttribute("data-processing", "true");
-    expect(await activeChildGroup.locator('.agent-loop-timeline-group-live-title').evaluate(element => getComputedStyle(element).animationName)).toBe("agent-loop-processing-sheen");
+    await expect.poll(() => activeChildGroup.locator(".agent-loop-timeline-group-live-title > .process-shimmer").evaluate(element => [
+      getComputedStyle(element.querySelector(".process-shimmer-sweep")!).animationName,
+      getComputedStyle(element.querySelector(".process-shimmer-highlight")!).animationName,
+    ])).toEqual(["process-shimmer-sweep", "process-shimmer-highlight"]);
     expect(await activeChildGroup.locator('.exec-cell-header-button[data-processing=true]').evaluate(element => getComputedStyle(element).animationName)).toBe("none");
     await capture(app, page, "00c-real-child-active-command-head-scanning-static-body");
     await page.getByRole("button", { name: "返回子智能体列表", exact: true }).click();
@@ -304,8 +382,12 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     expect(await readFile(path.join(workspace, "fact-parent.txt"), "utf8")).toContain("PROJECTION_FILE_PARENT=edited file bytes");
     expect(provider.requests.some((request) => request.report?.status === "running")).toBe(true);
     expect(provider.requests.some((request) => request.report?.status === "failed" && request.report.error.includes("PROJECTION_SCRIPT_FAILURE"))).toBe(true);
-    expect(provider.requests.some((request) => (request.report?.output?.includes("computed 42") || request.report?.output_preview?.includes("computed 42")))).toBe(true);
-    const truncatedReports = provider.requests.map((request) => request.report).filter((report) => report?.artifact_id && report.output_preview);
+    expect(provider.requests.some((request) => request.report?.output?.includes("computed 42"))).toBe(true);
+    const codeCallIds = new Set(incoming.filter((event) => event.type === "tool_call" && ["tool_exec", "tool_wait"].includes(event.name))
+      .map((event) => event.id));
+    const codeReceipts = incoming.filter((event) => event.type === "tool_result" && codeCallIds.has(event.id))
+      .map((event) => JSON.parse(event.summary) as Fact);
+    const truncatedReports = codeReceipts.filter((report) => report?.artifact_id && report.output_preview);
     expect(truncatedReports.length).toBeGreaterThan(0);
     for (const truncated of truncatedReports) {
       expect(truncated.output_preview).toContain("truncated; full output in artifact");
@@ -334,10 +416,18 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
       return disclosure.left - target.right;
     });
     expect(readDisclosureGap).toBeLessThan(16);
-    await expect(mainProcess.locator('.exec-cell[data-status=failed] .exec-cell-header-button')).not.toContainText("失败");
-    await expect(mainProcess.locator('.exec-cell[data-status=failed] .exec-cell-output-pre')).toContainText("PROJECTION_COMMAND_STDERR");
-    expect(await mainProcess.locator('.exec-cell[data-status=failed] .exec-cell-title').evaluate(element => getComputedStyle(element).color))
-      .toBe(await mainProcess.locator('.exec-cell[data-status=success] .exec-cell-title').first().evaluate(element => getComputedStyle(element).color));
+    const parentNonzeroReceipt = completedCommandReceipt(incoming, hostShellCommand(...parentNonzeroCommand), 7);
+    const parentStdoutReceipt = completedCommandReceipt(incoming, hostShellCommand(...parentStdoutCommand), 0);
+    const parentNonzeroCell = commandCellFor(mainProcess, parentNonzeroReceipt.command);
+    const parentStdoutCell = commandCellFor(mainProcess, parentStdoutReceipt.command);
+    await expect(parentNonzeroCell).toHaveCount(1);
+    await expect(parentStdoutCell).toHaveCount(1);
+    await expect(parentNonzeroCell).toHaveAttribute("data-status", "success");
+    await expect(parentNonzeroCell.locator('.exec-cell-header-button')).not.toContainText("失败");
+    await expect(parentNonzeroCell.locator('.exec-cell-output-pre')).toContainText("PROJECTION_COMMAND_STDERR");
+    await expect(parentNonzeroCell.locator('.exec-cell-output-status')).toHaveText("退出码 7");
+    expect(await parentNonzeroCell.locator('.exec-cell-title').evaluate(element => getComputedStyle(element).color))
+      .toBe(await parentStdoutCell.locator('.exec-cell-title').evaluate(element => getComputedStyle(element).color));
     await expect(mainProcess.locator(".exec-cell-header-button[data-processing=true]")).toHaveCount(0);
     expect(await mainProcess.locator(".exec-cell-header-button").first().evaluate((element) => getComputedStyle(element).animationName)).toBe("none");
     await expect(mainProcess).not.toContainText("computed 42");
@@ -345,8 +435,7 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     await expectNoTransport(mainProcess);
     await capture(app, page, "01-code-mode-real-leaf-computation-and-failure");
     verdicts.push({ scenario: "real read survives truncated forwarding; computation stays in model wire and original artifacts/history; independent VM failure remains readable", passed: true, toolHistory });
-    await page.getByRole("button", { name: "更多工作区视图", exact: true }).click();
-    await page.getByRole("menuitem", { name: "子智能体", exact: true }).click();
+    await openSubagentsList(page);
     const liveAgents = await readAgents(page);
     const workerA = liveAgents.find((agent) => agent.objective === "Projection A")!;
     const workerB = liveAgents.find((agent) => agent.objective === "Projection B")!;
@@ -359,8 +448,19 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     await expandOperationEvidence(childAProcess);
     await expect(childAProcess).toContainText("fact-child-a.txt");
     await expect(childAProcess.locator('.exec-cell[data-activity-kind=fileRead] .exec-cell-header-button')).toContainText("fact-child-a.txt");
-    await expect(childAProcess.locator('.exec-cell[data-status=failed] .exec-cell-header-button')).not.toContainText("失败");
-    await expect(childAProcess.locator('.exec-cell[data-status=failed] .exec-cell-output-pre')).toContainText("PROJECTION_CHILD_COMMAND_STDERR");
+    const initialChildTranscripts = incoming.filter(event => event.type === "command.result"
+      && event.command === "subagent.transcript" && event.data?.subagent_id === workerA.id
+      && event.data?.conversation_id === conversationId);
+    expect(initialChildTranscripts.length).toBeGreaterThan(0);
+    const initialChildTranscript = initialChildTranscripts.reduce((current, snapshot) =>
+      snapshot.data.seq > current.data.seq ? snapshot : current);
+    const childNonzeroReceipt = completedTranscriptCommandReceipt(initialChildTranscript, hostShellCommand(...childNonzeroCommand), 7);
+    const childNonzeroCell = commandCellFor(childAProcess, childNonzeroReceipt.command);
+    await expect(childNonzeroCell).toHaveCount(1);
+    await expect(childNonzeroCell).toHaveAttribute("data-status", "success");
+    await expect(childNonzeroCell.locator('.exec-cell-header-button')).not.toContainText("失败");
+    await expect(childNonzeroCell.locator('.exec-cell-output-pre')).toContainText("PROJECTION_CHILD_COMMAND_STDERR");
+    await expect(childNonzeroCell.locator('.exec-cell-output-status')).toHaveText("退出码 7");
     await expectNoTransport(childAProcess);
     await childAProcess.getByRole("button", { name: "收起处理步骤", exact: true }).click();
     await expect(childAProcess).toHaveAttribute("data-collapsed", "true");
@@ -396,8 +496,7 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     await expect(page.getByLabel("正在加载Diff面板", { exact: true })).toHaveCount(0);
     await capture(app, page, "03b-real-edit-file-patch-opened");
     verdicts.push({ scenario: "real edit diff is rendered with added bytes, plus marker and source line 1 before screenshot; no loading skeleton", passed: true });
-    await page.getByRole("button", { name: "更多工作区视图", exact: true }).click();
-    await page.getByRole("menuitem", { name: "子智能体", exact: true }).click();
+    await openSubagentsList(page);
     await openChild(page, workerB);
     const childBProcess = page.locator(".subagents-detail").getByRole("region", { name: "Agent 处理进度", exact: true });
     await expect(page.locator(".subagents-detail")).toContainText("PROJECTION_CHILD_B_FINAL", { timeout: 30_000 });
@@ -416,19 +515,21 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     await expect(childBProcess).toHaveAttribute("data-collapsed", "false");
     await capture(app, page, "05-complete-child-explicit-reading-choice-retained");
     verdicts.push({ scenario: "completed child first opens folded; real evidence expands and the reading choice survives returning", passed: true, agent: workerB });
-    const conversationId = await page.evaluate(() => (window as any).__zustandStore.getState().conversationId);
     await app.close();
     app = undefined;
     app = await launch(profile, providerUrl);
     page = await app.firstWindow();
+    await attachWireEvidence(page, restoredIncoming);
     await isolateQaWindow(app);
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId), { timeout: 30_000 }).toBe(conversationId);
     await expect.poll(async () => (await readAgents(page)).length, { timeout: 30_000 }).toBe(2);
-    await page.getByRole("button", { name: "更多工作区视图", exact: true }).click();
-    await page.getByRole("menuitem", { name: "子智能体", exact: true }).click();
-    await openChild(page, workerB);
+    await openSubagentsList(page);
+    const restoredMainProcess = page.locator(".chat-turn-process").filter({ hasNot: page.locator(".subagents-detail") }).first();
+    await expect(restoredMainProcess).toHaveAttribute("data-collapsed", "true");
+    await restoredMainProcess.getByRole("button", { name: "展开处理步骤", exact: true }).click();
+    await restoredMainProcess.locator(".collaboration-delegated").getByRole("button", { name: `打开子智能体：${workerB.displayName || workerB.objective}`, exact: true }).click();
     const restoredProcess = page.locator(".subagents-detail").getByRole("region", { name: "Agent 处理进度", exact: true });
     await expect(page.locator(".subagents-detail")).toContainText("PROJECTION_CHILD_B_FINAL", { timeout: 30_000 });
     await expect(restoredProcess).toHaveAttribute("data-collapsed", "true");
@@ -443,8 +544,19 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     await restoredAProcess.getByRole("button", { name: "展开处理步骤", exact: true }).click();
     await expandOperationEvidence(restoredAProcess);
     await expect(restoredAProcess.locator('.exec-cell[data-activity-kind=fileRead] .exec-cell-header-button')).toContainText("fact-child-a.txt");
-    await expect(restoredAProcess.locator('.exec-cell[data-status=failed] .exec-cell-header-button')).not.toContainText("失败");
-    await expect(restoredAProcess.locator('.exec-cell[data-status=failed] .exec-cell-output-pre')).toContainText("PROJECTION_CHILD_COMMAND_STDERR");
+    const restoredReplies = () => restoredIncoming.filter(event => event.type === "command.result"
+      && event.command === "subagent.transcript" && event.data?.subagent_id === workerA.id
+      && event.data?.conversation_id === conversationId);
+    await expect.poll(restoredReplies).toHaveLength(1);
+    const restoredTranscript = restoredReplies()[0];
+    const restoredNonzeroReceipt = completedTranscriptCommandReceipt(restoredTranscript, childNonzeroReceipt.command, 7);
+    expect(restoredNonzeroReceipt.callId).toBe(childNonzeroReceipt.callId);
+    const restoredNonzeroCell = commandCellFor(restoredAProcess, restoredNonzeroReceipt.command);
+    await expect(restoredNonzeroCell).toHaveCount(1);
+    await expect(restoredNonzeroCell).toHaveAttribute("data-status", "success");
+    await expect(restoredNonzeroCell.locator('.exec-cell-header-button')).not.toContainText("失败");
+    await expect(restoredNonzeroCell.locator('.exec-cell-output-pre')).toContainText("PROJECTION_CHILD_COMMAND_STDERR");
+    await expect(restoredNonzeroCell.locator('.exec-cell-output-status')).toHaveText("退出码 7");
     await expectNoTransport(restoredAProcess);
     await capture(app, page, "07-durable-child-read-action-and-real-failure-details");
     expect(incoming.filter(event => ["diff.git_working_tree", "diff.git_staged"].includes(event.command) && event.level === "error")).toEqual([]);
@@ -455,6 +567,6 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     provider.releaseAll();
     if (app) await app.close();
     await provider.close();
-    await writeFile(path.join(evidenceRoot, "code-projection-evidence.json"), JSON.stringify({ environment: "CONTROLLED model service; production built Electron/frontend, backend, JavaScript VM, nested tools, children, WebSocket and durable transcript; no store/event fixtures", testRoot, workspace, verdicts, providerRequests: provider.requests, fixtureFailures: provider.failures, rawArtifacts, incomingEvents: incoming }, null, 2));
+    await writeFile(path.join(evidenceRoot, "code-projection-evidence.json"), JSON.stringify({ environment: "CONTROLLED model service; production built Electron/frontend, backend, JavaScript VM, nested tools, children, WebSocket and durable transcript; no store/event fixtures", testRoot, workspace, verdicts, providerRequests: provider.requests, fixtureFailures: provider.failures, rawArtifacts, incomingEvents: incoming, restoredIncomingEvents: restoredIncoming }, null, 2));
   }
 });

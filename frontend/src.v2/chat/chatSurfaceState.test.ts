@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { ChatMessage, ContentBlock } from "../stores/types";
 import { inheritMessageTopology, recordStreamingTextUpdate, recordStreamingToolUpdate, streamingMessageUpdate } from "../lib/message-changes";
+import { reduceToolCallResult, reduceToolCallStart } from "../lib/tool-call-reducer";
+import { hydrateMessages } from "./transcriptHydration";
 import {
   createRecentTurnProjectionCache,
   projectMessagesToTurns,
@@ -492,13 +494,15 @@ describe("chat surface explicit projection", () => {
         entries: [{
           agentId: "Kepler",
           agentLabel: "Kepler",
+          agentIdentity: undefined,
+          agentRecipientConfirmed: false,
           content: "优先核对真实生产问题。",
         }],
       }),
       expect.objectContaining({
         kind: "collaboration",
         action: "closed",
-        entries: [{ agentId: "Kepler", agentLabel: "Kepler" }],
+        entries: [{ agentId: "Kepler", agentLabel: "Kepler", agentIdentity: undefined, agentRecipientConfirmed: false }],
       }),
     ]);
   });
@@ -610,6 +614,36 @@ describe("chat surface explicit projection", () => {
         stdoutFull: "importantTotal: 1034\nhardcodedMotionValues: 0",
       }),
     ]);
+  });
+
+  it.each([
+    [0, "success", false], [7, "failed", false],
+    [0, "success", true], [7, "failed", true],
+  ] as const)("projects command exit %s as %s while preserving a successful tool receipt (restored=%s)", (exitCode, status, restored) => {
+    const command = `printf CONTROLLED_COMMAND_OUTPUT; exit ${exitCode}`;
+    const started = reduceToolCallStart(new Map(), {
+      type: "tool_call", id: "native-command-exit", name: "run_command", args: { command },
+      status: "running", result_kind: "command", activity_kind: "commandExecution",
+      command_presentation: { command, cwd: "C:/owner", started_at_ms: 100 }, execution_started_at: 110,
+    }, 100);
+    const completed = reduceToolCallResult(started, {
+      type: "tool_result", id: "native-command-exit", status: "success", is_error: false,
+      summary: `Exit code: ${exitCode}\nBackground command cmd-native (${exitCode === 0 ? "completed" : "failed"})`,
+      stdout_preview: "CONTROLLED_COMMAND_OUTPUT", stderr_preview: "", exit_code: exitCode,
+      result_kind: "command", activity_kind: "commandExecution",
+    }, 200);
+    const record = completed.get("native-command-exit")!;
+    const before = structuredClone(record);
+    const live = [message("assistant-1", "assistant", [{ type: "tool_call", record }])];
+    const messages = restored ? hydrateMessages(live) : live;
+    const [turn] = projectMessagesToTurns(messages, false, "C:/owner");
+    expect(turn.committedCells).toEqual([expect.objectContaining({
+      kind: "exec", id: record.id, status, exitCode, command,
+      executionStartedAt: 110, stdoutFull: "CONTROLLED_COMMAND_OUTPUT", stderrFull: "",
+    })]);
+    expect(record.status).toBe("success");
+    expect(messages[0].blocks?.[0]).toMatchObject({ type: "tool_call", record: { status: "success", exitCode } });
+    expect(record).toEqual(before);
   });
 
   it("removes the command result status envelope from stdout", () => {

@@ -83,7 +83,9 @@ vi.mock("../../desktop/runtime", () => ({
   runtime: () => null,
 }));
 vi.mock("../../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: null }) }));
-vi.mock("../../shell/tabs/ConversationFilesTree", () => ({ ConversationFilesTree: () => null }));
+vi.mock("../../shell/tabs/ConversationFilesTree", () => ({
+  ConversationFilesTree: ({ renderFrame }: { renderFrame?: (tree: null, navigation: null) => import("react").ReactNode }) => renderFrame?.(null, null) ?? null,
+}));
 vi.mock("../../lib/monaco-colorize", () => ({ guessLanguageFromPath: () => "plaintext", useColorizedLines: () => null }));
 
 // These tests exercise link parsing and owner binding. Native preference and
@@ -727,7 +729,7 @@ describe("MarkdownRenderer", () => {
 
       const chip = screen.getByRole("button", { name: "backend/agent/loop.py" });
       expect(chip.className).toContain("md-file-chip");
-      expect(chip.getAttribute("title")).toBe("在编辑器中打开 C:/Desktop/MiniCode/backend/agent/loop.py");
+      expect(chip.getAttribute("title")).toBe("C:/Desktop/MiniCode/backend/agent/loop.py");
       expect(document.querySelector('a[href*="backend/agent/loop.py"]')).toBeNull();
 
       fireEvent.click(chip);
@@ -1008,11 +1010,14 @@ describe("MarkdownRenderer", () => {
     unsubscribe();
   });
 
-  it("shows a local website icon without guessing a resource from the article URL", () => {
+  it("shows the actual website preview icon without guessing a resource from the article URL", async () => {
     const { container } = render(<MarkdownRenderer content={"[OpenAI article](https://unknown.example/articles/github)"} />);
     const link = screen.getByRole("link", { name: "OpenAI article" });
-    expect(link.querySelector('.md-web-link-icon[data-brand="generic"] svg')).toBeTruthy();
-    expect(container.querySelector('.brand-icon-remote')?.getAttribute('src'))
+    expect(container.querySelector('.md-web-link .brand-icon')).toBeNull();
+    fireEvent.pointerEnter(link.parentElement!);
+    const preview = await screen.findByRole("tooltip", { name: "https://unknown.example/articles/github" });
+    expect(preview.querySelector('.md-website-preview-icon[data-brand="generic"] svg')).toBeTruthy();
+    expect(preview.querySelector('.brand-icon-remote')?.getAttribute('src'))
       .toBe('https://www.google.com/s2/favicons?domain=unknown.example&sz=32');
   });
 
@@ -1025,7 +1030,7 @@ describe("MarkdownRenderer", () => {
     expect(screen.getByRole("link", { name: "Email" }).getAttribute("href")).toBe("mailto:team@example.com");
   });
 
-  it("renders descriptive external links with a website icon and keeps their label", () => {
+  it("renders descriptive external links with their actual website preview and keeps their label", async () => {
     const { container } = render(
       <MarkdownRenderer
         content={"[NeurIPS 2026 官方时间表](https://neurips.cc/Conferences/2026/Dates)"}
@@ -1035,7 +1040,10 @@ describe("MarkdownRenderer", () => {
     const link = screen.getByRole("link", { name: "NeurIPS 2026 官方时间表" });
     expect(link.getAttribute("href")).toBe("https://neurips.cc/Conferences/2026/Dates");
     expect(link.classList.contains("md-web-link")).toBe(true);
-    expect(container.querySelector(".md-web-link .brand-icon")).toBeTruthy();
+    expect(container.querySelector(".md-web-link .brand-icon")).toBeNull();
+    fireEvent.pointerEnter(link.parentElement!);
+    const preview = await screen.findByRole("tooltip", { name: "https://neurips.cc/Conferences/2026/Dates" });
+    expect(preview.querySelector(".brand-icon")).toBeTruthy();
   });
 
   it("delivers each explicit Browser click for the same URL", () => {
@@ -1395,7 +1403,7 @@ describe("MarkdownRenderer", () => {
     expect(container.querySelector('a[href*="nmc.cn"]')).toBeNull();
   });
 
-  it("preserves source footers, standalone markdown links, and model markers", () => {
+  it("preserves source footers, standalone markdown links, and model markers", async () => {
     const { container } = render(
       <MarkdownRenderer
         content={[
@@ -1414,7 +1422,12 @@ describe("MarkdownRenderer", () => {
     expect(document.body.textContent).toContain("weather.com.cn");
     expect(document.body.textContent).toContain("[2]");
     expect(container.querySelectorAll("a")).toHaveLength(1);
-    expect(container.querySelector(".md-web-link .brand-icon")).toBeTruthy();
+    expect(container.querySelector(".md-web-link .brand-icon")).toBeNull();
+    const link = screen.getByRole("link", { name: "weather.com.cn" });
+    expect(link.getAttribute("href")).toBe("https://www.weather.com.cn/weather/101010100.shtml");
+    fireEvent.pointerEnter(link.parentElement!);
+    const preview = await screen.findByRole("tooltip", { name: "https://www.weather.com.cn/weather/101010100.shtml" });
+    expect(preview.querySelector(".brand-icon")).toBeTruthy();
   });
 
   it("preserves source text even when a domain suffix is split by whitespace", () => {

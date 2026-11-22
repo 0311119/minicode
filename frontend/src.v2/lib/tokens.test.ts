@@ -92,11 +92,10 @@ describe("Phase A — design token property tests", () => {
     expect(missingInLight).toEqual([]);
   });
 
-  it("P1.2 surface hierarchy: dark ramps upward while light keeps white canvases", () => {
+  it("keeps native content canvases equal while retaining the chrome interaction hierarchy", () => {
     const darkOrder = [
       "--surface-base",
       "--surface-sidebar",
-      "--surface-page",
       "--surface-soft",
       "--surface-panel",
       "--surface-raised",
@@ -105,7 +104,14 @@ describe("Phase A — design token property tests", () => {
     ];
 
     const luminance = (theme: TokenMap, name: string) =>
-      oklch(parse(theme[name]) as Color)?.l ?? Number.NaN;
+      oklch(tryParseColor(resolveValue(theme, theme[name])) as Color)?.l ?? Number.NaN;
+    expect(formatHex(parse(resolveValue(dark, dark["--surface-base"]))!)).toBe("#181818");
+    expect(dark["--surface-page"]).toBe("var(--surface-base)");
+    expect(luminance(dark, "--surface-page")).toBe(luminance(dark, "--surface-base"));
+    for (const theme of [dark, light]) {
+      expect(formatHex(parse(resolveValue(theme, theme["--surface-page"]))!))
+        .toBe(formatHex(parse(resolveValue(theme, theme["--surface-base"]))!));
+    }
     const darkLs = darkOrder.map((name) => luminance(dark, name));
     for (let i = 1; i < darkLs.length; i++) {
       const delta = darkLs[i] - darkLs[i - 1];
@@ -156,9 +162,12 @@ describe("Phase A — design token property tests", () => {
     }
   });
 
-  it("P1.5 interaction accents remain neutral grey in both themes", () => {
+  it("uses native blue as the authored accent and neutral secondary interaction tones", () => {
     for (const theme of [dark, light] as const) {
-      for (const name of ["--accent-primary", "--accent-secondary", "--accent-strong", "--accent-hover", "--accent-active"]) {
+      expect(theme["--codex-base-accent"]).toBe("#339cff");
+      expect(resolveValue(theme, theme["--accent-primary"])).toBe(theme["--codex-base-accent"]);
+      expect(formatHex(parse(resolveValue(theme, theme["--accent-primary"]))!)).toBe("#339cff");
+      for (const name of ["--accent-secondary", "--accent-strong", "--accent-hover", "--accent-active"]) {
         const c = oklch(parse(resolveValue(theme, theme[name])) as Color);
         expect(c, name).toBeDefined();
         expect(c!.c ?? 0, name).toBeLessThanOrEqual(0.005);
@@ -211,17 +220,17 @@ describe("Phase A — design token property tests", () => {
     }
   });
 
-  it("P1.6 no raw hex literals leak into surface/text/accent definitions (dark scope)", () => {
-    const hexLiteral = /#[0-9a-fA-F]{3,8}\b/;
-    for (const [name, raw] of Object.entries(dark)) {
-      if (
-        name.startsWith("--surface-") ||
-        name.startsWith("--text-") ||
-        name.startsWith("--accent-")
-      ) {
-        const resolved = resolveValue(dark, raw);
-        expect(resolved, `${name} = ${raw}`).not.toMatch(hexLiteral);
-      }
+  it("keeps native authored primitives and canvas aliases independent of the default painted text", () => {
+    for (const [theme, surface, ink, foreground] of [
+      [dark, "#181818", "#ffffff", "#dfdfdf"],
+      [light, "#ffffff", "#1a1c1f", "#1a1c1f"],
+    ] as const) {
+      expect(theme["--codex-base-accent"]).toBe("#339cff");
+      expect(theme["--codex-base-surface"]).toBe(surface);
+      expect(theme["--codex-base-ink"]).toBe(ink);
+      expect(resolveValue(theme, theme["--surface-base"])).toBe(surface);
+      expect(resolveValue(theme, theme["--text-primary"])).toBe(foreground);
+      expect(formatHex(tryParseColor(resolveValue(theme, theme["--surface-page"]))!)).toBe(surface);
     }
   });
 

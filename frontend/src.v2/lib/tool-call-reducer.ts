@@ -26,6 +26,8 @@ export const isToolCallExecuting = (record: ToolCallRecord): boolean =>
   && !["queued", "prepared", "waiting_approval"].includes(record.transition || "");
 
 export interface ToolCallRecord {
+  mcpSource?: import("../protocol/mcp-tool-source").McpToolSource;
+  mcpResult?: import("../protocol/mcp-tool-result").McpToolResult;
   mcpAppResourceUri?: string;
   mcpAppUi?: ToolCallEvent["mcp_app_ui"];
   mcpApp?: import("../protocol/mcp-app-types").McpAppReceipt;
@@ -100,6 +102,7 @@ export interface ToolCallRecord {
     }>;
   };
   outputFiles?: Array<{
+    purpose?: "output";
     path: string;
     name?: string;
     size: number;
@@ -175,6 +178,8 @@ export const mergeToolCallResultRecord = (
     return {
       ...existing,
       summary: existing.summary ?? incoming.summary,
+      mcpSource: existing.mcpSource ?? incoming.mcpSource,
+      mcpResult: existing.mcpResult ?? incoming.mcpResult,
       mcpApp: existing.mcpApp ?? incoming.mcpApp,
       mcpAppResourceUri: existing.mcpAppResourceUri ?? incoming.mcpAppResourceUri,
       mcpAppUi: existing.mcpAppUi ?? incoming.mcpAppUi,
@@ -423,6 +428,8 @@ export const reduceToolCallResult = (
     waitingOn: undefined,
     blockingReason: undefined,
     summary: e.summary,
+    mcpSource: e.mcp_source ?? existing.mcpSource,
+    mcpResult: e.mcp_result ?? existing.mcpResult,
     mcpApp: e.mcp_app ?? existing.mcpApp,
     mcpAppResourceUri: e.mcp_app_resource_uri ?? existing.mcpAppResourceUri,
     mcpAppUi: e.mcp_app_ui ?? existing.mcpAppUi,
@@ -470,6 +477,7 @@ export const reduceToolCallResult = (
     // leave that proposal behind as an applied change in history or badges.
     diff: normalizeToolDiff(e.diff) ?? (status === "success" ? existing.diff : undefined),
     outputFiles: e.output_files?.map((file) => ({
+      ...(file.purpose === "output" ? { purpose: "output" as const } : {}),
       path: file.path,
       name: file.name,
       size: file.size,

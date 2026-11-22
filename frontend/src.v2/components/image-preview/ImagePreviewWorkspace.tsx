@@ -1,0 +1,765 @@
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
+import { flushSync } from "react-dom";
+import { useImagePreviewI18n } from "./image-preview-i18n";
+import {
+  imagePreviewAllowsKeyboardNavigation,
+  registerImagePreviewZoomHandler,
+  retainImagePreviewContext,
+  type ImagePreviewZoomCommand,
+} from "../../lib/image-preview-zoom";
+import { pushToast } from "../../overlays/ToastContainer";
+import { useAppStore } from "../../stores";
+import { ImagePreviewHeader } from "./ImagePreviewHeader";
+import { ImagePreviewToolbar, type ImageEditingMode } from "./ImagePreviewToolbar";
+import {
+  submitImageCommentsToConversation,
+  type ImageCommentEntry,
+} from "./image-preview-composer-bridge";
+import type {
+  ImageEditingCapabilities,
+  ImagePreviewItem,
+} from "./image-preview-state";
+
+function resolveImageEditingCapabilities(): ImageEditingCapabilities {
+  return {
+    localMarkup: true,
+    localComment: true,
+    localEraseMask: true,
+    serverRemoveBackground: false,
+    serverResize: false,
+    serverEraseInpaint: false,
+  };
+}
+import {
+  computeFitZoomPercent,
+  computeZoomRamp,
+  pinchPoints,
+  wheelZoomPoint,
+  type ImageDimensions,
+} from "./image-preview-zoom-core";
+import "./image-preview.css";
+
+const LazyImageCommentLayer = lazy(() =>
+  import("./ImageCommentLayer").then((mod) => ({ default: mod.ImageCommentLayer })),
+);
+const LazyImageEraseLayer = lazy(() =>
+  import("./ImageEraseLayer").then((mod) => ({ default: mod.ImageEraseLayer })),
+);
+const LazyImageMarkupEditor = lazy(() =>
+  import("./ImageMarkupEditor").then((mod) => ({ default: mod.ImageMarkupEditor })),
+);
+
+export interface ImagePreviewWorkspaceProps {
+  item: ImagePreviewItem;
+  presentation: "overlay" | "panel";
+  className?: string;
+  hideToolbar?: boolean;
+  hideHostOpenActions?: boolean;
+  navigationDisabled?: boolean;
+  onOpenInSidePanel?: () => void;
+  onOpenOverlay?: () => void;
+  onClose?: () => void;
+  onError?: () => void;
+  onEditingModeChange?: (mode: ImageEditingMode) => void;
+  extraTrailing?: ReactNode;
+  errorFallback?: ReactNode;
+  registerEscapeCancel?: (handler: (() => boolean) | null) => void;
+}
+
+interface OverlaySurfaceRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+const MIN_ZOOM_PERCENT = 25;
+const MAX_ZOOM_PERCENT = 500;
+
+function readElementDimensions(node: HTMLElement | null): ImageDimensions | null {
+  if (!node) return null;
+  const bounds = node.getBoundingClientRect();
+  const cssZoom = (node as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom || 1;
+  if (bounds.width > 0 && bounds.height > 0) {
+    return { width: bounds.width / cssZoom, height: bounds.height / cssZoom };
+  }
+  if (node.clientWidth > 0 && node.clientHeight > 0) {
+    return { width: node.clientWidth, height: node.clientHeight };
+  }
+  return null;
+}
+
+export function ImagePreviewWorkspace({
+  item,
+  presentation,
+  className = "",
+  hideToolbar = false,
+  hideHostOpenActions = false,
+  navigationDisabled = false,
+  onOpenInSidePanel,
+  onOpenOverlay,
+  onClose,
+  onError,
+  onEditingModeChange,
+  extraTrailing,
+  errorFallback,
+  registerEscapeCancel,
+}: ImagePreviewWorkspaceProps) {
+  const { t: tr } = useImagePreviewI18n();
+  const isConnected = useAppStore((s) => s.isConnected);
+  const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities);
+
+  const capabilities = useMemo(
+    () => resolveImageEditingCapabilities(),
+    [isConnected, runtimeCapabilities],
+  );
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const imageRef = useRef<HTMLImageElement | null>(null);
+  const lastMousePosRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const activePointersRef = useRef(new Map<number, { clientX: number; clientY: number }>());
+  const pinchSessionRef = useRef<{ startDistance: number; startZoom: number } | null>(null);
+  const panSessionRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressClickCloseRef = useRef(false);
+
+  const [loadedSizeEntry, setLoadedSizeEntry] = useState<{ src: string; width: number; height: number } | null>(null);
+  const [viewportSize, setViewportSize] = useState<ImageDimensions | null>(null);
+  const [zoomEntry, setZoomEntry] = useState<{ src: string; percent: number } | null>(null);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const [mode, setMode] = useState<ImageEditingMode>("view");
+  const [comments, setComments] = useState<ImageCommentEntry[]>([]);
+  const [submittingComments, setSubmittingComments] = useState(false);
+  const [toolbarPortalTarget, setToolbarPortalTarget] = useState<HTMLDivElement | null>(null);
+  const [editingSurfaceRect, setEditingSurfaceRect] = useState<OverlaySurfaceRect | null>(null);
+  const [isPanning, setIsPanning] = useState(false);
+
+  const naturalSize = useMemo(
+    () => (loadedSizeEntry && loadedSizeEntry.src === item.src
+      ? { width: loadedSizeEntry.width, height: loadedSizeEntry.height }
+      : null),
+    [item.src, loadedSizeEntry],
+  );
+  const customZoom = zoomEntry && zoomEntry.src === item.src ? zoomEntry.percent : null;
+  const loadFailed = failedSrc === item.src;
+
+  const setNaturalSize = useCallback(
+    (dims: ImageDimensions | null) => {
+      setLoadedSizeEntry(dims ? { src: item.src, width: dims.width, height: dims.height } : null);
+    },
+    [item.src],
+  );
+  const setCustomZoom = useCallback(
+    (percent: number | null) => {
+      setZoomEntry(percent === null ? null : { src: item.src, percent });
+    },
+    [item.src],
+  );
+
+  // Reset image-specific view state whenever the preview target changes.
+  useEffect(() => {
+    setMode("view");
+    setComments([]);
+    setSubmittingComments(false);
+    setEditingSurfaceRect(null);
+  }, [item.id, item.src]);
+
+  useEffect(() => {
+    onEditingModeChange?.(mode);
+  }, [mode, onEditingModeChange]);
+
+  useEffect(() => {
+    if (!registerEscapeCancel) return;
+    registerEscapeCancel(() => {
+      if (mode === "view") return false;
+      setMode("view");
+      if (mode === "comment") {
+        setComments([]);
+      }
+      return true;
+    });
+    return () => registerEscapeCancel(null);
+  }, [mode, registerEscapeCancel]);
+
+  const measureViewport = useCallback(() => {
+    const dims = readElementDimensions(viewportRef.current);
+    if (!dims) return;
+    setViewportSize((current) =>
+      current?.width === dims.width && current.height === dims.height ? current : dims,
+    );
+  }, []);
+
+  const syncEditingSurfaceRect = useCallback(() => {
+    const img = imageRef.current;
+    if (!img) {
+      setEditingSurfaceRect(null);
+      return;
+    }
+    const width = img.offsetWidth || img.clientWidth;
+    const height = img.offsetHeight || img.clientHeight;
+    if (width > 0 && height > 0) {
+      setEditingSurfaceRect({
+        left: img.offsetLeft,
+        top: img.offsetTop,
+        width,
+        height,
+      });
+    } else {
+      setEditingSurfaceRect(null);
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    measureViewport();
+    const viewport = viewportRef.current;
+    if (!viewport || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      requestAnimationFrame(() => {
+        measureViewport();
+        syncEditingSurfaceRect();
+      });
+    });
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [measureViewport, syncEditingSurfaceRect]);
+
+  useLayoutEffect(() => {
+    syncEditingSurfaceRect();
+  }, [customZoom, mode, naturalSize, syncEditingSurfaceRect, viewportSize]);
+
+  // Handle already-cached images (including data:image SVGs) whose load completed before effect attach.
+  useEffect(() => {
+    const img = imageRef.current;
+    if (!img || !img.complete || loadFailed) return;
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
+    } else if (!naturalSize) {
+      const rect = img.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setNaturalSize({ width: Math.round(rect.width), height: Math.round(rect.height) });
+      }
+    }
+  }, [item.src, loadFailed, naturalSize, setNaturalSize]);
+
+  const fitZoomPercent = useMemo(
+    () => computeFitZoomPercent(naturalSize, viewportSize),
+    [naturalSize, viewportSize],
+  );
+
+  const effectiveZoomPercent = customZoom ?? fitZoomPercent;
+
+  const isScrollable = useMemo(() => {
+    const viewport = viewportRef.current;
+    if (viewport && (viewport.scrollWidth > viewport.clientWidth + 1 || viewport.scrollHeight > viewport.clientHeight + 1)) {
+      return true;
+    }
+    if (!naturalSize || !viewportSize || effectiveZoomPercent === null) return false;
+    const scaledW = (naturalSize.width * effectiveZoomPercent) / 100;
+    const scaledH = (naturalSize.height * effectiveZoomPercent) / 100;
+    return scaledW > viewportSize.width + 1 || scaledH > viewportSize.height + 1;
+  }, [effectiveZoomPercent, naturalSize, viewportSize]);
+
+  const applyZoomWithAnchor = useCallback(
+    (nextZoom: number | null, anchor?: { clientX: number; clientY: number }) => {
+      const viewport = viewportRef.current;
+      const img = imageRef.current;
+      if (!viewport || !img) {
+        setCustomZoom(nextZoom);
+        return;
+      }
+      const viewportRect = viewport.getBoundingClientRect();
+      const imageRect = img.getBoundingClientRect();
+      const focalX = anchor?.clientX ?? viewportRect.left + viewportRect.width / 2;
+      const focalY = anchor?.clientY ?? viewportRect.top + viewportRect.height / 2;
+      const relX = imageRect.width > 0 ? (focalX - imageRect.left) / imageRect.width : 0.5;
+      const relY = imageRect.height > 0 ? (focalY - imageRect.top) / imageRect.height : 0.5;
+
+      flushSync(() => {
+        setCustomZoom(nextZoom);
+      });
+
+      const nextImageRect = img.getBoundingClientRect();
+      if (nextImageRect.width > 0 && nextImageRect.height > 0) {
+        const deltaX = nextImageRect.left + relX * nextImageRect.width - focalX;
+        const deltaY = nextImageRect.top + relY * nextImageRect.height - focalY;
+        viewport.scrollLeft = Math.max(0, viewport.scrollLeft + deltaX);
+        viewport.scrollTop = Math.max(0, viewport.scrollTop + deltaY);
+      }
+      syncEditingSurfaceRect();
+    },
+    [setCustomZoom, syncEditingSurfaceRect],
+  );
+
+  const handleStepZoom = useCallback(
+    (delta: number, anchor?: { clientX: number; clientY: number }) => {
+      const current = effectiveZoomPercent;
+      if (current === null) return;
+      const ramp = computeZoomRamp(fitZoomPercent);
+      if (delta > 0) {
+        const next = ramp.find((value) => value > current + 0.5) ?? ramp[ramp.length - 1];
+        applyZoomWithAnchor(next, anchor);
+      } else if (delta < 0) {
+        const reversed = [...ramp].reverse();
+        const next = reversed.find((value) => value < current - 0.5) ?? ramp[0];
+        applyZoomWithAnchor(next, anchor);
+      }
+    },
+    [applyZoomWithAnchor, effectiveZoomPercent, fitZoomPercent],
+  );
+
+  const handleZoomCommand = useCallback(
+    (command: ImagePreviewZoomCommand) => {
+      if (mode !== "view" || loadFailed) return;
+      if (command.type === "reset-zoom") {
+        setCustomZoom(null);
+        if (viewportRef.current) {
+          viewportRef.current.scrollLeft = 0;
+          viewportRef.current.scrollTop = 0;
+        }
+      } else {
+        handleStepZoom(command.delta);
+      }
+    },
+    [handleStepZoom, loadFailed, mode],
+  );
+
+  useEffect(() => {
+    if (presentation !== "overlay") return;
+    const releaseContext = retainImagePreviewContext();
+    const unregisterHandler = registerImagePreviewZoomHandler(handleZoomCommand);
+    return () => {
+      unregisterHandler();
+      releaseContext();
+    };
+  }, [handleZoomCommand, presentation]);
+
+  useEffect(() => {
+    if (presentation !== "overlay" || mode !== "view" || loadFailed) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented
+        || event.altKey
+        || event.isComposing
+        || !imagePreviewAllowsKeyboardNavigation(event.target)
+      ) {
+        return;
+      }
+      const hasModifier = event.ctrlKey || event.metaKey;
+      if (hasModifier && window.__MINICODE_RUNTIME__?.desktop) {
+        return;
+      }
+      if (event.key === "=" || event.key === "+") {
+        event.preventDefault();
+        handleZoomCommand({ type: "step-zoom", delta: 1 });
+      } else if (event.key === "-") {
+        event.preventDefault();
+        handleZoomCommand({ type: "step-zoom", delta: -1 });
+      } else if (event.key === "0") {
+        event.preventDefault();
+        handleZoomCommand({ type: "reset-zoom" });
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [handleZoomCommand, loadFailed, mode, presentation]);
+
+  // Wheel / trackpad pinch zoom handler (passive: false so browser page zoom is suppressed).
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (mode !== "view" || loadFailed) return;
+      if (!(event.ctrlKey || event.metaKey)) return;
+      const current = effectiveZoomPercent;
+      if (current === null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const bounds = viewport.getBoundingClientRect();
+      const point = wheelZoomPoint(event, lastMousePosRef.current, bounds);
+      const delta = event.deltaMode === 1
+        ? 16 * event.deltaY
+        : event.deltaMode === 2
+          ? 800 * event.deltaY
+          : event.deltaY;
+      const clamped = Math.max(
+        MIN_ZOOM_PERCENT,
+        Math.min(MAX_ZOOM_PERCENT, current * Math.exp(-delta / 200)),
+      );
+      if (clamped !== current) {
+        applyZoomWithAnchor(clamped, point);
+      }
+    };
+    viewport.addEventListener("wheel", handleWheel, { passive: false });
+    return () => viewport.removeEventListener("wheel", handleWheel);
+  }, [applyZoomWithAnchor, effectiveZoomPercent, loadFailed, mode]);
+
+  const handleViewportPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    lastMousePosRef.current = { clientX: event.clientX, clientY: event.clientY };
+
+    if (mode !== "view" || loadFailed) return;
+
+    if (event.pointerType === "touch") {
+      viewportRef.current?.setPointerCapture?.(event.pointerId);
+      activePointersRef.current.set(event.pointerId, {
+        clientX: event.clientX,
+        clientY: event.clientY,
+      });
+      if (activePointersRef.current.size === 2) {
+        const pinch = pinchPoints(activePointersRef.current);
+        if (pinch && effectiveZoomPercent !== null) {
+          pinchSessionRef.current = {
+            startDistance: pinch.distance,
+            startZoom: effectiveZoomPercent,
+          };
+          panSessionRef.current = null;
+          setIsPanning(false);
+        }
+        return;
+      }
+      if (activePointersRef.current.size === 1 && viewportRef.current) {
+        panSessionRef.current = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          startScrollLeft: viewportRef.current.scrollLeft,
+          startScrollTop: viewportRef.current.scrollTop,
+          moved: false,
+        };
+        setIsPanning(true);
+      }
+      return;
+    }
+
+    if (!event.isPrimary || event.button !== 0) return;
+
+    const target = event.target as HTMLElement | null;
+    if (presentation === "overlay" && target === viewportRef.current) {
+      return;
+    }
+
+    if (!isScrollable || !viewportRef.current) return;
+    if (target !== imageRef.current && target !== viewportRef.current) return;
+
+    panSessionRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startScrollLeft: viewportRef.current.scrollLeft,
+      startScrollTop: viewportRef.current.scrollTop,
+      moved: false,
+    };
+    suppressClickCloseRef.current = false;
+    viewportRef.current.setPointerCapture?.(event.pointerId);
+    setIsPanning(true);
+  };
+
+  const handleViewportPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    lastMousePosRef.current = { clientX: event.clientX, clientY: event.clientY };
+
+    if (activePointersRef.current.has(event.pointerId)) {
+      activePointersRef.current.set(event.pointerId, {
+        clientX: event.clientX,
+        clientY: event.clientY,
+      });
+      const pinchSession = pinchSessionRef.current;
+      if (pinchSession && activePointersRef.current.size >= 2) {
+        const pinch = pinchPoints(activePointersRef.current);
+        if (pinch) {
+          const ratio = pinch.distance / pinchSession.startDistance;
+          const next = Math.max(
+            MIN_ZOOM_PERCENT,
+            Math.min(MAX_ZOOM_PERCENT, pinchSession.startZoom * ratio),
+          );
+          applyZoomWithAnchor(next, { clientX: pinch.clientX, clientY: pinch.clientY });
+          return;
+        }
+      }
+    }
+
+    const pan = panSessionRef.current;
+    const viewport = viewportRef.current;
+    if (!pan || !viewport || pan.pointerId !== event.pointerId) return;
+    const dx = event.clientX - pan.startX;
+    const dy = event.clientY - pan.startY;
+    if (Math.hypot(dx, dy) > 3) {
+      pan.moved = true;
+      suppressClickCloseRef.current = true;
+    }
+    viewport.scrollLeft = pan.startScrollLeft - dx;
+    viewport.scrollTop = pan.startScrollTop - dy;
+  };
+
+  const handleViewportPointerEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const hadTouch = activePointersRef.current.has(event.pointerId);
+    if (hadTouch) {
+      activePointersRef.current.delete(event.pointerId);
+      if (viewportRef.current?.hasPointerCapture?.(event.pointerId)) {
+        viewportRef.current.releasePointerCapture(event.pointerId);
+      }
+      if (activePointersRef.current.size < 2) {
+        pinchSessionRef.current = null;
+      }
+      const remaining = activePointersRef.current.entries().next().value;
+      if (activePointersRef.current.size === 1 && remaining && viewportRef.current) {
+        const [remId, remPt] = remaining;
+        panSessionRef.current = {
+          pointerId: remId,
+          startX: remPt.clientX,
+          startY: remPt.clientY,
+          startScrollLeft: viewportRef.current.scrollLeft,
+          startScrollTop: viewportRef.current.scrollTop,
+          moved: false,
+        };
+      }
+    }
+
+    const pan = panSessionRef.current;
+    if (!pan || pan.pointerId !== event.pointerId) return;
+    panSessionRef.current = null;
+    setIsPanning(false);
+    if (!hadTouch && viewportRef.current?.hasPointerCapture?.(event.pointerId)) {
+      viewportRef.current.releasePointerCapture(event.pointerId);
+    }
+    if (pan.moved) {
+      queueMicrotask(() => {
+        suppressClickCloseRef.current = false;
+      });
+    }
+  };
+
+  const handleBackdropClick = (event: ReactPointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>) => {
+    if (presentation !== "overlay" || mode !== "view") return;
+    if (suppressClickCloseRef.current) {
+      suppressClickCloseRef.current = false;
+      return;
+    }
+    if (event.target === viewportRef.current) {
+      onClose?.();
+    }
+  };
+
+  const handleImageDoubleClick = (event: React.MouseEvent<HTMLImageElement>) => {
+    if (mode !== "view" || loadFailed) return;
+    event.stopPropagation();
+    const anchor = { clientX: event.clientX, clientY: event.clientY };
+    if (customZoom !== null) {
+      applyZoomWithAnchor(null, anchor);
+    } else {
+      const target = fitZoomPercent !== null && fitZoomPercent < 95 ? 100 : 200;
+      applyZoomWithAnchor(target, anchor);
+    }
+  };
+
+  const handleImageLoad = (event: React.SyntheticEvent<HTMLImageElement>) => {
+    const img = event.currentTarget;
+    if (failedSrc === item.src) setFailedSrc(null);
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
+    } else {
+      const rect = img.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setNaturalSize({ width: rect.width, height: rect.height });
+      }
+    }
+    measureViewport();
+    syncEditingSurfaceRect();
+  };
+
+  const handleImageError = () => {
+    setFailedSrc(item.src);
+    item.onError?.();
+    onError?.();
+  };
+
+  const handleSubmitComments = async () => {
+    if (comments.length === 0 || submittingComments) return;
+    setSubmittingComments(true);
+    try {
+      const result = await submitImageCommentsToConversation(item, comments);
+      if (result.ok) {
+        setComments([]);
+        setMode("view");
+        if (presentation === "overlay") {
+          onClose?.();
+        }
+      }
+    } finally {
+      setSubmittingComments(false);
+    }
+  };
+
+  const handleServerGateNotice = (actionLabel: string) => {
+    pushToast(
+      tr("{v0}需要服务端图片编辑接口支持，当前暂未启用。", { v0: actionLabel }),
+      "info",
+      2800,
+    );
+  };
+
+  const customImageStyle = useMemo(() => {
+    const targetZoom = customZoom ?? fitZoomPercent;
+    if (targetZoom === null || !naturalSize) return undefined;
+    return {
+      width: `${(naturalSize.width * targetZoom) / 100}px`,
+      height: `${(naturalSize.height * targetZoom) / 100}px`,
+      maxWidth: "none",
+      maxHeight: "none",
+    };
+  }, [customZoom, fitZoomPercent, naturalSize]);
+
+  const showToolbar = !hideToolbar && !loadFailed && Boolean(item.src) && item.editable !== false;
+
+  return (
+    <div
+      ref={stageRef}
+      className={`mc-image-preview-workspace mc-image-preview-workspace-${presentation}${className ? ` ${className}` : ""}`}
+      data-image-preview-workspace=""
+      data-editing-mode={mode}
+    >
+      <ImagePreviewHeader
+        item={item}
+        presentation={presentation}
+        zoomPercent={effectiveZoomPercent}
+        isFitZoom={customZoom === null}
+        naturalSize={naturalSize}
+        navigationDisabled={navigationDisabled || mode !== "view"}
+        hideHostOpenActions={hideHostOpenActions}
+        onSelectZoomPercent={(percent) => applyZoomWithAnchor(percent)}
+        onSelectZoomToFit={() => applyZoomWithAnchor(null)}
+        onOpenInSidePanel={onOpenInSidePanel}
+        onOpenOverlay={onOpenOverlay}
+        onClose={onClose}
+        extraTrailing={extraTrailing}
+      />
+
+      <div className="mc-image-preview-stage">
+        {loadFailed && errorFallback ? (
+          errorFallback
+        ) : (
+          <div
+            ref={viewportRef}
+            className={`mc-image-preview-viewport user-image-preview-viewport${isScrollable && mode === "view" ? " is-pannable" : ""}${isPanning ? " is-panning" : ""}`}
+            onPointerDown={handleViewportPointerDown}
+            onPointerMove={handleViewportPointerMove}
+            onPointerUp={handleViewportPointerEnd}
+            onPointerCancel={handleViewportPointerEnd}
+            onLostPointerCapture={handleViewportPointerEnd}
+            onClick={handleBackdropClick}
+          >
+            <img
+              ref={imageRef}
+              className="mc-image-preview-image user-image-preview-image"
+              src={item.src}
+              alt={item.alt || item.title || tr("图片预览")}
+              referrerPolicy={item.referrerPolicy}
+              draggable={false}
+              style={customImageStyle}
+              onLoad={handleImageLoad}
+              onError={handleImageError}
+              onDoubleClick={handleImageDoubleClick}
+              onClick={(event) => {
+                if (presentation === "overlay") event.stopPropagation();
+              }}
+            />
+
+            {mode !== "view" && !loadFailed && (
+              <div
+                className="mc-image-editing-surface"
+                style={
+                  editingSurfaceRect
+                    ? {
+                        left: editingSurfaceRect.left,
+                        top: editingSurfaceRect.top,
+                        width: editingSurfaceRect.width,
+                        height: editingSurfaceRect.height,
+                      }
+                    : { inset: 0 }
+                }
+              >
+                <Suspense fallback={null}>
+                  {mode === "comment" && (
+                    <LazyImageCommentLayer
+                      active
+                      comments={comments}
+                      disabled={submittingComments}
+                      onAddComment={(entry) => setComments((prev) => [...prev, entry])}
+                      onUpdateComment={(id, text) =>
+                        setComments((prev) => prev.map((entry) => (entry.id === id ? { ...entry, text } : entry)))
+                      }
+                      onDeleteComment={(id) =>
+                        setComments((prev) => prev.filter((entry) => entry.id !== id))
+                      }
+                    />
+                  )}
+                  {mode === "erase" && (
+                    <LazyImageEraseLayer
+                      item={item}
+                      naturalSize={naturalSize}
+                      capabilities={capabilities}
+                      toolbarPortalTarget={toolbarPortalTarget}
+                      onCancel={() => setMode("view")}
+                    />
+                  )}
+                  {mode === "markup" && (
+                    <LazyImageMarkupEditor
+                      item={item}
+                      imageElement={imageRef.current}
+                      naturalSize={naturalSize}
+                      toolbarPortalTarget={toolbarPortalTarget}
+                      onCancel={() => setMode("view")}
+                      onSaved={() => {
+                        setMode("view");
+                        if (presentation === "overlay") {
+                          onClose?.();
+                        }
+                      }}
+                    />
+                  )}
+                </Suspense>
+              </div>
+            )}
+          </div>
+        )}
+
+        {showToolbar && (
+          <ImagePreviewToolbar
+            mode={mode}
+            capabilities={capabilities}
+            dragBoundaryRef={stageRef}
+            commentCount={comments.length}
+            submittingComments={submittingComments}
+            onStartMarkup={() => setMode("markup")}
+            onStartComment={() => setMode("comment")}
+            onSubmitComments={() => void handleSubmitComments()}
+            onCancelComment={() => {
+              setComments([]);
+              setMode("view");
+            }}
+            onStartErase={() => setMode("erase")}
+            onSelectRemoveBackground={() => handleServerGateNotice(tr("移除背景"))}
+            onSelectResizeRatio={() => handleServerGateNotice(tr("调整大小"))}
+            portalTargetRef={setToolbarPortalTarget}
+          />
+        )}
+      </div>
+    </div>
+  );
+}

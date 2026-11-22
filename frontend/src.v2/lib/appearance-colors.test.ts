@@ -255,6 +255,28 @@ describe("applied custom chrome colors", () => {
     expect(root.style.getPropertyValue("--accent-primary")).toBe("#339cff");
   });
 
+  it("keeps model effort charts owned by the saved preset across custom accent edits, variant switches and reset", () => {
+    const root = document.documentElement;
+    const saved = { light: defaultAppearanceColors.light, dark: { ...defaultAppearanceColors.dark, accent: "#2468ac" } };
+    const themes = {
+      light: { ...defaultThemePreferences("light"), codeThemeId: "catppuccin" as const },
+      dark: { ...darkDefaults, codeThemeId: "catppuccin" as const, accentSource: "custom" as const },
+    };
+    applyAppearanceColors("dark", saved, themes);
+    expect(root.dataset.codeTheme).toBe("catppuccin");
+    expect(root.style.getPropertyValue("--accent-primary")).toBe("#2468ac");
+    expect(root.style.getPropertyValue("--codex-chart-blue")).toBe("#89b4fa");
+    expect(root.style.getPropertyValue("--codex-chart-purple")).toBe("#cba6f7");
+    root.dataset.theme = "light";
+    applyAppearanceColors("light", saved, themes);
+    expect(root.style.getPropertyValue("--codex-chart-blue")).toBe("#1e66f5");
+    expect(root.style.getPropertyValue("--codex-chart-purple")).toBe("#8839ef");
+    applyAppearanceColors("light", emptyAppearanceColors());
+    expect(root.dataset.codeTheme).toBeUndefined();
+    expect(root.style.getPropertyValue("--codex-chart-blue")).toBe("#0285ff");
+    expect(root.style.getPropertyValue("--codex-chart-purple")).toBe("#924ff7");
+  });
+
   it.each([
     { change: "fonts", theme: { ...darkDefaults, fonts: { ...darkDefaults.fonts, ui: "Fixture UI" } } },
     { change: "opaque windows", theme: { ...darkDefaults, opaqueWindows: true } },

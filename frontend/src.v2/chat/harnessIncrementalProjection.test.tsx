@@ -53,10 +53,13 @@ it("invalidates recent topology for an arbitrary older hidden-state change", () 
 it("retains every loaded operation in a large group, including its oldest failure", () => {
   const cells = projectMessagesToTurns([assistant()], true)[0].committedCells;
   cells[0] = { ...cells[0], status: "failed" } as typeof cells[number];
-  render(<AgentTimeline cells={cells} isRunning renderCell={({ key, cell }) => <div key={key} data-testid="process-cell">{cell.id}</div>} />);
-  fireEvent.click(screen.getByRole("button", { name: "已读取文件" }));
+  render(<AgentTimeline cells={cells} isRunning renderCell={({ key, cell }) => <div key={key} data-testid="process-cell" data-status={"status" in cell ? cell.status : undefined}>{cell.id}</div>} />);
+  const summary = screen.getByRole("button", { name: "正在读取 file999.py" });
+  expect(summary.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(summary);
   expect(screen.getAllByTestId("process-cell")).toHaveLength(1000);
   expect(screen.getByText("t0")).toBeTruthy();
+  expect(screen.getByText("t0").getAttribute("data-status")).toBe("failed");
   expect(screen.getByText("t999")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /显示更早的操作/ })).toBeNull();
 });

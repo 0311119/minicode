@@ -39,7 +39,7 @@ export function closeMcpAppPanel(id: string) {
     ? { ...entry, panelOpen: false, panelTarget: null } : entry) }));
 }
 
-function openMcpAppPanel(id: string) {
+export function openMcpAppPanel(id: string) {
   useMcpAppSurfaces.setState(state => ({ entries: state.entries.map(entry => entry.app.id === id
     ? { ...entry, panelOpen: true } : entry) }));
   useAppStore.getState().setRightStackTab(mcpAppTabId(id));

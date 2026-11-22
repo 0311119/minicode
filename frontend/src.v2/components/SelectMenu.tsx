@@ -1,7 +1,7 @@
 import { Children, isValidElement, useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { CSSProperties, KeyboardEvent, OptionHTMLAttributes, ReactElement, ReactNode } from "react";
-import { Check, ChevronDown, Search } from "lucide-react";
+import { Check, ChevronDown, Search } from "../lib/icons";
 import { MenuControlSourceIcon } from "../lib/menu-control-source-icons";
 import { usePanelVisible } from "../shell/panelVisibility";
 import "./select-menu.css";

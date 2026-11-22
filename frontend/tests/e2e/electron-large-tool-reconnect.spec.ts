@@ -7,6 +7,7 @@ import { createServer as createPortServer } from "node:net";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { electronFrontendEnv, frontendFile, pythonExecutable } from "./electron-fixtures";
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const model = "large-output-loopback";
@@ -22,7 +23,7 @@ test("large command output stays connected and survives one real reconnect witho
   await mkdir(path.join(profile, "data"), { recursive: true });
   await mkdir(path.join(profile, ".minicode"));
   await mkdir(workspace);
-  const python = execFileSync("python", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim();
+  const python = execFileSync(pythonExecutable(), ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim();
   await writeFile(path.join(workspace, "emit.py"), [
     "from pathlib import Path", "import sys", "sys.stdout.reconfigure(encoding='utf-8')",
     "counter=Path('invocations.txt')", "counter.write_text(str(int(counter.read_text())+1) if counter.exists() else '1')",
@@ -76,17 +77,20 @@ test("large command output stays connected and survives one real reconnect witho
   } } }));
   const { ELECTRON_RUN_AS_NODE: _ignored, ...environment } = process.env;
   let app: ElectronApplication | undefined;
+  let passed = false;
+  await writeFile(test.info().outputPath("owned-profile-receipt.json"), JSON.stringify({ owned, profile, workspace,
+    frontend: frontendFile(), python }, null, 2));
   try {
     app = await _electron.launch({ executablePath: createRequire(path.join(root, "desktop/package.json"))("electron"),
       args: [path.join(root, "desktop/main.js")], cwd: path.join(root, "desktop"), env: { ...environment,
         MINICODE_USER_DATA_DIR: profile, MINICODE_STATE_ROOT: profile, MINICODE_CONFIG_DIR: profile,
-        MINICODE_BACKEND_PORT: String(backendPort), MINICODE_FRONTEND_URL: "",
-        MINICODE_FRONTEND_DIST_FILE: path.join(root, "frontend/.tmp/desktop-release/index.html"),
+        MINICODE_BACKEND_PORT: String(backendPort), ...electronFrontendEnv(),
         MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "absent.toml"), MINICODE_REQUIREMENTS_FILE: path.join(profile, "requirements.toml"),
         MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"), LLM_PROVIDER: "custom", CUSTOM_BASE_URL: url,
         CUSTOM_MODEL: model, CUSTOM_API_KEY: "loopback-fixture", CUSTOM_WIRE_API: "chat", CUSTOM_REASONING_EFFORT: "",
         CUSTOM_SMALL_FAST_MODEL: "", OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "", PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8",
       } });
+    app.context().on("dialog", dialog => { expect(dialog.type()).toBe("beforeunload"); });
     const page = await app.firstWindow();
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60000 }).toBe(true);
     await page.context().addInitScript(() => {
@@ -156,6 +160,7 @@ test("large command output stays connected and survives one real reconnect witho
     expect(completeOutput.match(/comment content 中文🙂 /g)).toHaveLength(4500);
     expect(warnings).toEqual([]); expect(errors).toEqual([]);
     await page.screenshot({ path: test.info().outputPath("recovered-completed.png") });
+    passed = true;
   } finally {
     releaseFinal();
     await app?.close();
@@ -163,6 +168,6 @@ test("large command output stays connected and survives one real reconnect witho
     await new Promise<void>(resolve => provider.close(() => resolve()));
     const resolved = path.resolve(owned);
     if (path.dirname(resolved) !== temporaryRoot || !path.basename(resolved).startsWith("minicode-large-output-")) throw new Error("Unexpected test cleanup path");
-    await rm(resolved, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
+    if (passed) await rm(resolved, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
   }
 });

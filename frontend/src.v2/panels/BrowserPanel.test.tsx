@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +13,7 @@ import { useDesktopEvents } from "../hooks/useDesktopEvents";
 import { ContextMenu } from "../components/ContextMenu";
 import { PanelVisibilityContext } from "../shell/panelVisibility";
 import { hydrateMessages } from "../chat/transcriptHydration";
-import { __resetOpenWebInBrowserForTests, focusBrowserAddressBar, openWebInBrowser, refreshWebInBrowser, returnToBrowserPage } from "../chat/openWebInBrowser";
+import { __resetOpenWebInBrowserForTests, focusBrowserAddressBar, openLocalFileInBrowser, openWebInBrowser, refreshWebInBrowser, returnToBrowserPage } from "../chat/openWebInBrowser";
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: null, error: "", update: vi.fn() }) }));
 vi.mock("./browser-annotation-capture", () => ({ captureBrowserAnnotationAttachments: vi.fn(async () => ({ attachments: [], attachmentRefs: [], composerAttachments: [] })) }));
 const recentOpen = vi.hoisted(() => ({ artifact: vi.fn(), workspace: vi.fn(), resources: vi.fn() }));
@@ -83,7 +84,7 @@ vi.mock("../desktop/runtime", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../desktop/runtime")>();
   return {
     ...actual,
-    desktop: () => ({ embeddedBrowser: { pageCommand: runtimeMocks.pageCommand }, preferences: { get: async () => ({
+    desktop: () => ({ embeddedBrowser: { pageCommand: runtimeMocks.pageCommand }, preferences: { ...sidebarWidthHost, get: async () => ({
       defaultTaskDirectory: "C:/browser-tasks", defaultPermissionMode: "bypass", defaultWorkspaceFullView: false,
     }) } }),
     isDesktop: () => true,
@@ -136,6 +137,21 @@ const openBrowserAction = (name: string) => {
 };
 
 describe("BrowserPanel", () => {
+  it("opens and resubmits a native local-file request without turning the file URL into a search", async () => {
+    const url = "file:///Volumes/D/AI%E6%B5%8B%E8%AF%95/genghis-xiongnu.html";
+    render(<BrowserPanel />);
+    act(() => { expect(openLocalFileInBrowser(url, "conv-browser")).toBe(true); });
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledWith("conv-browser", expect.any(String), url));
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    await waitFor(() => expect(address.value).toBe(url));
+    const id = runtimeMocks.navigate.mock.calls[0][1];
+    expect(normalizeBrowserInput(url)).toBe(url);
+    fireEvent.submit(address.closest("form")!);
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledTimes(2));
+    expect(runtimeMocks.navigate).toHaveBeenLastCalledWith("conv-browser", id, url);
+    expect(runtimeMocks.openExternal).not.toHaveBeenCalled();
+  });
+
   it("hides the previous native page while a new local blank tab is selected", async () => {
     runtimeMocks.list.mockResolvedValueOnce([page("visible-page", "Visible native page", "https://example.com/", true)]);
     render(<BrowserPanel />);
@@ -1533,4 +1549,53 @@ describe("BrowserPanel", () => {
     expect(screen.queryByText("Old conversation close failed")).toBeNull();
     expect(screen.getByRole("tab", { name: "Page B" })).toBeTruthy();
   });
+
+  it("preserves the real sidebar after hit pixels and yields the same native page during its drag", async ({ onTestFinished }) => {
+    const originalStyle = window.getComputedStyle;
+    vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+      if (element.classList.contains("mc-sidebar-right-resize-target") && pseudo === "::after") return { translate: "50%" } as CSSStyleDeclaration;
+      return originalStyle.call(window, element, pseudo);
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
+      if (this.classList.contains("mc-browser-surface")) return new DOMRect(700, 150, 300, 600);
+      if (this.classList.contains("mc-sidebar-right-resize-target")) return new DOMRect(692, 0, 16, 900);
+      return new DOMRect();
+    });
+    runtimeMocks.list.mockResolvedValueOnce([page("sidebar-hit-owner", "Sidebar hit page", "https://example.com/", true)]);
+    render(<BrowserPanel />);
+    await screen.findByRole("tab", { name: "Sidebar hit page" });
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    fireEvent.change(address, { target: { value: "unsent sidebar address" } });
+    const target = document.createElement("div");
+    target.className = "mc-sidebar-right-resize-target";
+    target.setAttribute("aria-hidden", "true");
+    document.body.append(target);
+    onTestFinished(() => target.remove());
+    await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: "sidebar-hit-owner", x: 716, y: 150, width: 284, height: 600,
+    })));
+    expect(runtimeMocks.capture).not.toHaveBeenCalled();
+    act(() => { target.dataset.resizing = "true"; });
+    const snapshot = await waitFor(() => {
+      const image = document.querySelector<HTMLImageElement>(".mc-browser-occluded-snapshot");
+      expect(image).not.toBeNull();
+      return image!;
+    });
+    expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: "sidebar-hit-owner", x: 716, y: 150, width: 284, height: 600,
+    }));
+    fireEvent.load(snapshot);
+    await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: "sidebar-hit-owner", conversationId: "conv-browser", width: 0, height: 0,
+    })));
+    expect(runtimeMocks.capture).toHaveBeenCalledExactlyOnceWith({ id: "sidebar-hit-owner", conversationId: "conv-browser", expectedUrl: "https://example.com/" });
+    act(() => { delete target.dataset.resizing; });
+    await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ x: 716, width: 284, height: 600 })));
+    act(() => target.remove());
+    await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ x: 700, width: 300, height: 600 })));
+    expect(address.value).toBe("unsent sidebar address");
+    expect(runtimeMocks.navigate).not.toHaveBeenCalled();
+    expect(runtimeMocks.create).not.toHaveBeenCalled();
+  });
+
 });

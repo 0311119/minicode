@@ -41,6 +41,7 @@ export const ChatTurn = memo(function ChatTurn({
   allowFileRevert = !readOnly,
   conversationId,
   workspaceRoot,
+  onBeforeHistoryPrepend,
 }: {
   turn: ChatTurnState;
   wide?: boolean;
@@ -54,6 +55,7 @@ export const ChatTurn = memo(function ChatTurn({
   conversationId?: string;
   /** Workspace that owns file paths projected into this transcript. */
   workspaceRoot?: string;
+  onBeforeHistoryPrepend?: () => void;
 }) {
   const committedCells = turn.committedCells;
   const conversationReading = useMemo(() => conversationId ? conversationReadingState(conversationId) : createConversationReadingState(), [conversationId]);
@@ -63,8 +65,8 @@ export const ChatTurn = memo(function ChatTurn({
   const loadHistory = useCallback(() => {
     if (!conversationId || !turn.toolPage?.remaining || loadingTools.current) return;
     loadingTools.current = true;
-    void loadEarlierToolItems(conversationId, turn.id).finally(() => { loadingTools.current = false; });
-  }, [conversationId, turn.id, turn.toolPage]);
+    void loadEarlierToolItems(conversationId, turn.id, onBeforeHistoryPrepend).finally(() => { loadingTools.current = false; });
+  }, [conversationId, turn.id, turn.toolPage, onBeforeHistoryPrepend]);
   const processDetailMode = useAppStore((state) => state.viewMode);
   const agentTurn = useMemo(() => {
     const projected = projectChatTurnToAgentLoop(turn, committedCells, processDetailMode);

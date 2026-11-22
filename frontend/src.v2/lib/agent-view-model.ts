@@ -30,6 +30,7 @@ export interface AgentView {
   relativeTimeLabel: string;
   startedAt?: number;
   identityKey: string;
+  avatarSeed: string;
   teammateName?: string;
   teamName?: string;
   parent?: AgentLink;
@@ -46,6 +47,15 @@ export interface AgentView {
   resultContent?: string;
   resultError?: string;
 }
+
+/** Native ZpsE.oE: display the path's task name without changing its identity. */
+export const agentPathDisplayName = (path: string): string | null => {
+  const leaf = path.split("/").map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0 && segment !== "root").at(-1);
+  if (leaf == null) return null;
+  const name = leaf.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+  return name.length === 0 ? null : name[0].toUpperCase() + name.slice(1);
+};
 
 const titleFor = (agent: SubagentState): string => {
   return String(agent.displayName || agent.teammateName || agent.objective || agent.summary || "").trim() || "子任务";
@@ -280,6 +290,7 @@ export function projectAgentViews(
         relativeTimeLabel: agentRelativeTimeLabel(source, now),
         startedAt: source.startedAt,
         identityKey: source.agentPath || source.id,
+        avatarSeed: source.id,
         teammateName: source.teammateName,
         teamName: source.teamName,
         parent: parent ? agentLink(parent) : undefined,

@@ -100,14 +100,15 @@ describe("MenuOverlay mentions", () => {
     ] });
     render(<MenuOverlay open kind="slash" filter="/compact" onSelect={vi.fn()} />);
     const option = screen.getByRole("option", { name: /\/compact Compact context/ });
-    const ring = option.querySelector<HTMLElement>(".mc-usage-ring-meter")!;
-    expect(ring.style.background).toContain("180deg");
-    expect(ring.querySelector(".mc-usage-ring-inner")).toBeTruthy();
+    const ring = option.querySelector<SVGElement>(".mc-context-usage-glyph")!;
+    const progress = ring.querySelector(".mc-context-usage-progress")!;
+    expect(progress.getAttribute("stroke-dashoffset")).toBe("50");
     expect(option.querySelector(".mc-usage-ring-label, .mc-usage-details, .lucide-loader-circle")).toBeNull();
     act(() => useAppStore.setState({ contextUsage: { used: 75, limit: 100 } }));
-    expect(ring.style.background).toContain("270deg");
+    expect(progress.getAttribute("stroke-dashoffset")).toBe("25");
     act(() => useAppStore.setState({ contextUsage: null }));
-    expect(ring.style.background).toContain("0deg");
+    expect(progress.getAttribute("opacity")).toBe("0");
+    expect(progress.getAttribute("stroke-dashoffset")).toBe("100");
   });
 
   it("keeps a project /compact prompt distinct from the builtin context ring", () => {
@@ -117,7 +118,7 @@ describe("MenuOverlay mentions", () => {
     render(<MenuOverlay open kind="slash" filter="/compact" onSelect={vi.fn()} />);
     const option = screen.getByRole("option", { name: /\/compact Project prompt/ });
     expect(option.querySelector(".lucide-file-text")).toBeTruthy();
-    expect(option.querySelector(".mc-usage-ring-meter")).toBeNull();
+    expect(option.querySelector(".mc-context-usage-glyph")).toBeNull();
   });
 
   it("keeps the actual plugin label, stable icon descriptor and model identity through the mention picker", async () => {

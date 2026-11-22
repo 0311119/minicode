@@ -1,3 +1,4 @@
+import { ThreadSummarySourceIcon } from "../lib/thread-summary-source-icons";
 import { useI18n } from "../i18n";
 import {
   FileDiff,
@@ -18,7 +19,7 @@ import {
   Target,
 } from "../lib/icons";
 import { createSourceIconFactory } from "../lib/source-icon";
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useAppStore } from "../stores";
 import { openNewBrowserTab } from "../chat/openWebInBrowser";
@@ -108,6 +109,7 @@ const LazyDiffPanel = lazy(() =>
 const LazySubagentsTab = lazy(() =>
   import("./tabs/SubagentsTab").then((module) => ({ default: memo(module.SubagentsTab) })),
 );
+const LazySourcesTab = lazy(() => import("./tabs/SourcesTab").then(module => ({ default: memo(module.SourcesTab) })));
 const LazyArtifactsTab = lazy(() =>
   import("./tabs/ArtifactsTab").then((module) => ({ default: memo(module.ArtifactsTab) })),
 );
@@ -200,6 +202,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     observer.observe(stage);
     return () => observer.disconnect();
   }, []);
+  const resizeAnchorName = `--sidebar-right-resizer-${useId()}`;
+  const [isResizing, setIsResizing] = useState(false);
+  const [resizeFocusVisible, setResizeFocusVisible] = useState(false);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => () => resizeCleanupRef.current?.(), []);
   const tabListRef = useRef<HTMLDivElement | null>(null);
@@ -211,7 +216,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const activeTab = normalizedRequestedTab;
   const ownerVisible = usePanelVisible() && visible && (embedded || rightPanelOpen);
   const expanded = initialTab === undefined && rightPanelExpanded;
-  const canExpand = initialTab === undefined && (activeTab !== "goal" || goalsEnabled) && (["browser", "preview", "diff", "artifacts", "terminal", "sidechat", "files", "subagents", "goal"].includes(activeTab) || activeTab.startsWith("mcp-app:") || activeTab.startsWith("automation:") || activeTab.startsWith("file:"));
+  const canExpand = initialTab === undefined && (activeTab !== "goal" || goalsEnabled) && (["browser", "preview", "diff", "artifacts", "terminal", "sidechat", "files", "subagents", "goal"].includes(activeTab) || activeTab.startsWith("sources:") || activeTab.startsWith("mcp-app:") || activeTab.startsWith("automation:") || activeTab.startsWith("file:"));
   const setActiveTab = initialTab === undefined ? setRightStackTab : setLocalTab;
   useEffect(() => {
     setOpenedPanelPosition(null);
@@ -230,6 +235,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     ?? new Set([...gitChanges.workingTree.map(file => file.path), ...gitChanges.staged.map(file => file.path), ...gitChanges.untracked]).size;
 
   const tabs: { id: StackTab; label: string; badge?: string; icon: React.ReactNode }[] = [
+    ...[...new Set([...openTabIds, activeTab])].filter((id): id is `sources:${string}` => id.startsWith("sources:"))
+      .map(id => ({ id, label: tr("来源"), icon: <ThreadSummarySourceIcon icon="viewAll" size={16} /> })),
     ...workspaceFileTabs.filter(tab => tab.open && tab.pane === "right" && (tab.owner.scopeId === fileScope || rightStackTab === `file:${tab.id}`))
       .map(tab => ({ id: `file:${tab.id}` as const, label: tab.title, icon: fileIcon(tab.path, { size: 16 }) })),
     ...automationEditors.filter(editor => editor.open && editor.owner.id === conversationId).map(editor => ({
@@ -581,9 +588,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
 
 
   const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (embedded) return;
+    if (embedded || event.button !== 0 || resizeCleanupRef.current) return;
     event.preventDefault();
-    resizeCleanupRef.current?.();
     const handle = event.currentTarget;
     const pointerId = event.pointerId;
     const previousCursor = document.body.style.cursor;
@@ -612,7 +618,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       document.body.style.cursor = previousCursor;
       document.body.style.userSelect = previousUserSelect;
       if (!previouslyDragging) document.body.classList.remove("layout-dragging");
-      delete handle.dataset.resizing;
+      setIsResizing(false);
       resizeCleanupRef.current = null;
     };
     const finishResize = () => {
@@ -628,7 +634,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
     document.body.classList.add("layout-dragging");
-    handle.dataset.resizing = "true";
+    setIsResizing(true);
     handle.setPointerCapture(pointerId);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
@@ -792,9 +798,10 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
         transition: `width var(--transition-panel), opacity var(--transition-panel), transform var(--transition-panel), visibility 0s linear ${embedded || rightPanelOpen ? "0ms" : "var(--duration-panel)"}`,
       } as React.CSSProperties}
     >
-      {!embedded && !expanded && (
+      {!embedded && !expanded && (ownerVisible || isResizing) && (
         <div
           className="mc-sidebar-right-resize-handle"
+          data-resizing={isResizing || undefined}
           role="separator"
           aria-orientation="vertical"
           aria-label={tr("调整右侧栏宽度")}
@@ -807,8 +814,20 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
           onPointerDown={startResize}
           onDoubleClick={resetSidebarWidth}
           onKeyDown={handleResizeKeyDown}
-          style={resizeHandleStyle}
-        />
+          onFocus={(event) => setResizeFocusVisible(event.currentTarget.matches(":focus-visible"))}
+          onBlur={() => setResizeFocusVisible(false)}
+          style={{ ...resizeHandleStyle, anchorName: resizeAnchorName } as React.CSSProperties}
+        >
+          {createPortal(<div className="mc-sidebar-right-resize-boundary">
+            <div className="mc-sidebar-right-resize-overlay"
+              data-resizing={isResizing || undefined} data-focus-visible={resizeFocusVisible || undefined}
+              style={{ positionAnchor: resizeAnchorName } as React.CSSProperties}>
+              <div className="mc-sidebar-right-resize-target" aria-hidden="true" data-resizing={isResizing || undefined}>
+                <div className="mc-sidebar-right-resize-line" />
+              </div>
+            </div>
+          </div>, document.body)}
+        </div>
       )}
       <div className="mc-sidebar-right-content">
       <div className="mc-sidebar-right-inner" style={{ width: expanded || embedded ? "100%" : `${sidebarWidth}px` }}>
@@ -850,6 +869,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       >
         <div className="panel-content-wrapper" style={{ minHeight: 0, minWidth: 0, overflow: "hidden" }}>
           <PanelVisibilityContext.Provider value={ownerVisible && activeTab === panelTab}>
+          {panelTab.startsWith("sources:") && <Suspense fallback={<PanelSkeleton kind="inspector" />}>
+            <LazySourcesTab conversationId={panelTab.slice("sources:".length)} active={ownerVisible && activeTab === panelTab} />
+          </Suspense>}
           {panelTab.startsWith("mcp-app:") && <McpAppPanelSlot id={panelTab.slice("mcp-app:".length)} />}
           {panelTab.startsWith("file:") && <Suspense fallback={<PanelSkeleton kind="preview" />}><LazyFileViewerPanel tabId={panelTab.slice(5)} active={ownerVisible && activeTab === panelTab} /></Suspense>}
           {panelTab === "sidechat" && sideChatOpen && <Suspense fallback={<PanelSkeleton kind="preview" />}>
@@ -928,13 +950,13 @@ const resizeHandleStyle: React.CSSProperties = {
   position: "absolute",
   top: 0,
   bottom: 0,
-  // FHYD left/outside keeps a centered 16px root and its leading 8px hit area.
+  // The document overlay is anchored to this centered separator.
   left: 0,
   width: 16,
   transform: "translateX(-50%)",
   pointerEvents: "none",
   cursor: "col-resize",
-  zIndex: "var(--z-composer)",
+  zIndex: 40,
   background: "transparent",
   touchAction: "none",
 };

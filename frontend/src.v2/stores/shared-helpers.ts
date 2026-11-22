@@ -10,6 +10,8 @@ import type {
   WorkspaceSlice,
   ResolvedTheme,
 } from "./types";
+import { isMcpToolSource } from "../protocol/mcp-tool-source";
+import { isMcpToolResult } from "../protocol/mcp-tool-result";
 import { clamp } from "../lib/clamp";
 import { isMacDesktop } from "../desktop/platform";
 import { desktop } from "../desktop/runtime";
@@ -865,6 +867,12 @@ const pendingToolCallToRecord = (
   id: tc.id,
   name: tc.name,
   args: tc.args ?? {},
+  mcpSource: isMcpToolSource(tc.mcpSource ?? tc.mcp_source) ? tc.mcpSource ?? tc.mcp_source : undefined,
+  mcpResult: isMcpToolResult(tc.mcpResult ?? tc.mcp_result) ? tc.mcpResult ?? tc.mcp_result : undefined,
+  outputFiles: tc.outputFiles ?? tc.output_files?.map(file => ({
+    path: file.path, size: file.size, name: file.name, mimeType: file.mime_type, isImage: file.is_image,
+    ...(file.purpose === "output" ? { purpose: "output" as const } : {}),
+  })),
   mcpApp: tc.mcpApp ?? tc.mcp_app,
   mcpAppResourceUri: tc.mcpAppResourceUri ?? tc.mcp_app_resource_uri,
   mcpAppUi: tc.mcpAppUi ?? tc.mcp_app_ui,
@@ -919,6 +927,12 @@ export const mergeResumeToolCalls = (
             status: isTerminalToolCallStatus(existing.record.status)
               ? existing.record.status
               : record.status,
+            mcpSource: isTerminalToolCallStatus(existing.record.status)
+              ? existing.record.mcpSource ?? record.mcpSource : record.mcpSource ?? existing.record.mcpSource,
+            mcpResult: isTerminalToolCallStatus(existing.record.status)
+              ? existing.record.mcpResult ?? record.mcpResult : record.mcpResult ?? existing.record.mcpResult,
+            outputFiles: isTerminalToolCallStatus(existing.record.status)
+              ? existing.record.outputFiles ?? record.outputFiles : record.outputFiles ?? existing.record.outputFiles,
             args: pending.args ?? existing.record.args,
             name: pending.name || existing.record.name,
           },

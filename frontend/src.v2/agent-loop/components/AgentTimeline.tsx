@@ -1,4 +1,4 @@
-import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useContext, useEffect, useId, useMemo } from "react";
 import type React from "react";
 import { useShallow } from "zustand/react/shallow";
 import { PencilLine, TerminalSquare } from "../../lib/icons";
@@ -25,7 +25,7 @@ import { isProviderReasoningSummary } from "../../lib/provider-reasoning";
 import { latestReasoningSummary } from "../../lib/reasoning-summary";
 import { useTranscriptSearch } from "../../chat/TranscriptSearchContext";
 import { ProcessDetailReadingContext, useTranscriptReadingPreference } from "../../chat/transcriptReadingState";
-import { LiveWave } from "../../components/Particles";
+import { ProcessShimmer, ProcessShimmerContext } from "../../components/ProcessShimmer";
 import { useProcessDisclosure } from "./useProcessDisclosure";
 import { useActivitySummary } from "./useActivitySummary";
 import { useI18n, type Translate, type TranslationKey, type Locale } from "../../i18n";
@@ -224,7 +224,7 @@ const liveWorkTitle = (cell: AgentLoopProcessCell, t: Translate): string => {
   return t(cell.kind === "diff" ? "正在编辑文件" : "正在思考");
 };
 
-const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups, isRunning, thinkingStatus, onHistoryStartReached }: { group: TimelineGroup; renderCell: RenderAgentCell; expandWorkGroups: boolean; isRunning: boolean; thinkingStatus: string | null; onHistoryStartReached?: () => void }) {
+const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups, isRunning, thinkingStatus }: { group: TimelineGroup; renderCell: RenderAgentCell; expandWorkGroups: boolean; isRunning: boolean; thinkingStatus: string | null }) {
   const { t, locale } = useI18n();
   const searching = useTranscriptSearch();
   const protectDetailReading = useContext(ProcessDetailReadingContext);
@@ -233,29 +233,6 @@ const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups,
   const expanded = searching || expansionPreference;
   const disclosure = useProcessDisclosure(expanded);
   const detailId = useId();
-  const scrollList = useRef<HTMLDivElement>(null);
-  const scrollPosition = useRef({ firstId: group.cells[0].id, height: 0, top: 0 });
-  const [overflowBottom, setOverflowBottom] = useState(false);
-  const measureOverflow = useCallback(() => {
-    const list = scrollList.current!;
-    setOverflowBottom(list.scrollTop + list.clientHeight < list.scrollHeight);
-    scrollPosition.current.height = list.scrollHeight;
-    scrollPosition.current.top = list.scrollTop;
-  }, []);
-  useLayoutEffect(() => {
-    if (!expanded || !disclosure.mounted) return;
-    const list = scrollList.current!;
-    const previous = scrollPosition.current;
-    if (previous.firstId !== group.cells[0].id && group.cells.findIndex((cell) => cell.id === previous.firstId) > 0) {
-      list.scrollTop = previous.top + list.scrollHeight - previous.height;
-    }
-    scrollPosition.current.firstId = group.cells[0].id;
-    measureOverflow();
-    const observer = new ResizeObserver(measureOverflow);
-    observer.observe(list);
-    for (const row of list.children) observer.observe(row);
-    return () => observer.disconnect();
-  }, [expanded, disclosure.mounted, group.cells, measureOverflow]);
   useEffect(() => {
     if (!userToggled.current) setExpanded(defaultExpanded);
   }, [defaultExpanded]);
@@ -288,25 +265,27 @@ const WorkGroup = memo(function WorkGroup({ group, renderCell, expandWorkGroups,
         setExpanded((value) => !value);
       }}>
         {summary.key !== "thinking" && <span className="agent-loop-timeline-group-icon" aria-hidden="true">{workGlyph(summary.key === "summary" ? summaryIconCell : group.cells.find((cell) => cell.id === summary.key))}</span>}
-        <span className={liveGroup ? "agent-loop-timeline-group-live-title" : "agent-loop-timeline-group-label"} title={title}>{title}</span>
-        {liveGroup && <LiveWave />}
+        <span className={liveGroup ? "agent-loop-timeline-group-live-title" : "agent-loop-timeline-group-label"} title={title}
+          role={liveGroup ? "status" : undefined} data-shimmer-visibility-root={liveGroup ? "" : undefined}>
+          <ProcessShimmer key={summary.key} active={liveGroup} startWithSweep>{title}</ProcessShimmer>
+        </span>
         <span className="agent-loop-timeline-group-chevron" aria-hidden="true">
           <ProcessDisclosureChevron expanded={expanded} />
         </span>
       </button>
       {disclosure.mounted && (
         <div ref={disclosure.element} className="agent-loop-timeline-group-disclosure" aria-hidden={!expanded} style={{ pointerEvents: expanded ? "auto" : "none" }}>
-        <div ref={scrollList} id={detailId} className="agent-loop-timeline-group-items" data-overflow-bottom={overflowBottom}
-          onScroll={() => { measureOverflow(); if (scrollList.current!.scrollTop === 0) onHistoryStartReached?.(); }}
-          onWheel={(event) => { if (event.deltaY < 0 && scrollList.current!.scrollTop === 0) onHistoryStartReached?.(); }}>
-          {keyed.map(({ cell, key }) => renderCell({ key, cell, className: "chat-turn-process-cell agent-loop-process-cell" }))}
-        </div>
+          <div id={detailId} className="agent-loop-timeline-group-items agent-loop-process-steps">
+            <ProcessShimmerContext.Provider value={false}>
+              {keyed.map(({ cell, key }) => renderCell({ key, cell, className: "chat-turn-process-cell agent-loop-process-cell" }))}
+            </ProcessShimmerContext.Provider>
+          </div>
         </div>
       )}
     </section>
   );
 }, (previous, next) => previous.renderCell === next.renderCell && previous.expandWorkGroups === next.expandWorkGroups
-  && previous.isRunning === next.isRunning && previous.thinkingStatus === next.thinkingStatus && previous.onHistoryStartReached === next.onHistoryStartReached
+  && previous.isRunning === next.isRunning && previous.thinkingStatus === next.thinkingStatus
   && previous.group.key === next.group.key && previous.group.kind === next.group.kind && previous.group.segment === next.group.segment
   && previous.group.cells.length === next.group.cells.length && previous.group.cells.every((cell, index) => cell === next.group.cells[index]));
 
@@ -518,11 +497,10 @@ export const timelineOwnsLiveStatus = (cells: AgentLoopProcessCell[], isRunning:
 
 export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, showAllOpenWork = false, expandWorkGroups = false, isRunning = false, onHistoryStartReached }: { cells: AgentLoopProcessCell[]; renderCell: RenderAgentCell; showAllOpenWork?: boolean; expandWorkGroups?: boolean; isRunning?: boolean; onHistoryStartReached?: () => void }) {
   const groups = useMemo(() => groupTimelineCells(cells), [cells]);
-  const firstWorkGroup = groups.find((group) => group.kind === "work");
   const thinkingStatus = useMemo(() => isRunning ? latestReasoningSummary(cells) : null, [cells, isRunning]);
   return (
     <div className="chat-turn-process-stack agent-loop-timeline" onWheelCapture={(event) => {
-      if (event.deltaY < 0 && !(event.target as Element).closest(".agent-loop-timeline-group-items")) onHistoryStartReached?.();
+      if (event.deltaY < 0) onHistoryStartReached?.();
     }}>
       {groups.map((group) => {
         if (group.kind === "subagent_completion") {
@@ -549,7 +527,7 @@ export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, sh
           const grouped = group.cells.length > 1 || activeGroup || group.cells.some(unfinishedWork)
             || group.cells.some(cell => workLabel(cell) === "Edit" && new Set(workFilePaths(cell)).size > 1);
           if (grouped && group.cells.some((cell) => cell.kind === "guardian_review" || workLabel(cell) !== undefined)) {
-            return <WorkGroup key={group.key} group={group} renderCell={renderCell} isRunning={activeGroup} thinkingStatus={thinkingStatus} expandWorkGroups={expandWorkGroups || showAllOpenWork} onHistoryStartReached={group === firstWorkGroup ? onHistoryStartReached : undefined} />;
+            return <WorkGroup key={group.key} group={group} renderCell={renderCell} isRunning={activeGroup} thinkingStatus={thinkingStatus} expandWorkGroups={expandWorkGroups || showAllOpenWork} />;
           }
           return withStableRenderKeys(group.cells).map(({ cell, key }) => renderCell({ key, cell, className: "chat-turn-process-cell agent-loop-process-cell" }));
         }

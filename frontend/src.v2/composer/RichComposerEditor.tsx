@@ -27,6 +27,9 @@ export interface ComposerInputHandle {
   selectionEnd: number;
   setSelectionRange(start: number, end: number): void;
 }
+export interface RichComposerInputHandle extends ComposerInputHandle {
+  appendPromptText(text: string): void;
+}
 interface Props {
   value: string;
   document?: RichComposerDocument;
@@ -259,8 +262,28 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
     }
     renderedProps.current = current;
   };
-  useImperativeHandle(ref, () => ({
+  useImperativeHandle<ComposerInputHandle, RichComposerInputHandle>(ref, () => ({
     focus: () => viewRef.current!.focus(),
+    appendPromptText(text) {
+      const prompt = text.trimStart();
+      if (!prompt.length) return;
+      const view = viewRef.current!;
+      const content = (plainTextMode.current ? literalComposerDocument(prompt, latest.current.referenceMentions)
+        : parseComposerMarkdown(prompt, latest.current.referenceMentions)).content;
+      const atEnd = TextSelection.atEnd(view.state.doc);
+      const previous = atEnd.$from.nodeBefore;
+      const codeBlock = view.state.doc.lastChild?.type === schema.nodes.code_block;
+      const transaction = view.state.tr;
+      if (codeBlock || view.state.doc.lastChild?.isAtom) transaction.insert(transaction.doc.content.size, content);
+      else {
+        transaction.setSelection(atEnd);
+        if (previous && (!previous.isText || !/\s$/.test(previous.text ?? ""))) transaction.insertText(" ");
+        transaction.replaceSelection(Slice.maxOpen(content));
+      }
+      transaction.setSelection(TextSelection.atEnd(transaction.doc));
+      view.dispatch(transaction);
+      view.focus();
+    },
     get selectionStart() { return readSelection().start; },
     get selectionEnd() { return readSelection().end; },
     setSelectionRange(start, end) {

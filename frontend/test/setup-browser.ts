@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, vi } from "vitest";
 import "fake-indexeddb/auto";
 
 // JSDOM has no module Worker. Component tests exercise the real tokenizer;
@@ -8,10 +8,15 @@ vi.mock("../src.v2/lib/code-highlighting-worker-client", () => ({
     (await import("../src.v2/lib/code-highlighting")).highlightCode(...args),
 }));
 
+// JSDOM has no canvas 2D context; particle drawing is verified in a real renderer.
+vi.mock("../src.v2/components/ParticleCanvas", () => ({ default: () => null }));
+
 // JSDOM has no layout observer. Geometry/lifetime specs install their own
 // callbacks; other UI specs still need the browser API at shared primitives.
 // This shared setup also runs for Node-only store and projection specs.
 if (typeof Element !== "undefined") Element.prototype.scrollIntoView = vi.fn();
+// JSDOM has no view transitions; the update itself still runs synchronously.
+if (typeof document !== "undefined") document.startViewTransition = ((update: () => void) => { update(); }) as unknown as Document["startViewTransition"];
 beforeEach(async () => {
   vi.stubGlobal("matchMedia", vi.fn((query: string) => ({ matches: query.includes("prefers-reduced-motion"), media: query, addEventListener() {}, removeEventListener() {} })));
   // Only a real renderer store installs this handle. Partial store mocks and
@@ -34,6 +39,13 @@ beforeEach(async () => {
     unobserve() {}
     disconnect() {}
   });
+  // JSDOM does not observe viewport intersections. Visibility and animation
+  // scenarios install their own observer or use the real Electron renderer.
+  vi.stubGlobal("IntersectionObserver", class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
 });
 afterEach(async () => {
   if (typeof window !== "undefined" && (window as Window & { __zustandStore?: unknown }).__zustandStore) {
@@ -45,4 +57,10 @@ afterEach(async () => {
     ]);
     await Promise.all([flushComposerDrafts(), flushEditorDrafts()]);
   }
+});
+
+afterAll(async () => {
+  // Expanded diffs load Monaco lazily. Finish the module graph while this
+  // file's browser environment still exists, including imports after cleanup.
+  await vi.dynamicImportSettled();
 });

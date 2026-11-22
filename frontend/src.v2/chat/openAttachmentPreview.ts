@@ -18,7 +18,9 @@ import {
 import { useAppStore } from "../stores";
 import type { ArtifactContentState, WorkspaceFileOwner } from "../stores/types";
 import { openPreferredFile } from "../lib/open-preferred-target";
-import { isDesktop } from "../desktop/runtime";
+import { desktop, embeddedBrowserFileUrl, embeddedBrowserGetSettings, isDesktop, runtime } from "../desktop/runtime";
+import { browserOwnerId } from "../stores/browser-workbench";
+import { openLocalFileInBrowser } from "./openWebInBrowser";
 import {
   isNativePreviewMediaType,
   isTextMediaType,
@@ -64,6 +66,11 @@ export interface WorkspaceFilePreviewTarget {
   endLine?: number;
   endColumn?: number;
   isPreview?: boolean;
+}
+
+export interface WorkspaceFileLinkOptions {
+  browserEnabled?: boolean;
+  openInSidePanel?: boolean;
 }
 
 export interface LocalFilePreviewTarget {
@@ -327,23 +334,49 @@ export const openWorkspaceFilePreview = (target: WorkspaceFilePreviewTarget): bo
   return true;
 };
 
-/** Local assistant references choose the file panel; modifiers explicitly choose the preferred target. */
-export const openWorkspaceFileLink = (target: WorkspaceFilePreviewTarget,
-  gesture?: { button?: number; ctrlKey?: boolean; metaKey?: boolean }, openInPreferredApp?: () => void): boolean => {
-  const modified = gesture?.button === 1 || gesture?.ctrlKey || gesture?.metaKey;
-  if (!modified || !isDesktop()) return openWorkspaceFilePreview({ ...target, isPreview: target.isPreview ?? true });
+/** Open a file through the saved target while retaining its transcript and draft owner. */
+export const openWorkspaceFileTarget = (target: WorkspaceFilePreviewTarget, openInPreferredApp?: () => void): boolean => {
+  if (!isDesktop()) return openWorkspaceFilePreview({ ...target, isPreview: target.isPreview ?? true });
   const state = useAppStore.getState();
   const conversationId = state.conversationId, draftId = state.activeConversationDraftId;
   const owner = target.fileOwner ?? fileWorkspaceOwner(state,
     target.conversationId === undefined ? conversationId : target.conversationId || null, target.workspaceRoot);
   const absolute = workspaceFileAbsolutePath({ ...owner, browserRoot: target.pathRoot ?? target.workspaceRoot ?? owner.browserRoot }, target.path);
-  void openPreferredFile(absolute, owner.executionCwd, target.line, () => {
+  void openPreferredFile(absolute, owner.executionCwd || undefined, target.line, () => {
     const current = useAppStore.getState();
     if (current.conversationId !== conversationId || current.activeConversationDraftId !== draftId || current.pendingConversationSwitchId) return;
     if (openInPreferredApp) openInPreferredApp();
     else openWorkspaceFilePreview({ ...target, fileOwner: owner, path: absolute, isPreview: false });
   }, { column: target.column });
   return true;
+};
+
+/** S1CS → B09n: HTML opens in the browser; its modified click opens the file. */
+export const openWorkspaceFileLink = (target: WorkspaceFilePreviewTarget,
+  gesture?: { button?: number; ctrlKey?: boolean; metaKey?: boolean }, onOpenInApp?: () => void,
+  options: WorkspaceFileLinkOptions = {}): boolean => {
+  const modified = gesture?.button === 1 || (/Mac|iPhone|iPad|iPod/.test(navigator.platform) ? gesture?.metaKey : gesture?.ctrlKey);
+  const state = useAppStore.getState();
+  const conversationId = state.conversationId, draftId = state.activeConversationDraftId;
+  const owner = target.fileOwner ?? fileWorkspaceOwner(state,
+    target.conversationId === undefined ? conversationId : target.conversationId || null, target.workspaceRoot || undefined);
+  const absolute = workspaceFileAbsolutePath({ ...owner, browserRoot: target.pathRoot ?? target.workspaceRoot ?? owner.browserRoot }, target.path);
+  const html = /\.html?$/i.test(absolute);
+  const preview = { ...target, fileOwner: owner, path: absolute, isPreview: modified ? false : target.isPreview ?? true };
+  if (options.browserEnabled !== false && html && !modified && target.line === undefined && target.column === undefined
+    && target.endLine === undefined && target.endColumn === undefined
+    && desktop()?.embeddedBrowser && !runtime()?.remoteHost) {
+    const browserConversationId = owner.conversationId ?? browserOwnerId(state);
+    void Promise.all([embeddedBrowserGetSettings(""), embeddedBrowserFileUrl(absolute)]).then(([settings, url]) => {
+      if (settings?.browserEnabled) { openLocalFileInBrowser(url, browserConversationId); return; }
+      const current = useAppStore.getState();
+      if (current.conversationId !== conversationId || current.activeConversationDraftId !== draftId || current.pendingConversationSwitchId) return;
+      openWorkspaceFilePreview(preview);
+    }).catch((error: unknown) => { pushToast(error instanceof Error ? error.message : String(error), "error"); });
+    return true;
+  }
+  if ((options.openInSidePanel ?? (html || !modified)) || !isDesktop()) return openWorkspaceFilePreview(preview);
+  return openWorkspaceFileTarget(preview, onOpenInApp);
 };
 
 /** Open the exact catalog file without changing the chat, workspace or editor. */

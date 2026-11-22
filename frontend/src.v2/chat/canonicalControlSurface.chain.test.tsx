@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -13,7 +14,7 @@ vi.mock("../protocol/ws-outbox", async original => ({ ...(await original<Record<
 }));
 vi.mock("../desktop/runtime", async original => ({ ...(await original<Record<string, unknown>>()),
   isDesktop: () => true, getDesktopPreferences: mocks.preferences, openExternal: mocks.external,
-  desktop: () => ({ notify: mocks.notify }),
+  desktop: () => ({ preferences: sidebarWidthHost, notify: mocks.notify }),
 }));
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: mocks.toast }));
 
@@ -78,7 +79,7 @@ describe("Source native command prefix approval", () => {
     const prefix = screen.getByRole("menuitem", { name: "允许类似命令" });
     expect(prefix.getAttribute("title")).toBeNull();
     fireEvent.pointerEnter(prefix.querySelector(".mc-tip")!);
-    expect(screen.getByText("允许在此对话中使用以 git status 开头的命令")).toBeTruthy();
+    expect(await screen.findByText("允许在此对话中使用以 git status 开头的命令")).toBeTruthy();
     fireEvent.click(prefix);
     await waitFor(() => expect(mocks.response).toHaveBeenCalledWith({ type: "control_response", request_id: "native-exec",
       conversation_id: "owner", turn_id: "native-turn", message_id: "native-message",
@@ -115,7 +116,7 @@ describe("Source native command prefix approval", () => {
     fireEvent.click(screen.getByRole("button", { name: /选择允许范围/ }));
     const action = screen.getByRole("menuitem", { name: "允许类似命令" });
     fireEvent.pointerEnter(action.querySelector(".mc-tip")!);
-    expect(screen.getByText(`允许在此对话中使用以 "C:/work folder/tool" '$state' "O'Reilly" 开头的命令`)).toBeTruthy();
+    expect(await screen.findByText(`允许在此对话中使用以 "C:/work folder/tool" '$state' "O'Reilly" 开头的命令`)).toBeTruthy();
     fireEvent.click(action);
     await waitFor(() => expect(mocks.response).toHaveBeenCalledWith(expect.objectContaining({
       response: { subtype: "success", response: { action: "approve", decision: {

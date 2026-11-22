@@ -20,11 +20,14 @@ type DiffLine = {
   newLine?: number;
   kind: UnifiedDiffLine["kind"];
   index: number;
+  hunkIndex?: number;
+  collapsedBefore?: number;
   omittedContext?: number;
 };
 
 type DiffFile = { path: string; lines: DiffLine[] };
 type DiffPart = { kind: "line"; line: DiffLine } | { kind: "context"; lines: DiffLine[] };
+type HunkSeparators = "line-info" | "simple";
 const NO_COLORIZED_LINES: DiffLine[] = [];
 const parsedDiffs = new WeakMap<Map<string, unknown>, Map<string, { patch: string; filePath?: string; files: DiffFile[] }>>();
 
@@ -37,6 +40,8 @@ function parseFiles(patch: string, filePath: string | undefined): DiffFile[] {
   return files.map((source, fileIndex) => {
     let oldLine: number | undefined;
     let newLine: number | undefined;
+    let hunkIndex = 0;
+    let previousAdditionEnd = 0;
     const lines = source.map(({ text, kind }, index): DiffLine => {
       const line: DiffLine = {
         text: kind === "add" || kind === "del" || (kind === "context" && text.startsWith(" ")) ? text.slice(1) : text,
@@ -44,9 +49,13 @@ function parseFiles(patch: string, filePath: string | undefined): DiffFile[] {
         index,
       };
       if (kind === "hunk") {
-        const hunk = text.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/)!;
+        line.hunkIndex = hunkIndex++;
+        const hunk = text.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@/)!;
         const nextOld = Number(hunk[1]);
         const nextNew = Number(hunk[2]);
+        const additionCount = Number(hunk[3] ?? 1);
+        line.collapsedBefore = Math.max(nextNew - (additionCount === 0 ? 0 : 1) - previousAdditionEnd, 0);
+        previousAdditionEnd = nextNew + (additionCount === 0 ? 0 : additionCount - 1);
         const oldGap = nextOld - (oldLine ?? 1);
         const newGap = nextNew - (newLine ?? 1);
         // A hunk can prove a coordinate gap, but it does not supply its bytes.
@@ -141,7 +150,7 @@ function ContextSection({ lines, colorized, readingKey }: { lines: DiffLine[]; c
   </div>;
 }
 
-function FileDiff({ file, contextLines, readingKey }: { file: DiffFile; contextLines?: number; readingKey: string }) {
+function FileDiff({ file, contextLines, hunkSeparators, readingKey }: { file: DiffFile; contextLines?: number; hunkSeparators: HunkSeparators; readingKey: string }) {
   const { t: tr } = useI18n();
   const [wordDiffsEnabled] = useWordDiffsPreference();
   const changedLineCount = useMemo(() => file.lines.filter(line => line.kind === "add" || line.kind === "del").length, [file.lines]);
@@ -151,8 +160,8 @@ function FileDiff({ file, contextLines, readingKey }: { file: DiffFile; contextL
     const { spansByLine } = buildDiffWordDecorations(file.lines, { wordDiffsEnabled, changedLineCount, forcePlainText: colorized === null && language !== "plaintext" });
     return file.lines.map((line, index) => decorateDiffLineHtml(line.text, colorized?.[index], spansByLine[index]));
   }, [file.lines, changedLineCount, colorized, language, wordDiffsEnabled]);
-  const parts = useMemo(() => foldContext(file.lines, contextLines), [file.lines, contextLines]);
-  return <div className="inline-diff-file" data-file-path={file.path}>
+  const parts = useMemo(() => foldContext(file.lines, hunkSeparators === "simple" ? undefined : contextLines), [file.lines, contextLines, hunkSeparators]);
+  return <div className="inline-diff-file" data-file-path={file.path} data-hunk-separators={hunkSeparators}>
     {parts.map(part => {
       if (part.kind === "context") {
         const first = part.lines[0];
@@ -160,14 +169,18 @@ function FileDiff({ file, contextLines, readingKey }: { file: DiffFile; contextL
           readingKey={`${readingKey}:context:${first.oldLine ?? first.index}:${first.newLine ?? first.index}:${part.lines.length}`} />;
       }
       const line = part.line;
-      if (line.kind === "hunk") return line.omittedContext ? <div key={line.index} className="inline-diff-context-gap">{line.omittedContext.toLocaleString()} {tr("行未修改")}</div> : null;
+      if (line.kind === "hunk") {
+        if (hunkSeparators === "simple") return line.hunkIndex! > 0 && line.collapsedBefore! > 0
+          ? <div key={line.index} className="inline-diff-hunk-separator" aria-hidden="true" /> : null;
+        return line.omittedContext ? <div key={line.index} className="inline-diff-context-gap">{line.omittedContext.toLocaleString()} {tr("行未修改")}</div> : null;
+      }
       if (line.kind === "meta") return null;
       return <DiffRow key={line.index} line={line} html={decorated[line.index]} />;
     })}
   </div>;
 }
 
-function CollapsibleFileDiff({ file, contextLines, readingKey }: { file: DiffFile; contextLines?: number; readingKey: string }) {
+function CollapsibleFileDiff({ file, contextLines, hunkSeparators, readingKey }: { file: DiffFile; contextLines?: number; hunkSeparators: HunkSeparators; readingKey: string }) {
   const { t: tr } = useI18n();
   const bodyId = useId();
   const [preference, setExpanded, userToggled] = useTranscriptReadingPreference(`${readingKey}:expanded`, true);
@@ -178,11 +191,11 @@ function CollapsibleFileDiff({ file, contextLines, readingKey }: { file: DiffFil
       <ChevronRight size={14} className="mc-process-disclosure" data-expanded={expanded} aria-hidden="true" />
       <span>{tr("文件：")}{file.path}</span>
     </button>
-    {expanded && <div id={bodyId}><FileDiff file={file} contextLines={contextLines} readingKey={readingKey} /></div>}
+    {expanded && <div id={bodyId}><FileDiff file={file} contextLines={contextLines} hunkSeparators={hunkSeparators} readingKey={readingKey} /></div>}
   </div>;
 }
 
-export function InlineDiff({ patch, contextLines, filePath, readingKey = "inline-diff" }: { patch: string; contextLines?: number; filePath?: string; readingKey?: string }) {
+export function InlineDiff({ patch, contextLines, hunkSeparators = "line-info", filePath, readingKey = "inline-diff" }: { patch: string; contextLines?: number; hunkSeparators?: HunkSeparators; filePath?: string; readingKey?: string }) {
   const { t: tr } = useI18n();
   const transcriptReading = useContext(TranscriptReadingContext);
   const localReading = useMemo(() => new Map<string, unknown>(), [readingKey]);
@@ -195,8 +208,8 @@ export function InlineDiff({ patch, contextLines, filePath, readingKey = "inline
     {files.map((file, index) => {
       const fileReadingKey = `${readingKey}:file:${index}:${file.path}`;
       return files.length > 1 && file.path
-        ? <CollapsibleFileDiff key={fileReadingKey} file={file} contextLines={contextLines} readingKey={fileReadingKey} />
-        : <FileDiff key={fileReadingKey} file={file} contextLines={contextLines} readingKey={fileReadingKey} />;
+        ? <CollapsibleFileDiff key={fileReadingKey} file={file} contextLines={contextLines} hunkSeparators={hunkSeparators} readingKey={fileReadingKey} />
+        : <FileDiff key={fileReadingKey} file={file} contextLines={contextLines} hunkSeparators={hunkSeparators} readingKey={fileReadingKey} />;
     })}
     </DiffRenderScope>
   </div></TranscriptReadingContext.Provider>;

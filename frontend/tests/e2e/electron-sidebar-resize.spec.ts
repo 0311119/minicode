@@ -2,20 +2,117 @@ import { _electron, expect, test, type ElectronApplication, type Page } from "@p
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { createServer as createPortServer } from "node:net";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { electronFrontendEnv, pythonExecutable } from "./electron-fixtures";
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const desktop = path.join(root, "desktop");
 const electron = createRequire(path.join(desktop, "package.json"))("electron") as string;
 
-async function finishLayout(page: Page) {
-  await page.evaluate(async () => {
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    await Promise.allSettled(document.getAnimations().filter(animation =>
-      animation.effect?.getComputedTiming().iterations !== Infinity).map(animation => animation.finished));
+type NativeSidebarBounds = {
+  x: number; y: number; width: number; height: number; zoom: number;
+  content: { width: number; height: number };
+};
+
+async function sidebarLayoutSample(page: Page) {
+  return page.evaluate(async () => {
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    const rect = (element: Element) => {
+      const box = element.getBoundingClientRect();
+      return { x: box.x, y: box.y, width: box.width, height: box.height };
+    };
+    const sidebar = document.querySelector<HTMLElement>(".mc-sidebar-right")!;
+    const handle = sidebar.querySelector<HTMLElement>(".mc-sidebar-right-resize-handle")!;
+    const root = rect(handle);
+    const overlay = Array.from(document.querySelectorAll<HTMLElement>(".mc-sidebar-right-resize-overlay"))
+      .find(owner => owner.style.positionAnchor === handle.style.anchorName)!;
+    const hitOwner = overlay.querySelector<HTMLElement>(".mc-sidebar-right-resize-target")!;
+    const hitAnchor = rect(hitOwner);
+    const target = getComputedStyle(hitOwner, "::after");
+    const targetBox = { x: hitAnchor.x + hitAnchor.width * parseFloat(target.translate) / 100,
+      y: hitAnchor.y, width: hitAnchor.width, height: hitAnchor.height };
+    const indicatorElement = overlay.querySelector<HTMLElement>(".mc-sidebar-right-resize-line")!;
+    const indicator = getComputedStyle(indicatorElement);
+    const indicatorBox = rect(indicatorElement);
+    const lineBox = { ...indicatorBox, centerX: indicatorBox.x + indicatorBox.width / 2 };
+    const contentElement = sidebar.querySelector<HTMLElement>(".mc-sidebar-right-content")!;
+    const contentStyle = getComputedStyle(contentElement);
+    const paneElement = contentElement.querySelector<HTMLElement>(".mc-sidebar-right-inner")!;
+    const paneStyle = getComputedStyle(paneElement);
+    const surfaceElement = sidebar.querySelector<HTMLElement>(".mc-browser-surface")!;
+    const surface = rect(surfaceElement);
+    const nativeStage = rect(surfaceElement.querySelector<HTMLElement>(".mc-browser-native-stage")!);
+    const composerElement = document.querySelector<HTMLElement>('.workbench-primary[data-floating="true"] .chat-pane-composer-region');
+    const composer = composerElement ? rect(composerElement) : null;
+    const bottom = composer && composer.width > 0 && composer.x < surface.x + surface.width
+      && composer.x + composer.width > surface.x ? Math.min(surface.y + surface.height, composer.y - 8)
+      : surface.y + surface.height;
+    const nativeFrame = { ...nativeStage, height: Math.max(0, bottom - nativeStage.y) };
+    const owners = Array.from(document.querySelectorAll(".mc-sidebar-left, .mc-sidebar-right"));
+    const animations = owners.flatMap(owner => owner.getAnimations().filter(animation =>
+      animation.effect!.getComputedTiming().iterations !== Infinity
+      && (animation.pending || !["finished", "idle"].includes(animation.playState))).map(animation => ({
+        owner: owner.className, property: (animation as CSSTransition).transitionProperty,
+        playState: animation.playState, pending: animation.pending, currentTime: animation.currentTime,
+      })));
+    const state = (window as any).__zustandStore.getState();
+    return {
+      time: performance.now(), devicePixelRatio: window.devicePixelRatio, root, target: targetBox,
+      hitAnchor, overlay: rect(overlay), anchorName: handle.style.anchorName, positionAnchor: overlay.style.positionAnchor,
+      targetCss: { left: target.left, top: target.top, right: target.right, bottom: target.bottom, width: target.width, height: target.height,
+        translate: target.translate, pointerEvents: target.pointerEvents,
+        ownerPointerEvents: getComputedStyle(hitOwner).pointerEvents,
+        separatorPointerEvents: getComputedStyle(handle).pointerEvents,
+        overlayPointerEvents: getComputedStyle(overlay).pointerEvents,
+        direction: getComputedStyle(hitOwner).direction },
+      line: lineBox,
+      indicatorCss: { width: indicator.width, height: indicator.height,
+        transform: indicator.transform, transformOrigin: indicator.transformOrigin, opacity: indicator.opacity,
+        backgroundImage: indicator.backgroundImage, pointerEvents: indicator.pointerEvents },
+      contentBorder: { leftWidth: contentStyle.borderLeftWidth, leftStyle: contentStyle.borderLeftStyle,
+        leftColor: contentStyle.borderLeftColor },
+      paneBorder: { leftWidth: paneStyle.borderLeftWidth, leftStyle: paneStyle.borderLeftStyle,
+        leftColor: paneStyle.borderLeftColor },
+      hovered: overlay.matches(":hover"), focusVisible: handle.matches(":focus-visible"),
+      left: owners.filter(owner => owner.matches(".mc-sidebar-left")).map(rect),
+      stage: rect(document.querySelector(".workbench-stage")!), sidebar: rect(sidebar),
+      content: rect(contentElement), pane: rect(paneElement), surface, nativeStage, nativeFrame, composer,
+      desired: { width: sidebar.style.width, leftWidth: state.leftSidebarWidth,
+        rightWidth: state.rightSidebarWidth, rightRatio: state.rightSidebarWidthRatio },
+      dragging: document.body.classList.contains("layout-dragging"),
+      resizing: handle.dataset.resizing === "true", hitResizing: hitOwner.dataset.resizing === "true", animations,
+    };
   });
+}
+
+async function finishLayout(page: Page, readNative: () => Promise<NativeSidebarBounds | null>, samples: unknown[], reason: string) {
+  let previous: string | null = null;
+  for (;;) {
+    const renderer = await sidebarLayoutSample(page);
+    const native = (await readNative())!;
+    // Match BrowserPanel's actual native-stage frame and composer strip, then normalizeViewBounds.
+    const x = Math.max(0, Math.floor(renderer.nativeFrame.x * native.zoom));
+    const y = Math.max(0, Math.floor(renderer.nativeFrame.y * native.zoom));
+    const expectedNative = { x, y,
+      width: Math.max(0, Math.min(Math.floor(renderer.nativeFrame.width * native.zoom), native.content.width - x)),
+      height: Math.max(0, Math.min(Math.floor(renderer.nativeFrame.height * native.zoom), native.content.height - y)),
+    };
+    const synchronized = native.x === expectedNative.x && native.y === expectedNative.y
+      && native.width === expectedNative.width && native.height === expectedNative.height;
+    const idle = !renderer.dragging && !renderer.resizing && !renderer.hitResizing && renderer.animations.length === 0;
+    const signature = JSON.stringify({ left: renderer.left, stage: renderer.stage, sidebar: renderer.sidebar,
+      content: renderer.content, pane: renderer.pane, surface: renderer.surface, nativeStage: renderer.nativeStage,
+      nativeFrame: renderer.nativeFrame, composer: renderer.composer, root: renderer.root, target: renderer.target,
+      hitAnchor: renderer.hitAnchor, overlay: renderer.overlay, anchorName: renderer.anchorName,
+      positionAnchor: renderer.positionAnchor, desired: renderer.desired, native });
+    const stable = idle && synchronized && signature === previous;
+    samples.push({ reason, renderer, native, expectedNative, idle, synchronized, stable });
+    if (stable) return;
+    previous = idle && synchronized ? signature : null;
+  }
 }
 
 test("native browser leaves the entire sidebar separator draggable and restores the panel", async ({}, testInfo) => {
@@ -38,27 +135,42 @@ test("native browser leaves the entire sidebar separator draggable and restores 
   await new Promise<void>(resolve => portServer.close(() => resolve()));
   const { ELECTRON_RUN_AS_NODE: _nodeMode, ...environment } = process.env;
   let app: ElectronApplication | undefined;
+  let observedPage: Page | undefined;
+  const layoutSamples: unknown[] = [];
+  let passed = false;
   try {
     app = await _electron.launch({ executablePath: electron, args: [path.join(desktop, "main.js")], cwd: desktop,
-      env: { ...environment, MINICODE_PYTHON: process.env.MINICODE_PYTHON || path.join(desktop, "python-runtime/python.exe"),
-        MINICODE_USER_DATA_DIR: profile, MINICODE_BACKEND_PORT: String(port), MINICODE_FRONTEND_URL: "",
+      env: { ...environment, MINICODE_PYTHON: pythonExecutable(),
+        MINICODE_USER_DATA_DIR: profile, MINICODE_BACKEND_PORT: String(port), ...electronFrontendEnv(),
         MINICODE_CONFIG_DIR: path.join(profile, "config"), MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "absent.toml"),
         MINICODE_REQUIREMENTS_FILE: path.join(profile, "absent-requirements.toml"), MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"),
         LLM_PROVIDER: "custom", CUSTOM_API_KEY: "", CUSTOM_BASE_URL: "", CUSTOM_MODEL: "", OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "",
       } });
+    app.context().on("dialog", dialog => { expect(dialog.type()).toBe("beforeunload"); });
     const page = await app.firstWindow();
+    observedPage = page;
     const errors: string[] = [];
     page.on("pageerror", error => errors.push(error.message));
     await app.evaluate(({ BrowserWindow }) => {
       const window = BrowserWindow.getAllWindows()[0];
       window.webContents.setBackgroundThrottling(false);
       window.setContentSize(1920, 1080);
-      window.hide();
+      window.show();
+      window.focus();
+      window.webContents.focus();
     });
     await page.waitForFunction(() => (window as any).__zustandStore?.getState().isConnected);
-    const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+    await page.evaluate(() => (window as any).__zustandStore.getState().setThemeMode("dark"));
+    if (process.env.MINICODE_FRONTEND_DIST_FILE) {
+      expect(await realpath(fileURLToPath(page.url()))).toBe(await realpath(process.env.MINICODE_FRONTEND_DIST_FILE));
+    }
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await composer.fill("Unsent draft must survive every sidebar resize");
-    await page.getByRole("button", { name: "新建标签页", exact: true }).click();
+    if (process.platform === "darwin") {
+      const header = page.locator(".mc-header");
+      await header.getByRole("button", { name: "打开右侧栏", exact: true }).click();
+    }
+    if (process.platform !== "darwin") await page.getByRole("button", { name: "新建标签页", exact: true }).click();
     const address = page.getByRole("textbox", { name: "搜索或输入网址", exact: true });
     await address.fill(url);
     await address.press("Enter");
@@ -66,34 +178,138 @@ test("native browser leaves the entire sidebar separator draggable and restores 
       const window = BrowserWindow.getAllWindows()[0];
       const child = window.contentView.children.find(view => "webContents" in view
         && (view as Electron.WebContentsView).webContents.getTitle() === "Sidebar resize fixture");
-      return child ? { ...child.getBounds(), zoom: window.webContents.getZoomFactor() } : null;
+      const content = window.getContentBounds();
+      return child ? { ...child.getBounds(), zoom: window.webContents.getZoomFactor(),
+        content: { width: content.width, height: content.height } } : null;
     });
     await expect.poll(nativeBounds).not.toBeNull();
     const handle = page.getByRole("separator", { name: "调整右侧栏宽度", exact: true });
-    for (const zoom of [1]) {
+    await page.evaluate(() => {
+      (window as any).__sidebarResizeEvents = [];
+      for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel", "gotpointercapture", "lostpointercapture"]) {
+        window.addEventListener(type, event => {
+          const pointer = event as PointerEvent;
+          const handle = document.querySelector('[role="separator"][aria-label="调整右侧栏宽度"]');
+          (window as any).__sidebarResizeEvents.push({ type, x: pointer.clientX, y: pointer.clientY,
+            buttons: pointer.buttons, target: (event.target as Element).className,
+            width: handle?.getAttribute("aria-valuenow"), left: handle?.getBoundingClientRect().left,
+            dragging: document.body.classList.contains("layout-dragging"), time: performance.now() });
+        }, true);
+      }
+    });
+    const measurements: unknown[] = [];
+    const measureBoundary = async () => {
+      const geometry = await sidebarLayoutSample(page);
+      return { panelLeft: geometry.sidebar.x, panelWidth: geometry.sidebar.width,
+        handleX: geometry.root.x, handleY: geometry.root.y, handleWidth: geometry.root.width, handleHeight: geometry.root.height,
+        lineCenter: geometry.line.centerX, lineErrorCss: Math.abs(geometry.line.centerX - geometry.sidebar.x),
+        lineOpacity: geometry.indicatorCss.opacity, hitX: geometry.target.x + geometry.target.width / 2 };
+    };
+    for (const zoom of [1, 1.1]) {
       await app.evaluate(({ BrowserWindow }, value) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(value), zoom);
-      await finishLayout(page);
+      if (zoom === 1.1) await page.locator(".mc-header").getByRole("button", { name: "收起左侧栏", exact: true }).click();
+      await handle.press("End");
+      await finishLayout(page, nativeBounds, layoutSamples, `zoom-${zoom}-End`);
+      expect(Number(await handle.getAttribute("aria-valuemax")) - Number(await handle.getAttribute("aria-valuemin")))
+        .toBeGreaterThan(64);
       for (const [fraction, delta] of [[0.1, 64], [0.5, -64], [0.9, 64]]) {
-        const box = (await handle.boundingBox())!;
+        const geometry = await sidebarLayoutSample(page);
+        const box = geometry.target;
         const native = (await nativeBounds())!;
-        console.log(JSON.stringify({ zoom, fraction, box, native }));
-        // CSS z-index cannot raise a renderer element above WebContentsView.
+        const initial = await measureBoundary();
+        expect(initial.lineErrorCss).toBeLessThan(0.05);
+        // Native WebContentsView is above renderer CSS layers; preserve the whole real hit-region occlusion regression.
         expect((box.x + box.width) * native.zoom).toBeLessThanOrEqual(native.x + 1);
-        const point = { x: box.x + box.width / 2, y: box.y + box.height * fraction };
-        expect(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.getAttribute("role"), point)).toBe("separator");
+        const point = { x: initial.hitX, y: box.y + box.height * fraction };
+        const hit = await page.evaluate(({ x, y }) => {
+          const separator = document.querySelector('.mc-sidebar-right-resize-handle')!;
+          const box = separator.getBoundingClientRect();
+          const overlay = Array.from(document.querySelectorAll<HTMLElement>(".mc-sidebar-right-resize-overlay"))
+            .find(owner => owner.style.positionAnchor === (separator as HTMLElement).style.anchorName)!;
+          const hitOwner = overlay.querySelector<HTMLElement>(".mc-sidebar-right-resize-target")!;
+          const hitElement = document.elementFromPoint(x, y)!;
+          const describe = (element: Element) => ({ tag: element.tagName, class: element.className,
+            role: element.getAttribute('role'), cursor: getComputedStyle(element).cursor,
+            pointerEvents: getComputedStyle(element).pointerEvents,
+            zIndex: getComputedStyle(element).zIndex, transform: getComputedStyle(element).transform,
+            isolation: getComputedStyle(element).isolation,
+            rect: element.getBoundingClientRect().toJSON() });
+          const ancestry = (element: Element | null) => {
+            const parents = [];
+            for (let parent = element; parent && parents.length < 12; parent = parent.parentElement) parents.push(describe(parent));
+            return parents;
+          };
+          return { viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio,
+              visualWidth: visualViewport?.width, visualHeight: visualViewport?.height },
+            rect: { x: box.x, y: box.y, width: box.width, height: box.height },
+            anchorName: (separator as HTMLElement).style.anchorName, positionAnchor: overlay.style.positionAnchor,
+            isTarget: hitElement === hitOwner, ariaHidden: hitElement.getAttribute("aria-hidden"),
+            documentBoundary: overlay.parentElement!.matches(".mc-sidebar-right-resize-boundary")
+              && overlay.parentElement!.parentElement === document.body,
+            elements: document.elementsFromPoint(x, y).slice(0, 5).map(describe),
+            hitAncestors: ancestry(hitElement), separatorAncestors: ancestry(separator),
+            innerAncestors: ancestry(hitOwner), overlayAncestors: ancestry(overlay) };
+        }, point);
+        measurements.push({ phase: "before-drag", zoom, fraction, box, native, targetCss: geometry.targetCss, initial, point, hit });
+        await writeFile(testInfo.outputPath("native-sidebar-boundary-measurements.json"), JSON.stringify({ measurements }, null, 2));
+        await page.screenshot({ path: testInfo.outputPath(`native-sidebar-before-drag-${zoom}-height-${fraction}.png`) });
+        expect(point.x * native.zoom).toBeLessThan(native.x);
+        expect(hit.isTarget).toBe(true);
+        expect(hit.ariaHidden).toBe("true");
+        expect(hit.positionAnchor).toBe(hit.anchorName);
+        expect(hit.documentBoundary).toBe(true);
+        expect(geometry.positionAnchor).toBe(geometry.anchorName);
+        expect(geometry.targetCss.separatorPointerEvents).toBe("none");
+        expect(geometry.targetCss.overlayPointerEvents).toBe("none");
+        expect(geometry.targetCss.ownerPointerEvents).toBe("none");
+        expect(geometry.targetCss.pointerEvents).toBe("auto");
+        expect(parseFloat(geometry.targetCss.translate)).toBe(geometry.targetCss.direction === "rtl" ? -50 : 50);
+        expect(parseFloat(geometry.targetCss.left)).toBe(0);
+        expect(parseFloat(geometry.targetCss.top)).toBe(0);
+        expect(parseFloat(geometry.targetCss.right)).toBe(0);
+        expect(parseFloat(geometry.targetCss.bottom)).toBe(0);
         const width = Number(await handle.getAttribute("aria-valuenow"));
+        const minimum = Number(await handle.getAttribute("aria-valuemin"));
+        const maximum = Number(await handle.getAttribute("aria-valuemax"));
+        const expectedWidth = Math.min(maximum, Math.max(minimum, width - delta));
         await page.mouse.move(point.x, point.y);
+        const hovered = await sidebarLayoutSample(page);
+        layoutSamples.push({ reason: `zoom-${zoom}-height-${fraction}-hover`, point,
+          renderer: hovered, native: await nativeBounds() });
+        expect(hovered.hovered).toBe(true);
+        expect(hovered.indicatorCss.opacity).toBe("1");
+        // Blink lengths use 1/64 layout units; borders snap to zoomed pixels.
+        expect(hovered.line.width).toBeCloseTo(Math.floor(64 * native.zoom) / (64 * native.zoom), 6);
+        expect(parseFloat(hovered.paneBorder.leftWidth)).toBeCloseTo(Math.max(1, Math.floor(native.zoom)) / native.zoom, 6);
+        expect(hovered.contentBorder.leftWidth).toBe("0px");
+        expect(hovered.line.centerX).toBeCloseTo(hovered.content.x, 2);
+        expect(hovered.line.centerX).toBeCloseTo(hovered.pane.x, 2);
+        expect(Math.abs(hovered.line.centerX - hovered.sidebar.x)).toBeLessThan(0.05);
+        expect(hovered.line.centerX).toBeCloseTo(hovered.targetCss.direction === "rtl"
+          ? hovered.target.x + hovered.target.width : hovered.target.x, 2);
+        await page.screenshot({ path: testInfo.outputPath(`native-sidebar-line-hover-${zoom}-height-${fraction}.png`) });
         await page.mouse.down();
-        await page.mouse.move(point.x + delta, point.y, { steps: 5 });
+        for (let step = 1; step <= 5; step++) {
+          await page.mouse.move(point.x + delta * step / 5, point.y);
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          const measurement = await measureBoundary();
+          expect(measurement.lineErrorCss).toBeLessThan(0.05);
+          measurements.push({ zoom, fraction, step, pointerX: point.x + delta * step / 5, ...measurement });
+          await writeFile(testInfo.outputPath("native-sidebar-boundary-measurements.json"), JSON.stringify({ measurements }, null, 2));
+        }
         await page.mouse.up();
         // Electron rounds the CSS/native split to device pixels while the
         // pointer move is reported in CSS pixels. Codex's native split has
         // the same bounded rounding at the edge; keep the assertion on the
         // resulting width instead of requiring a fractional-pixel identity.
         await expect.poll(async () => Number(await handle.getAttribute("aria-valuenow")))
-          .toBeGreaterThanOrEqual(width - delta - 2);
+          .toBeGreaterThanOrEqual(expectedWidth - 2);
         await expect.poll(async () => Number(await handle.getAttribute("aria-valuenow")))
-          .toBeLessThanOrEqual(width - delta + 2);
+          .toBeLessThanOrEqual(expectedWidth + 2);
+        await finishLayout(page, nativeBounds, layoutSamples, `zoom-${zoom}-height-${fraction}-pointerup`);
+        const renderedWidth = (await page.locator(".mc-sidebar-right:visible").boundingBox())!.width;
+        expect(renderedWidth).toBeGreaterThanOrEqual(expectedWidth - 2);
+        expect(renderedWidth).toBeLessThanOrEqual(expectedWidth + 2);
         await expect.poll(async () => (await nativeBounds())!.width).toBeGreaterThan(0);
         await expect.poll(() => page.evaluate(() => document.body.classList.contains("layout-dragging"))).toBe(false);
       }
@@ -102,15 +318,24 @@ test("native browser leaves the entire sidebar separator draggable and restores 
     await expect(handle).toHaveCount(0);
     await page.getByRole("button", { name: "还原到侧栏", exact: true }).click();
     await expect(handle).toBeVisible();
-    await finishLayout(page);
-    const box = (await handle.boundingBox())!;
+    await finishLayout(page, nativeBounds, layoutSamples, "restored");
+    const box = (await sidebarLayoutSample(page)).target;
     const native = (await nativeBounds())!;
     expect((box.x + box.width) * native.zoom).toBeLessThanOrEqual(native.x + 1);
+    const restored = await measureBoundary();
+    expect(restored.lineErrorCss).toBeLessThan(0.05);
+    expect(restored.hitX * native.zoom).toBeLessThan(native.x);
     await expect(composer).toHaveText("Unsent draft must survive every sidebar resize");
     await page.screenshot({ path: testInfo.outputPath("native-sidebar-restored.png") });
+    await writeFile(testInfo.outputPath("native-sidebar-boundary-measurements.json"), JSON.stringify({ measurements, restored }, null, 2));
     expect(errors).toEqual([]);
+    passed = true;
   } finally {
+    await writeFile(testInfo.outputPath("layout-samples.json"), JSON.stringify(layoutSamples, null, 2));
+    if (observedPage && !observedPage.isClosed()) await writeFile(testInfo.outputPath("pointer-events.json"),
+      JSON.stringify(await observedPage.evaluate(() => (window as any).__sidebarResizeEvents ?? []), null, 2));
     if (app) await app.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
+    if (passed) await rm(profile, { recursive: true, force: true });
   }
 });

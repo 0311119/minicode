@@ -878,20 +878,46 @@ describe("SidebarRight activity", () => {
     expect(useAppStore.getState().draft).toBe("unsent text");
   });
 
-  it("hides a disabled Goal surface and restores its unsaved owner draft without switching tabs", async () => {
+  it("hides a disabled Goal surface and restores its unsaved owner draft without switching tabs", async ({ onTestFinished }) => {
+    const { EditorView } = await import("prosemirror-view");
+    const { TextSelection } = await import("prosemirror-state");
+    const rect = new DOMRect(0, 0, 600, 80);
+    const originalRects = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
+    const originalBoundingRect = Object.getOwnPropertyDescriptor(Range.prototype, "getBoundingClientRect");
+    Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [rect] });
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", { configurable: true, value: () => rect });
+    onTestFinished(() => {
+      if (originalRects) Object.defineProperty(Range.prototype, "getClientRects", originalRects);
+      else delete (Range.prototype as any).getClientRects;
+      if (originalBoundingRect) Object.defineProperty(Range.prototype, "getBoundingClientRect", originalBoundingRect);
+      else delete (Range.prototype as any).getBoundingClientRect;
+    });
+    let editor: import("prosemirror-view").EditorView | undefined;
+    const originalFocus = EditorView.prototype.focus;
+    const focus = vi.spyOn(EditorView.prototype, "focus").mockImplementation(function (this: import("prosemirror-view").EditorView) {
+      if (this.dom.getAttribute("aria-label") === "目标") editor = this;
+      return originalFocus.call(this);
+    });
+    onTestFinished(() => focus.mockRestore());
+    const scroll = vi.spyOn(window, "scrollBy").mockImplementation(() => {});
+    onTestFinished(() => scroll.mockRestore());
     const goal = { text: "Saved objective", status: "active" };
     useAppStore.setState({ conversationId: "gated-goal-owner", rightStackTab: "goal", activeGoal: goal, isConnected: true,
       draft: "main composer text", runtimeCapabilities: null });
     render(<SidebarRight />);
     const input = await screen.findByRole("textbox", { name: "目标" });
-    fireEvent.change(input, { target: { value: "Unsaved objective draft" } });
+    await waitFor(() => expect(editor?.dom).toBe(input));
+    act(() => editor!.dispatch(editor!.state.tr.setSelection(TextSelection.create(editor!.state.doc, 1, editor!.state.doc.content.size - 1))));
+    fireEvent.paste(input, { clipboardData: { items: [], files: [], types: ["text/plain"],
+      getData: (type: string) => type === "text/plain" ? "Unsaved objective draft" : "" } });
+    await waitFor(() => expect(readGoalEditor("gated-goal-owner")?.draft).toBe("Unsaved objective draft"));
     act(() => useAppStore.setState({ runtimeCapabilities: { feature_flags: { goals: { enabled: false, source: "settings" } } } }));
     expect(screen.queryByRole("tab", { name: "打开编辑目标" })).toBeNull();
     expect(screen.queryByRole("textbox", { name: "目标" })).toBeNull();
     expect(useAppStore.getState()).toMatchObject({ rightStackTab: "goal", activeGoal: goal, draft: "main composer text" });
     expect(readGoalEditor("gated-goal-owner")?.draft).toBe("Unsaved objective draft");
     act(() => useAppStore.setState({ runtimeCapabilities: { feature_flags: { goals: { enabled: true, source: "settings" } } } }));
-    expect(await screen.findByRole("textbox", { name: "目标" })).toHaveProperty("value", "Unsaved objective draft");
+    expect((await screen.findByRole("textbox", { name: "目标" })).textContent).toBe("Unsaved objective draft");
     expect(useAppStore.getState().rightStackTab).toBe("goal");
   });
 
@@ -909,6 +935,12 @@ describe("SidebarRight activity", () => {
         status: "active",
       },
       messages: [
+        chatMessage({
+          id: "user-activity-source",
+          role: "user",
+          content: "Use https://docs.example/guide for this task.",
+          timestamp: 0,
+        }),
         chatMessage({
           id: "assistant-activity",
           role: "assistant",
@@ -963,7 +995,7 @@ describe("SidebarRight activity", () => {
     expect(document.querySelector('a[href="https://docs.example/guide"]')).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "在对话中定位" }));
-    expect(useAppStore.getState().messageRevealTarget).toMatchObject({ conversationId: "conv-activity", messageId: "assistant-activity" });
+    expect(useAppStore.getState().messageRevealTarget).toMatchObject({ conversationId: "conv-activity", messageId: "user-activity-source" });
     useAppStore.setState({ messageRevealTarget: null });
     fireEvent.click(sourceButton);
     expect(useAppStore.getState().rightStackTab).toBe("browser");

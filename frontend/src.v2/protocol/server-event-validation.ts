@@ -9,6 +9,8 @@ import {
 import { normalizeWorkspaceRoot } from "../lib/workspace-path";
 import { isToolDelegations } from "../lib/tool-call-reducer";
 import { isMcpAppReceipt } from "./mcp-app-types";
+import { isMcpToolSource } from "./mcp-tool-source";
+import { isMcpToolResult } from "./mcp-tool-result";
 import { REALTIME_EVENT_TYPES, isRealtimeItem } from "./realtime-types";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -582,10 +584,19 @@ const hasBoundedJsonShape = (
     const entries = Object.entries(current.value);
     if (entries.length > maxObjectItems) return false;
     if (nodes + pending.length + entries.length > maxNodes) return false;
+    const mcpResultOwner = isNonEmptyString(current.value.id)
+      && isNonEmptyString(current.value.name)
+      && isMcpToolSource(current.value.mcpSource ?? current.value.mcp_source);
     for (const [key, item] of entries) {
       if (!isBoundedString(key, 1_024)) return false;
       stringCharacters += textLength(key);
       if (stringCharacters > maxStringCharacters) return false;
+      if (mcpResultOwner && (key === "mcpResult" || key === "mcp_result")) {
+        // Native CallToolResult has its own JSON body, carried alongside the
+        // accepted source identity. It is not general envelope metadata.
+        if (!isMcpToolResult(item)) return false;
+        continue;
+      }
       pending.push({ value: item, depth: current.depth + 1 });
     }
   }
@@ -807,7 +818,8 @@ const isToolOutputFile = (value: unknown): boolean => {
   return (!('size' in value) || isNonNegativeSafeInteger(value.size))
     && (!('name' in value) || isBoundedString(value.name, 512))
     && (!('mime_type' in value) || isBoundedString(value.mime_type, 128))
-    && (!('is_image' in value) || typeof value.is_image === "boolean");
+    && (!('is_image' in value) || typeof value.is_image === "boolean")
+    && (!("purpose" in value) || value.purpose === "output");
 };
 
 const isNonNegativeNumberRecord = (value: unknown): value is Record<string, number> => {
@@ -1461,7 +1473,8 @@ const hasValidSemanticPayload = (
       && (!("mcp_app_ui" in value) || isRecord(value.mcp_app_ui)
         && typeof value.mcp_app_ui.resourceUri === "string"
         && ["inline", "fullscreen"].includes(String(value.mcp_app_ui.preferredModelDisplayMode)))
-      && (!("mcp_app" in value) || isMcpAppReceipt(value.mcp_app));
+      && (!("mcp_app" in value) || isMcpAppReceipt(value.mcp_app))
+      && (!("mcp_source" in value) || isMcpToolSource(value.mcp_source));
   }
   if (type === "tool_result") {
     const retryableArtifactFields = [
@@ -1470,6 +1483,7 @@ const hasValidSemanticPayload = (
       ["artifact_media_type", 128],
     ] as const;
     valid = valid
+      && (!("mcp_result" in value) || isMcpToolResult(value.mcp_result))
       && hasCommandActionPayload(value)
       // Tool summaries carry the requested command/monitor output, including
       // views above 64 KiB. Apply the existing output budget, not the short

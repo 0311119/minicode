@@ -840,11 +840,13 @@ describe("SubagentsTab", () => {
     expect(screen.getByText("npm test")).toBeTruthy();
     expect(screen.getByText("已编辑", { exact: true, selector: ".activity-cell-name" })).toBeTruthy();
     expect(screen.getByText("修复完成")).toBeTruthy();
-    expect(screen.getByText("已编辑 app.ts")).toBeTruthy();
 
     const workArea = screen.getByLabelText("Agent 处理进度");
     const replyArea = screen.getByLabelText("Agent 回复");
     const diffArea = screen.getByLabelText("文件修改");
+    expect(within(diffArea).getByText("已编辑 app.ts", { selector: ".diff-cell-title" })).toBeTruthy();
+    expect(within(diffArea).getByRole("button", { name: "src/app.ts" })).toBeTruthy();
+    expect(within(diffArea).getByRole("button", { name: "展开 src/app.ts 的差异" }).getAttribute("aria-expanded")).toBe("false");
     expect(workArea.compareDocumentPosition(replyArea) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(replyArea.compareDocumentPosition(diffArea) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(container.querySelectorAll(".chat-turn")).toHaveLength(1);

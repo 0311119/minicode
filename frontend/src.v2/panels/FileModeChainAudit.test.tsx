@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRef } from "react";
 import { useAppStore } from "../stores";
 import { DiffPanel } from "./DiffPanel";
-import { TerminalPanel, mergeTerminalOutputByCursor } from "./TerminalPanel";
+import { TerminalPanel, mergeTerminalOutputByCursor, type TerminalPanelHandle } from "./TerminalPanel";
 import { handleCommandResultEvent } from "../chat/commandResultEvents";
 import { handlePeripheralEvent } from "../chat/peripheralEvents";
 import { normalizeInboundServerEvent } from "../protocol/server-event-validation";
@@ -48,6 +49,7 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   open() {}
   loadAddon() {}
   onData() {}
+  onTitleChange() { return { dispose() {} }; }
   dispose() {}
   focus() {}
 } }));
@@ -147,19 +149,34 @@ describe("file mode projection chain", () => {
     await waitFor(() => expect(runtime.terminal?.text).toBe("tick\r\ntock\r\ntick\r\n"));
   });
 
-  it("keeps post-clear output that arrived before the clear result", async () => {
+  it.each(["native-menu", "panel-handle"] as const)("keeps post-clear output that arrived before the clear result (%s)", async route => {
     handlePeripheralEvent(terminalSnapshot("tick\r\n", 0, 6));
     let completeClear!: (value: Awaited<ReturnType<typeof sendClientCommandAwaitResult>>) => void;
     vi.mocked(sendClientCommandAwaitResult).mockImplementation(async (_command, command) => {
       if (command === "terminal.clear") return new Promise((resolve) => { completeClear = resolve; });
       return { type: "command.result", command, level: "success", message: "" };
     });
-    render(<TerminalPanel />);
+    const terminalRef = createRef<TerminalPanelHandle>();
+    render(<TerminalPanel ref={terminalRef} />);
     await waitFor(() => expect(runtime.terminal?.text).toBe("tick\r\n"));
-    fireEvent.click(screen.getByRole("button", { name: "清空终端" }));
+    let clearing: Promise<void> | undefined;
+    act(() => {
+      if (route === "native-menu") {
+        screen.getByRole("tab", { selected: true }).focus();
+        window.dispatchEvent(new Event("clear-active-terminal"));
+      } else {
+        clearing = terminalRef.current!.clear();
+      }
+    });
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
+      type: "terminal.clear", session_id: "term-one", conversation_id: "owner", workspace_root: "C:/audit",
+    }), "terminal.clear");
     act(() => runtime.receive?.(terminalChunk("next", 6, 10)));
-    await act(async () => completeClear({ type: "command.result", command: "terminal.clear", level: "success", message: "", data: { output_cursor: 6 } }));
-    expect(runtime.terminal?.text).toBe("next");
+    await act(async () => {
+      completeClear({ type: "command.result", command: "terminal.clear", level: "success", message: "", data: { output_cursor: 6 } });
+      await clearing;
+    });
+    await waitFor(() => expect(runtime.terminal?.text).toBe("next"));
   });
 
   it("uses UTF-16 offsets and rejects malformed cursor spans at the protocol boundary", () => {

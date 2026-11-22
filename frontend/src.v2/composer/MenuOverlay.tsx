@@ -16,7 +16,7 @@ import { recentGuardianDenials, useGuardianApprovalState } from "../chat/guardia
 import { ComposerReferenceIcon } from "./ComposerReferenceIcon";
 import { composerPluginReference, type InlineComposerReference } from "./composer-references";
 import type { ConversationMeta, SlashCommand } from "../stores/types";
-import "../shell/UsageRing.css";
+import { ContextUsageGlyph, projectContextUsage } from "../shell/UsageRing";
 
 interface Props {
   open: boolean;
@@ -657,10 +657,7 @@ const commandIcons: Record<string, typeof Archive> = {
 
 function CompactCommandIcon() {
   const contextUsage = useAppStore(state => state.contextUsage);
-  const percent = contextUsage && contextUsage.limit > 0 ? Math.min(1, contextUsage.used / contextUsage.limit) : 0;
-  return <span className="mc-usage-ring-meter" style={{ background: `conic-gradient(var(--text-secondary) ${Math.round(percent * 360)}deg, var(--surface-soft) 0deg)` }}>
-    <span className="mc-usage-ring-inner" />
-  </span>;
+  return <ContextUsageGlyph percent={projectContextUsage(contextUsage)?.percent ?? null} />;
 }
 
 function displayMenuName(item: MenuItem, skillsPickerActive: boolean): string {

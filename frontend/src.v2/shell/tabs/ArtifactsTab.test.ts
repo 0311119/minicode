@@ -5,7 +5,10 @@ import { createElement } from "react";
 import type { ChatMessage } from "../../stores/types";
 import { useAppStore } from "../../stores";
 import { ArtifactsTab, collectArtifacts, mergeResourceInventory } from "./ArtifactsTab";
-import { collectAttachments } from "../../chat/ChatContextCard";
+import { collectConversationResourceProvenance } from "../../chat/conversationSources";
+import { handleArtifactEvent } from "../../chat/artifactEvents";
+import { normalizeInboundServerEvent } from "../../protocol/server-event-validation";
+import { reduceToolCallResult, reduceToolCallStart } from "../../lib/tool-call-reducer";
 import { hydrateMessages } from "../../chat/transcriptHydration";
 import { collectLiveArtifacts } from "../../overlays/LiveArtifacts";
 
@@ -44,7 +47,7 @@ describe("ArtifactsTab projection", () => {
     expect(screen.queryByText("执行结果")).toBeNull();
     expect(screen.queryByRole("textbox")).toBeNull();
   });
-  it("excludes persisted transport text while retaining real deliverables and same-id uploads across collectors", () => {
+  it("keeps transport text out of Files and gallery while preserving same-id input provenance", () => {
     const startedAt = 1790857935157;
     const messages = hydrateMessages([
       {
@@ -71,11 +74,11 @@ describe("ArtifactsTab projection", () => {
     ]);
     const owner = "conversation-audit";
     const original = JSON.stringify(messages);
-    const contextItems = collectAttachments(messages, owner);
+    const provenance = collectConversationResourceProvenance(messages, { conversationId: owner });
     const sidebarItems = collectArtifacts(messages, null, owner);
     const galleryItems = collectLiveArtifacts(messages, owner);
 
-    for (const items of [contextItems, sidebarItems, galleryItems]) {
+    for (const items of [sidebarItems, galleryItems]) {
       expect(items.filter((item) => item.executionResult)).toEqual([]);
       expect(items.some((item) => item.artifactId === "output-second")).toBe(false);
       expect(items.find((item) => item.artifactId === "generated-image")).toMatchObject({
@@ -90,7 +93,11 @@ describe("ArtifactsTab projection", () => {
     expect(sidebarItems.filter((item) => item.kind !== "attachment" && !item.executionResult)).toHaveLength(3);
     expect(sidebarItems.filter((item) => item.kind === "attachment")).toMatchObject([{ label: "reference.txt" }]);
     expect(sidebarItems.find((item) => item.path)).toMatchObject({ label: "audit.svg", path: "reports/audit.svg", kind: "image" });
-    expect(contextItems.find((item) => item.artifactId === "output-first")).toMatchObject({ source: "attachment", label: "reference.txt" });
+    expect(provenance.outputs).toEqual([]);
+    expect(provenance.sources).toHaveLength(1);
+    expect(provenance.sources).toMatchObject([{ artifactId: "output-first", source: "attachment", label: "reference.txt",
+      messageId: "user-reference", conversationId: owner }]);
+    expect(provenance.sources.map((item) => item.artifactId)).not.toContain("output-second");
     expect(sidebarItems.find((item) => item.artifactId === "output-first")).toMatchObject({ kind: "attachment", label: "reference.txt" });
     expect(galleryItems.some((item) => item.artifactId === "output-first")).toBe(false);
     expect(galleryItems.find((item) => item.artifactId === "generated-image")?.summary).toBe("生成图片");
@@ -122,7 +129,7 @@ describe("ArtifactsTab projection", () => {
     ["file", "application/pdf", "", "report.pdf"],
     ["file", "audio/wav", "", "voice.wav"],
     ["file", "text/plain", "file", "report.txt"],
-  ])("retains actual %s/%s deliverables with execution producer metadata", (kind, mediaType, producerKind, summary) => {
+  ])("retains actual %s/%s files and accepts only explicit final delivery in summary", (kind, mediaType, producerKind, summary) => {
     const messages = hydrateMessages([{
       id: "actual-deliverable", role: "assistant", content: "", timestamp: 100,
       artifacts: [{ artifactId: "real-file", kind, mediaType, summary }],
@@ -130,25 +137,56 @@ describe("ArtifactsTab projection", () => {
         artifact_kind: producerKind, display_summary: "Script completed", started_at: 100 }],
     }]);
     const original = JSON.stringify(messages);
-    for (const items of [collectAttachments(messages, "owner"), collectArtifacts(messages, null, "owner"), collectLiveArtifacts(messages, "owner")]) {
+    for (const items of [collectArtifacts(messages, null, "owner"), collectLiveArtifacts(messages, "owner")]) {
       expect(items).toHaveLength(1);
       expect(items[0]).toMatchObject({ artifactId: "real-file", kind, mediaType, conversationId: "owner" });
       expect(items[0].executionResult).not.toBe(true);
     }
+    expect(collectConversationResourceProvenance(messages, { conversationId: "owner" })).toEqual({ sources: [], outputs: [] });
+
+    const deliveryStart = { type: "tool_call" as const, id: "present-file", name: "present_file", args: { file_path: summary } };
+    const deliveryResult = { type: "tool_result" as const, id: deliveryStart.id, summary: "Delivered file",
+      output_files: [{ path: summary, size: 120, is_image: kind === "image", mime_type: mediaType, purpose: "output" as const }] };
+    expect(normalizeInboundServerEvent(deliveryResult)).not.toBeNull();
+    const deliveryRecord = reduceToolCallResult(reduceToolCallStart(new Map(), deliveryStart), deliveryResult).get(deliveryStart.id)!;
+    expect(deliveryRecord.outputFiles).toMatchObject([{ purpose: "output", mimeType: mediaType }]);
+    const liveDelivery: ChatMessage[] = [{ id: "delivered-message", role: "assistant", content: "Delivered file", timestamp: 101,
+      terminalStatus: "completed", artifacts: [], blocks: [{ type: "tool_call", record: deliveryRecord }] }];
+    const coldDelivery = hydrateMessages([{ id: "delivered-message", role: "assistant", content: "Delivered file", timestamp: 101,
+      terminal_status: "completed", tool_calls: [{ id: deliveryStart.id, name: deliveryStart.name, args: deliveryStart.args,
+        status: "success", started_at: 100, finished_at: 101, output_files: deliveryResult.output_files }] }]);
+    for (const delivered of [liveDelivery, coldDelivery]) {
+      const groups = collectConversationResourceProvenance(delivered, { conversationId: "owner", workspaceRoot: "/workspace" });
+      expect(groups.sources).toEqual([]);
+      expect(groups.outputs).toHaveLength(1);
+      expect(groups.outputs[0]).toMatchObject({ source: "workspace", kind, mediaType, path: summary, conversationId: "owner",
+        workspaceRoot: "/workspace", messageId: "delivered-message", toolCallId: "present-file" });
+    }
     expect(JSON.stringify(messages)).toBe(original);
   });
 
-  it("classifies richer artifact metadata across messages before excluding a sparse code record", () => {
+  it("retains richer historical metadata and assigns summary ownership after actual image generation", () => {
     const messages = hydrateMessages([
       { id: "tool-record", role: "assistant", content: "", timestamp: 1,
         tool_calls: [{ id: "exec", name: "tool_wait", args: {}, status: "success", artifact_id: "later-image", started_at: 1 }] },
       { id: "image-preview", role: "assistant", content: "", timestamp: 2,
         artifacts: [{ artifactId: "later-image", kind: "image", mediaType: "image/webp", summary: "Generated image" }] },
     ]);
-    for (const items of [collectAttachments(messages, "owner"), collectArtifacts(messages, null, "owner"), collectLiveArtifacts(messages, "owner")]) {
+    const original = JSON.stringify(messages);
+    for (const items of [collectArtifacts(messages, null, "owner"), collectLiveArtifacts(messages, "owner")]) {
       expect(items).toHaveLength(1);
       expect(items[0]).toMatchObject({ artifactId: "later-image", kind: "image", mediaType: "image/webp" });
     }
+    expect(collectConversationResourceProvenance(messages, { conversationId: "owner" })).toEqual({ sources: [], outputs: [] });
+    useAppStore.setState({ conversationId: "owner", messages });
+    expect(handleArtifactEvent({ type: "artifact.preview", conversation_id: "owner", message_id: "image-preview",
+      artifact_id: "later-image", kind: "image", media_type: "image/webp", summary: "Generated image", source: "image_generation" }, "owner")).toBe(true);
+    const groups = collectConversationResourceProvenance(useAppStore.getState().messages, { conversationId: "owner" });
+    expect(groups.sources).toEqual([]);
+    expect(groups.outputs).toHaveLength(1);
+    expect(groups.outputs[0]).toMatchObject({ artifactId: "later-image", kind: "image", mediaType: "image/webp", source: "artifact",
+      conversationId: "owner", messageId: "image-preview" });
+    expect(JSON.stringify(messages)).toBe(original);
   });
 
   it("keeps historical execution wrappers out of the normal resource inventory while preserving same-id uploads and richer images", () => {

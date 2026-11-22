@@ -1,11 +1,15 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ActivityCell } from "./ActivityCell";
 import type { ActivityCellState } from "./cellTypes";
 import { useAppStore } from "../../stores";
+import type { ToolCallRecord } from "../../lib/tool-call-reducer";
+import { ProcessDetailReadingContext, TranscriptReadingContext } from "../transcriptReadingState";
+import { TranscriptSearchContext } from "../TranscriptSearchContext";
+import * as attachmentPreview from "../openAttachmentPreview";
 
 const { sendMock, socketState } = vi.hoisted(() => {
   Object.defineProperty(globalThis, "matchMedia", {
@@ -395,7 +399,12 @@ describe("ActivityCell", () => {
   });
 
   it("opens a rounded local diff panel for a completed file edit", () => {
-    useAppStore.setState({ workingDirectory: "C:\\Desktop\\MiniCode" });
+    const openEditorFile = vi.fn();
+    const openFileLink = vi.spyOn(attachmentPreview, "openWorkspaceFileLink").mockImplementation((_target, _gesture, onOpenInApp) => {
+      onOpenInApp?.();
+      return true;
+    });
+    useAppStore.setState({ workingDirectory: "C:\\Desktop\\MiniCode", openEditorFile });
     const cell: ActivityCellState = {
       kind: "activity",
       id: "edit-detail",
@@ -420,19 +429,63 @@ describe("ActivityCell", () => {
       }],
     };
 
-    const { container } = render(<ActivityCell cell={cell} />);
-    expect(container.querySelector(".activity-cell-file-change-expanded")).toBeNull();
+    try {
+      const { container } = render(<ActivityCell cell={cell} />);
+      expect(container.querySelector(".activity-cell-file-change-expanded")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "展开活动详情" }));
+      expect(screen.queryByRole("button", { name: "展开活动详情" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /展开 .*fuzzy-match\.ts 的修改/ }));
 
-    expect(container.querySelector(".activity-cell-file-change-expanded")).toBeTruthy();
-    expect(container.querySelector(".activity-cell-change-card")).toBeTruthy();
-    expect(screen.getByText("fuzzy-match.ts").getAttribute("title")).toMatch(/frontend[\\/]src\.v2[\\/]lib[\\/]fuzzy-match\.ts/);
-    expect(screen.getAllByText(/frontend[\\/]src\.v2[\\/]lib[\\/]fuzzy-match\.ts/)).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: /展开 .*fuzzy-match\.ts 的修改/ }));
-    const diff = container.querySelector(".inline-diff-render-scope")!.shadowRoot!;
-    expect(diff.querySelector(".inline-diff-line-added .inline-diff-text")?.textContent).toBe("new value");
-    expect(diff.textContent).not.toContain("其余上下文已折叠");
+      expect(container.querySelector(".activity-cell-file-change-expanded")).toBeTruthy();
+      expect(container.querySelector(".activity-cell-change-card")).toBeTruthy();
+      expect(container.querySelector(".activity-cell-main-button")?.textContent).toContain("已编辑的文件");
+      expect(container.querySelector(".activity-cell-main-button")?.textContent).not.toContain("fuzzy-match.ts");
+      expect(screen.getByText("fuzzy-match.ts").getAttribute("title")).toMatch(/frontend[\\/]src\.v2[\\/]lib[\\/]fuzzy-match\.ts/);
+      expect(screen.getAllByText("fuzzy-match.ts")).toHaveLength(1);
+      expect(cell.toolCallRecords?.[0].args.file_path).toBe("C:\\Desktop\\MiniCode\\frontend\\src.v2\\lib\\fuzzy-match.ts");
+      expect(screen.queryByRole("button", { name: /展开 .*fuzzy-match\.ts 的修改/ })).toBeNull();
+      expect(screen.getByRole("button", { name: "复制", exact: true })).toBeTruthy();
+      expect(container.querySelector(".activity-cell-change-card-header [aria-expanded]")).toBeNull();
+      expect(container.querySelector(".activity-cell-change-card-header .mc-process-disclosure")).toBeNull();
+      expect(container.querySelectorAll(".activity-cell-file-change-stats")).toHaveLength(1);
+      expect(container.querySelector('.activity-cell-copy-patch [data-reply-action-icon="copy"]')).toBeTruthy();
+      const diff = container.querySelector(".inline-diff-render-scope")!.shadowRoot!;
+      expect(diff.querySelector(".inline-diff-line-added .inline-diff-text")?.textContent).toBe("new value");
+      expect(diff.textContent).not.toContain("其余上下文已折叠");
+      expect(diff.querySelector('.inline-diff-file[data-hunk-separators="simple"]')).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: /打开 .*fuzzy-match\.ts/ }));
+      expect(openFileLink).toHaveBeenCalledExactlyOnceWith(
+        { path: cell.toolCallRecords![0].args.file_path, name: "fuzzy-match.ts", workspaceRoot: "C:\\Desktop\\MiniCode",
+          conversationId: undefined, line: 4 },
+        undefined, expect.any(Function), { browserEnabled: false, openInSidePanel: false },
+      );
+      expect(openEditorFile).toHaveBeenCalledWith(cell.toolCallRecords![0].args.file_path, "fuzzy-match.ts", { line: 4 });
+      expect(screen.getByRole("button", { name: /收起 .*fuzzy-match\.ts 的修改/ }).getAttribute("aria-expanded")).toBe("true");
+    } finally {
+      openFileLink.mockRestore();
+    }
+  });
+
+  it("forwards actual added-file status and the historical owner to the HTML card without inventing patch metadata", () => {
+    const openFileLink = vi.spyOn(attachmentPreview, "openWorkspaceFileLink").mockReturnValue(true);
+    try {
+      useAppStore.setState({ workingDirectory: "/current/project", conversationId: "current-reader" });
+      render(<ActivityCell workspaceRoot="/historical/run" conversationId="historical-owner"
+        cell={{ kind: "activity", id: "created-html-file", activityKind: "fileChange", title: "Edit", status: "done", collapsed: true,
+          toolCallRecords: [{ id: "created-html-record", name: "apply_patch", args: {}, status: "success", startedAt: 1,
+            diff: { plus: 1, minus: 0, files: [{ path: "page.html", status: "added", plus: 1, minus: 0,
+              patch: "@@ -0,0 +1 @@\n+<p>created</p>" }] } }] }} />);
+      fireEvent.click(screen.getByRole("button", { name: "展开 page.html 的修改" }));
+      act(() => useAppStore.setState({ workingDirectory: "/other/project", conversationId: "other-reader" }));
+      fireEvent.click(screen.getByRole("button", { name: "打开 page.html" }), { metaKey: true });
+      expect(openFileLink).toHaveBeenCalledExactlyOnceWith(
+        { path: "page.html", name: "page.html", workspaceRoot: "/historical/run", conversationId: "historical-owner" },
+        undefined, expect.any(Function), { browserEnabled: true, openInSidePanel: true },
+      );
+      expect(screen.getByRole("button", { name: "收起 page.html 的修改", expanded: true })).toBeTruthy();
+    } finally {
+      openFileLink.mockRestore();
+    }
   });
 
   it("keeps consecutive edits to the same file as ordered mutation cards", () => {
@@ -474,19 +527,127 @@ describe("ActivityCell", () => {
     };
 
     const { container } = render(<ActivityCell cell={cell} />);
-    fireEvent.click(screen.getByRole("button", { name: "展开活动详情" }));
-
+    expect(screen.queryByRole("button", { name: "展开活动详情" })).toBeNull();
+    expect(container.querySelectorAll(".activity-cell-change-card")).toHaveLength(0);
+    fireEvent.click(screen.getAllByRole("button", { name: /展开 .*fuzzy-match\.ts 的修改/ })[0]);
+    expect(container.querySelector('[data-record-id="edit-same-2"] .inline-diff-render-scope')).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /展开 .*fuzzy-match\.ts 的修改/ }));
     const cards = container.querySelectorAll(".activity-cell-change-card");
     expect(cards).toHaveLength(2);
-    fireEvent.click(screen.getAllByRole("button", { name: /展开 .*fuzzy-match\.ts 的修改/ })[0]);
-    expect(cards[1].querySelector(".inline-diff-render-scope")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /展开 .*fuzzy-match\.ts 的修改/ }));
     expect(cards[0]?.textContent).toContain("+1");
     expect(cards[0]?.textContent).toContain("-1");
     expect(cards[0].querySelector(".inline-diff-render-scope")!.shadowRoot!.textContent).toContain("new one");
     expect(cards[1]?.textContent).toContain("+6");
     expect(cards[1]?.textContent).toContain("-3");
     expect(cards[1].querySelector(".inline-diff-render-scope")!.shadowRoot!.textContent).toContain("new two");
+  });
+
+  it("keeps file disclosure choices with each mutation through reordering, settlement, search and remount", async () => {
+    const preferences = new Map<string, unknown>();
+    const protectReading = vi.fn();
+    const first: ToolCallRecord = { id: "mutation-first", name: "edit_file", args: { path: "src/shared.ts" },
+      status: "running", startedAt: 1, diff: { plus: 1, minus: 1, patch: "@@ -4 +4 @@\n-old first\n+new first" } };
+    const second: ToolCallRecord = { id: "mutation-second", name: "edit_file", args: { path: "src/shared.ts" },
+      status: "success", startedAt: 2, diff: { plus: 1, minus: 1, patch: "@@ -8 +8 @@\n-old second\n+new second" } };
+    const view = (records: ToolCallRecord[], searching = false) => <TranscriptReadingContext.Provider value={preferences}>
+      <ProcessDetailReadingContext.Provider value={protectReading}>
+        <TranscriptSearchContext.Provider value={searching}>
+          <ActivityCell cell={{ kind: "activity", id: "mutations", activityKind: "fileChange", title: "Edit", status: "done",
+            collapsed: false, startedAt: 1, toolCallRecords: records }} />
+        </TranscriptSearchContext.Provider>
+      </ProcessDetailReadingContext.Provider>
+    </TranscriptReadingContext.Provider>;
+    const rendered = render(view([first, second]));
+    expect(screen.getAllByRole("button", { name: "展开 src/shared.ts 的修改", expanded: false })).toHaveLength(2);
+    const firstRow = () => rendered.container.querySelector('[data-record-id="mutation-first"]') as HTMLElement;
+    const secondRow = () => rendered.container.querySelector('[data-record-id="mutation-second"]') as HTMLElement;
+    fireEvent.click(within(firstRow()).getByRole("button", { name: "展开 src/shared.ts 的修改" }));
+    expect(firstRow().textContent).toContain("正在编辑");
+    expect(firstRow().textContent).not.toContain("已编辑的文件");
+    expect(protectReading).toHaveBeenCalledTimes(1);
+    const settled = { ...first, status: "success" as const };
+    rendered.rerender(view([second, settled]));
+    expect(within(firstRow()).getByRole("button", { name: "收起 src/shared.ts 的修改", expanded: true })).toBeTruthy();
+    expect(firstRow().textContent).toContain("已编辑的文件");
+    expect(secondRow().querySelector(".inline-diff-render-scope")).toBeNull();
+    expect(firstRow().querySelector(".inline-diff-render-scope")!.shadowRoot!.textContent).toContain("new first");
+    rendered.rerender(view([second, settled], true));
+    expect(secondRow().querySelector(".inline-diff-render-scope")!.shadowRoot!.textContent).toContain("new second");
+    rendered.rerender(view([second, settled]));
+    await waitFor(() => expect(secondRow().querySelector(".inline-diff-render-scope")).toBeNull());
+    expect(within(firstRow()).getByRole("button", { name: "收起 src/shared.ts 的修改", expanded: true })).toBeTruthy();
+    rendered.unmount();
+    const remounted = render(view([second, settled]));
+    expect(remounted.container.querySelector('[data-record-id="mutation-first"] .inline-diff-render-scope')!.shadowRoot!.textContent).toContain("new first");
+    expect(remounted.container.querySelector('[data-record-id="mutation-second"] .inline-diff-render-scope')).toBeNull();
+    expect(protectReading).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a failed edit without a patch on its own file disclosure beside a successful mutation", () => {
+    const succeeded: ToolCallRecord = { id: "applied-file", name: "edit_file", args: { path: "applied.ts" }, status: "success", startedAt: 1,
+      diff: { plus: 1, minus: 1, patch: "@@ -1 +1 @@\n-old\n+new" } };
+    const failed: ToolCallRecord = { id: "rejected-file", name: "edit_file", args: { path: "rejected.ts" }, status: "failed", startedAt: 2,
+      userSummary: "Permission denied", developerDetail: "The filesystem denied writing rejected.ts" };
+    const { container } = render(<ActivityCell cell={{ kind: "activity", id: "mixed-file-edits", activityKind: "fileChange", title: "Edit",
+      status: "partial", collapsed: true, startedAt: 1, toolCallRecords: [succeeded, failed] }} />);
+    expect(container.querySelector('[data-record-id="rejected-file"]')?.textContent).toContain("编辑文件");
+    expect(container.textContent).not.toContain("Permission denied");
+    fireEvent.click(screen.getByRole("button", { name: "展开 rejected.ts 的修改" }));
+    const failedRow = container.querySelector('[data-record-id="rejected-file"]')!;
+    expect(failedRow.textContent).toContain("Permission denied");
+    expect(failedRow.textContent).toContain("The filesystem denied writing rejected.ts");
+    expect(failedRow.textContent).not.toContain("已编辑的文件");
+    expect(failedRow.querySelector(".activity-cell-change-card")).toBeNull();
+    expect(container.querySelector('[data-record-id="applied-file"] .activity-cell-error-detail')).toBeNull();
+    expect(screen.queryByText("失败")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "展开 applied.ts 的修改" }));
+    expect(screen.getByRole("button", { name: "收起 rejected.ts 的修改", expanded: true })).toBeTruthy();
+    expect(container.querySelector('[data-record-id="applied-file"] .inline-diff-render-scope')!.shadowRoot!.textContent).toContain("new");
+    expect(failedRow.textContent).toContain("Permission denied");
+  });
+
+  it("does not offer an empty disclosure for statistics without patch or other evidence", () => {
+    const { container } = render(<ActivityCell cell={{ kind: "activity", id: "stats-only-file", activityKind: "fileChange", title: "Edit",
+      status: "done", collapsed: true, startedAt: 1, toolCallRecords: [{ id: "stats-only-call", name: "edit_file", args: { path: "src/stats.ts" },
+        status: "success", startedAt: 1, diff: { plus: 2, minus: 1 } }] }} />);
+    const trigger = container.querySelector<HTMLButtonElement>(".activity-cell-main-button")!;
+    expect(trigger.disabled).toBe(true);
+    expect(trigger.getAttribute("aria-expanded")).toBeNull();
+    expect(trigger.querySelector(".mc-process-disclosure")).toBeNull();
+    expect(trigger.textContent).toContain("stats.ts");
+    expect(trigger.querySelector("[title='src/stats.ts']")).toBeTruthy();
+    expect(trigger.textContent).toContain("+2-1");
+    expect(container.querySelector(".activity-cell-file-change-expanded")).toBeNull();
+    expect(container.textContent).not.toContain("差异内容过多");
+  });
+
+  it.each([['modified', '无更改'], ['deleted', '内容已删除']] as const)("retains a real empty %s patch as its native notice", (fileStatus, notice) => {
+    const { container } = render(<ActivityCell cell={{ kind: "activity", id: `empty-file-${fileStatus}`, activityKind: "fileChange", title: "Edit",
+      status: "done", collapsed: true, startedAt: 1, toolCallRecords: [{ id: `empty-call-${fileStatus}`, name: "edit_file", args: { path: "src/empty.ts" },
+        status: "success", startedAt: 1, diff: { plus: 0, minus: 0, files: [{ path: "src/empty.ts", status: fileStatus, plus: 0, minus: 0, patch: "" }] } }] }} />);
+    fireEvent.click(screen.getByRole("button", { name: "展开 src/empty.ts 的修改" }));
+    expect(container.querySelector(".activity-cell-file-change-notice")?.textContent).toBe(notice);
+    expect(container.querySelector(".activity-cell-change-card")).toBeNull();
+    expect(container.textContent).not.toContain("+0-0");
+  });
+
+  it("retains a full-output artifact on its real file-call disclosure and explicit conversation owner", () => {
+    const openArtifact = vi.spyOn(attachmentPreview, "openArtifactPreview").mockReturnValue(true);
+    try {
+      useAppStore.setState({ workingDirectory: "/file-owner", conversationId: "current-conversation" });
+      const { container } = render(<ActivityCell conversationId="file-output-owner" workspaceRoot="/file-owner"
+        cell={{ kind: "activity", id: "file-full-output", activityKind: "fileChange", title: "Edit", status: "done", collapsed: true, startedAt: 1,
+          toolCallRecords: [{ id: "file-full-output-call", name: "edit_file", args: { path: "src/large.ts" }, status: "success", startedAt: 1,
+            artifactId: "file-output-full", artifactKind: "text", artifactMediaType: "text/plain" }] }} />);
+      fireEvent.click(screen.getByRole("button", { name: "展开 src/large.ts 的修改" }));
+      expect(container.querySelector(".activity-cell-change-card")).toBeNull();
+      useAppStore.setState({ workingDirectory: "/other-workspace", conversationId: "other-conversation" });
+      fireEvent.click(screen.getByRole("button", { name: "查看完整输出" }));
+      expect(openArtifact).toHaveBeenCalledWith({ artifactId: "file-output-full", name: "完整输出", kind: "text",
+        mediaType: "text/plain", conversationId: "file-output-owner" });
+    } finally {
+      openArtifact.mockRestore();
+    }
   });
 
   it("uses the same disclosure surface for ordered search records", () => {
@@ -682,10 +843,9 @@ describe("ActivityCell", () => {
     };
 
     const { container } = render(React.createElement(ActivityCell, { cell }));
-    const dot = container.querySelector(".activity-cell-dot");
-
-    expect(dot?.getAttribute("data-partial")).toBe("true");
-    expect(dot?.getAttribute("data-completed")).toBe("false");
+    expect(container.querySelector(".activity-cell")?.getAttribute("data-status")).toBe("partial");
+    expect(container.querySelector(".activity-cell-dot")).toBeNull();
+    expect(container.querySelector(".activity-cell-tool-icon")).toBeNull();
   });
 
   it("deduplicates repeated tool records and counts them when expanded", () => {
@@ -1184,6 +1344,8 @@ describe("ActivityCell", () => {
     // rather than to a nested label box repeating the tool's own name.
     expect(container.querySelectorAll(".activity-cell-expanded")).toHaveLength(1);
     expect(container.querySelector(".activity-cell-output-preview")).toBeNull();
+    expect(container.querySelector('.activity-cell-tool-icon[data-source-icon="web-browser-cursor-light-16"]')).not.toBeNull();
+    expect(container.querySelector(".activity-cell-dot")).toBeNull();
     expect(container.querySelector(".activity-cell-detail-duration")?.textContent).toBe("4s");
     expect(container.querySelector(".activity-cell-expanded [aria-label=\"操作结果\"]")?.textContent)
       .toContain("Navigation requested.");
@@ -1497,5 +1659,96 @@ describe("ActivityCell", () => {
     expect(screen.getByText("ACTUAL_OUTPUT")).toBeTruthy();
     expect(record.args).toEqual(args);
     expect(args.title).toBe(title);
+  });
+  it("distinguishes created and deleted fileChange verbs with clickable workspace file links and the native pencil", () => {
+    useAppStore.setState({
+      conversationId: "conv-file-link",
+      workingDirectory: "/workspace/demo",
+      rightPanelOpen: false,
+      workspaceFileTabs: [],
+    });
+    const { container, rerender } = render(
+      <ActivityCell
+        conversationId="conv-file-link"
+        workspaceRoot="/workspace/demo"
+        cell={{
+          kind: "activity",
+          id: "create-file-cell",
+          activityKind: "fileChange",
+          title: "Edit",
+          status: "done",
+          collapsed: true,
+          startedAt: 1,
+          toolCallRecords: [
+            {
+              id: "create-1",
+              name: "write_file",
+              args: { file_path: "src/filename.py" },
+              activityKind: "fileChange",
+              status: "success",
+              diff: {
+                plus: 32,
+                minus: 0,
+                patch: "@@ -0,0 +1 @@\n+print(1)",
+                files: [{ path: "src/filename.py", plus: 32, minus: 0, status: "added" }],
+              },
+              startedAt: 1,
+              finishedAt: 2,
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(container.querySelector(".activity-cell-name")?.textContent).toBe("已创建");
+    const link = container.querySelector('[data-agent-activity-file-link="true"]') as HTMLElement;
+    expect(link).toBeTruthy();
+    expect(link.getAttribute("role")).toBe("link");
+    expect(link.getAttribute("title")).toBe("src/filename.py");
+    expect(link.textContent).toBe("filename.py");
+    expect(container.querySelector(".activity-cell-added")?.textContent).toBe("+32");
+    expect(container.querySelector(".activity-cell-removed")?.textContent).toBe("-0");
+    expect(container.querySelector(".activity-cell-file-created-dot")).toBeNull();
+    expect(container.querySelector('.activity-cell-tool-icon[data-source-icon="pencil-light-16"]')).toBeTruthy();
+
+    fireEvent.click(link);
+    expect(useAppStore.getState().rightPanelOpen).toBe(true);
+    expect(useAppStore.getState().workspaceFileTabs.some((tab) => tab.path === "src/filename.py")).toBe(true);
+    expect(container.querySelector(".activity-cell-expanded")).toBeNull();
+
+    rerender(
+      <ActivityCell
+        conversationId="conv-file-link"
+        workspaceRoot="/workspace/demo"
+        cell={{
+          kind: "activity",
+          id: "delete-file-cell",
+          activityKind: "fileChange",
+          title: "Edit",
+          status: "done",
+          collapsed: true,
+          startedAt: 1,
+          toolCallRecords: [
+            {
+              id: "delete-1",
+              name: "apply_patch",
+              args: {},
+              activityKind: "fileChange",
+              status: "success",
+              diff: {
+                plus: 0,
+                minus: 12,
+                files: [{ path: "src/old.py", plus: 0, minus: 12, status: "deleted" }],
+              },
+              startedAt: 1,
+              finishedAt: 2,
+            },
+          ],
+        }}
+      />,
+    );
+    expect(container.querySelector(".activity-cell-name")?.textContent).toBe("已删除");
+    expect(container.querySelector(".activity-cell-file-deleted-dot")).toBeNull();
+    expect(container.querySelector('.activity-cell-tool-icon[data-source-icon="pencil-light-16"]')).toBeTruthy();
   });
 });

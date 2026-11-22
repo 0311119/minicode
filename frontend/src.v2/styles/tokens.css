@@ -31,6 +31,20 @@
   --codex-link-primary-text: #339cff;
   --codex-link-primary-text-hover: #0285ff;
   --codex-background-neutral-soft-alpha: rgb(from var(--codex-base-ink) r g b / .032);
+  --codex-background-control: rgba(45, 45, 45, .96);
+  --codex-background-control-opaque: rgb(45, 45, 45);
+  --codex-background-primary-solid-hover: #ededed;
+  /* Native resource cards use secondary roles independently of chrome fills. */
+  --codex-surface-elevated-secondary: var(--codex-background-control-opaque);
+  --codex-chart-blue: #0285ff;
+  --codex-chart-purple: #924ff7;
+  --codex-text-chat-accent-purple: #c8a4fb;
+  --codex-model-picker-background: color-mix(in oklab, var(--codex-surface-elevated-secondary) 90%, transparent);
+  --codex-model-picker-overlay-shadow: 0 0 0 .5px var(--border-subtle), 0 8px 16px -4px #0000001f;
+  --codex-context-tooltip-background: var(--codex-surface-elevated-secondary);
+  --codex-context-tooltip-text: var(--text-primary);
+  --codex-surface-secondary: #000000;
+  --codex-background-secondary-ghost-hover: rgb(from var(--codex-base-ink) r g b / .08);
   --desktop-shell-background: #262628;
   --app-color-background-editor-opaque: rgb(40, 40, 40);
   --desktop-frame-border: #ffffff0d;
@@ -166,11 +180,12 @@
   --font-app:   -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-brand: "OpenAI Sans", var(--font-app);
   --font-ui:    var(--font-app);
-  --font-ui-weight: 430;
+  --font-ui-weight: 400;
   --font-ui-size: 14px;
   --codex-switch-track-checked: #0285ff;
   --app-color-accent-blue: #0285ff;
-  --font-mono:  "SFMono-Regular", Menlo, Consolas, "Liberation Mono", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;
+  --font-mono-default: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --font-mono: var(--font-mono-default);
   --editor-font-family: var(--font-mono);
   --font-prose: var(--font-app);
   --app-text-scale: 1;
@@ -231,6 +246,10 @@
   --mc-icon-stroke: 1.5;
 
   /* ── Radius (5) — soft desktop geometry shared by navigation and cards. ─── */
+  --corner-radius-scale: 1;
+  --codex-corner-radius-scale: var(--corner-radius-scale);
+  --codex-corner-shape: round;
+  --codex-code-snippet-radius: 1.25rem;
   --radius-sm:   8px;
   --radius-md:   12px;
   --radius-lg:   16px;
@@ -270,7 +289,10 @@
 
   /* ── Easing ────────────────────────────────────────── */
   --easing-standard: ease;
+  --easing-in-out: cubic-bezier(.4, 0, .2, 1);
+  --easing-enter-snappy: cubic-bezier(.23, 1, .32, 1);
   --easing-enter: cubic-bezier(0.19, 1, 0.22, 1);
+  --easing-effort-particle-burst: cubic-bezier(.25, 1, .5, 1);
   --easing-exit: cubic-bezier(0.8, 0, 0.4, 1);
   --easing-status-sweep: cubic-bezier(0.2, 0.7, 0.25, 1);
   /* Loops that breathe: symmetric sine, seamless at both ends. */
@@ -283,9 +305,15 @@
   --duration-fast:  150ms;
   --duration-base:  200ms;
   --duration-slow:  300ms;
+  /* Native model picker view travel, max fill reveal and particle burst. */
+  --duration-model-picker-view: 320ms;
+  --duration-effort-max-reveal: 2000ms;
+  --duration-effort-particle-burst: 620ms;
   /* Large surfaces (dialogs, palette, drawers) travel further than controls
      and take one step longer to settle. */
   --duration-surface: 350ms;
+  /* Native sidebar search: 40 frames at 60fps, one play. */
+  --duration-sidebar-search: calc(40s / 60);
   --duration-status-sweep: calc(var(--duration-slow) * 7);
   /* Every indeterminate spinner turns at the same rate. */
   --duration-spin: 1s;
@@ -421,9 +449,16 @@
   --accent-rgb:           194, 194, 194;
 }
 
-/* Codex desktop uses a separate weight for inherited UI text. */
+/* Native desktop windows override the normal UI weight. */
 :root[data-minicode-window-type="electron"] {
   --font-ui-weight: 430;
+}
+
+@supports (corner-shape: superellipse(1.5)) {
+  :root[data-minicode-window-type="electron"] {
+    --corner-radius-scale: 1.25;
+    --codex-corner-shape: superellipse(1.5);
+  }
 }
 
 /* ════════════════════════════════════════════════════════
@@ -443,6 +478,19 @@
   --codex-link-primary-text: #0169cc;
   --codex-link-primary-text-hover: #013566;
   --codex-background-neutral-soft-alpha: rgb(255 255 255 / .96);
+  --codex-background-control: rgba(255, 255, 255, .96);
+  --codex-background-control-opaque: rgb(255, 255, 255);
+  --codex-background-primary-solid-hover: #303030;
+  --codex-surface-elevated-secondary: var(--codex-background-control-opaque);
+  --codex-chart-blue: #0285ff;
+  --codex-chart-purple: #924ff7;
+  --codex-text-chat-accent-purple: #7e14d0;
+  --codex-model-picker-background: color-mix(in oklab, var(--codex-surface-elevated-secondary) 90%, transparent);
+  --codex-model-picker-overlay-shadow: 0 0 0 .5px var(--border-subtle), 0 8px 16px -4px #0000001f;
+  --codex-context-tooltip-background: var(--text-primary);
+  --codex-context-tooltip-text: var(--codex-surface-elevated-secondary);
+  --codex-surface-secondary: #f9f9f9;
+  --codex-background-secondary-ghost-hover: rgb(from var(--codex-base-ink) r g b / .05);
   --desktop-shell-background: #f5f5f5;
   --app-color-background-editor-opaque: rgb(255, 255, 255);
   --desktop-frame-border: #e5e5e5;

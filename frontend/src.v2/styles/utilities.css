@@ -201,57 +201,37 @@
   vertical-align: middle;
 }
 
-.md-body .md-web-link {
-  color: var(--accent-primary);
-  font-weight: var(--fw-medium);
-  text-decoration: none;
-  text-decoration-color: var(--border-strong);
-  text-underline-offset: 3px;
-  overflow-wrap: anywhere;
-}
-
-.md-body .md-web-link:hover,
-.md-body .md-web-link:focus-visible {
-  text-decoration: none;
-  text-decoration-color: currentColor;
-}
-
+.md-body .md-web-link,
 .md-body a.md-text-link {
-  color: var(--accent-primary);
+  color: var(--codex-link-primary-text);
+  font-family: var(--font-ui);
   font-weight: var(--fw-medium);
   text-decoration: none;
-  text-decoration-color: var(--border-strong);
-  text-underline-offset: 3px;
+  text-underline-offset: 2px;
+  overflow-wrap: break-word;
 }
 
-.md-body a.md-text-link:hover,
+.md-body .md-web-link-label {
+  display: inline;
+  white-space: normal;
+  box-decoration-break: clone;
+}
+
+.md-body .md-web-link:focus-visible,
 .md-body a.md-text-link:focus-visible {
-  text-decoration: none;
-  text-decoration-color: currentColor;
+  color: var(--codex-link-primary-text-hover);
+  outline: none;
 }
 
-.md-body .md-web-link:focus-visible {
-  border-radius: 3px;
-  outline: 2px solid var(--accent-primary);
-  outline-offset: 2px;
+.md-body .md-web-link:focus-visible .md-web-link-label,
+.md-body a.md-text-link:focus-visible {
+  border-radius: calc(.5rem * 1.25);
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
-.md-body .md-web-link-icon {
-  margin-inline-end: 0.45em;
-  vertical-align: middle;
-  box-sizing: content-box;
-  padding: 1px;
-  border-radius: 3px;
-  background: color-mix(in oklch, var(--surface-raised) 82%, var(--border-subtle));
-  box-shadow: 0 0 0 1px color-mix(in oklch, var(--border-subtle) 76%, transparent);
-}
-
-.md-body .md-web-link-icon > img:not([data-icon-kind="mono"]) {
-  filter: drop-shadow(0 0 0.8px rgb(24 24 27 / 0.72));
-}
-
-html[data-theme="dark"] .md-body .md-web-link-icon > img:not([data-icon-kind="mono"]) {
-  filter: drop-shadow(0 0 0.8px rgb(255 255 255 / 0.68));
+@media (hover: hover) {
+  .md-body .md-web-link:hover,
+  .md-body a.md-text-link:hover { color: var(--codex-link-primary-text-hover); }
 }
 
 .md-prose .md-inline-option-list {

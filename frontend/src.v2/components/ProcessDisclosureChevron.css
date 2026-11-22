@@ -1,0 +1,16 @@
+/* Native Hc2f process disclosure chevron: 14x14px glyph, 300ms standard-decelerate transform only. */
+.mc-process-disclosure[data-source-icon="Hc2f"] {
+  flex-shrink: 0;
+  transform-origin: center;
+  transition: transform 300ms cubic-bezier(.4, 0, .2, 1);
+}
+
+.mc-process-disclosure[data-source-icon="Hc2f"][data-expanded="true"] {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduced-motion="false"]) .mc-process-disclosure[data-source-icon="Hc2f"] {
+    transition: none;
+  }
+}

@@ -15,7 +15,7 @@ import type {
   InspectorEntry,
 } from "./types";
 import { canonicalWorkspacePath } from "../lib/workspace-display";
-import { workspaceRootsEqual } from "../lib/workspace-path";
+import { workspaceFilePathComparisonKey, workspaceRootsEqual } from "../lib/workspace-path";
 import { promptCacheEffectivePromptTokens, promptCacheOrdinaryInputTokens } from "../chat/cacheUsage";
 import { desktop } from "../desktop/runtime";
 import { toBackendPermissionMode } from "../protocol/permissions";
@@ -1080,9 +1080,37 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
     set((s) => {
       return updateMessagesForConversation(s, conversationId, (messages) => {
         const idx = findOpenAssistantIndexForMessage(messages, messageId);
-        if (idx < 0) return null;
+        if (idx < 0 || attachments.length === 0) return null;
+        const message = messages[idx];
+        const owner = conversationId || s.conversationId;
+        const workspaceRoot = conversationWorkspacePath(s.conversations.find((conversation) => conversation.id === owner))
+          || (owner === s.conversationId ? s.workingDirectory : "");
+        const merged = [...(message.replyAttachments ?? [])];
+        const indices = new Map(merged.map((attachment, index) => [workspaceFilePathComparisonKey(attachment.path, workspaceRoot), index]));
+        let changed = false;
+        // Each tool result carries its own files. Keep the whole turn's
+        // deliveries, and keep an inspection from replacing a delivered file.
+        for (const attachment of attachments) {
+          const key = workspaceFilePathComparisonKey(attachment.path, workspaceRoot);
+          if (!key) continue;
+          const existingIndex = indices.get(key);
+          if (existingIndex === undefined) {
+            indices.set(key, merged.length);
+            merged.push(attachment);
+            changed = true;
+            continue;
+          }
+          const existing = merged[existingIndex];
+          if (existing.purpose === "output" && attachment.purpose !== "output") continue;
+          if (existing.path === attachment.path && existing.size === attachment.size
+            && existing.isImage === attachment.isImage && existing.purpose === attachment.purpose) continue;
+          merged[existingIndex] = { ...existing, ...attachment };
+          changed = true;
+        }
+        if (!changed) return null;
         const next = messages.slice();
-        next[idx] = { ...next[idx], replyAttachments: attachments };
+        next[idx] = { ...message, replyAttachments: merged };
+        inheritMessageTopology(messages, next, idx);
         return next;
       });
     }),

@@ -125,6 +125,53 @@ describe("InlineDiff", () => {
     expect(diff().queryByRole("button", { name: /行未修改内容/ })).toBeNull();
   });
 
+  it("keeps all carried context in the simple process preview without leading or trailing unmodified controls", () => {
+    const patch = ["--- a/genghis-xiongnu.html", "+++ b/genghis-xiongnu.html", "@@ -42,7 +42,7 @@",
+      " first carried line", " second carried line", " <script>", "-/* old script */", "+/* new script */",
+      " first trailing line", " second trailing line", " third trailing line"].join("\n");
+    render(<InlineDiff patch={patch} contextLines={1} hunkSeparators="simple" />);
+    expect(diffContent().querySelector('.inline-diff-file[data-hunk-separators="simple"]')).toBeTruthy();
+    expect(diffContent().querySelectorAll(".inline-diff-line-context")).toHaveLength(6);
+    expect(diff().getByText("first carried line")).toBeTruthy();
+    expect(diff().getByText("third trailing line")).toBeTruthy();
+    expect(diffContent().querySelector(".inline-diff-context-gap")).toBeNull();
+    expect(diff().queryByRole("button", { name: /行未修改内容/ })).toBeNull();
+    expect(diffContent().querySelector(".inline-diff-hunk-separator")).toBeNull();
+    expect([...diffContent().querySelectorAll(".inline-diff-number")].map(line => line.textContent))
+      .toEqual(["42", "43", "44", "45", "45", "46", "47", "48"]);
+    expect(diffContent().textContent).not.toContain("@@");
+    expect(diffContent().textContent).not.toContain("行未修改");
+  });
+
+  it("uses the native addition coordinates for one empty simple separator only between distant hunks", () => {
+    render(<InlineDiff patch={[
+      "@@ -30,3 +30,4 @@", " first context", "-old one", "+new one", "+extra line", " last first-hunk context",
+      "@@ -722,2 +725,2 @@", " later context", "-old later", "+new later",
+      "@@ -724 +727 @@", "-adjacent old", "+adjacent new",
+    ].join("\n")} contextLines={0} hunkSeparators="simple" />);
+    const separators = diffContent().querySelectorAll(".inline-diff-hunk-separator");
+    expect(separators).toHaveLength(1);
+    expect(separators[0].textContent).toBe("");
+    expect(separators[0].getAttribute("aria-hidden")).toBe("true");
+    expect(separators[0].previousElementSibling?.textContent).toContain("last first-hunk context");
+    expect(separators[0].nextElementSibling?.textContent).toContain("later context");
+    expect(diffContent().querySelectorAll(".inline-diff-line-context")).toHaveLength(3);
+    expect(diffContent().querySelector(".inline-diff-context-gap")).toBeNull();
+    expect(diff().queryByRole("button", { name: /行未修改内容/ })).toBeNull();
+    expect([...diffContent().querySelectorAll(".inline-diff-number")].map(line => line.textContent))
+      .toEqual(["30", "31", "31", "32", "33", "725", "723", "726", "724", "727"]);
+  });
+
+  it.each([
+    ["@@ -10 +10,0 @@", "-deleted", "@@ -11 +11 @@", "-old", "+new"],
+    ["@@ -10 +10 @@", "-old", "+new", "@@ -11 +10,0 @@", "-deleted"],
+  ])("does not insert a simple gap beside an adjacent zero-addition hunk", (...lines) => {
+    render(<InlineDiff patch={lines.join("\n")} hunkSeparators="simple" />);
+    expect(diffContent().querySelector(".inline-diff-hunk-separator")).toBeNull();
+    expect(diffContent().querySelectorAll(".inline-diff-line-removed")).toHaveLength(2);
+    expect(diffContent().querySelectorAll(".inline-diff-line-added")).toHaveLength(1);
+  });
+
   it("colors changes and retained context with each actual file's language", () => {
     render(<InlineDiff patch={[
       "diff --git a/app.ts b/app.ts", "--- a/app.ts", "+++ b/app.ts", "@@ -1,2 +1,2 @@", " const stable = true;", "-const value = 0;", "+const value = 1;",

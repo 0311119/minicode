@@ -16,6 +16,8 @@ const { openArtifactPreview } = vi.hoisted(() => {
 vi.mock("./openAttachmentPreview", () => ({ openArtifactPreview, openAttachmentPreview: vi.fn(), openWorkspaceFilePreview: vi.fn(), openLocalFilePreview: vi.fn() }));
 
 const assistant = (blocks: ContentBlock[], patch: Partial<ChatMessage> = {}): ChatMessage => ({ id: "assistant", role: "assistant", content: "", timestamp: 100_000, artifacts: [], blocks, ...patch });
+const addedDiffLines = (container: HTMLElement) => Array.from(container.querySelectorAll(".inline-diff-render-scope"))
+  .flatMap(scope => Array.from(scope.shadowRoot!.querySelectorAll(".inline-diff-line-added .inline-diff-text"), line => line.textContent));
 beforeEach(() => {
   releaseConversationReadingState("owner");
   openArtifactPreview.mockClear();
@@ -77,12 +79,18 @@ describe("Codex item, output and reading projection", () => {
         { path: "b.ts", plus: 1, minus: 1, patch: "@@ -1 +1 @@\n-old-b\n+new-b" },
       ] } } }])], false)[0];
     const first = render(<ChatTurn turn={turn} conversationId="owner" isTranscriptMode />);
-    fireEvent.click(screen.getByRole("button", { name: "展开活动详情" }));
+    expect(screen.queryByRole("button", { name: "展开活动详情" })).toBeNull();
+    expect(screen.getByRole("button", { name: "展开 a.ts 的修改" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("button", { name: "展开 b.ts 的修改" }).getAttribute("aria-expanded")).toBe("false");
+    expect(addedDiffLines(first.container)).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: "展开 a.ts 的修改" }));
-    expect(Array.from(first.container.querySelectorAll(".inline-diff-line-added .inline-diff-text"), line => line.textContent)).toEqual(["new-a"]);
+    expect(addedDiffLines(first.container)).toEqual(["new-a"]);
+    expect(screen.getByRole("button", { name: "展开 b.ts 的修改" }).getAttribute("aria-expanded")).toBe("false");
     first.unmount();
     const second = render(<ChatTurn turn={turn} conversationId="owner" isTranscriptMode />);
-    expect(Array.from(second.container.querySelectorAll(".inline-diff-line-added .inline-diff-text"), line => line.textContent)).toEqual(["new-a"]);
+    expect(addedDiffLines(second.container)).toEqual(["new-a"]);
+    expect(screen.getByRole("button", { name: "收起 a.ts 的修改" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("button", { name: "展开 b.ts 的修改" }).getAttribute("aria-expanded")).toBe("false");
   });
 
   it("places a quote above the separate text bubble", () => {

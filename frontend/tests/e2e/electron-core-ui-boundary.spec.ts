@@ -7,6 +7,8 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { electronFrontendEnv, frontendFile, hostShellCommand, pickComposerFiles } from "./electron-fixtures";
+import { pathToFileURL } from "node:url";
 
 type Fact = Record<string, any>;
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -38,12 +40,12 @@ class Provider {
       if (index === 0) {
         if (route.startsWith("CORE_UI_APPROVAL")) await new Promise<void>(resolve => this.gates.set(route + ":start", resolve));
         const code = route.startsWith("CORE_UI_APPROVAL")
-          ? `text(await tools.run_command({command:${JSON.stringify(route === "CORE_UI_APPROVAL_DENY" ? "Set-Content -LiteralPath approval-denied-must-not-exist.txt -Value CORE_UI_DENIED_WRITTEN" : "Write-Output CORE_UI_APPROVAL_EXECUTED")}, sandbox_permissions:"require_escalated", justification:"Run the isolated UI acceptance marker", yield_time_ms:10000}));`
+          ? `text(await tools.run_command({command:${JSON.stringify(route === "CORE_UI_APPROVAL_DENY" ? hostShellCommand("Set-Content -LiteralPath approval-denied-must-not-exist.txt -Value CORE_UI_DENIED_WRITTEN", "printf '%s\\n' CORE_UI_DENIED_WRITTEN > approval-denied-must-not-exist.txt") : hostShellCommand("Write-Output CORE_UI_APPROVAL_EXECUTED", "printf '%s\\n' CORE_UI_APPROVAL_EXECUTED"))}, sandbox_permissions:"require_escalated", justification:"Run the isolated UI acceptance marker", yield_time_ms:10000}));`
           : route === "CORE_UI_AGENT" ? 'text(await tools.task({description:"Verify exact model override",agent_type:"core-ui-override",prompt:"CORE_UI_AGENT_CHILD: Read first.txt and report the real bytes.",read_only:true}));'
           : route === "CORE_UI_AGENT_CHILD" ? 'text(await tools.read_file({file_path:"first.txt"}));'
           : route === "CORE_UI_INTERRUPT" ? 'text(await tools.read_file({file_path:"first.txt"})); await new Promise(resolve => setTimeout(resolve,60000)); text("CORE_UI_MUST_NOT_COMPLETE");'
           : route === "CORE_UI_DIFF" ? 'text(await tools.read_file({file_path:"first.txt"})); text(await tools.read_file({file_path:"second.txt"})); text(await tools.edit_file({file_path:"first.txt",old_string:"FIRST_BASELINE",new_string:"FIRST_EDITED"})); text(await tools.edit_file({file_path:"second.txt",old_string:"SECOND_BASELINE",new_string:"SECOND_EDITED"}));'
-          : 'text(await tools.read_file({file_path:"first.txt"})); text(await tools.run_command({command:"Write-Output CORE_UI_REAL_STDOUT; Write-Error CORE_UI_REAL_STDERR -ErrorAction Continue; exit 7",yield_time_ms:10000}));';
+          : `text(await tools.read_file({file_path:"first.txt"})); text(await tools.run_command({command:${JSON.stringify(hostShellCommand("Write-Output CORE_UI_REAL_STDOUT; Write-Error CORE_UI_REAL_STDERR -ErrorAction Continue; exit 7", "printf '%s\\n' CORE_UI_REAL_STDOUT; printf '%s\\n' CORE_UI_REAL_STDERR >&2; exit 7"))},yield_time_ms:10000}));`;
         call("tool_exec", { yield_time_ms: route === "CORE_UI_INTERRUPT" ? 0 : 10000, code });
       } else if (report?.status === "running") call("tool_wait", { cell_id: report.cell_id, yield_time_ms: 1000 });
       else if (route === "CORE_UI_FAILED") {
@@ -81,7 +83,7 @@ test("core desktop ownership, approvals, disclosure, failure recovery and indepe
   const shim = path.join(profile, "inactive-entry.cjs"); await writeFile(shim, `const {app,BrowserWindow}=require('electron'); app.commandLine.appendSwitch('disable-renderer-backgrounding'); BrowserWindow.prototype.show=function(){this.showInactive()}; BrowserWindow.prototype.focus=function(){}; require(${JSON.stringify(path.join(root, "desktop/main.js"))}); globalThis.__coreQaReload=()=>require(${JSON.stringify(path.join(root, "desktop/window-manager.js"))}).reloadWindow(BrowserWindow.getAllWindows()[0]);`);
   const { ELECTRON_RUN_AS_NODE: _node, ...environment } = process.env;
   const app = await electron.launch({ executablePath: createRequire(path.join(root, "desktop/package.json"))("electron"), args: [shim], cwd: path.join(root, "desktop"), env: {
-    ...environment, MINICODE_USER_DATA_DIR: profile, MINICODE_STATE_ROOT: profile, MINICODE_CONFIG_DIR: config, MINICODE_BACKEND_PORT: String(await freePort()), MINICODE_FRONTEND_URL: "", MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",
+    ...environment, MINICODE_USER_DATA_DIR: profile, MINICODE_STATE_ROOT: profile, MINICODE_CONFIG_DIR: config, MINICODE_BACKEND_PORT: String(await freePort()), ...electronFrontendEnv(), MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",
     MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "no-system.toml"), MINICODE_REQUIREMENTS_FILE: path.join(profile, "no-requirements.toml"), MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"),
     LLM_PROVIDER: "custom", CUSTOM_API_KEY: "core-ui-key", CUSTOM_BASE_URL: providerUrl, CUSTOM_MODEL: models[0], CUSTOM_WIRE_API: "chat", CUSTOM_REASONING_EFFORT: "", CUSTOM_SMALL_FAST_MODEL: "",
     OPENAI_API_KEY: "", OPENAI_BASE_URL: "", OPENAI_MODEL: "", ANTHROPIC_API_KEY: "", ANTHROPIC_BASE_URL: "", ANTHROPIC_MODEL: "", PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8",
@@ -127,22 +129,31 @@ test("core desktop ownership, approvals, disclosure, failure recovery and indepe
     await expect(page.getByRole("button", { name: "停止当前回复", exact: true })).toHaveCount(0); await expect(page.locator('[data-session-row][data-active="true"] .session-status-spinner')).toHaveCount(0); };
   const send = async (route: string) => { const at = Date.now(); await input().fill(route); await input().press("Enter"); await expect(input()).toHaveText(""); timings.push({ name: route + ":composer-ack", ms: Date.now() - at });
     await expect.poll(() => provider.requests.some(request => request.route === route), { timeout: 30_000 }).toBe(true); };
-  const attach = async () => { const chooser = page.waitForEvent("filechooser"); await page.getByRole("button", { name: "添加文件等内容", exact: true }).click(); await page.getByRole("menuitem", { name: "文件和文件夹", exact: true }).click(); await (await chooser).setFiles(attachment); await expect.poll(async () => (await state()).attachments[0]?.status).toBe("ready"); };
+  let attachmentPickCount = 0;
+  const attach = async () => { await pickComposerFiles(app, page, [attachment], path.join(evidence, `native-attachment-picker-${attachmentPickCount++}.json`)); await expect.poll(async () => (await state()).attachments[0]?.status).toBe("ready"); };
   let failure: unknown;
   try {
-    await ready(); await reload(); expect(page.url()).toContain("/dist/index.html");
+    await ready(); await reload(); expect(page.url()).toBe(pathToFileURL(frontendFile()).href);
     if (process.env.MINICODE_CORE_UI_TAIL_ONLY !== "1") {
     const approvalOwner = await create("confirm");
     await expect(page.locator(".composer-model-controls .composer-model-select")).toHaveCount(1);
     const menuAt = Date.now(); await page.locator(".composer-model-select").click();
-    await expect(page.getByRole("slider", { name: "推理强度", exact: true })).toBeVisible(); timings.push({ name: "model-effort-menu", ms: Date.now() - menuAt });
-    await capture("01-combined-model-effort-menu"); await page.getByRole("button", { name: "选择模型", exact: true }).click(); await capture("02-model-choices");
-    await page.getByRole("option", { name: selectedFixtureModel, exact: true }).click(); await expect.poll(async () => (await state()).model).toBe(selectedFixtureModel);
+    await expect(page.getByRole("menuitem", { name: "推理强度", exact: true })).toBeVisible(); timings.push({ name: "model-effort-menu", ms: Date.now() - menuAt });
+    await capture("01-model-effort-view");
+    const modelChoices = page.getByRole("group", { name: "选择模型", exact: true });
+    await page.getByRole("menuitem", { name: "选择模型", exact: true }).click();
+    await expect(modelChoices).toBeVisible(); await capture("02-model-choices");
+    await modelChoices.getByRole("menuitemradio", { name: selectedFixtureModel, exact: true }).click(); await expect.poll(async () => (await state()).model).toBe(selectedFixtureModel);
     await expect.poll(async () => (await state()).effort).toBe(selectedFixtureModel === models[1] ? "low" : "medium");
-    await expect(page.getByRole("listbox", { name: "选择模型", exact: true })).toHaveCount(0);
-    await page.locator(".composer-model-select").press("Escape"); await expect(page.locator(".composer-model-select")).toHaveAttribute("aria-expanded", "false");
+    const modelEffort = page.getByRole("menuitem", { name: "推理强度", exact: true });
+    await expect(modelEffort).toBeFocused();
+    await modelEffort.press("Escape"); await expect(modelChoices).toHaveCount(0);
+    await expect(page.locator(".composer-model-select")).toHaveAttribute("aria-expanded", "false");
+    await expect(page.locator(".composer-model-select")).toBeFocused();
     await page.locator(".composer-model-select").click();
-    await page.getByRole("slider", { name: "推理强度", exact: true }).press("End"); await page.getByRole("slider", { name: "推理强度", exact: true }).press("Escape");
+    await page.getByRole("menuitem", { name: "推理强度", exact: true }).press("ArrowRight");
+    await page.getByRole("menuitem", { name: "推理强度", exact: true }).press("ArrowRight");
+    await page.getByRole("menuitem", { name: "推理强度", exact: true }).press("Escape");
     await expect.poll(async () => (await state()).effort).toBe("high"); checks.push("single model+effort control uses actual model/effort WS commands");
     await send("CORE_UI_APPROVAL"); await expect.poll(() => provider.gates.has("CORE_UI_APPROVAL:start")).toBe(true);
     await input().fill("PRESERVE_APPROVAL_DRAFT"); await attach(); provider.release("CORE_UI_APPROVAL:start");
@@ -156,8 +167,17 @@ test("core desktop ownership, approvals, disclosure, failure recovery and indepe
     await expect(page.getByText("CORE_UI_APPROVAL_DONE", { exact: true })).toBeVisible({ timeout: 30_000 }); await idle(approvalOwner); await capture("04-approved-idle-draft-attachment");
     expect(wire.some(event => !event.outbound && event.type === "control_request" && (event.conversation_id === approvalOwner || event.request?.conversation_id === approvalOwner))).toBe(true);
     expect(provider.requests.find(request => request.route === "CORE_UI_APPROVAL")!.body).toMatchObject({ model: selectedFixtureModel, reasoning_effort: "high" }); checks.push("real escalation approval replaces composer and restores owned draft/attachment across conversation switches");
-    await page.locator(".composer-model-select").click(); await page.getByRole("button", { name: "重置为默认", exact: true }).click();
+    await page.locator(".composer-model-select").click();
+    await page.getByRole("menuitem", { name: "选择模型", exact: true }).click();
+    await modelChoices.getByRole("menuitemradio", { name: "默认", exact: true }).click();
     await expect.poll(async () => { const s = await state(); return [s.model, s.effort]; }).toEqual([models[0], "medium"]);
+    await expect(modelEffort).toBeFocused();
+    await page.getByRole("menuitem", { name: "选择模型", exact: true }).click();
+    const defaultModel = modelChoices.getByRole("menuitemradio", { name: "默认", exact: true });
+    await expect(defaultModel).toHaveAttribute("aria-checked", "true");
+    await defaultModel.press("Escape");
+    await expect(modelChoices).toHaveCount(0);
+    await expect(page.locator(".composer-model-select")).toBeFocused();
     await expect(input()).toHaveText("PRESERVE_APPROVAL_DRAFT"); expect((await state()).attachments[0]?.name).toBe("draft-attachment.txt");
     await capture("04a-project-model-default-restored"); checks.push("unsupported effort selects the new model default and reset restores the actual project pair without clearing draft or attachment");
     const denyOwner = await create("confirm"); await send("CORE_UI_APPROVAL_DENY"); await expect.poll(() => provider.gates.has("CORE_UI_APPROVAL_DENY:start")).toBe(true);

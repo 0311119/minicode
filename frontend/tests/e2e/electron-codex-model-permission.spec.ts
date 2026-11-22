@@ -144,23 +144,29 @@ class DesktopRun {
     await expect.poll(() => this.state().then(state => state.owner)).toBe(owner);
   }
   async power() {
-    const slider = this.page.getByRole("slider", { name: "推理强度", exact: true });
+    const slider = this.page.getByRole("menuitem", { name: "推理强度", exact: true });
     if (!await slider.isVisible()) await this.page.getByRole("button", { name: /^模型与推理强度：/ }).click();
     await expect(slider).toBeVisible(); return slider;
   }
   async models() {
     await this.power();
-    await expect(this.page.getByRole("listbox", { name: "选择模型", exact: true })).toBeVisible();
+    await this.page.getByRole("menuitem", { name: "选择模型", exact: true }).click();
+    await expect(this.page.getByRole("group", { name: "选择模型", exact: true })).toBeVisible();
   }
   async chooseModel(model: string, effort: string, screenshot?: string) {
     const mark = this.wire.length; await this.models(); if (screenshot) await this.capture(screenshot);
-    await this.page.getByRole("option", { name: model, exact: true }).click();
+    await this.page.getByRole("menuitemradio", { name: model, exact: true }).click();
     const command = await this.semantic(mark, "llm.model.set", "model.set");
     expect(command).toMatchObject({ model, selection_mode: "model" }); await this.selection(model, effort, "model");
   }
   async extremeEffort(key: "Home" | "End", effort: string) {
-    const mark = this.wire.length, model = (await this.state()).model;
-    await (await this.power()).press(key); await this.semantic(mark, "llm.config.set", "effort"); await this.selection(model, effort, "model");
+    const mark = this.wire.length, state = await this.state(), model = state.model;
+    const levels = state.options.find((option: Fact) => option.model === model).reasoningEffortLevels as string[];
+    const current = levels.indexOf(state.effort);
+    const steps = key === "Home" ? current : levels.length - 1 - current;
+    const control = await this.power();
+    for (let index = 0; index < steps; index++) await control.press(key === "Home" ? "ArrowLeft" : "ArrowRight");
+    await this.semantic(mark, "llm.config.set", "effort"); await this.selection(model, effort, "model");
   }
   async record(owner: string, name: string) {
     const manifest = JSON.parse(await readFile(path.join(this.profile, "data/conversations", `${owner}.manifest.json`), "utf8"));
@@ -195,12 +201,12 @@ class DesktopRun {
     else { expect(this.wire.slice(mark).filter(frame => frame.outbound && frame.type === "conversation.permission_mode.set")).toEqual([]); expect((await this.state()).permission).toBe(before.permission); }
     await expect(this.input()).toHaveText(before.draft);
   }
-  input() { return this.page.locator('.composer-input-region [role="textbox"]').first(); }
+  input() { return this.page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true }); }
   async attach(name: string) {
     const files = await this.page.evaluateHandle(name => {
       const data = new DataTransfer(); data.items.add(new File(["model menu draft attachment"], name, { type: "text/plain" })); return data;
     }, name);
-    await this.page.locator(".composer-container").first().dispatchEvent("drop", { dataTransfer: files });
+    await this.page.locator(".composer-container:visible").dispatchEvent("drop", { dataTransfer: files });
     await files.dispose();
     await expect.poll(() => this.state().then(state => state.attachments)).toMatchObject([{ name, status: "ready" }]);
     return (await this.state()).attachments;
@@ -291,12 +297,12 @@ test("Model defaults, supported effort and Full access through the actual offscr
     });
     await run.scenario(scenarios[2], async () => {
       const mark = run.wire.length; await run.models();
-      await run.capture("07-before-project-default.png"); await run.page.getByRole("option", { name: "默认", exact: true }).click();
+      await run.capture("07-before-project-default.png"); await run.page.getByRole("menuitemradio", { name: "默认", exact: true }).click();
       expect(await run.semantic(mark, "llm.model.set", "model.set")).toMatchObject({ selection_mode: "default" }); await run.selection(modelA, "medium", "default");
       await run.capture("08-project-default-a-medium-slider.png"); await run.models();
-      await expect(run.page.getByRole("option", { name: /默认/ })).toHaveAttribute("aria-selected", "true");
-      await expect(run.page.getByText("推荐模型集", { exact: true })).toHaveCount(0); await run.capture("09-default-option-selected.png");
-      await run.page.getByRole("listbox", { name: "选择模型", exact: true }).press("Escape");
+      await expect(run.page.getByRole("menuitemradio", { name: "默认", exact: true })).toHaveAttribute("aria-checked", "true");
+      await expect(run.page.getByText("推荐模型集", { exact: true })).toBeVisible(); await run.capture("09-default-option-selected.png");
+      await run.page.getByRole("group", { name: "选择模型", exact: true }).press("Escape");
       await run.probe("default_warm", modelA, "medium");
       expect((await run.record(ownerA, "project-default-persisted")).model_selection).toMatchObject({ model: modelA, reasoning_effort: "medium", selection_mode: "default" });
       expect(JSON.parse(await readFile(path.join(run.profile, "settings.json"), "utf8")).llm.custom).toMatchObject({ model: modelA, reasoning_effort: "medium" });
@@ -336,7 +342,7 @@ test("Model defaults, supported effort and Full access through the actual offscr
       await run.switchConversation("MODEL_QA_OWNER_A", ownerA); await run.selection(modelA, "medium", "default");
       await expect.poll(() => run.state().then(state => state.defaults.conversationId)).toBe(ownerA);
       await expect(run.input()).toHaveText("UNSENT_MODEL_OWNER_A"); expect((await run.state()).attachments).toEqual(attachments);
-      await run.models(); await expect(run.page.getByRole("option", { name: "默认", exact: true })).toHaveAttribute("aria-selected", "true"); await run.capture("18-cold-owner-a-project-default.png");
+      await run.models(); await expect(run.page.getByRole("menuitemradio", { name: "默认", exact: true })).toHaveAttribute("aria-checked", "true"); await run.capture("18-cold-owner-a-project-default.png");
       expect((await run.record(ownerA, "cold-owner-a-restored")).model_selection).toMatchObject({ model: modelA, reasoning_effort: "medium", selection_mode: "default" });
       await run.probe("owner_a_cold", modelA, "medium");
       await run.switchConversation("MODEL_QA_OWNER_B", ownerB); await run.selection(modelB, "high", "model");
@@ -346,9 +352,9 @@ test("Model defaults, supported effort and Full access through the actual offscr
     });
     await run.scenario(scenarios[6], async () => {
       await run.switchConversation("MODEL_QA_OWNER_A", ownerA); await run.input().fill("UNSENT_REJECTED_MODEL_DRAFT");
-      await run.models(); await run.page.getByRole("listbox", { name: "选择模型", exact: true }).press("Escape");
+      await run.models(); await run.page.getByRole("group", { name: "选择模型", exact: true }).press("Escape");
       await expect(run.page.getByRole("button", { name: /^模型与推理强度：/ })).toBeFocused();
-      await (await run.power()).press("Enter"); await expect(run.input()).toBeFocused();
+      await (await run.power()).press("Enter"); await expect(run.page.getByRole("button", { name: /^模型与推理强度：/ })).toBeFocused();
       const before = await run.state(), mark = run.wire.length;
       // An unavailable model cannot be selected in the UI. Exercise its real command rejection via the production action.
       const accepted = await run.page.evaluate(() => (window as any).__zustandStore.getState().setModelSelection({ mode: "model", model: "unavailable-audit-model" }));
@@ -374,7 +380,7 @@ test("Ultra and Full access have separate Continue, Full access and close choice
     await run.input().fill("UNSENT_ULTRA_PERMISSION_DRAFT"); await run.fullAccess(true);
     const dialog = () => run.page.getByRole("dialog", { name: "要将 Ultra 与完全访问搭配使用吗？", exact: true });
     await run.scenario(scenarios[0], async () => {
-      const mark = run.wire.length; await (await run.power()).press("End"); await expect(dialog()).toBeVisible(); await run.capture("01-ultra-full-access-close-dialog.png");
+      const mark = run.wire.length; await (await run.power()).press("ArrowRight"); await expect(dialog()).toBeVisible(); await run.capture("01-ultra-full-access-close-dialog.png");
       await dialog().press("Escape"); await expect(dialog()).toHaveCount(0); await run.selection(model, "high");
       expect((await run.state()).permission).toBe("bypass");
       expect(run.wire.slice(mark).filter(frame => frame.outbound && ["llm.config.set", "conversation.permission_mode.set"].includes(frame.type))).toEqual([]);
@@ -382,7 +388,7 @@ test("Ultra and Full access have separate Continue, Full access and close choice
     });
     await run.scenario(scenarios[1], async () => {
       const mark = run.wire.length, expectedDefault = (await run.state()).allowedPermissions.find((mode: string) => mode !== "bypass");
-      await (await run.power()).press("End"); await expect(dialog().getByRole("button", { name: "继续", exact: true })).toBeEnabled();
+      await (await run.power()).press("ArrowRight"); await expect(dialog().getByRole("button", { name: "继续", exact: true })).toBeEnabled();
       await run.capture("02-ultra-continue-restricted-dialog.png"); await dialog().getByRole("button", { name: "继续", exact: true }).click();
       await run.semantic(mark, "conversation.permission_mode.set", "conversation.permission_mode.set"); await run.semantic(mark, "llm.config.set", "effort"); await run.selection(model, "ultra", "model");
       expect((await run.state()).permission).toBe(expectedDefault);
@@ -393,7 +399,7 @@ test("Ultra and Full access have separate Continue, Full access and close choice
     });
     await run.scenario(scenarios[2], async () => {
       await run.extremeEffort("Home", "high"); await run.fullAccess(true);
-      const mark = run.wire.length; await (await run.power()).press("End"); await expect(dialog()).toBeVisible(); await run.capture("04-ultra-use-full-access-dialog.png");
+      const mark = run.wire.length; await (await run.power()).press("ArrowRight"); await expect(dialog()).toBeVisible(); await run.capture("04-ultra-use-full-access-dialog.png");
       await dialog().getByRole("button", { name: "使用完全访问", exact: true }).click(); await run.semantic(mark, "llm.config.set", "effort"); await run.selection(model, "ultra", "model");
       expect((await run.state()).permission).toBe("bypass"); expect(run.wire.slice(mark).filter(frame => frame.outbound && frame.type === "conversation.permission_mode.set")).toEqual([]);
       await expect(run.input()).toHaveText("UNSENT_ULTRA_PERMISSION_DRAFT"); await run.capture("05-ultra-with-full-access-draft.png");

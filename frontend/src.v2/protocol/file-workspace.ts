@@ -1,7 +1,7 @@
 import { getWebSocket } from "../hooks/useWebSocket";
 import type { AppStore, GitChangeFile, GitComparisonState, GitReviewSelection, WorkspaceFileOwner, WorkspaceFileTab } from "../stores/types";
 import type { GitReviewOptions } from "../chat/diff/git-review-options";
-import { normalizeWorkspacePath, workspacePathWithin, workspaceRootsEqual } from "../lib/workspace-path";
+import { normalizeWorkspacePath, workspaceRootsEqual } from "../lib/workspace-path";
 import { ApiError, apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "./api";
 import { workspaceRequestPath } from "./workspace-request-path";
 import type { ConversationBrowserTree } from "./conversation-browser";
@@ -38,9 +38,14 @@ export function workspaceFileAbsolutePath(owner: WorkspaceFileOwner, path: strin
   return normalizeWorkspacePath(`${root}/${value}`);
 }
 
+/** F5NH renders a static filesystem root for the Files tab's null path. */
+export function workspaceFileSystemRoot(root: string): string {
+  const path = root.startsWith("file:") ? decodeURIComponent(new URL(root).pathname) : normalizeWorkspacePath(root);
+  return path.match(/^\/?([a-z]:)(?:\/|$)/i)?.[1] ?? "/";
+}
+
 export function fileWorkspaceComparisonOwner(owner: WorkspaceFileOwner, root: string): WorkspaceFileOwner {
-  return workspacePathWithin(root, owner.executionCwd) ? owner
-    : { ...owner, conversationId: null, executionCwd: root, browserRoot: root };
+  return workspaceRootsEqual(root, owner.browserRoot) ? owner : { ...owner, browserRoot: root };
 }
 
 /** Refresh only an authoritative browser root, retaining the exact execution owner and file. */
@@ -49,7 +54,8 @@ export function reconcileWorkspaceFileReference(owner: WorkspaceFileOwner, path:
   const conversation = state.conversations.find(value => value.id === owner.conversationId);
   if (!owner.conversationId || !conversation?.projectlessBrowserRoot) return { owner, path };
   const canonical = fileWorkspaceOwner(state, owner.conversationId);
-  if (!workspaceRootsEqual(canonical.executionCwd, owner.executionCwd)
+  if (!workspaceRootsEqual(owner.browserRoot, owner.executionCwd)
+    || !workspaceRootsEqual(canonical.executionCwd, owner.executionCwd)
     || workspaceRootsEqual(canonical.browserRoot, owner.browserRoot)) return { owner, path };
   const absolute = workspaceFileAbsolutePath(owner, path);
   return { owner: { ...owner, browserRoot: canonical.browserRoot },
@@ -78,6 +84,7 @@ function fileUrl(owner: WorkspaceFileOwner, method: string, path?: string, param
     if (requestOwner.environment_id) url.searchParams.set("environment_id", requestOwner.environment_id);
   }
   url.searchParams.set(browserMethod ? "execution_cwd" : "workspace_root", owner.conversationId ? owner.executionCwd : owner.browserRoot);
+  if (browserMethod) url.searchParams.set("browser_root", owner.browserRoot);
   if (path !== undefined) url.searchParams.set("path", workspaceRequestPath(path, owner.browserRoot));
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   return url;

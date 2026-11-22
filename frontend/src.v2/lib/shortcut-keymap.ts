@@ -14,7 +14,7 @@ const DEFAULT_ALIAS_ACTIONS = new Set<ShortcutActionId>([
   "leftSidebar", "previousTab", "nextTab", "previousConversation", "nextConversation",
 ]);
 const shadowableDefault = (action: ShortcutActionId) =>
-  DEFAULT_SHORTCUT_BINDINGS[action].length > 1 || DEFAULT_ALIAS_ACTIONS.has(action) || action === "copyLastCodeBlock";
+  DEFAULT_SHORTCUT_BINDINGS[action].length > 1 || DEFAULT_ALIAS_ACTIONS.has(action);
 const deduplicate = (bindings: string[]) => bindings.filter((binding, index) =>
   bindings.findIndex(other => shortcutsEqual(binding, other)) === index);
 const entriesFor = (keymap: ShortcutKeymap, action: ShortcutActionId) => keymap.filter(entry => entry.command === action);

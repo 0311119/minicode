@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
+import { installAppThemeTokens } from "../../test/app-theme-tokens";
 import * as Monaco from "monaco-editor/editor/editor.api.js";
 import { TokenizationRegistry } from "monaco-editor/editor/common/languages.js";
 import { TokenMetadata } from "monaco-editor/editor/common/encodedTokenAttributes.js";
@@ -22,16 +22,17 @@ vi.hoisted(() => {
 
 await import("monaco-editor/languages/definitions/cpp/register.js");
 await import("monaco-editor/languages/definitions/javascript/register.js");
-const themeTokens = readFileSync("src.v2/styles/tokens.css", "utf8");
+let removeTokens: (() => void) | undefined;
 const applyThemeTokens = (theme: "light" | "dark") => {
-  const [darkTokens, lightTokens] = themeTokens.split('\n[data-theme="light"] {');
-  const source = theme === "light" ? darkTokens + lightTokens : darkTokens;
-  for (const [, name, value] of source.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) {
-    document.documentElement.style.setProperty(name, value.trim());
-  }
+  removeTokens ??= installAppThemeTokens();
+  document.documentElement.dataset.theme = theme;
 };
 
-afterEach(() => document.documentElement.removeAttribute("style"));
+afterEach(() => {
+  removeTokens?.(); removeTokens = undefined;
+  document.documentElement.removeAttribute("style");
+  document.documentElement.removeAttribute("data-theme");
+});
 
 describe("MiniCode native code syntax", () => {
   it("uses Source line, gutter and word colors on the shared active theme while preserving editor background and dirty models", async () => {

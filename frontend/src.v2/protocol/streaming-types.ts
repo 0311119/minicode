@@ -305,6 +305,8 @@ export interface ToolErrorInfo {
 }
 
 export interface ToolResultEvent {
+  mcp_source?: import("./mcp-tool-source").McpToolSource;
+  mcp_result?: import("./mcp-tool-result").McpToolResult;
   mcp_app_resource_uri?: string;
   mcp_app_ui?: ToolCallEvent["mcp_app_ui"];
   mcp_app?: import("./mcp-app-types").McpAppReceipt;
@@ -358,6 +360,7 @@ export interface ToolResultEvent {
   iteration_id?: string;
   phase?: "tool" | "approval" | "model" | "final" | "recover" | string;
   output_files?: Array<{
+    purpose?: "output";
     path: string;
     name?: string;
     size: number;

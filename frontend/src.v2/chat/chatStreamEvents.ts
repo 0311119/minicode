@@ -798,7 +798,7 @@ const applyChatStreamEvent = (
         item?: { id?: string; type?: string; text?: string; source?: string; status?: string; started_at?: number; finished_at?: number; delivery?: "async"; questions?: import("../stores/types").AsyncUserQuestion[] };
         finish_reason?: string;
         provider_raw?: Record<string, unknown>;
-        attachments?: Array<{ path: string; size: number; is_image: boolean }>;
+        attachments?: Array<{ path: string; size: number; is_image: boolean; purpose?: "output" | "tool_result" }>;
       };
       const messageId = eventMessageId(e);
       if (ev.item?.type === "context_compaction" && !messageId) {
@@ -831,6 +831,7 @@ const applyChatStreamEvent = (
           s.setFinalAnswerAttachments(
             conversationId,
             ev.attachments.map((attachment) => ({
+              ...(attachment.purpose ? { purpose: attachment.purpose } : {}),
               path: attachment.path,
               size: attachment.size,
               isImage: attachment.is_image,
@@ -1072,6 +1073,7 @@ const applyChatStreamEvent = (
           useAppStore.getState().setFinalAnswerAttachments(
             conversationId,
             e.output_files.map((file) => ({
+              purpose: file.purpose === "output" ? "output" : "tool_result",
               path: file.path,
               size: file.size,
               isImage: Boolean(file.is_image || file.mime_type?.startsWith("image/")),
@@ -1099,6 +1101,7 @@ const applyChatStreamEvent = (
         name: toolCall?.name,
         args: toolCall?.args,
         call_source: e.call_source ?? toolCall?.callSource,
+        mcp_source: e.mcp_source,
         status: e.status,
         is_error: e.is_error,
         summary: e.summary,

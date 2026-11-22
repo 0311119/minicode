@@ -13,6 +13,7 @@ import { SHORTCUT_DEFINITIONS } from "../lib/keyboard-shortcuts";
 import { queueHistoryShortcutIsStandard, routeQueuedMessageHistory } from "../composer/queued-message-undo";
 import { captureThreadActionOwner, executeThreadAction, THREAD_ACTION_IDS } from "../lib/thread-actions";
 import { isModalTarget, isTopLevelModalOpen } from "../lib/shortcut-context";
+import { cancelPendingCodeCopy } from "../chat/copyLastCodeBlock";
 import { currentNewConversationOptions } from "../lib/new-conversation";
 
 const announceViewMode = (mode: string) => {
@@ -219,6 +220,7 @@ export const useKeyboardShortcuts = () => {
     window.addEventListener("keydown", onFileSearch, true);
     window.addEventListener("keydown", onKey);
     return () => {
+      cancelPendingCodeCopy();
       window.removeEventListener("keydown", onFileSearch, true);
       window.removeEventListener("keydown", onKey);
     };

@@ -418,13 +418,10 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
         </nav>
       </aside>
 
-      <header className="settings-workspace-header" aria-hidden="true" />
-
       <section className="settings-center-main" ref={contentRef} onScroll={(event) => { if (!(activeTab === "general" && licensesOpen)) pagePositions.current.set(activeTab, event.currentTarget.scrollTop); }} aria-labelledby="settings-page-title">
-          <div className="settings-center-content">
-            {!(activeTab === "general" && licensesOpen) && <header className="settings-page-heading">
+            {!(activeTab === "general" && licensesOpen) && <div className="settings-page-header"><header className="settings-page-heading">
               <div className="settings-page-heading-copy">
-              <h2 id="settings-page-title">{activeTabMeta.label}</h2>
+              <h1 id="settings-page-title">{activeTab === "storage" ? tr("存储空间") : activeTabMeta.label}</h1>
               {documentationHref && <p>{activeTabMeta.description}{" "}<a
                 className="settings-learn-more" href={documentationHref} target="_blank" rel="noreferrer"
                 onClick={event => { event.preventDefault(); void import("../lib/open-preferred-target").then(({ openPreferredWebLink }) => openPreferredWebLink(documentationHref)); }}
@@ -440,7 +437,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
                   onBrowseDirectory={() => useAppStore.getState().toggleSkillsMarketplace("settings", activeTab === "skills" ? "skills" : "plugins")}
                 />}
               </div>
-            </header>}
+            </header></div>}
+          <div className="settings-center-content">
             {integrationOpen && <div className="settings-integration-controls"><nav className="settings-integration-tabs" aria-label={tr("插件能力")}>
               {([
                 { id: "plugins", label: tr("插件"), name: tr("已安装插件"), count: pluginCount },
@@ -467,7 +465,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
               {tab === "storage" && <StorageTab active={settingsOpen && tab === activeTab} />}
               {tab === "worktrees" && <WorktreesTab active={settingsOpen && tab === activeTab} />}
               {tab === "personalization" && <PersonalizationTab active={settingsOpen && tab === activeTab} />}
-              {tab === "shortcuts" && <ShortcutsTab active={settingsOpen && tab === activeTab} searchTarget={searchTarget?.tab === "shortcuts" ? searchTarget.title : undefined} />}
+              {tab === "shortcuts" && <ShortcutsTab active={settingsOpen && tab === activeTab} toolbarHost={toolbarHost} searchTarget={searchTarget?.tab === "shortcuts" ? searchTarget.title : undefined} />}
               {tab === "general" && (
                 <><div hidden={licensesOpen}><GeneralTab active={settingsOpen && tab === activeTab && !licensesOpen}
                   onOpenLicenses={() => { generalBeforeLicenses.current = contentRef.current?.scrollTop || 0; setLicensesOpen(true); }}

@@ -1,0 +1,35 @@
+import { createSourceIconFactory } from "../../lib/source-icon";
+import artwork from "./image-preview-artwork.json";
+
+const sourceIcon = createSourceIconFactory(artwork);
+
+export const ImageBadgeIcon = sourceIcon(["imageBadge16", "imageBadge20"]);
+export const DownloadIcon = sourceIcon(["download16", "download20"]);
+export const CloseIcon = sourceIcon(["close16", "close20"]);
+export const PreviousImageIcon = sourceIcon(["previous20"]);
+export const NextImageIcon = sourceIcon(["next20"]);
+export const ChevronDownIcon = sourceIcon(["chevronDown16"]);
+export const OpenInSidePanelIcon = sourceIcon(["openInSidePanel20"]);
+export const DragHandleIcon = sourceIcon(["dragHandle16"]);
+export const MarkupIcon = sourceIcon(["markup20"]);
+export const CommentIcon = sourceIcon(["comment20"]);
+export const RemoveBgIcon = sourceIcon(["removeBg20"]);
+export const EraseIcon = sourceIcon(["erase20"]);
+export const ResizeIcon = sourceIcon(["resize20"]);
+export const SelectToolIcon = sourceIcon(["select16"]);
+export const TextToolIcon = sourceIcon(["text16"]);
+export const ShapesToolIcon = sourceIcon(["shapes20"]);
+export const RectShapeIcon = sourceIcon(["rect16"]);
+export const CircleShapeIcon = sourceIcon(["circle16"]);
+export const LineShapeIcon = sourceIcon(["line16"]);
+export const ArrowShapeIcon = sourceIcon(["arrow16"]);
+export const UndoIcon = sourceIcon(["undo20"]);
+export const RedoIcon = sourceIcon(["redo20"]);
+export const TrashIcon = sourceIcon(["trash16"]);
+export const CheckIcon = sourceIcon(["check20"]);
+export const DocumentIcon = sourceIcon(["document16"]);
+export const RatioSquareIcon = sourceIcon(["ratioSquare20"]);
+export const RatioPortraitIcon = sourceIcon(["ratioPortrait20"]);
+export const RatioStoryIcon = sourceIcon(["ratioStory20"]);
+export const RatioLandscapeIcon = sourceIcon(["ratioLandscape20"]);
+export const RatioWidescreenIcon = sourceIcon(["ratioWidescreen20"]);

@@ -4,7 +4,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
-import { ChatContextCard, collectAttachments } from "./ChatContextCard";
+import { ChatContextCard } from "./ChatContextCard";
+import { collectConversationResourceProvenance } from "./conversationSources";
+import * as attachmentPreview from "./openAttachmentPreview";
 import { hydrateMessages } from "./transcriptHydration";
 import * as desktopRuntime from "../desktop/runtime";
 import type { EmbeddedBrowserState } from "../desktop/runtime";
@@ -64,7 +66,11 @@ describe("ChatContextCard", () => {
     expect(activate).toHaveBeenCalledWith("conv-new", "native-new");
   });
   beforeEach(() => {
+    localStorage.removeItem("minicode.thread-summary-panel-section-expanded-outputs");
+    localStorage.removeItem("minicode.thread-summary-panel-section-expanded-sources");
     useAppStore.setState({
+      conversations: [{ id: "conv-active", title: "Active", updatedAt: "", executionCwd: "C:\\Desktop\\MiniCode", workspaceRoot: "C:\\Desktop\\MiniCode" }],
+      conversationHistoryPages: {},
       appMode: "cowork",
       contextCardCollapsed: false,
       contextCardPinned: false,
@@ -72,9 +78,9 @@ describe("ChatContextCard", () => {
       defaultTerminalLocation: "bottom",
       conversationId: "conv-active",
       messages: [{
-        id: "assistant-1",
-        role: "assistant",
-        content: "Done [1]",
+        id: "user-1",
+        role: "user",
+        content: "[Layout guide](https://docs.example.com/layout)",
         timestamp: 1,
         artifacts: [],
         attachmentRefs: [{
@@ -149,13 +155,19 @@ describe("ChatContextCard", () => {
     expect(useAppStore.getState().rightStackTab).toBe("subagents");
   });
 
-  it("does not render the context card for text-only stream updates", () => {
+  it("keeps assistant text deltas out of the summary and responds to admitted resources", () => {
+    useAppStore.setState(state => ({ messages: [...state.messages, {
+      id: "assistant-stream", role: "assistant", content: "Working", timestamp: 2, isStreaming: true,
+    }] }));
     const onRender = vi.fn();
     render(<Profiler id="context" onRender={onRender}><ChatContextCard /></Profiler>);
     onRender.mockClear();
-    act(() => useAppStore.setState((state) => ({ messages: state.messages.map((message) => ({ ...message, content: message.content + " next" })) })));
+    act(() => useAppStore.setState(state => ({ messages: state.messages.map(message => message.role === "assistant"
+      ? { ...message, content: message.content + " next" } : message) })));
     expect(onRender).not.toHaveBeenCalled();
-    act(() => useAppStore.setState((state) => ({ messages: state.messages.map((message) => ({ ...message, content: "Done [1] [2]", citations: [...(message.citations ?? []), { source: "https://example.com/new", url: "https://example.com/new", title: "New source", range: [0, 0] }] })) })));
+    act(() => useAppStore.setState(state => ({ messages: [...state.messages, {
+      id: "user-new-source", role: "user", timestamp: 3, content: "[New source](https://example.com/new)",
+    }] })));
     expect(screen.getByText("New source")).toBeTruthy();
     expect(onRender).toHaveBeenCalled();
   });
@@ -172,8 +184,8 @@ describe("ChatContextCard", () => {
     expect(screen.getByText("后台任务")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "查看工作区：MiniCode" })).toBeNull();
     expect(screen.queryByRole("button", { name: "摘要操作" })).toBeNull();
-    expect(container.querySelector('.brand-icon-remote')?.getAttribute('src')).toContain('https://www.google.com/s2/favicons?domain=');
-    expect(container.querySelector('[data-brand="generic"] svg')).toBeTruthy();
+    expect(container.querySelector('.brand-icon-remote')).toBeNull();
+    expect(screen.getByRole('button', { name: '打开来源：Layout guide' }).querySelector('svg')).toBeTruthy();
   });
 
   it("does not create summary content from the workspace path alone", () => {
@@ -229,72 +241,28 @@ describe("ChatContextCard", () => {
     expect(screen.getByText("来源").closest(".mc-chat-context-card-body")?.hidden).toBe(false);
   });
 
-  it("renders provider document locations as informative non-web context", () => {
-    useAppStore.setState({
-      messages: [{
-        id: "assistant-document",
-        role: "assistant",
-        content: "Document-cited answer",
-        timestamp: 1,
-        artifacts: [],
-        attachmentRefs: [],
-        citations: [{
-          source: "anthropic:document:abc123",
-          title: "Architecture notes",
-          label: "Pages 2–3",
-          locationType: "page_location",
-          providerNative: true,
-          range: [2, 3],
-        }],
-      }],
-      subagents: [],
-      backgroundTasks: [],
-      terminalSessions: [],
-    });
-
-    render(<ChatContextCard />);
-
-    expect(screen.getByRole("note")).toBeTruthy();
-    expect(screen.getByText("Architecture notes")).toBeTruthy();
-    expect(screen.getByText("Pages 2–3")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /打开来源/ })).toBeNull();
-    expect(document.body.textContent).not.toContain("anthropic:document:abc123");
+  it("does not turn a citation-only document into an admitted source", () => {
+    const messages = [{ id: "assistant-document", role: "assistant" as const, content: "Document-cited answer", timestamp: 1,
+      citations: [{ source: "anthropic:document:abc123", title: "Architecture notes", label: "Pages 2–3",
+        locationType: "page_location", providerNative: true, range: [2, 3] as [number, number] }] }];
+    useAppStore.setState({ messages, subagents: [], backgroundTasks: [], terminalSessions: [] });
+    const original = JSON.stringify(messages);
+    const { container } = render(<ChatContextCard />);
+    expect(container.firstChild).toBeNull();
+    expect(JSON.stringify(useAppStore.getState().messages)).toBe(original);
   });
 
-  it("renders generated images as thumbnails and locates the image in chat", () => {
-    const scrollIntoView = vi.fn();
-    const target = document.createElement("div");
-    target.dataset.artifactId = "generated-image-1";
-    target.scrollIntoView = scrollIntoView;
-    document.body.appendChild(target);
-    useAppStore.setState({
-      messages: [{
-        id: "assistant-image",
-        role: "assistant",
-        content: "图像已经生成好了。",
-        timestamp: 1,
-        artifacts: [{
-          artifactId: "generated-image-1",
-          kind: "image",
-          summary: "生成的猫咪图片",
-          mediaType: "image/png",
-          url: "data:image/png;base64,iVBORw0KGgo=",
-        }],
-      }],
-      subagents: [],
-      backgroundTasks: [],
-    });
-
+  it("opens a genuine generated image in its owner preview", () => {
+    const preview = vi.spyOn(attachmentPreview, "openArtifactPreview").mockResolvedValue(undefined);
+    useAppStore.setState({ messages: [{ id: "assistant-image", role: "assistant", content: "图像已经生成好了。", timestamp: 1,
+      artifacts: [{ artifactId: "generated-image-1", kind: "image", summary: "生成的猫咪图片", mediaType: "image/png",
+        url: "data:image/png;base64,iVBORw0KGgo=", source: "image_generation" }] }], subagents: [], backgroundTasks: [] });
     const { container } = render(<ChatContextCard />);
-    const imageButton = screen.getByRole("button", { name: "查看生成文件：生成的猫咪图片" });
-    expect(container.querySelector('.mc-chat-context-source img')?.getAttribute("src"))
-      .toBe("data:image/png;base64,iVBORw0KGgo=");
-
-    fireEvent.click(imageButton);
-
-    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
-    expect(target.classList.contains("assistant-cell-artifact-context-target")).toBe(true);
-    target.remove();
+    expect(screen.getByText("生成的图像")).toBeTruthy();
+    expect(container.querySelector('.mc-chat-context-source img')?.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+    fireEvent.click(screen.getByRole("button", { name: "查看生成文件：生成的猫咪图片" }));
+    expect(preview).toHaveBeenCalledWith({ artifactId: "generated-image-1", name: "生成的猫咪图片", mediaType: "image/png",
+      kind: "image", conversationId: "conv-active", summary: "生成的猫咪图片" });
   });
 
   it("restores a cold-history generated image thumbnail from its signed artifact resource", () => {
@@ -307,6 +275,7 @@ describe("ChatContextCard", () => {
         timestamp: 1,
         artifacts: [{
           artifactId: "generated-history-image",
+          source: "image_generation",
           kind: "image",
           summary: "历史猫咪图片",
           mediaType: "image/png",
@@ -356,7 +325,7 @@ describe("ChatContextCard", () => {
     expect(src).toContain("conversation_id=conv-active");
   });
 
-  it("projects legacy tool-owned browser screenshots into the context card", () => {
+  it("keeps an ordinary browser screenshot in its tool record", () => {
     useAppStore.setState({
       isConnected: true,
       messages: [{
@@ -384,14 +353,11 @@ describe("ChatContextCard", () => {
     });
 
     const { container } = render(<ChatContextCard />);
-    expect(screen.getByRole("button", { name: "查看生成文件：Browser screenshot" })).toBeTruthy();
-    const src = container.querySelector('.mc-chat-context-source img')?.getAttribute("src") || "";
-    expect(src).toContain("/api/artifacts/raw");
-    expect(src).toContain("artifact_id=legacy-browser-shot");
-    expect(src).toContain("conversation_id=conv-active");
+    expect(container.firstChild).toBeNull();
+    expect(useAppStore.getState().messages[0].toolCalls?.[0].artifactId).toBe("legacy-browser-shot");
   });
 
-  it("merges sparse message artifact metadata with the richer tool record", () => {
+  it("keeps an unclassified sparse artifact out of outputs", () => {
     useAppStore.setState({
       isConnected: true,
       messages: [{
@@ -426,43 +392,21 @@ describe("ChatContextCard", () => {
     });
 
     const { container } = render(<ChatContextCard />);
-    expect(screen.getByRole("button", { name: "查看生成文件：页面截图" })).toBeTruthy();
-    const src = container.querySelector('.mc-chat-context-source img')?.getAttribute("src") || "";
-    expect(src).toContain("artifact_id=sparse-browser-shot");
+    expect(container.firstChild).toBeNull();
+    expect(useAppStore.getState().messages[0].artifacts?.[0].artifactId).toBe("sparse-browser-shot");
   });
 
   it("keeps uploaded attachments and generated artifacts in separate identity domains", () => {
-    const attachments = collectAttachments([{
-      id: "assistant-shared-id",
-      role: "assistant",
-      content: "两个资源共享后端 ID。",
-      timestamp: 1,
-      attachmentRefs: [{
-        id: "upload-reference",
-        artifactId: "shared-resource-id",
-        name: "输入参考图.png",
-        kind: "image",
-        mediaType: "image/png",
-      }],
-      artifacts: [{
-        artifactId: "shared-resource-id",
-        kind: "image",
-        summary: "生成结果图",
-        mediaType: "image/png",
-      }],
-    }], "conv-owner");
-
-    expect(attachments).toHaveLength(2);
-    expect(attachments.map((attachment) => attachment.id)).toEqual(expect.arrayContaining([
-      "attachment:shared-resource-id",
-      "artifact:shared-resource-id",
-    ]));
-    expect(attachments.find((attachment) => attachment.generated)?.label).toBe("生成结果图");
-    expect(attachments.find((attachment) => !attachment.generated)?.label).toBe("输入参考图.png");
-    expect(attachments.find((attachment) => attachment.source === "attachment")?.id)
-      .toBe("attachment:shared-resource-id");
-    expect(attachments.find((attachment) => attachment.source === "artifact")?.id)
-      .toBe("artifact:shared-resource-id");
+    const groups = collectConversationResourceProvenance([
+      { id: "user-shared-id", role: "user", content: "输入", timestamp: 1,
+        attachmentRefs: [{ id: "upload-reference", artifactId: "shared-resource-id", name: "输入参考图.png", kind: "image", mediaType: "image/png" }] },
+      { id: "assistant-shared-id", role: "assistant", content: "输出", timestamp: 2,
+        artifacts: [{ artifactId: "shared-resource-id", kind: "image", summary: "生成结果图", mediaType: "image/png", source: "image_generation" }] },
+    ], { conversationId: "conv-owner" });
+    expect(groups.sources).toHaveLength(1);
+    expect(groups.outputs).toHaveLength(1);
+    expect(groups.sources[0]).toMatchObject({ id: "attachment:conv-owner:shared-resource-id", label: "输入参考图.png", source: "attachment" });
+    expect(groups.outputs[0]).toMatchObject({ id: "artifact:conv-owner:shared-resource-id", label: "生成结果图", source: "artifact" });
   });
 
   it("keeps persisted orchestration outputs in the original records without adding normal context sources", () => {
@@ -481,8 +425,8 @@ describe("ChatContextCard", () => {
     }]);
     useAppStore.setState({ messages, subagents: [], backgroundTasks: [] });
     const original = JSON.stringify(messages);
-    const attachments = collectAttachments(messages, "conv-active");
-    expect(attachments).toEqual([]);
+    const groups = collectConversationResourceProvenance(messages, { conversationId: "conv-active" });
+    expect(groups).toEqual({ sources: [], outputs: [] });
 
     render(<ChatContextCard />);
     expect(screen.queryByRole("region", { name: "来源摘要" })).toBeNull();
@@ -496,33 +440,33 @@ describe("ChatContextCard", () => {
     const messages = hydrateMessages([{
       id: "assistant-deliverables",
       role: "assistant",
-      content: "报告已生成。",
+      content: "报告已生成。", completed_at: 2, terminal_status: "completed",
       blocks: [{ type: "tool_call", record: {
         id: "report-call", name: "tool_exec", args: {}, status: "success",
         artifactId: "report-log", artifactKind: "text", displaySummary: "Script completed", startedAt: 1,
-        outputFiles: [{ path: "reports/audit.md", name: "Script completed", size: 120 }],
+        outputFiles: [{ path: "reports/audit.md", name: "Script completed", size: 120, purpose: "output" }],
       } }],
-      reply_attachments: [{ path: "reports/audit.md" }],
+      reply_attachments: [{ path: "reports/audit.md", purpose: "output" }],
     }]);
     useAppStore.setState({ messages, subagents: [], backgroundTasks: [] });
-    const attachments = collectAttachments(messages, "conv-active");
-    expect(attachments).toHaveLength(1);
-    expect(attachments.find((item) => item.source === "workspace")).toMatchObject({
+    const { outputs } = collectConversationResourceProvenance(messages, { conversationId: "conv-active", workspaceRoot: "C:\\Desktop\\MiniCode" });
+    expect(outputs).toHaveLength(1);
+    expect(outputs.find((item) => item.source === "workspace")).toMatchObject({
       label: "audit.md", path: "reports/audit.md", conversationId: "conv-active",
     });
     render(<ChatContextCard />);
     expect(screen.getByRole("button", { name: "查看生成文件：audit.md" }).getAttribute("title")).toBe("reports/audit.md");
-    fireEvent.click(screen.getByRole("button", { name: "来源", exact: true }));
-    expect(screen.getByText("reports/audit.md")).toBeTruthy();
+    expect(screen.getByRole("region", { name: "输出内容摘要" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "来源摘要" })).toBeNull();
     expect(screen.queryByRole("button", { name: /^查看执行结果：代码执行输出/ })).toBeNull();
   });
 
   it.each(["absolute", "cwd-relative"] as const)("opens a projectless Recents %s file in the declared browser namespace", async pathKind => {
     const cwd = "C:/tasks/2026-10-25/markdown-alignment-check-md", base = "C:/tasks";
     const path = pathKind === "absolute" ? `${cwd}/outputs/alignment-check.md` : "outputs/alignment-check.md";
-    const messages = hydrateMessages([{ id: "generated-projectless", role: "assistant", content: "已生成文件。", timestamp: 1,
-      reply_attachments: [{ path }], blocks: [{ type: "tool_call", record: { id: "report", name: "tool_exec", args: {}, status: "success",
-        outputFiles: [{ path, name: "alignment-check.md", size: 43 }], startedAt: 1 } }] }]);
+    const messages = hydrateMessages([{ id: "generated-projectless", role: "assistant", content: "已生成文件。", timestamp: 1, completed_at: 2, terminal_status: "completed",
+      reply_attachments: [{ path, purpose: "output" }], blocks: [{ type: "tool_call", record: { id: "report", name: "tool_exec", args: {}, status: "success",
+        outputFiles: [{ path, name: "alignment-check.md", size: 43, purpose: "output" }], startedAt: 1 } }] }]);
     useAppStore.setState({ conversationId: "projectless", workingDirectory: cwd, conversations: [{ id: "projectless", title: "Task", updatedAt: "",
       workspaceRoot: "", executionCwd: cwd, projectlessBrowserRoot: base }], workspaceFileTabs: [], pendingConversationSwitchId: null,
       messages, subagents: [], backgroundTasks: [], terminalSessions: [], draft: "keep this draft" });
@@ -543,17 +487,15 @@ describe("ChatContextCard", () => {
     expect(useAppStore.getState().editorTabs).toBe(dirty);
   });
 
-  it("preserves explicit image metadata when its execution record is sparse", () => {
-    const attachments = collectAttachments([{
+  it("preserves an image generation receipt while its execution record is sparse", () => {
+    const { outputs } = collectConversationResourceProvenance([{
       id: "assistant-exec-image", role: "assistant", content: "图片已生成。", timestamp: 1,
-      artifacts: [{ artifactId: "exec-image", kind: "image", summary: "生成图片", mediaType: "image/png" }],
-      blocks: [{ type: "tool_call", record: {
-        id: "exec-image-call", name: "tool_exec", args: {}, status: "success",
-        artifactId: "exec-image", displaySummary: "Script completed", startedAt: 1,
-      } }],
-    }], "conv-active");
-    expect(attachments).toHaveLength(1);
-    expect(attachments[0]).toMatchObject({ kind: "image", label: "生成图片", executionResult: false, artifactId: "exec-image" });
+      artifacts: [{ artifactId: "exec-image", kind: "image", summary: "生成图片", mediaType: "image/png", source: "image_generation" }],
+      blocks: [{ type: "tool_call", record: { id: "exec-image-call", name: "tool_exec", args: {}, status: "success",
+        artifactId: "exec-image", displaySummary: "Script completed", startedAt: 1 } }],
+    }], { conversationId: "conv-active" });
+    expect(outputs).toHaveLength(1);
+    expect(outputs[0]).toMatchObject({ kind: "image", label: "生成图片", artifactId: "exec-image", mediaType: "image/png" });
   });
 
   it("opens a selected agent in the right sidebar", () => {
@@ -568,16 +510,12 @@ describe("ChatContextCard", () => {
     });
   });
 
-  it("opens uncategorized attachments in artifacts and web sources in browser", () => {
+  it("keeps an attachment without a target informative and opens the actual web source", () => {
     render(<ChatContextCard />);
 
-    fireEvent.click(screen.getByRole("button", { name: "查看附件：layout-reference.png" }));
-    expect(useAppStore.getState()).toMatchObject({ rightStackTab: "artifacts", rightPanelOpen: true });
+    expect(screen.getByText("layout-reference.png").closest("button")).toBeNull();
+    expect(useAppStore.getState()).toMatchObject({ rightStackTab: "tasks", rightPanelOpen: false });
 
-    act(() => {
-      useAppStore.setState({ rightPanelOpen: false });
-      useAppStore.getState().toggleContextCard(700);
-    });
     fireEvent.click(screen.getByRole("button", { name: "打开来源：Layout guide" }));
     expect(useAppStore.getState()).toMatchObject({
       rightStackTab: "browser",

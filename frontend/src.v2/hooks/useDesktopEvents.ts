@@ -17,6 +17,7 @@ import { isModalTarget, isTopLevelModalOpen } from "../lib/shortcut-context";
 import { browserOwnerId, projectBrowserWorkbenchEvent, readBrowserWorkbench, saveBrowserWorkbenchLayout } from "../stores/browser-workbench";
 import { automaticReadHolds, setThreadReadState } from "../chat/threadReadState";
 import { commandResultSucceeded } from "../protocol/ws-outbox";
+import { dispatchImagePreviewZoomCommand, imagePreviewIsOpen, subscribeImagePreviewContext, type ImagePreviewZoomCommand } from "../lib/image-preview-zoom";
 import { currentNewConversationOptions } from "../lib/new-conversation";
 
 const markViewedConversationRead = (isWindowFocused: () => boolean, pendingReads: Set<string>) => {
@@ -229,6 +230,7 @@ export const useDesktopEvents = () => {
       "find-previous-in-thread": () => findInActivePane("find-previous"),
       "previous-thread": () => navigateThread(-1),
       "next-thread": () => navigateThread(1),
+      "image-preview-zoom": event => dispatchImagePreviewZoomCommand((event as CustomEvent<ImagePreviewZoomCommand>).detail),
       "open-extensions-marketplace": () => {
         const store = useAppStore.getState();
         if (!store.skillsMarketplaceOpen) store.toggleSkillsMarketplace();
@@ -256,6 +258,7 @@ export const useDesktopEvents = () => {
         bottomPanelToggleEnabled: workspaceVisible,
         newProjectEnabled: !state.pendingConversationSwitchId,
         editorFocused: Boolean(document.activeElement?.closest(".monaco-editor")),
+        imagePreviewOpen: imagePreviewIsOpen(),
         accelerators: nativeMenuAccelerators(state.shortcutBindings),
         acceleratorBindings: nativeMenuBindings(state.shortcutBindings),
         shortcutOverrides: nativeShortcutOverrides(state.shortcutBindings),
@@ -268,6 +271,7 @@ export const useDesktopEvents = () => {
       void desktopRuntime.menu.setState(menuState);
     };
     updateMenuState();
+    const removeImagePreviewContext = subscribeImagePreviewContext(updateMenuState);
     const updateMenuAfterBlur = () => queueMicrotask(updateMenuState);
     document.addEventListener("focusin", updateMenuState);
     document.addEventListener("focusout", updateMenuAfterBlur);
@@ -330,10 +334,11 @@ export const useDesktopEvents = () => {
       }
       removeDeepLinkListener?.();
       removeMenuState();
+      removeImagePreviewContext();
       observeShortcutRecording.disconnect();
       if (desktopRuntime) {
         const state = useAppStore.getState();
-        void desktopRuntime.menu.setState({ terminalEnabled: false, bottomPanelToggleEnabled: false, newProjectEnabled: false, editorFocused: false,
+        void desktopRuntime.menu.setState({ terminalEnabled: false, bottomPanelToggleEnabled: false, newProjectEnabled: false, editorFocused: false, imagePreviewOpen: false,
           accelerators: nativeMenuAccelerators(state.shortcutBindings), acceleratorBindings: nativeMenuBindings(state.shortcutBindings), shortcutOverrides: nativeShortcutOverrides(state.shortcutBindings), shortcutRecording: false, workspaceRoot: state.workingDirectory });
       }
       document.removeEventListener("focusin", updateMenuState);

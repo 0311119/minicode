@@ -8,6 +8,7 @@ export const SHORTCUT_DEFINITIONS = [
   { id: "shortcutHelp", nativeId: "showKeyboardShortcuts", label: "快捷键", description: "查看当前快捷键与消息发送方式。", action: "Keyboard Shortcuts", defaultBinding: "Mod+Slash" },
   { id: "promptHistory", label: "提示词历史", description: "在输入框中查找历史提示词。", action: "Prompt history", defaultBinding: "", codeOnly: true },
   { id: "newConversation", group: "thread", nativeId: "newTask", label: "新聊天", description: "开始新聊天", action: "New chat", defaultBinding: "Mod+N" },
+  { id: "copyLastCodeBlock", group: "thread", label: "复制最后一个代码块", description: "复制当前聊天中助手提供的最后一个代码块", action: "Copy last code block", defaultBinding: "Mod+Shift+Semicolon" },
   { id: "renameThread", label: "重命名聊天", description: "重命名当前聊天", action: "Rename chat", defaultBinding: "Mod+Alt+R" },
   { id: "toggleThreadPin", group: "thread", label: "切换置顶状态", description: "置顶或取消置顶当前聊天", action: "Toggle pin", defaultBinding: "Mod+Alt+P" },
   { id: "archiveThread", group: "thread", label: "快捷键归档聊天", description: "归档当前聊天", action: "Archive chat", defaultBinding: "Mod+Shift+A" },
@@ -105,6 +106,8 @@ const ELECTRON_KEYS: Record<string, string> = {
   NumpadAdd: "numadd", NumpadSubtract: "numsub", NumpadMultiply: "nummult", NumpadDivide: "numdiv", NumpadDecimal: "numdec", NumpadEnter: "Enter",
 };
 
+export const shortcutChords = (binding: string): string[] => binding.trim().split(/\s+/).filter(Boolean);
+
 export const toElectronAccelerator = (binding: string): string | null => binding ? binding.split("+").map(token =>
   token === "Mod" ? "CommandOrControl" : ELECTRON_KEYS[token]
     ?? (/^Digit\d$/.test(token) ? token.slice(5) : /^Numpad\d$/.test(token) ? `num${token.slice(6)}` : token),
@@ -136,7 +139,7 @@ export const hasNumberShortcutConflicts = (bindings: ShortcutBindings, primaryTa
 };
 
 export const NATIVE_MENU_SHORTCUT_ACTIONS: readonly ShortcutActionId[] = [
-  "undoAppAction", "redoAppAction",
+  "undoAppAction", "redoAppAction", "copyLastCodeBlock",
   "commandPalette", "settings", "shortcutHelp", "newConversation", "globalSearch", "terminal", "leftSidebar",
   "renameThread", "toggleThreadPin", "archiveThread", "copyDeeplink", "copyWorkingDirectory", "openSideChat",
   "newWindow", "newProject", "openFolder", "closeTab", "quit", "bottomPanel", "pinnedSummary", "fileTree", "sidePanel",
@@ -270,6 +273,9 @@ export const formatShortcutForDisplay = (binding: string | readonly string[]): s
   }
   return [...["Ctrl", "Alt", "Shift", "Super", "Win"].filter(token => modifiers.has(token)), ...keys].join("+");
 };
+
+export const shortcutActionsShareBinding = (left: ShortcutActionId, right: ShortcutActionId): boolean =>
+  left === right || [left, right].includes("leftSidebar") && [left, right].includes("saveAllFiles");
 
 export const findShortcutConflict = (
   bindings: ShortcutBindings,

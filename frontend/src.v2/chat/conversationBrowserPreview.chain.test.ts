@@ -9,7 +9,9 @@ const { transport, fetchMock } = vi.hoisted(() => ({ transport: { sessionId: "br
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => transport }));
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: null }) }));
 vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(), desktop: () => null, runtime: () => null }));
-vi.mock("../shell/tabs/ConversationFilesTree", () => ({ ConversationFilesTree: () => null }));
+vi.mock("../shell/tabs/ConversationFilesTree", () => ({
+  ConversationFilesTree: ({ renderFrame }: { renderFrame?: (tree: null, navigation: null) => import("react").ReactNode }) => renderFrame?.(null, null) ?? null,
+}));
 vi.mock("../lib/monaco-colorize", () => ({ guessLanguageFromPath: () => "plaintext", useColorizedLines: () => null }));
 vi.mock("../protocol/ws-outbox", () => ({ sendClientCommand: vi.fn(() => true) }));
 const viewerSource = () => document.querySelector(".mc-file-viewer-render-scope")!.shadowRoot!.querySelector<HTMLElement>(".mc-file-viewer-code")!;
@@ -89,12 +91,21 @@ it("retains native image ownership and reads raw bytes with the new session afte
 
 it("aborts a retired FileViewer read and keeps its late bytes out of the newly selected owner", async () => {
   let finish!: (value: Response) => void;
-  fetchMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const baseFetch = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation((input: URL | string, ...args: unknown[]) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("browser-preview") && url.searchParams.get("conversation_id") === "owner") {
+      return new Promise<Response>(resolve => { finish = resolve; });
+    }
+    return baseFetch(input, ...args);
+  });
   openConversationBrowserFilePreview(target);
   const tab = useAppStore.getState().workspaceFileTabs[0];
   const view = render(createElement(FileViewerPanel, { tabId: tab.id }));
+  await waitFor(() => expect(previewRequests()).toHaveLength(1));
   const signal = previewRequests()[0][1].signal as AbortSignal;
   view.rerender(createElement(FileViewerPanel, { tabId: tab.id, active: false }));
+  expect(signal.aborted).toBe(true);
   act(() => useAppStore.setState(state => ({ conversationId: "next", workingDirectory: "C:/base/date/next", draft: "New task draft",
     conversations: [...state.conversations, { id: "next", title: "Next", updatedAt: "", executionCwd: "C:/base/date/next", projectlessBrowserRoot: "C:/base" }] })));
   let currentId!: string;

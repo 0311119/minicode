@@ -32,13 +32,17 @@ async function mockDesktopWorkbench(page: Page) {
       wsBaseUrl: "",
       runtimeToken: "test-token",
       desktop: {
+        taskPresence: {
+          update: async () => undefined,
+          clear: async () => undefined,
+        },
         platformInfo: { isDesktop: true, platform: "win32", arch: "x64" },
         windowControls: {
           minimize: async () => undefined,
           maximize: async () => undefined,
           close: async () => undefined,
           onStateChanged: () => () => {},
-          getState: async () => ({ maximized: false, focused: true }),
+          getState: async () => ({ isMaximized: false, isFocused: true, isFullScreen: false, zoomFactor: 1 }),
           onAppearanceChanged: () => () => {},
           setAppearance: async () => ({ opaque: false }),
           captureUnloadIntent: () => null,
@@ -53,6 +57,7 @@ async function mockDesktopWorkbench(page: Page) {
         },
         hideNotifications: async () => {},
         preferences: {
+          initializeSidebarWidth: () => ({ width: 340 }),
           get: async () => ({ localeOverride: "zh-CN", systemLocale: "zh-CN" }),
           set: async (patch: object) => ({ localeOverride: "zh-CN", systemLocale: "zh-CN", ...patch }),
           onChanged: () => () => {},
@@ -150,6 +155,11 @@ async function mockDesktopWorkbench(page: Page) {
       onclose: ((ev: CloseEvent) => void) | null = null;
       onmessage: ((ev: MessageEvent) => void) | null = null;
       onerror: ((ev: Event) => void) | null = null;
+      activeConversationId = "conv-workbench";
+      conversationInventory = new Map<string, any>([["conv-workbench", {
+        id: "conv-workbench", title: "Workbench", updated_at: "2026-06-15T00:00:00.000Z",
+        workspace_root: "C:/Desktop/MiniCode", worktree_path: "", git_isolated: false,
+      }]]);
 
       constructor(url: string) {
         super();
@@ -239,6 +249,43 @@ async function mockDesktopWorkbench(page: Page) {
             });
           }, 0);
         }
+        if (parsed.type === "conversation.create") {
+          setTimeout(() => {
+            const conversation = {
+              id: parsed.conversation_id, title: parsed.title,
+              updated_at: "2026-06-15T00:00:00.000Z", workspace_root: parsed.workspace_root,
+              execution_cwd: parsed.workspace_root, worktree_path: "", git_isolated: false,
+            };
+            this.conversationInventory.set(conversation.id, conversation);
+            this._receive({ type: "conversation.list", conversations: [...this.conversationInventory.values()],
+              active_conversation_id: this.activeConversationId });
+            this._receive({ type: "command.result", command: "conversation.create", level: "success", message: "Conversation created.",
+              client_command_id: parsed.client_command_id, conversation_id: conversation.id,
+              data: { conversation_id: conversation.id, workspace_root: conversation.workspace_root,
+                execution_cwd: conversation.execution_cwd, conversation_type: "main", created: true, activated: false } });
+          }, 0);
+          return;
+        }
+        if (parsed.type === "llm.model.set") {
+          setTimeout(() => {
+            this._receive({ type: "llm.model.updated", conversation_id: parsed.conversation_id,
+              model: "gpt-5", current_model: "gpt-5", available_models: ["gpt-5"] });
+            this._receive({ type: "command.result", command: "model.set", level: "success", message: "",
+              client_command_id: parsed.client_command_id, conversation_id: parsed.conversation_id,
+              data: { conversation_id: parsed.conversation_id, model: "gpt-5" } });
+          }, 0);
+          return;
+        }
+        if (parsed.type === "conversation.switch") {
+          setTimeout(() => {
+            const conversation = this.conversationInventory.get(parsed.conversation_id)!;
+            this.activeConversationId = conversation.id;
+            this._receive({ type: "conversation.switched", conversation_id: conversation.id,
+              client_command_id: parsed.client_command_id, client_command_type: "conversation.switch",
+              conversation: { ...conversation, messages: [] }, is_hydrating: false });
+          }, 0);
+          return;
+        }
         if (parsed.type === "conversation.truncate") {
           setTimeout(() => {
             this._receive({
@@ -253,6 +300,11 @@ async function mockDesktopWorkbench(page: Page) {
         }
         if (parsed.type === "workspace.set") {
           setTimeout(() => {
+            this.activeConversationId = "conv-new-project";
+            this.conversationInventory.set("conv-new-project", {
+              id: "conv-new-project", title: "New chat", updated_at: "2026-06-15T00:00:00.000Z",
+              workspace_root: parsed.path, execution_cwd: parsed.path, worktree_path: "", git_isolated: false,
+            });
             this._receive({
               type: "conversation.switched",
               conversation_id: "conv-new-project",
@@ -426,6 +478,9 @@ test.describe("Workbench workspace and chat continuity", () => {
       const store = (window as any).__zustandStore;
       const messages = [{ id: "old-user", role: "user", content: "Keep Alpha history", timestamp: 1, blocks: [], artifacts: [] }];
       store.setState({ workingDirectory: "C:/Alpha", messages, conversations: [{ id: "conv-workbench", title: "Alpha", workspaceRoot: "C:/Alpha", updatedAt: "2026-06-15T00:00:00Z" }] });
+      (window as any).__mockWs.conversationInventory.set("conv-workbench", {
+        id: "conv-workbench", title: "Alpha", workspace_root: "C:/Alpha", updated_at: "2026-06-15T00:00:00Z",
+      });
     });
     await page.evaluate(() => window.dispatchEvent(new Event("open-import-modal")));
 
@@ -438,8 +493,13 @@ test.describe("Workbench workspace and chat continuity", () => {
     })).toEqual({ root: "C:/Alpha", history: "Keep Alpha history", count: 0 });
     await expect(page.getByRole("tree", { name: "文件资源管理器" })).toBeVisible();
 
+    await page.getByRole("list", { name: "最近聊天", exact: true })
+      .getByRole("button", { name: "New chat", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId)).toBe("conv-new-project");
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().appMode)).toBe("cowork");
     await page.getByRole("button", { name: "首页", exact: true }).click();
-    const composer = page.locator('textarea, input[placeholder*="message" i], [contenteditable="true"]').first();
+    await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore.getState().activeConversationDraftId))).toBe(true);
+    const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await composer.fill("Update the README for private beta.");
     await composer.press("Enter");
 
@@ -454,11 +514,22 @@ test.describe("Workbench workspace and chat continuity", () => {
     ]));
 
     const userMessage = payloads.find((payload: any) => payload.type === "user_message" && payload.content === "Update the README for private beta.");
+    const create = payloads.find((payload: any) => payload.type === "conversation.create");
+    expect(create).toMatchObject({ activate: false, workspace_root: workspacePath, conversation_id: expect.any(String) });
+    expect(create.conversation_id).not.toBe("conv-new-project");
     expect(userMessage).toMatchObject({
-      conversation_id: "conv-new-project",
+      conversation_id: create.conversation_id,
       workspace_root: workspacePath,
     });
     expect(userMessage).not.toHaveProperty("permission_mode");
+    expect(payloads.filter((payload: any) => ["conversation.create", "llm.model.set", "conversation.switch", "user_message"].includes(payload.type))
+      .map((payload: any) => payload.type)).toEqual(["conversation.create", "llm.model.set", "conversation.switch", "user_message"]);
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId)).toBe(create.conversation_id);
+    expect(await page.evaluate(() => {
+      const state = (window as any).__zustandStore.getState();
+      return { root: state.conversations.find((item: any) => item.id === "conv-workbench")?.workspaceRoot,
+        history: state.conversationMessages["conv-workbench"]?.[0]?.content };
+    })).toEqual({ root: "C:/Alpha", history: "Keep Alpha history" });
   });
 
   test("keeps an opened project visible after its last conversation disappears", async ({ page }) => {
@@ -567,6 +638,6 @@ test.describe("Workbench workspace and chat continuity", () => {
       };
     })).toEqual({ active: "chat", tabs: 0 });
     await expect(page.getByText("Keep the chat visible after closing code.")).toBeVisible();
-    await expect(page.locator('textarea, input[placeholder*="message" i], [contenteditable="true"]').first()).toBeVisible();
+    await expect(page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true })).toBeVisible();
   });
 });

@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +14,7 @@ import { ActivityCell } from "./cells/ActivityCell";
 import { DiffCell } from "./cells/DiffCell";
 import { InlineAgentPrompt } from "./InlineAgentPrompt";
 import { InlineDiff } from "./diff/InlineDiff";
+import { queryAllDiffElements } from "../../test/diff-shadow-dom";
 import { MarkdownRenderer } from "./messages/MarkdownRenderer";
 import { hydrateMessages } from "./transcriptHydration";
 import { handleArtifactEvent } from "./artifactEvents";
@@ -38,7 +40,7 @@ vi.mock("./openAttachmentPreview", () => ({
   openAttachmentPreview: vi.fn(), openLocalFilePreview: vi.fn(),
 }));
 vi.mock("../desktop/runtime", () => ({
-  isDesktop: () => true, desktop: () => ({ openPreferredPath: mocks.openPreferredPath, hideNotifications: vi.fn(async () => {}) }),
+  isDesktop: () => true, desktop: () => ({ preferences: sidebarWidthHost, openPreferredPath: mocks.openPreferredPath, hideNotifications: vi.fn(async () => {}) }),
   openPath: vi.fn(), revealPath: vi.fn(),
   ptyKillConversation: mocks.kill, embeddedBrowserCloseConversation: mocks.closeBrowser,
   ptyList: mocks.terminals, embeddedBrowserList: mocks.browsers,
@@ -121,7 +123,7 @@ describe("repaired transcript and resource contracts", () => {
 
   it("uses each file's real hunk line numbers", () => {
     const { container } = render(<InlineDiff patch={"diff --git a/one b/one\n@@ -10 +10 @@\n-old\n+new\ndiff --git a/two b/two\n@@ -1 +1 @@\n-old\n+new\n"} />);
-    expect([...container.querySelectorAll(".inline-diff-line-added .inline-diff-number")].map((node) => node.textContent)).toEqual(["10", "1"]);
+    expect(queryAllDiffElements(container, ".inline-diff-line-added .inline-diff-number").map((node) => node.textContent)).toEqual(["10", "1"]);
   });
 
   it("enables the next diff approval after completing the first", async () => {

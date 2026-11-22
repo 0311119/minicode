@@ -1,11 +1,14 @@
 /** Only model replies are controlled; desktop, sidecar, tools, journal, WS and UI are production code. */
 import { _electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
 import { createRequire } from "node:module";
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { createServer as portServer } from "node:net";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { electronFrontendEnv, frontendFile } from "./electron-fixtures";
+import { pathToFileURL } from "node:url";
 
 type Fact = Record<string, any>;
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -88,9 +91,12 @@ async function capture(app: ElectronApplication, page: Page, filename: string) {
 test("Source controls, context branches and compaction through the production desktop", async () => {
   test.setTimeout(180_000);
   const profile = await mkdtemp(path.join(tmpdir(), "minicode-control-qa-"));
-  const workspaceBase = path.join(path.parse(process.env.SystemRoot!).root, "Temp");
+  const workspaceBase = process.platform === "win32"
+    ? path.join(path.parse(process.env.SystemRoot!).root, "Temp") : tmpdir();
   await mkdir(workspaceBase, { recursive: true });
-  const workspace = await mkdtemp(path.join(workspaceBase, "minicode-control-work-"));
+  const workspace = await realpath(await mkdtemp(path.join(workspaceBase, "minicode-control-work-")));
+  // The workspace Open in menu is offered for a real Git-backed project.
+  execFileSync("git", ["-C", workspace, "init", "-b", "main"], { windowsHide: true });
   await mkdir(path.join(profile, "data"), { recursive: true }); await mkdir(evidence, { recursive: true });
   await writeFile(path.join(profile, "desktop-preferences.json"), JSON.stringify({ localeOverride: "zh-CN", questionNotifications: false, turnCompletionNotifications: "never" }));
   await writeFile(path.join(profile, "data/active_workspace.json"), JSON.stringify({ root: workspace }));
@@ -99,12 +105,32 @@ test("Source controls, context branches and compaction through the production de
   await writeFile(path.join(profile, "settings.json"), JSON.stringify({ agent: { code_mode_only: true }, memory: { enabled: false },
     feature_flags: { token_budget: true }, model_context_window: 100000 }));
   const provider = new ControlledProvider(); const providerUrl = await provider.start(); const wire: Fact[] = [], pageErrors: string[] = [], checks: Fact[] = [], desktopOutput: string[] = [], rendererWarnings: string[] = [];
+  const entry = path.join(profile, "offscreen-entry.cjs");
+  await writeFile(entry, `
+const { app, BrowserWindow } = require('electron');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+BrowserWindow.prototype.show = function() {};
+BrowserWindow.prototype.showInactive = function() {};
+BrowserWindow.prototype.focus = function() {};
+const childProcess = require('node:child_process');
+const originalSpawn = childProcess.spawn;
+childProcess.spawn = function(command, args, options) {
+  if (globalThis.__offscreenQa && command === '/usr/bin/open' && args?.[0] === '-R') {
+    globalThis.__offscreenQa.externalCalls.push({ action: 'spawn', command, args: Array.from(args) });
+    const child = new (require('node:events').EventEmitter)();
+    queueMicrotask(() => child.emit('close', 0));
+    return child;
+  }
+  return originalSpawn.apply(this, arguments);
+};
+require(${JSON.stringify(path.join(root, "desktop/main.js"))});
+`);
   const { ELECTRON_RUN_AS_NODE: _node, ...environment } = process.env;
   let app: ElectronApplication | undefined;
   try {
     app = await _electron.launch({ executablePath: createRequire(path.join(root, "desktop/package.json"))("electron"),
-      args: [path.join(root, "output/playwright/codex-control-audit-20261013/offscreen-desktop-entry.cjs")], cwd: path.join(root, "desktop"),
-      env: { ...environment, MINICODE_USER_DATA_DIR: profile, MINICODE_BACKEND_PORT: String(await port()), MINICODE_FRONTEND_URL: "",
+      args: [entry], cwd: path.join(root, "desktop"),
+      env: { ...environment, MINICODE_USER_DATA_DIR: profile, MINICODE_BACKEND_PORT: String(await port()), ...electronFrontendEnv(),
         MINICODE_DISABLE_HARDWARE_ACCELERATION: "1", MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "absent-system.toml"),
         MINICODE_REQUIREMENTS_FILE: path.join(profile, "absent-requirements.toml"), MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"),
         LLM_PROVIDER: "custom", CUSTOM_API_KEY: "controlled-loopback-key", CUSTOM_BASE_URL: providerUrl, CUSTOM_MODEL: model, CUSTOM_WIRE_API: "chat",
@@ -118,7 +144,7 @@ test("Source controls, context branches and compaction through the production de
     cdp.on("Network.webSocketFrameReceived", ({ response }) => { if (response.opcode === 1) wire.push(JSON.parse(response.payloadData)); });
     cdp.on("Network.webSocketFrameSent", ({ response }) => { if (response.opcode === 1) wire.push({ outbound: true, ...JSON.parse(response.payloadData) }); });
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
-    expect(page.url()).toContain("/dist/index.html");
+    expect(page.url()).toBe(pathToFileURL(frontendFile()).href);
     const fresh = async () => {
       const previous = await page.evaluate(() => (window as any).__zustandStore.getState().conversationId);
       await page.evaluate(root => (window as any).__zustandStore.getState().createConversation({ bindWorkspace: true, workspaceRoot: root, appMode: "cowork" }), workspace);
@@ -127,7 +153,7 @@ test("Source controls, context branches and compaction through the production de
     };
     const send = async (message: string) => {
       const previousRequests = provider.requests.length;
-      const composer = page.locator(".composer-input-region textarea").first(); await composer.fill(message); await composer.press("Enter");
+      const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true }); await composer.fill(message); await composer.press("Enter");
       if (!message.startsWith("/")) await expect.poll(() => provider.requests.slice(previousRequests).some(request => request.route !== "auxiliary"), { timeout: 30_000 }).toBe(true);
     };
     if (process.env.MINICODE_CONTROL_E2E_START_AT !== "context") {
@@ -218,13 +244,13 @@ test("Source controls, context branches and compaction through the production de
     expect(clipboard[0]["text/html"]).toContain("<strong>Semantic reply</strong>");
     expect(clipboard[0]["text/html"]).toContain('<pre dir="ltr"><code>const value = 1;\nconsole.log(value);</code></pre>');
     expect(clipboard[0]["text/html"]).not.toMatch(/class=|style=|<button|line-number/);
-    await page.getByRole("button", { name: "聊天操作", exact: true }).click();
+    await page.locator('.mc-header-thread-title[aria-haspopup="menu"], button[aria-label="聊天操作"][aria-haspopup="menu"]').click();
     await page.getByRole("menuitem", { name: "复制", exact: true }).hover();
     await capture(app, page, "12-source-copy-submenu.png");
     await page.getByRole("menuitem", { name: "复制深度链接", exact: true }).click();
     await expect.poll(() => page.evaluate(() => (window as any).__qaClipboard.at(-1)?.["text/plain"]))
       .toBe(`minicode://conversation?conversation_id=${encodeURIComponent(parent)}`);
-    await page.getByRole("button", { name: "聊天操作", exact: true }).click();
+    await page.locator('.mc-header-thread-title[aria-haspopup="menu"], button[aria-label="聊天操作"][aria-haspopup="menu"]').click();
     await page.getByRole("menuitem", { name: "复制", exact: true }).hover();
     await page.getByRole("menuitem", { name: "复制为 Markdown", exact: true }).click();
     await expect.poll(() => page.evaluate(() => (window as any).__qaClipboard.at(-1)?.["text/plain"] || "")).toContain("HARNESS_PLAN_IMPLEMENTED");
@@ -244,23 +270,28 @@ test("Source controls, context branches and compaction through the production de
     // The destination alone is intercepted; actual menu, preload, native
     // installed discovery, IPC and preference persistence stay in the chain.
     await app.evaluate(({ shell }) => {
-      (globalThis as any).__offscreenQa.externalCalls = [];
+      (globalThis as any).__offscreenQa = { externalCalls: [] };
       shell.openPath = async (file: string) => { (globalThis as any).__offscreenQa.externalCalls.push({ action: "openPath", file }); return ""; };
       shell.showItemInFolder = (file: string) => { (globalThis as any).__offscreenQa.externalCalls.push({ action: "showItemInFolder", file }); };
     });
-    await page.getByRole("button", { name: "聊天操作", exact: true }).click();
+    await page.locator('.mc-header-thread-title[aria-haspopup="menu"], button[aria-label="聊天操作"][aria-haspopup="menu"]').click();
     const openIn = page.getByRole("menuitem", { name: "打开方式", exact: true });
     await openIn.hover();
-    await expect(page.getByRole("menuitem", { name: "File Explorer", exact: true })).toBeVisible();
+    const fileManagerLabel = process.platform === "darwin" ? "Finder" : "File Explorer";
+    await expect(page.getByRole("menuitem", { name: fileManagerLabel, exact: true })).toBeVisible();
     await expect(page.getByRole("menuitem", { name: "VS Code", exact: true })).toHaveCount(0);
     await expect(page.getByRole("menuitem", { name: "Cursor", exact: true })).toHaveCount(0);
     await capture(app, page, "07-source-open-in-workspace-menu.png");
-    await page.getByRole("menuitem", { name: "File Explorer", exact: true }).click();
-    await expect.poll(() => app!.evaluate(() => (globalThis as any).__offscreenQa.externalCalls.map((call: Fact) => ({ ...call, file: call.file.toLowerCase() }))))
-      .toEqual([{ action: "openPath", file: workspace.toLowerCase() }]);
+    await page.getByRole("menuitem", { name: fileManagerLabel, exact: true }).click();
+    await expect.poll(() => app!.evaluate(() => (globalThis as any).__offscreenQa.externalCalls.map((call: Fact) => call.action === "spawn"
+      ? { ...call, args: [call.args[0], call.args[1].toLowerCase()] }
+      : { ...call, file: call.file.toLowerCase() })))
+      .toEqual(process.platform === "darwin"
+        ? [{ action: "spawn", command: "/usr/bin/open", args: ["-R", workspace.toLowerCase()] }]
+        : [{ action: "openPath", file: workspace.toLowerCase() }]);
     const preferences = await page.evaluate(() => (window as any).__MINICODE_RUNTIME__.desktop.preferences.get());
     expect(preferences.fileOpenTarget).toBe("fileManager");
-    expect(Object.entries(preferences.fileOpenTargetPerPath).find(([key]) => key.toLowerCase() === workspace.toLowerCase())?.[1]).toBe("fileManager");
+    expect(Object.entries(preferences.fileOpenTargetPerPath).find(([key]) => key.replaceAll("\\", "/").toLowerCase() === workspace.replaceAll("\\", "/").toLowerCase())?.[1]).toBe("fileManager");
     checks.push({ scenario: "real installed Open in submenu, Work filtering and workspace global/perPath IPC persistence; external OS launch intercepted", passed: true });
 
     await answer.locator(".assistant-cell-actions").hover();
@@ -277,12 +308,12 @@ test("Source controls, context branches and compaction through the production de
     // A side conversation really forks context. Its new input owns its answer;
     // inherited parent requests remain reference history in the provider.
     const mainOwner = await page.evaluate(() => (window as any).__zustandStore.getState().conversationId);
-    await page.getByRole("button", { name: "聊天操作", exact: true }).click();
+    await page.locator('.mc-header-thread-title[aria-haspopup="menu"], button[aria-label="聊天操作"][aria-haspopup="menu"]').click();
     await page.getByRole("menuitem", { name: "打开侧边聊天", exact: true }).click();
     const sideOwner = await page.evaluate(() => (window as any).__zustandStore.getState().activeSideChatId);
     await expect.poll(() => wire.some(frame => frame.type === "command.result" && frame.command === "conversation.create"
       && frame.level === "success" && frame.data?.conversation_id === sideOwner && frame.data?.source_conversation_id === mainOwner)).toBe(true);
-    const sideInput = page.locator(".side-chat-panel textarea").first();
+    const sideInput = page.locator(".side-chat-panel").getByRole("textbox", { name: "侧边对话消息", exact: true }).first();
     await expect(sideInput).toBeEnabled(); await sideInput.fill("HARNESS_SIDE_CHAT: inspect the inherited context without continuing its old task.");
     await sideInput.press("Enter");
     await expect.poll(() => provider.requests.some(request => request.route === "side"), { timeout: 30_000 }).toBe(true);
@@ -332,7 +363,7 @@ test("Source controls, context branches and compaction through the production de
     await capture(app, page, "11-source-manual-context-window-completed.png");
 
     await page.evaluate(() => (window as any).__zustandStore.getState().setDraft("UNSENT_ARCHIVE_DRAFT"));
-    await page.getByRole("button", { name: "聊天操作", exact: true }).click();
+    await page.locator('.mc-header-thread-title[aria-haspopup="menu"], button[aria-label="聊天操作"][aria-haspopup="menu"]').click();
     await page.getByRole("menuitem", { name: "归档", exact: true }).click();
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId)).toBeNull();
     await expect.poll(() => wire.some(frame => frame.type === "conversation.switched" && frame.archive_navigation === "home"

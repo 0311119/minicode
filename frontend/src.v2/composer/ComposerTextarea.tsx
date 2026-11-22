@@ -5,9 +5,11 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 import { buildPastedTextFile, shouldAttachPastedText } from "./pastedText";
 import { useAppStore } from "../stores";
 import type { ComposerSelection } from "./inputSelection";
-import { RichComposerEditor, type ComposerInputHandle } from "./RichComposerEditor";
+import { RichComposerEditor, type ComposerInputHandle, type RichComposerInputHandle } from "./RichComposerEditor";
 import type { RichComposerDocument } from "./rich-composer-document";
 import type { ComposerReferenceInsertion, InlineComposerReference } from "./composer-references";
+import { usePanelVisible } from "../shell/panelVisibility";
+import { notifyComposerPromptInputActivity, registerComposerPromptInput } from "./composer-prompt-input";
 
 interface Props {
   value: string;
@@ -79,6 +81,12 @@ export const ComposerTextarea = ({
   const sendShortcut = useAppStore((state) => state.sendShortcut);
   const plainTextMode = useAppStore(state => state.composerPlainTextMode);
   const ref = useRef<ComposerInputHandle | null>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const visible = usePanelVisible();
+  const inputActive = useRef(visible && draftsReady);
+  inputActive.current = visible && draftsReady;
+  const latestChange = useRef(onChange);
+  latestChange.current = onChange;
   const composingRef = useRef(false);
   const focusedRef = useRef(true);
   const selectionMemory = useRef<ComposerSelection>({ start: value.length, end: value.length });
@@ -91,6 +99,27 @@ export const ComposerTextarea = ({
     selectionMemory.current = selection;
     onSelectionChange?.(next, selection);
   };
+  useLayoutEffect(() => {
+    const input = frameRef.current!.querySelector<HTMLElement>("[data-composer-input]")!;
+    return registerComposerPromptInput({ input, workspaceRoot: workspaceRoot ?? "", isPrimaryComposer: conversationId === undefined,
+      isInputActive: () => inputActive.current,
+      appendPromptText: text => {
+        if (rich) (ref.current as RichComposerInputHandle).appendPromptText(text);
+        else {
+          const prompt = text.trimStart();
+          if (!prompt.length) return;
+          const textarea = input as HTMLTextAreaElement;
+          const separator = textarea.value && !/\s$/.test(textarea.value) ? " " : "";
+          textarea.setRangeText(separator + prompt, textarea.value.length, textarea.value.length, "end");
+          const selection = { start: textarea.selectionStart, end: textarea.selectionEnd };
+          selectionMemory.current = selection;
+          latestChange.current(textarea.value, selection);
+          textarea.focus({ preventScroll: true });
+        }
+      },
+    });
+  }, [conversationId, documentKey, rich, workspaceRoot]);
+  useLayoutEffect(notifyComposerPromptInputActivity, [visible, draftsReady]);
   useLayoutEffect(() => {
     if (!selectionRequest) return;
     selectionMemory.current = selectionRequest;
@@ -268,7 +297,7 @@ export const ComposerTextarea = ({
   );
 
   return (
-    <div className="composer-textarea-frame" data-command-mode={commandMode ? "true" : "false"} data-minimal={minimal}>
+    <div ref={frameRef} className="composer-textarea-frame" data-command-mode={commandMode ? "true" : "false"} data-minimal={minimal}>
       {hasContextPrefix && <div className="composer-context-prefix-row">
         {commandLabel && (
           <button

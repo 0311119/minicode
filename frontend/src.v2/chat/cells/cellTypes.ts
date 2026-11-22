@@ -101,6 +101,7 @@ export interface ActivityCellState {
     providerErrorCode?: string;
     providerState?: ProgressContentBlock["providerState"];
     errorMessage?: string;
+    previousErrorMessages?: string[];
     detail?: string;
   };
   skill?: SkillProcessMetadata;
@@ -250,9 +251,13 @@ export interface ThinkingCellState {
 export interface CollaborationCellEntry {
   agentId: string;
   agentLabel: string;
+  /** Saved subagent display name, separate from a requested target/path label. */
+  agentDisplayName?: string;
   agentIdentity?: string;
   agentStartedAt?: number;
   agentStatus?: SubagentState["status"];
+  /** Actual receiver resolved by a successful coordination tool receipt. */
+  agentRecipientConfirmed?: boolean;
   content?: string;
 }
 

@@ -347,6 +347,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   rightStackTab: "tasks" as const,
   rightStackTabLocked: false,
   focusedSubagentId: null,
+  focusedSubagentRequest: null,
   contextUsage: null,
   remoteImagePolicy: initialRemoteImagePolicy(),
   allowedRemoteImageDomains: [],
@@ -412,6 +413,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   skillsMarketplaceOpen: false,
   skillsMarketplaceTab: "skills",
   skillsMarketplaceSelectedPluginId: null,
+  skillsMarketplaceSelectedCategoryId: null,
   skillsMarketplaceReturnTarget: "app",
   liveArtifactsOpen: false,
   agentEditorOpen: false,
@@ -568,7 +570,10 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
       };
     }),
   setRightStackTabLocked: (locked) => set({ rightStackTabLocked: locked }),
-  setFocusedSubagentId: (id) => set({ focusedSubagentId: id }),
+  setFocusedSubagentId: (id, displayName) => set((state) => ({
+    focusedSubagentId: id,
+    focusedSubagentRequest: id ? { id, displayName, conversationId: state.conversationId, workspaceRoot: state.workingDirectory } : null,
+  })),
   setContextUsage: (u) => set({ contextUsage: u }),
   setRemoteImagePolicy: (policy) => {
     writeLS(LS.remoteImagePolicy, policy);
@@ -618,7 +623,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   toggleSkillsMarketplace: (returnTarget = "app", tab = "skills") =>
     set((s) => {
       if (s.skillsMarketplaceOpen) {
-        return { skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceSelectedPluginId: null };
+        return { skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceSelectedPluginId: null, skillsMarketplaceSelectedCategoryId: null };
       }
       // Close all other modals when opening skills marketplace
       return {
@@ -626,6 +631,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
         skillsMarketplaceOpen: true,
         skillsMarketplaceTab: tab,
         skillsMarketplaceSelectedPluginId: null,
+        skillsMarketplaceSelectedCategoryId: null,
         skillsMarketplaceReturnTarget: returnTarget,
       };
     }),

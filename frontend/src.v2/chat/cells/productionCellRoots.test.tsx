@@ -116,6 +116,7 @@ describe("primary artifact identity is not the output file identity", () => {
     const current = useAppStore.getState().messages[0];
     expect(getToolCallsFromMessage(current)[0].status).toBe("success");
     expect(current.replyAttachments).toEqual([{
+      purpose: "tool_result",
       path: capture.result.output_files![0].path,
       size: capture.result.output_files![0].size,
       isImage: true,
@@ -126,6 +127,63 @@ describe("primary artifact identity is not the output file identity", () => {
     expect(file.getAttribute("title")).toBe(capture.result.output_files![0].path);
     expect(document.querySelector(`img[src*="${capture.result.artifact_id}"]`)).toBeNull();
     buffer.destroy();
+  });
+
+  it("keeps all three separately delivered files through the completed answer and replay", () => {
+    seedMessage([], true);
+    const buffer = createStreamBuffer(() => {});
+    const files = ["first.pptx", "second.pptx", "third.pptx"].map((name, index) => ({
+      path: `C:/production-cell-roots/outputs/${name}`, size: 100 + index, is_image: false, purpose: "output" as const,
+    }));
+    const envelope = { conversation_id: owner, message_id: "owned-message" };
+    for (const [index, file] of files.entries()) {
+      const id = `separate-delivery-${index}`;
+      handleChatStreamEvent({ ...capture.call, ...envelope, id }, owner, { textStreamBuffer: buffer });
+      const result = { ...capture.result, ...envelope, id, output_files: [file] };
+      handleChatStreamEvent(result, owner, { textStreamBuffer: buffer });
+      handleChatStreamEvent(result, owner, { textStreamBuffer: buffer });
+    }
+    handleChatStreamEvent({ type: "item.completed", ...envelope, item: {
+      id: "three-deliveries-answer", type: "agent_message", source: "reply", status: "completed",
+      text: `文件已就绪。\n\n${files.map(file => `[${file.path.split("/").at(-1)}](<${file.path}>)`).join("\n\n")}`,
+    } }, owner, { textStreamBuffer: buffer });
+    useAppStore.getState().finishStreaming(owner, undefined, "completed", "owned-message");
+    expect(useAppStore.getState().messages[0].replyAttachments).toEqual(files.map(file => ({
+      purpose: "output", path: file.path, size: file.size, isImage: false,
+    })));
+    renderOwnedAnswer();
+    expect(document.querySelectorAll(".assistant-cell-output-file-row")).toHaveLength(3);
+    expect(document.querySelectorAll(".assistant-cell-output-files")).toHaveLength(1);
+    expect(screen.queryByRole("link", { name: "first.pptx" })).toBeNull();
+    buffer.destroy();
+  });
+
+  it("deduplicates workspace aliases without letting a later inspection replace the delivery", () => {
+    seedMessage([], true);
+    const store = useAppStore.getState();
+    store.setFinalAnswerAttachments(owner, [{ path: "outputs/figure.png", size: 1, isImage: true, purpose: "tool_result" }], "owned-message");
+    store.setFinalAnswerAttachments(owner, [{ path: "C:/production-cell-roots/outputs/figure.png", size: 20, isImage: true, purpose: "output" }], "owned-message");
+    store.setFinalAnswerAttachments(owner, [{ path: "outputs/./figure.png", size: 2, isImage: true, purpose: "tool_result" }], "owned-message");
+    const message = useAppStore.getState().messages[0];
+    expect(message.replyAttachments).toEqual([{
+      path: "C:/production-cell-roots/outputs/figure.png", size: 20, isImage: true, purpose: "output",
+    }]);
+    store.setFinalAnswerAttachments(owner, message.replyAttachments!, "owned-message");
+    expect(useAppStore.getState().messages[0]).toBe(message);
+  });
+
+  it("accumulates files only on the addressed conversation and open assistant", () => {
+    const active = seedMessage([], true);
+    const other = { ...active, id: "other-assistant" };
+    useAppStore.setState({ conversationMessages: { "other-conversation": [other] } });
+    useAppStore.getState().setFinalAnswerAttachments("other-conversation", [{ path: "/other/one.pdf", size: 1, isImage: false }], "other-assistant");
+    useAppStore.getState().setFinalAnswerAttachments("other-conversation", [{ path: "/other/two.pdf", size: 2, isImage: false }], "other-assistant");
+    expect(useAppStore.getState().messages[0]).toBe(active);
+    expect(useAppStore.getState().conversationMessages["other-conversation"][0].replyAttachments?.map(file => file.path)).toEqual(["/other/one.pdf", "/other/two.pdf"]);
+    useAppStore.getState().finishStreaming(owner, undefined, "completed", "owned-message");
+    const completed = useAppStore.getState().messages[0];
+    useAppStore.getState().setFinalAnswerAttachments(owner, [{ path: "/late.pdf", size: 3, isImage: false }], "owned-message");
+    expect(useAppStore.getState().messages[0]).toBe(completed);
   });
 });
 

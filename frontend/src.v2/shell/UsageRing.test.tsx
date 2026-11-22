@@ -1,72 +1,84 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-import { UsageRing } from "./UsageRing";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAppStore } from "../stores";
+import { projectContextUsage, UsageRing } from "./UsageRing";
+
+function hoverUsage() {
+  const indicator = screen.getByRole("img", { name: /^上下文占用：/ });
+  fireEvent.pointerEnter(indicator.parentElement!, { pointerType: "mouse" });
+  act(() => vi.advanceTimersByTime(150));
+  return document.querySelector<HTMLSpanElement>(".mc-context-usage-tooltip")!;
+}
 
 describe("UsageRing authoritative context projection", () => {
-  afterEach(() => cleanup());
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => { cleanup(); vi.useRealTimers(); });
 
-  it("shows a known empty context as zero percent", () => {
-    render(<UsageRing buckets={[]} contextUsage={{ used: 0, limit: 128_000 }} totalBudgetPercent={0} />);
+  it.each([null, { used: 0, limit: 0 }, { used: -1, limit: 128_000 }, { used: 100, limit: -1 },
+    { used: Number.NaN, limit: 128_000 }, { used: 100, limit: Number.NaN }])(
+    "hides an unknown context or an unavailable ratio: %s", contextUsage => {
+      const { container } = render(<UsageRing contextUsage={contextUsage} />);
+      expect(projectContextUsage(contextUsage)).toBeNull();
+      expect(container.childElementCount).toBe(0);
+      expect(screen.queryByRole("img")).toBeNull();
+    },
+  );
 
-    const meter = screen.getByRole("meter", { name: "会话用量 0%" });
-    expect(meter.getAttribute("aria-valuenow")).toBe("0");
-    expect(screen.getByText("0%", { selector: ".mc-usage-ring-label" })).toBeTruthy();
+  it("retains a known empty context as a non-clickable zero-percent glyph", () => {
+    const { container } = render(<UsageRing contextUsage={{ used: 0, limit: 128_000 }} />);
+    expect(screen.getByRole("img", { name: "上下文占用：0%" })).toBeTruthy();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("meter")).toBeNull();
+    expect(container.querySelector(".mc-usage-ring-label")).toBeNull();
+    const circles = container.querySelectorAll("circle");
+    expect(circles[0].getAttribute("opacity")).toBe("0.16");
+    expect(circles[1].getAttribute("stroke-dashoffset")).toBe("100");
+    expect(circles[1].getAttribute("opacity")).toBe("0");
+    expect(hoverUsage().textContent).toBe("背景信息窗口：0% 已用（剩余 100%）已用 0k 标记，共 128k");
   });
 
-  it("does not replace an authoritative context zero with a nonzero token budget", () => {
-    render(
-      <UsageRing
-        buckets={[{ name: "turn", used: 75, limit: 100 }]}
-        contextUsage={{ used: 0, limit: 128_000 }}
-        totalBudgetPercent={0.75}
-      />,
-    );
-
-    expect(screen.getByRole("meter", { name: "会话用量 0%" })).toBeTruthy();
-    expect(screen.queryByText("75%")).toBeNull();
+  it("uses the native three-line tooltip and rounds token totals to whole thousands", () => {
+    render(<UsageRing contextUsage={{ used: 165_999, limit: 257_999 }} />);
+    expect(screen.getByRole("img", { name: "上下文占用：64%" })).toBeTruthy();
+    const bubble = hoverUsage();
+    expect(Array.from(bubble.querySelectorAll(".mc-context-usage-details > span"), item => item.textContent))
+      .toEqual(["背景信息窗口：", "64% 已用", "已用 166k 标记，共 258k"]);
+    expect(bubble.querySelectorAll(".mc-context-usage-muted")).toHaveLength(2);
+    expect(bubble.textContent).not.toContain("剩余");
   });
 
-  it("shows zero from a known budget bucket when context is unavailable", () => {
-    render(
-      <UsageRing
-        buckets={[{ name: "turn", used: 0, limit: 100 }]}
-        contextUsage={null}
-        totalBudgetPercent={0}
-      />,
-    );
+  it.each([{ used: 49_499, status: "49% 已用（剩余 51%）" }, { used: 49_500, status: "50% 已用" }])(
+    "switches the remaining-percent wording at the native rounded threshold: $used", ({ used, status }) => {
+      render(<UsageRing contextUsage={{ used, limit: 100_000 }} />);
+      expect(hoverUsage().textContent).toContain(status);
+    },
+  );
 
-    expect(screen.getByRole("meter", { name: "会话用量 0%" }).getAttribute("aria-valuenow")).toBe("0");
-    expect(screen.getByRole("tooltip", { hidden: true }).textContent).not.toContain("任务预算");
+  it("clips usage to the real window without exposing backend ledger details", () => {
+    const contextUsage = { used: 150_000, limit: 100_000,
+      ledger: { schema_version: 1, estimated_tokens: 150_000, actual_tokens: 150_000, compaction_count: 0,
+        native_attachment_tokens: 0, native_attachment_count: 0,
+        entries: [{ category: "skills", label: "技能", estimated_tokens: 30_000, item_count: 1, source_count: 1 }] } };
+    expect(projectContextUsage(contextUsage)).toEqual({ percent: 100, usedTokens: 100_000, contextWindow: 100_000, remainingTokens: 0 });
+    render(<UsageRing contextUsage={contextUsage} />);
+    expect(hoverUsage().textContent).toBe("背景信息窗口：100% 已用已用 100k 标记，共 100k");
+    expect(screen.queryByText("技能")).toBeNull();
   });
 
-  it("uses the unknown marker only when neither context nor budget is known", () => {
-    render(<UsageRing buckets={[]} contextUsage={null} totalBudgetPercent={0} />);
-
-    const meter = screen.getByRole("meter", { name: "用量暂无数据" });
-    expect(meter.hasAttribute("aria-valuenow")).toBe(false);
-    expect(screen.getByText("暂无数据", { selector: ".mc-usage-ring-label" })).toBeTruthy();
-    expect(screen.getByRole("tooltip", { hidden: true }).textContent).toContain("用量暂无数据");
-  });
-
-  it("keeps the badge gray and projects only backend ledger categories in the colorful hover detail", () => {
-    const { container } = render(<UsageRing buckets={[]} totalBudgetPercent={0} contextUsage={{ used: 500, limit: 1000,
-      ledger: { schema_version: 1, estimated_tokens: 300, actual_tokens: 500, compaction_count: 0,
-        native_attachment_tokens: 0, native_attachment_count: 0, entries: [
-          { category: "system_runtime", label: "系统与运行时", estimated_tokens: 100, item_count: 1, source_count: 1, sources: ["system"] },
-          { category: "skills", label: "技能", estimated_tokens: 200, item_count: 1, source_count: 1, sources: ["skill"] },
-        ] } }} />);
-    expect(screen.getByRole("meter", { name: "会话用量 50%" }).getAttribute("style")).toContain("var(--text-secondary)");
-    expect(container.querySelector(".mc-usage-ring-label")?.textContent).toBe("50%");
-    expect(screen.queryByText("上下文")).toBeNull();
-    const tooltip = screen.getByRole("tooltip", { hidden: true });
-    expect(tooltip.textContent).toContain("500 / 1.0k tokens");
-    expect(tooltip.textContent).toContain("组成 · 后端估算");
-    expect(tooltip.textContent).toContain("系统与运行时100 tokens");
-    expect(tooltip.textContent).toContain("技能200 tokens");
-    expect(container.querySelectorAll(".mc-usage-details-segment")).toHaveLength(2);
-    expect(container.querySelectorAll(".mc-usage-details-bar > span")[0].getAttribute("style")).toContain("var(--agent-identity-violet)");
-    expect(container.querySelectorAll(".mc-usage-details-bar > span")[1].getAttribute("style")).toContain("var(--agent-identity-rose)");
+  it("keeps fractional geometry and disables progress animation when motion is reduced", () => {
+    useAppStore.setState({ reducedMotion: false });
+    const { container } = render(<UsageRing contextUsage={{ used: 12_345, limit: 100_000 }} />);
+    const svg = container.querySelector("svg")!;
+    const progress = container.querySelector<SVGCircleElement>(".mc-context-usage-progress")!;
+    expect(svg.getAttribute("viewBox")).toBe("0 0 12 12");
+    expect(progress.getAttribute("stroke-width")).toBe("2");
+    expect(progress.getAttribute("pathLength")).toBe("100");
+    expect(Number(progress.getAttribute("stroke-dashoffset"))).toBeCloseTo(87.655, 8);
+    expect(progress.getAttribute("transform")).toBe("rotate(-90 6 6)");
+    expect(progress.style.transition).toBe("stroke-dashoffset 120ms ease-out, opacity 120ms ease-out");
+    act(() => useAppStore.setState({ reducedMotion: true }));
+    expect(progress.style.transition).toBe("none");
   });
 });

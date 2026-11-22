@@ -64,6 +64,33 @@ describe("Guardian Source projection", () => {
     expect(container.querySelector(".activity-cell-file-change-stats")).toBeTruthy();
   });
 
+  it("retains the same file disclosure and real write failure after a Guardian approval", () => {
+    const tool: ContentBlock = { type: "tool_call", record: { id: "patch-write-failure", name: "apply_patch",
+      args: { patch: "*** Begin Patch\n*** Update File: blocked.txt\n-old\n+new\n*** End Patch" }, status: "pending",
+      transition: "waiting_approval", waitingOn: "approval", startedAt: 1000, activityKind: "fileChange" } };
+    const incoming = event({ id: "patch-write-review", target_item_id: tool.record.id,
+      action: { type: "apply_patch", cwd: "C:/workspace", files: ["C:/workspace/blocked.txt"] } });
+    const live = applyGuardianEvent([message([tool])], incoming)!;
+    const { container, rerender } = render(<ChatTurn turn={projectMessagesToTurns(live, true)[0]}
+      conversationId="patch-write-owner" workspaceRoot="C:/workspace" />);
+    fireEvent.click(screen.getByRole("button", { name: "正在思考", expanded: false }));
+    fireEvent.click(screen.getByRole("button", { name: "展开 C:/workspace/blocked.txt 的修改" }));
+    const approved = applyGuardianEvent(live, { ...incoming, status: "approved", completed_at_ms: 2000 })!;
+    const failed: ContentBlock = { ...tool, record: { ...tool.record, status: "failed", transition: "completed", waitingOn: undefined,
+      finishedAt: 2400, durationMs: 1400, userSummary: "Permission denied", developerDetail: "The filesystem denied writing blocked.txt" } };
+    const after = { ...approved[0], isStreaming: false, blocks: [failed, ...approved[0].blocks!.slice(1)] };
+    rerender(<ChatTurn turn={projectMessagesToTurns([after], false)[0]} conversationId="patch-write-owner" workspaceRoot="C:/workspace" />);
+    expect(screen.getByRole("button", { name: "收起 C:/workspace/blocked.txt 的修改", expanded: true })).toBeTruthy();
+    const file = container.querySelector('[data-guardian-patch-file="C:/workspace/blocked.txt"]')!;
+    expect(file.textContent).toContain("Permission denied");
+    expect(file.textContent).toContain("The filesystem denied writing blocked.txt");
+    expect(file.querySelector(".activity-cell-detail-duration")).toBeTruthy();
+    expect(file.querySelector(".activity-cell-change-card")).toBeNull();
+    expect(file.querySelector(".activity-cell-file-change-stats")).toBeNull();
+    expect(file.textContent).not.toContain("已编辑");
+    expect(file.textContent).not.toContain("失败");
+  });
+
   it("keeps combined Timeline work on the real automatic-review action and exposes its file disclosure", () => {
     const read: ContentBlock = { type: "tool_call", record: { id: "read-before-review", name: "read_file", args: { path: "source.ts" }, status: "success", startedAt: 900 } };
     const patch: ContentBlock = { type: "tool_call", record: { id: "patch-group", name: "apply_patch", args: { patch: "*** Begin Patch\n*** Add File: grouped.txt\n+bytes\n*** End Patch" },

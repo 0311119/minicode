@@ -33,7 +33,7 @@ export type ViewMode = "normal" | "verbose" | "summary";
 export type AppMode = "chat" | "code" | "cowork";
 export type SessionFilter = "all" | "running" | "waiting" | "idle" | "archived";
 export type SessionGroupBy = "none" | "project" | "branch";
-export type RightStackTab = "preview" | "browser" | "files" | "terminal" | "sidechat" | "tasks" | "diff" | "plan" | "goal" | "subagents" | "artifacts" | "inspector" | "diagnostics" | `mcp-app:${string}` | `automation:${string}` | `file:${string}`;
+export type RightStackTab = "preview" | "browser" | "files" | "terminal" | "sidechat" | "tasks" | "diff" | "plan" | "goal" | "subagents" | "artifacts" | "inspector" | "diagnostics" | `sources:${string}` | `mcp-app:${string}` | `automation:${string}` | `file:${string}`;
 export type EffortLevel =
   | "off"
   | "minimal"
@@ -487,6 +487,7 @@ export interface UISlice {
   rightStackTab: RightStackTab;
   rightStackTabLocked: boolean;
   focusedSubagentId: string | null;
+  focusedSubagentRequest: { id: string; displayName?: string; conversationId: string | null; workspaceRoot: string } | null;
   contextUsage: ContextUsage | null;
   remoteImagePolicy: RemoteImagePolicy;
   allowedRemoteImageDomains: string[];
@@ -534,6 +535,7 @@ export interface UISlice {
   skillsMarketplaceOpen: boolean;
   skillsMarketplaceTab: "plugins" | "skills";
   skillsMarketplaceSelectedPluginId: string | null;
+  skillsMarketplaceSelectedCategoryId: string | null;
   skillsMarketplaceReturnTarget: "app" | "settings";
   liveArtifactsOpen: boolean;
   agentEditorOpen: boolean;
@@ -559,7 +561,7 @@ export interface UISlice {
   ensureCodeLayout: () => void;
   setRightStackTab: (t: RightStackTab, options?: { automatic?: boolean }) => void;
   setRightStackTabLocked: (locked: boolean) => void;
-  setFocusedSubagentId: (id: string | null) => void;
+  setFocusedSubagentId: (id: string | null, displayName?: string) => void;
   setContextUsage: (u: ContextUsage | null) => void;
   setRemoteImagePolicy: (policy: RemoteImagePolicy) => void;
   allowRemoteImageDomain: (domain: string) => void;
@@ -1448,6 +1450,8 @@ export interface ChatMessage {
 
 /** Metadata for a generated workspace deliverable (local-first, no upload). */
 export interface ReplyAttachmentMeta {
+  /** Actual delivery purpose; ordinary tool observations remain process records. */
+  purpose?: "output" | "tool_result";
   /** Absolute or workspace-relative file path. */
   path: string;
   /** File size in bytes. */
@@ -1749,6 +1753,12 @@ export interface ChatSlice {
 }
 
 export type PendingToolCallResume = {
+  outputFiles?: ToolCallRecord["outputFiles"];
+  output_files?: import("../protocol/streaming-types").ToolResultEvent["output_files"];
+  mcpSource?: ToolCallRecord["mcpSource"];
+  mcp_source?: ToolCallRecord["mcpSource"];
+  mcpResult?: ToolCallRecord["mcpResult"];
+  mcp_result?: ToolCallRecord["mcpResult"];
   mcpApp?: ToolCallRecord["mcpApp"];
   mcp_app?: ToolCallRecord["mcpApp"];
   mcpAppResourceUri?: string;

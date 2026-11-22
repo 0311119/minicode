@@ -23,19 +23,19 @@ import { openArtifactPreview, openLocalFilePreview, openWorkspaceFileLink, openW
 import { artifactIdFromReference, artifactResourceUrl } from "../../lib/artifact-resource";
 import { getWebSocket } from "../../hooks/useWebSocket";
 import { removeCitationMarkers } from "./citationText";
-import { BrandIcon } from "../../components/BrandIcon";
+import { WebsiteLink } from "./WebsiteLink";
 import { apiBase, workspaceRawResourceUrlWithToken } from "../../protocol/api";
 import { workspaceRequestOwner } from "../../protocol/workspace-owner";
 import { workspaceRequestPath } from "../../protocol/workspace-request-path";
 import { conversationBrowserRawUrl } from "../../protocol/conversation-browser";
-import { workspaceFileAbsolutePath } from "../../protocol/file-workspace";
+import { fileWorkspaceOwner, workspaceFileAbsolutePath } from "../../protocol/file-workspace";
 import type { WorkspaceFileOwner } from "../../stores/types";
 import { isDesktop, openPath, revealPath } from "../../desktop/runtime";
 import { useContextMenu } from "../../components/useContextMenu";
 import { copyText } from "../../lib/clipboard";
 import { isPreviewableMediaPath } from "../../lib/media-types";
 import { editorPathsEqual } from "../../stores/shared-helpers";
-import { openPreferredFile, openPreferredWebLink } from "../../lib/open-preferred-target";
+import { openPreferredFile } from "../../lib/open-preferred-target";
 import { useI18n } from "../../i18n";
 import { withoutCodeCommentDirectives } from "../../lib/code-comment";
 import {
@@ -68,6 +68,7 @@ type MarkdownNode = {
   type?: string;
   value?: string;
   url?: string;
+  identifier?: string;
   children?: MarkdownNode[];
   position?: { start: { offset?: number }; end: { offset?: number } };
 };
@@ -240,8 +241,7 @@ const stripFileRefDecorations = (value: string, preserveLineTarget = false): str
 };
 
 const parseEditorPathTarget = (value: string): { path: string; line?: number; column?: number } | null => {
-  const clean = stripFileRefDecorations(value, true);
-  const match = editorTargetPattern.exec(clean);
+  const match = editorTargetPattern.exec(value.trim());
   if (!match) return null;
   return {
     path: match[1],
@@ -272,7 +272,8 @@ const splitBareFileRefs = (value: string, scope: MessageResourceScope): Markdown
     }
     parts.push({
       type: "link",
-      url: knownTarget.line ? editorLinkUrl(knownTarget.path, String(knownTarget.line), knownTarget.column?.toString()) : knownTarget.path,
+      url: knownTarget.line ? editorLinkUrl(knownTarget.path, String(knownTarget.line), knownTarget.column?.toString())
+        : `minicode-local-file:${encodeURIComponent(knownTarget.path)}`,
       children: [{ type: "text", value: fullRef }],
     });
     lastIndex = refStart + fullRef.length;
@@ -719,16 +720,24 @@ const isWorkspaceRawResourceUrl = (url: string): boolean => {
   }
 };
 
+// Klk8.zj decodes the URI path after removing link decorations. A literal
+// percent in an otherwise valid filename retains the original path.
+const decodeMarkdownFilePath = (value: string): string => {
+  try { return decodeURIComponent(value); } catch { return value; }
+};
+
 const workspacePathFromHref = (
   href: string,
-  options: { allowLineTarget?: boolean; allowExternalDeliverable?: boolean; workspaceRoot?: string; documentDirectory?: string } = {},
+  options: { allowLineTarget?: boolean; allowExternalDeliverable?: boolean; workspaceRoot?: string; documentDirectory?: string; decodedPath?: boolean } = {},
 ): string | null => {
   const trimmed = href.trim();
   if (!trimmed) return null;
   const workingDirectory = options.workspaceRoot ?? String(useAppStore.getState().workingDirectory || "");
   let candidate = "";
   let fromLocalFrontend = false;
-  if (isWorkspaceRawResourceUrl(trimmed)) {
+  if (options.decodedPath) {
+    candidate = trimmed;
+  } else if (isWorkspaceRawResourceUrl(trimmed)) {
     candidate = new URL(trimmed, window.location.href).searchParams.get("path") || "";
   } else if (trimmed.startsWith("minicode-local-file:")) {
     try {
@@ -736,12 +745,10 @@ const workspacePathFromHref = (
     } catch {
       return null;
     }
-  } else if (windowsAbsolutePathPattern.test(trimmed)) {
-    candidate = trimmed;
   } else if (trimmed.startsWith("file://")) {
     try {
       const parsed = new URL(trimmed);
-      candidate = decodeURIComponent(parsed.pathname).replace(/^\/([A-Za-z]:\/)/, "$1");
+      candidate = decodeMarkdownFilePath(parsed.pathname).replace(/^\/([A-Za-z]:\/)/, "$1");
     } catch {
       return null;
     }
@@ -749,24 +756,19 @@ const workspacePathFromHref = (
     try {
       const parsed = new URL(trimmed);
       if (!isLocalFrontendUrl(parsed)) return null;
-      const decodedPath = decodeURIComponent(parsed.pathname).replace(/^\/([A-Za-z]:\/)/, "$1");
+      const decodedPath = decodeMarkdownFilePath(parsed.pathname).replace(/^\/([A-Za-z]:\/)/, "$1");
       candidate = decodedPath;
       fromLocalFrontend = true;
     } catch {
       return null;
     }
-  } else if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
-    candidate = trimmed.replace(/^\/([A-Za-z]:[\/\\])/, "$1");
-    fromLocalFrontend = true;
   } else {
-    try {
-      candidate = decodeURI(trimmed);
-    } catch {
-      return null;
-    }
+    candidate = decodeMarkdownFilePath(stripFileRefDecorations(trimmed, options.allowLineTarget));
+    fromLocalFrontend = trimmed.startsWith("/") && !trimmed.startsWith("//");
+    if (fromLocalFrontend) candidate = candidate.replace(/^\/([A-Za-z]:[\/\\])/, "$1");
   }
 
-  candidate = normalizeSlashes(stripFileRefDecorations(candidate, options.allowLineTarget).replace(/%5[cC]/g, "/")).replace(/^\.\/+/, "");
+  candidate = normalizeSlashes(candidate).replace(/^\.\/+/, "");
   if (
     fromLocalFrontend
     && candidate.startsWith("/")
@@ -796,11 +798,51 @@ const workspacePathFromHref = (
   return candidate;
 };
 
+/** End resources share one card block; prose and embedded images keep their links. */
+export function projectStandaloneFileResources(content: string, paths: string[], workspaceRoot: string): {
+  markdown: string;
+  inlineFileKeys: Set<string>;
+} {
+  const inlineFileKeys = new Set<string>();
+  if (!content || paths.length === 0) return { markdown: content, inlineFileKeys };
+  const fileKeys = new Set(paths.map(path => workspaceFilePathComparisonKey(path, workspaceRoot)));
+  const tree: MarkdownNode = fromMarkdown(content);
+  const definitions = new Map((tree.children ?? []).filter(node => node.type === "definition")
+    .map(node => [node.identifier, node.url]));
+  const fileKey = (node: MarkdownNode): string | null => {
+    const href = node.url ?? (node.identifier ? definitions.get(node.identifier) : undefined);
+    if (!href || fileLocationLabelPattern.test(href)) return null;
+    const path = workspacePathFromHref(href, { workspaceRoot, allowExternalDeliverable: true });
+    if (!path) return null;
+    const key = workspaceFilePathComparisonKey(path, workspaceRoot);
+    return fileKeys.has(key) ? key : null;
+  };
+  const collectInlineFiles = (node: MarkdownNode): void => {
+    if (["link", "linkReference", "image", "imageReference"].includes(node.type ?? "")) {
+      const key = fileKey(node);
+      if (key) inlineFileKeys.add(key);
+    }
+    node.children?.forEach(collectInlineFiles);
+  };
+  const removed: Array<[number, number]> = [];
+  for (const node of tree.children ?? []) {
+    const links = (node.children ?? []).filter(child => !(child.type === "text" && !child.value?.trim()) && child.type !== "break");
+    if (node.type === "paragraph" && links.length > 0
+      && links.every(link => (link.type === "link" || link.type === "linkReference") && fileKey(link))) {
+      removed.push([node.position!.start.offset!, node.position!.end.offset!]);
+    } else {
+      collectInlineFiles(node);
+    }
+  }
+  let markdown = content;
+  for (const [start, end] of removed.reverse()) markdown = markdown.slice(0, start) + markdown.slice(end);
+  return { markdown, inlineFileKeys };
+}
+
 const localImageWithinWorkspace = (url: string, workspaceRoot?: string, conversationId?: string, fileOwner?: WorkspaceFileOwner, documentDirectory?: string): { path: string; src: string } | null => {
   if (isWorkspaceRawResourceUrl(url)) {
     try {
-      const parsed = new URL(url, window.location.href);
-      const path = workspacePathFromHref(parsed.searchParams.get("path") || "", { workspaceRoot, documentDirectory });
+      const path = workspacePathFromHref(url, { workspaceRoot, documentDirectory });
       return path ? { path, src: url } : null;
     } catch {
       return null;
@@ -859,7 +901,8 @@ const editorTargetFromHref = (href: string, workspaceRoot?: string, documentDire
     const params = new URLSearchParams(href.slice("minicode-file-ref:".length));
     const path = params.get("path")?.trim();
     if (!path) return null;
-    const target = workspaceFileTargetFromHref(path, workspaceRoot, documentDirectory);
+    const candidate = workspacePathFromHref(path, { allowLineTarget: true, workspaceRoot, documentDirectory, decodedPath: true });
+    const target = candidate ? parseEditorPathTarget(candidate) : null;
     if (!target) return null;
     return {
       path: target.path,
@@ -914,7 +957,7 @@ const InlineOptionList = ({ text }: { text: string }) => {
 const fileChipClassName = "md-file-chip";
 
 const fileExtensionFromPath = (value: string): string => {
-  const clean = stripFileRefDecorations(value).replace(/[\\/]+$/, "");
+  const clean = value.trim().replace(/[\\/]+$/, "");
   const base = clean.split(/[\\/]/).pop() ?? "";
   const match = /\.([^.:\s]+)(?::\d+(?::\d+|[-–—]\d+)?)?$/i.exec(base);
   return match?.[1]?.toLowerCase() ?? "";
@@ -939,12 +982,9 @@ const splitFileLabelMeta = (value: string): { fileName: string; meta: string } =
   return { fileName: value, meta: "" };
 };
 
-const absoluteEditorTitlePath = (path: string, workingDirectory: string): string => {
-  const normalizedPath = normalizeSlashes(path).replace(/^\.\/+/g, "");
-  if (/^[A-Za-z]:\//.test(normalizedPath)) return normalizedPath;
-  const root = normalizeSlashes(workingDirectory).replace(/\/+$/, "");
-  return root ? `${root}/${normalizedPath.replace(/^\/+/, "")}` : normalizedPath;
-};
+const absoluteReferencePath = (path: string, workspaceRoot: string, conversationId?: string, fileOwner?: WorkspaceFileOwner): string =>
+  workspaceFileAbsolutePath(fileOwner ? { ...fileOwner, browserRoot: workspaceRoot }
+    : fileWorkspaceOwner(useAppStore.getState(), conversationId ?? null, workspaceRoot), path);
 
 type MessageResourceScope = { workspaceRoot?: string; documentDirectory?: string; conversationId?: string; knownFilePaths?: string[]; fileOwner?: WorkspaceFileOwner; openFileLinksInSidePanel?: boolean };
 
@@ -963,8 +1003,7 @@ function knownFileTarget<T extends FileTarget>(target: T | null, scope: MessageR
   const canMatchSuffix = isWorkspaceRelativeEditorPath(target.path);
   const matches = new Map<string, string>();
   for (const path of scope.knownFilePaths) {
-    const candidate = workspacePathFromHref(path, { workspaceRoot: root, allowExternalDeliverable: true });
-    if (!candidate) continue;
+    const candidate = normalizeWorkspacePath(path);
     const key = workspaceFilePathComparisonKey(candidate, root);
     if (key === referenceKey) return { ...target, path: candidate };
     if (canMatchSuffix && key.endsWith(`/${suffixKey}`)) matches.set(key, candidate);
@@ -981,8 +1020,7 @@ const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fi
   const label = textFromReactNode(children) || target.path;
   const { directory, name } = displayPathParts(label);
   const { fileName, meta } = splitFileLabelMeta(name);
-  const titlePath = fileOwner ? workspaceFileAbsolutePath({ ...fileOwner, browserRoot: workingDirectory }, target.path)
-    : absoluteEditorTitlePath(target.path, workingDirectory || "");
+  const titlePath = absoluteReferencePath(target.path, workingDirectory, conversationId, fileOwner);
   const extension = fileExtensionFromPath(target.path) || fileExtensionFromPath(label);
   const openInEditor = () => {
     if (openFileLinksInSidePanel || fileOwner || workingDirectory && !workspacePathsEqual(workingDirectory, useAppStore.getState().workingDirectory)) {
@@ -996,7 +1034,7 @@ const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fi
     if (openFileLinksInSidePanel) {
       openWorkspaceFileLink({ path: target.path, name: fileName, ...filePreviewScope(workingDirectory, conversationId, fileOwner),
         line: target.line, column: target.column }, event,
-      () => { void openPreferredFile(fileOwner ? titlePath : target.path, fileOwner?.executionCwd ?? workingDirectory, target.line, openInEditor); });
+      openInEditor);
       return;
     }
     if (isDesktop()) void openPreferredFile(fileOwner ? titlePath : target.path, fileOwner?.executionCwd ?? workingDirectory, target.line, openInEditor);
@@ -1025,7 +1063,7 @@ const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fi
         onClick={openFile}
         onAuxClick={event => { if (event.button === 1) openFile(event); }}
         disabled={workspaceRoot === ""}
-        title={`${t(opensInPreview ? "预览" : "在编辑器中打开")} ${titlePath}`}
+        title={titlePath}
         aria-label={label}
         className={`${fileChipClassName}${presentation === "code" ? " md-file-code-reference" : ""}`}
         data-presentation={presentation}
@@ -1050,8 +1088,7 @@ const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversatio
   const workingDirectory = useAppStore((s) => workspaceRoot ?? s.workingDirectory);
   const label = textFromReactNode(children) || target.path;
   const { directory, name } = displayPathParts(label);
-  const titlePath = fileOwner ? workspaceFileAbsolutePath({ ...fileOwner, browserRoot: workingDirectory }, target.path)
-    : absoluteEditorTitlePath(target.path, workingDirectory || "");
+  const titlePath = absoluteReferencePath(target.path, workingDirectory, conversationId, fileOwner);
   const previewInsideWorkspace = pathWithinWorkspace(titlePath, workingDirectory || "");
   const extension = fileExtensionFromPath(target.path) || fileExtensionFromPath(label);
   const openFile = (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -1061,7 +1098,7 @@ const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversatio
     };
     const openPreferred = () => { void openPreferredFile(titlePath, fileOwner?.executionCwd ?? workingDirectory, undefined, openInApp); };
     if (openFileLinksInSidePanel && previewInsideWorkspace) openWorkspaceFileLink({ path: target.path, name,
-      ...filePreviewScope(workingDirectory, conversationId, fileOwner) }, event, openPreferred);
+      ...filePreviewScope(workingDirectory, conversationId, fileOwner) }, event, openInApp);
     else if (isDesktop()) openPreferred();
     else openInApp();
   };
@@ -1087,7 +1124,7 @@ const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversatio
         disabled={workspaceRoot === ""}
         onClick={openFile}
         onAuxClick={event => { if (event.button === 1) openFile(event); }}
-        title={t("打开 {path}", { path: titlePath })}
+        title={titlePath}
         aria-label={label}
         className={`${fileChipClassName}${presentation === "code" ? " md-file-code-reference" : ""}`}
         data-presentation={presentation}
@@ -1109,7 +1146,7 @@ const FolderReferenceChip = ({ target, children, workspaceRoot }: { target: Fold
   const workingDirectory = useAppStore((s) => workspaceRoot ?? s.workingDirectory);
   const label = textFromReactNode(children) || target.path;
   const { name } = displayPathParts(label.replace(/[\\/]+$/, ""));
-  const titlePath = absoluteEditorTitlePath(target.path, workingDirectory || "");
+  const titlePath = absoluteReferencePath(target.path, workingDirectory);
 
   return (
     <button
@@ -1340,7 +1377,6 @@ const markdownComponents: MarkdownComponents = {
     const { scopeId } = useContext(MarkdownRenderContext)!;
     const resourceScope = useContext(MarkdownResourceContext);
     const href = typeof props.href === "string" ? props.href : "";
-    const childrenText = textFromReactNode(props.children);
     if (href.startsWith("#")) {
       const targetId = `${scopeId}-${markdownHeadingSlug(decodeMarkdownFragment(href.slice(1)))}`;
       return (
@@ -1392,30 +1428,21 @@ const markdownComponents: MarkdownComponents = {
     if (folderTarget) {
       return <FolderReferenceChip target={folderTarget} {...resourceScope}>{props.children}</FolderReferenceChip>;
     }
+    if (opensInApp) {
+      return <WebsiteLink {...props} href={href} conversationId={resourceScope.conversationId} />;
+    }
     return (
       <a
         {...props}
-        target={opensInApp ? undefined : "_blank"}
+        target="_blank"
         rel="noreferrer"
-        className={opensInApp ? "md-web-link" : "md-text-link"}
+        className="md-text-link"
         onClick={(event) => {
           props.onClick?.(event);
           if (event.defaultPrevented) return;
-          if (isDesktop() && isPreviewableHttpUrl(href)) {
-            event.preventDefault();
-            void openPreferredWebLink(href, resourceScope.conversationId, { ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey, shiftKey: event.shiftKey });
-          } else if (openWebTarget(href)) event.preventDefault();
+          if (openWebTarget(href)) event.preventDefault();
         }}
       >
-        {opensInApp && (
-          <BrandIcon
-            value={`${childrenText} ${href}`}
-            websiteUrl={href}
-            fallback="web"
-            size={14}
-            className="md-web-link-icon"
-          />
-        )}
         {props.children}
       </a>
     );
@@ -1473,10 +1500,10 @@ const rehypePlugins: MarkdownRehypePlugins = [
   [rehypeKatex, { strict: false, throwOnError: false }],
 ];
 
-const markdownUrlTransform = (url: string, key: string) => {
+const markdownUrlTransform = (url: string, key: string, scope: MessageResourceScope) => {
   if (key === "src" && artifactIdFromReference(url)) return url;
   if (url.startsWith("minicode-file-ref:") || url.startsWith("minicode-local-file:") || isInlineImageDataUrl(url) || isExplicitLocalImageUrl(url)) return url;
-  const fileTarget = workspaceFileTargetFromHref(url);
+  const fileTarget = workspaceFileTargetFromHref(url, scope.workspaceRoot, scope.documentDirectory);
   // A basename followed by :line is a file location, not a URL protocol.
   return fileTarget ? url : defaultUrlTransform(url);
 };
@@ -1637,8 +1664,10 @@ export function findStableSplitPoint(content: string): number {
 
 /** Memoized renderer for the stable (completed) portion of streaming content. */
 const StableMarkdown = memo(({ content, components, plugins }: { content: string; components: MarkdownComponents; plugins: MarkdownRemarkPlugins }) => {
+  const resources = useContext(MarkdownResourceContext);
+  const urlTransform = useCallback((url: string, key: string) => markdownUrlTransform(url, key, resources), [resources]);
   return (
-    <ReactMarkdown remarkPlugins={plugins} rehypePlugins={rehypePlugins} components={components} urlTransform={markdownUrlTransform}>
+    <ReactMarkdown remarkPlugins={plugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform}>
       {content}
     </ReactMarkdown>
   );

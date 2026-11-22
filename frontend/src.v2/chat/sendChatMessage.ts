@@ -18,6 +18,10 @@ import { submitQueuedMessageEdit } from "../composer/queued-message-edit";
 import { reconcileRetainedInputOutcome } from "../composer/retainedComposerInputs";
 
 export interface SendChatMessageOptions {
+  /** Captured session transport and live source ownership for app actions. */
+  transport?: NonNullable<ReturnType<typeof getWebSocket>>;
+  signal?: AbortSignal;
+  active?: () => boolean;
   queuedEdit?: import("../stores/composer-drafts").QueuedMessageEdit;
   asyncRequestId?: string;
   displayContent?: string;
@@ -323,6 +327,8 @@ export const getChatSendBlockReason = (conversationId?: string): string | null =
 };
 
 export const sendChatMessage = (options: SendChatMessageOptions): boolean | Promise<boolean> => {
+  options.signal?.throwIfAborted();
+  if (options.active?.() === false) return false;
   if (options.queuedEdit && !options.queuedEdit.completed) return submitQueuedMessageEdit(options);
   const switchReason = conversationSwitchBlockReason(options.conversationId);
   if (switchReason) {
@@ -380,6 +386,9 @@ export const sendChatMessage = (options: SendChatMessageOptions): boolean | Prom
 };
 
 const sendConfirmedChatMessage = ({
+  transport,
+  signal,
+  active,
   asyncRequestId,
   displayContent,
   backendContent,
@@ -405,6 +414,8 @@ const sendConfirmedChatMessage = ({
   onReceived,
   onRejected,
 }: SendChatMessageOptions): boolean | Promise<boolean> => {
+  signal?.throwIfAborted();
+  if (active?.() === false) return false;
   // Permission confirmation can outlive a later navigation request.
   const switchReason = conversationSwitchBlockReason(conversationId);
   if (switchReason) {
@@ -443,7 +454,7 @@ const sendConfirmedChatMessage = ({
     }
   }
 
-  const ws = getWebSocket();
+  const ws = transport ?? getWebSocket();
   if (!ws) {
     const reason = "尚未连接 MiniCode，请稍后再试。";
     pushToast(reason, "warning");
@@ -568,7 +579,7 @@ const sendConfirmedChatMessage = ({
     if (awaitAdmission) {
       let received = false;
       let locallySubmitted = false;
-      const admission = sendClientCommandAwaitResult(command, "user_message", { silent: true, onSubmitted: () => {
+      const admission = sendClientCommandAwaitResult(command, "user_message", { silent: true, sender: ws.send, onSubmitted: () => {
         locallySubmitted = true;
         onSubmitted?.();
       }, onReceived: () => {

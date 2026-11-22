@@ -1,5 +1,4 @@
 import {
-  AppWindow,
   BookOpenText,
   Code2,
   FileSearch,
@@ -7,11 +6,10 @@ import {
   Globe,
   ListChecks,
   MonitorPlay,
-  PencilLine,
   Search,
-  Wrench,
 } from "../lib/icons";
 import { commandActivityIcon } from "../lib/command-activity-icon";
+import { BrowserActivity, EditFiles } from "../lib/codex-source-icons";
 
 export const ToolGlyph = ({
   kind,
@@ -26,21 +24,21 @@ export const ToolGlyph = ({
   const props = { size, className: ["mc-tool-glyph", className].filter(Boolean).join(" ") };
   if (normalized === "websearch" || normalized === "search") return <Search {...props} />;
   if (normalized === "web") return <Globe {...props} />;
-  if (normalized === "browser") return <AppWindow {...props} />;
+  if (normalized === "browser") return <BrowserActivity {...props} />;
   if (normalized === "preview") return <MonitorPlay {...props} />;
   if (normalized === "commandexecution" || normalized === "command") return <svg width={size} height={size}
     viewBox={commandActivityIcon.viewBox} className={props.className} fill="currentColor" aria-hidden="true" data-source-icon="terminal-light-16">
     {commandActivityIcon.paths.map((path, index) => <path key={index} d={path.d}
       fillRule={"fill-rule" in path ? path["fill-rule"] : undefined} clipRule={"clip-rule" in path ? path["clip-rule"] : undefined} />)}
   </svg>;
-  if (normalized === "filechange" || normalized === "edit") return <PencilLine {...props} />;
+  if (normalized === "filechange" || normalized === "edit") return <EditFiles {...props} aria-hidden="true" />;
   if (normalized === "fileread" || normalized === "file") return <BookOpenText {...props} />;
   if (normalized === "workspacelist") return <FolderOpen {...props} />;
   if (normalized === "workspacesearch") return <FileSearch {...props} />;
   if (normalized === "skill") return <BookOpenText {...props} />;
   if (normalized === "plan") return <ListChecks {...props} />;
   if (normalized === "code") return <Code2 {...props} />;
-  return <Wrench {...props} />;
+  return null;
 };
 
 export const summarizeArgs = (args: Record<string, unknown>): { label: string; value: string }[] => {

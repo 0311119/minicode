@@ -15,7 +15,10 @@ vi.mock("../../protocol/ws-outbox", async (importOriginal) => ({
 }));
 vi.mock("../sendChatMessage", () => ({ sendChatMessage: mocks.chat }));
 vi.mock("../../overlays/DialogService", () => ({ showConfirm: mocks.confirm }));
-vi.mock("../messages/MarkdownRenderer", () => ({ MarkdownRenderer: ({ content }: { content: string }) => <p>{content}</p> }));
+vi.mock("../messages/MarkdownRenderer", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../messages/MarkdownRenderer")>(),
+  MarkdownRenderer: ({ content }: { content: string }) => <p>{content}</p>,
+}));
 const initial = useAppStore.getState();
 const cell: AssistantMarkdownCellState = { kind: "assistant_markdown", id: "assistant-final", messageId: "assistant",
   markdownSource: "owned answer", phase: "final", copyable: false, createdAt: 2 };

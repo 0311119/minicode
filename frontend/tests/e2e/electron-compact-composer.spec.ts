@@ -9,6 +9,8 @@ import { promisify } from "node:util";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { electronFrontendEnv, pythonExecutable, frontendFile, pickComposerFiles } from "./electron-fixtures";
 
 type Fact = Record<string, any>;
 type WireMessage = { role: string; content: string | Array<{ text?: string }> };
@@ -93,7 +95,7 @@ async function launch(profile: string, providerUrl: string) {
   const { ELECTRON_RUN_AS_NODE: _nodeMode, ...environment } = process.env;
   return electron.launch({ executablePath, args: [path.join(desktopRoot, "main.js")], cwd: desktopRoot,
     env: { ...environment, MINICODE_USER_DATA_DIR: profile, MINICODE_BACKEND_PORT: String(await availablePort()),
-      MINICODE_FRONTEND_URL: "", MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",
+      ...electronFrontendEnv(), MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",
       MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "absent-system.toml"), MINICODE_REQUIREMENTS_FILE: path.join(profile, "absent-requirements.toml"),
       MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"), LLM_PROVIDER: "custom", CUSTOM_API_KEY: "controlled-loopback-key",
       CUSTOM_BASE_URL: providerUrl, CUSTOM_MODEL: fixtureModel, CUSTOM_WIRE_API: "chat", CUSTOM_REASONING_EFFORT: "", CUSTOM_SMALL_FAST_MODEL: "",
@@ -137,18 +139,19 @@ async function durableContext(data: string, conversationId: string) {
     "record = ConversationRepository(Path(sys.argv[1]) / 'conversations').get_conversation(sys.argv[2])",
     "print(json.dumps({'transcript': ''.join(json.dumps(message, ensure_ascii=False, sort_keys=True) + '\\n' for message in record.transcript), 'snapshot': record.context_snapshot}, ensure_ascii=False))",
   ].join("\n");
-  const result = await promisify(execFile)(process.env.MINICODE_PYTHON || "python", ["-c", script, data, conversationId], {
+  const result = await promisify(execFile)(pythonExecutable(), ["-c", script, data, conversationId], {
     cwd: repoRoot, windowsHide: true, encoding: "utf8", maxBuffer: 8 * 1024 * 1024,
     env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
   });
   return JSON.parse(result.stdout) as { transcript: string; snapshot: Fact };
 }
 
-test("COMPACT: production composer acknowledges promptly and preserves draft, quote, attachment and durable history", async () => {
+test("COMPACT: chat composer acknowledges promptly and preserves draft, quote, attachment and durable history", async () => {
   test.setTimeout(240_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-compact-ui-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  const workspace = await mkdtemp(path.join(process.env.SystemRoot!, "Temp", "minicode-compact-ui-workspace-"));
+  const workspaceBase = process.platform === "win32" ? path.join(process.env.SystemRoot!, "Temp") : tmpdir();
+  const workspace = await mkdtemp(path.join(workspaceBase, "minicode-compact-ui-workspace-"));
   await mkdir(data, { recursive: true });
   await mkdir(evidenceRoot, { recursive: true });
   await writeFile(path.join(profile, "desktop-preferences.json"), JSON.stringify({ localeOverride: "zh-CN" }));
@@ -166,9 +169,11 @@ test("COMPACT: production composer acknowledges promptly and preserves draft, qu
   try {
     app = await launch(profile, providerUrl);
     const page = await app.firstWindow();
+    // The native draft barrier owns reload; CDP must leave its unload pending.
+    page.on("dialog", dialog => { expect(dialog.type()).toBe("beforeunload"); });
     await hide(app);
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
-    expect(page.url()).toContain("/dist/index.html");
+    expect(page.url()).toBe(pathToFileURL(frontendFile()).href);
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Network.enable");
     cdp.on("Network.webSocketFrameReceived", ({ response }) => {
@@ -177,16 +182,22 @@ test("COMPACT: production composer acknowledges promptly and preserves draft, qu
     cdp.on("Network.webSocketFrameSent", ({ response }) => {
       if (response.opcode === 1) outgoing.push(JSON.parse(response.payloadData));
     });
-    // These are the same production actions as the workspace/new-chat UI.
-    // No messages, backend events or conversation transcript are seeded.
+    // The chat surface owns Quote; exercise that real reply action before compact.
+    // These are the production workspace/new-chat actions. No transcript is seeded.
     await page.evaluate(root => {
       const state = (window as any).__zustandStore.getState();
       state.setWorkingDirectory(root);
-      state.createConversation({ bindWorkspace: true, workspaceRoot: root, appMode: "cowork" });
+      state.createConversation({ bindWorkspace: true, workspaceRoot: root, appMode: "chat" });
     }, workspace);
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId), { timeout: 30_000 }).toBeTruthy();
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().appMode)).toBe("chat");
+    const firstAppMode = await page.evaluate(() => (window as any).__zustandStore.getState().appMode);
     expect(await page.evaluate(() => (window as any).__zustandStore.getState().setPermissionMode("bypass"))).toBe(true);
-    const composer = page.locator(".composer-input-region textarea").first();
+    const composer = page.getByRole("textbox", { name: "消息输入", exact: true });
+    const runningCompaction = page.locator(".context-compaction-cell[data-processing='true']");
+    // ProcessShimmer keeps a second, aria-hidden copy for its visual sweep.
+    const runningCompactionTitle = () => runningCompaction.locator(":scope > span")
+      .evaluate(span => span.firstChild!.textContent);
     for (let index = 0; index < 8; index++) {
       await composer.fill(`COMPACT_UI_TURN_${index}: Keep the actual completed turn ${index} and continue the same task.`);
       await composer.press("Enter");
@@ -194,6 +205,7 @@ test("COMPACT: production composer acknowledges promptly and preserves draft, qu
       await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().isStreaming), { timeout: 30_000 }).toBe(false);
     }
     const conversationId = await page.evaluate(() => (window as any).__zustandStore.getState().conversationId) as string;
+    expect(await page.evaluate(() => (window as any).__zustandStore.getState().appMode)).toBe(firstAppMode);
     // The rendered final answer can precede its final durable write. Capture
     // the preservation baseline only after all eight actual turns are saved.
     await expect.poll(async () => (await durableContext(data, conversationId)).transcript.trim().split("\n")
@@ -206,7 +218,7 @@ test("COMPACT: production composer acknowledges promptly and preserves draft, qu
     await lastReply.hover();
     await lastReply.getByRole("button", { name: "引用回复", exact: true }).click();
     await hide(app);
-    await page.locator('input[type="file"]').first().setInputFiles(attachment);
+    await pickComposerFiles(app, page, [attachment], path.join(evidenceRoot, "native-attachment-picker.json"));
     await expect.poll(async () => (await composerContext(page)).attachments[0]?.status).toBe("ready");
     const originalComposer = await composerContext(page);
     expect(originalComposer.quote.content).toContain("COMPACT_UI_REPLY_7");
@@ -222,24 +234,76 @@ test("COMPACT: production composer acknowledges promptly and preserves draft, qu
     const firstId = compactCommands()[0].client_command_id;
     expect(incoming.some(event => event.type === "client.command.ack" && event.client_command_id === firstId && event.accepted !== false)).toBe(true);
     expect(incoming.some(event => event.type === "command.result" && event.client_command_id === firstId && event.data?.native_completion === "completed")).toBe(false);
-    await expect(composer).toHaveValue("");
+    await expect(composer).toHaveText("");
     await expect(composer).toBeEditable();
-    await expect(page.locator(".status-notice-title").filter({ hasText: /^正在压缩上下文$/ })).toBeVisible();
-    await expect(page.locator(".status-notice-cell[data-processing='true']")).toHaveCount(1);
+    await expect(runningCompaction).toBeVisible();
+    await expect.poll(runningCompactionTitle).toMatch(/^正在压缩上下文(?: · 可能需要几分钟)?$/);
+    await expect(runningCompaction).toHaveCount(1);
+    // The same live item follows the actual chat/work surface owner.
+    await page.evaluate(() => (window as any).__zustandStore.getState().setAppMode("cowork"));
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().appMode)).toBe("cowork");
+    await expect.poll(runningCompactionTitle).toMatch(/^正在优化对话(?: · 可能需要几分钟)?$/);
     expect(await composerContext(page)).toEqual(originalComposer);
     await composer.fill("FIRST_COMPACT_NEW_UNSENT_DRAFT");
     await capture(app, page, "01-real-compacting-receipt-clears-input-preserves-context");
     provider.release(0);
-    await expect(page.locator(".status-notice-title").filter({ hasText: /^上下文已压缩$/ })).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator(".context-compaction-cell").filter({ hasText: /^上下文已压缩$/ })).toBeVisible({ timeout: 30_000 });
     await expect.poll(() => incoming.some(event => event.type === "command.result" && event.client_command_id === firstId && event.data?.native_completion === "completed"), { timeout: 30_000 }).toBe(true);
-    await expect(page.locator(".status-notice-cell[data-processing='true']")).toHaveCount(0);
-    await expect(composer).toHaveValue("FIRST_COMPACT_NEW_UNSENT_DRAFT");
+    await expect(runningCompaction).toHaveCount(0);
+    await expect(composer).toHaveText("FIRST_COMPACT_NEW_UNSENT_DRAFT");
     expect(await composerContext(page)).toEqual(originalComposer);
     const historyAfterSuccess = await durableContext(data, conversationId);
-    expect(historyAfterSuccess.transcript).toBe(historyBefore.transcript);
+    expect(historyAfterSuccess.transcript.slice(0, historyBefore.transcript.length)).toBe(historyBefore.transcript);
+    const firstStartedItems = incoming.filter(event => event.type === "item.started"
+      && event.client_command_id === firstId && event.item?.type === "context_compaction");
+    const firstCompletedItems = incoming.filter(event => event.type === "item.completed"
+      && event.client_command_id === firstId && event.item?.type === "context_compaction");
+    expect(firstStartedItems).toHaveLength(1);
+    expect(firstCompletedItems).toHaveLength(1);
+    const firstStarted = firstStartedItems[0], firstCompleted = firstCompletedItems[0];
+    expect(incoming.filter(event => event.conversation_id === conversationId
+      && event.type === "item.completed" && event.item?.type === "context_compaction")).toHaveLength(1);
+    expect(incoming.filter(event => event.conversation_id === conversationId
+      && event.type === "item.started" && event.item?.id === firstCompleted.item.id)).toHaveLength(1);
+    expect(firstCompleted.item).toEqual({ ...firstStarted.item, status: "completed", finished_at: expect.any(Number) });
+    expect(firstCompleted).toMatchObject({ conversation_id: conversationId, client_command_type: "user_message",
+      turn_id: firstStarted.turn_id,
+      item: { id: firstStarted.item.id, type: "context_compaction", source: "manual", status: "completed",
+        started_at: firstStarted.item.started_at } });
+    expect(firstCompleted.turn_id).toMatch(/^compact-turn-/);
+    expect(firstStarted.item.status).toBe("in_progress");
+    expect(firstCompleted.item.started_at).toBeGreaterThan(0);
+    expect(firstCompleted.item.finished_at).toBeGreaterThanOrEqual(firstCompleted.item.started_at);
+    const completedItem = firstCompleted.item;
+    const canonicalCompactionMessage = { id: completedItem.id, role: "system", content: "",
+      timestamp: completedItem.started_at, turn_id: firstCompleted.turn_id,
+      blocks: [{ type: "process", id: completedItem.id, itemKind: "context_compaction", content: "",
+        source: completedItem.source, status: completedItem.status, startedAt: completedItem.started_at,
+        timestamp: completedItem.started_at, finishedAt: completedItem.finished_at }] };
+    const appendedMessages = historyAfterSuccess.transcript.slice(historyBefore.transcript.length)
+      .trim().split("\n").map(line => JSON.parse(line) as Fact);
+    expect(appendedMessages).toEqual([canonicalCompactionMessage]);
+    const appendedLines = historyAfterSuccess.transcript.slice(historyBefore.transcript.length).split("\n");
+    expect(appendedLines).toHaveLength(2);
+    expect(appendedLines[1]).toBe("");
     expect(historyAfterSuccess.snapshot.compaction_count).toBeGreaterThan(historyBefore.snapshot.compaction_count);
+    await page.reload();
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().isConnected), { timeout: 60_000 }).toBe(true);
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId)).toBe(conversationId);
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().appMode)).toBe("cowork");
+    const restoredAppMode = await page.evaluate(() => (window as any).__zustandStore.getState().appMode);
+    await expect.poll(async () => (await durableContext(data, conversationId)).transcript).toBe(historyAfterSuccess.transcript);
+    await expect.poll(() => page.evaluate(id => (window as any).__zustandStore.getState().messages
+      .filter((message: Fact) => message.id === id)
+      .map((message: Fact) => ({ id: message.id, role: message.role, content: message.content,
+        timestamp: message.timestamp, turn_id: message.turnId, blocks: message.blocks })), completedItem.id))
+      .toEqual([canonicalCompactionMessage]);
+    await expect(page.locator(".context-compaction-cell").filter({ hasText: /^上下文已压缩$/ })).toHaveCount(1);
+    await expect(composer).toHaveText("FIRST_COMPACT_NEW_UNSENT_DRAFT");
+    expect(await composerContext(page)).toEqual(originalComposer);
     await capture(app, page, "02-real-compacted-new-draft-quote-attachment-retained");
-    verdicts.push({ scenario: "durable ACK clears compact input before completion; actual compacting/completed row; new draft, quote, attachment and original transcript remain", passed: true });
+    verdicts.push({ scenario: "durable ACK clears compact input before completion; original transcript stays byte-for-byte followed by one exact canonical completed item, restored with the same owner; new draft, quote and attachment remain", passed: true,
+      canonicalCompactionMessage, firstAppMode, restoredAppMode });
 
     // The second command exercises the actual send button with the slash menu open.
     await composer.fill("/compact");
@@ -247,21 +311,25 @@ test("COMPACT: production composer acknowledges promptly and preserves draft, qu
     await expect.poll(() => provider.gates.has(1), { timeout: 30_000 }).toBe(true);
     expect(compactCommands()).toHaveLength(2);
     const secondId = compactCommands()[1].client_command_id;
-    await expect(composer).toHaveValue("");
+    await expect(composer).toHaveText("");
     await expect(composer).toBeEditable();
-    await expect(page.locator(".status-notice-title").filter({ hasText: /^正在压缩上下文$/ })).toBeVisible();
+    await expect(runningCompaction).toBeVisible();
+    await expect.poll(runningCompactionTitle).toMatch(/^正在优化对话(?: · 可能需要几分钟)?$/);
+    await expect(runningCompaction).toHaveCount(1);
     await composer.fill("FAILED_COMPACT_NEW_UNSENT_DRAFT");
     await capture(app, page, "03-real-second-compacting-from-send-button");
     provider.release(1, true);
     await expect(page.locator(".status-notice-title").filter({ hasText: /^压缩失败$/ })).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator(".context-compaction-cell").filter({ hasText: /^优化已中断$/ })).toBeVisible();
+    await expect(page.locator(".context-compaction-cell")).toHaveCount(2);
     await expect.poll(() => incoming.some(event => event.type === "command.result" && event.client_command_id === secondId && event.data?.native_completion === "refused"), { timeout: 30_000 }).toBe(true);
     const failureResult = incoming.find(event => event.type === "command.result" && event.client_command_id === secondId);
     expect(failureResult?.level).toBe("error");
     expect(failureResult?.message).toContain("status=400");
     expect(failureResult?.message).toContain("provider_error_schema_type=controlled_compaction_rejection");
     await expect(page.locator(".status-notice-cell[role='alert']")).toContainText("400");
-    await expect(page.locator(".status-notice-cell[data-processing='true']")).toHaveCount(0);
-    await expect(composer).toHaveValue("FAILED_COMPACT_NEW_UNSENT_DRAFT");
+    await expect(runningCompaction).toHaveCount(0);
+    await expect(composer).toHaveText("FAILED_COMPACT_NEW_UNSENT_DRAFT");
     expect(await composerContext(page)).toEqual(originalComposer);
     const historyAfterFailure = await durableContext(data, conversationId);
     expect(historyAfterFailure.transcript).toBe(historyAfterSuccess.transcript);
