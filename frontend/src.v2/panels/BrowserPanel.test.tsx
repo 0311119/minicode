@@ -1582,7 +1582,7 @@ describe("BrowserPanel", () => {
       return image!;
     });
     expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
-      id: "sidebar-hit-owner", x: 716, y: 150, width: 284, height: 600,
+      id: "sidebar-hit-owner", x: 716, y: 150, width: 0, height: 0,
     }));
     fireEvent.load(snapshot);
     await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({

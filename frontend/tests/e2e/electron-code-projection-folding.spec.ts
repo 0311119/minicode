@@ -4,7 +4,7 @@ import { _electron as electron, expect, test, type ElectronApplication, type Loc
 import { createServer } from "node:http";
 import { createServer as createPortServer } from "node:net";
 import { createRequire } from "node:module";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -19,6 +19,10 @@ const electronExecutable = createRequire(path.join(desktopRoot, "package.json"))
 const evidenceRoot = path.resolve(process.env.MINICODE_PROJECTION_E2E_EVIDENCE_ROOT || path.join(repoRoot, "artifacts", "code-projection-folding-e2e"));
 const fixtureModel = "minicode-code-projection-loopback";
 const mainFinal = "PROJECTION_MAIN_FINAL";
+const parseFailureFile = "projection-unstarted.html";
+// The real newline inside the quoted HTML must fail before write_file starts.
+const parseFailureCode = `await tools.write_file({file_path:${JSON.stringify(parseFailureFile)},content:"<!doctype html>
+<html>PROJECTION_UNSTARTED_WRITE</html>"});`;
 const parentStdoutCommand = [
   "Write-Output 'PROJECTION_COMMAND_STDOUT'; Start-Sleep -Seconds 5",
   "printf '%s\\n' PROJECTION_COMMAND_STDOUT; sleep 5",
@@ -120,6 +124,13 @@ class ProjectionProvider {
         contractFailure = "The production JavaScript VM did not retain its independent failure";
       } else {
         this.stages.set(route, 3);
+        call("tool_exec", { code: parseFailureCode, yield_time_ms: 10000 });
+      }
+    } else if (route === "parent" && stage === 3) {
+      if (report?.status !== "failed" || !report.error?.includes("SyntaxError: Invalid or unexpected token")) {
+        contractFailure = "The production JavaScript VM did not retain its actual parse failure";
+      } else {
+        this.stages.set(route, 4);
         call("tool_exec", { yield_time_ms: 0, code: `text(await tools.task(${JSON.stringify({ parallel_tasks: [
           { description: "Projection A", prompt: "PROJECTION_CHILD_A: Read fact-child-a.txt, run the specified audit commands and finish.", agent_type: "general-purpose", read_only: false },
           { description: "Projection B", prompt: "PROJECTION_CHILD_B: Read fact-child-b.txt and finish.", agent_type: "general-purpose", read_only: true },
@@ -258,8 +269,12 @@ async function expectNoTransport(region: Locator) {
   expect(await region.innerText()).not.toMatch(/\b(?:cell_id|output_tool_call_ids|pending_tools|is_error|output_bytes|next_cursor|more_output)\b|Script (?:completed|yielded)/);
 }
 
-async function expandOperationEvidence(region: Locator) {
-  for (const selector of ["button.agent-loop-timeline-group-title[aria-expanded=false]", ".activity-cell-main-button[aria-expanded=false]", ".exec-cell-header-button[aria-expanded=false]"]) {
+async function expandOperationGroups(region: Locator) {
+  await expandOperationEvidence(region, ["button.agent-loop-timeline-group-title[aria-expanded=false]"]);
+}
+
+async function expandOperationEvidence(region: Locator, selectors = ["button.agent-loop-timeline-group-title[aria-expanded=false]", ".activity-cell-main-button[aria-expanded=false]", ".exec-cell-header-button[aria-expanded=false]"]) {
+  for (const selector of selectors) {
     const disclosures = region.locator(selector);
     while (await disclosures.count()) await disclosures.first().click();
   }
@@ -387,6 +402,19 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
       .map((event) => event.id));
     const codeReceipts = incoming.filter((event) => event.type === "tool_result" && codeCallIds.has(event.id))
       .map((event) => JSON.parse(event.summary) as Fact);
+    const parseCalls = incoming.filter(event => event.type === "tool_call" && event.name === "tool_exec" && event.args?.code === parseFailureCode);
+    expect(parseCalls).toHaveLength(1);
+    const parseResults = incoming.filter(event => event.type === "tool_result" && event.id === parseCalls[0].id);
+    expect(parseResults).toHaveLength(1);
+    expect(parseResults[0]).toMatchObject({ status: "failed", is_error: true });
+    const parseReceipt = JSON.parse(parseResults[0].summary) as Fact;
+    expect(parseReceipt).toMatchObject({ status: "failed", output: [], output_tool_call_ids: [] });
+    expect(parseReceipt.error).toContain("SyntaxError: Invalid or unexpected token");
+    expect(parseReceipt.error).toMatch(/\n\s+at /);
+    expect(provider.requests.some(request => request.route === "parent" && request.stage === 3
+      && request.report?.error === parseReceipt.error)).toBe(true);
+    expect(incoming.filter(event => event.type === "tool_call" && event.name === "write_file")).toEqual([]);
+    expect(await readdir(workspace)).not.toContain(parseFailureFile);
     const truncatedReports = codeReceipts.filter((report) => report?.artifact_id && report.output_preview);
     expect(truncatedReports.length).toBeGreaterThan(0);
     for (const truncated of truncatedReports) {
@@ -403,9 +431,22 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     const toolHistory = await page.evaluate(() => (window as any).__zustandStore.getState().messages.flatMap((message: any) => (message.blocks || [])
       .filter((block: any) => block.type === "tool_call").map((block: any) => block.record)));
     for (const artifact of rawArtifacts) expect(toolHistory.some((record: Fact) => record.artifactId === artifact.artifactId)).toBe(true);
+    expect(toolHistory.find((record: Fact) => record.id === parseCalls[0].id)).toMatchObject({
+      name: "tool_exec", status: "failed", args: { code: parseFailureCode }, summary: parseResults[0].summary,
+    });
     const mainProcess = page.locator(".chat-turn-process").filter({ hasNot: page.locator(".subagents-detail") }).first();
     await expect(mainProcess).toHaveAttribute("data-collapsed", "false");
     await expectNoTransport(mainProcess);
+    await expandOperationGroups(mainProcess);
+    const vmErrors = mainProcess.locator(".activity-cell-code-output.activity-cell-failed");
+    await expect(vmErrors).toHaveCount(2);
+    await expect(vmErrors.locator(".activity-cell-main-button")).toHaveText(["错误详情", "错误详情"]);
+    for (const disclosure of await vmErrors.locator(".activity-cell-main-button").all())
+      await expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    await expect(vmErrors.locator("pre")).toHaveCount(0);
+    await expect(page.locator(".diff-cell-file-path").filter({ hasText: parseFailureFile })).toHaveCount(0);
+    await vmErrors.last().scrollIntoViewIfNeeded();
+    await capture(app, page, "00d-real-syntax-error-default-disclosures");
     await expandOperationEvidence(mainProcess);
     await expect(mainProcess).toContainText("fact-parent.txt");
     await expect(mainProcess.getByRole("region", { name: "命令输出", exact: true }).filter({ hasText: "PROJECTION_COMMAND_STDOUT" })).toHaveCount(1);
@@ -422,7 +463,9 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     const parentStdoutCell = commandCellFor(mainProcess, parentStdoutReceipt.command);
     await expect(parentNonzeroCell).toHaveCount(1);
     await expect(parentStdoutCell).toHaveCount(1);
-    await expect(parentNonzeroCell).toHaveAttribute("data-status", "success");
+    // Tool receipts succeed independently; the command item retains its exit status.
+    await expect(parentNonzeroCell).toHaveAttribute("data-status", "failed");
+    await expect(parentStdoutCell).toHaveAttribute("data-status", "success");
     await expect(parentNonzeroCell.locator('.exec-cell-header-button')).not.toContainText("失败");
     await expect(parentNonzeroCell.locator('.exec-cell-output-pre')).toContainText("PROJECTION_COMMAND_STDERR");
     await expect(parentNonzeroCell.locator('.exec-cell-output-status')).toHaveText("退出码 7");
@@ -432,9 +475,15 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     expect(await mainProcess.locator(".exec-cell-header-button").first().evaluate((element) => getComputedStyle(element).animationName)).toBe("none");
     await expect(mainProcess).not.toContainText("computed 42");
     await expect(mainProcess).toContainText("PROJECTION_SCRIPT_FAILURE");
+    const parseErrorDetails = vmErrors.last().locator(".activity-cell-output-pre");
+    await expect(parseErrorDetails).toBeVisible();
+    expect(await parseErrorDetails.textContent()).toBe(parseReceipt.error);
     await expectNoTransport(mainProcess);
     await capture(app, page, "01-code-mode-real-leaf-computation-and-failure");
     verdicts.push({ scenario: "real read survives truncated forwarding; computation stays in model wire and original artifacts/history; independent VM failure remains readable", passed: true, toolHistory });
+    await parseErrorDetails.scrollIntoViewIfNeeded();
+    await capture(app, page, "01a-real-syntax-error-original-stack");
+    verdicts.push({ scenario: "real parse failure defaults to error details; expanded stack is exact; write_file never starts", passed: true, callId: parseCalls[0].id, parseReceipt });
     await openSubagentsList(page);
     const liveAgents = await readAgents(page);
     const workerA = liveAgents.find((agent) => agent.objective === "Projection A")!;
@@ -457,7 +506,7 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     const childNonzeroReceipt = completedTranscriptCommandReceipt(initialChildTranscript, hostShellCommand(...childNonzeroCommand), 7);
     const childNonzeroCell = commandCellFor(childAProcess, childNonzeroReceipt.command);
     await expect(childNonzeroCell).toHaveCount(1);
-    await expect(childNonzeroCell).toHaveAttribute("data-status", "success");
+    await expect(childNonzeroCell).toHaveAttribute("data-status", "failed");
     await expect(childNonzeroCell.locator('.exec-cell-header-button')).not.toContainText("失败");
     await expect(childNonzeroCell.locator('.exec-cell-output-pre')).toContainText("PROJECTION_CHILD_COMMAND_STDERR");
     await expect(childNonzeroCell.locator('.exec-cell-output-status')).toHaveText("退出码 7");
@@ -553,12 +602,33 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     expect(restoredNonzeroReceipt.callId).toBe(childNonzeroReceipt.callId);
     const restoredNonzeroCell = commandCellFor(restoredAProcess, restoredNonzeroReceipt.command);
     await expect(restoredNonzeroCell).toHaveCount(1);
-    await expect(restoredNonzeroCell).toHaveAttribute("data-status", "success");
+    await expect(restoredNonzeroCell).toHaveAttribute("data-status", "failed");
     await expect(restoredNonzeroCell.locator('.exec-cell-header-button')).not.toContainText("失败");
     await expect(restoredNonzeroCell.locator('.exec-cell-output-pre')).toContainText("PROJECTION_CHILD_COMMAND_STDERR");
     await expect(restoredNonzeroCell.locator('.exec-cell-output-status')).toHaveText("退出码 7");
     await expectNoTransport(restoredAProcess);
     await capture(app, page, "07-durable-child-read-action-and-real-failure-details");
+    await page.getByRole("button", { name: "返回子智能体列表", exact: true }).click();
+    const restoredToolHistory = await page.evaluate(() => (window as any).__zustandStore.getState().messages.flatMap((message: any) => (message.blocks || [])
+      .filter((block: any) => block.type === "tool_call").map((block: any) => block.record)));
+    expect(restoredToolHistory.find((record: Fact) => record.id === parseCalls[0].id)).toMatchObject({
+      name: "tool_exec", status: "failed", args: { code: parseFailureCode }, summary: parseResults[0].summary,
+    });
+    expect(restoredToolHistory.filter((record: Fact) => record.name === "write_file")).toEqual([]);
+    expect(await readdir(workspace)).not.toContain(parseFailureFile);
+    await expandOperationGroups(restoredMainProcess);
+    const restoredVmErrors = restoredMainProcess.locator(".activity-cell-code-output.activity-cell-failed");
+    await expect(restoredVmErrors).toHaveCount(2);
+    await expect(restoredVmErrors.locator(".activity-cell-main-button")).toHaveText(["错误详情", "错误详情"]);
+    for (const disclosure of await restoredVmErrors.locator(".activity-cell-main-button").all())
+      await expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    await expandOperationEvidence(restoredVmErrors.last(), [".activity-cell-main-button[aria-expanded=false]"]);
+    const restoredParseErrorDetails = restoredVmErrors.last().locator(".activity-cell-output-pre");
+    await expect(restoredParseErrorDetails).toBeVisible();
+    expect(await restoredParseErrorDetails.textContent()).toBe(parseReceipt.error);
+    await restoredParseErrorDetails.scrollIntoViewIfNeeded();
+    await capture(app, page, "08-durable-syntax-error-original-stack");
+    verdicts.push({ scenario: "production restart restores the exact parse call and stack without an unstarted write", passed: true, callId: parseCalls[0].id });
     expect(incoming.filter(event => ["diff.git_working_tree", "diff.git_staged"].includes(event.command) && event.level === "error")).toEqual([]);
     expect(provider.failures).toEqual([]);
     expect(provider.requests.filter((request) => ["parent", "child-a", "child-b"].includes(request.route)).every((request) => !request.tools.includes("read_file") && !request.tools.includes("task"))).toBe(true);
