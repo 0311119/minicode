@@ -288,11 +288,10 @@ export const ActivityCell = memo(function ActivityCell({
   )) return null;
 
   if (cell.outputText !== undefined) {
-    const outputLabel = presentationStatus === "interrupted" ? t("代码执行已中断") : cell.title;
     return <div className={`activity-cell activity-cell-code-output ${cellStateClass}`} data-status={presentationStatus}>
       <button type="button" className="activity-cell-main-button" aria-label={t(isExpanded ? "收起活动详情" : "展开活动详情")}
         aria-expanded={isExpanded} onClick={() => { userToggled.current = true; setIsExpanded(value => !value); }}>
-        <span>{outputLabel}</span><ProcessDisclosureChevron expanded={isExpanded} />
+        <span>{t("错误详情")}</span><ProcessDisclosureChevron expanded={isExpanded} />
       </button>
       {disclosure.mounted && <div ref={disclosure.element} aria-hidden={!isExpanded} style={{ pointerEvents: isExpanded ? "auto" : "none", overflow: "hidden" }}><pre className="activity-cell-expanded activity-cell-output-pre">{cell.outputText}</pre></div>}
       {isExpanded && records.filter(record => record.artifactId).map(record => <button key={record.id} type="button" className="activity-cell-evidence-button" onClick={() => openArtifactPreview({

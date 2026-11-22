@@ -194,7 +194,7 @@ describe("projectTurn explicit event contract", () => {
     }) })];
     const projection = projectTurn(blocks);
     expect(projection.activityItems).toHaveLength(1);
-    expect(projection.activityItems[0]).toMatchObject({ title: "运行", outputText: "TypeError: report is undefined", hasFailure: true });
+    expect(projection.activityItems[0]).toMatchObject({ title: "错误详情", outputText: "TypeError: report is undefined", hasFailure: true });
     expect(projection.activityItems[0].records?.[0].outputPreview).toContain("computed 42");
   });
   it("keeps a real failed cell diagnostic when the runtime truncated it into an artifact preview", () => {
@@ -202,7 +202,7 @@ describe("projectTurn explicit event contract", () => {
       output_preview: "TypeError: report is undefined\n... [truncated; full output in artifact] ...\nlast diagnostic" });
     const projection = projectTurn([toolBlock({ id: "exec", name: "tool_exec", status: "failed", outputPreview })]);
     expect(projection.activityItems).toHaveLength(1);
-    expect(projection.activityItems[0]).toMatchObject({ title: "运行", outputText: expect.stringContaining("TypeError"), hasFailure: true });
+    expect(projection.activityItems[0]).toMatchObject({ title: "错误详情", outputText: expect.stringContaining("TypeError"), hasFailure: true });
     expect(projection.activityItems[0].records?.[0].outputPreview).toBe(outputPreview);
   });
   it.each(["running", "pending", "success"])("projects real nested file/command/search work without a %s execute wrapper", (status) => {

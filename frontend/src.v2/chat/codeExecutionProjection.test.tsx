@@ -70,6 +70,30 @@ it("keeps a script's independent failure alongside successful leaf evidence", ()
   expect(screen.queryByText("代码执行失败")).toBeNull();
   for (const detail of screen.getAllByRole("button", { name: "展开活动详情" })) fireEvent.click(detail);
   expect(screen.getByText("file bytes")).toBeTruthy();
-  expect(screen.getByText("Computation failed")).toBeTruthy();
+  expect(screen.getByText("错误详情")).toBeTruthy();
+  expect(Array.from(document.querySelectorAll(".activity-cell-main-button")).some(button => button.textContent === "Computation failed")).toBe(false);
+  expect(Array.from(document.querySelectorAll("pre")).some(pre => pre.textContent === "Computation failed")).toBe(true);
   expect(messages[0].blocks?.[1]).toMatchObject({ type: "tool_call", record: { status: "failed", summary: expect.stringContaining("Computation failed") } });
+});
+
+it("keeps a parse failure in its own disclosure without projecting a stack trace or an unstarted write", () => {
+  const code = 'await tools.write_file({file_path:"page.html",content:"<!doctype html>\n<html>content</html>"});';
+  const error = "SyntaxError: Invalid or unexpected token\n    at eval (<anonymous>)\n    at <anonymous>:116:34";
+  const receipt = JSON.stringify({ cell_id: "failed-parse", status: "failed", error, output: [], completed_tools: [] });
+  const messages = hydrateMessages([{ id: "answer", role: "assistant", content: "", timestamp: 1,
+    blocks: [{ type: "tool_call", record: { id: "parse-call", name: "tool_exec", args: { code }, status: "failed",
+      outputPreview: receipt, durationMs: 55, startedAt: 1, finishedAt: 2 } }],
+  }]);
+  const cells = projectMessagesToTurns(messages, false)[0].committedCells;
+  expect(cells).toHaveLength(1);
+  render(<HistoryCellRenderer cell={cells[0]} />);
+  const disclosure = screen.getByRole("button", { name: "展开活动详情" });
+  expect(disclosure.textContent).toBe("错误详情");
+  expect(screen.queryByText(/SyntaxError/)).toBeNull();
+  expect(screen.queryByText("已编辑")).toBeNull();
+  expect(screen.queryByText("工具执行失败")).toBeNull();
+  fireEvent.click(disclosure);
+  expect(document.querySelector("pre")?.textContent).toBe(error);
+  expect(messages[0].blocks?.[0]).toMatchObject({ type: "tool_call", record: { name: "tool_exec", status: "failed",
+    args: { code }, outputPreview: receipt, durationMs: 55 } });
 });

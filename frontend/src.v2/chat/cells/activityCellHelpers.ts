@@ -250,7 +250,7 @@ export function readableRecordLabel(record: ActivityToolRecord, t: Translate = k
     const action = stringArg(record.args.action).toLowerCase();
     return BROWSER_ACTION_LABELS[action] || action || "Browser";
   }
-  if (isCodeModeRecord(record)) return t("运行");
+  if (isCodeModeRecord(record)) return codeModeOwnError(record) ? t("错误详情") : "";
   // A supplied js title wins over the server/tool label, with normalized
   // whitespace and an 80-character boundary.
   if (/^mcp__.+__js$/i.test(record.name) && typeof record.args.title === "string") {
