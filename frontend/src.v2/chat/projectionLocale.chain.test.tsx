@@ -6,6 +6,8 @@ import { ExecCell } from "./cells/ExecCell";
 import { ActivityCell } from "./cells/ActivityCell";
 import { AgentTimeline } from "../agent-loop/components/AgentTimeline";
 import type { ActivityCellState, ExecCellState } from "./cells/cellTypes";
+import { hydrateMessages } from "./transcriptHydration";
+import { projectMessagesToTurns } from "./chatSurfaceState";
 afterEach(cleanup);
 
 it("changes command UI language without changing the real log or the reader's open detail", () => {
@@ -24,14 +26,19 @@ it("changes command UI language without changing the real log or the reader's op
   expect(screen.getByRole("button", { name: "Copy command output" })).toBeTruthy();
 });
 
-it("localizes a real VM operation while retaining the original failure text and neutral appearance", () => {
-  const cell: ActivityCellState = { kind: "activity", id: "vm-failure", activityKind: "genericTool", title: "运行", status: "failed", collapsed: true,
-    toolCallRecords: [{ id: "vm-failure", name: "tool_exec", args: { code: "throw new Error('原始内容');" }, status: "failed",
-      outputPreview: "Error: 原始内容", startedAt: 1, finishedAt: 2 }] };
+it("retains a real VM error across a language change and an open detail", () => {
+  const error = "Error: 原始内容\n    at actual.js:7:2";
+  const messages = hydrateMessages([{ id: "answer", role: "assistant", content: "", timestamp: 1,
+    tool_calls: [{ id: "vm-failure", name: "tool_exec", args: { code: "throw new Error('原始内容');" }, status: "failed",
+      summary: JSON.stringify({ cell_id: "actual-vm", status: "failed", error }), started_at: 1, finished_at: 2 }] }]);
+  const cell = projectMessagesToTurns(messages, false)[0].committedCells[0] as ActivityCellState;
+  expect(cell.title).toBe("错误详情");
   const view = render(<LanguageProvider locale="en-US"><ActivityCell cell={cell} /></LanguageProvider>);
-  expect(screen.getByText("Run")).toBeTruthy();
+  expect(view.container.querySelector(".activity-cell-main-button")?.textContent).toBe("Error details");
   fireEvent.click(screen.getByRole("button", { name: "Expand activity details" }));
-  expect(view.container.textContent).toContain("Error: 原始内容");
+  view.rerender(<LanguageProvider locale="zh-CN"><ActivityCell cell={cell} /></LanguageProvider>);
+  expect(view.container.querySelector("pre")?.textContent).toBe(error);
+  expect(screen.getByRole("button", { name: "收起活动详情" }).getAttribute("aria-expanded")).toBe("true");
   expect(view.container.textContent).not.toContain("Failed");
 });
 
