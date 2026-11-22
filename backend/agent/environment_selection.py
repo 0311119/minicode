@@ -75,6 +75,7 @@ class EnvironmentManagerLease:
 class EnvironmentConfig:
     permission_profile: PermissionProfile
     workspace_roots: tuple[str, ...]
+    sandbox_mode: str = field(kw_only=True)
     allow_login_shell: bool = True
     shell_environment_policy: ShellEnvironmentPolicy = field(default_factory=ShellEnvironmentPolicy)
     windows_sandbox_level: str = "disabled"
@@ -99,6 +100,7 @@ class ThreadEnvironmentConfigDraft:
     permission: PermissionContext
     config_stack: ConfigLayerStack
     workspace_roots: tuple[str, ...] = ()
+    sandbox_mode: str = field(kw_only=True)
     allow_login_shell: bool = True
     shell_environment_policy: ShellEnvironmentPolicy = field(default_factory=ShellEnvironmentPolicy)
     windows_sandbox_level: str = "disabled"

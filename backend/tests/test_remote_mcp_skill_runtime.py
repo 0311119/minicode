@@ -56,7 +56,7 @@ def _configure_source(tmp_path, *, required=()):
 
 
 async def _capture(manager, cwd, roots=()):
-    config = EnvironmentConfig(PermissionProfile.disabled(), (cwd,), selected_capability_roots=tuple(roots))
+    config = EnvironmentConfig(PermissionProfile.disabled(), (cwd,), sandbox_mode="danger-full-access", selected_capability_roots=tuple(roots))
     owner = ThreadEnvironments(manager, ThreadEnvironmentDefaults(config, "disabled"), resolve_config=_resolve)
     await owner.update_selections((TurnEnvironmentSelection.from_request(TurnEnvironmentRequest("remote", cwd, (cwd,),
         EnvironmentConfigState.ready(config))),))
@@ -79,7 +79,9 @@ def test_host_native_json_retains_cold_checkpoint_journal_and_all_three_provider
     builder.append_tool_result("native-call", "list_mcp_resources", ToolResult("display", native_tool_output=body))
     message = builder._history[-1]
     assert message.content == body and message.mcp_output is None and message.code_mode_output is None
-    assert estimate_llm_message_tokens(message) == (len(body.encode("utf-8")) + 3) // 4
+    assert message.tool_call_id == "native-call"
+    visible_bytes = len(body.encode("utf-8")) + len(message.tool_call_id.encode("utf-8"))
+    assert estimate_llm_message_tokens(message) == (visible_bytes + 3) // 4
     _assert_provider_outputs(message, body)
     snapshot = builder.export_snapshot()
     restored = ContextBuilder(workspace_root=tmp_path)
@@ -214,7 +216,7 @@ async def test_restricted_selected_root_caches_diagnostics_and_retries_transport
         manager = EnvironmentManager(tmp_path)
         root = {"id": "owner-selected", "location": {"type": "environment", "environmentId": "remote", "path": "file:///executor/skills"}}
         profile = PermissionProfile.managed(FileSystemSandboxPolicy.restricted(()), network=NetworkSandboxPolicy.RESTRICTED)
-        config = EnvironmentConfig(profile, (), selected_capability_roots=(root,))
+        config = EnvironmentConfig(profile, (), sandbox_mode="read-only", selected_capability_roots=(root,))
         owner = ThreadEnvironments(manager, ThreadEnvironmentDefaults(config, "disabled"), resolve_config=_resolve)
         await owner.update_selections((TurnEnvironmentSelection.from_request(TurnEnvironmentRequest("remote", "file:///executor", (),
             EnvironmentConfigState.ready(config))),))

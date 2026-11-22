@@ -178,7 +178,7 @@ def test_setup_shell_delta_reaches_both_local_execution_consumers_and_explicit_v
     assert fallback.shell_environment_policy.set_values["VIRTUAL_ENV"] == "owned-venv"
     capture = AsyncMock(return_value=PermissionProfile.disabled())
     monkeypatch.setattr("backend.agent.environment_runtime.capture_environment_permission_profile", capture)
-    stack = ConfigLayerStack((ConfigLayer(ConfigLayerSource("user", file=str(tmp_path / "settings.json")), {}),))
+    stack = ConfigLayerStack((ConfigLayer(ConfigLayerSource("user", file=str(tmp_path / "settings.json")), {"sandbox_mode": "workspace-write"}),))
     draft = ThreadEnvironmentConfigDraft(PermissionContext(), stack, sandbox_mode="workspace-write", shell_environment_policy=base)
     config = asyncio.run(resolve_environment_config(SimpleNamespace(environment_id="local", cwd=target.as_uri()), draft,
         SimpleNamespace(filesystem=object()), {"platformOs": "windows" if os.name == "nt" else "linux"}))

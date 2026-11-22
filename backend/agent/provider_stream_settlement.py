@@ -9,10 +9,11 @@ from typing import Any, Literal
 
 from backend.agent.message import AgentEvent
 from backend.agent.provider_attempt import ProviderAttempt
+from backend.agent.provider_stream_error_event import provider_error_details
 from backend.agent.stream_attempt import StreamAttemptState, StreamTextState
 from backend.agent.tool_stream_tracker import StreamingToolTracker
 from backend.agent.stream_sanitizer import scrub_thinking_tags
-from backend.llm.base import StreamEvent, UsageInfo
+from backend.llm.base import StreamEvent, StreamEventType, UsageInfo
 from backend.agent.loop_runtime_helpers import epoch_ms
 from backend.agent.provider_protocol import add_usage
 from backend.agent.tool_events import abandoned_tool_announcement_events, cancelled_pending_tool_events
@@ -23,8 +24,23 @@ ProviderStreamAction = Literal["proceed", "retry", "terminate"]
 
 
 async def settle_provider_eof(*, turn_kernel, provider_attempt, stream_state,
-                              finish_reason, tool_tracker, iteration_id) -> AsyncIterator[AgentEvent]:
+                              finish_reason, tool_tracker, iteration_id,
+                              recovery_error=None) -> AsyncIterator[AgentEvent]:
     """Close normal acquisition before consumer-close cleanup claims it."""
+    if recovery_error is not None:
+        _, classification, details = provider_error_details(recovery_error)
+        await turn_kernel.close_provider_attempt(
+            provider_attempt,
+            status="failed",
+            summary="Provider stream failed after committed tools",
+            data={
+                **details,
+                "error_type": classification.error_type,
+                "provider_error_type": classification.provider_error_type,
+                "error_message": recovery_error.content,
+            },
+            project_progress=False,
+        )
     if provider_attempt is None or provider_attempt.closed:
         return
     await turn_kernel.close_provider_attempt(
@@ -228,8 +244,20 @@ async def complete_provider_response(*, retry_budget_boundary, budget_runtime, t
     provider_attempt, finish_reason, provider_stream_steered, rebuild_context_and_retry,
     state, pending_tool_calls, provider_raw_done, visible_text_sanitizer, stream_state,
     stream_text, context_builder, usage, turn_usage, tool_tracker, response_phase,
-    thinking_chars, recovery_error=None, retry_after_deadline=None) -> AsyncIterator[AgentEvent | ProviderStreamResult]:
+    thinking_chars, retry_state, stream_attempt, recovery_error=None,
+    failure_received_at=None) -> AsyncIterator[AgentEvent | ProviderStreamResult]:
     """Own completed acquisition's usage, context and iteration result."""
+    if stream_state.committed_tool_ids and not stream_state.provider_done and not provider_stream_steered and not state.stopped_reason:
+        retry_state.request_attempt = stream_attempt
+        if recovery_error is None:
+            recovery_error = StreamEvent(type=StreamEventType.ERROR,
+                content="stream closed before response.completed",
+                raw={"error_type": "stream_error", "provider_error_code": "provider_terminal_missing"})
+    retry_after_deadline = (
+        failure_received_at + max(0.0, float(recovery_error.raw["retry_after_seconds"]))
+        if failure_received_at is not None and recovery_error.raw.get("retry_after_seconds") is not None
+        else None
+    )
     if stream_state.committed_tool_ids and not state.stopped_reason and is_max_output_finish_reason(finish_reason):
         retry_budget_boundary = budget_runtime.consume_retry("provider_stream_after_tools")
         context_builder.append_user_context(

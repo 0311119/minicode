@@ -410,6 +410,7 @@ async def test_real_batch_pairs_one_bash_hook_for_original_command_after_stdin_a
     registry = context.tool_registry
     registry.register(MonitorTool())
     builder, state = ContextBuilder(), AgentState(user_message="fixture")
+    context.run_context.context_builder = builder
     batch = ToolBatchRunner(ctx=builder, state=state, tool_registry=registry, permission_checker=PermissionChecker(permission_settings_from_config({}), tmp_path), approval_handler=None,
         skill_manager=None, permission_context=context.permission, tool_ctx=context)
     try:

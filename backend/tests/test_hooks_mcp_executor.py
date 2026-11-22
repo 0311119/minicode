@@ -14,6 +14,8 @@ from backend.hooks.runners import HookExecutionError
 from backend.mcp.client import MCPCallResult, MCPToolDef
 from backend.mcp.manager import MCPServerConfig
 from backend.permissions.context import PermissionContext, ToolExecutionContext
+from backend.mcp.registry import MCPToolRegistry
+from backend.tools.registry import ToolRegistry
 
 
 class _Client:
@@ -146,9 +148,10 @@ async def test_mcp_hook_waits_for_a_dormant_cached_server_like_ordinary_tools(tm
     client = _Client()
     manager = _Manager(client, dormant=True)
     assert manager.get_client("docs") is None
-    assert await HookMcpExecutor(manager).execute(
+    output = await HookMcpExecutor(manager).execute(
         server="docs", tool="inspect", input={}, timeout=0.5, tool_context=_context(tmp_path, manager),
-    ) == "{}"
+    )
+    assert output.text == "{}" and output.source_tool_namespace is None
     assert manager.prepared == ["docs"]
     assert len(client.calls) == 1
 
@@ -170,9 +173,10 @@ async def test_mcp_hook_preserves_remote_permission_scope_and_only_returns_text(
     context = _context(tmp_path, manager, environment_capabilities=SimpleNamespace(
         runtime=SimpleNamespace(permission_scope=permission_scope),
     ))
-    assert await HookMcpExecutor(manager).execute(
+    output = await HookMcpExecutor(manager).execute(
         server="docs", tool="inspect", input={}, timeout=0.5, tool_context=context,
-    ) == "first\nsecond"
+    )
+    assert output.text == "first\nsecond" and output.source_tool_namespace is None
     assert environments == ["remote"]
     owner = client.calls[0][2]
     assert owner["mcp_permission_scope"] is scope and owner["mcp_permission_profile"] is None
@@ -198,3 +202,109 @@ async def test_mcp_hook_error_and_timeout_remain_failures(tmp_path):
     with pytest.raises(HookExecutionError, match="MCP hook timed out"):
         await HookMcpExecutor(manager).execute(server="docs", tool="inspect", input={}, timeout=0.01, tool_context=context)
     assert cancelled.is_set()
+
+
+class _CatalogManager:
+    registry_version = 0
+
+    def __init__(self, client, names):
+        self.client = client
+        self.configs = {name: MCPServerConfig(name=name) for name in names}
+        self.prepared = []
+
+    def get_server_config(self, name):
+        return self.configs.get(name)
+
+    def get_server_contract(self, name):
+        return None
+
+    def catalog_is_cached(self, name):
+        return False
+
+    def get_client(self, name):
+        assert name in self.configs
+        return self.client
+
+    def get_all_tools(self):
+        return {name: [MCPToolDef(name="inspect", description="fixture")]
+            for name in self.configs}
+
+    async def prepare_server_call(self, name):
+        assert name in self.configs
+        self.prepared.append(name)
+
+
+def _published_catalog(manager):
+    registry = ToolRegistry()
+    catalog = MCPToolRegistry(registry, mcp_manager=manager)
+    for name, tools in manager.get_all_tools().items():
+        catalog.register_server_tools(name, tools, manager.get_client(name))
+    return registry, catalog
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registered_owner", [False, True])
+async def test_mcp_hook_attribution_uses_the_published_allocated_namespace_of_its_actual_owner(tmp_path, registered_owner):
+    manager = _CatalogManager(_Client(), ("d/ocs", "d?ocs"))
+    registry, catalog = _published_catalog(manager)
+    context = _context(tmp_path, manager)
+    context.tool_registry = registry
+    namespace = registry.get_tool(catalog.get_all_mcp_tools()["d/ocs"][0]).model_namespace
+    assert namespace != "mcp__d_ocs"
+    if not registered_owner:
+        # The current hook manager has no source in a different owner's catalog.
+        context.tool_registry, _ = _published_catalog(_CatalogManager(_Client(), ("d/ocs", "d?ocs")))
+    output = await HookMcpExecutor(manager).execute(server="d/ocs", tool="inspect", input={},
+        timeout=0.5, tool_context=context)
+    assert output.text == "{}"
+    assert output.source_tool_namespace == (namespace if registered_owner else None)
+    assert manager.prepared == ["d/ocs"]
+
+
+@pytest.mark.asyncio
+async def test_command_and_mcp_contexts_keep_config_order_separate_spills_and_source_metadata(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    import backend.agent.tool_result_persistence as storage
+    from backend.tests.test_codex_hook_wire_alignment import _command
+
+    monkeypatch.setattr(storage, "TOOL_RESULT_DATA_DIR", tmp_path / "outputs")
+    command_text = "\ncommand 开头" + "command 内容" * 100 + "command 结尾\n"
+    mcp_text = "\nMCP 开头" + "MCP 内容" * 100 + "MCP 结尾\n"
+    mcp_payload = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": mcp_text}}
+    client = _Client(MCPCallResult(content=[{"type": "text", "text": json.dumps(mcp_payload)}]))
+    manager = _CatalogManager(client, ("d/ocs", "d?ocs"))
+    registry, catalog = _published_catalog(manager)
+    namespace = registry.get_tool(catalog.get_all_mcp_tools()["d/ocs"][0]).model_namespace
+    script = tmp_path / "command_context.py"
+    command_payload = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": command_text}}
+    script.write_text("import json, sys, time\njson.load(sys.stdin)\ntime.sleep(.03)\n"
+        f"print(json.dumps({command_payload!r}))\n", encoding="utf-8")
+    command, shell = _command(script)
+    hooks = HookManager.from_settings({"hooks": {"UserPromptSubmit": [{"hooks": [
+        {"type": "command", "command": command, "shell": shell, "additionalContextLimit": 40},
+        {"type": "mcp_tool", "server": "d/ocs", "tool": "inspect", "input": {}, "additionalContextLimit": 40},
+    ]}]}}, workspace_root=tmp_path)
+    context = _context(tmp_path, manager)
+    context.tool_registry = registry
+    context.run_context.hook_manager = hooks
+    hooks.bind_runtime(llm=None, tool_registry=registry, tool_context=context)
+    try:
+        result = await hooks.run_user_prompt_submit("fixture")
+        assert not result.failed and not result.blocked
+        assert [item.metadata for item in result.additional_contexts] == [
+            {"provenance": {"type": "harness", "hook": True}},
+            {"provenance": {"type": "tool", "namespace": namespace}},
+        ]
+        assert result.run_summaries[0]["completion_order"] > result.run_summaries[1]["completion_order"]
+        saved = []
+        for item, original in zip(result.additional_contexts, (command_text, mcp_text), strict=True):
+            assert "tokens truncated" in item.text
+            path = Path(item.text.split("Full hook output saved to: ", 1)[1])
+            assert path.read_text(encoding="utf-8") == original
+            assert storage.is_tool_result_path(path, conversation_id="thread", workspace_root=tmp_path)
+            assert not storage.is_tool_result_path(path, conversation_id="other", workspace_root=tmp_path)
+            saved.append(path)
+        assert saved[0] != saved[1]
+    finally:
+        await hooks.finalize_async_hooks()

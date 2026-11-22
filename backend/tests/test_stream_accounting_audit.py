@@ -309,10 +309,10 @@ def provider_run(monkeypatch, batches):
         provider_completion=Completion(), state=SimpleNamespace(stopped_reason=None, iterations=1), context_builder=ContextBuilder(),
         turn_kernel=Kernel(), budget_runtime=SimpleNamespace(ensure_started=lambda: None, cost_session_id="probe",
             record_provider_usage_total=lambda value: committed.append(value.total_tokens)), turn_usage=turn.usage,
-        settings=AgentSettings(stream_max_attempts=1, live_text_streaming=True), tool_registry=None, permission_checker=None,
-        effective_permission_context=None, tool_context=ToolExecutionContext(permission=PermissionContext(),
-            cancel_event=asyncio.Event(), run_context=RunContext()), turn_start_tool_call_count=0,
-        turn_started_at=0, iteration_limit=10, tool_batch_count=0, iteration_id_value="i1", stream_retry_policy=None, error_controller=None,
+        settings=AgentSettings(stream_max_attempts=1, live_text_streaming=True), tool_registry=None,
+        tool_context=ToolExecutionContext(permission=PermissionContext(),
+            cancel_event=asyncio.Event(), run_context=RunContext()),
+        iteration_limit=10, tool_batch_count=0, iteration_id_value="i1", stream_retry_policy=None, error_controller=None,
         chain=SimpleNamespace(record_usage=lambda **kwargs: None), stream_text=StreamTextState(), degrade_and_finish=unused, recover_withheld_error=None)
     return generator, turn, committed
 

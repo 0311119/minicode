@@ -216,6 +216,7 @@ class QueryJournalRecorder:
                 if item.role == "tool" and item.tool_call_id == call_id), None)
             if message is not None:
                 data["model_content"] = message.content
+                data["model_is_error"] = message.is_error
                 for field in ("mcp_output", "code_mode_output", "tool_search_output", "history_notes_output", "native_tool_output"):
                     body = getattr(message, field)
                     if body is not None:

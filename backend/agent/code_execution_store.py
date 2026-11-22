@@ -19,7 +19,6 @@ class CodeCellReceipt:
     status: str
     error: str
     output: list[dict]
-    hook_context: list[str]
     discarded_calls: int
 
 

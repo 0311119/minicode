@@ -664,7 +664,7 @@ class AgentTurnState:
         ):
             if data.get(source_key):
                 updated_record[target_key] = str(data.get(source_key) or '')
-        for source_key, target_key in (('mcp_app', 'mcpApp'), ('mcp_app_ui', 'mcpAppUi')):
+        for source_key, target_key in (('mcp_source', 'mcpSource'), ('mcp_result', 'mcpResult'), ('mcp_app', 'mcpApp'), ('mcp_app_ui', 'mcpAppUi')):
             if source_key in data:
                 updated_record[target_key] = deepcopy(data[source_key])
         if data.get('artifact_bytes') is not None:
@@ -691,6 +691,8 @@ class AgentTurnState:
                 ):
                     if item.get(source_key):
                         normalized_item[target_key] = str(item[source_key])
+                if item.get('purpose') == 'output':
+                    normalized_item['purpose'] = 'output'
                 is_image = item.get('is_image', item.get('isImage'))
                 if isinstance(is_image, bool):
                     normalized_item['isImage'] = is_image

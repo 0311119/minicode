@@ -72,9 +72,12 @@ test("window-binding bridge failure reaches startup recovery and retry proves th
     .match(/async function attemptAppStartup\(source = "startup"\) \{[\s\S]*?\n\}/)[0];
   const calls = [];
   let bridgeAvailable = false;
+  let trayPreferenceSyncs = 0;
   const context = { startupRetryInFlight: false, rollbackPreparationInProgress: false, desktopCleanupFailed: false, appendDesktopLog() {}, process: { env: {} }, EMBEDDED_BROWSER_TOKEN: "private-bridge-token", MANAGE_BACKEND: true,
     petManager: null, petInitialization: null, generalMaintenance: null, path,
     popoutWindow: { initialize() { calls.push("popout"); } },
+    taskPresence: { syncPreferences() { calls.push("tray"); trayPreferenceSyncs++; } },
+    dialog: { showErrorBox(title, message) { assert.fail(`${title}: ${message}`); } },
     app: { isPackaged: false, getPath: () => "fixture-home" }, getAppRoot: () => "fixture-app",
     createPetManager: () => ({ initialize: async () => {}, restoreMini: async () => {} }),
     desktopPreferences: { getPreferences: () => ({}) }, startGeneralMaintenance: () => ({ dispose() {} }),
@@ -94,5 +97,6 @@ test("window-binding bridge failure reaches startup recovery and retry proves th
   assert.deepEqual(calls, ["bridge", "error-surface"]);
   bridgeAvailable = true;
   assert.equal(await startup("startup-retry"), true);
-  assert.deepEqual(calls, ["bridge", "error-surface", "bridge", "backend", "window", "popout", "close-error"]);
+  assert.deepEqual(calls, ["bridge", "error-surface", "bridge", "backend", "window", "popout", "tray", "close-error"]);
+  assert.equal(trayPreferenceSyncs, 1);
 });

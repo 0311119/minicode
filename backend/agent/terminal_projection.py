@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from backend.agent.message import AgentEvent
+from backend.agent.run_context import is_turn_suspension_cancel
 from backend.agent.turn_kernel import PermissionContextRefreshError, _set_terminal_reason
 from backend.llm.base import UsageInfo
 from backend.llm.native_compaction import NativeContextCompatibilityError
@@ -182,3 +183,46 @@ async def terminal_boundary_events(
         )
     )
     return events
+
+
+async def close_terminal_boundary(
+    *,
+    turn_kernel: Any,
+    run_context: Any,
+    session_id: str,
+    user_message: str,
+    state: Any,
+    context_builder: Any,
+    stream_text: Any,
+    scrub_text: Callable[[str], str],
+) -> None:
+    """Persist the resumable boundary when the query consumer closes."""
+    if turn_kernel.completion_emitted or turn_kernel.suspended:
+        return
+    from backend.async_cleanup import to_thread_cancel_safe
+
+    if is_turn_suspension_cancel(run_context):
+        await to_thread_cancel_safe(
+            turn_kernel.suspend,
+            session_id=session_id,
+            user_message=user_message,
+            context_builder=context_builder,
+            stream_text=stream_text,
+            reason=str(getattr(run_context, "cancel_reason", "") or "").strip() or "session_shutdown",
+        )
+        return
+
+    # Closing a query iterator is also an interruption. Resource cleanup alone
+    # leaves unmatched tool calls in the next prompt.
+    turn_kernel.interrupt(
+        context_builder=context_builder,
+        stream_text=stream_text,
+        scrub_text=scrub_text,
+    )
+    await to_thread_cancel_safe(
+        turn_kernel.finalize_checkpoint,
+        session_id=session_id,
+        user_message=user_message,
+        state=state,
+        context_builder=context_builder,
+    )

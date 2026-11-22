@@ -52,16 +52,16 @@ async def copy_host(tmp_path):
         cleanup.push_async_callback(host.manager.close)
         for name in ("source", "target", "local"):
             (host.workspace / name).mkdir()
-        defaults = ThreadEnvironmentDefaults(EnvironmentConfig(PermissionProfile.disabled(), (host.workspace.as_uri(),)), "disabled")
+        defaults = ThreadEnvironmentDefaults(EnvironmentConfig(PermissionProfile.disabled(), (host.workspace.as_uri(),), sandbox_mode="danger-full-access"), "disabled")
         async def resolve(_selection, config, _environment, _peer):
             return config
         host.env_owner = ThreadEnvironments(host.manager, defaults, resolve_config=resolve)
         cleanup.push_async_callback(host.env_owner.aclose)
-        async def select(*, profiles=None, hooks=None):
+        async def select(*, profiles=None, sandbox_modes=None, hooks=None):
             selections = []
             for name in ("target", "local", "source"):
                 cwd = (host.workspace / name).as_uri()
-                config = EnvironmentConfig((profiles or {}).get(name, PermissionProfile.disabled()), (cwd,),
+                config = EnvironmentConfig((profiles or {}).get(name, PermissionProfile.disabled()), (cwd,), sandbox_mode=(sandbox_modes or {}).get(name, "danger-full-access"),
                     allow_login_shell=False, environment_hooks=(hooks or {}).get(name, {}))
                 selections.append(TurnEnvironmentSelection.from_request(TurnEnvironmentRequest(
                     name, cwd, (cwd,), EnvironmentConfigState.ready(config))))
@@ -79,6 +79,7 @@ async def copy_host(tmp_path):
         host.registry.register(host.tool)
         host.state = AgentState(user_message="Copy an actual binary artifact", conversation_id="source-owner", workspace_root=host.workspace)
         host.builder = ContextBuilder(conversation_id="source-owner", workspace_root=host.workspace)
+        host.context.run_context.context_builder = host.builder
         yield host
 
 
@@ -150,7 +151,7 @@ async def test_rejections_never_overwrite_the_existing_target(copy_host, failure
 @pytest.mark.parametrize("endpoint", ["source", "target"])
 async def test_grants_belong_to_the_named_endpoint(copy_host, endpoint):
     host = copy_host
-    await host.select(profiles={endpoint: PermissionProfile.managed(FileSystemSandboxPolicy.restricted(()))})
+    await host.select(profiles={endpoint: PermissionProfile.managed(FileSystemSandboxPolicy.restricted(()))}, sandbox_modes={endpoint: "read-only"})
     (host.workspace / "source/source.bin").write_bytes(b"granted copy")
     _, denied, _ = await batch(host, host.tool.name, arguments(host))
     assert denied["is_error"]

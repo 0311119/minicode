@@ -43,7 +43,6 @@ class CodeCell:
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     replies: asyncio.Queue[dict] = field(default_factory=asyncio.Queue)
     output: list[dict] = field(default_factory=list)
-    hook_context: list[str] = field(default_factory=list)
     task: asyncio.Task | None = None
     status: str = "running"
     error: str = ""
@@ -157,8 +156,6 @@ class CodeExecutionRuntime:
         # consuming them in either turn must not replay the same output twice.
         output = list(cell.output)
         cell.output.clear()
-        contexts = list(cell.hook_context)
-        cell.hook_context.clear()
         images = selected_media(output, "image")
         audios = selected_media(output, "audio")
         text = [item["text"] for item in output if item["kind"] == "text"]
@@ -174,7 +171,7 @@ class CodeExecutionRuntime:
         return ToolResult(json.dumps(report, ensure_ascii=False), images=images, audios=audios, code_mode_output=native, is_error=cell.status in {"failed", "cancelled"},
                           status="cancelled" if cell.status == "cancelled" else "failed" if cell.status == "failed" else "success",
                           display_summary="Script yielded" if cell.status == "running" else f"Script {cell.status}",
-                          runtime_metadata={"code_cell": report, "hook_model_context": contexts,
+                          runtime_metadata={"code_cell": report,
                             "code_mode_status": native_status, "code_mode_wall_time_seconds": time.monotonic() - started,
                             "code_mode_raw_output": deepcopy(native)})
 
@@ -199,7 +196,6 @@ class CodeExecutionRuntime:
             results: dict[str, ToolResult] = {}
             def receive(call, result):
                 results[call.id] = result
-                cell.hook_context.extend(str(value) for value in getattr(call, "_hook_model_context", ()) if str(value).strip())
             async def emit_event(kind, data):
                 call_id = str(data.get("tool_call_id") or data.get("step_id") or data.get("id") or "")
                 source = sources.get(call_id, ToolCallSource("code_mode", cell.parent.tool_call_id, cell.id))
@@ -222,7 +218,12 @@ class CodeExecutionRuntime:
                     if event.type == "tool_result":
                         operation = cell.pending_tools.pop(call_id)
                         result = results.pop(call_id)
-                        value = {item.name: getattr(result, item.name) for item in fields(result) if item.name not in {"runtime_metadata", "mcp_result", "code_mode_output", "native_tool_output", "tool_call_outcome"}}
+                        post_output = result.post_tool_use_output
+                        if post_output is not None and post_output.should_block:
+                            await cell.replies.put({"id": request_ids[call_id], "error": post_output.feedback,
+                                "tool_call_id": call_id})
+                            continue
+                        value = {item.name: getattr(result, item.name) for item in fields(result) if item.name not in {"runtime_metadata", "mcp_result", "code_mode_output", "native_tool_output", "tool_call_outcome", "post_tool_use_output"}}
                         if result.images:
                             value["images"] = []
                             for image in result.images:
@@ -354,7 +355,7 @@ class CodeExecutionRuntime:
                         cell.error = f"{cell.error}\nCode host cleanup: {error}".strip()
                 cell.image_artifacts.clear()
                 cell.status = terminal_status
-                self.store.receipts[cell.id] = CodeCellReceipt(cell.id, cell.status, cell.error, cell.output, cell.hook_context, cell.discarded_calls)
+                self.store.receipts[cell.id] = CodeCellReceipt(cell.id, cell.status, cell.error, cell.output, cell.discarded_calls)
                 self.store.cells.pop(cell.id)
                 cell.changed.set()
 

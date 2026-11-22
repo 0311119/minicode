@@ -13,6 +13,7 @@ from backend.ws.conversation_runtime import ConversationRuntime
 
 
 def history_snapshot():
+    owner_snapshot = ContextBuilder().export_snapshot()
     return {"history": [
         {"role": "system", "content": "outdated system instructions"},
         {"role": "developer", "content": "outdated prefix instructions"},
@@ -25,7 +26,8 @@ def history_snapshot():
             "attachment_refs": [{"artifact_id": "attachment-1", "file_name": "a.pdf", "kind": "document"}]},
         {"role": "assistant", "content": "Done"},
     ], "turn_admissions": {"accepted": {"history_start": 2, "history_end": 3}},
-        "guardian_evidence": ContextBuilder().guardian_evidence.checkpoint()}
+        "guardian_evidence": owner_snapshot["guardian_evidence"],
+        "context_window_state": owner_snapshot["context_window_state"]}
 
 
 @pytest.mark.parametrize("recent_count", [0, 1, 2, 3, 4, 8])
@@ -38,10 +40,13 @@ def test_partial_snapshot_keeps_developer_items_and_absolute_timestamps(recent_c
     pending = partial.load_snapshot_partial(source, recent_history_count=recent_count)
     partial.prepend_history_messages(ContextBuilder._deserialize_normalized_history(pending))
     partial_snapshot, full_snapshot = partial.export_snapshot(), full.export_snapshot()
+    assert partial_snapshot["context_window_state"] == source["context_window_state"]
+    assert full_snapshot["context_window_state"] == source["context_window_state"]
     # Each restored owner deliberately starts a fresh Guardian review revision.
     assert partial_snapshot["guardian_evidence"].pop("review_context_revision") > source["guardian_evidence"]["review_context_revision"]
     assert full_snapshot["guardian_evidence"].pop("review_context_revision") > source["guardian_evidence"]["review_context_revision"]
     assert partial_snapshot == full_snapshot
+    assert partial_snapshot["context_window_state"] == source["context_window_state"]
     assert [message.timestamp_ms for message in partial._history] == list(range(1, 7))
     assert [(message.role, message.content) for message in partial._history][3] == ("developer", "Retain this in-turn instruction\r\n")
     assert partial._history[0].is_user_input

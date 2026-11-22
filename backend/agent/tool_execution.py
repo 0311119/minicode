@@ -56,6 +56,7 @@ from backend.agent.tool_runtime import (
     tool_side_effect_kind as _tool_side_effect_kind,
 )
 from backend.llm.base import ToolCallEvent
+from backend.hooks.manager import HookResult
 from backend.permissions.checker import (
     PermissionChecker,
     evaluate_permission_decision,
@@ -71,6 +72,7 @@ from backend.permissions.review import (
 )
 from backend.tools.base import (
     PermissionLevel,
+    PostToolUseOutput,
     ToolResult,
     artifact_owner_workspace_root,
     validate_tool_input,
@@ -1350,9 +1352,13 @@ async def _run_authorized_tool(
                 session_id=tool_ctx.session_id,
                 permission_mode=tool_ctx.permission.mode,
             )
-            _remember_hook_model_context(tc, post)
+            _record_hook_additional_contexts(post, tool_ctx)
             await _emit_hook_system_message(tool_ctx, post)
-            # Feedback is delivered to the model; the completed tool result is unchanged.
+            if post.blocked or post.has_feedback:
+                result = replace(result, post_tool_use_output=PostToolUseOutput(
+                    feedback=post.feedback if post.feedback is not None else "PostToolUse hook blocked the tool result",
+                    should_block=post.blocked,
+                ))
         except Exception as exc:
             logger.warning("post_tool hook failed: %s", exc)
     elif hook_mgr and hook_ready and not hook_success:
@@ -1365,7 +1371,7 @@ async def _run_authorized_tool(
                 session_id=tool_ctx.session_id,
                 permission_mode=tool_ctx.permission.mode,
             )
-            _remember_hook_model_context(tc, post)
+            _record_hook_additional_contexts(post, tool_ctx)
             await _emit_hook_system_message(tool_ctx, post)
         except Exception as exc:
             logger.warning("post_tool_failure hook failed: %s", exc)
@@ -1392,20 +1398,10 @@ async def _run_authorized_tool(
 
 
 
-def _remember_hook_model_context(tc: ToolCallEvent, hook_result: Any) -> None:
-    parts: list[str] = []
-    feedback = str(getattr(hook_result, "feedback", "") or "").strip()
-    additional = str(getattr(hook_result, "additional_context", "") or "").strip()
-    if feedback:
-        parts.append(feedback)
-    if additional:
-        parts.append(additional)
-    if not parts:
-        return
-    existing = getattr(tc, "_hook_model_context", None)
-    values = list(existing) if isinstance(existing, list) else []
-    values.extend(parts)
-    setattr(tc, "_hook_model_context", values)
+def _record_hook_additional_contexts(
+    hook_result: HookResult, tool_ctx: ToolExecutionContext
+) -> None:
+    tool_ctx.run_context.context_builder.append_hook_contexts(hook_result.additional_contexts)
 
 
 async def _emit_hook_system_message(
@@ -1479,7 +1475,7 @@ async def _apply_pre_tool_hook_owned(
                 session_id=tool_ctx.session_id,
                 permission_mode=tool_ctx.permission.mode,
             )
-            _remember_hook_model_context(tc, pre)
+            _record_hook_additional_contexts(pre, tool_ctx)
             await _emit_hook_system_message(tool_ctx, pre)
             if pre.has_permission_decision:
                 setattr(
@@ -1631,7 +1627,13 @@ async def _apply_extension_post_tool_hook(
         if not is_error:
             result = replace(result, error_kind=None, user_summary=None, developer_detail=None,
                 projection=None, model_observation=None, provider_error_type=None)
-    return replace(result, content=content, is_error=is_error, status=status)
+    native_tool_output = result.native_tool_output
+    if native_tool_output is not None and content != result.content:
+        native_tool_output = content
+    return replace(
+        result, content=content, is_error=is_error, status=status,
+        native_tool_output=native_tool_output,
+    )
 
 
 def _display_path_for_tool_arg(
@@ -2262,15 +2264,6 @@ def store_result(
     )
     context_result = replace(truncated, runtime_metadata={**truncated.runtime_metadata,
         "_private_model_only": tool_projection.private_model_only})
-    hook_context = [
-        *(getattr(tc, "_hook_model_context", None) or ()),
-        *result.runtime_metadata.get("hook_model_context", ()),
-    ]
-    if hook_context:
-        context_result = replace(
-            context_result,
-            content=f"{truncated.content}\n\nHook context:\n" + "\n\n".join(hook_context),
-        )
     if tool_ctx is not None and tool_ctx.result_sink is not None:
         # Code-mode consumes the actual tool output; only the script's chosen
         # output enters the model transcript. State/UI/artifact effects below
@@ -2285,7 +2278,8 @@ def store_result(
     from backend.mcp.registry import MCPAcceptedResultIdentity
 
     mcp_identity = result.runtime_metadata.get("mcp_accepted_result_identity")
-    if isinstance(mcp_identity, MCPAcceptedResultIdentity) and tool_ctx is not None and tool_ctx.run_context is not None:
+    result_accepted = result.post_tool_use_output is None or not result.post_tool_use_output.should_block
+    if result_accepted and isinstance(mcp_identity, MCPAcceptedResultIdentity) and tool_ctx is not None and tool_ctx.run_context is not None:
         node_repl = tool_ctx.run_context.node_repl_review_evidence
         if node_repl is not None and tool_ctx.model_execution is not None:
             node_repl.accept_mcp_result(server=mcp_identity.server, tool=mcp_identity.tool,
@@ -2327,7 +2321,7 @@ def store_result(
         stdout_preview=truncated.runtime_metadata.get("stdout_preview"),
         stderr_preview=truncated.runtime_metadata.get("stderr_preview"),
         exit_code=truncated.runtime_metadata.get("exit_code"),
-        recipient_id=(truncated.runtime_metadata.get("recipient_id") if tc.name == "interrupt_agent" else
+        recipient_id=(truncated.runtime_metadata.get("recipient_id") if tc.name in {"interrupt_agent", "task_stop"} else
             truncated.runtime_metadata.get("recipient") if tc.name in {"send_message", "followup_task"} and truncated.runtime_metadata.get("recipient") not in {None, "*"} else None),
         recipient_ids=truncated.runtime_metadata.get("recipient_ids") if tc.name in {"send_message", "followup_task"} else None,
     )
@@ -2396,6 +2390,18 @@ def store_result(
     app_receipt = truncated.runtime_metadata.get("mcp_app_receipt")
     if isinstance(mcp_identity, MCPAcceptedResultIdentity) and isinstance(app_receipt, MCPAppReceipt):
         result_event.data.update(app_receipt.public_fields())
+    mcp_source = truncated.runtime_metadata.get("mcp_source")
+    if (isinstance(mcp_identity, MCPAcceptedResultIdentity) and isinstance(mcp_source, dict)
+            and mcp_source.get("server") == mcp_identity.server
+            and mcp_source.get("tool") == mcp_identity.tool
+            and isinstance(mcp_source.get("result_meta"), dict)):
+        result_event.data["mcp_source"] = {
+            "server": mcp_identity.server, "tool": mcp_identity.tool,
+            "result_meta": {key: deepcopy(mcp_source["result_meta"][key]) for key in
+                ("openai/resourceActivities", "openai/toolSource") if key in mcp_source["result_meta"]},
+        }
+        if isinstance(mcp_source.get("plugin_id"), str):
+            result_event.data["mcp_source"]["plugin_id"] = mcp_source["plugin_id"]
     if command_presentation is not None:
         result_event.data["command_presentation"] = deepcopy(command_presentation)
         result_event.data["streaming_announcement"] = False
@@ -2416,6 +2422,8 @@ def store_result(
     committed_record.result_payload = deepcopy(result_event.data)
     if truncated.mcp_result is not None:
         committed_record.result_payload["mcp_result"] = deepcopy(truncated.mcp_result)
+        if isinstance(mcp_identity, MCPAcceptedResultIdentity):
+            result_event.data["mcp_result"] = deepcopy(committed_record.result_payload["mcp_result"])
     if truncated.code_mode_output is not None:
         committed_record.result_payload["code_mode_output"] = deepcopy(truncated.code_mode_output)
         committed_record.result_payload["code_mode_raw_output"] = deepcopy(truncated.runtime_metadata["code_mode_raw_output"])

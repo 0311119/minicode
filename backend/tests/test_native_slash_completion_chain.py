@@ -116,11 +116,11 @@ async def test_goal_completion_follows_real_durable_mutation_without_a_model_adm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("content", ["/goal pause", "/permissions invalid-mode"])
-async def test_real_usage_warning_is_refused_without_a_fabricated_model_turn(native_session, content):
+@pytest.mark.parametrize("content,level", [("/goal pause", "error"), ("/permissions invalid-mode", "warning")])
+async def test_real_handler_refusal_keeps_its_level_without_a_fabricated_model_turn(native_session, content, level):
     events = await dispatch(native_session, command(native_session, content))
     receipt = completion(events)
-    assert receipt["level"] == "warning"
+    assert receipt["level"] == level
     assert receipt["data"]["native_completion"] == "refused"
     assert receipt["data"]["native_completed"] is False
     assert receipt["message"] == events[0]["message"]

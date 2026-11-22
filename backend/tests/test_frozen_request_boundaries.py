@@ -58,7 +58,7 @@ def _captured(request, workspace, permission, kind, *, shell="sh", sandbox_permi
 @pytest.mark.asyncio
 async def test_guardian_reviews_the_frozen_executor_command(tmp_path):
     profile = PermissionProfile.managed(FileSystemSandboxPolicy.restricted(()))
-    config = EnvironmentConfig(profile, ("file:///repo",), allow_login_shell=False)
+    config = EnvironmentConfig(profile, ("file:///repo",), sandbox_mode="workspace-write", allow_login_shell=False)
     selection = TurnEnvironmentSelection("posix", "file:///repo", ("file:///repo",), EnvironmentConfigState.ready(config))
     environment = Environment(EnvironmentSpec("posix", url="ws://127.0.0.1:9"), client_name="no-connect")
     lease = environment.borrow()

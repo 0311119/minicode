@@ -332,7 +332,9 @@ for (const transport of ["connected", "closed"]) {
     const drainCode = source.slice(source.indexOf("async function drainDesktopResources()"), source.indexOf("async function prepareAutomaticRollback()"));
     const events = [], logs = [];
     const context = { module: { exports: {} }, Promise, RealtimeVoiceManager, remoteDesktop: remote, EMBEDDED_BROWSER_TOKEN: "local-lifecycle",
+      dockIcon: { dispose() { events.push("dock-icon-stopped"); } },
       popoutWindow: { dispose() { events.push("popout-stopped"); } },
+      taskPresence: { dispose() { events.push("task-presence-stopped"); } },
       dictationHotkeys: { async dispose() { events.push("dictation-stopped"); } },
       generalMaintenance: null, petManager: null, petInitialization: null,
       appendDesktopLog: message => logs.push(message),
@@ -352,6 +354,8 @@ for (const transport of ["connected", "closed"]) {
     assert.match(failure.message, /HTTP 503.*actual release rejected/);
     await assert.rejects(lifecycle.drainDesktopResources(), error => error === failure);
     assert.equal(events.filter(event => event === "popout-stopped").length, 1, "Popout shortcuts stop even when an owned remote cleanup rejects");
+    assert.equal(events.filter(event => event === "dock-icon-stopped").length, 1);
+    assert.equal(events.filter(event => event === "task-presence-stopped").length, 1);
     assert.equal(requests.length, 2, "the first failed shutdown does not retry");
     assert.equal(events.includes("backend-stopped"), false);
     assert.equal(lifecycle.windowCleanupTasks.size, 1);
@@ -369,6 +373,8 @@ for (const transport of ["connected", "closed"]) {
     }
     assert.equal((await draining).error, undefined);
     assert.equal(events.filter(event => event === "popout-stopped").length, 2, "the explicit retry drains Popout ownership again");
+    assert.equal(events.filter(event => event === "dock-icon-stopped").length, 2);
+    assert.equal(events.filter(event => event === "task-presence-stopped").length, 2);
     assert.equal(lifecycle.windowCleanupTasks.size, 0);
     assert.equal(host.closed, true);
     assert.equal(events.includes("backend-stopped"), true);
@@ -420,7 +426,7 @@ test("an actual transport error interrupts a normal close that is draining nativ
 async function nativeBindingDaemon(t) {
   const root = path.resolve(__dirname, ".."), state = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-binding-owner-"));
   const bundled = path.join(__dirname, "python-runtime", "python.exe");
-  const python = process.env.MINICODE_TEST_PYTHON || (fs.existsSync(bundled) ? bundled : "python");
+  const python = process.env.MINICODE_TEST_PYTHON || process.env.MINICODE_PYTHON || (fs.existsSync(bundled) ? bundled : "python");
   const environment = { ...process.env, MINICODE_CONFIG_DIR: path.join(state, "config"),
     MINICODE_MANAGED_SETTINGS_DIR: path.join(state, "managed"), MINICODE_REQUIREMENTS_FILE: path.join(state, "requirements.toml"),
     MINICODE_SYSTEM_CONFIG_FILE: path.join(state, "system.toml"), PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" };
@@ -433,9 +439,22 @@ async function nativeBindingDaemon(t) {
       arrivals.emit("binding");
     });
   });
+  let remote, daemon, daemonClosed, watcher;
+  let setupComplete = false;
+  t.after(async () => {
+    if (setupComplete) return;
+    watcher?.close();
+    try {
+      if (daemon?.pid && daemon.exitCode === null && daemon.signalCode === null) daemon.kill();
+      if (daemonClosed) await daemonClosed.catch(error => t.diagnostic(`daemon setup failed: ${error.message}`));
+      if (remote) await remote.close();
+    } finally {
+      bridge.closeAllConnections();
+      if (bridge.listening) await new Promise(resolve => bridge.close(resolve));
+    }
+  });
   bridge.listen(0, "127.0.0.1");
   await once(bridge, "listening");
-  let remote;
   remote = new RemoteDesktop({ userData: state, bridgeEndpoint: `http://127.0.0.1:${bridge.address().port}`,
     windowManager: { getMainWindows: () => [] }, browserBridge: { registerRemoteHost() {}, unregisterRemoteHost() {} }, log() {},
     spawnTransport: (_program, args, options) => spawn(python, ["-X", "dev", "-X", "utf8", "-m", "backend.desktop_remote", "proxy",
@@ -444,16 +463,18 @@ async function nativeBindingDaemon(t) {
   const id = remote.hosts.saved.desktopId, daemonDir = path.join(state, "desktop-hosts", id), daemonFile = path.join(daemonDir, "daemon.json");
   fs.mkdirSync(daemonDir, { recursive: true });
   const ready = new Promise(resolve => {
-    const watcher = fs.watch(daemonDir, (_event, name) => {
+    watcher = fs.watch(daemonDir, (_event, name) => {
       if (name === "daemon.json" && fs.existsSync(daemonFile)) { watcher.close(); resolve(); }
     });
   });
   const logFile = path.join(daemonDir, "host.log"), logFd = fs.openSync(logFile, "a");
-  const daemon = spawn(python, ["-X", "dev", "-X", "utf8", "-m", "backend.desktop_remote", "serve",
+  daemon = spawn(python, ["-X", "dev", "-X", "utf8", "-m", "backend.desktop_remote", "serve",
     "--desktop-id", id, "--state-root", state], { cwd: root, env: environment, windowsHide: true, stdio: ["ignore", logFd, logFd] });
   fs.closeSync(logFd);
-  const daemonClosed = once(daemon, "close");
-  await ready;
+  daemonClosed = once(daemon, "close");
+  await Promise.race([ready, daemonClosed.then(([code, signal]) => {
+    throw new Error(`Native binding daemon exited before readiness (${code ?? signal}): ${fs.readFileSync(logFile, "utf8")}`);
+  })]);
   await remote.save({ id: "ordinary-native", kind: "wsl", distribution: "owned", displayName: "Ordinary native owner" });
   const host = await remote.connect("ordinary-native");
   let lifecycleStarts = 0;
@@ -492,6 +513,7 @@ async function nativeBindingDaemon(t) {
     return log;
   })());
   t.after(finish);
+  setupComplete = true;
   return { remote, host, record, bindings, waitForBindings, respond, outcome, finish, lifecycleStarts: () => lifecycleStarts };
 }
 

@@ -152,6 +152,7 @@ async def _collect_batch(
     )
     state = AgentState(user_message="test", iterations=1)
     context = ContextBuilder(TokenBudget())
+    tool_ctx.run_context.context_builder = context
     context.append_assistant_tool_calls([call])
     events = [
         event

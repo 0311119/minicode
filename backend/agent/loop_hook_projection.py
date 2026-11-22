@@ -18,11 +18,7 @@ def apply_hook_results(
     for hook_result in hook_results:
         if hook_result is None:
             continue
-        additional_context = str(
-            getattr(hook_result, "additional_context", "") or ""
-        ).strip()
-        if additional_context:
-            context.append_user_context(additional_context)
+        context.append_hook_contexts(hook_result.additional_contexts)
         system_message = str(
             getattr(hook_result, "system_message", "") or ""
         ).strip()

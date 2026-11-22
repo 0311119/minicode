@@ -112,7 +112,7 @@ def test_existing_local_attachment_refreshes_project_roots_but_preserves_host_ow
     first, second, host_root = (tmp_path / name for name in ("A", "B", "host"))
     for folder in (first, second, host_root): folder.mkdir()
     root = first.as_uri()
-    defaults = ThreadEnvironmentDefaults(EnvironmentConfig(PermissionProfile.disabled(), (root,)), "disabled")
+    defaults = ThreadEnvironmentDefaults(EnvironmentConfig(PermissionProfile.disabled(), (root,), sandbox_mode="danger-full-access"), "disabled")
     local = SimpleNamespace(filesystem=object(), process=object(), info=AsyncMock(return_value={"platformOs": "windows" if os.name == "nt" else "linux"}), close=AsyncMock())
     async def run():
         manager = EnvironmentManager(tmp_path / "config", local_backend=local, environ={})
@@ -126,7 +126,7 @@ def test_existing_local_attachment_refreshes_project_roots_but_preserves_host_ow
                 workspace_root_uris=(root,), owner=owner)
             async with await owner.snapshot() as snapshot:
                 assert snapshot.primary().config.workspace_roots == (root,)
-            host = EnvironmentConfig(PermissionProfile.disabled(), (host_root.as_uri(),))
+            host = EnvironmentConfig(PermissionProfile.disabled(), (host_root.as_uri(),), sandbox_mode="danger-full-access")
             await owner.update_selections((TurnEnvironmentSelection.from_request(TurnEnvironmentRequest("local", root,
                 (host_root.as_uri(),), EnvironmentConfigState.ready(host))),))
             await prepare_thread_environments(manager=manager, defaults=defaults, cwd_uri=root, workspace_root_uris=(root, second.as_uri()), owner=owner, project_source_cwd=root)

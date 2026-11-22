@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Response
@@ -147,7 +148,6 @@ def get_hook_settings_api(response: Response, workspace_root: str = "") -> dict[
 
 def _resolve_registered_workspace_target(workspace_root: str | None) -> Path:
     """Resolve a registered/trusted workspace folder without widening trust."""
-    from pathlib import Path
     from backend import config as app_config
     from backend.atomic_io import canonical_file_path_key
     from backend.workspace.recent_projects import RecentProjectStore

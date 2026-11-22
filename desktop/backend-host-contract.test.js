@@ -41,9 +41,12 @@ test("a mismatched external backend reaches the existing startup recovery and re
   const env = { MINICODE_EMBEDDED_BROWSER_ENDPOINT:"http://127.0.0.1:9347", MINICODE_EMBEDDED_BROWSER_TOKEN:"private-peer-token" };
   const contract = externalBackendHostContract(env);
   let fingerprint = "another-native-host";
+  let trayPreferenceSyncs = 0;
   const context = { startupRetryInFlight:false, rollbackPreparationInProgress:false, desktopCleanupFailed:false, MANAGE_BACKEND:false, RUNTIME_TOKEN:"runtime-token", EMBEDDED_BROWSER_TOKEN:contract.token,
     petManager: null, petInitialization: null, generalMaintenance: null, path,
     popoutWindow: { initialize() { calls.push("popout"); } },
+    taskPresence: { syncPreferences() { calls.push("tray"); trayPreferenceSyncs++; } },
+    dialog: { showErrorBox(title, message) { assert.fail(`${title}: ${message}`); } },
     app: { isPackaged: false, getPath: () => "fixture-home" }, getAppRoot: () => "fixture-app",
     createPetManager: () => ({ initialize: async () => {}, restoreMini: async () => {} }),
     desktopPreferences: { getPreferences: () => ({}) }, startGeneralMaintenance: () => ({ dispose() {} }),
@@ -66,5 +69,6 @@ test("a mismatched external backend reaches the existing startup recovery and re
   assert.deepEqual(calls, ["bridge", "ready", "peer-proof", "error-surface"]);
   fingerprint = contract.fingerprint;
   assert.equal(await startup("startup-retry"), true);
-  assert.deepEqual(calls.slice(4), ["bridge", "ready", "peer-proof", "window", "popout", "close-error"]);
+  assert.deepEqual(calls.slice(4), ["bridge", "ready", "peer-proof", "window", "popout", "tray", "close-error"]);
+  assert.equal(trayPreferenceSyncs, 1);
 });

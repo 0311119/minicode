@@ -26,7 +26,7 @@ from backend.sandbox.policy import PermissionProfile
 async def companion(tmp_path, *, environment_config=None):
     backend = LocalExecutionEnvironmentBackend()
     environments = EnvironmentManager(tmp_path, local_backend=backend)
-    config = environment_config or EnvironmentConfig(PermissionProfile.disabled(), (tmp_path.as_uri(),))
+    config = environment_config or EnvironmentConfig(PermissionProfile.disabled(), (tmp_path.as_uri(),), sandbox_mode="danger-full-access")
     async def resolve(selection, config, environment, info):
         return config
     thread = ThreadEnvironments(environments, ThreadEnvironmentDefaults(config, "disabled"), resolve_config=resolve)
@@ -69,7 +69,7 @@ async def test_builtin_catalog_does_not_wait_for_node_startup_and_calls_still_wa
 
     backend = LocalExecutionEnvironmentBackend()
     environments = EnvironmentManager(tmp_path, local_backend=backend)
-    config = EnvironmentConfig(PermissionProfile.disabled(), (tmp_path.as_uri(),))
+    config = EnvironmentConfig(PermissionProfile.disabled(), (tmp_path.as_uri(),), sandbox_mode="danger-full-access")
     async def resolve(selection, config, environment, info):
         return config
     thread = ThreadEnvironments(environments, ThreadEnvironmentDefaults(config, "disabled"), resolve_config=resolve)
@@ -193,7 +193,7 @@ async def test_actual_restricted_process_cannot_read_the_denied_file(tmp_path):
     capability = SandboxRunner(local_sandbox_policy(scope.sandbox_context())).capability(cwd=tmp_path)
     if not capability.available:
         pytest.skip("real restricted process prerequisite: " + capability.reason)
-    config = EnvironmentConfig(profile, (tmp_path.as_uri(),), windows_sandbox_type="windowsRestrictedToken", windows_sandbox_level="restricted-token")
+    config = EnvironmentConfig(profile, (tmp_path.as_uri(),), sandbox_mode="read-only", windows_sandbox_type="windowsRestrictedToken", windows_sandbox_level="restricted-token")
     async with companion(tmp_path, environment_config=config) as fixture:
         [process] = fixture.backend.process.processes.values()
         assert process.sandbox is not None and process.sandbox["permissions"]["type"] == "managed"
@@ -403,7 +403,7 @@ async def test_real_builtin_registration_obeys_captured_environment_mcp_authorit
     assert node is not None
     monkeypatch.setenv("MINICODE_EDITOR_NODE", node)
     servers = {} if allowed_server is None else {allowed_server: {"identity": {"command": node}}}
-    config = EnvironmentConfig(PermissionProfile.disabled(), (tmp_path.as_uri(),), mcp_policy={"servers": servers})
+    config = EnvironmentConfig(PermissionProfile.disabled(), (tmp_path.as_uri(),), sandbox_mode="danger-full-access", mcp_policy={"servers": servers})
     backend = LocalExecutionEnvironmentBackend()
     environments = EnvironmentManager(tmp_path, local_backend=backend)
     async def resolve(selection, config, environment, info):
@@ -641,7 +641,7 @@ async def test_elevated_account_rejected_node_start_closes_original_handle_and_t
         FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.ROOT), FileSystemAccessMode.READ),
         FileSystemSandboxEntry(FileSystemPath("path", tmp_path.as_uri()), FileSystemAccessMode.WRITE),
     ]), network=NetworkSandboxPolicy.RESTRICTED)
-    config = EnvironmentConfig(profile, (tmp_path.as_uri(),), windows_sandbox_type="windowsRestrictedToken", windows_sandbox_level="elevated")
+    config = EnvironmentConfig(profile, (tmp_path.as_uri(),), sandbox_mode="workspace-write", windows_sandbox_type="windowsRestrictedToken", windows_sandbox_level="elevated")
     backend = LocalExecutionEnvironmentBackend()
     environments = EnvironmentManager(tmp_path, local_backend=backend)
     async def resolve(selection, config, environment, info):
@@ -707,7 +707,7 @@ async def test_restricted_node_starts_without_elevated_accounts_and_keeps_origin
             # only the selected local backend converts this to a native path.
             FileSystemSandboxEntry(FileSystemPath("path", workspace.as_uri()), FileSystemAccessMode.WRITE),
         ]), network=NetworkSandboxPolicy.RESTRICTED)
-        config = EnvironmentConfig(profile, (workspace.as_uri(),), windows_sandbox_type="windowsRestrictedToken", windows_sandbox_level="restricted-token")
+        config = EnvironmentConfig(profile, (workspace.as_uri(),), sandbox_mode="workspace-write", windows_sandbox_type="windowsRestrictedToken", windows_sandbox_level="restricted-token")
         async with companion(workspace, environment_config=config) as fixture:
             handle = fixture.client.process_handle
             assert handle.accepted and handle.sandbox_backend == "windows-restricted-token"

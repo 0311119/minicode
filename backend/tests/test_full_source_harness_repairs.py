@@ -158,7 +158,8 @@ async def test_task_acceptance_persists_pending_identity_and_detach_before_a_slo
         assert record.resume_config["model"] == "fixture-model"
         assert "api_key" not in json.dumps(record.resume_config)
         assert record.agent_path == f"{parent.agent_path}/queued_worker"
-        assert result.runtime_metadata["delegations"] == [{"agent_id": ident, "name": "queued_worker", "agent_path": record.agent_path,
+        assert record.nickname
+        assert result.runtime_metadata["delegations"] == [{"agent_id": ident, "name": record.display_name, "agent_path": record.agent_path,
             "status": "pending", "started_at": 0, "accepted_at": record.accepted_at}]
         assert runtime.cancel_child_subagent_tasks(parent.run_id) == []
         assert runtime.has_live_subagent_task(ident)

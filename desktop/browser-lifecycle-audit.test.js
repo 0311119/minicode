@@ -5,6 +5,13 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { EventEmitter } = require("node:events");
 const bridge = require("./embedded-browser-bridge");
+const testDirectories = [];
+function makeTestDirectory(prefix) {
+  const directory = fs.mkdtempSync(prefix);
+  testDirectories.push(directory);
+  return directory;
+}
+test.after(() => { for (const directory of testDirectories) fs.rmSync(directory, { recursive: true, force: true }); });
 bridge.init({ getWindowRecordByInstanceId: (instance) => instance === "fixture-window" ? {
   windowInstanceId: instance, windowOwnerId: "primary", windowBindingToken: "fixture-binding", window: { isDestroyed: () => false },
 } : null });
@@ -12,6 +19,8 @@ bridge.init({ getWindowRecordByInstanceId: (instance) => instance === "fixture-w
 function browserHarness(dialog = {}, options = {}) {
   let id = 0;
   let finishDns;
+  let startDns;
+  const dnsStarted = new Promise((resolve) => { startDns = resolve; });
   const views = [];
   const events = [];
   const logs = [];
@@ -94,10 +103,10 @@ function browserHarness(dialog = {}, options = {}) {
     getWindowByInstanceId: () => ownerWindow,
     getMainWindows: () => [ownerWindow],
     appendDesktopLog: message => logs.push(message),
-    browserSettingsPath: path.join(fs.mkdtempSync(path.join(require("node:os").tmpdir(), "minicode-browser-audit-")), "settings.json"),
-    lookupHostAddresses: () => new Promise((resolve) => { finishDns = resolve; }),
+    browserSettingsPath: path.join(makeTestDirectory(path.join(require("node:os").tmpdir(), "minicode-browser-audit-")), "settings.json"),
+    lookupHostAddresses: () => new Promise((resolve) => { finishDns = resolve; startDns(); }),
   });
-  return { manager, views, events, logs, session, ownerWindow, createNativeContents,
+  return { manager, views, events, logs, session, ownerWindow, createNativeContents, dnsStarted,
     beforeRequest: (details, callback) => beforeRequest(details, callback),
     headersReceived: (details, callback) => headersReceived(details, callback),
     responseStarted: (details) => responseStarted(details),
@@ -140,6 +149,7 @@ test("a navigation waiting for DNS publishes under the draft's materialized nati
   const h = browserHarness();
   const source = "client-draft:primary:pending";
   const pending = h.manager.create({ id: "pending-page", conversation_id: source, window_instance_id: "fixture-window", url: "https://example.com/" });
+  await h.dnsStarted;
   h.manager.transferOwner(source, "real-owner", "fixture-window");
   h.resolveDns();
   const target = await pending;
@@ -190,11 +200,18 @@ test("manual mode preserves URL, owner and window admission instead of trusting 
   const h = browserHarness({ async showMessageBox() { prompts++; return { response: 0 }; } });
   h.manager.init({ lookupHostAddresses: async () => { throw new Error("DNS unavailable"); } });
   const owner = { id: "manual-admission", conversation_id: "owner", window_instance_id: "fixture-window" };
-  for (const url of ["file:///C:/secret.txt", "javascript:alert(1)", "https://user:password@example.com/"]) {
+  for (const url of ["file://remote-share/private/page.html", "javascript:alert(1)", "https://user:password@example.com/"]) {
     await assert.rejects(h.manager.create({ ...owner, url }, { manualNavigation: true }), /HTTP|credentials/);
   }
   await assert.rejects(h.manager.create({ ...owner, url: "https://example.com/", manualNavigation: true, source: "manual" }), /cancelled/);
   assert.equal(prompts, 1); assert.equal(h.views.length, 0);
+  const localFile = "file:///Volumes/D/AI%E6%B5%8B%E8%AF%95/genghis-xiongnu.html";
+  await h.manager.create({ ...owner, url: localFile }, { manualNavigation: true });
+  assert.equal(h.views[0].webContents.url, localFile);
+  assert.equal(h.manager.assessNavigationTarget(localFile, owner.conversation_id).allowed, false);
+  assert.equal(h.manager.assessNavigationTarget(localFile, owner.conversation_id, null, { manualNavigation: true }).allowed, true);
+  assert.equal(h.manager.assessNavigationTarget(localFile, owner.conversation_id, null, { manualNavigation: true, agentControl: { id: "actual-agent", turnId: "actual-turn" } }).allowed, false);
+  assert.equal(prompts, 1);
   await h.manager.create({ ...owner, url: "http://localhost:3000/" }, { manualNavigation: true });
   await assert.rejects(h.manager.create({ ...owner, conversation_id: "another", url: "https://example.com/" }, { manualNavigation: true }), /another conversation/);
   assert.throws(() => h.manager.runNavigationAction({ ...owner, window_instance_id: "other-window", action: "focus" }, { manualNavigation: true }), /No embedded browser tab/);
@@ -762,7 +779,7 @@ test("queued layout after native close retires without accepting a different con
 
 test("browser control preference survives reload and disables the agent while retaining manual browsing", async () => {
   const { manager } = browserHarness();
-  const settingsFile = path.join(fs.mkdtempSync(path.join(require("node:os").tmpdir(), "minicode-browser-control-")), "settings.json");
+  const settingsFile = path.join(makeTestDirectory(path.join(require("node:os").tmpdir(), "minicode-browser-control-")), "settings.json");
   manager.init({ browserSettingsPath: settingsFile, lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }] });
   const saved = manager.setBrowserSettings({ browserEnabled: false, deviceToolbarAlwaysOnNewTabs: true });
   assert.equal(saved.browserEnabled, false); assert.equal(saved.deviceToolbarAlwaysOnNewTabs, true);
@@ -983,7 +1000,7 @@ test("missing original frame facts cannot authorize a blob and a late debugger r
 });
 
 test("download location persists and drives automatic saves, save prompts, folder opening, and reset", async () => {
-  const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "minicode-download-location-"));
+  const directory = makeTestDirectory(path.join(require("node:os").tmpdir(), "minicode-download-location-"));
   const settingsFile = path.join(directory, "settings.json");
   let promptedPath;
   const { manager, views, session } = browserHarness({ showSaveDialogSync(_owner, options) { promptedPath = options.defaultPath; return path.join(directory, "chosen.txt"); } });
@@ -1053,7 +1070,7 @@ test("live DownloadItem actions publish real state and clearing history retains 
 });
 
 test("persisted unfinished downloads have no fictitious live owner after app restart", () => {
-  const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "minicode-download-restart-"));
+  const directory = makeTestDirectory(path.join(require("node:os").tmpdir(), "minicode-download-restart-"));
   const settingsFile = path.join(directory, "browser-settings.json");
   const downloadsFile = path.join(directory, "browser-downloads.json");
   fs.writeFileSync(downloadsFile, JSON.stringify([{ id: "stopped", filename: "old.txt", path: path.join(directory, "old.txt"), state: "paused" }]));
@@ -1066,7 +1083,7 @@ test("persisted unfinished downloads have no fictitious live owner after app res
 });
 
 test("same-name downloads reserve live paths before disk creation and release them on the actual done event", async (t) => {
-  const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "minicode-download-reservations-"));
+  const directory = makeTestDirectory(path.join(require("node:os").tmpdir(), "minicode-download-reservations-"));
   t.after(() => {
     for (const name of ["settings.json", "browser-downloads.json", "report.txt"]) fs.unlinkSync(path.join(directory, name));
     fs.rmdirSync(directory);
@@ -1139,7 +1156,7 @@ test("individual browsing data actions clear their native category without reset
 test("committed browser settings cross the actual preload subscription in both windows and clear per-origin permissions", async () => {
   const fs = require("node:fs");
   const os = require("node:os");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-browser-settings-sync-"));
+  const root = makeTestDirectory(path.join(os.tmpdir(), "minicode-browser-settings-sync-"));
   const first = browserSettingsRenderer();
   const second = browserSettingsRenderer();
   const firstChanges = []; const secondChanges = [];
@@ -1176,7 +1193,7 @@ test("committed browser settings cross the actual preload subscription in both w
 
 test("a failed browser settings commit cannot emit a new selection to another window", (t) => {
   const os = require("node:os");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-browser-settings-publish-"));
+  const root = makeTestDirectory(path.join(os.tmpdir(), "minicode-browser-settings-publish-"));
   const renderer = browserSettingsRenderer();
   const changes = [];
   renderer.browser.onSettingsChanged(value => changes.push(value));
@@ -1392,9 +1409,10 @@ test("background navigation preserves the selected owner's visible browser", asy
 });
 
 for (const scope of ["tab", "conversation", "all"]) test(`closing ${scope} cancels an unpublished navigation`, async () => {
-  const { manager, views, resolveDns } = browserHarness();
+  const { manager, views, resolveDns, dnsStarted } = browserHarness();
   const pending = manager.create({ id: "pending", conversation_id: "A", url: "https://pending.example/", window_instance_id: "fixture-window" });
   const cancelled = assert.rejects(pending, /cancelled/);
+  await dnsStarted;
   if (scope === "tab") manager.close({ id: "pending", conversation_id: "A", window_instance_id: "fixture-window" });
   else if (scope === "conversation") manager.closeConversation("A", "fixture-window");
   else manager.disposeAll();
@@ -1526,7 +1544,7 @@ test("native guest external link clicks match Command on macOS without substitut
 function captureParentHarness(script, withholdTermination = false) {
   const os = require("node:os");
   const { spawn } = require("node:child_process");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-capture-parent-audit-"));
+  const root = makeTestDirectory(path.join(os.tmpdir(), "minicode-capture-parent-audit-"));
   const signals = [];
   let run, options, profile, child, kill, closed, resolveReady;
   let stdout = "", stderr = "";
@@ -1542,7 +1560,7 @@ function captureParentHarness(script, withholdTermination = false) {
       if (name === "node:test") return { test(_name, value, callback) { options = value; run = callback; } };
       if (name === "electron") return "unused-electron-fixture";
       if (name === "node:os") return { ...os, tmpdir: () => root };
-      if (name === "node:fs") return { ...fs, mkdtempSync(prefix) { profile = fs.mkdtempSync(prefix); return profile; } };
+      if (name === "node:fs") return { ...fs, mkdtempSync(prefix) { profile = makeTestDirectory(prefix); return profile; } };
       if (name === "node:child_process") return { spawn() {
         child = spawn(process.execPath, ["-e", script], { cwd: __dirname, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
         kill = child.kill.bind(child);

@@ -5,7 +5,7 @@ import pytest
 
 from backend.commands.plugins import default_plugin_roots
 from backend.mcp.client import MCPClient
-from backend.mcp.oauth import MCPAuthenticationRequired, create_loopback_callback
+from backend.mcp.oauth import MCPAuthenticationRequired, MCPOAuthLoginFlow, create_loopback_callback
 from backend.mcp.manager import (
     MCPAuthStatus,
     MCPServerConfig,
@@ -334,8 +334,9 @@ class _OAuthGateClient:
     instructions = ""
     instances: list["_OAuthGateClient"] = []
 
-    def __init__(self, *args, interactive_oauth: bool = False, **kwargs) -> None:
-        self.interactive_oauth = interactive_oauth
+    def __init__(self, *args, oauth_login: MCPOAuthLoginFlow | None = None, **kwargs) -> None:
+        self.oauth_login = oauth_login
+        self.authorize = asyncio.Event()
         self.closed = False
         self._connected = False
         _OAuthGateClient.instances.append(self)
@@ -346,7 +347,7 @@ class _OAuthGateClient:
 
     @property
     def has_valid_token(self) -> bool:
-        return self.interactive_oauth and self._connected
+        return self.oauth_login is not None and self._connected
 
     @property
     def server_capabilities(self):
@@ -369,9 +370,12 @@ class _OAuthGateClient:
         }
 
     async def connect(self) -> None:
-        if not self.interactive_oauth:
+        if self.oauth_login is None:
             raise MCPAuthenticationRequired("https://auth.example/authorize")
+        self.oauth_login.authorization_url.set_result("https://auth.example/authorize")
+        await self.authorize.wait()
         self._connected = True
+        self.oauth_login.authenticated.set_result(None)
 
     async def list_tools(self) -> list[object]:
         return []
@@ -386,7 +390,7 @@ def test_mcp_oauth_is_noninteractive_at_startup_and_single_flight_on_login(monke
     _OAuthGateClient.instances = []
     monkeypatch.setattr("backend.mcp.manager.MCPClient", _OAuthGateClient)
 
-    async def scenario() -> MCPServerManager:
+    async def scenario() -> None:
         manager = MCPServerManager()
         config = MCPServerConfig(
             name="linear",
@@ -394,38 +398,54 @@ def test_mcp_oauth_is_noninteractive_at_startup_and_single_flight_on_login(monke
             url="https://mcp.linear.app/mcp",
         )
 
-        # Concurrent startup/config refresh attempts produce one silent auth
-        # probe and settle in auth_required without launching a browser.
-        await asyncio.gather(manager.start_server(config), manager.start_server(config))
-        state = manager._servers["linear"]
-        assert state.to_lifecycle_dict()["phase"] == "auth_required"
-        assert state.to_status_dict()["auth_status"] == "not_logged_in"
-        assert len(_OAuthGateClient.instances) == 1
-        assert _OAuthGateClient.instances[0].interactive_oauth is False
+        try:
+            # Concurrent startup/config refresh attempts produce one silent auth
+            # probe and settle in auth_required without launching a browser.
+            await asyncio.gather(manager.start_server(config), manager.start_server(config))
+            state = manager._servers["linear"]
+            assert state.to_lifecycle_dict()["phase"] == "auth_required"
+            assert state.to_status_dict()["auth_status"] == "not_logged_in"
+            assert len(_OAuthGateClient.instances) == 1
+            assert _OAuthGateClient.instances[0].oauth_login is None
 
-        # Concurrent explicit login commands also collapse to one SDK flow.
-        await asyncio.gather(manager.oauth_login("linear"), manager.oauth_login("linear"))
-        return manager
+            # Both windows receive the same URL and manager-owned completion.
+            first, second = await asyncio.wait_for(asyncio.gather(
+                manager.oauth_login("linear"), manager.oauth_login("linear")), 2)
+            assert first.authorization_url == second.authorization_url == "https://auth.example/authorize"
+            assert first.login_id == second.login_id and first.login_id
+            assert first._completion is second._completion and first._runtime is second._runtime
+            assert not first._completion.done() and not first._runtime.done()
+            assert len(_OAuthGateClient.instances) == 2
+            client = _OAuthGateClient.instances[-1]
+            assert not client.connected and not client.oauth_login.authenticated.done()
+            client.authorize.set()
+            completed = await asyncio.wait_for(asyncio.gather(first.wait(), second.wait()), 2)
+            assert completed == [{"name": "linear", "login_id": first.login_id, "success": True, "error": None}] * 2
+            await asyncio.wait_for(first._runtime, 2)
+            assert manager._servers["linear"].status == ServerStatus.CONNECTED
+            assert manager._servers["linear"].to_status_dict()["auth_status"] == "oauth"
+            assert [client.oauth_login is not None for client in _OAuthGateClient.instances] == [False, True]
+        finally:
+            await manager.stop_all()
+        assert all(client.closed for client in _OAuthGateClient.instances)
+        assert manager._oauth_login_attempts == {} and manager._oauth_completion_tasks == set()
 
-    manager = asyncio.run(scenario())
-
-    assert manager._servers["linear"].status == ServerStatus.CONNECTED
-    assert manager._servers["linear"].to_status_dict()["auth_status"] == "oauth"
-    assert [client.interactive_oauth for client in _OAuthGateClient.instances] == [False, True]
+    asyncio.run(scenario())
 
 
 def test_noninteractive_oauth_probe_never_opens_a_browser(monkeypatch) -> None:
     opened: list[str] = []
     monkeypatch.setattr(
-        "backend.mcp.oauth.webbrowser.open",
+        "webbrowser.open",
         lambda url, *args: opened.append(url) or True,
     )
 
     async def scenario() -> None:
-        callback = await create_loopback_callback(interactive=False)
+        callback = await create_loopback_callback(oauth_login=None)
         try:
-            with pytest.raises(MCPAuthenticationRequired):
+            with pytest.raises(MCPAuthenticationRequired) as denied:
                 await callback.redirect("https://auth.example/authorize")
+            assert denied.value.authorization_url == "https://auth.example/authorize"
         finally:
             await callback.close()
 

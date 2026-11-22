@@ -9,10 +9,11 @@ import shutil
 import sys
 import uuid
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
+from backend.hooks.models import unknown_context_metadata
 from backend.hooks.policy import event_policy
 from backend.hooks.task_output import (
     HookOutputCaptureError,
@@ -55,6 +56,7 @@ class HookExecutionResult:
     stderr: str
     exit_code: int
     semantic_stdout: str | None = None
+    context_metadata: dict[str, Any] = field(default_factory=unknown_context_metadata)
 
 
 async def execute_hook(
@@ -101,7 +103,10 @@ async def execute_hook(
             server=entry.server, tool=entry.tool, input=arguments,
             timeout=_entry_timeout_seconds(entry, event), tool_context=runtime.tool_context,
         )
-        return HookExecutionResult(output, "", 0)
+        provenance = {"type": "tool"}
+        if output.source_tool_namespace is not None:
+            provenance["namespace"] = output.source_tool_namespace
+        return HookExecutionResult(output.text, "", 0, context_metadata={"provenance": provenance})
     if entry.hook_type == "prompt":
         result = await _execute_prompt(
             entry,
@@ -205,6 +210,7 @@ async def _execute_command(
         stderr,
         int(proc.returncode if proc.returncode is not None else 0),
         semantic_stdout=semantic_stdout,
+        context_metadata={"provenance": {"type": "harness", "hook": True}},
     )
 
 

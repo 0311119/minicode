@@ -218,9 +218,9 @@ async def _read_git(workspace_root: str, *args: str, service=None, allowed_exit_
 async def _run_ui_git(service, args, *, env=None, output_limit=20 * 1024 * 1024, timeout=15):
     """Source UI Git uses the captured host's standalone process capability.
 
-    Desktop worker $ -> H1 -> main vL -> process/spawn does not inherit the
-    model's permission profile. This fixed UI path never retries under another
-    scope, host, or environment; model Git tools keep executor_git.py unchanged.
+    Desktop worker v8/v7 reads through its captured host. Full disk reads use
+    host metadata; actual filesystem read restrictions keep their enforcing
+    scope. This path never retries under another scope, host or environment.
     """
     from backend.sandbox.policy import PermissionProfile
     from backend.workspace.executor_git import executor_git_environment
@@ -229,7 +229,8 @@ async def _run_ui_git(service, args, *, env=None, output_limit=20 * 1024 * 1024,
     overrides.update({"LC_MESSAGES": "C", "LANGUAGE": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", **(env or {})})
     env_policy = {"inherit": policy.inherit, "ignoreDefaultExcludes": policy.ignore_default_excludes,
         "exclude": list(policy.exclude), "set": dict(policy.set_values), "includeOnly": list(policy.include_only)}
-    host_scope = replace(service.scope, permission_profile=PermissionProfile.disabled())
+    host_scope = (replace(service.scope, permission_profile=PermissionProfile.disabled())
+        if service.scope.has_full_disk_read_access() else service.scope)
     hooks = "NUL" if service.cwd.convention == "windows" else "/dev/null"
     return await service.run(["git", "--no-optional-locks", "-c", "safe.bareRepository=explicit",
         "-c", f"core.hooksPath={hooks}", "-c", "core.fsmonitor=false", "--literal-pathspecs", *args],

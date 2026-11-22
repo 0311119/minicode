@@ -27,9 +27,13 @@ def test_default_ca_bundle_reuses_verification_material_and_reloads_changed_bund
     shutil.copyfile(TLS_FIXTURE / "cert.pem", bundle)
     monkeypatch.setattr("certifi.where", lambda: str(bundle))
 
+    native_store_stats = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).cert_store_stats()
     original = application_http_ssl_context()
     assert original.verify_mode == ssl.CERT_REQUIRED and original.check_hostname
-    assert original.cert_store_stats()["x509"] == 1
+    assert original.cert_store_stats() == {
+        **native_store_stats,
+        "x509": native_store_stats["x509"] + 1,
+    }
     assert application_http_ssl_context() is original
 
     with bundle.open("a", encoding="utf-8") as handle:

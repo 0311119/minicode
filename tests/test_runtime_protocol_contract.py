@@ -86,7 +86,8 @@ def test_projectless_registry_exposes_mcp_resource_bridge_without_active_project
     assert {"list_mcp_resources", "read_mcp_resource", "read_terminal"} <= names
 
 
-def test_agent_message_uses_started_delta_completed_lifecycle() -> None:
+def test_agent_message_uses_started_delta_completed_lifecycle(monkeypatch) -> None:
+    monkeypatch.setattr("backend.agent.message.time.time", lambda: 1234.125)
     started = AgentEvent.agent_message_started()
     delta = AgentEvent.agent_message_delta("answer")
     completed = AgentEvent.agent_message_completed("answer")
@@ -98,6 +99,7 @@ def test_agent_message_uses_started_delta_completed_lifecycle() -> None:
             "type": "agent_message",
             "text": "",
             "status": "in_progress",
+            "started_at_ms": 1_234_125,
         },
     }
     assert delta.to_ws_message() == {

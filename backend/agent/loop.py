@@ -52,6 +52,7 @@ from backend.agent.turn_iteration_execution import (
 from backend.agent.stream_attempt import StreamTextState
 from backend.agent.terminal_projection import (
     TurnTerminalProjection,
+    close_terminal_boundary,
     terminal_boundary_events,
     terminal_failure_event,
     terminal_status_and_reason,
@@ -192,7 +193,6 @@ async def run_agent_loop(
         run_context.tool_execution_gate = ToolExecutionGate(limit=settings.max_tool_calls, initial_completed=len(state.tool_calls))
         run_context.code_execution = CodeExecutionRuntime(context=ctx, state=state,
             tool_context=tool_ctx, permission_checker=permission_checker, skill_manager=bootstrap.skill_manager, turn_kernel=turn_kernel)
-    stream_text = StreamTextState()
     initial_user_turn_pending = not bool(
         metadata.get("_query_engine_recovery_restored")
         or metadata.get("_turn_admission_restored")
@@ -208,7 +208,7 @@ async def run_agent_loop(
         turn_usage=turn_usage,
         tool_batch_count=0,
         degraded_reason="",
-        stream_text=stream_text,
+        stream_text=StreamTextState(),
     )
 
     try:
@@ -325,8 +325,7 @@ async def run_agent_loop(
                 # Admission awaits hooks, compaction, mailbox delivery and
                 # context construction. Cancelling there must not reuse the
                 # previous iteration's already-committed stream state.
-                stream_text = StreamTextState()
-                iteration_execution_state.stream_text = stream_text
+                iteration_execution_state.stream_text = StreamTextState()
                 iteration_admission_result = None
                 async with aclosing(iteration_admission.admit(
                     previous_tool_schema_state=turn_tool_schema_state,
@@ -403,7 +402,6 @@ async def run_agent_loop(
                         if goal["status"] == "budget_limited":
                             _set_terminal_reason(state, "goal_budget_exhausted", status="partial")
                             break
-                stream_text = iteration_execution_result.stream_text
                 if iteration_execution_result.action == "retry":
                     continue
                 break
@@ -457,35 +455,16 @@ async def run_agent_loop(
         if deferred_cancel is not None:
             raise deferred_cancel
     except GeneratorExit:
-        if not turn_kernel.completion_emitted and not turn_kernel.suspended:
-            from backend.async_cleanup import to_thread_cancel_safe
-
-            if is_turn_suspension_cancel(run_context):
-                await to_thread_cancel_safe(
-                    turn_kernel.suspend,
-                    session_id=session_id,
-                    user_message=user_message,
-                    context_builder=ctx,
-                    stream_text=iteration_execution_state.stream_text,
-                    reason=str(getattr(run_context, "cancel_reason", "") or "").strip() or "session_shutdown",
-                )
-            else:
-                # Closing a query iterator is also an interruption. Resource
-                # cleanup alone leaves unmatched tool calls in the next prompt.
-                turn_kernel.interrupt(
-                    context_builder=ctx,
-                    stream_text=iteration_execution_state.stream_text,
-                    scrub_text=_scrub_thinking_tags,
-                )
-
-                await to_thread_cancel_safe(turn_kernel.finalize_checkpoint,
-                    session_id=session_id,
-                    user_message=user_message,
-                    state=state,
-                    context_builder=ctx,
-                )
-        raise
-    except asyncio.CancelledError:
+        await close_terminal_boundary(
+            turn_kernel=turn_kernel,
+            run_context=run_context,
+            session_id=session_id,
+            user_message=user_message,
+            state=state,
+            context_builder=ctx,
+            stream_text=iteration_execution_state.stream_text,
+            scrub_text=_scrub_thinking_tags,
+        )
         raise
     except Exception as exc:
         # Every run crosses the durable ``running`` boundary in TurnKernel.create.

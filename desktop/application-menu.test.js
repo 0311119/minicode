@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function applicationMenuHarness(locale = "en-US") {
+function applicationMenuHarness(locale = "en-US", platform = "win32") {
   const source = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
   const start = source.indexOf("const applicationMenuStates = new WeakMap();");
   const end = source.indexOf("// Startup failure window", start);
@@ -15,29 +15,34 @@ function applicationMenuHarness(locale = "en-US") {
   const events = [];
   const links = [];
   const native = [];
+  const publishedWindows = [];
   let handleBrowser = false;
   let browserVisible = false;
-  let zoomLevel = 0;
+  let zoomFactor = 1;
   let about;
   let updateChecks = 0;
   let updateDownloads = 0;
   let updaterStatus = { status: "idle", codeSigned: true };
   const owner = {
     isDestroyed: () => false,
-    webContents: { getZoomLevel: () => zoomLevel, setZoomLevel: (value) => { zoomLevel = value; }, setIgnoreMenuShortcuts: value => { owner.ignoreMenuShortcuts = value; } },
+    webContents: {
+      getZoomFactor: () => zoomFactor, setZoomFactor: (value) => { zoomFactor = value; },
+      setIgnoreMenuShortcuts: value => { owner.ignoreMenuShortcuts = value; },
+      send: (channel, payload) => { events.push({ channel, window: owner, payload }); },
+    },
   };
   let focusedWindow = owner;
   const focusedContents = { id: 20 };
   const moduleValue = { exports: {} };
   vm.runInNewContext(source.slice(start, end) + "\nmodule.exports = { buildApplicationMenu, setApplicationMenuState, executeApplicationMenuAction };", {
-    module: moduleValue, process: { platform: "win32" },
+    module: moduleValue, process: { platform },
     dictationHotkeys: { async suspend() {} },
     app: {
       getLocale: () => locale, getName: () => "MiniCode", getVersion: () => "0.2.0",
       setAboutPanelOptions: (options) => { about = options; }, showAboutPanel: () => { about.shown = true; },
     },
     desktopPreferences: { getPreferences: () => ({ localeOverride: null }) },
-    windowManager: { getFocusedMainWindow: () => focusedWindow },
+    windowManager: { getFocusedMainWindow: () => focusedWindow, publishWindowState: window => publishedWindows.push(window) },
     webContents: { getFocusedWebContents: () => focusedContents },
     sendWorkbenchMenuEvent: (channel, window) => { events.push({ channel, window }); },
     embeddedBrowserManager: {
@@ -55,10 +60,10 @@ function applicationMenuHarness(locale = "en-US") {
   });
   moduleValue.exports.buildApplicationMenu(owner);
   return {
-    ...moduleValue.exports, owner, events, links, native, focusedContents,
+    ...moduleValue.exports, owner, events, links, native, focusedContents, publishedWindows,
     get menu() { return menu; },
     get about() { return about; },
-    get zoomLevel() { return zoomLevel; },
+    get zoomFactor() { return zoomFactor; },
     get updateChecks() { return updateChecks; },
     get updateDownloads() { return updateDownloads; },
     setBrowser: (value) => { handleBrowser = value; browserVisible = value; },
@@ -263,14 +268,228 @@ test("chat accelerators reach their owning renderer through the real hidden menu
   assert.equal(submenu(h, "file").find(item => item.id === "minicode-shortcut-renameThread").accelerator, undefined);
 });
 
+test("image previews receive all native zoom commands on their original menu owner", () => {
+  for (const platform of ["win32", "darwin"]) {
+    const h = applicationMenuHarness("en-US", platform);
+    h.owner.webContents.setZoomFactor(1.4);
+    h.setBrowser(true);
+    h.setApplicationMenuState(h.owner, { imagePreviewOpen: true });
+    const view = submenu(h, "view");
+    h.setFocusedWindow({ isDestroyed: () => false });
+    for (const [title, command] of [
+      ["Zoom In", { type: "step-zoom", delta: 1 }],
+      ["Zoom Out", { type: "step-zoom", delta: -1 }],
+      ["Actual Size", { type: "reset-zoom" }],
+    ]) {
+      view.find(item => item.label === title).click();
+      const delivery = h.events.at(-1);
+      assert.equal(delivery.window, h.owner);
+      assert.equal(delivery.channel, "minicode:menu:image-preview-zoom");
+      assert.deepEqual({ ...delivery.payload }, command);
+      assert.equal(h.zoomFactor, 1.4);
+      assert.equal(h.native.length, 0);
+      assert.equal(h.publishedWindows.length, 0);
+    }
+    assert.equal(h.events.length, 3);
+  }
+});
+
+test("closing an image preview restores the existing menu's owner window zoom path", () => {
+  const h = applicationMenuHarness();
+  h.owner.webContents.setZoomFactor(1.35);
+  h.setApplicationMenuState(h.owner, { imagePreviewOpen: true });
+  const view = submenu(h, "view");
+  view.find(item => item.label === "Zoom In").click();
+  assert.equal(h.zoomFactor, 1.35);
+  h.setApplicationMenuState(h.owner, { imagePreviewOpen: false });
+  for (const [title, factor] of [["Zoom In", 1.45], ["Zoom Out", 1.35], ["Actual Size", 1]]) {
+    view.find(item => item.label === title).click();
+    assert.equal(h.zoomFactor, factor);
+    assert.equal(h.publishedWindows.at(-1), h.owner);
+    assert.equal(h.events.length, 1);
+  }
+  assert.deepEqual(h.publishedWindows, [h.owner, h.owner, h.owner]);
+  assert.deepEqual(h.native, ["zoom-in", "zoom-out", "reset-zoom"].map(action => ({
+    action, window: h.owner, contents: h.focusedContents,
+  })));
+});
+
+test("closing an image preview restores native browser zoom without changing its owner window", () => {
+  const h = applicationMenuHarness();
+  h.owner.webContents.setZoomFactor(1.35);
+  h.setBrowser(true);
+  h.setApplicationMenuState(h.owner, { imagePreviewOpen: true });
+  const view = submenu(h, "view");
+  view.find(item => item.label === "Zoom In").click();
+  assert.equal(h.native.length, 0);
+  h.setApplicationMenuState(h.owner, { imagePreviewOpen: false });
+  for (const title of ["Zoom In", "Zoom Out", "Actual Size"]) {
+    view.find(item => item.label === title).click();
+    assert.equal(h.zoomFactor, 1.35);
+    assert.equal(h.publishedWindows.length, 0);
+    assert.equal(h.events.length, 1);
+  }
+  assert.deepEqual(h.native, ["zoom-in", "zoom-out", "reset-zoom"].map(action => ({
+    action, window: h.owner, contents: h.focusedContents,
+  })));
+});
+
+test("a background window's image preview state cannot take the active menu's zoom owner", () => {
+  const h = applicationMenuHarness();
+  const backgroundEvents = [];
+  let backgroundZoom = 1.7;
+  const background = {
+    isDestroyed: () => false,
+    webContents: {
+      setIgnoreMenuShortcuts() {}, getZoomFactor: () => backgroundZoom,
+      setZoomFactor: value => { backgroundZoom = value; },
+      send: (channel, payload) => { backgroundEvents.push({ channel, payload }); },
+    },
+  };
+  h.setApplicationMenuState(h.owner, { imagePreviewOpen: false });
+  const menu = h.menu, view = submenu(h, "view");
+  h.setApplicationMenuState(background, { imagePreviewOpen: true });
+  assert.equal(h.menu, menu);
+  h.setBrowser(true);
+  for (const title of ["Zoom In", "Zoom Out", "Actual Size"]) view.find(item => item.label === title).click();
+  assert.deepEqual(h.native, ["zoom-in", "zoom-out", "reset-zoom"].map(action => ({
+    action, window: h.owner, contents: h.focusedContents,
+  })));
+  assert.equal(h.events.length, 0);
+  h.setBrowser(false);
+  view.find(item => item.label === "Zoom In").click();
+  assert.equal(h.zoomFactor, 1.1);
+  assert.deepEqual(h.publishedWindows, [h.owner]);
+  h.setApplicationMenuState(background, { imagePreviewOpen: false });
+  assert.equal(h.menu, menu);
+  h.setApplicationMenuState(h.owner, { imagePreviewOpen: true });
+  for (const title of ["Zoom In", "Zoom Out", "Actual Size"]) view.find(item => item.label === title).click();
+  assert.deepEqual(h.events.map(({ window, channel }) => ({ window, channel })),
+    Array.from({ length: 3 }, () => ({ window: h.owner, channel: "minicode:menu:image-preview-zoom" })));
+  assert.equal(h.native.length, 4);
+  assert.equal(h.zoomFactor, 1.1);
+  assert.deepEqual(h.publishedWindows, [h.owner]);
+  assert.deepEqual(backgroundEvents, []);
+  assert.equal(backgroundZoom, 1.7);
+});
+
+test("close shortcut propagates keyboard source across main, preload close-tab, windowControls.close, and fallback requestCloseWindow", async () => {
+  const h = applicationMenuHarness("en-US", "darwin");
+  const closeItem = submenu(h, "file").find(item => item.id === "minicode-shortcut-closeTab");
+  assert.equal(closeItem.accelerator, "CommandOrControl+W");
+
+  const invoked = [];
+  const listeners = new Map();
+  const dispatched = [];
+  let exposedRuntime;
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "preload.js"), "utf8"), {
+    require: () => ({
+      ipcRenderer: {
+        on: (channel, callback) => listeners.set(channel, callback),
+        sendSync: () => ({}),
+        invoke: (channel, ...args) => { invoked.push([channel, ...args]); return Promise.resolve(true); },
+      },
+      contextBridge: { exposeInMainWorld: (_name, value) => { exposedRuntime = value; } },
+    }),
+    process: { env: {}, argv: [], contextIsolated: true, platform: "darwin", arch: "arm64" },
+    window: { dispatchEvent: event => dispatched.push(event) },
+    Event: class { constructor(type) { this.type = type; } },
+    CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
+    console,
+  });
+
+  await exposedRuntime.desktop.windowControls.close();
+  await exposedRuntime.desktop.windowControls.close("button");
+  await exposedRuntime.desktop.windowControls.close("keyboard");
+  assert.deepEqual(invoked, [
+    ["minicode:window:close"],
+    ["minicode:window:close", "button"],
+    ["minicode:window:close", "keyboard"],
+  ]);
+
+  const sendCalls = [];
+  const closeRequests = [];
+  const source = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
+  const start = source.indexOf("const applicationMenuStates = new WeakMap();");
+  const end = source.indexOf("// Startup failure window", start);
+  let menu;
+  const win = { isDestroyed: () => false, webContents: { getZoomFactor: () => 1, setIgnoreMenuShortcuts() {} } };
+  let sendResult = true;
+  const moduleValue = { exports: {} };
+  vm.runInNewContext(source.slice(start, end) + "\nmodule.exports = { buildApplicationMenu, executeApplicationMenuAction };", {
+    module: moduleValue,
+    process: { platform: "darwin" },
+    dictationHotkeys: { async suspend() {} },
+    app: { getLocale: () => "en-US", getName: () => "MiniCode", getVersion: () => "0.2.0" },
+    desktopPreferences: { getPreferences: () => ({ localeOverride: null }) },
+    windowManager: {
+      getFocusedMainWindow: () => win,
+      publishWindowState() {},
+      requestCloseWindow: (target, closeSource) => { closeRequests.push([target, closeSource]); return true; },
+    },
+    webContents: { getFocusedWebContents: () => ({ id: 1 }) },
+    sendWorkbenchMenuEvent: (channel, target, payload) => {
+      sendCalls.push({ channel, target, payload });
+      return sendResult;
+    },
+    embeddedBrowserManager: { canReloadVisiblePage: () => false, runMenuCommand: () => false },
+    Menu: {
+      buildFromTemplate: template => {
+        const defaults = items => { for (const item of items) { item.enabled ??= true; if (item.submenu) defaults(item.submenu); } };
+        defaults(template);
+        return template;
+      },
+      setApplicationMenu: value => { menu = value; },
+      getApplicationMenu: () => ({
+        getMenuItemById(id) {
+          const find = items => { for (const item of items) { if (item.id === id) return item; const nested = item.submenu && find(item.submenu); if (nested) return nested; } };
+          return find(menu);
+        },
+      }),
+    },
+    shell: { openExternal() {} },
+    updater: { isAvailable: () => false, getStatus: () => ({ status: "idle", codeSigned: true }) },
+  });
+  moduleValue.exports.buildApplicationMenu(win);
+  const fileMenu = menu.find(item => item.id === "minicode-menu-file").submenu;
+  const nativeCloseItem = fileMenu.find(item => item.id === "minicode-shortcut-closeTab");
+  nativeCloseItem.click(nativeCloseItem, win, { triggeredByAccelerator: true });
+  assert.equal(sendCalls.at(-1).channel, "minicode:menu:close-tab");
+  assert.equal(sendCalls.at(-1).target, win);
+  assert.deepEqual(structuredClone(sendCalls.at(-1).payload), { source: "keyboard" });
+  listeners.get("minicode:menu:close-tab")({}, sendCalls.at(-1).payload);
+  assert.equal(dispatched.at(-1).type, "close-tab");
+  assert.deepEqual(structuredClone(dispatched.at(-1).detail), { source: "keyboard" });
+
+  moduleValue.exports.executeApplicationMenuAction(win, "closeTab");
+  assert.deepEqual(structuredClone(sendCalls.at(-1).payload), { source: "keyboard" });
+
+  nativeCloseItem.click(nativeCloseItem, win, {});
+  assert.deepEqual(structuredClone(sendCalls.at(-1).payload), { source: "button" });
+
+  sendResult = false;
+  nativeCloseItem.click(nativeCloseItem, win, { triggeredByAccelerator: true });
+  nativeCloseItem.click(nativeCloseItem, win, {});
+  assert.deepEqual(closeRequests, [[win, "keyboard"], [win, "button"]]);
+});
+
 test("zoom targets the native page or the owner window, and help opens the actual Source destinations", () => {
   const h = applicationMenuHarness();
-  const zoom = submenu(h, "view").find(item => item.label === "Zoom In");
+  const view = submenu(h, "view");
+  const zoom = view.find(item => item.label === "Zoom In");
+  assert.equal(zoom.accelerator, "CmdOrCtrl+Plus");
   zoom.click();
-  assert.equal(h.zoomLevel, .5);
+  assert.equal(h.zoomFactor, 1.1);
+  assert.deepEqual(h.publishedWindows, [h.owner]);
+  for (let step = 0; step < 30; step++) zoom.click();
+  assert.equal(h.zoomFactor, 3);
+  view.find(item => item.label === "Actual Size").click();
+  assert.equal(h.zoomFactor, 1);
+  const publicationsBeforeBrowser = h.publishedWindows.length;
   h.setBrowser(true);
   zoom.click();
-  assert.equal(h.zoomLevel, .5);
+  assert.equal(h.zoomFactor, 1);
+  assert.equal(h.publishedWindows.length, publicationsBeforeBrowser);
   assert.equal(h.native.at(-1).action, "zoom-in");
   for (const item of submenu(h, "help")) if (["Documentation", "What's New", "Troubleshooting", "System Status"].includes(item.label)) item.click();
   assert.deepEqual(h.links, ["https://developers.openai.com/codex/app", "https://developers.openai.com/codex/changelog", "https://developers.openai.com/codex/app/troubleshooting", "https://status.openai.com"]);

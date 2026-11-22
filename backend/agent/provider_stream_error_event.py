@@ -512,7 +512,6 @@ async def run_provider_error_branch(
     error_controller: Any,
     iteration_id_value: str,
     max_retries: int,
-    cancel_event: Any,
     degrade_and_finish: Any,
     recover_withheld_error: Any,
     query_source: str,
@@ -520,7 +519,6 @@ async def run_provider_error_branch(
     progress_id: str,
     close_stream: Any,
     tool_tracker: Any,
-    switch_transport: Any,
     refresh_auth: Any,
     connection_retries_enabled: bool,
 ) -> AsyncIterator[Any]:
@@ -564,12 +562,6 @@ async def run_provider_error_branch(
         if retry_reset is None:
             raise RuntimeError("provider retry reset returned without a result")
         usage = retry_reset.usage
-        finish_reason = ""
-        provider_response_phase = ""
-        awaiting_trailing_tool_done = False
-        should_retry = True
-    elif error_result.action == "rebuild_context":
-        rebuild_context_and_retry = True
     yield ProviderErrorBranchResult(action=error_result.action, stream_attempt=stream_attempt,
         retry_budget_boundary=retry_budget_boundary,
         stream_recovery_attempted=stream_recovery_attempted, usage=usage, llm=llm)

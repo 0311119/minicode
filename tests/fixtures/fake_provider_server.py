@@ -69,6 +69,12 @@ class ProviderState:
 STATE = ProviderState()
 
 
+class FakeProviderServer(ThreadingHTTPServer):
+    """Admit the fixture's concurrent provider burst before handler dispatch."""
+
+    request_queue_size = 64
+
+
 def _contains_marker(value: Any) -> bool:
     if isinstance(value, str):
         return AUDIT_MARKER in value
@@ -707,7 +713,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18080)
     args = parser.parse_args()
-    server = ThreadingHTTPServer((args.host, args.port), FakeProviderHandler)
+    server = FakeProviderServer((args.host, args.port), FakeProviderHandler)
     try:
         server.serve_forever(poll_interval=0.1)
     except KeyboardInterrupt:

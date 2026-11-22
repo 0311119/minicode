@@ -203,16 +203,19 @@ async def test_legacy_projectless_attachment_preview_does_not_publish_or_cross_o
 
 def test_model_context_delta_preserves_owner_metadata_and_removes_cleared_model_state():
     builder = ContextBuilder()
+    current_snapshot = builder.export_snapshot()
     ownership = {"plan_slug": "bright-planning-owner", "plan_file_reference": {"path": "owned-plan.md"},
         "plan_recovery_status": "available", "ui_agent_state": {"running": False},
         "ui_agent_state_revision": 7, "scheduled_task_owner": {"id": "persisted-owner"}}
-    previous = {**builder.export_snapshot(), **ownership, "context_window_state": {"old": True},
+    previous = {**current_snapshot, **ownership, "context_window_state": {"old": True},
         "inactive_context_windows": [{"old": True}], "history_notes_hint": {"old": True}}
     for revision in (None, 0):
         delta, _ = builder.export_snapshot_delta(previous, since_revision=revision)
         after = apply_context_snapshot_delta(previous, delta)
         assert {key: after.get(key) for key in ownership} == ownership
-        assert not {"context_window_state", "inactive_context_windows", "history_notes_hint"}.intersection(after)
+        assert delta["set"]["context_window_state"] == current_snapshot["context_window_state"]
+        assert after["context_window_state"] == current_snapshot["context_window_state"]
+        assert not {"inactive_context_windows", "history_notes_hint"}.intersection(after)
 
 
 @pytest.mark.asyncio

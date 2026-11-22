@@ -31,11 +31,12 @@ import json
 import logging
 import re
 import shlex
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from backend.hooks.models import CODEX_HOOK_EVENTS, HookEvent
+from backend.hooks.models import CODEX_HOOK_EVENTS, HookContext, HookEvent
 from backend.hooks.value_utils import coerce_bool as _coerce_hook_bool
 from backend.hooks.value_utils import parse_json_object
 
@@ -76,8 +77,9 @@ def _async_hook_stdout(
 
 
 def _async_hook_context_messages(
-    stdout: str, entry: Any, *, response: dict[str, Any] | None = None
-) -> tuple[str, ...]:
+    stdout: str, entry: Any, *, context_metadata: dict[str, Any],
+    response: dict[str, Any] | None = None,
+) -> tuple[HookContext, ...]:
     """Extract model context from one completed async hook response.
 
     Structured hook context is delivered separately from diagnostic stdout.
@@ -88,16 +90,10 @@ def _async_hook_context_messages(
     if response is None:
         return ()
 
-    from backend.hooks.reducer import limit_additional_context
-
-    messages: list[str] = []
-    system_message = response.get("system_message")
-    if isinstance(system_message, str) and system_message.strip():
-        messages.append(limit_additional_context(system_message.strip(), entry))
     additional = response.get("additional_context")
     if isinstance(additional, str) and additional.strip():
-        messages.append(limit_additional_context(additional.strip(), entry))
-    return tuple(messages)
+        return (HookContext(additional, deepcopy(context_metadata)),)
+    return ()
 
 
 async def _emit_async_hook_response(
@@ -506,14 +502,14 @@ class HookResult:
     blocked: bool = False
     failed: bool = False
     message: str = ""
-    feedback: str = ""
+    feedback: str | None = None
     stdout: str = ""
     errors: tuple[str, ...] = ()
     # Hook-provided permission decision: allow, deny, or ask.
     permission_decision: str = ""
     permission_decision_reason: str = ""
     # Extra context injected into the conversation.
-    additional_context: str = ""
+    additional_contexts: tuple[HookContext, ...] = ()
     custom_instructions: str = ""
     # Replacement tool input from a PreToolUse hook.
     updated_input: Any = None
@@ -531,11 +527,15 @@ class HookResult:
 
     @property
     def has_feedback(self) -> bool:
-        return bool(self.feedback.strip())
+        return self.feedback is not None
 
     @property
     def has_additional_context(self) -> bool:
-        return bool(self.additional_context.strip())
+        return any(context.text.strip() for context in self.additional_contexts)
+
+    @property
+    def additional_context(self) -> str:
+        return "\n\n".join(context.text for context in self.additional_contexts)
 
     @property
     def has_updated_input(self) -> bool:
@@ -594,7 +594,7 @@ class _HookSessionRuntime:
     async_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     consumed_once_hooks: set[str] = field(default_factory=set)
     inflight_once_hooks: set[str] = field(default_factory=set)
-    async_context: list[str] = field(default_factory=list)
+    async_context: list[HookContext] = field(default_factory=list)
     session_started: bool = False
 
 
@@ -640,7 +640,7 @@ class HookManager:
         return self._session_runtime.inflight_once_hooks
 
     @property
-    def _async_context(self) -> list[str]:
+    def _async_context(self) -> list[HookContext]:
         return self._session_runtime.async_context
 
     @property
@@ -807,7 +807,7 @@ class HookManager:
         self._async_tasks.clear()
         self._inflight_once_hooks.clear()
 
-    def take_async_context(self) -> tuple[str, ...]:
+    def take_async_context(self) -> tuple[HookContext, ...]:
         values = tuple(self._async_context)
         self._async_context.clear()
         return values
@@ -1474,7 +1474,7 @@ class HookManager:
                 self._consumed_once_hooks.add(entry.entry_id)
         self._last_run_summaries = reduction.run_summaries
         tool_context = runtime.tool_context if runtime is not None else self._tool_context
-        additional_context = await self._materialize_context(reduction, tool_context)
+        additional_contexts = await self._materialize_context(reduction, tool_context)
         return HookResult(
             blocked=reduction.blocked,
             failed=reduction.failed,
@@ -1484,7 +1484,7 @@ class HookManager:
             errors=reduction.errors,
             permission_decision=reduction.permission_decision,
             permission_decision_reason=reduction.permission_decision_reason,
-            additional_context=additional_context,
+            additional_contexts=additional_contexts,
             custom_instructions=reduction.custom_instructions,
             updated_input=reduction.updated_input,
             updated_mcp_tool_output=reduction.updated_mcp_tool_output,
@@ -1500,17 +1500,17 @@ class HookManager:
             run_summaries=reduction.run_summaries,
         )
 
-    async def _materialize_context(self, reduction: Any, tool_context: Any | None) -> str:
-        if not reduction.additional_context_items:
-            return reduction.additional_context
+    async def _materialize_context(self, reduction: Any, tool_context: Any | None) -> tuple[HookContext, ...]:
         from backend.hooks.task_output import spill_hook_context
 
         conversation_id = str(getattr(tool_context, "conversation_id", "") or self.scope_id)
         workspace_root = getattr(tool_context, "workspace_root", None) or self.workspace_root
-        parts = []
-        for value, entry in reduction.additional_context_items:
-            parts.append(await spill_hook_context(value, entry, conversation_id=conversation_id, workspace_root=workspace_root))
-        return "\n\n".join(parts)
+        contexts = []
+        for context, entry in reduction.additional_context_items:
+            text = await spill_hook_context(context.text, entry,
+                conversation_id=conversation_id, workspace_root=workspace_root)
+            contexts.append(replace(context, text=text))
+        return tuple(contexts)
 
     async def _execute_entry(
         self,
@@ -1680,6 +1680,7 @@ class HookManager:
             result.exit_code,
             runtime=runtime,
             semantic_stdout=result.semantic_stdout,
+            context_metadata=result.context_metadata,
         )
 
     async def _complete_async_entry(
@@ -1692,6 +1693,7 @@ class HookManager:
         exit_code: int,
         *,
         runtime: Any,
+        context_metadata: dict[str, Any],
         semantic_stdout: str | None = None,
     ) -> None:
         from backend.hooks.reducer import _CODEX_EVENTS
@@ -1704,6 +1706,7 @@ class HookManager:
                 entry=entry, stdout=stdout, stderr=stderr, exit_code=exit_code,
                 configured_order=0, completion_order=0, duration_ms=0,
                 semantic_stdout=semantic_stdout,
+                context_metadata=context_metadata,
             )
             reduction = reduce_hook_executions(
                 event, [execution], expected_event_name=hook_event_name(event),
@@ -1712,8 +1715,8 @@ class HookManager:
                 self._inflight_once_hooks.discard(entry.entry_id)
                 if not reduction.failed:
                     self._consumed_once_hooks.add(entry.entry_id)
-            if reduction.additional_context and not entry.async_rewake:
-                self._async_context.append(await self._materialize_context(reduction, runtime.tool_context))
+            if reduction.additional_context_items and not entry.async_rewake:
+                self._async_context.extend(await self._materialize_context(reduction, runtime.tool_context))
             await _emit_async_hook_response(
                 process_id=process_id, entry=entry, event=event,
                 stdout=reduction.stdout or reduction.system_message,
@@ -1749,6 +1752,7 @@ class HookManager:
                 configured_order=0,
                 completion_order=0,
                 duration_ms=0,
+                context_metadata=context_metadata,
             )
             if execution_succeeded_for_once(
                 event,
@@ -1761,7 +1765,12 @@ class HookManager:
         # asyncRewake hook deliberately bypasses that registry and only wakes
         # the model for exit code 2.
         if not entry.async_rewake and stdout:
-            self._async_context.extend(_async_hook_context_messages(stdout, entry, response=response))
+            from backend.hooks.reducer import HookReduction
+
+            contexts = _async_hook_context_messages(stdout, entry,
+                context_metadata=context_metadata, response=response)
+            reduction = HookReduction(additional_context_items=tuple((context, entry) for context in contexts))
+            self._async_context.extend(await self._materialize_context(reduction, runtime.tool_context))
         await _emit_async_hook_response(
             process_id=process_id,
             entry=entry,

@@ -40,7 +40,7 @@ from backend.agent.tool_execution import (
     _final_tool_request_digest,
     _invalidate_workspace_views_after_mutation,
     _permission_decision_denial,
-    _remember_hook_model_context,
+    _record_hook_additional_contexts,
     _tool_for_call,
     _tool_hook_manager,
     _tool_output_was_streamed,
@@ -1619,7 +1619,7 @@ async def execute_serial(
                     permission_mode=tool_ctx.permission.mode,
                 ), deadline=tool_ctx.deadline_monotonic, cancel_event=tool_ctx.cancel_event,
                     run_context=tool_ctx.run_context, llm=tool_ctx.llm)
-                _remember_hook_model_context(tc, permission_hook)
+                _record_hook_additional_contexts(permission_hook, tool_ctx)
                 if (
                     permission_hook.blocked
                     or permission_hook.permission_decision == "deny"

@@ -1048,7 +1048,10 @@ def resolve_permission_profile(
         )
         if protected_names:
             read_only.extend(root / name for name in protected_names if (root / name).exists())
-            read_only.extend(_resolved_gitdir_paths(root))
+            read_only.extend(
+                path for path in _resolved_gitdir_paths(root)
+                if all(path != explicit_path for explicit_path, _ in concrete)
+            )
         writable.append(
             WritableRoot(
                 root=root,

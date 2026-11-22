@@ -582,8 +582,7 @@ class TurnIterationRuntime:
         hook_manager = self.context.hook_manager
         take_async_context = getattr(hook_manager, "take_async_context", None)
         if callable(take_async_context):
-            for content in take_async_context():
-                self.context.append_user_context(content)
+            self.context.append_hook_contexts(take_async_context())
 
         capability = require_tool_calling(self.llm, tool_count=len(tool_schemas))
         if capability.ok:

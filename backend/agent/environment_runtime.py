@@ -26,7 +26,9 @@ def thread_environment_defaults(permission, config_stack) -> ThreadEnvironmentDe
     }[windows_mode]
     permission_facts = replace(permission, captured_mcp_permission_profile=None,
         captured_mcp_approval_store=None, captured_exec_policy=None, environment_scope=None)
-    draft = ThreadEnvironmentConfigDraft(permission_facts, config_stack,
+    sandbox_mode = config_stack.requirements.sandbox_mode_for_permission_mode(
+        permission.mode, sandbox_mode=permission.sandbox_mode)
+    draft = ThreadEnvironmentConfigDraft(permission_facts, config_stack, sandbox_mode=sandbox_mode,
         allow_login_shell=config_stack.requirements.value_for("allow_login_shell", config.get("allow_login_shell", True)),
         shell_environment_policy=ShellEnvironmentPolicy.from_mapping(config.get("shell_environment_policy")),
         windows_sandbox_type=windows_type, windows_sandbox_level=windows_level,
@@ -52,7 +54,7 @@ async def resolve_environment_config(selection, config, environment, info) -> En
         from backend.workspace.executor_paths import ExecutorPath
 
         shell_policy = worktree_shell_policy(shell_policy, Path(ExecutorPath.parse(selection.cwd, platform_os=info.get("platformOs")).native))
-    return EnvironmentConfig(profile, config.workspace_roots,
+    return EnvironmentConfig(profile, config.workspace_roots, sandbox_mode=config.sandbox_mode,
         allow_login_shell=config.allow_login_shell, shell_environment_policy=shell_policy,
         windows_sandbox_type=config.windows_sandbox_type, windows_sandbox_level=config.windows_sandbox_level,
         use_legacy_landlock=config.use_legacy_landlock, exec_policy=config.exec_policy,

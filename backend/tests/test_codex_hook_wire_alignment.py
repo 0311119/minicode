@@ -230,9 +230,12 @@ async def test_long_hook_context_is_preserved_and_readable_by_its_owner(tmp_path
     result = await manager.run_user_prompt_submit("hello")
     if asynchronous:
         await manager.drain_async_hooks()
-        preview, = manager.take_async_context()
+        hook_context, = manager.take_async_context()
+        preview = hook_context.text
     else:
-        preview = result.additional_context
+        hook_context, = result.additional_contexts
+        preview = hook_context.text
+    assert hook_context.metadata == {"provenance": {"type": "harness", "hook": True}}
     assert "tokens truncated" in preview and "开头" in preview and "结尾" in preview
     saved_path = Path(preview.split("Full hook output saved to: ", 1)[1])
     assert saved_path.read_text(encoding="utf-8") == original

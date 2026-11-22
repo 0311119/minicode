@@ -681,6 +681,8 @@ class CommandOutputChunkData(TypedDict):
 
 
 class ToolResultData(TypedDict, total=False):
+    mcp_source: dict[str, Any]
+    mcp_result: dict[str, Any]
     mcp_app_resource_uri: str
     mcp_app_ui: dict[str, Any]
     mcp_app: dict[str, Any]

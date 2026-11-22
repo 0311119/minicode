@@ -9,7 +9,7 @@ import sys
 import tomllib
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -70,26 +70,28 @@ def environment_directory(root: Path) -> Path:
     return root / MINICODE_ENV_REL
 
 
-def source_checkout_root(root: Path) -> Path:
-    return next((path for path in (root, *root.parents) if (path / ".git").exists()), root)
+def source_checkout_root(root: Path, *, git_metadata: Callable[..., Any] | None = None) -> Path:
+    for path in (root, *root.parents):
+        if (path / ".git").exists():
+            return path if _is_valid_git_root(path, git_metadata=git_metadata) else root
+    return root
 
 
-def _is_valid_git_root(cursor: Path) -> bool:
+def _is_valid_git_root(cursor: Path, *, git_metadata: Callable[..., Any] | None = None) -> bool:
     if not (cursor / ".git").exists():
         return False
-    try:
-        proc = run_ui_git_metadata(cursor, "rev-parse", "--resolve-git-dir", ".git", timeout=1.5)
-    except (OSError, subprocess.SubprocessError):
-        return False
+    reader = run_ui_git_metadata if git_metadata is None else git_metadata
+    proc = reader(cursor, "rev-parse", "--resolve-git-dir", ".git", timeout=1.5)
     return proc.returncode == 0
 
 
-def ancestor_search_chain(root: Path, *, max_depth: int = MAX_ENV_DISCOVERY_DEPTH) -> list[Path]:
+def ancestor_search_chain(root: Path, *, max_depth: int = MAX_ENV_DISCOVERY_DEPTH,
+                          git_metadata: Callable[..., Any] | None = None) -> list[Path]:
     chain: list[Path] = []
     cursor = root.expanduser().resolve()
     for _ in range(max_depth):
         chain.append(cursor)
-        if _is_valid_git_root(cursor):
+        if _is_valid_git_root(cursor, git_metadata=git_metadata):
             break
         parent = cursor.parent
         if parent == cursor:
@@ -119,7 +121,8 @@ def _selections() -> dict:
     return json.loads(SELECTIONS_FILE.read_text(encoding="utf-8"))
 
 
-def selected_config(root: Path, worktree: Path | None = None) -> Path | None:
+def selected_config(root: Path, worktree: Path | None = None, *,
+                    git_metadata: Callable[..., Any] | None = None) -> Path | None:
     with file_mutation_locks([SELECTIONS_FILE]):
         selections = _selections()
     if worktree is not None:
@@ -132,7 +135,7 @@ def selected_config(root: Path, worktree: Path | None = None) -> Path | None:
     selected = selections["workspaces"].get(canonical_file_path_key(root))
     if selected is not None:
         return config_path_for(root, selected) if selected else None
-    for entry in discover_environments(root):
+    for entry in discover_environments(root, git_metadata=git_metadata):
         if entry["type"] == "success" and entry["file_name"] == "environment.toml":
             return Path(entry["config_path"])
     return None
@@ -153,12 +156,13 @@ def select_environment(root: Path, config_path: str, worktree: Path | None = Non
         atomic_write_text(SELECTIONS_FILE, json.dumps(selections, ensure_ascii=False, indent=2))
 
 
-def bind_worktree_environment(root: Path, worktree: Path) -> None:
-    selected = selected_config(root)
+def bind_worktree_environment(root: Path, worktree: Path, *,
+                             git_metadata: Callable[..., Any] | None = None) -> None:
+    selected = selected_config(root, git_metadata=git_metadata)
     if selected is None:
         select_environment(root, "", worktree)
         return
-    checkout = source_checkout_root(root)
+    checkout = source_checkout_root(root, git_metadata=git_metadata)
     if selected.is_relative_to(checkout):
         target = worktree / selected.relative_to(checkout)
     else:
@@ -244,10 +248,11 @@ def save_environment(root: Path, config_path: str, revision: str, environment: L
         return read_environment(root, str(path))
 
 
-def discover_environments(root: Path, *, max_depth: int = MAX_ENV_DISCOVERY_DEPTH) -> list[dict[str, Any]]:
+def discover_environments(root: Path, *, max_depth: int = MAX_ENV_DISCOVERY_DEPTH,
+                          git_metadata: Callable[..., Any] | None = None) -> list[dict[str, Any]]:
     resolved_root = root.expanduser().resolve()
-    chain = ancestor_search_chain(resolved_root, max_depth=max_depth)
-    git_root = chain[-1] if chain and _is_valid_git_root(chain[-1]) else resolved_root
+    chain = ancestor_search_chain(resolved_root, max_depth=max_depth, git_metadata=git_metadata)
+    git_root = chain[-1] if chain and _is_valid_git_root(chain[-1], git_metadata=git_metadata) else resolved_root
     if resolved_root.is_relative_to(git_root):
         rel = resolved_root.relative_to(git_root).as_posix()
         cwd_rel = "" if rel == "." else rel
@@ -401,8 +406,9 @@ def project_git_repositories(root: Path) -> list[dict[str, Any]]:
     ]
 
 
-def effective_environment(root: Path, worktree: Path | None = None, *, platform: str | None = None) -> dict:
-    selected = selected_config(root, worktree)
+def effective_environment(root: Path, worktree: Path | None = None, *, platform: str | None = None,
+                          git_metadata: Callable[..., Any] | None = None) -> dict:
+    selected = selected_config(root, worktree, git_metadata=git_metadata)
     if selected is None:
         return {"config_path": "", "environment": None, "actions": []}
     document = read_environment(selected.parents[2], str(selected))

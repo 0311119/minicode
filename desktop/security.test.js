@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 const test = require("node:test");
 const vm = require("node:vm");
 
@@ -81,6 +82,10 @@ test("manual browser authority is supplied by the authenticated main IPC rather 
     getWindowRecord: () => ({ windowInstanceId: "actual-window" }), embeddedBrowserManager });
   moduleBox.exports.registerIpcHandlers();
   const event = { sender: webContents, senderFrame: mainFrame };
+  const fileUrl = handlers.get("minicode:embeddedBrowser:fileUrl");
+  const filePath = "/Volumes/D/AI测试/战场#附录%20.html";
+  assert.throws(() => fileUrl({ ...event, senderFrame: {} }, filePath), { code: "ERR_UNTRUSTED_IPC_SENDER" });
+  assert.equal(await fileUrl(event, filePath), pathToFileURL(filePath).href);
   for (const channel of ["create", "navigate", "runAction"]) {
     const invoke = handlers.get(`minicode:embeddedBrowser:${channel}`);
     assert.throws(() => invoke({ ...event, senderFrame: {} }, {}), { code: "ERR_UNTRUSTED_IPC_SENDER" });

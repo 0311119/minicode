@@ -20,6 +20,7 @@ from backend.hooks.manager import (
     _parse_json_stdout,
 )
 from backend.hooks.reducer import reduce_hook_executions
+from backend.hooks.models import HookContext
 from backend.hooks.runners import (
     HookExecutionResult,
     _entry_timeout_seconds,
@@ -56,9 +57,9 @@ def test_hook_manager_has_one_dispatch_and_execution_pipeline():
 
 
 def test_hook_result_additional_context_property():
-    assert HookResult(additional_context="ctx").has_additional_context is True
+    assert HookResult(additional_contexts=(HookContext("ctx"),)).has_additional_context is True
     assert HookResult().has_additional_context is False
-    assert HookResult(additional_context="   ").has_additional_context is False
+    assert HookResult(additional_contexts=(HookContext("   "),)).has_additional_context is False
 
 
 def test_hook_result_updated_input_property():
@@ -141,7 +142,7 @@ def test_event_mismatch_cannot_apply_hook_decisions():
     assert reduction.permission_decision == ""
     assert reduction.updated_input is None
     assert reduction.additional_context == ""
-    assert reduction.feedback == ""
+    assert reduction.feedback is None
 
 
 def _runtime_entry(**overrides: object) -> _HookEntry:
@@ -323,7 +324,8 @@ def test_config_async_hook_is_session_owned_and_drained(tmp_path) -> None:
     asyncio.run(scenario())
 
     assert manager.pending_async_hooks == 0
-    assert manager.take_async_context() == ("configured context",)
+    assert manager.take_async_context() == (HookContext("configured context",
+        {"provenance": {"type": "harness", "hook": True}}),)
 
 
 def test_config_async_hook_parses_all_stdout_as_one_response(tmp_path) -> None:

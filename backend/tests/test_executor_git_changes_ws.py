@@ -66,6 +66,21 @@ def assert_owner(server, item):
     assert details["workspace_root"] in (str(server.view), server.host.workspace.as_uri())
 
 
+def _isolate_plain_folder_git_discovery(server, monkeypatch):
+    """Keep local fixture discovery below its enclosing checkout."""
+    if server.host.kind != "local":
+        return
+    from backend.workspace import executor_git
+
+    original = executor_git.executor_git_environment
+
+    def isolated(service, *, index_file=None):
+        policy, overrides = original(service, index_file=index_file)
+        return policy, {**overrides, "GIT_CEILING_DIRECTORIES": str(server.host.workspace.parent)}
+
+    monkeypatch.setattr(executor_git, "executor_git_environment", isolated)
+
+
 @pytest.mark.asyncio
 async def test_ws_changes_working_staged_untracked_and_all_actions_keep_original_executor(editor_server):
     server = editor_server
@@ -142,6 +157,7 @@ async def test_ws_patch_undo_is_confirmed_path_scoped_and_cleans_original_execut
 @pytest.mark.asyncio
 async def test_ws_changes_uri_owner_non_git_and_real_errors_never_read_controller(editor_server, monkeypatch):
     server = editor_server
+    _isolate_plain_folder_git_discovery(server, monkeypatch)
     empty = await request(server, "diff.git_working_tree", workspace_root=server.host.workspace.as_uri())
     assert empty["is_git_repo"] is False and empty["files"] == empty["untracked"] == [], empty
     assert_owner(server, empty)
@@ -251,7 +267,6 @@ async def test_ws_user_git_uses_standalone_host_and_does_not_change_model_permis
         async with capture_workspace_execution(*args, **kwargs) as original:
             policy = PermissionProfile.managed(FileSystemSandboxPolicy.restricted([
                 FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.ROOT), FileSystemAccessMode.READ),
-                FileSystemSandboxEntry(FileSystemPath("path", (root / "wild1.txt").as_uri()), FileSystemAccessMode.DENY),
             ]))
             scope = replace(original.permission.environment_scope, permission_profile=policy)
             scopes.append(scope)
@@ -287,15 +302,96 @@ async def test_ws_user_git_uses_standalone_host_and_does_not_change_model_permis
     assert len(starts) == before_model
     assert starts and all(cwd == root.as_uri() for _, cwd in starts)
     assert scopes and all(not scope.resolve_access(root.as_uri()).can_write for scope in scopes)
-    assert all(scope.resolve_access((root / "wild1.txt").as_uri()) is FileSystemAccessMode.DENY for scope in scopes)
+    assert all(scope.has_full_disk_read_access() for scope in scopes)
+    assert all(scope.resolve_access((root / "wild1.txt").as_uri()) is FileSystemAccessMode.READ for scope in scopes)
     assert not list((root / ".git").glob(".minicode-undo-*"))
     assert not list(root.glob(".minicode-undo-*"))
     assert not (server.view / ".git").exists()
 
 
 @pytest.mark.asyncio
+async def test_ws_user_git_keeps_real_read_denials_on_the_original_host(editor_server, monkeypatch):
+    import backend.diff.git_integration as git_integration
+    from backend.diff.git_integration import _run_ui_git
+    from backend.environments.errors import ExecutorRpcError
+    from backend.sandbox.policy import (FileSystemAccessMode, FileSystemPath, FileSystemSandboxEntry,
+        FileSystemSandboxPolicy, FileSystemSpecialPath, PermissionProfile)
+
+    server = editor_server
+    await seed(server)
+    root = server.host.workspace
+    denied_path = root / "wild1.txt"
+    denied_bytes = b"read denied working tree bytes must remain\n"
+    denied_path.write_bytes(denied_bytes)
+    starts, scopes = [], []
+    original_start = server.host.environments.primary().environment.process.start
+
+    async def host_start(argv, cwd, **kwargs):
+        assert kwargs["sandbox"] is not None
+        assert kwargs["sandbox"] == scopes[-1].process_sandbox_context()
+        starts.append((argv, cwd, kwargs["sandbox"]))
+        return await original_start(argv, cwd, **kwargs)
+
+    monkeypatch.setattr(server.host.environments.primary().environment.process, "start", host_start)
+
+    @asynccontextmanager
+    async def managed_capture(*args, **kwargs):
+        async with capture_workspace_execution(*args, **kwargs) as original:
+            policy = PermissionProfile.managed(FileSystemSandboxPolicy.restricted([
+                FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.ROOT), FileSystemAccessMode.READ),
+                FileSystemSandboxEntry(FileSystemPath("path", denied_path.as_uri()), FileSystemAccessMode.DENY),
+            ]))
+            scope = replace(original.permission.environment_scope, permission_profile=policy)
+            scopes.append(scope)
+            yield replace(original, permission=replace(original.permission, mode="confirm", environment_scope=scope))
+
+    monkeypatch.setattr("backend.services.workspace_api_service.capture_workspace_execution", managed_capture)
+    async with managed_capture(server.session, server.params["conversation_id"],
+            environment_id=server.params["environment_id"]) as context:
+        original_scope = context.permission.environment_scope
+        async with ExecutorWorkspaceService(context) as service:
+            metadata = await _run_ui_git(service, ["rev-parse", "--show-toplevel"])
+            assert metadata.returncode == 0, metadata.stderr
+            assert service.resolve(metadata.stdout.decode().strip()) == service.cwd
+            denied_error = ExecutorRpcError if server.host.kind == "source" else PermissionError
+            with pytest.raises(denied_error):
+                await service.read_bytes(service.cwd.joinpath(denied_path.name))
+        assert context.permission.environment_scope is original_scope
+
+    git_results = []
+    async def observed_ui_git(service, args, **kwargs):
+        actual = await _run_ui_git(service, args, **kwargs)
+        git_results.append({"args": list(args), "returncode": actual.returncode,
+            "stdout": actual.stdout.decode("utf-8", errors="replace"),
+            "stderr": actual.stderr.decode("utf-8", errors="replace")})
+        return actual
+    monkeypatch.setattr(git_integration, "_run_ui_git", observed_ui_git)
+    result = await request(server, "diff.git_working_tree")
+    diff_results = [item for item in git_results if "diff" in item["args"]]
+    assert len(diff_results) == 1, git_results
+    actual_diff = diff_results[0]
+    assert denied_path.name in actual_diff["stderr"], actual_diff
+    assert denied_bytes.decode() not in json.dumps(result, ensure_ascii=False), result
+    # Native v8/v7 classifies the host's actual exit code. Git may skip a
+    # stat-denied path with exit 0 and retain its denial only on stderr.
+    if actual_diff["returncode"] == 0:
+        assert result["type"] == "diff.git_working_tree" and result["status"] == "success", result
+        assert result["files"] == result["untracked"] == result["untracked_files"] == [], result
+    else:
+        assert result["type"] == "command.result" and result["level"] == "error", result
+        assert result["data"]["exit_code"] == actual_diff["returncode"], result
+        assert denied_path.name in result["message"] and result["data"]["stderr"] == actual_diff["stderr"], result
+    assert_owner(server, result)
+    assert starts and all(cwd == root.as_uri() for _, cwd, _ in starts)
+    assert scopes and all(not scope.has_full_disk_read_access() for scope in scopes)
+    assert all(scope.resolve_access(denied_path.as_uri()) is FileSystemAccessMode.DENY for scope in scopes)
+    assert denied_path.read_bytes() == denied_bytes
+    assert not (server.view / ".git").exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("repository", (False, True), ids=("plain-folder", "repository-subdirectory"))
-async def test_ws_undo_applies_workspace_relative_patch_in_plain_folder_and_git_subdirectory(editor_server, repository):
+async def test_ws_undo_applies_workspace_relative_patch_in_plain_folder_and_git_subdirectory(editor_server, repository, monkeypatch):
     from backend.agent.environment_selection import TurnEnvironmentRequest, TurnEnvironmentSelection
 
     server = editor_server
@@ -308,6 +404,7 @@ async def test_ws_undo_applies_workspace_relative_patch_in_plain_folder_and_git_
             server.params["environment_id"], child.as_uri(), (root.as_uri(),))),))
     else:
         child = root
+        _isolate_plain_folder_git_discovery(server, monkeypatch)
     (root / "outside.txt").write_bytes(b"outside must remain\n")
     target = child / "edit.txt"
     target.write_bytes(b"after\n")

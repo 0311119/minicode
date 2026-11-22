@@ -1,18 +1,29 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 import json
 from pathlib import Path
 
 import pytest
 
 from backend.agent.skill_activation import activate_turn_skills
-from backend.agent.loop import AgentLoopSessionContext, run_agent_loop
+from backend.agent.context import ContextBuilder
+from backend.agent.conversation_query_guard import conversation_query_guards
+from backend.agent.environment_selection import EnvironmentManagerLease
+from backend.agent.loop import AgentLoopSessionContext
+from backend.agent.model_execution import ModelExecutionSnapshot
+from backend.agent.query_engine import AgentSession, QueryEngine, QuerySubmission
+from backend.agent.runtime import AgentRuntime
 from backend.agent.run_context import RunContext
 from backend.agent.state import AgentState
 from backend.artifact.store import ArtifactStore
-from backend.config import AgentSettings, PermissionSettings
+from backend.config import AppConfig, AgentSettings, LLMSettings, PermissionSettings, TokenBudget
+from backend.conversations.repository import ConversationRepository
+from backend.environments.manager import EnvironmentManager
 from backend.llm.base import LLMAdapter, StreamEvent, StreamEventType
+from backend.mcp.client import MCPServerCapabilities
+from backend.mcp.manager import MCPServerManager, ServerStatus
 from backend.permissions.checker import PermissionChecker
 from backend.permissions.context import PermissionContext
 from backend.sandbox.policy import NetworkSandboxPolicy, ResolvedSandboxPolicy, SandboxEnforcement
@@ -20,10 +31,12 @@ from backend.services import mcp_service
 from backend.skills.loader import SkillLoader
 from backend.skills.manager import SkillManager
 from backend.tools.registry import ToolRegistry
+from backend.workspace.executor_local import LocalExecutionEnvironmentBackend
 
 
-def _skill_manager(tmp_path: Path, monkeypatch) -> SkillManager:
-    source = tmp_path / "skills" / "read-docs" / "SKILL.md"
+def _skill_manager(tmp_path: Path, monkeypatch, *, use_workspace_discovery: bool = False) -> SkillManager:
+    skill_root = tmp_path / ".minicode" / "skills" if use_workspace_discovery else tmp_path / "skills"
+    source = skill_root / "read-docs" / "SKILL.md"
     source.parent.mkdir(parents=True)
     source.write_text("---\nname: read-docs\ndescription: Read documentation.\n---\nUse the docs server.\n", encoding="utf-8")
     metadata = source.parent / "agents" / "openai.yaml"
@@ -34,7 +47,8 @@ def _skill_manager(tmp_path: Path, monkeypatch) -> SkillManager:
         encoding="utf-8",
     )
     loader = SkillLoader(tmp_path)
-    monkeypatch.setattr(loader, "_search_dirs", lambda: [("workspace", tmp_path / "skills")])
+    if not use_workspace_discovery:
+        monkeypatch.setattr(loader, "_search_dirs", lambda: [("workspace", skill_root)])
     return SkillManager(loader)
 
 
@@ -44,6 +58,10 @@ class _McpManager:
         self.connected = False
         self.admitted = []
         self.registry_version = 0
+        self.catalog_captures = 0
+
+    async def capture_tool_catalogs(self):
+        self.catalog_captures += 1
 
     def get_server_instructions(self):
         return {}
@@ -250,48 +268,113 @@ def test_skill_dependency_real_config_install_and_post_answer_policy_check(
 
 @pytest.mark.parametrize("session_source,expect_install", [("sdk", False), ("desktop", True)])
 def test_agent_loop_preserves_originator_and_desktop_dependency_install_entry(tmp_path, monkeypatch, session_source, expect_install):
-    skills = _skill_manager(tmp_path, monkeypatch)
-    manager = _McpManager()
-    installed, messages_seen = [], []
+    skills = _skill_manager(tmp_path, monkeypatch, use_workspace_discovery=True)
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text('{"servers": {}}', encoding="utf-8")
+    manager = MCPServerManager(config_path=config_path, workspace_root=tmp_path)
+    repository = ConversationRepository(tmp_path / "conversations")
+    conversation = repository.create_conversation(conversation_id="skill-policy-conversation", workspace_root=str(tmp_path))
+    owner = RunContext(session_source=session_source, mcp_manager=manager, conversation_repository=repository)
+    installed, messages_seen, receiving_managers, admissions, catalog_captures = [], [], [], [], []
+    policy_check = MCPServerManager.allows_user_server_install
+
+    def record_admission(actual_manager, config):
+        allowed = policy_check(actual_manager, config)
+        admissions.append((actual_manager, config.name, allowed))
+        return allowed
+
+    monkeypatch.setattr(MCPServerManager, "allows_user_server_install", record_admission)
+    capture_catalogs = MCPServerManager.capture_tool_catalogs
+
+    async def record_catalog_capture(actual_manager):
+        catalog_captures.append(actual_manager)
+        await capture_catalogs(actual_manager)
+
+    monkeypatch.setattr(MCPServerManager, "capture_tool_catalogs", record_catalog_capture)
+
+    class InstalledClient:
+        connected = True
+        instructions = ""
+        server_capabilities = MCPServerCapabilities()
+
+        def pending_requests(self):
+            return ()
+
+        async def close(self):
+            self.connected = False
+            return True
 
     async def install(actual_manager, candidates):
-        assert actual_manager is manager
+        assert actual_manager is owner.mcp_manager
+        assert actual_manager.source_manager is manager
+        for candidate in candidates:
+            config = mcp_service._manual_config_from_payload(candidate)
+            await actual_manager.register_config(config)
+            state = actual_manager._servers[config.name]
+            state.client = InstalledClient()
+            state.status = ServerStatus.CONNECTED
+            await actual_manager._notify_status(config.name, ServerStatus.CONNECTED)
         installed.extend(candidates)
-        manager.connected = True
-        return ["docs"]
+        return [candidate["name"] for candidate in candidates]
 
     monkeypatch.setattr(mcp_service, "install_skill_mcp_servers", install)
 
     class CapturingLLM(LLMAdapter):
-        async def stream_chat(self, messages, tools=None):
+        async def stream_chat(self, messages, tools=None, metadata=None):
+            receiving_managers.append(owner.mcp_manager)
+            assert isinstance(owner.mcp_manager, MCPServerManager)
+            assert owner.mcp_manager is not manager and owner.mcp_manager.source_manager is manager
             assert bool(installed) is expect_install
             messages_seen.extend(messages)
-            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="Skill instructions are loaded.")
-            yield StreamEvent(type=StreamEventType.DONE)
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="Skill instructions are loaded.", phase="final_answer")
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="stop")
 
-        async def simple_chat(self, messages):
+        async def simple_chat(self, messages, *, max_tokens=None):
             return "ok"
 
     async def run():
-        return [event async for event in run_agent_loop(
-            user_message="$read-docs",
-            llm=CapturingLLM(),
-            tool_registry=ToolRegistry(),
-            artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts"),
+        environment_lease = EnvironmentManagerLease.own(EnvironmentManager(tmp_path / "environments",
+            local_backend=LocalExecutionEnvironmentBackend()))
+        owner.environment_manager = environment_lease.manager
+        owner.environment_manager_lease = environment_lease
+        runtime = AgentRuntime(metrics_file=tmp_path / "runtime/metrics.jsonl", swarm_store_dir=tmp_path / "runtime/swarm",
+            enable_lease_heartbeat=False)
+        owner.agent_runtime = runtime
+        settings, budget = AgentSettings(max_iterations=1), TokenBudget()
+        model = CapturingLLM()
+        config = AppConfig(llm=LLMSettings(api_key="fixture"), agent=settings, token_budget=budget)
+        owner.model_execution = ModelExecutionSnapshot.capture(config, model)
+        builder = ContextBuilder(llm=model, skill_manager=skills, conversation_id=conversation.id, workspace_root=tmp_path)
+        session = AgentSession(llm=model, tool_registry=ToolRegistry(),
+            artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts"), owns_artifact_store=True,
             permission_checker=PermissionChecker(settings=PermissionSettings(), workspace_root=tmp_path),
-            agent_settings=AgentSettings(max_iterations=1),
-            skill_manager=skills,
-            permission_context=PermissionContext(mode="bypass", approval_policy="never"),
-            session_context=AgentLoopSessionContext(
-                workspace_root=tmp_path, session_id="skill-policy-session",
-                metadata={"conversation_id": "skill-policy-conversation", "assistant_message_id": "skill-policy-answer"},
-                run_context=RunContext(session_source=session_source, mcp_manager=manager),
-            ),
-        )]
+            agent_settings=settings, token_budget=budget, context_builder=builder)
+        guards = conversation_query_guards()
+        claim = guards.try_start(conversation.id, owner_id=f"skill-policy:{session_source}", owner=owner)
+        assert claim is not None
+        try:
+            async with aclosing(QueryEngine().submit(QuerySubmission(
+                user_message="$read-docs", session=session,
+                runtime=AgentLoopSessionContext(skill_manager=skills, workspace_root=tmp_path,
+                    session_id="skill-policy-session", permission_context=PermissionContext(mode="bypass", approval_policy="never"),
+                    metadata={"conversation_id": conversation.id, "assistant_message_id": "skill-policy-answer"},
+                    run_context=owner),
+            ))) as stream:
+                return [event async for event in stream]
+        finally:
+            try:
+                await session.aclose()
+            finally:
+                guards.end(claim)
+                await environment_lease.aclose()
+                runtime.close(release_lease=True)
 
     events = asyncio.run(run())
     assert bool(installed) is expect_install
-    assert manager.admitted == (["docs"] if expect_install else [])
+    assert len(receiving_managers) == 1
+    assert admissions == ([(receiving_managers[0], "docs", True)] if expect_install else [])
+    assert any(event.type == "done" and event.data.get("status") == "completed" for event in events)
+    assert catalog_captures == receiving_managers
     assert not any(event.type == "request_user_input" for event in events)
     assert any("Use the docs server." in str(message.content) for message in messages_seen)
     assert any("MCP dependency unavailable" in str(message.content) for message in messages_seen) is not expect_install

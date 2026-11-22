@@ -253,7 +253,7 @@ async def test_frozen_mcp_proxy_reaches_real_query_execution_or_blocked_projecti
     events = [event async for event in query("Use the exact remote operation", llm=model, config=config, tool_registry=registry,
         permission_context=PermissionContext(approval_policy="never", workspace_root=tmp_path), workspace_root=tmp_path,
         environment_requests=(TurnEnvironmentRequest("local", tmp_path.as_uri(), (tmp_path.as_uri(),),
-            EnvironmentConfigState.ready(EnvironmentConfig(real_policy.permission_profile, (tmp_path.as_uri(),)))),),
+            EnvironmentConfigState.ready(EnvironmentConfig(real_policy.permission_profile, (tmp_path.as_uri(),), sandbox_mode={"disabled": "danger-full-access", "external": "external-sandbox", "managed-full": "danger-full-access", "managed-workspace": "workspace-write"}[kind]))),),
         metadata={"conversation_id": f"mcp-source-{kind}-{mode}"}, run_context=run, max_iterations=3)]
     results = [event for event in events if event.type == "tool_result"]
     assert len(results) == 1

@@ -32,6 +32,7 @@ test("actual main drain retains a failed closed-window operation and retries it 
   const context = {
     module: { exports: {} }, Promise, RealtimeVoiceManager,
     remoteDesktop: null,
+    dockIcon: { dispose() { events.push("dock-icon-stopped"); } },
     popoutWindow: { dispose() { events.push("popout-stopped"); } },
     taskPresence: { dispose() { events.push("task-presence-stopped"); } },
     dictationHotkeys: { async dispose() { events.push("dictation-stopped"); } },
@@ -61,6 +62,8 @@ test("actual main drain retains a failed closed-window operation and retries it 
   assert.ok(events.indexOf("window-pty-exited") < events.indexOf("backend-exited"));
   assert.ok(events.indexOf("dictation-stopped") < events.indexOf("backend-exited"));
   assert.ok(events.indexOf("task-presence-stopped") < events.indexOf("backend-exited"));
+  assert.ok(events.includes("dock-icon-stopped"));
+  assert.ok(events.indexOf("dock-icon-stopped") < events.indexOf("backend-exited"));
 });
 
 test("actual rollback preparation orders committed closes, backend exit and trusted compatibility CLI", async () => {

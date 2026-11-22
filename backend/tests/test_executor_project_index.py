@@ -78,7 +78,7 @@ async def test_executor_index_refresh_preserves_bytes_and_removes_deleted_files(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("executor_host", ["local"], indirect=True)
-async def test_changed_permissions_never_reuse_a_wider_index(executor_host):
+async def test_changed_permissions_never_reuse_a_wider_index(executor_host, monkeypatch):
     from backend.sandbox.policy import (
         FileSystemAccessMode as Access, FileSystemPath, FileSystemSandboxEntry as Entry,
         FileSystemSandboxPolicy, FileSystemSpecialPath as Special, PermissionProfile,
@@ -86,6 +86,18 @@ async def test_changed_permissions_never_reuse_a_wider_index(executor_host):
 
     host = executor_host
     project(host.workspace, 2)
+    known_entries = [{"path": (host.workspace / f"source-{number}.ts").as_uri(), "kind": "file"}
+        for number in range(2)]
+    executor_walk = ExecutorEditorService.walk
+
+    async def walk(self, path, **options):
+        outcome = await executor_walk(self, path, **options)
+        # Test cache authority with stable fixture names: macOS can deny the
+        # metadata needed to discover a denied file. Reads retain the real scope.
+        failed_paths = {error["path"] for error in outcome["errors"]}
+        return {**outcome, "entries": [entry for entry in known_entries if entry["path"] not in failed_paths]}
+
+    monkeypatch.setattr(ExecutorEditorService, "walk", walk)
     context = editor_context(host)
     runtime = ProjectIndexRuntime()
     runtime.retain_workspace(host.workspace)
@@ -103,10 +115,11 @@ async def test_changed_permissions_never_reuse_a_wider_index(executor_host):
         runtime.invalidate_path(host.workspace, host.workspace / "source-1.ts")
         async with ExecutorEditorService(narrowed) as service:
             current = await runtime.read(service, previous_revision=first.revision, previous_instance_id=first.index_instance_id)
+            issue_uris = [service.resolve(issue.path).uri for issue in current.issues]
         assert current.index_instance_id != first.index_instance_id
         assert current.base_revision is None
         assert [file.path for file in current.files] == ["source-1.ts"]
-        assert [issue.path for issue in current.issues] == ["source-0.ts"]
+        assert issue_uris == [private.as_uri()]
         assert not current.complete
         async with ExecutorEditorService(context) as service:
             widened = await runtime.read(service, previous_revision=current.revision, previous_instance_id=current.index_instance_id)

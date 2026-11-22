@@ -38,7 +38,7 @@ def source_policy():
         "allow_upstream_proxy": False},
         "requirements": None, "environmentPolicy": None,
         "permissionProfile": {"type": "managed", "file_system": {"type": "restricted", "entries": []},
-            "network": "restricted"}, "platformOs": "windows" if sys.platform == "win32" else sys.platform,
+            "network": "restricted"}, "platformOs": "windows" if sys.platform == "win32" else "macos" if sys.platform == "darwin" else sys.platform,
         "windowsSandbox": "elevated", "execPolicySources": []}
 
 

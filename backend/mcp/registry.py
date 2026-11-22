@@ -624,6 +624,18 @@ class MCPToolProxy(BaseTool):
         if app_source is not None:
             app_receipt = app_runtime.capture(self, app_source, args, result, context, request_owner)
 
+        source = {
+            "server": self._server_name,
+            "tool": self._tool_def.name,
+            "result_meta": {
+                key: copy.deepcopy(result.meta[key])
+                for key in ("openai/resourceActivities", "openai/toolSource")
+                if key in result.meta
+            },
+        }
+        if self._plugin_id is not None:
+            source["plugin_id"] = self._plugin_id
+
         # Raw CallToolResult is retained for Code Mode. ContextBuilder admits
         # a separate model body with the issuing Source truncation policy.
         return ToolResult(
@@ -643,6 +655,7 @@ class MCPToolProxy(BaseTool):
             status="failed" if result.is_error else "success",
             runtime_metadata={
                 "mcp_accepted_result_identity": MCPAcceptedResultIdentity(self._server_name, self._tool_def.name),
+                "mcp_source": source,
                 "mcp": {"structuredContent": result.structured_content, "_meta": result.meta},
                 "mcp_output_token_limit": self._output_token_limit,
                 "mcp_wall_time_seconds": wall_time,
@@ -788,3 +801,13 @@ class MCPToolRegistry:
     def get_all_mcp_tools(self) -> dict[str, list[str]]:
         """Return the current server-to-tool mapping."""
         return dict(self._server_tools)
+
+    def source_tool_namespace(self, server: str, tool: str, *, manager: Any) -> str | None:
+        """Read attribution from this owner's already-published callable catalog."""
+        if self._mcp_manager is not manager:
+            return None
+        for name in self._server_tools.get(server, ()):
+            proxy = self._tool_registry.get_tool(name)
+            if proxy._tool_def.name == tool:
+                return proxy.model_namespace
+        return None

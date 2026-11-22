@@ -140,6 +140,7 @@ class PresentFileTool(BaseTool):
             "size": int(stat.st_size),
             "mime_type": mime_type,
             "is_image": mime_type.startswith("image/"),
+            "purpose": "output",
         }
         return ToolResult(
             content=f"Verified deliverable: [{label}](<{markdown_path}>)",

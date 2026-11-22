@@ -8,6 +8,16 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 
+def unknown_context_metadata() -> dict[str, Any]:
+    return {"provenance": {"type": "unknown"}}
+
+
+@dataclass(frozen=True)
+class HookContext:
+    text: str
+    metadata: dict[str, Any] = field(default_factory=unknown_context_metadata)
+
+
 class HookEvent(str, Enum):
     """Canonical MiniCode lifecycle event identifiers."""
 

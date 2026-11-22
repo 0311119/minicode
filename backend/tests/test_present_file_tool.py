@@ -36,6 +36,7 @@ def test_present_file_validates_and_registers_known_folder_deliverable(tmp_path,
         "size": len(b"word-package"),
         "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "is_image": False,
+        "purpose": "output",
     }]
     assert "[test.docx](<" in result.content
 

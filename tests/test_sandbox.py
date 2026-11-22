@@ -381,10 +381,26 @@ def test_unavailable_restricted_sandbox_fails_before_process_creation(
         "_bubblewrap_capability",
         lambda: (False, "test bubblewrap unavailable"),
     )
+    original_which = runner_module.shutil.which
+    monkeypatch.setattr(
+        runner_module.shutil,
+        "which",
+        lambda executable, *args, **kwargs: (
+            None if executable == "sandbox-exec"
+            else original_which(executable, *args, **kwargs)
+        ),
+    )
+
+    async def unexpected_process_creation(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("An unavailable sandbox must fail before process creation")
+
+    monkeypatch.setattr(runner_module, "spawn_exec", unexpected_process_creation)
+    monkeypatch.setattr(runner_module, "spawn_shell", unexpected_process_creation)
     runner = SandboxRunner(SandboxPolicy.workspace_default(tmp_path))
 
     result = asyncio.run(runner.run("echo must-not-run", cwd=tmp_path))
 
+    assert runner.process is None
     assert result.sandbox_unavailable is True
     assert result.exit_code == 126
     assert "Sandbox unavailable" in result.stderr

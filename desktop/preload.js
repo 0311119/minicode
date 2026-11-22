@@ -150,6 +150,7 @@ const runtimeConfig = {
     },
     openPreferredPath: (target, line, options) => ipcRenderer.invoke("minicode:openPreferredPath", target, line, options),
     saveFile: (filename, bytes) => ipcRenderer.invoke("minicode:saveFile", filename, bytes),
+    imageContextMenu: { popup: (items, position) => ipcRenderer.invoke("minicode:image:contextMenu", items, position) },
     windowControls: {
       listFontFamilies: () => ipcRenderer.invoke("minicode:window:fontFamilies"),
       listFonts: () => ipcRenderer.invoke("minicode:window:fonts"),
@@ -170,7 +171,7 @@ const runtimeConfig = {
       },
       minimize: () => ipcRenderer.invoke("minicode:window:minimize"),
       maximize: () => ipcRenderer.invoke("minicode:window:maximize"),
-      close: () => ipcRenderer.invoke("minicode:window:close"),
+      close: (source) => source === "keyboard" || source === "button" ? ipcRenderer.invoke("minicode:window:close", source) : ipcRenderer.invoke("minicode:window:close"),
       captureUnloadIntent: () => ipcRenderer.sendSync("minicode:window:unload:capture"),
       resumeUnload: (id) => ipcRenderer.invoke("minicode:window:unload:resume", id),
     },
@@ -317,6 +318,7 @@ const runtimeConfig = {
       type: (endpoint, targetId, selector, text) => ipcRenderer.invoke("minicode:browser:type", endpoint, targetId, selector, text),
     },
     embeddedBrowser: {
+      fileUrl: path => ipcRenderer.invoke("minicode:embeddedBrowser:fileUrl", path),
       getSitePolicy: () => ipcRenderer.invoke("minicode:embeddedBrowser:getSitePolicy"),
       setSitePolicy: request => ipcRenderer.invoke("minicode:embeddedBrowser:setSitePolicy", request),
       removeSiteDevice: request => ipcRenderer.invoke("minicode:embeddedBrowser:removeSiteDevice", request),
@@ -377,10 +379,14 @@ if (process.contextIsolated) {
   ipcRenderer.on("minicode:menu:focus-composer", () => window.dispatchEvent(new Event("composer:focus")));
   ipcRenderer.on("minicode:menu:undo-app-action", () => window.dispatchEvent(new Event("undo-app-action")));
   ipcRenderer.on("minicode:menu:redo-app-action", () => window.dispatchEvent(new Event("redo-app-action")));
+  ipcRenderer.on("minicode:menu:image-preview-zoom", (_event, detail) => window.dispatchEvent(new CustomEvent("image-preview-zoom", { detail })));
   ipcRenderer.on("minicode:pets:refreshed", () => window.dispatchEvent(new Event("pets:refreshed")));
-  for (const event of ["new-project", "open-browser-tab", "focus-browser-address-bar", "toggle-file-tree", "toggle-bottom-panel", "toggle-pinned-summary", "toggle-side-panel", "find-in-thread", "find-next-in-thread", "find-previous-in-thread", "navigate-back", "navigate-forward", "previous-thread", "next-thread", "previous-tab", "next-tab", "close-tab", "open-shortcuts", "open-command-menu", "search-files", "search-chats", "rename-thread", "toggle-thread-pin", "archive-thread", "copy-deeplink", "copy-working-directory", "open-side-chat"]) {
+  for (const event of ["new-project", "open-browser-tab", "focus-browser-address-bar", "toggle-file-tree", "toggle-bottom-panel", "toggle-pinned-summary", "toggle-side-panel", "find-in-thread", "find-next-in-thread", "find-previous-in-thread", "navigate-back", "navigate-forward", "previous-thread", "next-thread", "previous-tab", "next-tab", "open-shortcuts", "open-command-menu", "search-files", "search-chats", "rename-thread", "toggle-thread-pin", "archive-thread", "copy-deeplink", "copy-working-directory", "open-side-chat"]) {
     ipcRenderer.on(`minicode:menu:${event}`, () => window.dispatchEvent(new Event(event)));
   }
+  ipcRenderer.on("minicode:menu:close-tab", (_event, detail) => {
+    window.dispatchEvent(new CustomEvent("close-tab", { detail }));
+  });
   ipcRenderer.on("minicode:menu:toggle-sidebar", () => window.dispatchEvent(new Event("toggle-sidebar")));
   ipcRenderer.on("minicode:menu:toggle-context", () => window.dispatchEvent(new Event("toggle-context")));
   ipcRenderer.on("minicode:shortcut:terminal", () => window.dispatchEvent(new Event("toggle-terminal")));

@@ -130,8 +130,12 @@
         } else {
           const continuation = pending.get(reply.id); pending.delete(reply.id);
           if (continuation && !done) {
-            if (reply.value !== null && (typeof reply.value === "object" || typeof reply.value === "function")) resultSources.set(reply.value, reply.tool_call_id);
-            continuation.resolve(reply.value);
+            if (reply.error !== undefined) {
+              continuation.reject(new Error(reply.error));
+            } else {
+              if (reply.value !== null && (typeof reply.value === "object" || typeof reply.value === "function")) resultSources.set(reply.value, reply.tool_call_id);
+              continuation.resolve(reply.value);
+            }
           }
         }
       }

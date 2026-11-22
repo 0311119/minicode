@@ -5,7 +5,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { popupApplicationMenu } = require("./menu-popup");
+const { popupApplicationMenu, popupImageContextMenu } = require("./menu-popup");
+const { EventEmitter } = require("node:events");
 
 for (const key of ["file", "edit", "view", "help"]) {
   test(`${key} popup uses the existing submenu and settles after either selection or dismissal`, async () => {
@@ -45,7 +46,7 @@ test("a native popup failure rejects instead of leaving the renderer waiting", a
   await assert.rejects(popupApplicationMenu(menu, "file", {}), (failure) => failure === error);
 });
 
-test("menu IPC accepts only its enum from the trusted main frame", async () => {
+test("menu IPC accepts only its enum and each window's capability state from trusted main frames", async () => {
   const handlers = new Map();
   const moduleBox = { exports: {} };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "ipc-handlers.js"), "utf8"), {
@@ -58,10 +59,13 @@ test("menu IPC accepts only its enum from the trusted main frame", async () => {
   const mainFrame = { url: "file:///minicode/index.html" };
   const webContents = { mainFrame, getURL: () => mainFrame.url };
   const window = { webContents, isDestroyed: () => false };
+  const otherFrame = { url: mainFrame.url };
+  const otherWebContents = { mainFrame: otherFrame, getURL: () => otherFrame.url };
+  const otherWindow = { webContents: otherWebContents, isDestroyed: () => false };
   const calls = [];
   const states = [];
   const executions = [];
-  moduleBox.exports.init({ getWindowForSender: (sender) => sender === window.webContents ? window : null, getWindowRecord: () => ({ windowInstanceId: 'fixture-window' }), popupApplicationMenu: (key) => { calls.push(key); return Promise.resolve(); }, setApplicationMenuState: (owner, state) => { states.push({ owner, state }); }, executeApplicationMenuAction: (owner, action) => { executions.push({ owner, action }); return true; } });
+  moduleBox.exports.init({ getWindowForSender: (sender) => [window, otherWindow].find(owner => owner.webContents === sender) ?? null, getWindowRecord: () => ({ windowInstanceId: 'fixture-window' }), popupApplicationMenu: (key) => { calls.push(key); return Promise.resolve(); }, setApplicationMenuState: (owner, state) => { states.push({ owner, state }); }, executeApplicationMenuAction: (owner, action) => { executions.push({ owner, action }); return true; } });
   moduleBox.exports.registerIpcHandlers();
   const popup = handlers.get("minicode:menu:popup");
   const owned = { sender: webContents, senderFrame: mainFrame };
@@ -73,18 +77,25 @@ test("menu IPC accepts only its enum from the trusted main frame", async () => {
   for (const key of ["file", "edit", "view", "help"]) await popup(owned, key, { x: 20, path: "ignored" });
   assert.deepEqual(calls, ["file", "edit", "view", "help"]);
   const setState = handlers.get("minicode:menu:setState");
-  const state = { terminalEnabled: true, bottomPanelToggleEnabled: false, newProjectEnabled: true, editorFocused: false, accelerators: { terminal: "CommandOrControl+Shift+Y" }, acceleratorBindings: { terminal: ["CommandOrControl+Shift+Y"] }, shortcutOverrides: ["terminal"], shortcutRecording: false, workspaceRoot: "C:/OwnedProject" };
+  const state = { terminalEnabled: true, bottomPanelToggleEnabled: false, newProjectEnabled: true, editorFocused: false, imagePreviewOpen: true, accelerators: { terminal: "CommandOrControl+Shift+Y" }, acceleratorBindings: { terminal: ["CommandOrControl+Shift+Y"] }, shortcutOverrides: ["terminal"], shortcutRecording: false, workspaceRoot: "C:/OwnedProject" };
+  const missingImageOwner = { ...state };
+  delete missingImageOwner.imagePreviewOpen;
   assert.throws(() => setState({ sender: webContents, senderFrame: { url: mainFrame.url } }, state), { code: "ERR_UNTRUSTED_IPC_SENDER" });
-  for (const invalid of [null, {}, { ...state, editorFocused: 1 }, { ...state, workspaceRoot: null }, { ...state, extra: true }]) {
+  assert.throws(() => setState({ sender: otherWebContents, senderFrame: mainFrame }, state), { code: "ERR_UNTRUSTED_IPC_SENDER" });
+  for (const invalid of [null, {}, missingImageOwner, { ...state, imagePreviewOpen: 1 }, { ...state, editorFocused: 1 }, { ...state, workspaceRoot: null }, { ...state, extra: true }]) {
     assert.throws(() => setState(owned, invalid), /capability fields/);
   }
   await setState(owned, state);
-  assert.deepEqual(states, [{ owner: window, state }]);
+  const otherState = { ...state, imagePreviewOpen: false, workspaceRoot: "C:/OtherOwnedProject" };
+  await setState({ sender: otherWebContents, senderFrame: otherFrame }, otherState);
+  assert.deepEqual(states, [{ owner: window, state }, { owner: otherWindow, state: otherState }]);
   const execute = handlers.get("minicode:menu:execute");
   assert.throws(() => execute({ sender: webContents, senderFrame: { url: mainFrame.url } }, "terminal"), { code: "ERR_UNTRUSTED_IPC_SENDER" });
   assert.throws(() => execute(owned, { action: "terminal" }), /action id/);
   assert.equal(await execute(owned, "terminal"), true);
   assert.deepEqual(executions, [{ owner: window, action: "terminal" }]);
+  const imagePopup = handlers.get("minicode:image:contextMenu");
+  assert.throws(() => imagePopup({ sender: webContents, senderFrame: { url: mainFrame.url } }, [], { x: 0, y: 0 }), { code: "ERR_UNTRUSTED_IPC_SENDER" });
 });
 
 test("preload forwards only the menu key and exposes no path or coordinate argument", async () => {
@@ -101,11 +112,14 @@ test("preload forwards only the menu key and exposes no path or coordinate argum
   assert.equal(calls.length, 0);
   await runtime.desktop.menu.popup("edit", { x: 0, path: "ignored" });
   assert.deepEqual(calls, [["minicode:menu:popup", "edit"]]);
-  const state = { terminalEnabled: true, bottomPanelToggleEnabled: false, newProjectEnabled: true, editorFocused: false };
+  const state = { terminalEnabled: true, bottomPanelToggleEnabled: false, newProjectEnabled: true, editorFocused: false, imagePreviewOpen: true, accelerators: {}, acceleratorBindings: {}, shortcutOverrides: [], shortcutRecording: false, workspaceRoot: "C:/OwnedProject" };
   await runtime.desktop.menu.setState(state);
   assert.deepEqual(calls.at(-1), ["minicode:menu:setState", state]);
   await runtime.desktop.menu.execute("terminal");
   assert.deepEqual(calls.at(-1), ["minicode:menu:execute", "terminal"]);
+  const imageItems = [{ id: "copy-image", label: "复制图像", enabled: true }];
+  await runtime.desktop.imageContextMenu.popup(imageItems, { x: 20, y: 30 });
+  assert.deepEqual(calls.at(-1), ["minicode:image:contextMenu", imageItems, { x: 20, y: 30 }]);
 });
 
 test("preload connects native menu actions to the existing renderer event consumers", () => {
@@ -117,10 +131,88 @@ test("preload connects native menu actions to the existing renderer event consum
         on: (channel, listener) => { handlers.set(channel, listener); }, invoke() {} },
       contextBridge: { exposeInMainWorld() {} },
     }),
-    process: { env: {}, argv: [], contextIsolated: true, platform: "win32", arch: "x64" }, Event,
+    process: { env: {}, argv: [], contextIsolated: true, platform: "win32", arch: "x64" }, Event, CustomEvent,
     window: { dispatchEvent: event => received.push(event.type) }, console,
   });
   const actions = ["new-project", "open-browser-tab", "focus-browser-address-bar", "toggle-file-tree", "toggle-bottom-panel", "toggle-pinned-summary", "toggle-side-panel", "find-in-thread", "find-next-in-thread", "find-previous-in-thread", "navigate-back", "navigate-forward", "previous-thread", "next-thread", "previous-tab", "next-tab", "close-tab", "open-shortcuts", "open-command-menu", "search-files", "search-chats"];
   for (const action of actions) handlers.get("minicode:menu:" + action)();
   assert.deepEqual(received, actions);
+});
+
+test("preload preserves each native image-preview zoom command detail", () => {
+  const handlers = new Map();
+  const received = [];
+  class MenuCustomEvent extends Event {
+    constructor(type, options) { super(type); this.detail = options.detail; }
+  }
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "preload.js"), "utf8"), {
+    require: () => ({
+      ipcRenderer: { sendSync: () => ({ apiBaseUrl: "http://127.0.0.1:8000", wsBaseUrl: "ws://127.0.0.1:8000" }),
+        on: (channel, listener) => { handlers.set(channel, listener); }, invoke() {} },
+      contextBridge: { exposeInMainWorld() {} },
+    }),
+    process: { env: {}, argv: [], contextIsolated: true, platform: "win32", arch: "x64" },
+    Event, CustomEvent: MenuCustomEvent,
+    window: { dispatchEvent: event => received.push(event) }, console,
+  });
+  for (const command of [{ type: "step-zoom", delta: 1 }, { type: "step-zoom", delta: -1 }, { type: "reset-zoom" }]) {
+    handlers.get("minicode:menu:image-preview-zoom")({}, command);
+    assert.equal(received.at(-1).type, "image-preview-zoom");
+    assert.equal(received.at(-1).detail, command);
+  }
+  assert.equal(received.length, 3);
+});
+
+
+function imageMenuWindow() {
+  const window = new EventEmitter();
+  let destroyed = false;
+  let focused = 0;
+  Object.assign(window, { isDestroyed: () => destroyed, focus: () => { focused += 1; },
+    webContents: { getZoomFactor: () => 1.25 }, getContentBounds: () => ({ width: 800, height: 600 }) });
+  return { window, focused: () => focused, destroy: () => { destroyed = true; window.emit("closed"); } };
+}
+
+test("image popup returns only the selected item after close and anchors in its owner's window scale", async () => {
+  const owner = imageMenuWindow();
+  let template, popup;
+  const Menu = { buildFromTemplate(items) { template = items; return { popup(options) { popup = options; } }; } };
+  const items = [{ id: "copy-image", label: "复制图像", enabled: true }, { id: "download-a-copy", label: "下载副本", enabled: true }];
+  const result = popupImageContextMenu(Menu, items, { x: 20, y: 30 }, owner.window);
+  let settled = false;
+  void result.then(() => { settled = true; });
+  assert.equal(popup.window, owner.window);
+  assert.equal(popup.x, 25);
+  assert.equal(popup.y, 38);
+  template[0].click();
+  await Promise.resolve();
+  assert.equal(settled, false);
+  popup.callback();
+  assert.equal(await result, "copy-image");
+  assert.equal(owner.focused(), 1);
+});
+
+test("image popup dismissal and owner destruction settle without choosing an image action", async () => {
+  for (const destroy of [false, true]) {
+    const owner = imageMenuWindow();
+    let popup;
+    const Menu = { buildFromTemplate() { return { popup(options) { popup = options; } }; } };
+    const result = popupImageContextMenu(Menu, [{ id: "copy-image", label: "复制图像", enabled: true }], { x: -1, y: 9999 }, owner.window);
+    assert.equal(popup.x, 0);
+    assert.equal(popup.y, 599);
+    if (destroy) owner.destroy(); else popup.callback();
+    assert.equal(await result, null);
+    assert.equal(owner.focused(), destroy ? 0 : 1);
+  }
+});
+
+test("image popup rejects command, path, duplicate and invalid coordinate payloads before opening", () => {
+  const owner = imageMenuWindow();
+  const Menu = { buildFromTemplate() { assert.fail("invalid payload reached the native menu"); } };
+  const item = { id: "copy-image", label: "复制图像", enabled: true };
+  for (const items of [[], [{ ...item, id: "run-command" }], [item, item], [{ ...item, path: "/tmp/file" }], [{ ...item, enabled: "yes" }]]) {
+    assert.throws(() => popupImageContextMenu(Menu, items, { x: 0, y: 0 }, owner.window), /Invalid image context menu/);
+  }
+  assert.throws(() => popupImageContextMenu(Menu, [item], { x: NaN, y: 0 }, owner.window), /Invalid image context menu/);
+  assert.equal(require("./security").assertIpcCapability("minicode:image:contextMenu"), "minicode:image:contextMenu");
 });

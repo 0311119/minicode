@@ -33,4 +33,4 @@ def test_run_session_start_once_noop_without_session_id():
 
     mgr.run_session_start = fake_run  # type: ignore[method-assign]
     result = asyncio.run(mgr.run_session_start_once(""))
-    assert result.feedback == ""
+    assert result.feedback is None

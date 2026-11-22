@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from http.server import ThreadingHTTPServer
 
 from backend.agent.provider_protocol import provider_raw_for_projection
 from backend.config import LLMSettings
@@ -19,6 +18,7 @@ from tests.fixtures.fake_provider_server import (
     ANTHROPIC_MCP_INPUT_SENTINEL,
     AUDIT_MARKER,
     FakeProviderHandler,
+    FakeProviderServer,
     OPENAI_ARGUMENT_SENTINEL,
     OPENAI_CITATION_URL,
     OPENAI_CODE_SENTINEL,
@@ -35,7 +35,7 @@ def test_loopback_provider_streams_survive_concurrent_load_and_project_only_safe
 
     STATE.reset()
     before = STATE.snapshot()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeProviderHandler)
+    server = FakeProviderServer(("127.0.0.1", 0), FakeProviderHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     port = int(server.server_address[1])
@@ -48,12 +48,14 @@ def test_loopback_provider_streams_survive_concurrent_load_and_project_only_safe
             model="gpt-5.5-audit",
             base_url=base_url,
             wire_api="responses",
+            proxy_mode="direct",
         )
     )
     anthropic = AnthropicAdapter(
         api_key="loopback-fake-key",
         model="claude-opus-audit",
         base_url=base_url,
+        proxy_mode="direct",
             )
     messages = [LLMMessage(role="user", content=AUDIT_MARKER)]
     tools = [

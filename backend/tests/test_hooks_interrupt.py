@@ -92,7 +92,8 @@ def test_interrupt_output_is_strict_and_never_controls_continuation(stdout, exit
     assert result.failed is not valid
     assert result.system_message == message
     assert not result.blocked and not result.prevent_continuation and not result.retry
-    assert result.additional_context == result.custom_instructions == result.feedback == ""
+    assert result.additional_context == result.custom_instructions == ""
+    assert result.feedback is None
     assert result.permission_decision == "" and result.updated_input is None
     assert result.run_summaries[0]["stdout"] == stdout
     assert execution_succeeded_for_once(HookEvent.INTERRUPT, execution, expected_event_name="interrupt") is valid

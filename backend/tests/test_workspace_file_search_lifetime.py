@@ -54,7 +54,7 @@ class InMemorySourceTransport:
 
 def captured_context(environment, workspace):
     roots = (workspace.as_uri(),)
-    config = EnvironmentConfig(permission_profile=PermissionProfile.disabled(), workspace_roots=roots)
+    config = EnvironmentConfig(permission_profile=PermissionProfile.disabled(), workspace_roots=roots, sandbox_mode="danger-full-access")
     selection = TurnEnvironmentSelection(environment.id, roots[0], roots, EnvironmentConfigState.ready(config))
     attachment = TurnEnvironment(selection, "Thread", EnvironmentLease(environment), {"platformOs": sys.platform})
     context = ToolExecutionContext(

@@ -419,7 +419,6 @@ def detect_project_type(cwd: Path) -> str:
 
 def build_static_environment_info(workspace_root: Path | None = None) -> str:
     del workspace_root
-    import platform
 
     is_windows = sys.platform == "win32"
     os_name = "Windows" if is_windows else (sys.platform or os.name)
@@ -431,8 +430,11 @@ def build_static_environment_info(workspace_root: Path | None = None) -> str:
     if is_windows:
         os_version = "Windows " + ".".join(map(str, sys.getwindowsversion().platform_version))
     else:
+        # Native uname preserves the host version without invoking platform
+        # probes while assembling the chat context.
+        uname = os.uname()
         os_version = " ".join(
-            part for part in (platform.system(), platform.release(), platform.version()) if part
+            part for part in (uname.sysname, uname.release, uname.version) if part
         ).strip()
     lines = [
         "## Environment",

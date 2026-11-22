@@ -50,6 +50,7 @@ from backend.llm.base import (
 from backend.llm.capabilities import capabilities_for_adapter
 from backend.llm.native_compaction import NATIVE_COMPACTION_TYPE, native_compaction_windows, require_native_context_origin, validate_compaction_window
 from backend.ids import new_uuid7
+from backend.hooks.models import HookContext
 from backend.skills.manager import SkillManager
 from backend.skills.executor import SkillExecutor
 from backend.agent.prompting import (
@@ -2851,8 +2852,20 @@ class ContextBuilder:
             }
         )
 
-    def append_developer_context(self, content: str) -> None:
-        self._history_store.append(LLMMessage(role="developer", content=content), raw_content=content)
+    def append_developer_context(
+        self, content: str, *, content_kind: str = "",
+        content_metadata: dict[str, Any] | None = None,
+    ) -> None:
+        self._history_store.append(
+            LLMMessage(role="developer", content=content, content_kind=content_kind,
+                content_metadata=deepcopy(content_metadata) if content_metadata is not None else {}),
+            raw_content=content,
+        )
+
+    def append_hook_contexts(self, contexts: tuple[HookContext, ...]) -> None:
+        for context in contexts:
+            self.append_developer_context(context.text, content_kind="hooks.additional_context",
+                content_metadata=context.metadata)
 
     def append_user_goal_update(self, *, objective: str | None = None, status: str | None = None,
         clear: bool = False, message_id: str | None = None, turn_id: str = "") -> LLMMessage:
@@ -2908,6 +2921,11 @@ class ContextBuilder:
         turn_id = self._tool_execution_context.turn_id if self._tool_execution_context is not None else ""
         self.guardian_evidence.record_transcript(GuardianTranscriptEntry(f"tool {tool_name}", content,
             turn_id=turn_id, message_id=tool_call_id))
+        post_output = result.post_tool_use_output
+        if post_output is not None:
+            result = ToolResult(content=post_output.feedback, is_error=post_output.should_block,
+                runtime_metadata={"_private_model_only": result.runtime_metadata.get("_private_model_only")})
+            content = result.content
         owner_conversation_id = str(conversation_id or self._conversation_id or "").strip()
         owner_workspace_root = workspace_root or self._workspace_root
         mcp_output = None
@@ -2940,7 +2958,7 @@ class ContextBuilder:
         # second time would hide the result contract behind another
         # unrelated preview file and leave two recovery mechanisms for one
         # result.
-        if mcp_output is None and code_mode_output is None and history_notes_output is None and native_tool_output is None and not result.artifact_id and not is_user_input_result:
+        if post_output is None and mcp_output is None and code_mode_output is None and history_notes_output is None and native_tool_output is None and not result.artifact_id and not is_user_input_result:
             content = try_persist_tool_result(
                 content,
                 tool_call_id,
@@ -2951,7 +2969,7 @@ class ContextBuilder:
 
         # Add a structured status prefix matching the tool-result format.
         status = "error" if result.is_error else "completed"
-        if mcp_output is None and code_mode_output is None and history_notes_output is None and native_tool_output is None and not is_user_input_result and not content.startswith("<persisted-output>"):
+        if post_output is None and mcp_output is None and code_mode_output is None and history_notes_output is None and native_tool_output is None and not is_user_input_result and not content.startswith("<persisted-output>"):
             content = (
                 f'<function_call_result status="{status}" call_id="{tool_call_id}">\n'
                 f"{content}\n"

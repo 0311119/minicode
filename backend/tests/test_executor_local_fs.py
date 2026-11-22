@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 
 import psutil
@@ -478,25 +480,62 @@ async def test_local_owner_close_cancels_inflight_open_and_keeps_original_descri
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX native byte paths")
 @pytest.mark.asyncio
-async def test_local_native_non_utf8_bytes_keep_source_uri_through_read_canonicalize_and_walk(tmp_path):
+async def test_local_non_utf8_source_uri_round_trip_obeys_actual_host_filesystem(tmp_path):
+    import errno
+    import sys
+
     from backend.workspace.executor_paths import ExecutorPath
 
     native_root = os.fsencode(tmp_path) + b"/raw-\xff"
-    os.mkdir(native_root)
     native = native_root + b"/content"
-    descriptor = os.open(native, os.O_CREAT | os.O_WRONLY, 0o600)
-    os.write(descriptor, b"raw-content")
-    os.close(descriptor)
     uri = ExecutorPath.from_native(native, convention="posix").uri
-    fs = LocalExecutorFileSystem()
-    assert await fs.read_file(uri, sandbox=None) == b"raw-content"
-    assert await fs.canonicalize(uri, sandbox=None) == uri
+    decoded = ExecutorPath.parse(uri)
+    assert "%FF" in uri
+    assert decoded.native_bytes() == native
+    assert os.fsencode(decoded.to_local_path()) == native
     root_uri = ExecutorPath.from_native(native_root, convention="posix").uri
-    result = await fs.walk(root_uri, {"maxDepth": 1, "maxDirectories": 10, "maxEntries": 10,
-        "followDirectorySymlinks": False}, sandbox=None)
-    assert result == {"entries": [{"path": uri, "kind": "file"}],
-                      "errors": [], "truncated": False}
-    await fs.close()
+    assert ExecutorPath.parse(root_uri).native_bytes() == native_root
+    fs = LocalExecutorFileSystem()
+    options = {"maxDepth": 1, "maxDirectories": 10, "maxEntries": 10,
+        "followDirectorySymlinks": False}
+    try:
+        if sys.platform == "darwin":
+            # Source's actual non-UTF8 filesystem tests are Linux-only:
+            # APFS rejects the name. Verify the real refusal and its lossless
+            # path through the executor, rather than claiming a round-trip.
+            with pytest.raises(OSError) as rejection:
+                os.mkdir(native_root)
+            assert rejection.value.errno == errno.EILSEQ
+            assert rejection.value.filename == native_root
+            root, content = Path(os.fsdecode(native_root)), Path(os.fsdecode(native))
+            for native_call, executor_call, expected_errno in (
+                (root.mkdir, lambda: fs.create_directory(root_uri, sandbox=None), errno.EILSEQ),
+                (content.read_bytes, lambda: fs.read_file(uri, sandbox=None), errno.ENOENT),
+                (lambda: content.resolve(strict=True), lambda: fs.canonicalize(uri, sandbox=None), errno.ENOENT),
+                (root.lstat, lambda: fs.walk(root_uri, options, sandbox=None), errno.ENOENT),
+            ):
+                with pytest.raises(OSError) as native_error:
+                    native_call()
+                with pytest.raises(OSError) as executor_error:
+                    await executor_call()
+                assert type(executor_error.value) is type(native_error.value)
+                assert executor_error.value.errno == native_error.value.errno == expected_errno
+                assert executor_error.value.args == native_error.value.args
+                assert executor_error.value.filename == native_error.value.filename
+                assert os.fsencode(executor_error.value.filename) in {native_root, native}
+            assert not fs.operations and not fs.files
+            return
+        os.mkdir(native_root)
+        descriptor = os.open(native, os.O_CREAT | os.O_WRONLY, 0o600)
+        os.write(descriptor, b"raw-content")
+        os.close(descriptor)
+        assert await fs.read_file(uri, sandbox=None) == b"raw-content"
+        assert await fs.canonicalize(uri, sandbox=None) == uri
+        result = await fs.walk(root_uri, options, sandbox=None)
+        assert result == {"entries": [{"path": uri, "kind": "file"}],
+                          "errors": [], "truncated": False}
+    finally:
+        await fs.close()
 
 
 @pytest.mark.asyncio

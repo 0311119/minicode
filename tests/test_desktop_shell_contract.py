@@ -29,17 +29,22 @@ def test_desktop_main_supports_single_instance_and_runtime_handlers() -> None:
     assert "minicode:menu:toggle-context" not in main_source
 
 
-def test_desktop_main_uses_frameless_workbench_chrome() -> None:
+def test_desktop_main_uses_native_macos_controls_and_frameless_other_platforms() -> None:
     window_manager = Path("desktop/window-manager.js")
     if window_manager.exists():
         source = window_manager.read_text(encoding="utf-8")
     else:
         source = Path("desktop/main.js").read_text(encoding="utf-8")
 
-    assert "frame: false" in source
+    assert ": { frame: false }" in source
     assert "resizable: true" in source
     assert "maximizable: true" in source
-    assert "titleBarStyle" not in source
+    assert 'process.platform === "darwin"' in source
+    assert 'titleBarStyle: "hiddenInset"' in source
+    assert "trafficLightPosition" in source
+    assert "contextIsolation: true" in source
+    assert "nodeIntegration: false" in source
+    assert "sandbox: true" in source
     assert "titleBarOverlay" not in source
     assert 'backgroundColor: "#080808"' in source or "backgroundColor" in source
     # GPU settings can be in main.js

@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any, Awaitable, Callable, Iterable
 
 from backend.hooks.runners import HookExecutionError, HookExecutionResult
+from backend.hooks.models import unknown_context_metadata
 
 from backend.hooks.policy import event_policy
 from backend.hooks.value_utils import parse_json_object
@@ -91,6 +92,7 @@ class HookExecution:
     execution_failed: bool = False
     semantic_stdout: str | None = None
     permission_grant_allowed: bool = True
+    context_metadata: dict[str, Any] = field(default_factory=unknown_context_metadata)
 
     @cached_property
     def json_output(self) -> dict[str, Any] | None:
@@ -149,34 +151,20 @@ async def execute_handlers(
     async def run_one(
         configured_order: int,
         entry: Any,
-    ) -> tuple[int, Any, str, str, int, int, bool, str | None]:
+    ) -> tuple[int, Any, HookExecutionResult, int, bool]:
         started = time.monotonic()
         execution_failed = False
-        semantic_stdout = None
         try:
             result = await execute(entry)
-            stdout = result.stdout
-            stderr = result.stderr
-            exit_code = result.exit_code
-            semantic_stdout = result.semantic_stdout
         except asyncio.CancelledError:
             raise
         except HookExecutionError as exc:
-            stdout, stderr, exit_code = "", f"Hook execution failed: {exc}", 1
+            result = HookExecutionResult("", f"Hook execution failed: {exc}", 1)
             execution_failed = True
         except Exception as exc:
-            stdout, stderr, exit_code = "", f"Hook execution failed: {exc}", 1
+            result = HookExecutionResult("", f"Hook execution failed: {exc}", 1)
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
-        return (
-            configured_order,
-            entry,
-            stdout,
-            stderr,
-            exit_code,
-            duration_ms,
-            execution_failed,
-            semantic_stdout,
-        )
+        return configured_order, entry, result, duration_ms, execution_failed
 
     tasks = [
         asyncio.create_task(run_one(configured_order, entry))
@@ -191,25 +179,23 @@ async def execute_handlers(
             (
                 configured_order,
                 entry,
-                stdout,
-                stderr,
-                exit_code,
+                result,
                 duration_ms,
                 execution_failed,
-                semantic_stdout,
             ) = await future
             completed.append(
                 HookExecution(
                     entry=entry,
-                    stdout=stdout,
-                    stderr=stderr,
-                    exit_code=exit_code,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    exit_code=result.exit_code,
                     configured_order=configured_order,
                     completion_order=completion_order,
                     duration_ms=duration_ms,
                     execution_failed=execution_failed,
-                    semantic_stdout=semantic_stdout,
+                    semantic_stdout=result.semantic_stdout,
                     permission_grant_allowed=permission_grant_allowed(entry),
+                    context_metadata=result.context_metadata,
                 )
             )
             completion_order += 1

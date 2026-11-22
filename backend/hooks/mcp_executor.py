@@ -6,11 +6,18 @@ import json
 import re
 import time
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any
 
 from backend.hooks.runners import HookExecutionError
 
 _PLACEHOLDER = re.compile(r"\$\{([^{}]+)\}")
+
+
+@dataclass(frozen=True)
+class HookMcpOutput:
+    text: str
+    source_tool_namespace: str | None
 
 
 def expand_mcp_input(template: dict[str, Any], hook_input: dict[str, Any]) -> dict[str, Any]:
@@ -51,7 +58,7 @@ class HookMcpExecutor:
 
     async def execute(
         self, *, server: str, tool: str, input: dict[str, Any], timeout: float, tool_context: Any,
-    ) -> str:
+    ) -> HookMcpOutput:
         config = self.manager.get_server_config(server)
         if config is None or not config.enabled:
             raise HookExecutionError(f"MCP hook server is not enabled: {server}")
@@ -66,6 +73,9 @@ class HookMcpExecutor:
         client = self.manager.get_client(server)
         if not any(item.name == tool for item in self.manager.get_all_tools().get(server, ())):
             raise HookExecutionError(f"MCP hook tool is not enabled: {server}/{tool}")
+        registry = tool_context.tool_registry
+        mcp_registry = registry.mcp_tool_registry if registry is not None else None
+        namespace = mcp_registry.source_tool_namespace(server, tool, manager=self.manager) if mcp_registry is not None else None
         context = tool_context
         run = context.run_context
         capabilities = run.environment_capabilities
@@ -105,4 +115,4 @@ class HookMcpExecutor:
         )
         if result.is_error:
             raise HookExecutionError(f"MCP tool returned an error: {text}")
-        return text
+        return HookMcpOutput(text, namespace)

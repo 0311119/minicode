@@ -135,6 +135,8 @@ _TOOL_USE_OPTIONAL_FIELDS = (
 )
 
 _TOOL_RESULT_OPTIONAL_FIELDS = (
+    "mcp_source",
+    "mcp_result",
     "mcp_app",
     "mcp_app_resource_uri",
     "mcp_app_ui",
@@ -277,7 +279,7 @@ def tool_result_journal_payload(
             payload[field_name] = deepcopy(event_data[field_name])
     # These are model-history bodies added by the private journal recorder;
     # public tool events carry only their display summary.
-    for field_name in ("model_content", "mcp_output", "code_mode_output", "tool_search_output", "history_notes_output", "native_tool_output"):
+    for field_name in ("model_content", "model_is_error", "mcp_output", "code_mode_output", "tool_search_output", "history_notes_output", "native_tool_output"):
         if field_name in event_data:
             payload[field_name] = deepcopy(event_data[field_name])
     return payload
@@ -1143,7 +1145,8 @@ class ExecutionJournal:
                         **({"private_model_only": True} if payload.get("private_model_only") is True else {}),
                         "name": str(payload.get("tool_name") or payload.get("name") or "tool"),
                         "tool_call_id": call_id,
-                        **({"is_error": payload["is_error"]} if "is_error" in payload else {}),
+                        **({"is_error": payload["model_is_error"]} if "model_is_error" in payload else
+                            {"is_error": payload["is_error"]} if "is_error" in payload else {}),
                         **{field: deepcopy(payload[field]) for field in ("mcp_output", "code_mode_output", "tool_search_output", "history_notes_output", "native_tool_output") if field in payload},
                     }
                 )

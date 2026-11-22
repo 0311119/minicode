@@ -34,9 +34,10 @@ function windowFixture(t) {
   class Window extends EventEmitter {
     static getFocusedWindow() { return focused; }
     constructor(options) {
-      super(); this.options = options; this.dead = false; this.shows = 0; this.sent = [];
+      super(); this.options = options; this.dead = false; this.shows = 0; this.sent = []; this.zoomFactor = 1;
       this.webContents = Object.assign(new EventEmitter(), {
         mainFrame: {}, setWindowOpenHandler() {}, getZoomLevel: () => 0, setZoomLevel() {},
+        getZoomFactor: () => this.zoomFactor, setZoomFactor: (value) => { this.zoomFactor = value; },
         reload: () => { this.reloads = (this.reloads || 0) + 1; },
         reloadIgnoringCache: () => { this.forceReloads = (this.forceReloads || 0) + 1; },
         send: (channel, payload) => this.sent.push({ channel, payload }),
@@ -46,9 +47,12 @@ function windowFixture(t) {
     isMinimized() { return false; }
     isVisible() { return this.shows > 0; }
     isMaximized() { return this.maximized === true; }
+    isFullScreen() { return this.fullScreen === true; }
     isFocused() { return focused === this; }
+    setWindowButtonPosition(position) { this.windowButtonPosition = position; }
     maximize() { this.maximized = true; this.emit("maximize"); }
     unmaximize() { this.maximized = false; this.emit("unmaximize"); }
+    setFullScreen(value) { this.fullScreen = value; this.emit(value ? "enter-full-screen" : "leave-full-screen"); }
     show() { this.shows++; }
     focus() { focused = this; }
     getBounds() { return { x: 10, y: 20, width: 1200, height: 800 }; }
@@ -244,7 +248,8 @@ test("native restored/maximize/unmaximize state follows its own renderer even wh
     on: (channel, handler) => handlers.set(channel, handler),
     handle: (channel, handler) => handlers.set(channel, handler),
   } } });
-  ipc.init({ getWindowForSender: manager.getWindowForSender, getWindowRecord: manager.getWindowRecord });
+  ipc.init({ getWindowForSender: manager.getWindowForSender, getWindowRecord: manager.getWindowRecord,
+    getWindowState: manager.getWindowState });
   ipc.registerIpcHandlers();
   const primarySender = { sender: primary.webContents, senderFrame: primary.webContents.mainFrame };
   const secondarySender = { sender: secondary.webContents, senderFrame: secondary.webContents.mainFrame };
@@ -277,6 +282,52 @@ test("native restored/maximize/unmaximize state follows its own renderer even wh
   assert.throws(() => getState({ ...secondarySender, senderFrame: {} }), { code: "ERR_UNTRUSTED_IPC_SENDER" });
   secondary.close();
   assert.throws(() => getState(secondarySender), { code: "ERR_UNTRUSTED_IPC_SENDER" });
+});
+
+test("fullscreen and real zoom project only to their window owner through the same IPC state", async (t) => {
+  const { manager } = windowFixture(t);
+  const primary = await manager.createMainWindow(), secondary = await manager.createNewWindow();
+  manager.focusMainWindow(primary);
+  const handlers = new Map();
+  const ipc = load("ipc-handlers.js", { electron: { ipcMain: {
+    on: (channel, handler) => handlers.set(channel, handler),
+    handle: (channel, handler) => handlers.set(channel, handler),
+  } } });
+  ipc.init({ getWindowForSender: manager.getWindowForSender, getWindowRecord: manager.getWindowRecord,
+    getWindowState: manager.getWindowState });
+  ipc.registerIpcHandlers();
+  const getState = win => handlers.get("minicode:window:state")({ sender: win.webContents, senderFrame: win.webContents.mainFrame });
+  const publications = win => win.sent.filter(event => event.channel === "minicode:window:state");
+  const primaryBefore = publications(primary).length;
+  assert.deepEqual({ ...getState(secondary) }, { isMaximized: false, isFocused: false, isFullScreen: false, zoomFactor: 1 });
+  if (process.platform === "darwin") {
+    assert.equal(primary.options.titleBarStyle, "hiddenInset");
+    assert.equal(primary.options.acceptFirstMouse, true);
+    assert.deepEqual({ ...primary.options.trafficLightPosition }, { x: 16, y: 16 });
+    assert.deepEqual({ ...secondary.options.trafficLightPosition }, { x: 16, y: 16 });
+  }
+
+  secondary.setFullScreen(true);
+  assert.deepEqual({ ...publications(secondary).at(-1).payload }, { isMaximized: false, isFocused: false, isFullScreen: true, zoomFactor: 1 });
+  secondary.webContents.setZoomFactor(.8);
+  secondary.webContents.emit("zoom-changed", {}, "out");
+  assert.deepEqual({ ...publications(secondary).at(-1).payload }, { isMaximized: false, isFocused: false, isFullScreen: true, zoomFactor: .8 });
+  if (process.platform === "darwin") assert.deepEqual({ ...secondary.windowButtonPosition }, { x: 16, y: 11 });
+  assert.deepEqual({ ...getState(secondary) }, { ...publications(secondary).at(-1).payload });
+  secondary.setFullScreen(false);
+  assert.deepEqual({ ...publications(secondary).at(-1).payload }, { isMaximized: false, isFocused: false, isFullScreen: false, zoomFactor: .8 });
+  assert.equal(publications(primary).length, primaryBefore);
+  assert.deepEqual({ ...getState(primary) }, { isMaximized: false, isFocused: true, isFullScreen: false, zoomFactor: 1 });
+  secondary.webContents.setZoomFactor(1.25);
+  manager.publishWindowState(secondary);
+  assert.deepEqual({ ...publications(secondary).at(-1).payload }, { isMaximized: false, isFocused: false, isFullScreen: false, zoomFactor: 1.25 });
+  if (process.platform === "darwin") assert.deepEqual({ ...secondary.windowButtonPosition }, { x: 16, y: 22 });
+  assert.equal(publications(primary).length, primaryBefore);
+  const popout = await manager.createNewWindow({ windowOwnerId: "popout", popout: true });
+  if (process.platform === "darwin") {
+    assert.equal(popout.options.titleBarStyle, "hiddenInset");
+    assert.deepEqual({ ...popout.options.trafficLightPosition }, { x: 16, y: 16 });
+  }
 });
 
 test("blocked native closes and reloads replay only their own current unload intent", async (t) => {
@@ -321,7 +372,8 @@ function resourceWindows() {
 
 test("same-conversation browser tabs remain independent across windows and late closed work cannot publish", async () => {
   const windows = resourceWindows();
-  let sequence = 0, resolveDns;
+  let sequence = 0, resolveDns, signalDnsStarted;
+  const dnsStarted = new Promise(resolve => { signalDnsStarted = resolve; });
   class View {
     constructor() {
       this.bounds = { x: 0, y: 0, width: 0, height: 0 };
@@ -337,7 +389,8 @@ test("same-conversation browser tabs remain independent across windows and late 
     setVisible(value) { this.visible = value; }
   }
   const browser = load("embedded-browser-manager.js", { electron: { WebContentsView: View, app: {}, dialog: {} } });
-  browser.init({ getWindowByInstanceId: (instance) => windows.get(instance), lookupHostAddresses: () => new Promise((resolve) => { resolveDns = resolve; }) });
+  browser.init({ getWindowByInstanceId: (instance) => windows.get(instance),
+    lookupHostAddresses: () => new Promise((resolve) => { resolveDns = resolve; signalDnsStarted(); }) });
   const payload = { id: "same-tab", conversation_id: "same-conversation", url: "about:blank" };
   await browser.create({ ...payload, window_instance_id: "instance-a" });
   await browser.create({ ...payload, window_instance_id: "instance-b" });
@@ -349,6 +402,7 @@ test("same-conversation browser tabs remain independent across windows and late 
   assert.equal(windows.get("instance-b").children[0].visible, true);
   const oldContents = windows.get("instance-a").children[0].webContents;
   const late = browser.create({ ...payload, id: "late-tab", window_instance_id: "instance-a", url: "https://example.com" });
+  await dnsStarted;
   browser.releaseWindow("instance-a");
   windows.delete("instance-a");
   resolveDns([{ address: "93.184.216.34", family: 4 }]);

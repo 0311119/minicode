@@ -8,6 +8,7 @@ from backend.agent.context import ContextBuilder
 from backend.config import TokenBudget
 from backend.services.context_budget import build_context_budget_snapshot, manage_context_budget
 from backend.hooks.manager import HookEvent, HookResult
+from backend.hooks.models import HookContext
 from backend.tests.test_codex_context_window import WindowModel
 
 
@@ -220,7 +221,7 @@ def test_compact_hook_messages_are_visible_without_becoming_model_instructions()
 
         async def run_post_compact(self, **_kwargs):
             return HookResult(
-                additional_context="post-compact context",
+                additional_contexts=(HookContext("post-compact context"),),
                 system_message="post-compact system note",
             )
 

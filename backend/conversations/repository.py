@@ -52,6 +52,7 @@ from .public_projection import (
     project_public_conversation,
     project_public_transcript,
     project_public_transcript_message,
+    project_public_tool_call,
     project_transcript_page,
     project_tool_window,
     project_tool_items,
@@ -1026,6 +1027,7 @@ class ConversationRepository:
                     -1,
                 )
             if replace_index >= 0:
+                merge_message_delegations(record.transcript[replace_index], next_message)
                 record.transcript[replace_index] = next_message
             else:
                 record.transcript.append(next_message)
@@ -1066,6 +1068,7 @@ class ConversationRepository:
                     -1,
                 )
             if replace_index >= 0:
+                merge_message_delegations(record.transcript[replace_index], next_message)
                 record.transcript[replace_index] = next_message
             else:
                 record.transcript.append(next_message)
@@ -1259,7 +1262,7 @@ class ConversationRepository:
             changed = False
             for tool in records:
                 if tool["id"] == tool_call_id:
-                    tool["delegations"] = merge_delegation_facts(tool.get("delegations", []), [delegation])
+                    tool["delegations"] = merge_delegation_facts(tool.get("delegations", []), project_public_tool_call({"delegations": [delegation]})["delegations"])
                     changed = True
             if not changed:
                 return False
@@ -1358,6 +1361,7 @@ class ConversationRepository:
                     if block.get("type") == "realtime"]
                 if realtime_blocks and not next_message.get("blocks"):
                     next_message["blocks"] = realtime_blocks
+                merge_message_delegations(record.transcript[replace_index], next_message)
                 record.transcript[replace_index] = next_message
             else:
                 record.transcript.append(next_message)
@@ -1667,10 +1671,10 @@ class ConversationRepository:
         previous_project = conversation_project_key(record)
         previous_directory = record.worktree_path or record.workspace_root
         if record.worktree_path and record.worktree_path != worktree_path:
-            from backend.conversations.thread_resources import worktree_identity
-            previous_identity = worktree_identity(record.worktree_path)
+            from backend.conversations.thread_resources import worktree_identity_keys
+            previous_identities = worktree_identity_keys(record.worktree_path)
             record.resource_references = [item for item in record.resource_references
-                if item["attachment_type"] != "worktree" or item["identity_key"] != previous_identity]
+                if item["attachment_type"] != "worktree" or item["identity_key"] not in previous_identities]
         if execution_cwd is not None:
             record.execution_cwd = str(Path(execution_cwd).expanduser().resolve())
         elif not record.execution_cwd:
@@ -1751,15 +1755,17 @@ class ConversationRepository:
 
     def unregister_worktree(self, conversation_id: str, *, path: str) -> ConversationRecord | None:
         from backend.atomic_io import canonical_file_path_key
+        from backend.conversations.thread_resources import worktree_identity_keys
 
-        path_key = canonical_file_path_key(path)
+        path_key, identity = worktree_identity_keys(path)
+        identities = {path_key, identity}
         def mutate(record: ConversationRecord) -> None:
             record.worktree_registrations = [
                 entry for entry in record.worktree_registrations
                 if canonical_file_path_key(entry["path"]) != path_key
             ]
             record.resource_references = [item for item in record.resource_references
-                if item["attachment_type"] != "worktree" or item["identity_key"] != path_key]
+                if item["attachment_type"] != "worktree" or item["identity_key"] not in identities]
 
         return self._mutate_meta(conversation_id, mutate)
 

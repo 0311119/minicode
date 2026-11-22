@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +12,7 @@ from backend.agent.loop_preflight import prepare_turn_input
 from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
 from backend.hooks import manager as hook_manager_module
 from backend.hooks.runtime import run_session_end_hook
+from backend.hooks.models import HookContext
 from backend.hooks.manager import (
     HookEvent,
     HookManager,
@@ -29,7 +32,7 @@ def _hook(command: str, *, matcher: str = ".*") -> dict[str, object]:
 
 
 def _command(script: Path) -> str:
-    return f'python "{script}"'
+    return shlex.join((sys.executable, str(script)))
 
 
 def test_hook_manager_parses_canonical_minicode_configuration() -> None:
@@ -226,10 +229,13 @@ def test_stop_hook_uses_codex_fields_and_drops_tool_results(tmp_path: Path) -> N
 
 
 def test_hook_result_properties() -> None:
+    assert not HookResult().has_feedback
+    assert not HookResult(feedback=None).has_feedback
+    assert HookResult(feedback="").has_feedback
+    assert HookResult(feedback="  ").has_feedback
     assert HookResult(feedback="fix this").has_feedback
-    assert not HookResult(feedback="  ").has_feedback
-    assert HookResult(additional_context="context").has_additional_context
-    assert not HookResult(additional_context=" ").has_additional_context
+    assert HookResult(additional_contexts=(HookContext("context"),)).has_additional_context
+    assert not HookResult(additional_contexts=(HookContext(" "),)).has_additional_context
     assert HookResult(updated_input={}).has_updated_input
     assert not HookResult().has_updated_input
 

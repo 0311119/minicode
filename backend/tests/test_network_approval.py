@@ -328,7 +328,8 @@ def native_policy(host, **controller):
             "allow_upstream_proxy": False, "allow_local_binding": True, "domains": {}, **controller},
         "requirements": None, "environmentPolicy": None,
         "permissionProfile": executor_permission_profile(profile),
-        "platformOs": "windows" if sys.platform == "win32" else sys.platform, "windowsSandbox": "disabled", "execPolicySources": []}
+        "platformOs": "windows" if sys.platform == "win32" else "macos" if sys.platform == "darwin" else sys.platform,
+        "windowsSandbox": "disabled", "execPolicySources": []}
 
 
 def native_runtime():

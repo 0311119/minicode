@@ -1,0 +1,245 @@
+{
+  "tool_call": {
+    "id": "source-call",
+    "name": "mcp__actual_source__raw_tool",
+    "args": {}
+  },
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Actual response 原始结果",
+        "annotations": {
+          "audience": [
+            "user"
+          ]
+        },
+        "_meta": {
+          "block-owner": "retained"
+        }
+      },
+      {
+        "type": "resource_link",
+        "uri": "https://source.example/report",
+        "name": "Actual report",
+        "mimeType": "text/plain",
+        "description": "Actual link description"
+      },
+      {
+        "type": "resource",
+        "resource": {
+          "uri": "https://source.example/report#excerpt",
+          "mimeType": "text/plain",
+          "text": "Actual embedded excerpt"
+        },
+        "annotations": {
+          "audience": [
+            "user"
+          ]
+        }
+      },
+      {
+        "type": "image",
+        "data": "AA==",
+        "mimeType": "image/png",
+        "_meta": {
+          "codex/imageDetail": "original"
+        }
+      },
+      {
+        "type": "audio",
+        "data": "AA==",
+        "mimeType": "audio/wav"
+      },
+      {
+        "type": "future-block",
+        "payload": {
+          "nested": [
+            null,
+            true,
+            7,
+            "retained"
+          ]
+        }
+      },
+      null,
+      42,
+      [
+        "future JSON array",
+        false
+      ]
+    ],
+    "structuredContent": {
+      "rows": [
+        {
+          "id": 1,
+          "title": "原始内容"
+        }
+      ],
+      "nullable": null,
+      "ordered": [
+        3,
+        1,
+        2
+      ]
+    },
+    "isError": false,
+    "_meta": {
+      "openai/resourceActivities": {
+        "version": 1,
+        "resources": [
+          {
+            "id": "actual-report",
+            "url": "https://source.example/report",
+            "title": "Actual report",
+            "activities": [
+              "read",
+              "updated"
+            ]
+          }
+        ]
+      },
+      "openai/toolSource": {
+        "version": 1,
+        "providers": [
+          {
+            "id": "source",
+            "title": "Actual source",
+            "accessMode": "connected"
+          }
+        ]
+      },
+      "private/authentication": "host-only"
+    },
+    "vendor/public-extension": {
+      "original": [
+        1,
+        null,
+        {
+          "opaque": "retained"
+        }
+      ]
+    }
+  },
+  "public_result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Actual response 原始结果",
+        "annotations": {
+          "audience": [
+            "user"
+          ]
+        },
+        "_meta": {
+          "block-owner": "retained"
+        }
+      },
+      {
+        "type": "resource_link",
+        "uri": "https://source.example/report",
+        "name": "Actual report",
+        "mimeType": "text/plain",
+        "description": "Actual link description"
+      },
+      {
+        "type": "resource",
+        "resource": {
+          "uri": "https://source.example/report#excerpt",
+          "mimeType": "text/plain",
+          "text": "Actual embedded excerpt"
+        },
+        "annotations": {
+          "audience": [
+            "user"
+          ]
+        }
+      },
+      {
+        "type": "image",
+        "data": "AA==",
+        "mimeType": "image/png",
+        "_meta": {
+          "codex/imageDetail": "original"
+        }
+      },
+      {
+        "type": "audio",
+        "data": "AA==",
+        "mimeType": "audio/wav"
+      },
+      {
+        "type": "future-block",
+        "payload": {
+          "nested": [
+            null,
+            true,
+            7,
+            "retained"
+          ]
+        }
+      },
+      null,
+      42,
+      [
+        "future JSON array",
+        false
+      ]
+    ],
+    "structuredContent": {
+      "rows": [
+        {
+          "id": 1,
+          "title": "原始内容"
+        }
+      ],
+      "nullable": null,
+      "ordered": [
+        3,
+        1,
+        2
+      ]
+    },
+    "isError": false,
+    "vendor/public-extension": {
+      "original": [
+        1,
+        null,
+        {
+          "opaque": "retained"
+        }
+      ]
+    }
+  },
+  "mcp_source": {
+    "server": "actual source",
+    "tool": "raw/tool",
+    "plugin_id": "fixture@local",
+    "result_meta": {
+      "openai/resourceActivities": {
+        "version": 1,
+        "resources": [
+          {
+            "id": "actual-report",
+            "url": "https://source.example/report",
+            "title": "Actual report",
+            "activities": [
+              "read",
+              "updated"
+            ]
+          }
+        ]
+      },
+      "openai/toolSource": {
+        "version": 1,
+        "providers": [
+          {
+            "id": "source",
+            "title": "Actual source",
+            "accessMode": "connected"
+          }
+        ]
+      }
+    }
+  }
+}

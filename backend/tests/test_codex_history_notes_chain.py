@@ -143,8 +143,10 @@ class OrdinaryRead(BaseTool):
 
 
 @asynccontextmanager
-async def sdk_fixture(tmp_path, server, *, ordinary_error=False, captured=True, session_id="notes-source-sdk"):
+async def sdk_fixture(tmp_path, server, *, ordinary_error=False, captured=True, session_id="notes-source-sdk", truncation_policy=None):
     model_runtime, model, storage = notes_runtime(tmp_path, server.url)
+    if truncation_policy is not None:
+        model = replace(model, truncation_policy=truncation_policy)
     await model_runtime.refresh_provider_auth(model.provider, publish_snapshot=False)
     spec = model_runtime.resolve_adapter_spec(model.provider, model.id)
     settings = LLMSettings(api_key=spec.api_key, provider=model.provider, model=model.id,
@@ -332,18 +334,23 @@ def test_notes_namespace_http_sdk_private_body_journal_and_cold_replay(tmp_path,
 
 
 def test_notes_are_model_only_and_absent_from_actual_code_vm_inventory(tmp_path):
-    script = 'text(ALL_TOOLS.map(tool=>tool.name));'
+    script = ('text([ALL_TOOLS.some(tool=>tool.name==="read_file"),'
+        'ALL_TOOLS.filter(tool=>/^(history|notes)__/.test(tool.name)).map(tool=>tool.name)]);')
     item = {"type": "custom_tool_call", "id": "cell-item", "call_id": "cell-call", "name": "tool_exec", "input": script, "status": "completed"}
     with service_chain([[response([item], "code")], [final()]], note_result={"encrypted_output": PRIVATE_CIPHER}) as server:
         async def scenario():
-            async with sdk_fixture(tmp_path, server) as fixture:
+            async with sdk_fixture(tmp_path, server, truncation_policy={"mode": "tokens", "limit": 4096}) as fixture:
                 state, events = await submit(fixture)
                 assert_public(events, fixture.registry, allow_ordinary=False)
                 assert PRIVATE_NAMES <= set(fixture.registry.list_tools())
                 assert not any(not request["path"].endswith("/thread_hint") for request in server.note_requests)
                 body = next(item["output"] for item in server.model_requests[1]["body"]["input"] if item.get("type") == "custom_tool_call_output")
-                names = json.loads(body[-1]["text"])
-                assert "read_file" in names and PRIVATE_NAMES.isdisjoint(names)
+                public_read, private_names = json.loads(body[-1]["text"])
+                # Inspect the actual VM catalog before the model's 17-token history truncation.
+                assert fixture.registry.get_tool("read_file") is fixture.ordinary
+                assert public_read is True
+                assert not private_names
+                assert PRIVATE_NAMES.isdisjoint(private_names)
                 assert not any(record.tool_name in PRIVATE_NAMES for record in state.tool_calls)
         asyncio.run(scenario())
 

@@ -341,7 +341,7 @@ _TOOL_TURN_SCOPED_EVENT_TYPES = {
 def _reply_attachments_from_tool_calls(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collect verified deliverables for transcript restoration after restart."""
     attachments: list[dict[str, Any]] = []
-    seen_paths: set[str] = set()
+    seen_paths: dict[str, int] = {}
     for record in records:
         output_files = record.get("outputFiles") or record.get("output_files")
         if not isinstance(output_files, list):
@@ -351,17 +351,26 @@ def _reply_attachments_from_tool_calls(records: list[dict[str, Any]]) -> list[di
                 continue
             path = str(item.get("path") or "").strip()
             path_key = _attachment_path_key(path)
-            if not path or path_key in seen_paths:
+            if not path:
                 continue
-            seen_paths.add(path_key)
             try:
                 size = max(0, int(item.get("size") or 0))
             except (TypeError, ValueError):
                 size = 0
+            if path_key in seen_paths:
+                if item.get("purpose") == "output":
+                    attachments[seen_paths[path_key]].update({
+                        "path": path, "size": size,
+                        "is_image": bool(item.get("isImage", item.get("is_image", False))),
+                        "purpose": "output",
+                    })
+                continue
+            seen_paths[path_key] = len(attachments)
             attachments.append({
                 "path": path,
                 "size": size,
                 "is_image": bool(item.get("isImage", item.get("is_image", False))),
+                "purpose": "output" if item.get("purpose") == "output" else "tool_result",
             })
     return attachments
 
@@ -6536,7 +6545,14 @@ class SessionAgentRunnerMixin:
             terminal_conversation_committed = False
             assistant_message: dict[str, Any] | None = None
             new_summary: str | None = None
-            if terminal_projection_owned and (
+            # A regeneration candidate becomes durable with atomic user
+            # admission. Before that boundary, its terminal is already owned
+            # by the run journal and events; it cannot rewrite saved history.
+            terminal_conversation_projection_ready = terminal_projection_owned and (
+                run_metadata.get("_retry_projection") is None
+                or run_metadata.get("_turn_admitted", False)
+            )
+            if terminal_conversation_projection_ready and (
                 not parent_notification_only
                 or assistant_content
                 or assistant_blocks
@@ -6592,7 +6608,7 @@ class SessionAgentRunnerMixin:
                         compaction_summary=conversation.compaction_summary or "",
                     )
 
-            if terminal_projection_owned:
+            if terminal_conversation_projection_ready:
                 terminal_projection_started = True
                 terminal_fences = self.ui_agent_state_store.terminal_fences
                 terminal_fences[conversation.id] = assistant_message_id

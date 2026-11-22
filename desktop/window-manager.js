@@ -20,6 +20,10 @@ const DEFAULT_WINDOW_STATE = {
   isMaximized: false,
 };
 
+function windowButtonPosition(zoomFactor) {
+  return { x: 16, y: Math.round((46 * zoomFactor - 14) / 2) };
+}
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -287,7 +291,9 @@ async function createNewWindow({ conversationId = null, restoreLastConversation 
     resizable: true,
     maximizable: true,
     show: false,
-    frame: false,
+    ...(process.platform === "darwin"
+      ? { titleBarStyle: "hiddenInset", trafficLightPosition: windowButtonPosition(1), acceptFirstMouse: true }
+      : { frame: false }),
     autoHideMenuBar: true,
     backgroundColor: "#080808",
     title: "MiniCode",
@@ -372,11 +378,14 @@ async function createNewWindow({ conversationId = null, restoreLastConversation 
     }
     return { action: "deny" };
   });
-  const publishWindowState = () => mainWindow.webContents.send("minicode:window:state", { isMaximized: mainWindow.isMaximized(), isFocused: mainWindow.isFocused() });
-  mainWindow.on("maximize", publishWindowState);
-  mainWindow.on("unmaximize", publishWindowState);
-  mainWindow.on("focus", publishWindowState);
-  mainWindow.on("blur", publishWindowState);
+  const publishState = () => publishWindowState(mainWindow);
+  mainWindow.on("maximize", publishState);
+  mainWindow.on("unmaximize", publishState);
+  mainWindow.on("focus", publishState);
+  mainWindow.on("blur", publishState);
+  mainWindow.on("enter-full-screen", publishState);
+  mainWindow.on("leave-full-screen", publishState);
+  mainWindow.webContents.on("zoom-changed", publishState);
 
   mainWindow.webContents.on("will-navigate", (event, url) => {
     if (isTrustedRendererUrl(target, url)) return;
@@ -409,6 +418,21 @@ async function createNewWindow({ conversationId = null, restoreLastConversation 
 // ---------------------------------------------------------------------------
 // Accessors
 // ---------------------------------------------------------------------------
+
+function getWindowState(win) {
+  return {
+    isMaximized: win.isMaximized(),
+    isFocused: win.isFocused(),
+    isFullScreen: win.isFullScreen(),
+    zoomFactor: win.webContents.getZoomFactor(),
+  };
+}
+
+function publishWindowState(win) {
+  const state = getWindowState(win);
+  if (process.platform === "darwin") win.setWindowButtonPosition(windowButtonPosition(state.zoomFactor));
+  win.webContents.send("minicode:window:state", state);
+}
 
 function getMainWindow() {
   const records = Array.from(mainWindows.values());
@@ -487,6 +511,8 @@ module.exports = {
 
   // Window state
   readWindowState: readWindowStatePublic,
+  getWindowState,
+  publishWindowState,
   persistWindowState,
   queueWindowStatePersist,
   clearWindowStateSaveTimer,

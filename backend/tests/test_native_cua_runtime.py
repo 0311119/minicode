@@ -175,7 +175,7 @@ async def native_companion(tmp_path, monkeypatch, *, choice, app_access=None, bl
 
     backend = LocalExecutionEnvironmentBackend()
     environments = EnvironmentManager(tmp_path, local_backend=backend)
-    config = EnvironmentConfig(PermissionProfile.disabled(), (tmp_path.as_uri(),))
+    config = EnvironmentConfig(PermissionProfile.disabled(), (tmp_path.as_uri(),), sandbox_mode="danger-full-access")
     async def resolve(selection, config, environment, info):
         return config
     thread = ThreadEnvironments(environments, ThreadEnvironmentDefaults(config, "disabled"), resolve_config=resolve)

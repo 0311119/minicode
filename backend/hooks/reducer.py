@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Iterable
 
 from backend.hooks.dispatcher import HookExecution
+from backend.hooks.models import HookContext
 from backend.hooks.policy import SuccessfulOutput, event_policy
 
 logger = logging.getLogger(__name__)
@@ -23,13 +25,12 @@ class HookReduction:
     blocked: bool = False
     failed: bool = False
     message: str = ""
-    feedback: str = ""
+    feedback: str | None = None
     stdout: str = ""
     errors: tuple[str, ...] = ()
     permission_decision: str = ""
     permission_decision_reason: str = ""
-    additional_context: str = ""
-    additional_context_items: tuple[tuple[str, Any], ...] = ()
+    additional_context_items: tuple[tuple[HookContext, Any], ...] = ()
     custom_instructions: str = ""
     updated_input: Any = None
     updated_mcp_tool_output: Any = None
@@ -43,6 +44,10 @@ class HookReduction:
     elicitation_action: str = ""
     elicitation_content: Any = None
     run_summaries: tuple[dict[str, Any], ...] = ()
+
+    @property
+    def additional_context(self) -> str:
+        return "\n\n".join(context.text for context, _ in self.additional_context_items)
 
 
 def reduce_hook_executions(
@@ -63,7 +68,7 @@ def reduce_hook_executions(
 
     outputs: list[str] = []
     feedback_parts: list[str] = []
-    context_parts: list[str] = []
+    context_parts: list[tuple[HookContext, Any]] = []
     compact_instructions: list[str] = []
     errors: list[str] = []
     system_messages: list[str] = []
@@ -224,9 +229,8 @@ def reduce_hook_executions(
                 and isinstance(top_level_context, str)
                 and top_level_context.strip()
             ):
-                context_parts.append(
-                    limit_additional_context(top_level_context.strip(), execution.entry)
-                )
+                context_parts.append((HookContext(top_level_context,
+                    deepcopy(execution.context_metadata)), execution.entry))
 
             if event_matches:
                 if event_key == "session_start" and json_result.get("initial_user_message"):
@@ -272,7 +276,7 @@ def reduce_hook_executions(
 
         if exit_code == 0 and stdout and json_result is None:
             if policy.successful_output == SuccessfulOutput.MODEL:
-                context_parts.append(limit_additional_context(stdout, execution.entry))
+                context_parts.append((HookContext(stdout, deepcopy(execution.context_metadata)), execution.entry))
             elif policy.successful_output == SuccessfulOutput.COMPACT_INSTRUCTIONS:
                 compact_instructions.append(stdout)
             elif policy.successful_output == SuccessfulOutput.USER:
@@ -321,12 +325,12 @@ def reduce_hook_executions(
         blocked=blocked,
         failed=failed,
         message=block_message,
-        feedback="\n".join(feedback_parts),
+        feedback="\n".join(feedback_parts) if feedback_parts else None,
         stdout="\n".join(outputs),
         errors=tuple(errors),
         permission_decision=("deny" if blocked else permission_decision),
         permission_decision_reason=permission_reason,
-        additional_context="\n\n".join(context_parts),
+        additional_context_items=tuple(context_parts),
         custom_instructions="\n\n".join(compact_instructions),
         updated_input=updated_input,
         updated_mcp_tool_output=updated_mcp_tool_output,
@@ -508,7 +512,7 @@ def _reduce_model_observers(executions: Iterable[HookExecution]) -> HookReductio
 
 def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *, blocking_allowed: bool) -> HookReduction:
     outputs: list[str] = []
-    contexts: list[tuple[str, Any]] = []
+    contexts: list[tuple[HookContext, Any]] = []
     feedback: list[str] = []
     errors: list[str] = []
     warnings: list[str] = []
@@ -568,7 +572,7 @@ def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *,
                 summary["status"] = "failed"
                 errors.append(f"hook returned invalid {event.replace('_', ' ')} JSON output")
             elif event in {"session_start", "subagent_start", "user_prompt_submit"}:
-                contexts.append((semantic_stdout, execution.entry))
+                contexts.append((HookContext(semantic_stdout, deepcopy(execution.context_metadata)), execution.entry))
             continue
         if payload.get("suppressOutput") is True and stdout:
             outputs.pop()
@@ -585,11 +589,15 @@ def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *,
         specific = payload.get("hookSpecificOutput") or {}
         additional = specific.get("additionalContext")
         if additional and not semantic_error:
-            contexts.append((additional, execution.entry))
+            contexts.append((HookContext(additional, deepcopy(execution.context_metadata)), execution.entry))
         if stops:
             summary["status"] = "stopped"
             if event == "post_tool_use":
-                feedback.append((payload.get("reason") or payload.get("stopReason") or "PostToolUse hook stopped execution").strip())
+                stop_text = payload.get("stopReason")
+                if stop_text is None:
+                    stop_text = "PostToolUse hook stopped execution"
+                reason = (payload.get("reason") or "").strip()
+                feedback.append(reason or stop_text)
             else:
                 stopped = True
                 if not stop_reason:
@@ -633,9 +641,11 @@ def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *,
         permission_decision, permission_reason = "deny", block_reason
     return HookReduction(
         blocked=blocked, failed=any(item["status"] == "failed" for item in summaries),
-        message=block_reason, feedback="\n".join(feedback), stdout="\n".join(outputs),
+        message=block_reason,
+        feedback=("\n\n" if event == "post_tool_use" else "\n").join(feedback) if feedback else None,
+        stdout="\n".join(outputs),
         errors=tuple(errors), permission_decision=permission_decision,
-        permission_decision_reason=permission_reason, additional_context="\n\n".join(text for text, _ in contexts),
+        permission_decision_reason=permission_reason,
         additional_context_items=tuple(contexts),
         updated_input=latest_input[1] if latest_input is not None else None,
         prevent_continuation=stopped, stop_reason=stop_reason,

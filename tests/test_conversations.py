@@ -179,6 +179,62 @@ def _receive_next_non_task_update(ws, *, max_attempts: int = 20) -> dict[str, ob
     raise AssertionError("did not receive a non task.update websocket event in time")
 
 
+def _receive_user_message_lifecycle(
+    ws,
+    content: str,
+    *,
+    session_id: str,
+    conversation_id: str | None = None,
+    attachments=(),
+) -> dict[str, object]:
+    from backend.main import _state
+
+    started = _receive_next_non_task_update(ws)
+    assert started["type"] == "item.started", started
+    assert started["item"]["type"] == "user_message", started
+    message = started["item"]["message"]
+    assert message["role"] == "user"
+    assert message["content"] == content
+    assert started["item"]["id"] == message["id"]
+    assert isinstance(message["id"], str) and message["id"]
+    assert isinstance(started["message_id"], str) and started["message_id"]
+    assert started["message_id"] != message["id"]
+    assert isinstance(started["turn_id"], str) and started["turn_id"]
+    if conversation_id is not None:
+        assert started["conversation_id"] == conversation_id
+    else:
+        assert started["conversation_id"].startswith("conv_")
+
+    completed = _receive_next_non_task_update(ws)
+    assert completed["type"] == "item.completed", completed
+    assert completed["item"] == started["item"]
+    for key in ("conversation_id", "message_id", "turn_id"):
+        assert completed[key] == started[key]
+    session = _state.ws_manager.get_session(session_id)
+    active_conversation_id = session.active_conversation_id
+    assert active_conversation_id
+    assert started["conversation_id"] == active_conversation_id
+    saved = session.conversation_repo.get_execution_context(
+        active_conversation_id, transcript_ids=(message["id"],))
+    saved_message = next(item for item in saved.transcript if item["id"] == message["id"])
+    assert message == {
+        "id": saved_message["id"],
+        "role": "user",
+        "content": content,
+        "timestamp": saved_message["timestamp"],
+        "attachments": list(attachments),
+    }
+    assert {key: saved_message[key] for key in message} == message
+    expected_item = {"type": "user_message", "id": message["id"], "message": message}
+    assert started["item"] == completed["item"] == expected_item
+    admission = saved.context_snapshot["turn_admissions"][message["id"]]
+    for event in (started, completed):
+        assert event["conversation_id"] == active_conversation_id
+        assert event["turn_id"] == admission["run_id"]
+        assert event["message_id"] == admission["assistant_message_id"]
+    return started
+
+
 def _receive_until_event(ws, event_type: str, *, max_attempts: int = 20, **fields) -> dict[str, object]:
     for _ in range(max_attempts):
         payload = _receive_json(ws)
@@ -2298,6 +2354,7 @@ def test_agent_events_include_conversation_context(monkeypatch, tmp_path) -> Non
             conversation_id = initial["active_conversation_id"]
 
             ws.send_json({"type": "user_message", "content": "hello"})
+            _receive_user_message_lifecycle(ws, 'hello', conversation_id=conversation_id, session_id='session_test_conversation_events')
 
             compaction_updated = _receive_next_non_task_update(ws)
             compacted = _receive_next_non_task_update(ws)
@@ -2336,7 +2393,8 @@ def test_new_conversation_does_not_inherit_previous_turn_memory(monkeypatch, tmp
         "media_type": "image/png",
         "artifact_id": "art_image_1",
         "doc_id": "doc_image_1",
-        "indexed_chunks": 0,
+        "input_source": "",
+        "source_char_count": 0,
         "size_bytes": 2048,
         "title": "ikun",
         "summary": "Image attachment",
@@ -2354,6 +2412,7 @@ def test_new_conversation_does_not_inherit_previous_turn_memory(monkeypatch, tmp
                     "attachments": [image_attachment],
                 }
             )
+            _receive_user_message_lifecycle(ws, '帮我看看这张图是什么梗', session_id='session_test_summary_memory_image', attachments=[image_attachment])
 
             assert _receive_next_non_task_update(ws)["type"] == "item.completed"
             assert _receive_next_non_task_update(ws)["type"] == "done"
@@ -2386,7 +2445,8 @@ def test_new_conversations_never_chain_legacy_fact_inheritance(monkeypatch, tmp_
         "media_type": "image/png",
         "artifact_id": "art_image_1",
         "doc_id": "doc_image_1",
-        "indexed_chunks": 0,
+        "input_source": "",
+        "source_char_count": 0,
         "size_bytes": 2048,
         "title": "ikun",
         "summary": "Image attachment",
@@ -2408,6 +2468,7 @@ def test_new_conversations_never_chain_legacy_fact_inheritance(monkeypatch, tmp_
                     "attachments": [image_attachment],
                 }
             )
+            _receive_user_message_lifecycle(ws, '帮我看看这张图是什么梗', conversation_id=root_conversation_id, session_id='session_test_nested_summary_memory', attachments=[image_attachment])
             assert _receive_next_non_task_update(ws)["type"] == "item.completed"
             assert _receive_next_non_task_update(ws)["type"] == "done"
             assert _receive_next_non_task_update(ws)["type"] == "conversation.summary.updated"
@@ -2418,6 +2479,7 @@ def test_new_conversations_never_chain_legacy_fact_inheritance(monkeypatch, tmp_
             second_conversation_id = second_conversation["id"]
 
             ws.send_json({"type": "user_message", "content": "以后都直接给结论，不要铺垫"})
+            _receive_user_message_lifecycle(ws, '以后都直接给结论，不要铺垫', conversation_id=second_conversation_id, session_id='session_test_nested_summary_memory')
             assert _receive_next_non_task_update(ws)["type"] == "item.completed"
             assert _receive_next_non_task_update(ws)["type"] == "done"
             assert _receive_next_non_task_update(ws)["type"] == "conversation.summary.updated"
@@ -2446,6 +2508,7 @@ def test_regenerate_replaces_transcript_tail_instead_of_appending_duplicate_turn
             assert _receive_json(ws)["type"] == "llm.model.updated"
 
             ws.send_json({"type": "user_message", "content": "hello"})
+            _receive_user_message_lifecycle(ws, 'hello', session_id='session_test_regenerate_replace')
             assert _receive_next_non_task_update(ws)["type"] == "item.completed"
             assert _receive_next_non_task_update(ws)["type"] == "done"
             assert _receive_next_non_task_update(ws)["type"] == "conversation.summary.updated"
@@ -2462,6 +2525,7 @@ def test_regenerate_replaces_transcript_tail_instead_of_appending_duplicate_turn
                     "retry_from_message_id": user_message["id"],
                 }
             )
+            _receive_user_message_lifecycle(ws, 'hello', conversation_id=first_listing['active_conversation_id'], session_id='session_test_regenerate_replace')
             received = _receive_next_non_task_update(ws)
             assert received["type"] == "item.completed", received
             assert _receive_next_non_task_update(ws)["type"] == "done"
@@ -2500,6 +2564,7 @@ def test_regenerate_with_invalid_source_message_returns_error_without_mutating_t
             assert _receive_json(ws)["type"] == "llm.model.updated"
 
             ws.send_json({"type": "user_message", "content": "hello"})
+            _receive_user_message_lifecycle(ws, 'hello', session_id='session_test_regenerate_invalid_source')
             assert _receive_next_non_task_update(ws)["type"] == "item.completed"
             assert _receive_next_non_task_update(ws)["type"] == "done"
             assert _receive_next_non_task_update(ws)["type"] == "conversation.summary.updated"
@@ -2552,6 +2617,7 @@ def test_conversation_transcript_persists_assistant_process_blocks(monkeypatch, 
             assert _receive_json(ws)["type"] == "llm.model.updated"
 
             ws.send_json({"type": "user_message", "content": "optimize this project"})
+            _receive_user_message_lifecycle(ws, 'optimize this project', session_id='session_test_process_blocks_restore')
             assert _receive_next_non_task_update(ws)["type"] == "thinking_delta"
             assert _receive_next_non_task_update(ws)["type"] == "agent.progress"
             assert _receive_next_non_task_update(ws)["type"] == "tool_call"
@@ -2595,6 +2661,7 @@ def test_conversation_transcript_persists_web_evidence_citations(monkeypatch, tm
             assert _receive_json(ws)["type"] == "llm.model.updated"
 
             ws.send_json({"type": "user_message", "content": "check weather"})
+            _receive_user_message_lifecycle(ws, 'check weather', session_id='session_test_web_evidence_citation')
             assert _receive_next_non_task_update(ws)["type"] == "tool_call"
             citation_event = _receive_next_non_task_update(ws)
             assert citation_event["type"] == "citation.add"
@@ -2642,6 +2709,7 @@ def test_conversation_transcript_keeps_failed_tool_turn_structured(monkeypatch, 
             assert _receive_json(ws)["type"] == "llm.model.updated"
 
             ws.send_json({"type": "user_message", "content": "check weather"})
+            _receive_user_message_lifecycle(ws, 'check weather', session_id='session_test_failed_tool_only')
             assert _receive_next_non_task_update(ws)["type"] == "tool_call"
             assert _receive_next_non_task_update(ws)["type"] == "tool_result"
             missing_final = _receive_next_non_task_update(ws)
@@ -2680,6 +2748,7 @@ def test_conversation_transcript_keeps_successful_tool_without_fabricated_reply(
             _receive_until_event(ws, "llm.model.updated")
 
             ws.send_json({"type": "user_message", "content": "check today's news"})
+            _receive_user_message_lifecycle(ws, "check today's news", session_id='session_test_successful_tool_empty_reply')
             assert _receive_next_non_task_update(ws)["type"] == "tool_call"
             assert _receive_next_non_task_update(ws)["type"] == "tool_result"
             missing_final = _receive_next_non_task_update(ws)
@@ -2715,6 +2784,7 @@ def test_conversation_transcript_keeps_run_error_separate_from_answer(monkeypatc
             assert _receive_json(ws)["type"] == "llm.model.updated"
 
             ws.send_json({"type": "user_message", "content": "check weather"})
+            _receive_user_message_lifecycle(ws, 'check weather', session_id='session_test_failed_tool_call_by_error')
             assert _receive_next_non_task_update(ws)["type"] == "tool_call"
             assert _receive_next_non_task_update(ws)["type"] == "error"
             terminal_validation = _receive_next_non_task_update(ws)
@@ -2749,6 +2819,7 @@ def test_conversation_transcript_marks_process_blocks_failed_on_agent_error(monk
             assert _receive_json(ws)["type"] == "llm.model.updated"
 
             ws.send_json({"type": "user_message", "content": "break during planning"})
+            _receive_user_message_lifecycle(ws, 'break during planning', session_id='session_test_failed_process_blocks')
             assert _receive_next_non_task_update(ws)["type"] == "agent.progress"
             error = _receive_next_non_task_update(ws)
             assert error["type"] == "error"

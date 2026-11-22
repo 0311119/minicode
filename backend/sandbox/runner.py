@@ -35,6 +35,7 @@ from backend.sandbox.policy import (
     SandboxEnforcement,
     SandboxPolicy,
 )
+from backend.sandbox.seatbelt_defaults import MACOS_READ_ONLY_PLATFORM_DEFAULTS
 from backend.sandbox.result import SandboxResult
 from backend.subprocesses import (
     SubprocessOutputLimitError,
@@ -2298,15 +2299,13 @@ def _seatbelt_profile(
     rules = ["(version 1)", "(deny default)"]
     rules.append("(allow process-exec)")
     rules.append("(allow process-fork)")
+    rules.append('(allow file-write-data (require-all (path "/dev/null") (vnode-type CHARACTER-DEVICE)))')
     rules.append("(allow sysctl-read)")
     rules.append("(allow mach-lookup)")
     if resolved.root_read_baseline:
         rules.append("(allow file-read*)")
     elif resolved.include_platform_defaults:
-        for raw_path in ("/usr", "/bin", "/sbin", "/System", "/Library", "/private/tmp", "/dev"):
-            path = Path(raw_path)
-            if path.exists():
-                rules.append(f"(allow file-read* {filters_for(path)})")
+        rules.append(MACOS_READ_ONLY_PLATFORM_DEFAULTS)
     if resolved.root_write_baseline:
         rules.append("(allow file-write*)")
     for root in resolved.readable_roots:

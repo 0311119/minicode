@@ -24,6 +24,7 @@ def run_real_git_without_platform_sandbox(monkeypatch, tmp_path):
         return env
 
     monkeypatch.setattr("backend.diff.git_integration.sanitized_git_env", isolated_git_env)
+    monkeypatch.setattr("backend.services.workspace_api_service.sanitized_git_env", isolated_git_env)
 
     async def run(argv, *, root, cwd=None, timeout=None, **_kwargs):
         directory = cwd or root

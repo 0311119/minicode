@@ -6,8 +6,9 @@ const path = require("node:path");
 const os = require("node:os");
 
 if (process.env.MINICODE_UNLOAD_TEST_CHILD === "1") {
-  const { app, screen } = require("electron"), http = require("node:http"), vm = require("node:vm");
+  const { app, BrowserWindow, screen } = require("electron"), http = require("node:http"), vm = require("node:vm");
   const windows = require("./window-manager"), ipc = require("./ipc-handlers");
+  const { createPetManager } = require("./pet-manager");
   const profile = process.env.MINICODE_UNLOAD_TEST_PROFILE;
   const reading = process.env.MINICODE_UNLOAD_TEST_MODE === "read";
   app.setPath("userData", profile);
@@ -15,6 +16,12 @@ if (process.env.MINICODE_UNLOAD_TEST_CHILD === "1") {
     process.stdout.write(`[unload] ${reading ? "read" : "write"} process ready\n`);
     const commits = [], captures = [], resumes = [];
     let closedCount = 0, verified = false, backendStopped = false, popoutDisposed = false;
+    let mainWindowClosed, miniWindow, miniVisibleAtQuit;
+    const windowCleanupTasks = new Map(), releasedWindowIds = [];
+    const pets = createPetManager({ configRoot: path.join(profile, "config"),
+      builtinAssetRoot: path.join(__dirname, "../frontend/public/pets"),
+      getMainWindow: windows.getFocusedMainWindow, onStateChanged() {},
+    });
     const runtime = { revision: 0, apiBaseUrl: "", wsBaseUrl: "", runtimeToken: "unload-oracle-token" };
     const source = fs.readFileSync(path.join(__dirname, "../frontend/src.v2/stores/index.ts"), "utf8");
     const unload = source.match(/window.addEventListener\("beforeunload", event => \{[\s\S]*?\n  \}\);/)[0];
@@ -73,7 +80,9 @@ if (process.env.MINICODE_UNLOAD_TEST_CHILD === "1") {
     runtime.apiBaseUrl = origin; runtime.wsBaseUrl = origin.replace("http:", "ws:");
     windows.init({ frontendDevUrl: origin, preloadFile: path.join(__dirname, "preload.js"),
       onMainWindowCreated(window) { const area = screen.getPrimaryDisplay().workArea; window.setPosition(area.x + area.width - 24, area.y); },
-      onMainWindowClosed() { closedCount++; process.stdout.write("[unload] native window closed\n"); },
+      onMainWindowClosed(window, record) {
+        closedCount++; process.stdout.write("[unload] native window closed\n"); mainWindowClosed(window, record);
+      },
     });
     ipc.init({ getWindowForSender: windows.getWindowForSender, getWindowRecord: windows.getWindowRecord,
       getRuntimeConfig: (window) => ({ ...runtime, windowOwnerId: windows.getWindowRecord(window).windowOwnerId,
@@ -86,16 +95,25 @@ if (process.env.MINICODE_UNLOAD_TEST_CHILD === "1") {
     const quit = mainSource.match(/app.on\("before-quit", \(event\) => \{[\s\S]*?\n\}\);/)[0];
     const allClosed = mainSource.match(/app.on\("window-all-closed", \(\) => \{[\s\S]*?\n\}\);/)[0];
     const drain = mainSource.slice(mainSource.indexOf("async function drainDesktopResources()"), mainSource.indexOf("async function prepareAutomaticRollback()"));
-    vm.runInNewContext(`${drain}\n${quit}\n${allClosed}`, {
+    const closeStart = mainSource.indexOf("  onMainWindowClosed:");
+    const closedOwner = mainSource.slice(closeStart, mainSource.indexOf("  onMainWindowCloseCancelled:", closeStart)).trim().replace(/,$/, "");
+    mainWindowClosed = vm.runInNewContext(`${drain}\n${quit}\n${allClosed}\n({${closedOwner}}).onMainWindowClosed;`, {
       app, windowManager: windows, process, quitCleanupComplete: false, quitCleanupStarted: false, appQuitRequested: false,
       rollbackPreparationInProgress: false, desktopCleanupFailed: false,
       popoutWindow: { dispose() { popoutDisposed = true; process.stdout.write("[unload] Popout ownership disposed\n"); } },
-      dictationHotkeys: { async dispose() {} },
-      generalMaintenance: null, petManager: null, petInitialization: null,
-      windowCleanupTasks: new Map(), ptyManager: { async killAllSessions() {} },
+      dockIcon: { dispose() {} }, taskPresence: { dispose() {}, releaseOwner() {} },
+      dictationHotkeys: { async dispose() {}, releaseWindow() {} }, updater: { unregisterWindow() {} },
+      petActionBridge: { release() {} }, pendingDeepLink: null,
+      generalMaintenance: null, petManager: pets, petInitialization: null,
+      windowCleanupTasks, ptyManager: { async killAllSessions() {} },
+      releaseWindowResources(record) {
+        const task = Promise.resolve().then(() => { releasedWindowIds.push(record.windowInstanceId); });
+        windowCleanupTasks.set(record, task); return task;
+      },
       remoteDesktop: { async close() { assert.equal(backendStopped, false); } },
       backendSidecar: { requestBackendStop() {}, async stopBackendSidecar() {
         assert.equal(popoutDisposed, true);
+        assert.equal(closedCount, 1); assert.equal(releasedWindowIds.length, 1); assert.equal(miniWindow.isDestroyed(), true);
         if (!reading) assert.deepEqual(commits.at(-1), { text: "native-close-content", size: 2 * 1024 * 1024 });
         backendStopped = true; process.stdout.write("[unload] committed window released before backend stop\n"); server.close();
       }, getBackendProcess: () => null }, embeddedBrowserBridge: { async stop() {} }, embeddedBrowserManager: { disposeAll() {} },
@@ -105,11 +123,13 @@ if (process.env.MINICODE_UNLOAD_TEST_CHILD === "1") {
     app.on("will-quit", () => {
       fs.writeFileSync(path.join(profile, `unload-${reading ? "read" : "write"}-receipt.json`), JSON.stringify({
         verified, backendStopped, popoutDisposed, closedCount, actions: captures.map((intent) => intent.action),
+        miniOpened: Boolean(miniWindow), miniVisibleAtQuit, miniDisposed: miniWindow.isDestroyed(), releasedWindowIds,
         ignoreCache: captures.map((intent) => intent.ignoreCache),
         resumedOwnIntents: resumes.length === captures.length && resumes.every((id, index) => id === captures[index].id),
         committed: commits.at(-1),
       }), "utf8");
       assert.equal(verified, true); assert.equal(backendStopped, true); assert.equal(popoutDisposed, true); assert.equal(closedCount, 1);
+      assert.equal(miniWindow.isDestroyed(), true); assert.equal(releasedWindowIds.length, 1);
       if (!reading) {
         assert.deepEqual(captures.map((intent) => intent.action), ["reload", "reload", "close"]);
         assert.deepEqual(captures.map((intent) => intent.ignoreCache), [false, true, false]);
@@ -121,6 +141,15 @@ if (process.env.MINICODE_UNLOAD_TEST_CHILD === "1") {
     try {
       const window = await windows.createMainWindow(); window.hide();
       process.stdout.write("[unload] native renderer loaded\n");
+      await pets.initialize();
+      await (reading ? pets.restoreMini() : pets.toggleMini());
+      miniWindow = BrowserWindow.getAllWindows().find(candidate => candidate.getTitle() === "Mini");
+      assert.ok(miniWindow); assert.equal(pets.getState().miniOpen, true);
+      if (reading) await pets.toggleMini();
+      assert.equal(miniWindow.isDestroyed(), false);
+      miniVisibleAtQuit = miniWindow.isVisible();
+      assert.equal(miniVisibleAtQuit, !reading);
+      process.stdout.write(`[unload] real Mini retained ${miniVisibleAtQuit ? "visible" : "hidden"} until native Quit\n`);
       await window.webContents.executeJavaScript("window.oracle.ready.then(() => true)");
       process.stdout.write("[unload] renderer IndexedDB ready\n");
       if (reading) {
@@ -162,12 +191,14 @@ if (process.env.MINICODE_UNLOAD_TEST_CHILD === "1") {
         delete env.ELECTRON_RUN_AS_NODE;
         const child = spawn(require("electron"), [__filename], { cwd: __dirname, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
         child.stdout.on("data", (chunk) => { output += chunk; process.stdout.write(chunk); }); child.stderr.on("data", (chunk) => { output += chunk; process.stderr.write(chunk); });
-        const timer = setTimeout(() => child.kill(), 25000);
+        const timer = setTimeout(() => child.kill("SIGKILL"), 25000);
         try {
           const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
           assert.equal(code, 0, output);
           const receipt = JSON.parse(fs.readFileSync(path.join(profile, `unload-${mode}-receipt.json`), "utf8"));
           assert.equal(receipt.verified, true); assert.equal(receipt.backendStopped, true); assert.equal(receipt.popoutDisposed, true); assert.equal(receipt.closedCount, 1);
+          assert.equal(receipt.miniOpened, true); assert.equal(receipt.miniVisibleAtQuit, mode === "write");
+          assert.equal(receipt.miniDisposed, true); assert.equal(receipt.releasedWindowIds.length, 1);
           if (mode === "write") {
             assert.deepEqual(receipt.actions, ["reload", "reload", "close"]);
             assert.deepEqual(receipt.ignoreCache, [false, true, false]);

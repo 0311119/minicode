@@ -366,6 +366,24 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
             raw = source.get(snake_key)
         if isinstance(raw, bool):
             projected[key] = raw
+    mcp_source = source.get("mcpSource", source.get("mcp_source"))
+    if (isinstance(mcp_source, Mapping) and isinstance(mcp_source.get("server"), str)
+            and mcp_source["server"] and isinstance(mcp_source.get("tool"), str)
+            and mcp_source["tool"] and isinstance(mcp_source.get("result_meta"), Mapping)):
+        # Only these native source keys cross the client-private MCP _meta
+        # boundary. Preserve absent, invalid, null and valid-empty payloads.
+        projected["mcpSource"] = {
+            "server": mcp_source["server"], "tool": mcp_source["tool"],
+            "result_meta": {key: deepcopy(mcp_source["result_meta"][key]) for key in
+                ("openai/resourceActivities", "openai/toolSource") if key in mcp_source["result_meta"]},
+        }
+        if isinstance(mcp_source.get("plugin_id"), str):
+            projected["mcpSource"]["plugin_id"] = mcp_source["plugin_id"]
+    mcp_result = source.get("mcpResult", source.get("mcp_result"))
+    if "mcpSource" in projected and isinstance(mcp_result, Mapping):
+        # The accepted producer has removed client-private result metadata.
+        # Preserve the public JSON body independently of display/log budgets.
+        projected["mcpResult"] = deepcopy(mcp_result)
     cleanup_receipt = source.get("cleanupReceipt", source.get("cleanup_receipt"))
     call_source = source.get("callSource", source.get("call_source"))
     if isinstance(call_source, Mapping) and call_source.get("kind") in {"code_mode", "extension"}:
@@ -403,6 +421,8 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
                 text = public_text(raw_file.get(source_key), max_chars=512, single_line=True)
                 if text:
                     item[target_key] = text
+            if raw_file.get("purpose") == "output":
+                item["purpose"] = "output"
             image = raw_file.get("isImage", raw_file.get("is_image"))
             if isinstance(image, bool):
                 item["isImage"] = image

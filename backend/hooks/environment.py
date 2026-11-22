@@ -77,4 +77,5 @@ async def execute_environment_hook(entry, *, event, json_input, event_name, runt
     if result.execution_error:
         raise HookExecutionError(result.execution_error)
     stdout, stderr = (output[name].decode("utf-8", errors="replace") for name in ("stdout", "stderr"))
-    return HookExecutionResult(stdout, stderr, result.exit_code, semantic_stdout=stdout)
+    return HookExecutionResult(stdout, stderr, result.exit_code, semantic_stdout=stdout,
+        context_metadata={"provenance": {"type": "harness", "hook": True}})

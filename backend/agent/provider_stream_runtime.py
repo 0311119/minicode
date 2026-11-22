@@ -14,10 +14,7 @@ from backend.agent.first_byte_waiter import (
 )
 from backend.agent.loop_preflight import PhaseDeadlineExceeded
 from backend.agent.model_execution import refresh_request_auth, provider_auth_refresh_allowed
-from backend.agent.loop_runtime_helpers import (
-    epoch_ms,
-    is_max_output_finish_reason,
-)
+from backend.agent.loop_runtime_helpers import epoch_ms
 from backend.agent.message import AgentEvent
 from backend.agent.model_request_hooks import ModelRequestHooks
 from backend.agent.provider_stream_event_dispatch import (
@@ -27,13 +24,6 @@ from backend.agent.provider_stream_event_dispatch import (
 from backend.agent.provider_stream_error_event import (
     ProviderErrorBranchResult,
     run_provider_error_branch,
-    ProviderErrorEventResult,
-    handle_provider_error_event,
-    provider_error_details,
-)
-from backend.agent.provider_stream_control import (
-    ProviderRetryReset,
-    reset_for_provider_retry,
 )
 from backend.agent.provider_stream_wait import (
     ProviderWaitResult,
@@ -48,10 +38,8 @@ from backend.agent.provider_stream_settlement import (
 from backend.agent.provider_stream_failures import (
     ProviderExceptionBranchResult,
     run_stream_exception_branch,
-    ProviderStreamExceptionResult,
     close_provider_stream,
     finish_provider_stream,
-    handle_provider_stream_exception,
 )
 from backend.agent.provider_attempt import provider_progress_id
 from backend.agent.provider_protocol import build_provider_attempt_metadata
@@ -94,11 +82,7 @@ async def stream_provider_response(
     turn_usage: UsageInfo,
     settings: Any,
     tool_registry: Any,
-    permission_checker: Any,
-    effective_permission_context: Any,
     tool_context: Any,
-    turn_start_tool_call_count: int,
-    turn_started_at: float,
     iteration_limit: int,
     tool_batch_count: int,
     iteration_id_value: str,
@@ -304,11 +288,8 @@ async def stream_provider_response(
                                              error=None if event.type == StreamEventType.DONE else str(event.content or "Provider request failed"),
                                              usage=usage, reported=provider_attempt.usage_reported, tool_stream=tool_stream)
                 if tool_stream is not None:
-                    if event.type == StreamEventType.TOOL_CALL and event.tool_calls_committed:
-                        await tool_stream.submit(event.tool_calls, stream_state, stream_text, tool_tracker,
-                                                 defer_dispatch=model_hooks.defer_tool_dispatch)
-                    elif event.type == StreamEventType.DONE and tool_stream.started and not is_max_output_finish_reason(event.finish_reason) and event.finish_reason not in {"pause_turn", "compaction"}:
-                        await tool_stream.submit(stream_state.tool_calls, stream_state, stream_text, tool_tracker)
+                    await tool_stream.submit_event(event, stream_state, stream_text, tool_tracker,
+                                                   defer_dispatch=model_hooks.defer_tool_dispatch)
                 usage = dispatch_result.usage
                 finish_reason = dispatch_result.finish_reason
                 provider_response_phase = dispatch_result.response_phase
@@ -334,11 +315,10 @@ async def stream_provider_response(
                         turn_usage=turn_usage, stream_retry_policy=stream_retry_policy, stream_attempt=stream_attempt,
                         stream_recovery_attempted=stream_recovery_attempted, budget_runtime=budget_runtime,
                         error_controller=error_controller, iteration_id_value=iteration_id_value,
-                        max_retries=max_retries, cancel_event=tool_context.cancel_event,
+                        max_retries=max_retries,
                         degrade_and_finish=degrade_and_finish, recover_withheld_error=recover_withheld_error,
                         query_source=query_source, retry_state=retry_state, progress_id=provider_progress_key, tool_tracker=tool_tracker,
                         close_stream=_close_stream,
-                        switch_transport=getattr(llm, "try_fallback_transport", lambda: False),
                         refresh_auth=partial(refresh_request_auth, tool_context, context_builder, budget_runtime) if auth_retry else None,
                         connection_retries_enabled=bool(getattr(settings, "stream_connection_retries_enabled", True)),
                     ):
@@ -365,13 +345,9 @@ async def stream_provider_response(
                         rebuild_context_and_retry = True
                     break
 
-            if rebuild_context_and_retry:
-                await _close_stream()
-                break
-            if should_retry:
-                await _close_stream()
-                continue
             await _close_stream()
+            if should_retry and not rebuild_context_and_retry:
+                continue
             break
 
     except (asyncio.CancelledError, Exception) as exc:
@@ -398,16 +374,9 @@ async def stream_provider_response(
     else:
         # Settle EOF before consumer-close cancellation.
         settle_attempt_usage()
-        if recovery_error is not None:
-            _, classification, details = provider_error_details(recovery_error)
-            await turn_kernel.close_provider_attempt(provider_attempt, status="failed",
-                summary="Provider stream failed after committed tools",
-                data={**details, "error_type": classification.error_type,
-                    "provider_error_type": classification.provider_error_type,
-                    "error_message": recovery_error.content}, project_progress=False)
         async for event in settle_provider_eof(turn_kernel=turn_kernel, provider_attempt=provider_attempt,
             stream_state=stream_state, finish_reason=finish_reason, tool_tracker=tool_tracker,
-            iteration_id=iteration_id_value):
+            iteration_id=iteration_id_value, recovery_error=recovery_error):
             yield event
     finally:
         model_hooks.abandon(completed=request_completed, usage=usage,
@@ -417,12 +386,6 @@ async def stream_provider_response(
         settle_attempt_usage()
         await finish_provider_stream(_close_stream, turn_kernel, provider_attempt)
 
-    if stream_state.committed_tool_ids and not stream_state.provider_done and not provider_stream_steered and not state.stopped_reason:
-        retry_state.request_attempt = stream_attempt
-        if recovery_error is None:
-            recovery_error = StreamEvent(type=StreamEventType.ERROR,
-                content="stream closed before response.completed",
-                raw={"error_type": "stream_error", "provider_error_code": "provider_terminal_missing"})
     async for update in complete_provider_response(
         retry_budget_boundary=retry_budget_boundary, budget_runtime=budget_runtime, turn_kernel=turn_kernel,
         provider_attempt=provider_attempt, finish_reason=finish_reason, provider_stream_steered=provider_stream_steered,
@@ -431,7 +394,6 @@ async def stream_provider_response(
         stream_text=stream_text, context_builder=context_builder, usage=usage, turn_usage=turn_usage,
         tool_tracker=tool_tracker, response_phase=provider_response_phase, thinking_chars=thinking_chars,
         recovery_error=recovery_error,
-        retry_after_deadline=(failure_received_at + max(0.0, float(recovery_error.raw["retry_after_seconds"]))
-            if failure_received_at is not None and recovery_error.raw.get("retry_after_seconds") is not None else None),
+        retry_state=retry_state, stream_attempt=stream_attempt, failure_received_at=failure_received_at,
     ):
         yield update

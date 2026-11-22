@@ -102,7 +102,9 @@ def _register_worktree(runtime, child, root: Path):
     return worktree.worktree_path
 
 
-def test_recovery_retains_cleanup_intents_beyond_default_history_limit(runtime_factory, tmp_path):
+def test_recovery_retains_cleanup_intents_beyond_default_history_limit(runtime_factory, tmp_path, monkeypatch):
+    from itertools import count
+
     original = runtime_factory("original")
     parent, child = _start_records(original)
     assert original.register_subagent_cleanup_resource(
@@ -112,23 +114,28 @@ def test_recovery_retains_cleanup_intents_beyond_default_history_limit(runtime_f
         metadata={"git_root": str(tmp_path)},
     )
     parent, child = _mark_pending(original, parent, child)
-    for index in range(1001):
-        original._swarm_store.upsert_agent_run({
-            **parent.to_dict(),
-            "run_id": f"history-root-{index}",
-            "agent_path": f"history-root-{index}",
-            "completed_at": parent.completed_at + index + 1,
-            "cleanup_pending": False,
-        })
-        original._swarm_store.upsert_subagent({
-            **child.to_dict(),
-            "subagent_id": f"history-child-{index}",
-            "parent_run_id": f"history-root-{index}",
-            "agent_path": f"history-root-{index}/child",
-            "completed_at": child.completed_at + index + 1,
-            "cleanup_pending": False,
-            "cleanup_resources": [],
-        })
+    # Recovery caps settled history by persisted updated_at, not completed_at.
+    # Give each original SQLite write a distinct, ordered revision.
+    ticks = count(epoch_ms())
+    with monkeypatch.context() as store_clock:
+        store_clock.setattr("backend.agent.swarm_store.epoch_ms", lambda: next(ticks))
+        for index in range(1001):
+            original._swarm_store.upsert_agent_run({
+                **parent.to_dict(),
+                "run_id": f"history-root-{index}",
+                "agent_path": f"history-root-{index}",
+                "completed_at": parent.completed_at + index + 1,
+                "cleanup_pending": False,
+            })
+            original._swarm_store.upsert_subagent({
+                **child.to_dict(),
+                "subagent_id": f"history-child-{index}",
+                "parent_run_id": f"history-root-{index}",
+                "agent_path": f"history-root-{index}/child",
+                "completed_at": child.completed_at + index + 1,
+                "cleanup_pending": False,
+                "cleanup_resources": [],
+            })
     original.close(release_lease=True)
 
     recovered = runtime_factory("recovered")
@@ -137,6 +144,8 @@ def test_recovery_retains_cleanup_intents_beyond_default_history_limit(runtime_f
     assert len(recovered._subagents) == 1001
     assert recovered.get_run("history-root-0") is None
     assert recovered.get_subagent("history-child-0") is None
+    assert recovered._swarm_store.get_agent_run("history-root-0") is not None
+    assert recovered._swarm_store.get_subagent("history-child-0") is not None
     restored_parent = recovered.get_run(parent.run_id)
     restored_child = recovered.get_subagent(child.subagent_id)
     assert restored_parent is not None and not restored_parent.cleanup_pending

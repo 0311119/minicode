@@ -689,13 +689,15 @@ def _preview_runtime_readable_roots(
     roots: list[Path] = []
     if include_code_root:
         roots.append(Path(__file__).resolve().parents[2])
-    prefixes = [Path(value).resolve() for value in (sys.prefix, sys.base_prefix)]
+    # Keep the interpreter's logical prefix as well as its canonical target;
+    # policy resolution admits both sides of a symlinked virtualenv.
+    prefixes = [Path(value).absolute() for value in (sys.prefix, sys.base_prefix)]
     roots.extend(prefixes)
     if prefixes:
         # Virtualenv interpreters commonly symlink through a versioned Python
         # installation. Keep the symlink directory visible without exposing
         # the user's whole home directory.
-        roots.append(prefixes[-1].parent)
+        roots.append(prefixes[-1].resolve().parent)
     return tuple(dict.fromkeys(root for root in roots if root.exists()))
 
 

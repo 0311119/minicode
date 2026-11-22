@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, UTC
+import hashlib
 import json
 from urllib.parse import quote, unquote, urlparse
 
@@ -56,18 +57,31 @@ def pull_request_resource(url, *, root=None, head_branch=None):
     return identity, {"url": f"https://{host}/{project}/{route}", "root": root, "headBranch": head_branch}
 
 
+def worktree_identity_keys(path):
+    canonical = canonical_file_path_key(path)
+    encoded = canonical.encode("utf-8")
+    if len(encoded) <= 256:
+        return canonical, canonical
+    return canonical, "worktree:sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
 def worktree_identity(path):
-    return canonical_file_path_key(path)
+    return worktree_identity_keys(path)[1]
 
 
 def set_worktree_reference(record, path, workspace_root, *, backend="git"):
-    identity = worktree_identity(path)
-    if not any(item["attachment_type"] == "worktree" and item["identity_key"] == identity for item in record.resource_references):
-        payload = {"root": path, "workspaceRoot": workspace_root, "backend": backend}
-        validate_resource_identity("worktree", identity, payload)
-        if len(record.resource_references) >= 100:
-            raise ValueError("A conversation can retain at most 100 resource references")
-        record.resource_references.append(resource_reference("worktree", identity, payload))
+    canonical, identity = worktree_identity_keys(path)
+    previous_identities = {identity, canonical}
+    existing = next((item for item in record.resource_references
+        if item["attachment_type"] == "worktree" and item["identity_key"] in previous_identities), None)
+    if existing is not None:
+        existing["identity_key"] = identity
+        return
+    payload = {"root": path, "workspaceRoot": workspace_root, "backend": backend}
+    validate_resource_identity("worktree", identity, payload)
+    if len(record.resource_references) >= 100:
+        raise ValueError("A conversation can retain at most 100 resource references")
+    record.resource_references.append(resource_reference("worktree", identity, payload))
 
 
 class ThreadResourceReferences:

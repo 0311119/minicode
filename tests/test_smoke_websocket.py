@@ -867,14 +867,45 @@ def test_websocket_user_message_emits_stream_and_done(monkeypatch) -> None:
         with client.websocket_connect("/ws?session_id=session_test_chat") as ws:
             _assert_startup_events(ws)
 
-            ws.send_json({"type": "user_message", "content": "hello"})
+            ws.send_json({"type": "user_message", "content": "hello",
+                "user_message_id": "smoke-user", "assistant_message_id": "smoke-answer"})
 
+            user_started = _receive_next_type(ws, "item.started")
+            assert user_started["item"]["type"] == "user_message"
+            assert user_started["item"]["id"] == "smoke-user"
+            assert user_started["item"]["message"]["id"] == "smoke-user"
+            assert user_started["item"]["message"]["role"] == "user"
+            assert user_started["item"]["message"]["content"] == "hello"
+            assert user_started["message_id"] == "smoke-answer"
+            user_completed = _receive_next_non_task_update(ws)
+            assert user_completed["type"] == "item.completed"
+            assert user_completed["item"] == user_started["item"]
+            for key in ("conversation_id", "message_id", "turn_id"):
+                assert user_completed[key] == user_started[key]
             third = _receive_next_type(ws, "item.completed")
             fourth = _receive_next_type(ws, "done")
 
+    saved = ConversationRepository().get_execution_context(
+        third["conversation_id"], transcript_ids=("smoke-user",))
+    admitted = next(message for message in saved.transcript if message["id"] == "smoke-user")
+    expected_item = {"type": "user_message", "id": "smoke-user", "message": {
+        "id": "smoke-user", "role": "user", "content": "hello",
+        "timestamp": admitted["timestamp"], "attachments": [],
+    }}
+    assert user_started["item"] == user_completed["item"] == expected_item
+    assert {key: admitted[key] for key in expected_item["message"]} == expected_item["message"]
+    admission = saved.context_snapshot["turn_admissions"]["smoke-user"]
+    for event in (user_started, user_completed):
+        assert event["conversation_id"] == third["conversation_id"]
+        assert event["message_id"] == "smoke-answer" == admission["assistant_message_id"]
+        assert event["turn_id"] == admission["run_id"]
     assert third["type"] == "item.completed"
+    assert third["item"]["type"] == "agent_message"
     assert third["item"]["text"] == "stub reply"
     assert third["conversation_id"].startswith("conv_")
+    assert third["conversation_id"] == user_started["conversation_id"]
+    assert third["message_id"] == "smoke-answer"
+    assert third["turn_id"] == user_started["turn_id"]
     assert fourth["type"] == "done"
     assert fourth["conversation_id"] == third["conversation_id"]
     assert fourth["usage"]["input_tokens"] == 3

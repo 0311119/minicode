@@ -8,13 +8,14 @@ from copy import deepcopy
 from dataclasses import asdict
 from typing import Any
 
-from backend.agent.loop_runtime_helpers import epoch_ms
-from backend.agent.provider_stream_runtime import ProviderStreamResult
+from backend.agent.loop_runtime_helpers import epoch_ms, is_max_output_finish_reason
+from backend.agent.provider_stream_settlement import ProviderStreamResult
 from backend.agent.runtime_spans import runtime_span_from_tool_context
 from backend.agent.tool_batch_execution import _parallel_tool_concurrency, batch_tool_calls
 from backend.agent.tool_batch_runner import ToolBatchRunner
 from backend.agent.tool_transition import prepare_tool_transition
 from backend.async_cleanup import to_thread_cancel_safe
+from backend.llm.base import StreamEvent, StreamEventType
 from backend.tools.base import ToolResult
 
 
@@ -90,6 +91,20 @@ class StreamingToolExecution:
             else:
                 self._write = task
                 self._reads = []
+
+    async def submit_event(self, event: StreamEvent, stream_state: Any, stream_text: Any, tracker: Any,
+                           *, defer_dispatch: bool = False) -> None:
+        """Admit committed items after the provider event and model hooks settle."""
+        if event.type == StreamEventType.TOOL_CALL and event.tool_calls_committed:
+            await self.submit(event.tool_calls, stream_state, stream_text, tracker,
+                              defer_dispatch=defer_dispatch)
+        elif (
+            event.type == StreamEventType.DONE
+            and self.started
+            and not is_max_output_finish_reason(event.finish_reason)
+            and event.finish_reason not in {"pause_turn", "compaction"}
+        ):
+            await self.submit(stream_state.tool_calls, stream_state, stream_text, tracker)
 
     def release_deferred(self) -> None:
         if self._dispatch_gate is not None:

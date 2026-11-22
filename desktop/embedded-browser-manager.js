@@ -692,21 +692,23 @@ function isManualNavigation(entry, control = {}) {
 
 function assessNavigationTarget(value, conversationId = "", entry = null, control = {}) {
   if (value === "about:blank") return { allowed: true, risk: "blank", reason: "" };
-  if (!isAllowedNavigationUrl(value)) {
-    return { allowed: false, risk: "invalid", reason: "Only HTTP and HTTPS pages can be opened in the embedded browser." };
-  }
   let parsed;
   try {
     parsed = new URL(value);
   } catch {
     return { allowed: false, risk: "invalid", reason: "Navigation URL is invalid." };
   }
+  const manual = isManualNavigation(entry, control);
+  const localFile = parsed.protocol === "file:" && (!parsed.hostname || parsed.hostname === "localhost");
+  if (!isAllowedNavigationUrl(value) && !(manual && localFile)) {
+    return { allowed: false, risk: "invalid", reason: "Only HTTP and HTTPS pages can be opened in the embedded browser." };
+  }
   if (parsed.username || parsed.password) {
     return { allowed: false, risk: "credentials", reason: "Embedded browser URLs must not contain credentials." };
   }
   // Only the authenticated main-renderer IPC supplies this control option.
   // Page navigation keeps that mode until authenticated Agent control claims it.
-  if (isManualNavigation(entry, control)) return { allowed: true, risk: "manual", reason: "" };
+  if (manual) return { allowed: true, risk: "manual", reason: "" };
   let assessment = null;
   if (typeof assessBrowserNavigationPolicy === "function") {
     try { assessment = assessBrowserNavigationPolicy(value); } catch (error) {

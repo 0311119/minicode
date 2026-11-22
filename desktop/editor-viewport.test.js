@@ -18,15 +18,19 @@ if (process.env.MINICODE_VIEWPORT_TEST_CHILD === "1") {
       const guest = guests[0];
       guest.setBackgroundThrottling(false);
       await guest.executeJavaScript('document.head.innerHTML = \'<meta name="viewport" content="width=device-width, initial-scale=1">\';');
-      const metrics = (width) => guest.executeJavaScript('new Promise(resolve => { const started = Date.now(); const read = () => { const value = { width: innerWidth, height: innerHeight, mobile: matchMedia("(max-width: 500px)").matches }; if (value.width === ' + width + ' || Date.now() - started > 1500) resolve(value); else setTimeout(read, 10); }; read(); })');
+      const metrics = (width, height) => guest.executeJavaScript('new Promise(resolve => { const started = Date.now(); const read = () => { const value = { width: innerWidth, height: innerHeight, mobile: matchMedia("(max-width: 500px)").matches }; if (value.width === ' + width + ' && value.height === ' + height + ' || Date.now() - started > 1500) resolve(value); else setTimeout(read, 10); }; read(); })');
       const bounds = { id: "viewport-test", conversationId: "viewport-owner", x: 0, y: 0, width: 900, height: 850 };
       browser.activate("viewport-test", "viewport-owner", "fixture-window");
       browser.setBounds({ ...bounds, viewport: { width: 390, height: 844, mobile: true }, window_instance_id: "fixture-window" });
-      assert.deepEqual(await metrics(390), { width: 390, height: 844, mobile: true });
+      assert.deepEqual(await metrics(390, 844), { width: 390, height: 844, mobile: true });
       browser.setBounds({ ...bounds, viewport: { width: 844, height: 390, mobile: true }, window_instance_id: "fixture-window" });
-      assert.deepEqual(await metrics(844), { width: 844, height: 390, mobile: false });
+      assert.deepEqual(await metrics(844, 390), { width: 844, height: 390, mobile: false });
       browser.setBounds({ ...bounds, viewport: null, window_instance_id: "fixture-window" });
-      assert.deepEqual(await metrics(900), { width: 900, height: 850, mobile: false });
+      assert.equal(window.webContents.getZoomFactor(), 1);
+      const content = window.getContentBounds();
+      const reset = { width: Math.min(bounds.width, content.width), height: Math.min(bounds.height, content.height), mobile: false };
+      assert.deepEqual(await metrics(reset.width, reset.height), reset);
+      process.stdout.write(`Native content bounds ${JSON.stringify(content)}; reset viewport ${JSON.stringify(reset)}.\n`);
       process.stdout.write("Real Electron viewport, rotation and reset passed.\n");
       browser.disposeAll(); window.destroy(); app.exit(0);
     } catch (error) {

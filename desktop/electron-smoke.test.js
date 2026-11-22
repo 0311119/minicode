@@ -120,7 +120,7 @@ function createSmokePage(port) {
           body: JSON.stringify(payload),
         });
         setTimeout(() => {
-          runtime.desktop.windowControls.close().catch(() => undefined);
+          runtime.desktop.menu.execute("quit");
         }, 0);
       })();
     </script>
@@ -200,12 +200,21 @@ test("Electron app boots real BrowserWindow with preload runtime and guarded IPC
   const port = await listen(server);
   const baseUrl = `http://127.0.0.1:${port}`;
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-electron-e2e-"));
+  const entry = path.join(userDataDir, "owned-close-entry.cjs");
+  fs.writeFileSync(entry, `const { app } = require('electron');
+app.once('browser-window-created', (_, window) => {
+  window.once('closed', () => process.stdout.write('[smoke] native window closed\\n'));
+});
+app.once('will-quit', () => process.stdout.write('[smoke] normal Quit completed\\n'));
+
+require(${JSON.stringify(path.join(__dirname, "main.js"))});
+`, "utf8");
   // The smoke app runs inside an isolated CI display. Linux Electron builds
   // cannot rely on a correctly installed SUID sandbox helper in that runner,
   // so disable Chromium's sandbox for this test process only.
   const electronArgs = ["--disable-gpu"];
   if (process.platform !== "win32") electronArgs.push("--no-sandbox");
-  electronArgs.push(__dirname);
+  electronArgs.push(entry);
   const child = spawn(electronPath, electronArgs, {
     cwd: __dirname,
     env: {
@@ -230,8 +239,11 @@ test("Electron app boots real BrowserWindow with preload runtime and guarded IPC
 
   let stdout = "";
   let stderr = "";
+  let resolveNativeClose;
+  const nativeClosed = new Promise((resolve) => { resolveNativeClose = resolve; });
   child.stdout.on("data", (chunk) => {
     stdout += chunk.toString();
+    if (stdout.includes("[smoke] native window closed")) resolveNativeClose({ nativeClosed: true });
   });
   child.stderr.on("data", (chunk) => {
     stderr += chunk.toString();
@@ -265,10 +277,13 @@ test("Electron app boots real BrowserWindow with preload runtime and guarded IPC
     );
     assert.equal(payload.error, "");
     assert.equal(requests.length, 1);
+    const windowClose = await waitForClose(nativeClosed, 3000);
+    assert.equal(windowClose.timedOut, false, "The renderer did not close its actual native window");
     const exit = await waitForClose(childClosed, 3000);
     assert.equal(exit.timedOut, false, "Electron did not complete its normal desktop shutdown");
     assert.equal(exit.code, 0);
     assert.equal(exit.signal, null);
+    assert.match(stdout, /\[smoke\] normal Quit completed/);
     assert.deepEqual(releasedWindows, [{
       body: { action: "release_window", window_owner_id: payload.windowOwnerId, window_instance_id: payload.windowInstanceId },
       runtimeToken: "e2e-runtime-token-1234567890",

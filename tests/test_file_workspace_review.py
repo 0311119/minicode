@@ -7,6 +7,19 @@ from backend.main import app
 from backend.workspace.file_review import file_review_diff, file_review_options
 
 
+@pytest.fixture(autouse=True)
+def isolate_test_git_discovery(monkeypatch, tmp_path):
+    """Plain-folder fixtures must not discover an enclosing checkout."""
+    from backend.runtime_env import sanitized_git_env
+
+    def isolated_git_env(directory):
+        env = sanitized_git_env(directory)
+        env["GIT_CEILING_DIRECTORIES"] = str(tmp_path.parent)
+        return env
+
+    monkeypatch.setattr("backend.diff.git_integration.sanitized_git_env", isolated_git_env)
+
+
 def git(root, *args):
     return subprocess.run(["git", "--literal-pathspecs", *args], cwd=root, check=True,
         capture_output=True, text=True, encoding="utf-8").stdout.strip()

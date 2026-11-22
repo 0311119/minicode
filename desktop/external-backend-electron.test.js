@@ -19,7 +19,7 @@ function oraclePage(workspace) {
     let socket;
     const report = async () => {
       await fetch('/oracle/report', { method:'POST', headers:{'content-type':'application/json', 'x-minicode-token':runtime.runtimeToken}, body:JSON.stringify(result) });
-      await runtime.desktop.windowControls.close();
+      await runtime.desktop.menu.execute("quit");
     };
     try {
       const token = btoa(runtime.runtimeToken).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
@@ -115,7 +115,7 @@ function waitExit(child, timeoutMs) {
   });
 }
 
-test("external FastAPI attests its native host and runs real WS, browser and LSP ownership through desktop close", {timeout:90000}, async () => {
+test("external FastAPI attests its native host and runs real WS, browser and LSP ownership through native Quit", {timeout:90000}, async () => {
   const peer = await externalPeerEnvironment();
   const port = await availablePort();
   const origin = `http://127.0.0.1:${port}`;
@@ -133,6 +133,20 @@ test("external FastAPI attests its native host and runs real WS, browser and LSP
   fs.writeFileSync(path.join(state, "data", "trusted_workspaces.json"), JSON.stringify({roots:[workspace]}), "utf8");
   const html = path.join(root, "oracle.html");
   fs.writeFileSync(html, oraclePage(workspace), "utf8");
+  const entry = path.join(root, "owned-close-entry.cjs"), nativeCloseFile = path.join(root, "native-close.json");
+  fs.writeFileSync(entry, `const { app } = require('electron');
+const fs = require('node:fs');
+app.once('browser-window-created', (_, window) => {
+  const windowId = window.id;
+  window.once('closed', () => {
+    fs.writeFileSync(${JSON.stringify(nativeCloseFile)}, JSON.stringify({ windowId, closed: true }), 'utf8');
+    process.stdout.write('[external] native window closed\\n');
+  });
+});
+app.once('will-quit', () => process.stdout.write('[external] normal Quit completed\\n'));
+
+require(${JSON.stringify(path.join(__dirname, "main.js"))});
+`, "utf8");
   const projectRoot = path.resolve(__dirname, "..");
   const runtimeToken = crypto.randomBytes(32).toString("hex");
   const env = {...process.env, ...peer.env, MINICODE_RUNTIME_TOKEN:runtimeToken, MINICODE_STATE_ROOT:state,
@@ -161,7 +175,7 @@ test("external FastAPI attests its native host and runs real WS, browser and LSP
     assert.equal(JSON.stringify(readiness).includes(peer.env.MINICODE_EMBEDDED_BROWSER_TOKEN), false);
     const electronArgs = ["--disable-gpu"];
     if (process.platform !== "win32") electronArgs.push("--no-sandbox");
-    electronArgs.push(__dirname);
+    electronArgs.push(entry);
     desktop = spawn(require("electron"), electronArgs, {cwd:__dirname, env:{...env, MINICODE_SKIP_BACKEND:"1", MINICODE_USER_DATA_DIR:profile,
       MINICODE_API_BASE_URL:origin, MINICODE_WS_BASE_URL:origin.replace("http:", "ws:"), MINICODE_FRONTEND_URL:origin + "/oracle",
       MINICODE_BACKEND_STARTUP_TIMEOUT_MS:"15000", MINICODE_DISABLE_HARDWARE_ACCELERATION:"1"}, windowsHide:true, stdio:["ignore", "pipe", "pipe"]});
@@ -192,7 +206,12 @@ test("external FastAPI attests its native host and runs real WS, browser and LSP
     assert.equal(observed.models[0].saw_browser_result, true);
     assert.equal(observed.models[0].host_secret_leaked, false);
     assert.equal(report.runtimeFields.some(key => /embeddedBrowserToken|desktopLifecycleToken|bridgeToken/i.test(key)), false);
+    const nativeClose = await waitUntil(() => fs.existsSync(nativeCloseFile) ? JSON.parse(fs.readFileSync(nativeCloseFile, "utf8")) : null,
+      value => value?.closed === true, "The renderer did not close its actual native window", 10000);
+    assert.ok(nativeClose.windowId > 0);
     assert.deepEqual(await waitExit(desktop, 10000), {code:0, signal:null});
+    assert.match(desktopOutput(), /\[external\] native window closed/);
+    assert.match(desktopOutput(), /\[external\] normal Quit completed/);
     assert.equal(backend.exitCode, null, "Closing the desktop must preserve its externally owned backend process");
     assert.deepEqual((await request("/oracle/language-state")).clients, []);
     assert.equal((await request("/readyz")).ready, true);

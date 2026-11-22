@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from backend.agent.code_execution_vm import CodeVM
+from backend.agent.agent_registry import DEFAULT_AGENT_NICKNAMES
 from backend.agent.codex_prompts import codex_multi_agent_mode, codex_multi_agent_role
 from backend.agent.model_execution import ModelExecutionSnapshot
 from backend.agent.run_context import RunContext
@@ -329,11 +330,14 @@ async def test_real_spawn_keeps_actual_agent_id_in_runtime_metadata_and_source_m
             native_namespace="collaboration", native_name="spawn_agent", encrypted_function_args=[]), registry, context)
         assert not result.is_error, result.content
         output = json.loads(result.content)
-        assert output == ({"task_name": "/root/worker"} if hide else {"task_name": "/root/worker", "nickname": None})
         agent_id = result.runtime_metadata["subagent_id"]
-        assert runtime.get_subagent(agent_id) is not None
+        record = runtime.get_subagent(agent_id)
+        assert record is not None and record.nickname in DEFAULT_AGENT_NICKNAMES
+        assert record.display_name == "worker"
+        assert output == ({"task_name": "/root/worker"} if hide else {"task_name": "/root/worker", "nickname": record.nickname})
         await runtime.wait_for_subagent_execution(agent_id)
         assert runtime.get_subagent(agent_id).status == "completed"
+        assert runtime.get_subagent(agent_id).nickname == record.nickname
         rendered = "\n".join(str(message.content) for message in requests[0])
         assert ("Earlier instruction must remain available" in rendered) is (fork_turns == "1")
         assert ("Current request" in rendered) is (fork_turns == "1")

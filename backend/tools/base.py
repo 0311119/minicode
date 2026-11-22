@@ -50,6 +50,12 @@ class ToolCallAborted:
 ToolCallOutcome: TypeAlias = ToolCallCompleted | ToolCallFailed | ToolCallBlocked | ToolCallAborted
 
 
+@dataclass(frozen=True)
+class PostToolUseOutput:
+    feedback: str
+    should_block: bool
+
+
 @dataclass
 class ToolResult:
     """Normalized tool execution result.
@@ -132,6 +138,10 @@ class ToolResult:
     # PostToolUse hook can change the model-facing result. It stays private
     # alongside native_tool_output and does not enter the transcript or UI.
     tool_call_outcome: ToolCallOutcome | None = field(default=None, repr=False)
+    # A post-hook may reject the result or replace only its ordinary model
+    # response. Execution, logging and accepted nested values keep the output
+    # from the handler; blocked nested calls reject before exposing that value.
+    post_tool_use_output: PostToolUseOutput | None = field(default=None, repr=False)
 
     def to_context_string(self) -> str:
         """Return the compact representation injected into model context.

@@ -29,7 +29,7 @@ class Case:
         self.manager, self.cwd = manager, cwd
         self.owners, self.snapshots = [], []
         self.defaults = ThreadEnvironmentDefaults(
-            EnvironmentConfig(PermissionProfile.disabled(), (cwd,)), "disabled")
+            EnvironmentConfig(PermissionProfile.disabled(), (cwd,), sandbox_mode="danger-full-access"), "disabled")
 
     def owner(self, *, defaults=None, inherited=None, resolver=capture_config):
         owner = ThreadEnvironments(self.manager, defaults or self.defaults,
@@ -337,7 +337,7 @@ async def test_configured_none_has_no_implicit_local_attachment(tmp_path):
     configure(tmp_path, [{"id": "test", "program": "unstarted-executor"}], default="none")
     async with EnvironmentManager(tmp_path) as manager:
         cwd = tmp_path.as_uri()
-        defaults = ThreadEnvironmentDefaults(EnvironmentConfig(PermissionProfile.disabled(), (cwd,)), "disabled")
+        defaults = ThreadEnvironmentDefaults(EnvironmentConfig(PermissionProfile.disabled(), (cwd,), sandbox_mode="danger-full-access"), "disabled")
         async with ThreadEnvironments(manager, defaults, resolve_config=capture_config) as owner:
             requests = default_thread_environment_requests(manager, cwd, (cwd,))
             assert requests == ()

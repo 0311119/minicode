@@ -301,6 +301,9 @@ def test_replay_torn_utf8_tail_uses_degraded_optional_cache_read(tmp_path):
 
 @pytest.mark.parametrize("url,bypass", [("http://[::1]/", "::1"), ("http://[::1]/", "[::1]"), ("https://example.test/", "example.test:443"), ("https://[::1]/", "[::1]:443")])
 def test_http_hook_bypasses_explicit_origin_in_no_proxy(monkeypatch, url, bypass):
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HTTP_PROXY", "http://proxy.test:3128")
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:3128")
     monkeypatch.setenv("NO_PROXY", bypass)

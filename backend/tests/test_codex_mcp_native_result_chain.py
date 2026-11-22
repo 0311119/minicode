@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from backend.agent.context import ContextBuilder
+from backend.agent.execution_journal import tool_result_journal_payload
 from backend.config import LLMSettings, TokenBudget
 from backend.llm.base import LLMAdapter, LLMMessage, StreamEvent, StreamEventType, estimate_llm_message_tokens
 from backend.llm.openai_adapter import _responses_function_call_output_item, _openai_chat_messages
@@ -66,7 +67,11 @@ for line in sys.stdin:
             leaf = next(record for record in state.tool_calls if record.call_source.get("kind") == "code_mode")
             assert leaf.result_payload["mcp_result"]["structuredContent"]["rows"][-1] == {"id": 4999}
             assert "_meta" not in leaf.result_payload["mcp_result"]
-            assert all("mcp_result" not in event.data for event in events)
+            [receipt] = [event.data for event in events if event.type == "tool_result" and event.data.get("id") == leaf.tool_call_id]
+            assert receipt["mcp_result"] == leaf.result_payload["mcp_result"]
+            assert receipt["mcp_source"] == {"server": "native", "tool": "native", "result_meta": {}}
+            assert tool_result_journal_payload(receipt, tool_name=leaf.tool_name)["mcp_result"] == leaf.result_payload["mcp_result"]
+            assert all("mcp_result" not in event.data for event in events if event.type != "tool_result" or event.data.get("id") != leaf.tool_call_id)
             assert [message.name for message in builder._history if message.role == "tool"] == ["tool_exec"]
             schema = tool.model_schema().output_schema
             assert schema["properties"]["structuredContent"] == definition.output_schema

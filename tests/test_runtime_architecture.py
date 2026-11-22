@@ -507,6 +507,9 @@ def test_run_command_wraps_powershell_cmdlets_on_windows(
     assert "[Console]::OutputEncoding" in decoded
     assert "Get-ChildItem -Name" in decoded
 
+    # Only the host platform selection is simulated; the macOS stdlib must
+    # not perform a Windows executable probe through an absent _winapi.
+    monkeypatch.setattr(command_support.shutil, "which", lambda name: None)
     monkeypatch.setattr(command_support.sys, "platform", "win32")
     normalized = command_support._host_shell_command(
         'curl -s "https://arxiv.org/list/cs.CL/new" -o "C:\\Desktop\\MiniCode\\arxiv_new.html" -m 15'
@@ -831,24 +834,40 @@ def test_read_file_refuses_dangerous_files_not_credentials(tmp_path: Path) -> No
     assert "OPENAI_API_KEY=" in template.content
 
 
-def test_static_environment_info_does_not_call_blocking_platform_probe(
-    monkeypatch, tmp_path: Path
+@pytest.mark.parametrize(("host_platform", "expected_os"), [
+    ("win32", "Windows 10.0.26100"),
+    ("darwin", "FixtureOS 25.1.0 FIXTURE_KERNEL"),
+    ("linux", "FixtureOS 25.1.0 FIXTURE_KERNEL"),
+])
+def test_static_environment_info_uses_machine_version_without_workspace(
+    monkeypatch, tmp_path: Path, host_platform: str, expected_os: str,
 ) -> None:
     import platform
+    from types import SimpleNamespace
+    from backend.agent import prompting
 
-    def _fail_platform_probe() -> str:
-        raise AssertionError(
-            "platform probe should not be used while building chat context"
-        )
+    probes = []
+    def probe(name, value):
+        probes.append(name)
+        return value
 
-    monkeypatch.setattr(platform, "system", _fail_platform_probe)
-    monkeypatch.setattr(platform, "version", _fail_platform_probe)
+    monkeypatch.setattr(prompting, "sys", SimpleNamespace(
+        platform=host_platform,
+        getwindowsversion=lambda: SimpleNamespace(platform_version=(10, 0, 26100)),
+    ))
+    monkeypatch.setattr(prompting.shutil, "which", lambda name: None)
+    monkeypatch.setattr(prompting.os, "uname", lambda: probe("uname", SimpleNamespace(
+        sysname="FixtureOS", release="25.1.0", version="FIXTURE_KERNEL",
+    )))
+    monkeypatch.setattr(platform, "system", lambda: probe("system", "FixtureOS"))
+    monkeypatch.setattr(platform, "release", lambda: probe("release", "25.1.0"))
+    monkeypatch.setattr(platform, "version", lambda: probe("version", "FIXTURE_KERNEL"))
 
     info = build_static_environment_info(tmp_path)
 
-    expected_os = "Windows" if sys.platform == "win32" else sys.platform
-    assert expected_os in info
+    assert f"- OS: {expected_os} (platform {host_platform})" in info
     assert str(tmp_path) not in info
+    assert probes == ([] if host_platform == "win32" else ["uname"])
 
 
 def test_context_builder_preserves_bare_continue_as_user_input() -> None:

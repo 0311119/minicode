@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from backend.agent.prompting import build_static_environment_info, build_tool_runtime_guidance
 from backend.config import AgentSettings
 from backend.config import PermissionSettings
@@ -288,20 +290,25 @@ def test_run_command_model_schema_exposes_execution_policy_controls() -> None:
     assert schema.parameters["properties"]["prefix_rule"]["items"] == {"type": "string"}
 
 
-def test_windows_environment_prompt_matches_run_command_shell(monkeypatch) -> None:
+@pytest.mark.parametrize("pwsh_path,host_shell", [(r"C:\Program Files\PowerShell\7\pwsh.exe", "PowerShell 7"),
+    (None, "Windows PowerShell 5.1")])
+def test_windows_environment_prompt_matches_run_command_shell(monkeypatch, pwsh_path, host_shell) -> None:
     from types import SimpleNamespace
+    from unittest.mock import Mock
     from backend.agent import prompting
 
-    monkeypatch.setattr(prompting.sys, "platform", "win32")
-    monkeypatch.setattr(prompting.sys, "getwindowsversion",
-        lambda: SimpleNamespace(platform_version=(10, 0, 26100)), raising=False)
+    discovery = Mock(return_value=pwsh_path)
+    monkeypatch.setattr(prompting, "sys", SimpleNamespace(platform="win32",
+        getwindowsversion=lambda: SimpleNamespace(platform_version=(10, 0, 26100))))
+    monkeypatch.setattr(prompting, "shutil", SimpleNamespace(which=discovery))
 
     environment = build_static_environment_info()
 
     assert "Windows 10.0.26100 (platform win32)" in environment
     assert "command syntax is PowerShell" in environment
     assert "sandbox changes permissions/network" in environment
-    assert "run_command uses host" in environment
+    assert f"run_command uses host {host_shell}" in environment
+    discovery.assert_called_once_with("pwsh.exe")
     assert "cwd and env fields" in environment
     assert "Windows command contract" not in environment
     assert "NAME=value command" not in environment

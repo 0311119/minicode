@@ -171,6 +171,8 @@ def _tool_record(
         ("step_id", "stepId"),
         ("group_id", "groupId"),
         ("artifact_id", "artifactId"),
+        ("mcp_source", "mcpSource"),
+        ("mcp_result", "mcpResult"),
         ("mcp_app", "mcpApp"),
         ("mcp_app_resource_uri", "mcpAppResourceUri"),
         ("mcp_app_ui", "mcpAppUi"),
@@ -202,7 +204,7 @@ def _tool_record(
         ("stderr_preview", "stderrPreview"),
     ):
         if source_key in payload and payload.get(source_key) is not None:
-            record[target_key] = payload[source_key]
+            record[target_key] = copy.deepcopy(payload[source_key]) if source_key in {"mcp_source", "mcp_result"} else payload[source_key]
     if record["transition"] not in {"waiting", "waiting_approval"}:
         if not payload.get("waiting_on"):
             record.pop("waitingOn", None)
@@ -498,7 +500,7 @@ def apply_stream_event(
             state["phase"] = "model"
         elif item.get("type") == "context_compaction":
             project_context_compaction_item(_stream_content_blocks(state), item)
-        elif item.get("type") == "user_message":
+        elif item.get("type") == "user_message" and item["message"].get("steered") is True:
             record_user_input_block(_stream_content_blocks(state), item["id"])
     elif event_type == "agent_message.delta":
         append_agent_message_delta(
@@ -533,7 +535,7 @@ def apply_stream_event(
             )
         elif item.get("type") == "context_compaction":
             project_context_compaction_item(_stream_content_blocks(state), item)
-        elif item.get("type") == "user_message":
+        elif item.get("type") == "user_message" and item["message"].get("steered") is True:
             record_user_input_block(_stream_content_blocks(state), item["id"])
     elif event_type in {"thinking_delta", "thinking"}:
         thinking = str(payload.get("content") or "")

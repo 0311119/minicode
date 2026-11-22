@@ -651,9 +651,10 @@ function acknowledgeDeepLink(id, win) {
   return true;
 }
 
-function sendWorkbenchMenuEvent(channel, win = windowManager.getFocusedMainWindow()) {
+function sendWorkbenchMenuEvent(channel, win = windowManager.getFocusedMainWindow(), payload) {
   if (!win || win.isDestroyed()) return false;
-  win.webContents.send(channel);
+  if (payload === undefined) win.webContents.send(channel);
+  else win.webContents.send(channel, payload);
   windowManager.focusMainWindow(win);
   return true;
 }
@@ -779,7 +780,7 @@ function buildApplicationMenu(owner = windowManager.getFocusedMainWindow()) {
   const label = (zh, en) => chinese ? zh : en;
   const state = owner && applicationMenuStates.get(owner);
   const targetWindow = () => owner ?? windowManager.getFocusedMainWindow();
-  const send = (event) => sendWorkbenchMenuEvent(event, targetWindow());
+  const send = (event, payload) => sendWorkbenchMenuEvent(event, targetWindow(), payload);
   const browserCommand = (action) => {
     const window = targetWindow();
     return window && embeddedBrowserManager.runMenuCommand(window, webContents.getFocusedWebContents(), action);
@@ -792,14 +793,25 @@ function buildApplicationMenu(owner = windowManager.getFocusedMainWindow()) {
     send(`minicode:menu:${action}-app-action`);
   };
   const stepZoom = (delta) => {
-    if (browserCommand(delta === 0 ? "reset-zoom" : delta > 0 ? "zoom-in" : "zoom-out")) return;
     const window = targetWindow();
+    if (window && applicationMenuStates.get(window)?.imagePreviewOpen) {
+      window.webContents.send("minicode:menu:image-preview-zoom", delta === 0 ? { type: "reset-zoom" } : { type: "step-zoom", delta });
+      return;
+    }
+    if (browserCommand(delta === 0 ? "reset-zoom" : delta > 0 ? "zoom-in" : "zoom-out")) return;
     if (window && !window.isDestroyed()) {
-      window.webContents.setZoomLevel(delta === 0 ? 0 : window.webContents.getZoomLevel() + delta * 0.5);
+      const factor = delta === 0 ? 1 : Math.round(Math.min(3, Math.max(.5, window.webContents.getZoomFactor() + delta * .1)) * 100) / 100;
+      window.webContents.setZoomFactor(factor);
+      windowManager.publishWindowState(window);
     }
   };
-  const close = () => {
-    if (!browserCommand("close")) send("minicode:menu:close-tab");
+  const close = (_item, browserWindow, menuEvent) => {
+    if (browserCommand("close")) return;
+    const source = menuEvent?.triggeredByAccelerator === true ? "keyboard" : "button";
+    if (send("minicode:menu:close-tab", { source }) === false) {
+      const win = browserWindow && !browserWindow.isDestroyed() ? browserWindow : targetWindow();
+      if (win && !win.isDestroyed()) void windowManager.requestCloseWindow(win, source);
+    }
   };
   const canReloadBrowser = owner && embeddedBrowserManager.canReloadVisiblePage(owner, webContents.getFocusedWebContents());
   const hidden = (title, accelerator, click) => ({
@@ -847,7 +859,7 @@ function buildApplicationMenu(owner = windowManager.getFocusedMainWindow()) {
           click: () => send("minicode:menu:open-folder"),
         },
         { type: "separator" },
-        { label: label("关闭", "Close"), accelerator: "Ctrl+W", click: close },
+        { label: label("关闭", "Close"), accelerator: "CommandOrControl+W", click: close },
         hidden("Close", "Ctrl+F4", close),
         { type: "separator" },
         { role: "quit", label: label("退出 " + app.getName(), "Quit " + app.getName()), accelerator: "Ctrl+Q" },
@@ -954,10 +966,13 @@ function buildApplicationMenu(owner = windowManager.getFocusedMainWindow()) {
         },
         hidden("Next Tab", "Ctrl+PageDown", () => send("minicode:menu:next-tab")),
         { type: "separator" },
-        { label: label("放大", "Zoom In"), accelerator: "Ctrl+Plus", click: () => stepZoom(1) },
-        hidden("Zoom In", "Ctrl+=", () => stepZoom(1)),
-        { label: label("缩小", "Zoom Out"), accelerator: "Ctrl+-", click: () => stepZoom(-1) },
-        { label: label("实际大小", "Actual Size"), accelerator: "Ctrl+0", click: () => stepZoom(0) },
+        { label: label("放大", "Zoom In"), accelerator: "CmdOrCtrl+Plus", click: () => stepZoom(1) },
+        ...(process.platform === "darwin" ? [] : [hidden("Zoom In", "Ctrl+=", () => stepZoom(1))]),
+        { label: label("缩小", "Zoom Out"), accelerator: "CmdOrCtrl+-", click: () => stepZoom(-1) },
+        { label: label("实际大小", "Actual Size"), accelerator: "CmdOrCtrl+0", click: () => stepZoom(0) },
+        hidden("Zoom In", "CmdOrCtrl+numadd", () => browserCommand("zoom-in")),
+        hidden("Zoom Out", "CmdOrCtrl+numsub", () => browserCommand("zoom-out")),
+        hidden("Actual Size", "CmdOrCtrl+num0", () => browserCommand("reset-zoom")),
         { type: "separator" },
         {
           label: label("切换全屏", "Toggle Full Screen"), accelerator: "F11",
@@ -1063,7 +1078,7 @@ function executeApplicationMenuAction(window, action) {
   if (!item) throw new TypeError("Unknown native menu command: " + action);
   if (!item.enabled) return false;
   if (item.role === "quit") app.quit();
-  else item.click(item, window, {});
+  else item.click(item, window, action === "closeTab" ? { triggeredByAccelerator: true } : {});
   return true;
 }
 
@@ -1255,6 +1270,7 @@ windowManager.init({
     dictationHotkeys.releaseWindow(record.dictationSenderId);
     void releaseWindowResources(record);
     if (pendingDeepLink?.windowInstanceId === record.windowInstanceId) pendingDeepLink.windowInstanceId = null;
+    if (appQuitRequested && windowManager.getMainWindows().length === 0) app.quit();
   },
   onMainWindowCloseCancelled: () => { appQuitRequested = false; backendSidecar.resetStopRequested(); },
   onDiagnosticIncident: recordDiagnosticIncident,
@@ -1326,6 +1342,7 @@ ipcHandlers.init({
       ? path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "",
   }),
   getWindowForSender: windowManager.getWindowForSender,
+  getWindowState: windowManager.getWindowState,
   getWindowRecord: windowManager.getWindowRecord,
   captureUnloadIntent: windowManager.captureUnloadIntent,
   resumeUnload: windowManager.resumeUnload,
@@ -1551,7 +1568,7 @@ app.on("window-all-closed", () => {
 });
 
 app.on("activate", async () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
+  if (windowManager.getMainWindows().length === 0) {
     await attemptAppStartup("activate");
   }
 });

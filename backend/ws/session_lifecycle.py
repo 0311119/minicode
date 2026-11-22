@@ -1165,28 +1165,16 @@ class SessionLifecycle:
                 ):
                     self._sandbox_capability_generation += 1
                     probe_generation = self._sandbox_capability_generation
-                    probe_task = asyncio.create_task(
-                        to_thread_cancel_safe(
-                            sandbox_capability_for_context,
-                            workspace,
-                            permission,
-                        )
-                    )
-                    self._sandbox_capability_task = probe_task
-
-                    def publish_probe_result(task: asyncio.Task[Any]) -> None:
-                        if task.cancelled():
-                            return
-                        if (
-                            probe_generation != self._sandbox_capability_generation
-                            or not scope_is_current()
-                        ):
-                            return
+                    async def probe_and_publish() -> dict[str, Any]:
                         try:
-                            self._sandbox_capability_payload = task.result()
+                            result = await to_thread_cancel_safe(
+                                sandbox_capability_for_context,
+                                workspace,
+                                permission,
+                            )
                         except Exception as exc:
                             logger.debug("Sandbox capability probe failed: %s", exc)
-                            self._sandbox_capability_payload = {
+                            result = {
                                 "policy_configured": True,
                                 "probe_status": "error",
                                 "enforcement": "unknown",
@@ -1200,10 +1188,20 @@ class SessionLifecycle:
                                 "unavailable_action": "reject_command",
                                 "reason": str(exc),
                             }
+                        if (
+                            probe_generation != self._sandbox_capability_generation
+                            or not scope_is_current()
+                        ):
+                            return result
+                        # A settled probe task owns a settled cache entry;
+                        # deferred done callbacks must not gate publication.
+                        self._sandbox_capability_payload = result
                         if self._session.is_connected:
                             self.schedule_runtime_capabilities(source="sandbox.probe")
+                        return result
 
-                    probe_task.add_done_callback(publish_probe_result)
+                    probe_task = asyncio.create_task(probe_and_publish())
+                    self._sandbox_capability_task = probe_task
 
                 # Workspace activation is latency-sensitive. Expose a pending
                 # snapshot immediately and publish the probe result later.
@@ -1211,7 +1209,7 @@ class SessionLifecycle:
                     "workspace.activate"
                 ):
                     result = await probe_task
-                    if not scope_is_current():
+                    if not scope_is_current() or probe_task is not self._sandbox_capability_task:
                         return
                     self._sandbox_capability_payload = result
         except Exception as exc:

@@ -195,6 +195,9 @@ async def case_factory(tmp_path, monkeypatch):
     def create(*, options=None, model_options=None, async_enabled=False):
         workspace = tmp_path / f"workspace-{len(cases)}"
         workspace.mkdir()
+        # Give the fixture its own project boundary when pytest's temporary
+        # directory is inside a checkout with real project instructions.
+        (workspace / ".git").mkdir()
         raw = {"llm": {"provider": "custom", "custom": {"model": MODEL,
             "models": [MODEL], "api_key": "local-fixture-key", "base_url": endpoint.base_url,
             "wire_api": "responses", "proxy_mode": "direct"}},

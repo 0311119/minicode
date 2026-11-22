@@ -382,6 +382,9 @@ def test_mcp_status_broadcast_invalidates_status_and_capability_caches(monkeypat
             self.events.append(event)
 
     class _LifecycleManager:
+        def get_all_status(self) -> list[dict[str, object]]:
+            return [{"name": "demo", "status": "connected", "tools_count": 1}]
+
         def get_server_lifecycle(self, name: str) -> dict[str, object]:
             return {"server_name": name, "status": "connected", "phase": "connected"}
 
@@ -393,9 +396,6 @@ def test_mcp_status_broadcast_invalidates_status_and_capability_caches(monkeypat
             self.mcp_manager = _LifecycleManager()
             self._status_cache_payload = {"stale": True}
             self._status_cache_expires_at = 999999.0
-
-        def get_mcp_status(self) -> list[dict[str, object]]:
-            return [{"name": "demo", "status": "connected", "tools_count": 1}]
 
     ws_manager = _BroadcastManager()
     bootstrap = _CachedBootstrap()
@@ -414,4 +414,5 @@ def test_mcp_status_broadcast_invalidates_status_and_capability_caches(monkeypat
     assert _state.capability_cache_expires_at == 0.0
     assert bootstrap._status_cache_payload is None
     assert bootstrap._status_cache_expires_at == 0.0
-    assert len(ws_manager.events) == 2
+    assert [event.type for event in ws_manager.events] == ["mcp_status", "mcp.lifecycle"]
+    assert ws_manager.events[0].data["servers"] == [{"name": "demo", "status": "connected", "tools_count": 1}]

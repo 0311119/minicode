@@ -8,6 +8,13 @@ const os = require("node:os");
 const vm = require("node:vm");
 const { EventEmitter } = require("node:events");
 const preferences = require("./preferences");
+const windowManagerSource = fs.readFileSync(path.join(__dirname, "window-manager.js"), "utf8");
+const windowStates = vm.runInNewContext(
+  windowManagerSource.match(/function windowButtonPosition\(zoomFactor\) \{[\s\S]*?\n\}/)[0] + "\n" +
+  windowManagerSource.match(/function getWindowState\(win\) \{[\s\S]*?\n\}/)[0] + "\n" +
+  windowManagerSource.match(/function publishWindowState\(win\) \{[\s\S]*?\n\}/)[0] + "\n" +
+  "({ getWindowState, publishWindowState });", { process }
+);
 
 function service({ focused = true, otherFocused = false, settings = {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-notifications-"));
@@ -141,10 +148,11 @@ test("notification hide IPC uses its actual main-frame owner and the declared ca
     },
   });
   const mainFrame = { url: "file:///minicode/index.html" };
-  const webContents = { mainFrame, getURL: () => mainFrame.url };
-  const window = { webContents, isDestroyed: () => false, isMaximized: () => false, isFocused: () => true };
+  const webContents = { mainFrame, getURL: () => mainFrame.url, getZoomFactor: () => 1 };
+  const window = { webContents, isDestroyed: () => false, isMaximized: () => false, isFocused: () => true, isFullScreen: () => false };
   const calls = [];
   moduleBox.exports.init({ getWindowForSender: sender => sender === webContents ? window : null,
+    getWindowState: windowStates.getWindowState,
     getWindowRecord: () => ({ windowInstanceId: "fixture-window" }), hideDesktopNotifications: (selector, owner) => { calls.push([selector, owner]); return 2; } });
   moduleBox.exports.registerIpcHandlers();
   const hide = handlers.get("minicode:notifications:hide");
@@ -178,16 +186,20 @@ test("preload preserves the real request selector and native window focus event"
 });
 
 test("existing native focus and blur publish their actual owner state", () => {
-  const source = fs.readFileSync(path.join(__dirname, "window-manager.js"), "utf8");
-  const start = source.indexOf("const publishWindowState = () =>");
+  const source = windowManagerSource;
+  const start = source.indexOf("const publishState = () =>");
   const end = source.indexOf("mainWindow.webContents.on(\"will-navigate\"", start);
   const owner = new EventEmitter();
   let focused = false;
   const observed = [];
   owner.isMaximized = () => false;
   owner.isFocused = () => focused;
-  owner.webContents = { send: (channel, state) => observed.push([channel, state]) };
-  vm.runInNewContext(source.slice(start, end), { mainWindow: owner });
+  owner.isFullScreen = () => false;
+  owner.setWindowButtonPosition = position => { owner.windowButtonPosition = position; };
+  owner.webContents = new EventEmitter();
+  owner.webContents.getZoomFactor = () => 1;
+  owner.webContents.send = (channel, state) => observed.push([channel, state]);
+  vm.runInNewContext(source.slice(start, end), { mainWindow: owner, publishWindowState: windowStates.publishWindowState });
   focused = true; owner.emit("focus");
   focused = false; owner.emit("blur");
   assert.deepEqual(observed.map(([channel, state]) => [channel, state.isFocused]), [["minicode:window:state", true], ["minicode:window:state", false]]);

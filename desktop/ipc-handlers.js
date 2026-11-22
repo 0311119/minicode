@@ -2,9 +2,10 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 const { execFile } = require("node:child_process");
-const { ipcMain, dialog, shell, app } = require("electron");
-const { NATIVE_MENU_KEYS } = require("./menu-popup");
+const { ipcMain, dialog, shell, app, Menu } = require("electron");
+const { NATIVE_MENU_KEYS, popupImageContextMenu } = require("./menu-popup");
 const { openInTarget } = require("./open-targets");
 const windowAppearance = require("./window-appearance");
 const nativeFileExtensions = require("./native-open-file-extensions.json");
@@ -400,7 +401,7 @@ function registerIpcHandlers() {
     win.minimize();
     return true;
   }));
-  ipcMain.handle("minicode:window:state", withMainSender("minicode:window:state", event => ({ isMaximized: getWin(event).isMaximized(), isFocused: getWin(event).isFocused() })));
+  ipcMain.handle("minicode:window:state", withMainSender("minicode:window:state", event => ctx.getWindowState(getWin(event))));
   ipcMain.handle("minicode:window:appearance:get", withMainSender("minicode:window:appearance:get", event => windowAppearance.get(getWin(event))));
   ipcMain.handle("minicode:window:fontFamilies", withMainSender("minicode:window:fontFamilies", () => systemFonts.listFontFamilies()));
   ipcMain.handle("minicode:window:fonts", withMainSender("minicode:window:fonts", () => new Promise((resolve, reject) => {
@@ -424,10 +425,11 @@ function registerIpcHandlers() {
     return true;
   }));
 
-  ipcMain.handle("minicode:window:close", withMainSender("minicode:window:close", (event) => {
+  ipcMain.handle("minicode:window:close", withMainSender("minicode:window:close", (event, source) => {
     const win = getWin(event);
     if (!win || win.isDestroyed()) return false;
-    return ctx.requestCloseWindow(win, "button");
+    const closeSource = source === "keyboard" ? "keyboard" : "button";
+    return ctx.requestCloseWindow(win, closeSource);
   }));
 
   // -----------------------------------------------------------------------
@@ -870,6 +872,7 @@ function registerIpcHandlers() {
   }));
 
   const embeddedBrowser = ctx.embeddedBrowserManager;
+  ipcMain.handle("minicode:embeddedBrowser:fileUrl", withMainSender("minicode:embeddedBrowser:fileUrl", (_event, filePath) => pathToFileURL(filePath).href));
   ipcMain.handle("minicode:embeddedBrowser:create", withMainSender("minicode:embeddedBrowser:create", async (_event, payload) => {
     return embeddedBrowser?.create(browserPayload(_event, payload), { manualNavigation: true });
   }));
@@ -1121,8 +1124,11 @@ function registerIpcHandlers() {
     if (!NATIVE_MENU_KEYS.has(key)) throw new TypeError("请选择文件、编辑、视图或帮助菜单。");
     return popupApplicationMenu(key, getWin(_event));
   }));
+  ipcMain.handle("minicode:image:contextMenu", withMainSender("minicode:image:contextMenu", (event, items, position) => {
+    return popupImageContextMenu(Menu, items, position, getWin(event));
+  }));
   ipcMain.handle("minicode:menu:setState", withMainSender("minicode:menu:setState", (event, state) => {
-    const keys = ["terminalEnabled", "bottomPanelToggleEnabled", "newProjectEnabled", "editorFocused"];
+    const keys = ["terminalEnabled", "bottomPanelToggleEnabled", "newProjectEnabled", "editorFocused", "imagePreviewOpen"];
     if (!state || Object.keys(state).length !== keys.length + 5 || keys.some(key => typeof state[key] !== "boolean") || typeof state.shortcutRecording !== "boolean" || typeof state.workspaceRoot !== "string"
       || !state.accelerators || typeof state.accelerators !== "object" || Array.isArray(state.accelerators)
       || Object.values(state.accelerators).some(value => value !== null && typeof value !== "string")

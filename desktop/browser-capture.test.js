@@ -14,6 +14,51 @@ if (process.env.MINICODE_BROWSER_CAPTURE_TEST_CHILD === "1") {
     const area = screen.getPrimaryDisplay().workArea;
     const window = new BrowserWindow({ width: 1000, height: 750, show: false,
       x: area.x + area.width - 24, y: area.y, skipTaskbar: true });
+    async function focusForNativeInput(contents, label) {
+      assert.equal(contents.getOwnerBrowserWindow(), window);
+      process.stdout.write(`[capture] ${label} preparing native focus ${JSON.stringify({
+        windowVisible: window.isVisible(), windowFocused: window.isFocused(), contentsFocused: contents.isFocused(),
+        applicationHidden: process.platform === "darwin" ? app.isHidden() : undefined,
+        applicationActive: process.platform === "darwin" ? app.isActive() : undefined,
+        windowFocusable: window.isFocusable(),
+      })}\n`);
+      if (process.platform === "darwin") {
+        // NSApp activation is a request. Wait for its actual active state before
+        // makeKeyAndOrderFront, which window.focus invokes on this same window.
+        await new Promise(resolve => {
+          const activated = () => { app.removeListener("did-become-active", activated); resolve(); };
+          if (app.isActive()) { resolve(); return; }
+          app.once("did-become-active", activated);
+          app.focus({ steal: true });
+          process.stdout.write(`[capture] ${label} native application activation requested ${JSON.stringify({
+            applicationActive: app.isActive(), windowFocused: window.isFocused(),
+          })}\n`);
+          if (app.isActive()) activated();
+        });
+        assert.equal(app.isActive(), true);
+        process.stdout.write(`[capture] ${label} native application is active; requesting the original key window\n`);
+      }
+      await new Promise(resolve => {
+        const focused = () => { window.removeListener("focus", focused); resolve(); };
+        window.once("focus", focused);
+        window.focus();
+        process.stdout.write(`[capture] ${label} native key-window request returned ${JSON.stringify({
+          applicationActive: process.platform === "darwin" ? app.isActive() : undefined,
+          windowFocused: window.isFocused(), windowFocusable: window.isFocusable(),
+        })}\n`);
+        if (window.isFocused()) focused();
+      });
+      assert.equal(window.isFocused(), true);
+      process.stdout.write(`[capture] ${label} native window is key; requesting the original WebContents first responder\n`);
+      await new Promise(resolve => {
+        const focused = () => { contents.removeListener("focus", focused); resolve(); };
+        contents.once("focus", focused);
+        contents.focus();
+        if (contents.isFocused()) focused();
+      });
+      assert.equal(contents.isFocused(), true);
+      process.stdout.write(`[capture] ${label} original WebContents ${contents.id} is focused\n`);
+    }
     const browserEvents = [];
     const sendToHost = window.webContents.send.bind(window.webContents);
     window.webContents.send = (channel, ...args) => {
@@ -168,6 +213,7 @@ if (process.env.MINICODE_BROWSER_CAPTURE_TEST_CHILD === "1") {
       // The capture above deliberately used a narrow visible edge. Native input
       // needs this same window and page fully presented on the actual display.
       window.setPosition(area.x, area.y); window.show();
+      if (process.platform === "darwin") app.focus({ steal: true });
       const childTarget = manager.listTargets("capture-owner", "fixture-window").find(item => item.url === new URL("/native-post", url).href);
       process.stdout.write("[capture] presenting the original child for native preload input\n");
       manager.activate(childTarget.id, "capture-owner", "fixture-window");
@@ -198,10 +244,7 @@ if (process.env.MINICODE_BROWSER_CAPTURE_TEST_CHILD === "1") {
         event.returnValue = accepted;
         resolve({ senderId: event.sender.id, sameFrame: event.senderFrame === child.webContents.mainFrame, request, accepted });
       }));
-      window.focus();
-      if (!window.isFocused()) await new Promise(resolve => window.once("focus", resolve));
-      child.webContents.focus();
-      if (!child.webContents.isFocused()) await new Promise(resolve => child.webContents.once("focus", resolve));
+      await focusForNativeInput(child.webContents, "original child modifier click");
       process.stdout.write("[capture] original child and its native window focused; submitting modifier input\n");
       const modifiers = [process.platform === "darwin" ? "meta" : "control"];
       child.webContents.sendInputEvent({ type: "mouseDown", ...preloadLink, button: "left", clickCount: 1, modifiers });
@@ -228,10 +271,7 @@ if (process.env.MINICODE_BROWSER_CAPTURE_TEST_CHILD === "1") {
         resolve({ contents, loaded });
       }));
       process.stdout.write("[capture] middle-clicking the original page link for native OpenURLFromTab\n");
-      window.focus();
-      if (!window.isFocused()) await new Promise(resolve => window.once("focus", resolve));
-      view.webContents.focus();
-      if (!view.webContents.isFocused()) await new Promise(resolve => view.webContents.once("focus", resolve));
+      await focusForNativeInput(view.webContents, "original page middle click");
       view.webContents.sendInputEvent({ type: "mouseDown", ...backgroundLink, button: "middle", clickCount: 1 });
       view.webContents.sendInputEvent({ type: "mouseUp", ...backgroundLink, button: "middle", clickCount: 1 });
       const [backgroundRequest, background] = await Promise.all([nativeBackground, backgroundCreated]);
