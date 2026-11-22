@@ -288,7 +288,7 @@ export const ActivityCell = memo(function ActivityCell({
   )) return null;
 
   if (cell.outputText !== undefined) {
-    const outputLabel = presentationStatus === "interrupted" ? t("代码执行已中断") : cell.title;
+    const outputLabel = presentationStatus === "interrupted" ? t("代码执行已中断") : t("错误详情");
     return <div className={`activity-cell activity-cell-code-output ${cellStateClass}`} data-status={presentationStatus}>
       <button type="button" className="activity-cell-main-button" aria-label={t(isExpanded ? "收起活动详情" : "展开活动详情")}
         aria-expanded={isExpanded} onClick={() => { userToggled.current = true; setIsExpanded(value => !value); }}>

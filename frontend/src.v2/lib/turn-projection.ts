@@ -8,7 +8,7 @@ import {
 import { isImageViewToolRecord, isTerminalToolCallStatus, isToolCallExecuting, type ToolCallRecord } from "./tool-call-reducer";
 import { isBrowserScreenshotRecord } from "./artifact-projection";
 import { isProviderRequestProgress, isProviderStreamError, providerProgressLabel, providerRetryCounter } from "./provider-progress";
-import { codeModeOwnError, commandActionKind, getRecordOutputText, isAgentWaitRecord, isHiddenAgentWaitRecord, taskResultAgentIds } from "../chat/cells/activityCellHelpers";
+import { codeModeOwnError, commandActionKind, getRecordOutputText, isAgentWaitRecord, isHiddenAgentWaitRecord, readableRecordLabel, taskResultAgentIds } from "../chat/cells/activityCellHelpers";
 import {
   isProviderReasoning,
   isProviderReasoningSummary,
@@ -508,7 +508,7 @@ export function projectTurn(
       // a diagnostic row, while the original receipts stay in history.
       if (!options.includeHiddenActivity && codeModeWrapper) {
         if (codeModeError) {
-          activityItems.push({ ...projectToolBlock(block, segment), title: "运行", summary: "", outputText: codeModeError });
+          activityItems.push({ ...projectToolBlock(block, segment), title: readableRecordLabel(block.record), summary: "", outputText: codeModeError });
         }
         return;
       }
@@ -558,7 +558,7 @@ export function projectTurn(
       // not classified as this lifecycle.
       if (isProviderRequestProgress(block) || ["tool_exec", "tool_wait"].includes(block.toolName || "")) {
         if (block.status === "failed" && block.errorMessage?.trim()) {
-          activityItems.push({ ...progressItem(block, segment), title: isProviderRequestProgress(block) ? "错误详情" : "运行", summary: undefined });
+          activityItems.push({ ...progressItem(block, segment), title: "错误详情", summary: undefined });
         }
         return;
       }
