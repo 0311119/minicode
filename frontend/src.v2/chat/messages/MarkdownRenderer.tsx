@@ -12,7 +12,8 @@ import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
-import { fileIcon, folderIcon } from "../../lib/file-icons";
+import { fileIcon } from "../../lib/file-icons";
+import { userAttachmentFileIcon } from "../components/user-attachment-icons";
 import { useAppStore } from "../../stores";
 import type { Citation } from "../../stores/types";
 import { pushToast } from "../../overlays/ToastContainer";
@@ -199,7 +200,6 @@ const GENERIC_FILE_EXTENSIONS = [
   "conf", "ini", "jsonl", "log", "ndjson", "rst", "txt", "tsv", "wav", "webm", "webp",
   "xls", "xlsx", "zip",
 ].join("|");
-const anyFilePathPattern = new RegExp(String.raw`\.(?:${CODE_FILE_EXTENSIONS}|${GENERIC_FILE_EXTENSIONS})$`, "i");
 const externalDeliverablePathPattern = /\.(?:7z|aac|avif|bmp|csv|doc|docx|epub|flac|gif|ico|jpe?g|json|m4a|md|mov|mp3|mp4|odp|ods|odt|ogg|pdf|png|ppt|pptx|rtf|tar|tiff?|tsv|txt|wav|webm|webp|xls|xlsx|xml|ya?ml|zip)$/i;
 const fileLocationSuffix = String.raw`(?::\d+(?::\d+|[-–—]\d+)?|#L\d+(?:[-–—]L?\d+)?)`;
 const fileLineFragmentPattern = /^#L\d+(?:[-–—]L?\d+)?$/i;
@@ -792,7 +792,7 @@ const workspacePathFromHref = (
   const documentDirectory = options.documentDirectory ? absoluteWorkspacePath(options.documentDirectory, workingDirectory) : null;
   if (documentDirectory && isDocumentRelativePath(safetyPath)) {
     const resolved = normalizePathLexically(`${documentDirectory}/${candidate}`);
-    return pathWithinWorkspace(resolved, workingDirectory) ? resolved : null;
+    return pathWithinWorkspace(resolved, workingDirectory) ? `${resolved}${candidate.endsWith("/") ? "/" : ""}` : null;
   }
   if (!isWorkspaceRelativeEditorPath(safetyPath)) return null;
   return candidate;
@@ -880,19 +880,19 @@ const workspaceFileTargetFromHref = (href: string, workspaceRoot?: string, docum
 
 const workspaceGenericFileTargetFromHref = (href: string, workspaceRoot?: string, documentDirectory?: string): FileTarget | null => {
   const candidate = workspacePathFromHref(href, { allowExternalDeliverable: true, workspaceRoot, documentDirectory });
-  if (!candidate || isCodeFilePath(candidate) || !anyFilePathPattern.test(candidate)) return null;
+  if (!candidate || candidate.endsWith("/") || isCodeFilePath(candidate)) return null;
   return { path: candidate };
 };
 
 const actionFilePathFromHref = (href: string, workspaceRoot?: string, documentDirectory?: string): string | null => {
   const candidate = workspacePathFromHref(href, { workspaceRoot, documentDirectory });
   const match = candidate && /^(?:下载[\\/])?打开《([^《》]+)》$/u.exec(candidate);
-  return match && anyFilePathPattern.test(match[1]) ? match[1] : null;
+  return match?.[1] ?? null;
 };
 
 const workspaceFolderTargetFromHref = (href: string, workspaceRoot?: string, documentDirectory?: string): FolderTarget | null => {
   const candidate = workspacePathFromHref(href, { workspaceRoot, documentDirectory });
-  if (!candidate || anyFilePathPattern.test(candidate) || /\.[A-Za-z0-9]+》$/.test(candidate)) return null;
+  if (!candidate?.endsWith("/")) return null;
   return { path: candidate.replace(/[\\/]+$/, "") };
 };
 
@@ -956,6 +956,51 @@ const InlineOptionList = ({ text }: { text: string }) => {
 
 const fileChipClassName = "md-file-chip";
 
+type FileReferenceGesture = React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>;
+
+// S1CS.Bh/ex → TxRk.q3 keeps the icon and label in the surrounding inline flow.
+function InlineFileReference({ children, filename, extension, label, title, disabled = false, folder = false, onOpen }: {
+  children: React.ReactNode;
+  filename: string;
+  extension: string;
+  label: string;
+  title: string;
+  disabled?: boolean;
+  folder?: boolean;
+  onOpen: (event: FileReferenceGesture) => void;
+}) {
+  const spacePressed = useRef(false);
+  const open = (event: FileReferenceGesture) => { if (!disabled) onOpen(event); };
+  return <span role="button" tabIndex={disabled ? -1 : 0} aria-disabled={disabled || undefined} aria-label={label} title={title}
+    className={`${fileChipClassName} md-inline-file-link${folder ? " md-folder-chip" : ""}`}
+    data-file-reference="" data-markdown-copy-text={label} data-presentation="link" data-ext={extension || "file"}
+    data-kind={folder ? "folder" : undefined} data-disabled={disabled ? "" : undefined}
+    data-inline-mention-interactive={disabled ? undefined : ""}
+    onAuxClick={event => { if (event.button === 1) open(event); }}
+    onClick={event => {
+      if (event.detail > 0 && event.currentTarget.ownerDocument.getSelection()?.isCollapsed === false) { event.preventDefault(); return; }
+      open(event);
+    }}
+    onKeyDown={event => {
+      if (event.key === "Enter") { event.preventDefault(); open(event); return; }
+      if (event.key === " ") { event.preventDefault(); if (!event.repeat && !disabled) spacePressed.current = true; }
+    }}
+    onKeyUp={event => {
+      if (event.key !== " ") return;
+      const pressed = spacePressed.current;
+      spacePressed.current = false;
+      event.preventDefault();
+      if (pressed) open(event);
+    }} onBlur={() => { spacePressed.current = false; }}>
+    <span className="md-inline-file-mention" data-layout="inline-flow" data-underline-on-hover={disabled ? undefined : ""}>
+      <span className={`md-inline-file-icon-container${folder ? " md-folder-chip-icon" : ""}`} aria-hidden="true">
+        {userAttachmentFileIcon(filename, { size: 16, className: "md-file-link-icon" })}
+      </span>
+      <span className="md-file-chip-label">{children}</span>
+    </span>
+  </span>;
+}
+
 const fileExtensionFromPath = (value: string): string => {
   const clean = value.trim().replace(/[\\/]+$/, "");
   const base = clean.split(/[\\/]/).pop() ?? "";
@@ -973,13 +1018,13 @@ const displayPathParts = (value: string): { directory: string; name: string } =>
   };
 };
 
-const splitFileLabelMeta = (value: string): { fileName: string; meta: string } => {
+const splitFileLabelMeta = (value: string): { fileName: string; meta: string; separator: string } => {
   const trimmed = value.trim();
-  const lineLabel = /^(.+\.[^\s()]+)\s+(\(lines?\s+\d+(?::\d+|[-–—]\d+)?\))$/i.exec(trimmed);
-  if (lineLabel) return { fileName: lineLabel[1], meta: lineLabel[2] };
+  const lineLabel = /^(.+\.[^\s()]+)(\s+)(\(lines?\s+\d+(?::\d+|[-–—]\d+)?\))$/i.exec(trimmed);
+  if (lineLabel) return { fileName: lineLabel[1], meta: lineLabel[3], separator: lineLabel[2] };
   const locationLabel = fileLocationLabelPattern.exec(trimmed);
-  if (locationLabel) return { fileName: locationLabel[1], meta: locationLabel[2] };
-  return { fileName: value, meta: "" };
+  if (locationLabel) return { fileName: locationLabel[1], meta: locationLabel[2], separator: "" };
+  return { fileName: value, meta: "", separator: "" };
 };
 
 const absoluteReferencePath = (path: string, workspaceRoot: string, conversationId?: string, fileOwner?: WorkspaceFileOwner): string =>
@@ -1019,7 +1064,7 @@ const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fi
   const opensInPreview = openFileLinksInSidePanel || Boolean(fileOwner) || workspaceRoot !== undefined && !workspacePathsEqual(workspaceRoot, activeWorkspace);
   const label = textFromReactNode(children) || target.path;
   const { directory, name } = displayPathParts(label);
-  const { fileName, meta } = splitFileLabelMeta(name);
+  const { fileName, meta, separator } = splitFileLabelMeta(name);
   const titlePath = absoluteReferencePath(target.path, workingDirectory, conversationId, fileOwner);
   const extension = fileExtensionFromPath(target.path) || fileExtensionFromPath(label);
   const openInEditor = () => {
@@ -1030,7 +1075,7 @@ const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fi
       useAppStore.getState().openEditorFile(target.path, undefined, { line: target.line, column: target.column });
     }
   };
-  const openFile = (event: React.MouseEvent<HTMLButtonElement>) => {
+  const openFile = (event: FileReferenceGesture) => {
     if (openFileLinksInSidePanel) {
       openWorkspaceFileLink({ path: target.path, name: fileName, ...filePreviewScope(workingDirectory, conversationId, fileOwner),
         line: target.line, column: target.column }, event,
@@ -1058,15 +1103,20 @@ const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fi
 
   return (
     <span className="md-file-reference-wrap relative inline" onContextMenu={onContextMenu}>
-      <button
+      {presentation === "link" ? <InlineFileReference filename={target.path} extension={extension} label={label}
+        title={titlePath} disabled={workspaceRoot === ""} onOpen={openFile}>
+        {directory ? <span className="md-file-chip-directory">{directory}</span> : null}
+        <span className="md-file-chip-name">{fileName}</span>
+        {meta ? <>{separator}<span className="md-file-chip-meta">{meta}</span></> : null}
+      </InlineFileReference> : <button
         type="button"
         onClick={openFile}
         onAuxClick={event => { if (event.button === 1) openFile(event); }}
         disabled={workspaceRoot === ""}
         title={titlePath}
         aria-label={label}
-        className={`${fileChipClassName}${presentation === "code" ? " md-file-code-reference" : ""}`}
-        data-presentation={presentation}
+        className={`${fileChipClassName} md-file-code-reference`}
+        data-presentation="code"
         data-ext={extension || "file"}
         data-file-reference=""
         data-markdown-copy-text={label}
@@ -1077,7 +1127,7 @@ const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fi
           <span className="md-file-chip-name">{fileName}</span>
           {meta ? <span className="md-file-chip-meta">{meta}</span> : null}
         </span>
-      </button>
+      </button>}
       {menu}
     </span>
   );
@@ -1091,7 +1141,7 @@ const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversatio
   const titlePath = absoluteReferencePath(target.path, workingDirectory, conversationId, fileOwner);
   const previewInsideWorkspace = pathWithinWorkspace(titlePath, workingDirectory || "");
   const extension = fileExtensionFromPath(target.path) || fileExtensionFromPath(label);
-  const openFile = (event: React.MouseEvent<HTMLButtonElement>) => {
+  const openFile = (event: FileReferenceGesture) => {
     const openInApp = () => {
       if (previewInsideWorkspace) openWorkspaceFilePreview({ path: target.path, name, ...filePreviewScope(workingDirectory, conversationId, fileOwner) });
       else void openPath(titlePath);
@@ -1119,15 +1169,19 @@ const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversatio
 
   return (
     <span className="md-file-reference-wrap relative inline" onContextMenu={onContextMenu}>
-      <button
+      {presentation === "link" ? <InlineFileReference filename={target.path} extension={extension} label={label}
+        title={titlePath} disabled={workspaceRoot === ""} onOpen={openFile}>
+        {directory ? <span className="md-file-chip-directory">{directory}</span> : null}
+        <span className="md-file-chip-name">{name}</span>
+      </InlineFileReference> : <button
         type="button"
         disabled={workspaceRoot === ""}
         onClick={openFile}
         onAuxClick={event => { if (event.button === 1) openFile(event); }}
         title={titlePath}
         aria-label={label}
-        className={`${fileChipClassName}${presentation === "code" ? " md-file-code-reference" : ""}`}
-        data-presentation={presentation}
+        className={`${fileChipClassName} md-file-code-reference`}
+        data-presentation="code"
         data-ext={extension || "file"}
       >
         {fileIcon(target.path, { size: 14, className: "md-file-link-icon" })}
@@ -1135,7 +1189,7 @@ const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversatio
           {directory ? <span className="md-file-chip-directory">{directory}</span> : null}
           <span className="md-file-chip-name">{name}</span>
         </span>
-      </button>
+      </button>}
       {menu}
     </span>
   );
@@ -1149,19 +1203,11 @@ const FolderReferenceChip = ({ target, children, workspaceRoot }: { target: Fold
   const titlePath = absoluteReferencePath(target.path, workingDirectory);
 
   return (
-    <button
-      type="button"
-      onClick={() => useAppStore.getState().requestFileTreeReveal(workspaceRoot === undefined ? target.path : titlePath, "folder")}
+    <InlineFileReference filename={`${target.path}/`} extension="folder" label={label} folder disabled={workspaceRoot === ""}
       title={t("在文件树中显示 {path}", { path: titlePath })}
-      aria-label={label}
-      className={`${fileChipClassName} md-folder-chip`}
-      data-kind="folder"
-    >
-      <span className="md-folder-chip-icon" aria-hidden="true">{folderIcon(false, 16, target.path)}</span>
-      <span className="md-file-chip-label">
-        <span className="md-file-chip-name">{name}</span>
-      </span>
-    </button>
+      onOpen={() => useAppStore.getState().requestFileTreeReveal(workspaceRoot === undefined ? target.path : titlePath, "folder")}>
+      <span className="md-file-chip-name">{name}</span>
+    </InlineFileReference>
   );
 };
 

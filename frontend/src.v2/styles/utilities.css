@@ -270,18 +270,88 @@
   overflow-wrap: anywhere;
 }
 
-.md-body .md-file-chip {
+.md-body .md-file-reference-wrap { vertical-align: baseline; line-height: inherit; }
+.md-body .md-inline-file-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--codex-link-primary-text);
+  font: inherit;
+  line-height: inherit;
+  white-space: normal;
+  overflow-wrap: break-word;
+  vertical-align: baseline;
+  cursor: pointer;
+  text-decoration: none;
+}
+.md-body .md-inline-file-link[data-disabled] { cursor: default; }
+.md-body .md-inline-file-link:focus-visible { outline: none; }
+.md-body .md-inline-file-mention {
+  display: inline;
+  padding-inline: 0;
+  color: inherit;
+  font-family: var(--font-ui);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+  box-decoration-break: clone;
+}
+.md-body .md-inline-file-link:focus-visible .md-inline-file-mention {
+  border-radius: calc(.5rem * 1.25);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+.md-body .md-inline-file-icon-container {
+  box-sizing: content-box;
+  display: inline-flex;
+  position: relative;
+  width: 16px;
+  height: 1em;
+  padding-inline-end: 3px;
+  align-items: center;
+  vertical-align: middle;
+  transform: translateY(calc(.5ex - .5cap));
+}
+.md-body .md-inline-file-icon-container .md-file-link-icon {
+  display: flex;
+  position: relative;
+  width: 16px;
+  height: 16px;
+  inset-inline-start: 0;
+  top: auto;
+  transform: none;
+}
+.md-body .md-inline-file-link .md-file-chip-label {
+  display: inline;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+.md-body .md-inline-file-link .md-file-chip-directory,
+.md-body .md-inline-file-link .md-file-chip-name,
+.md-body .md-inline-file-link .md-file-chip-meta { color: inherit; font-weight: inherit; }
+.md-body .md-inline-file-link:focus-visible .md-inline-file-mention[data-underline-on-hover] {
+  color: var(--codex-link-primary-text-hover);
+}
+@media (hover: hover) {
+  .md-body .md-inline-file-link:hover .md-inline-file-mention[data-underline-on-hover] {
+    color: var(--codex-link-primary-text-hover);
+  }
+}
+
+.md-body .md-file-code-reference {
   display: inline-flex;
   align-items: baseline;
   gap: 4px;
   max-width: 100%;
-  padding: 0 1px;
+  padding: 1px 5px;
   border: 0;
-  border-radius: 3px;
-  background: transparent;
-  color: var(--accent-primary);
+  border-radius: 5px;
+  background: var(--surface-soft);
+  color: var(--text-primary);
   font: inherit;
-  line-height: inherit;
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  line-height: 1.3;
   white-space: nowrap;
   vertical-align: baseline;
   cursor: pointer;
@@ -289,10 +359,8 @@
   box-shadow: none;
   transition: color var(--transition-fast), background-color var(--transition-fast);
 }
-.md-body .md-file-chip:hover { background: var(--surface-soft); color: var(--accent-strong); }
-.md-body .md-file-chip:focus-visible { outline-offset: 2px; }
-.md-body .md-file-reference-wrap { vertical-align: baseline; line-height: inherit; }
-.md-body .md-file-chip-label {
+.md-body .md-file-code-reference:focus-visible { outline-offset: 2px; }
+.md-body .md-file-code-reference .md-file-chip-label {
   display: inline-flex;
   align-items: baseline;
   gap: 0.15em;
@@ -302,11 +370,8 @@
   white-space: nowrap;
   line-height: inherit;
 }
-.md-body .md-file-chip-directory { color: inherit; font-weight: var(--fw-regular); }
-.md-body .md-file-chip-name { color: inherit; font-weight: var(--fw-semibold); }
-.md-body .md-file-chip-meta { margin-left: 0.25em; color: inherit; font-weight: var(--fw-regular); }
-.md-body .md-file-link-icon,
-.md-body .md-folder-chip-icon {
+.md-body .md-file-code-reference .md-file-chip-meta { margin-left: 0.25em; }
+.md-body .md-file-code-reference .md-file-link-icon {
   display: inline-flex;
   width: 1em;
   height: 1em;
@@ -316,23 +381,13 @@
   justify-content: center;
   line-height: 0;
 }
-.md-body .md-folder-chip-icon > img { display: block; width: 100%; height: 100%; }
-.md-body .md-file-code-reference {
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: var(--surface-soft);
-  color: var(--text-primary);
-  font-family: var(--font-mono);
-  font-size: 0.86em;
-  line-height: 1.3;
-}
 .md-body .md-file-code-reference .md-file-chip-name,
 .md-body .md-file-code-reference .md-file-chip-directory,
 .md-body .md-file-code-reference .md-file-chip-meta { color: inherit; font-weight: var(--fw-regular); }
 .md-body .md-file-code-reference:hover { color: var(--text-primary); background: var(--surface-hover); }
 
 @media (prefers-reduced-motion: reduce) {
-  html:not([data-reduced-motion="false"]) .md-body .md-file-chip {
+  html:not([data-reduced-motion="false"]) .md-body .md-file-code-reference {
     transition: none;
   }
 }

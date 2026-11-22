@@ -705,12 +705,13 @@ describe("MarkdownRenderer", () => {
     expect(tsChip.querySelector(".md-file-chip-name")?.textContent).toBe("noticeEvents.ts");
   });
 
-  it("renders file line labels as muted chip metadata", () => {
+  it("keeps file line labels in the same inline reference", () => {
     render(<MarkdownRenderer content={"[noticeEvents.ts (line 35)](frontend/src.v2/chat/noticeEvents.ts)"} />);
 
     const chip = screen.getByRole("button", { name: "noticeEvents.ts (line 35)" });
     expect(chip.querySelector(".md-file-chip-name")?.textContent).toBe("noticeEvents.ts");
     expect(chip.querySelector(".md-file-chip-meta")?.textContent).toBe("(line 35)");
+    expect(chip.querySelector(".md-file-chip-label")?.textContent).toBe("noticeEvents.ts (line 35)");
   });
 
   it("renders localhost workspace file markdown links as editor chips", () => {
@@ -780,7 +781,7 @@ describe("MarkdownRenderer", () => {
     }
   });
 
-  it("renders localhost workspace folder links as revealable folder chips", () => {
+  it("renders localhost workspace paths marked as directories as revealable folder chips", () => {
     const originalRequestFileTreeReveal = useAppStore.getState().requestFileTreeReveal;
     const originalWorkingDirectory = useAppStore.getState().workingDirectory;
     const requestFileTreeReveal = vi.fn();
@@ -791,7 +792,7 @@ describe("MarkdownRenderer", () => {
 
     try {
       render(
-        <MarkdownRenderer content={`- [backend](${window.location.origin}/C:/Desktop/MiniCode/backend)：后端。`} />,
+        <MarkdownRenderer content={`- [backend](${window.location.origin}/C:/Desktop/MiniCode/backend/)：后端。`} />,
       );
 
       const chip = screen.getByRole("button", { name: "backend" });
@@ -881,7 +882,7 @@ describe("MarkdownRenderer", () => {
       expect(chip.getAttribute("data-ext")).toBe("pdf");
       expect(chip.getAttribute("data-kind")).not.toBe("folder");
       expect(chip.querySelector(".md-file-link-icon")).toBeTruthy();
-      expect(chip.querySelector('.md-file-link-icon[data-file-kind="pdf"]')).toBeTruthy();
+      expect(chip.querySelector('.md-file-link-icon[data-source-icon="pdf"]')).toBeTruthy();
 
       fireEvent.click(chip);
       expect(openPathMock).not.toHaveBeenCalled();
