@@ -283,7 +283,6 @@ const activityCell = (item: TurnActivityItem, message: ChatMessage): ActivityCel
   status: statusForActivity(item),
   collapsed: true,
   toolCallRecords: item.records,
-  outputText: item.outputText,
   progress: item.progress?.length
     ? {
         text: item.progress.at(-1)?.summary || item.progress.at(-1)?.message,
@@ -391,7 +390,6 @@ const projectProcessItem = (
       segmentClosed: item.segmentClosed,
     }] };
   }
-  if (item.outputText !== undefined) return { cells: [activityCell(item, message)] };
   if (item.records?.length && (item.kind === "commandExecution" || item.records.every((record) => record.commandActions?.length))) {
     return { cells: item.records.flatMap((record) => execCells(record.errorKind === "approval_rejected"
       && item.automaticApprovalReviews?.some(review => review.status === "denied")
@@ -1064,6 +1062,7 @@ function updateTurnCells(base: ChatTurnState, message: ChatMessage): ChatTurnSta
       if (index === -1) return null;
       if (index !== undefined) replaceCell(index, { ...base.committedCells[index], content: block.content } as ThinkingCellState);
     } else if (kind === "progress" && block.type === "progress") {
+      if (["tool_exec", "tool_wait"].includes(block.toolName || "")) continue;
       // Several retry facts can project into one stable stream-error row.
       if (isProviderStreamError(block) || block.toolName === "wait_agent") return null;
       const index = positions.get(block.id);

@@ -95,16 +95,18 @@ describe("image view canonical grouping", () => {
     expect(projection.activityItems.map(item => item.id)).toEqual(["image-before", "read", "image-after"]);
   });
 
-  it("keeps an independent script error as a boundary and real evidence between images", () => {
+  it("keeps images adjacent across a failed code receipt without deleting its original diagnostic", () => {
     const script = toolBlock({ id: "script-error", name: "tool_exec", status: "failed",
       outputPreview: '{"cell_id":"failed-cell","status":"failed","error":"TypeError: report is undefined","output":["computed 42"]}' });
-    const projection = projectTurn([
+    const blocks = [
       toolBlock({ id: "image-before", name: "view_image", args: { path: "before.png" } }), script,
       toolBlock({ id: "image-after", name: "view_image", args: { path: "after.png" } }),
-    ]);
-    expect(projection.activityItems.map(item => item.id)).toEqual(["image-before", "script-error", "image-after"]);
-    expect(projection.activityItems[1]).toMatchObject({ outputText: "TypeError: report is undefined", blocks: [script] });
-    expect(projection.hasFailure).toBe(true);
+    ];
+    const original = JSON.stringify(blocks);
+    const projection = projectTurn(blocks);
+    expect(projection.activityItems.map(item => item.records?.map(record => record.id))).toEqual([["image-before", "image-after"]]);
+    expect(projection.hasFailure).toBe(false);
+    expect(JSON.stringify(blocks)).toBe(original);
   });
 
   it.each(["failed", "blocked", "partial"])("keeps a real %s image call separate from completed image groups", (status) => {
@@ -133,7 +135,7 @@ describe("projectTurn explicit event contract", () => {
       toolBlock({ id: "shared-output", name: "task_output", resultKind: "subagent", args: { task_id: "task-real", content: "Actual finding" }, summary: "Saved actual finding" }),
     ];
     expect(projectTurn(blocks).activityItems.map(item => item.id)).toEqual(["spawn", "failed-poll", "standalone-poll", "shared-output"]);
-    expect(projectTurn(blocks, { includeHiddenActivity: true }).activityItems).toHaveLength(6);
+    expect(projectTurn(blocks, { includeHiddenActivity: true }).activityItems).toHaveLength(5);
     expect((blocks[2] as Extract<ContentBlock, { type: "tool_call" }>).record.name).toBe("task_status");
   });
 
@@ -147,17 +149,19 @@ describe("projectTurn explicit event contract", () => {
     ];
     expect(projectTurn(blocks).activityItems.map(item => item.id)).toEqual(["leaf"]);
     expect(projectTurn(blocks).hasFailure).toBe(true);
-    expect(projectTurn(blocks, { includeHiddenActivity: true }).activityItems).toHaveLength(3);
+    expect(projectTurn(blocks, { includeHiddenActivity: true }).activityItems.map(item => item.id)).toEqual(["leaf"]);
   });
 
-  it("retains an independent script failure after a successful nested read", () => {
+  it("keeps an independent script failure in canonical data after a successful nested read", () => {
     const blocks = [
       toolBlock({ id: "exec", name: "tool_exec", status: "failed", outputPreview: '{"cell_id":"cell","status":"failed","error":"TypeError: report is undefined"}' }),
       toolBlock({ id: "leaf", name: "read_file", summary: "Read actual data",
         callSource: { kind: "code_mode", parent_call_id: "exec", cell_id: "cell", runtime_call_id: "1" } }),
     ];
-    expect(projectTurn(blocks).activityItems.map(item => item.id)).toEqual(["exec", "leaf"]);
-    expect(projectTurn(blocks).hasFailure).toBe(true);
+    const original = JSON.stringify(blocks);
+    expect(projectTurn(blocks).activityItems.map(item => item.id)).toEqual(["leaf"]);
+    expect(projectTurn(blocks).hasFailure).toBe(false);
+    expect(JSON.stringify(blocks)).toBe(original);
   });
   it("shows composed leaf evidence without repeating successful script receipts", () => {
     const blocks = [
@@ -168,8 +172,8 @@ describe("projectTurn explicit event contract", () => {
       toolBlock({ id: "failed", name: "tool_exec", status: "failed", outputPreview: '{"cell_id":"failed-cell","status":"failed","error":"permission denied"}' }),
     ];
     expect(projectTurn(blocks).activityItems.flatMap(item => item.records?.map(record => record.id) ?? []))
-      .toEqual(["leaf", "failed"]);
-    expect(projectTurn(blocks, { includeHiddenActivity: true }).activityItems).toHaveLength(5);
+      .toEqual(["leaf"]);
+    expect(projectTurn(blocks, { includeHiddenActivity: true }).activityItems.map(item => item.id)).toEqual(["leaf"]);
   });
   it.each([
     { cell_id: "cell", status: "completed", output: ["computed 42"] },
@@ -185,27 +189,30 @@ describe("projectTurn explicit event contract", () => {
     ];
     expect(projectTurn(blocks).activityItems.map(item => item.id)).toEqual(["leaf"]);
     expect(projectTurn([blocks[0]]).activityItems).toEqual([]);
-    expect(projectTurn(blocks, { includeHiddenActivity: true }).activityItems).toHaveLength(3);
+    expect(projectTurn(blocks, { includeHiddenActivity: true }).activityItems.map(item => item.id)).toEqual(["leaf"]);
     expect(blocks[0]).toMatchObject({ type: "tool_call", record: { outputPreview: JSON.stringify(receipt) } });
   });
-  it("projects a real script failure without making successful console output a second transcript item", () => {
+  it("retains failed script and console output without creating an activity item", () => {
     const blocks = [toolBlock({ id: "exec", name: "tool_exec", status: "failed", outputPreview: JSON.stringify({
       cell_id: "cell", status: "failed", output: ["computed 42"], error: "TypeError: report is undefined",
     }) })];
     const projection = projectTurn(blocks);
-    expect(projection.activityItems).toHaveLength(1);
-    expect(projection.activityItems[0]).toMatchObject({ title: "错误详情", outputText: "TypeError: report is undefined", hasFailure: true });
-    expect(projection.activityItems[0].records?.[0].outputPreview).toContain("computed 42");
+    expect(projection.activityItems).toEqual([]);
+    expect(projection.hasFailure).toBe(false);
+    expect(blocks[0]).toMatchObject({ type: "tool_call", record: { status: "failed",
+      outputPreview: JSON.stringify({ cell_id: "cell", status: "failed", output: ["computed 42"], error: "TypeError: report is undefined" }),
+    } });
   });
   it("keeps a real failed cell diagnostic when the runtime truncated it into an artifact preview", () => {
     const outputPreview = JSON.stringify({ cell_id: "cell", status: "failed", artifact_id: "full-failure",
       output_preview: "TypeError: report is undefined\n... [truncated; full output in artifact] ...\nlast diagnostic" });
-    const projection = projectTurn([toolBlock({ id: "exec", name: "tool_exec", status: "failed", outputPreview })]);
-    expect(projection.activityItems).toHaveLength(1);
-    expect(projection.activityItems[0]).toMatchObject({ title: "错误详情", outputText: expect.stringContaining("TypeError"), hasFailure: true });
-    expect(projection.activityItems[0].records?.[0].outputPreview).toBe(outputPreview);
+    const blocks = [toolBlock({ id: "exec", name: "tool_exec", status: "failed", outputPreview })];
+    const projection = projectTurn(blocks);
+    expect(projection.activityItems).toEqual([]);
+    expect(projection.hasFailure).toBe(false);
+    expect(blocks[0]).toMatchObject({ type: "tool_call", record: { outputPreview, status: "failed" } });
   });
-  it.each(["running", "pending", "success"])("projects real nested file/command/search work without a %s execute wrapper", (status) => {
+  it.each(["running", "pending", "success", "failed", "blocked", "timeout", "cancelled", "partial"])("projects real nested file/command/search work without a %s execute wrapper", (status) => {
     const blocks = [
       toolBlock({ id: "exec", name: "tool_exec", status }),
       ...["read_file", "run_command", "grep_files"].map((name, index) => toolBlock({
@@ -216,15 +223,17 @@ describe("projectTurn explicit event contract", () => {
     ];
     expect(projectTurn(blocks).activityItems.map(item => item.id)).toEqual(["leaf-0", "leaf-1", "leaf-2"]);
   });
-  it("keeps a real wrapper error while hiding provider and execute pipeline status", () => {
-    const projection = projectTurn([
+  it("keeps provider and execute lifecycle out of activity even when the code receipt fails", () => {
+    const blocks: ContentBlock[] = [
       { type: "progress", id: "child:provider", stage: "status", phase: "model", label: "provider", providerState: "connecting", status: "running", message: "连接供应商", timestamp: 1 },
       { type: "progress", id: "code-status", stage: "tool", toolName: "tool_exec", status: "running", message: "正在执行代码", timestamp: 1 },
       toolBlock({ id: "actual-failure", name: "tool_exec", status: "failed", outputPreview: '{"cell_id":"failed","status":"failed","error":"Connection reset while reading file"}' }),
-    ]);
-    expect(projection.activityItems.map(item => item.id)).toEqual(["actual-failure"]);
-    expect(projection.hasFailure).toBe(true);
-    expect(projection.activityItems[0].records?.[0].outputPreview).toContain("Connection reset");
+    ];
+    const original = JSON.stringify(blocks);
+    const projection = projectTurn(blocks);
+    expect(projection.activityItems).toEqual([]);
+    expect(projection.hasFailure).toBe(false);
+    expect(JSON.stringify(blocks)).toBe(original);
   });
   it("uses only a completed agent-message item as the final answer", () => {
     const projection = projectTurn([

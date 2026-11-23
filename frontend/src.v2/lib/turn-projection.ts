@@ -8,7 +8,7 @@ import {
 import { isImageViewToolRecord, isTerminalToolCallStatus, isToolCallExecuting, type ToolCallRecord } from "./tool-call-reducer";
 import { isBrowserScreenshotRecord } from "./artifact-projection";
 import { isProviderRequestProgress, isProviderStreamError, providerProgressLabel, providerRetryCounter } from "./provider-progress";
-import { codeModeOwnError, commandActionKind, getRecordOutputText, isAgentWaitRecord, isHiddenAgentWaitRecord, readableRecordLabel, taskResultAgentIds } from "../chat/cells/activityCellHelpers";
+import { commandActionKind, isAgentWaitRecord, isHiddenAgentWaitRecord, readableRecordLabel, taskResultAgentIds } from "../chat/cells/activityCellHelpers";
 import {
   isProviderReasoning,
   isProviderReasoningSummary,
@@ -54,7 +54,6 @@ export interface TurnActivityItem {
   blocks: ContentBlock[];
   status: TurnActivityStatus;
   content?: string;
-  outputText?: string;
   source?: string;
   phase?: string;
   providerReasoningType?: string;
@@ -381,23 +380,12 @@ export function projectTurn(
       ? [String(block.record.name || "").trim().toLowerCase()].filter(Boolean)
       : []),
   );
-  const composedParents = new Map<string, ToolCallRecord[]>();
-  const composedCells = new Map<string, ToolCallRecord[]>();
   const delegatedAgentIds = new Set<string>();
   for (const block of blocks) {
     if (block.type === "progress" && block.subagentId) delegatedAgentIds.add(block.subagentId);
     if (block.type === "tool_call" && ["task", "spawn_agent"].includes(block.record.name) && block.record.status === "success") {
       taskResultAgentIds(block.record).forEach((id) => delegatedAgentIds.add(id));
     }
-    if (block.type !== "tool_call" || block.record.callSource?.kind !== "code_mode") continue;
-    if (!isVisibleActivity(block, false)) continue;
-    const { parent_call_id, cell_id } = block.record.callSource;
-    const parentLeaves = composedParents.get(parent_call_id);
-    if (parentLeaves) parentLeaves.push(block.record);
-    else composedParents.set(parent_call_id, [block.record]);
-    const cellLeaves = composedCells.get(cell_id);
-    if (cellLeaves) cellLeaves.push(block.record);
-    else composedCells.set(cell_id, [block.record]);
   }
   const hasTypedActivity = blocks.some((block) => block.type === "tool_call" || block.type === "progress");
   const isProjectedFinalAnswer = (block: ContentBlock): block is Extract<ContentBlock, { type: "text" }> =>
@@ -452,22 +440,15 @@ export function projectTurn(
     // A typed lifecycle owns its persisted progress mirror.
     if (block.type === "progress" && block.toolCallId && typedToolIds.has(block.toolCallId)) return;
     const codeModeWrapper = block.type === "tool_call" && ["tool_exec", "tool_wait"].includes(block.record.name);
-    let codeModeError = "";
-    if (codeModeWrapper) {
-      const leaves = (block.record.name === "tool_exec" ? composedParents.get(block.record.id)
-        : composedCells.get(String(block.record.args.cell_id || ""))) ?? [];
-      const ownError = codeModeOwnError(block.record);
-      if (ownError && !leaves.some((leaf) => [
-        getRecordOutputText(leaf).trim(), leaf.userSummary?.trim(), leaf.errorInfo?.user_message?.trim(), leaf.errorInfo?.user_summary?.trim(),
-      ].includes(ownError))) codeModeError = ownError;
-    }
     const imageView = block.type === "tool_call" && block.record.status === "success" && isImageViewToolRecord(block.record);
-    const transientProgress = block.type === "progress"
-      && (isProviderRequestProgress(block) || ["tool_exec", "tool_wait"].includes(block.toolName || ""))
-      && !isProviderStreamError(block) && !(block.status === "failed" && block.errorMessage?.trim());
+    const transientProgress = block.type === "progress" && (
+      ["tool_exec", "tool_wait"].includes(block.toolName || "")
+      || (isProviderRequestProgress(block) && !isProviderStreamError(block)
+        && !(block.status === "failed" && block.errorMessage?.trim()))
+    );
     // Canonical non-image items close a gallery before presentation filtering.
     // Transport receipts have no independent transcript item.
-    if (!imageView && !(codeModeWrapper && !codeModeError) && !transientProgress) imageGroup = null;
+    if (!imageView && !codeModeWrapper && !transientProgress) imageGroup = null;
     if (block.type === "user_input") {
       segment += 1;
       userInputs.push({ userMessageId: block.userMessageId, segment });
@@ -502,16 +483,10 @@ export function projectTurn(
         // agent surface. Standalone results and failed observations remain.
         if (targets.length > 0 && targets.every((id) => typeof id === "string" && delegatedAgentIds.has(id))) return;
       }
-      // Execute/wait return model context, including text() and copies of
-      // nested results. They never create transcript output rows. Nested
-      // operations own the trace; an independent runtime failure still owns
-      // a diagnostic row, while the original receipts stay in history.
-      if (!options.includeHiddenActivity && codeModeWrapper) {
-        if (codeModeError) {
-          activityItems.push({ ...projectToolBlock(block, segment), title: readableRecordLabel(block.record), summary: "", outputText: codeModeError });
-        }
-        return;
-      }
+      // The desktop trace projects nested tool items, not execute/wait
+      // envelopes. Their outputs and runtime errors stay in model context
+      // and the canonical transcript without creating another UI item.
+      if (codeModeWrapper) return;
       if (!block.record.temporaryRemoved) {
         const item = { ...projectToolBlock(block, segment), automaticApprovalReviews: attachedReviews.get(block.record.id), guardianPatchFiles: attachedPatchFiles.get(block.record.id) };
         if (imageView && imageGroup) {
@@ -556,7 +531,8 @@ export function projectTurn(
       // Provider request/retry lifecycle belongs to the transient status
       // surface, never to the transcript; typed tool activity (MCP/image) is
       // not classified as this lifecycle.
-      if (isProviderRequestProgress(block) || ["tool_exec", "tool_wait"].includes(block.toolName || "")) {
+      if (["tool_exec", "tool_wait"].includes(block.toolName || "")) return;
+      if (isProviderRequestProgress(block)) {
         if (block.status === "failed" && block.errorMessage?.trim()) {
           activityItems.push({ ...progressItem(block, segment), title: "错误详情", summary: undefined });
         }

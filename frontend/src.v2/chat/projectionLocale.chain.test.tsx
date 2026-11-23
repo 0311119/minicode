@@ -3,9 +3,9 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { LanguageProvider } from "../i18n";
 import { ExecCell } from "./cells/ExecCell";
-import { ActivityCell } from "./cells/ActivityCell";
+import { HistoryCellRenderer } from "./components/ChatTurn";
 import { AgentTimeline } from "../agent-loop/components/AgentTimeline";
-import type { ActivityCellState, ExecCellState } from "./cells/cellTypes";
+import type { ExecCellState } from "./cells/cellTypes";
 import { hydrateMessages } from "./transcriptHydration";
 import { projectMessagesToTurns } from "./chatSurfaceState";
 afterEach(cleanup);
@@ -26,20 +26,23 @@ it("changes command UI language without changing the real log or the reader's op
   expect(screen.getByRole("button", { name: "Copy command output" })).toBeTruthy();
 });
 
-it("retains a real VM error across a language change and an open detail", () => {
+it("retains a real VM error across a language change without creating a transcript disclosure", () => {
   const error = "Error: 原始内容\n    at actual.js:7:2";
   const messages = hydrateMessages([{ id: "answer", role: "assistant", content: "", timestamp: 1,
     tool_calls: [{ id: "vm-failure", name: "tool_exec", args: { code: "throw new Error('原始内容');" }, status: "failed",
       summary: JSON.stringify({ cell_id: "actual-vm", status: "failed", error }), started_at: 1, finished_at: 2 }] }]);
-  const cell = projectMessagesToTurns(messages, false)[0].committedCells[0] as ActivityCellState;
-  expect(cell.title).toBe("错误详情");
-  const view = render(<LanguageProvider locale="en-US"><ActivityCell cell={cell} /></LanguageProvider>);
-  expect(view.container.querySelector(".activity-cell-main-button")?.textContent).toBe("Error details");
-  fireEvent.click(screen.getByRole("button", { name: "Expand activity details" }));
-  view.rerender(<LanguageProvider locale="zh-CN"><ActivityCell cell={cell} /></LanguageProvider>);
-  expect(view.container.querySelector("pre")?.textContent).toBe(error);
-  expect(screen.getByRole("button", { name: "收起活动详情" }).getAttribute("aria-expanded")).toBe("true");
-  expect(view.container.textContent).not.toContain("Failed");
+  const cells = projectMessagesToTurns(messages, false)[0].committedCells;
+  expect(cells).toEqual([]);
+  const content = <>{cells.map(cell => <HistoryCellRenderer key={cell.id} cell={cell} />)}</>;
+  const view = render(<LanguageProvider locale="en-US">{content}</LanguageProvider>);
+  expect(screen.queryByRole("button", { name: "Expand activity details" })).toBeNull();
+  expect(view.container.textContent).not.toContain(error);
+  view.rerender(<LanguageProvider locale="zh-CN">{content}</LanguageProvider>);
+  expect(screen.queryByText("错误详情")).toBeNull();
+  expect(screen.queryByRole("button", { name: "展开活动详情" })).toBeNull();
+  expect(messages[0].blocks?.[0]).toMatchObject({ type: "tool_call", record: {
+    name: "tool_exec", status: "failed", summary: JSON.stringify({ cell_id: "actual-vm", status: "failed", error }),
+  } });
 });
 
 it("updates the combined activity caption in place and retains its manually expanded records", () => {

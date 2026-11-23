@@ -250,7 +250,7 @@ export function readableRecordLabel(record: ActivityToolRecord, t: Translate = k
     const action = stringArg(record.args.action).toLowerCase();
     return BROWSER_ACTION_LABELS[action] || action || "Browser";
   }
-  if (isCodeModeRecord(record)) return codeModeOwnError(record) ? t("错误详情") : "";
+  if (isCodeModeRecord(record)) return "";
   // A supplied js title wins over the server/tool label, with normalized
   // whitespace and an 80-character boundary.
   if (/^mcp__.+__js$/i.test(record.name) && typeof record.args.title === "string") {
@@ -452,19 +452,6 @@ export const isCodeModeRecord = (record: ActivityToolRecord): boolean =>
 export const taskResultAgentIds = (record: ActivityToolRecord): string[] => {
   const value = `${record.outputPreview || ""}\n${record.summary || ""}`;
   return [...new Set([...value.matchAll(/\bsubagent-[a-z0-9]+\b/gi)].map((match) => match[0]))];
-};
-
-export const codeModeOwnError = (record: ActivityToolRecord): string => {
-  const raw = record.outputPreview || record.summary || record.stdoutPreview || record.contentPreview || "";
-  const report = safeJsonParse<Record<string, unknown> | null>(raw, null);
-  if (report && typeof report.cell_id === "string" && typeof report.status === "string") {
-    if (typeof report.error === "string") return report.error.trim();
-    // The runtime truncates error + selected text into output_preview while
-    // retaining the failed cell status. That diagnostic is still a failure.
-    return ["failed", "cancelled", "unavailable"].includes(report.status) && typeof report.output_preview === "string"
-      ? purifyToolErrorText(report.output_preview).trim() : "";
-  }
-  return ["failed", "blocked", "timeout", "cancelled", "partial"].includes(record.status) ? raw.trim() : "";
 };
 
 /** Present results, never the execute/wait protocol envelope. The original

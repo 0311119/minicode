@@ -88,7 +88,6 @@ export interface ActivityCellState {
   guardianDeclined?: boolean;
   guardianPatchFiles?: string[];
   toolCallRecords?: ToolCallRecord[];
-  outputText?: string;
   artifacts?: ArtifactPreview[];
   progress?: {
     current?: number;

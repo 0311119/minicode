@@ -230,6 +230,56 @@ async function capture(app: ElectronApplication, page: Page, name: string) {
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].hide());
 }
 
+async function expectRunningProcessSweep(app: ElectronApplication, region: Locator) {
+  // Native cadenced shimmer pauses while document.hidden. Present this owned QA
+  // window before reading its live overlay; retain the production motion policy.
+  await app.evaluate(({ BrowserWindow }) => {
+    const qaWindow = BrowserWindow.getAllWindows()[0];
+    if (qaWindow.isMinimized()) qaWindow.restore();
+    qaWindow.showInactive();
+  });
+  const shimmer = region.locator(".agent-loop-timeline-group-live-title > .process-shimmer");
+  await expect(shimmer).toHaveCount(1);
+  await shimmer.scrollIntoViewIfNeeded();
+  let observed: Fact = {};
+  await expect.poll(async () => {
+    observed = await shimmer.evaluate(element => {
+      const sweep = element.querySelector<HTMLElement>(":scope > .process-shimmer-sweep")!;
+      const highlight = sweep.querySelector<HTMLElement>(":scope > .process-shimmer-highlight")!;
+      const describe = (node: HTMLElement) => {
+        const style = getComputedStyle(node);
+        const animation = node.getAnimations().find(item => item.playState === "running");
+        const timing = animation?.effect?.getComputedTiming();
+        return {
+          name: style.animationName,
+          duration: timing?.duration,
+          iterations: timing?.iterations,
+          // CSSOM may omit the default 'end' in the native steps(48, end).
+          easing: style.animationTimingFunction.replace(/,\s*end\)$/, ")"),
+          running: Boolean(animation),
+        };
+      };
+      return {
+        documentHidden: document.hidden,
+        mediaReducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches,
+        rootReducedMotion: document.documentElement.dataset.reducedMotion === "true",
+        appReducedMotion: (window as any).__zustandStore.getState().reducedMotion,
+        wrapperAnimationName: getComputedStyle(element.parentElement!).animationName,
+        sweeping: element.hasAttribute("data-sweeping"),
+        sweepAriaHidden: sweep.getAttribute("aria-hidden"),
+        sweep: describe(sweep), highlight: describe(highlight),
+      };
+    });
+    return observed;
+  }, { timeout: 4500, intervals: [50, 100, 200] }).toEqual({
+    documentHidden: false, mediaReducedMotion: false, rootReducedMotion: false, appReducedMotion: false,
+    wrapperAnimationName: "none", sweeping: true, sweepAriaHidden: "true",
+    sweep: { name: "process-shimmer-sweep", duration: 1000, iterations: 1, easing: "steps(48)", running: true },
+    highlight: { name: "process-shimmer-highlight", duration: 1000, iterations: 1, easing: "steps(48)", running: true },
+  });
+  return observed;
+}
+
 async function attachWireEvidence(page: Page, incoming: Fact[]) {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Network.enable");
@@ -265,18 +315,16 @@ async function openChild(page: Page, agent: Fact) {
 
 async function expectNoTransport(region: Locator) {
   await expect(region.getByText("输出", { exact: true })).toHaveCount(0);
-  await expect(region.locator(".activity-cell-code-output:not(.activity-cell-failed)")).toHaveCount(0);
-  expect(await region.innerText()).not.toMatch(/\b(?:cell_id|output_tool_call_ids|pending_tools|is_error|output_bytes|next_cursor|more_output)\b|Script (?:completed|yielded)/);
+  await expect(region.locator(".activity-cell-code-output")).toHaveCount(0);
+  expect(await region.innerText()).not.toMatch(/\b(?:tool_exec|tool_wait|cell_id|output_tool_call_ids|pending_tools|is_error|output_bytes|next_cursor|more_output)\b|Script (?:completed|yielded|failed|running|terminated)/);
 }
 
-async function expandOperationGroups(region: Locator) {
-  await expandOperationEvidence(region, ["button.agent-loop-timeline-group-title[aria-expanded=false]"]);
-}
-
-async function expandOperationEvidence(region: Locator, selectors = ["button.agent-loop-timeline-group-title[aria-expanded=false]", ".activity-cell-main-button[aria-expanded=false]", ".exec-cell-header-button[aria-expanded=false]"]) {
-  for (const selector of selectors) {
-    const disclosures = region.locator(selector);
-    while (await disclosures.count()) await disclosures.first().click();
+async function expectNoCodeModeFailures(region: Locator, errors: string[]) {
+  await expectNoTransport(region);
+  await expect(region.getByText("错误详情", { exact: true })).toHaveCount(0);
+  for (const error of errors) {
+    await expect(region).not.toContainText(error);
+    await expect(region).not.toContainText(error.split("\n")[0]);
   }
 }
 
@@ -306,6 +354,36 @@ function commandCellFor(region: Locator, command: string) {
   return region.locator(".exec-cell").filter({ has: region.page().getByRole("button", {
     name: `展开完整命令：${command}`, exact: true,
   }) });
+}
+
+async function expandOperationEvidence(region: Locator) {
+  const selectors = ["button.agent-loop-timeline-group-title[aria-expanded=false]", ".activity-cell-main-button[aria-expanded=false]", ".exec-cell-header-button[aria-expanded=false]"];
+  for (const selector of selectors) {
+    const disclosures = region.locator(selector);
+    while (await disclosures.count()) await test.step(`Expand ${selector} within ${region.toString()}`, async () => {
+      const trigger = (await disclosures.first().elementHandle())!;
+      const target = await trigger.evaluate(element => ({
+        text: element.textContent,
+        label: element.getAttribute("aria-label"),
+        expanded: element.getAttribute("aria-expanded"),
+        cellId: element.closest("[data-cell-id]")?.getAttribute("data-cell-id"),
+        kind: element.closest("[data-activity-kind]")?.getAttribute("data-activity-kind"),
+      }));
+      const action = { at: new Date().toISOString(), region: region.toString(), selector, target };
+      const actionPath = path.join(evidenceRoot, "operation-disclosure-action.local.json");
+      await writeFile(actionPath, JSON.stringify({ ...action, state: "click-started" }, null, 2));
+      try {
+        const disclosure = await trigger.$(".mc-process-disclosure");
+        expect(disclosure).not.toBeNull();
+        await disclosure!.click();
+        await expect.poll(() => trigger.getAttribute("aria-expanded")).toBe("true");
+        await writeFile(actionPath, JSON.stringify({ ...action, state: "expanded", endedAt: new Date().toISOString() }, null, 2));
+      } catch (error) {
+        await writeFile(actionPath, JSON.stringify({ ...action, state: "failed", endedAt: new Date().toISOString(), error: String(error) }, null, 2));
+        throw error;
+      }
+    });
+  }
 }
 
 test("CODE PROJECTION: real code VM results and child process disclosures in the production desktop", async () => {
@@ -355,17 +433,11 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     const groupToggle = runningGroup.locator("button.agent-loop-timeline-group-title");
     await expect(groupToggle).toHaveAttribute("aria-expanded", "false");
     await expect(groupToggle).toContainText("正在运行");
-    await expect.poll(() => runningGroup.locator(".agent-loop-timeline-group-live-title > .process-shimmer").evaluate(element => [
-      getComputedStyle(element.querySelector(".process-shimmer-sweep")!).animationName,
-      getComputedStyle(element.querySelector(".process-shimmer-highlight")!).animationName,
-    ])).toEqual(["process-shimmer-sweep", "process-shimmer-highlight"]);
+    verdicts.push({ scenario: "parent running collapsed sweep", passed: true, sweep: await expectRunningProcessSweep(app, runningGroup) });
     await capture(app, page, "00a-real-running-mixed-group-collapsed-scanning");
     await groupToggle.click();
     await expect(runningGroup).toHaveAttribute("data-processing", "true");
-    await expect.poll(() => runningGroup.locator(".agent-loop-timeline-group-live-title > .process-shimmer").evaluate(element => [
-      getComputedStyle(element.querySelector(".process-shimmer-sweep")!).animationName,
-      getComputedStyle(element.querySelector(".process-shimmer-highlight")!).animationName,
-    ])).toEqual(["process-shimmer-sweep", "process-shimmer-highlight"]);
+    verdicts.push({ scenario: "parent running expanded sweep", passed: true, sweep: await expectRunningProcessSweep(app, runningGroup) });
     const runningCommand = runningGroup.locator(".exec-cell-header-button[data-processing=true]");
     await expect(runningCommand).toBeVisible();
     expect(await runningCommand.evaluate((element) => getComputedStyle(element).animationName)).toBe("none");
@@ -382,10 +454,7 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     await expect(activeChildGroup.locator('.agent-loop-timeline-group-live-title')).toContainText("PROJECTION_CHILD_COMMAND_STDOUT");
     await activeChildGroup.locator('button.agent-loop-timeline-group-title').click();
     await expect(activeChildGroup).toHaveAttribute("data-processing", "true");
-    await expect.poll(() => activeChildGroup.locator(".agent-loop-timeline-group-live-title > .process-shimmer").evaluate(element => [
-      getComputedStyle(element.querySelector(".process-shimmer-sweep")!).animationName,
-      getComputedStyle(element.querySelector(".process-shimmer-highlight")!).animationName,
-    ])).toEqual(["process-shimmer-sweep", "process-shimmer-highlight"]);
+    verdicts.push({ scenario: "child running expanded sweep", passed: true, sweep: await expectRunningProcessSweep(app, activeChildGroup) });
     expect(await activeChildGroup.locator('.exec-cell-header-button[data-processing=true]').evaluate(element => getComputedStyle(element).animationName)).toBe("none");
     await capture(app, page, "00c-real-child-active-command-head-scanning-static-body");
     await page.getByRole("button", { name: "返回子智能体列表", exact: true }).click();
@@ -402,6 +471,10 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
       .map((event) => event.id));
     const codeReceipts = incoming.filter((event) => event.type === "tool_result" && codeCallIds.has(event.id))
       .map((event) => JSON.parse(event.summary) as Fact);
+    const failedCodeReceipts = codeReceipts.filter(report => report.status === "failed");
+    expect(failedCodeReceipts).toHaveLength(2);
+    expect(failedCodeReceipts.some(report => report.error.includes("PROJECTION_SCRIPT_FAILURE"))).toBe(true);
+    const codeWrapperErrors = failedCodeReceipts.map(report => report.error as string);
     const parseCalls = incoming.filter(event => event.type === "tool_call" && event.name === "tool_exec" && event.args?.code === parseFailureCode);
     expect(parseCalls).toHaveLength(1);
     const parseResults = incoming.filter(event => event.type === "tool_result" && event.id === parseCalls[0].id);
@@ -434,20 +507,16 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     expect(toolHistory.find((record: Fact) => record.id === parseCalls[0].id)).toMatchObject({
       name: "tool_exec", status: "failed", args: { code: parseFailureCode }, summary: parseResults[0].summary,
     });
+    const failedCodeHistory = toolHistory.filter((record: Fact) => ["tool_exec", "tool_wait"].includes(record.name) && record.status === "failed");
+    expect(failedCodeHistory).toHaveLength(2);
     const mainProcess = page.locator(".chat-turn-process").filter({ hasNot: page.locator(".subagents-detail") }).first();
     await expect(mainProcess).toHaveAttribute("data-collapsed", "false");
-    await expectNoTransport(mainProcess);
-    await expandOperationGroups(mainProcess);
-    const vmErrors = mainProcess.locator(".activity-cell-code-output.activity-cell-failed");
-    await expect(vmErrors).toHaveCount(2);
-    await expect(vmErrors.locator(".activity-cell-main-button")).toHaveText(["错误详情", "错误详情"]);
-    for (const disclosure of await vmErrors.locator(".activity-cell-main-button").all())
-      await expect(disclosure).toHaveAttribute("aria-expanded", "false");
-    await expect(vmErrors.locator("pre")).toHaveCount(0);
-    await expect(page.locator(".diff-cell-file-path").filter({ hasText: parseFailureFile })).toHaveCount(0);
-    await vmErrors.last().scrollIntoViewIfNeeded();
-    await capture(app, page, "00d-real-syntax-error-default-disclosures");
+    await expectNoCodeModeFailures(mainProcess, codeWrapperErrors);
     await expandOperationEvidence(mainProcess);
+    await expectNoCodeModeFailures(mainProcess, codeWrapperErrors);
+    await expect(page.locator(".diff-cell-file-path").filter({ hasText: parseFailureFile })).toHaveCount(0);
+    await mainProcess.locator('.exec-cell[data-activity-kind=fileRead] .exec-cell-header-button').first().scrollIntoViewIfNeeded();
+    await capture(app, page, "00d-real-code-mode-failures-without-ui-rows");
     await expect(mainProcess).toContainText("fact-parent.txt");
     await expect(mainProcess.getByRole("region", { name: "命令输出", exact: true }).filter({ hasText: "PROJECTION_COMMAND_STDOUT" })).toHaveCount(1);
     await expect(mainProcess.locator('.exec-cell[data-activity-kind=fileRead] .exec-cell-header-button')).toContainText("fact-parent.txt");
@@ -474,16 +543,12 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     await expect(mainProcess.locator(".exec-cell-header-button[data-processing=true]")).toHaveCount(0);
     expect(await mainProcess.locator(".exec-cell-header-button").first().evaluate((element) => getComputedStyle(element).animationName)).toBe("none");
     await expect(mainProcess).not.toContainText("computed 42");
-    await expect(mainProcess).toContainText("PROJECTION_SCRIPT_FAILURE");
-    const parseErrorDetails = vmErrors.last().locator(".activity-cell-output-pre");
-    await expect(parseErrorDetails).toBeVisible();
-    expect(await parseErrorDetails.textContent()).toBe(parseReceipt.error);
-    await expectNoTransport(mainProcess);
-    await capture(app, page, "01-code-mode-real-leaf-computation-and-failure");
-    verdicts.push({ scenario: "real read survives truncated forwarding; computation stays in model wire and original artifacts/history; independent VM failure remains readable", passed: true, toolHistory });
-    await parseErrorDetails.scrollIntoViewIfNeeded();
-    await capture(app, page, "01a-real-syntax-error-original-stack");
-    verdicts.push({ scenario: "real parse failure defaults to error details; expanded stack is exact; write_file never starts", passed: true, callId: parseCalls[0].id, parseReceipt });
+    await expectNoCodeModeFailures(mainProcess, codeWrapperErrors);
+    await capture(app, page, "01-real-leaf-evidence-without-code-mode-wrapper");
+    verdicts.push({ scenario: "real read survives truncated forwarding; computation and original VM errors remain in model wire and artifacts/history without code-mode UI rows", passed: true, toolHistory, failedCodeReceipts });
+    await parentNonzeroCell.scrollIntoViewIfNeeded();
+    await capture(app, page, "01a-real-command-failure-without-wrapper-error");
+    verdicts.push({ scenario: "real command exit 7 remains visible; original parse failure stays in canonical/model/history records without a UI row; write_file never starts", passed: true, callId: parseCalls[0].id, parseReceipt });
     await openSubagentsList(page);
     const liveAgents = await readAgents(page);
     const workerA = liveAgents.find((agent) => agent.objective === "Projection A")!;
@@ -614,21 +679,22 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     expect(restoredToolHistory.find((record: Fact) => record.id === parseCalls[0].id)).toMatchObject({
       name: "tool_exec", status: "failed", args: { code: parseFailureCode }, summary: parseResults[0].summary,
     });
+    for (const record of failedCodeHistory) expect(restoredToolHistory.find((restored: Fact) => restored.id === record.id)).toMatchObject({
+      name: record.name, status: record.status, args: record.args, summary: record.summary,
+    });
     expect(restoredToolHistory.filter((record: Fact) => record.name === "write_file")).toEqual([]);
     expect(await readdir(workspace)).not.toContain(parseFailureFile);
-    await expandOperationGroups(restoredMainProcess);
-    const restoredVmErrors = restoredMainProcess.locator(".activity-cell-code-output.activity-cell-failed");
-    await expect(restoredVmErrors).toHaveCount(2);
-    await expect(restoredVmErrors.locator(".activity-cell-main-button")).toHaveText(["错误详情", "错误详情"]);
-    for (const disclosure of await restoredVmErrors.locator(".activity-cell-main-button").all())
-      await expect(disclosure).toHaveAttribute("aria-expanded", "false");
-    await expandOperationEvidence(restoredVmErrors.last(), [".activity-cell-main-button[aria-expanded=false]"]);
-    const restoredParseErrorDetails = restoredVmErrors.last().locator(".activity-cell-output-pre");
-    await expect(restoredParseErrorDetails).toBeVisible();
-    expect(await restoredParseErrorDetails.textContent()).toBe(parseReceipt.error);
-    await restoredParseErrorDetails.scrollIntoViewIfNeeded();
-    await capture(app, page, "08-durable-syntax-error-original-stack");
-    verdicts.push({ scenario: "production restart restores the exact parse call and stack without an unstarted write", passed: true, callId: parseCalls[0].id });
+    await expandOperationEvidence(restoredMainProcess);
+    await expectNoCodeModeFailures(restoredMainProcess, codeWrapperErrors);
+    const restoredParentNonzeroCell = commandCellFor(restoredMainProcess, parentNonzeroReceipt.command);
+    await expect(restoredParentNonzeroCell).toHaveCount(1);
+    await expect(restoredParentNonzeroCell).toHaveAttribute("data-status", "failed");
+    await expect(restoredParentNonzeroCell.locator('.exec-cell-header-button')).not.toContainText("失败");
+    await expect(restoredParentNonzeroCell.locator('.exec-cell-output-pre')).toContainText("PROJECTION_COMMAND_STDERR");
+    await expect(restoredParentNonzeroCell.locator('.exec-cell-output-status')).toHaveText("退出码 7");
+    await restoredParentNonzeroCell.scrollIntoViewIfNeeded();
+    await capture(app, page, "08-durable-code-mode-failures-without-ui-rows");
+    verdicts.push({ scenario: "production restart retains original failed code calls and parse stack in raw history without UI wrapper rows or an unstarted write; real command failure remains visible", passed: true, callId: parseCalls[0].id, parseReceipt });
     expect(incoming.filter(event => ["diff.git_working_tree", "diff.git_staged"].includes(event.command) && event.level === "error")).toEqual([]);
     expect(provider.failures).toEqual([]);
     expect(provider.requests.filter((request) => ["parent", "child-a", "child-b"].includes(request.route)).every((request) => !request.tools.includes("read_file") && !request.tools.includes("task"))).toBe(true);

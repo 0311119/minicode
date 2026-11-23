@@ -167,7 +167,7 @@ export const HistoryCellRenderer = memo(function HistoryCellRenderer({
         {cell.toolCallRecords.map(record => record.mcpApp
           ? <McpAppActivity key={record.id} cell={cell} record={record} conversationId={conversationId}
               workspaceRoot={workspaceRoot} readOnly={isTranscriptMode} />
-          : <ActivityCell key={record.id} cell={{ ...cell, id: record.id, toolCallRecords: [record], outputText: undefined }}
+          : <ActivityCell key={record.id} cell={{ ...cell, id: record.id, toolCallRecords: [record] }}
               conversationId={conversationId} workspaceRoot={workspaceRoot} />)}
       </>;
       return <ActivityCell cell={cell} conversationId={conversationId} workspaceRoot={workspaceRoot} />;
@@ -203,6 +203,6 @@ function McpAppActivity({ cell, record, conversationId, workspaceRoot, readOnly 
   cell: ActivityCellState; record: ToolCallRecord; conversationId: string; workspaceRoot?: string; readOnly: boolean;
 }) {
   return <McpAppInlineSlot app={record.mcpApp!} conversationId={conversationId} readOnly={readOnly}
-    fallback={<ActivityCell cell={{ ...cell, id: record.id, toolCallRecords: [record], outputText: undefined }}
+    fallback={<ActivityCell cell={{ ...cell, id: record.id, toolCallRecords: [record] }}
       conversationId={conversationId} workspaceRoot={workspaceRoot} />} />;
 }

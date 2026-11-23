@@ -156,10 +156,10 @@ export const ActivityCell = memo(function ActivityCell({
     : presentationStatus === "interrupted" ? t("已中断")
     : records.some((record) => record.status === "cancelled") ? t("已中断") : "";
   const recordDetails = useMemo(
-    () => !isFileChange && !isInlineAction && hasRecords && cell.outputText === undefined
+    () => !isFileChange && !isInlineAction && hasRecords
       ? describeRecordDetails(records.filter(record => record.name !== "update_plan" && !isUserQuestionRecord(record) && (!isBrowserRecord(record) || records.length > 1)), developerMode)
       : [],
-    [records, developerMode, hasRecords, cell.outputText, isFileChange, isInlineAction],
+    [records, developerMode, hasRecords, isFileChange, isInlineAction],
   );
   const imageArtifacts = useMemo(() => {
     const images = new Map<string, ArtifactPreview>(records.filter(isImageArtifactRecord).map((record) => [record.artifactId!, {
@@ -178,7 +178,6 @@ export const ActivityCell = memo(function ActivityCell({
     && !isFailed
     && !isPartial
     && !isRunning
-    && cell.outputText === undefined
     && hasOutputPreview(nonPlanRecords);
   const inlineDisclosureRecords = useMemo(() => {
     if (!isInlineAction) return [];
@@ -199,7 +198,7 @@ export const ActivityCell = memo(function ActivityCell({
   const concreteToolTarget = records.length === 1
     ? recordInputTarget(records[0])
     : isBrowserAction ? [...new Set(browserRecords.map(recordInputTarget).filter(Boolean))].join(", ") : "";
-  const detailValue = cell.outputText !== undefined || isImageView ? "" : hasRecords ? concreteToolTarget : cell.subtitle?.trim();
+  const detailValue = isImageView ? "" : hasRecords ? concreteToolTarget : cell.subtitle?.trim();
   const detail = detailValue === name ? undefined : detailValue;
   const visibleRecordDetails = recordDetails.filter((row) => row.label !== name || row.target !== (detail || "") || row.lineInfo || row.count > 1);
   const showDetailRows = !isFileChange && !isInlineAction && !isImageView
@@ -219,8 +218,7 @@ export const ActivityCell = memo(function ActivityCell({
   });
   const errorDetails = records.flatMap((record) => {
     if (isBrowserRecord(record) || !["failed", "blocked", "timeout", "cancelled", "partial"].includes(recordPresentationStatus(record))) return [];
-    const rawError = purifyToolErrorText((isCodeModeRecord(record) ? getRecordOutputText(record) : "")
-      || record.userSummary || record.errorInfo?.user_summary || getRecordOutputPreview(record) || record.stderrPreview || "");
+    const rawError = purifyToolErrorText(record.userSummary || record.errorInfo?.user_summary || getRecordOutputPreview(record) || record.stderrPreview || "");
     if (isInlineAction && rawError.trim() === getRecordOutputPreview(record).trim()) return [];
     const error = record.providerErrorType
       ? normalizeAgentErrorMessage(rawError, { includeProviderDetails: false })
@@ -381,25 +379,7 @@ export const ActivityCell = memo(function ActivityCell({
 
   if (isProviderRequest && !progressError && !(isFailed && progressDetail)) return null;
   if (isProviderStreamError(providerProgress)) return <StreamErrorCell cell={cell} />;
-  if (hasRecords && records.every(isCodeModeRecord) && !records.some(record =>
-    getRecordOutputText(record).trim() || record.userSummary || record.errorInfo?.user_message || record.errorInfo?.user_summary
-  )) return null;
-
-  if (cell.outputText !== undefined) {
-    const outputLabel = presentationStatus === "interrupted" ? t("代码执行已中断") : t("错误详情");
-    return <div className={`activity-cell activity-cell-code-output ${cellStateClass}`} data-status={presentationStatus}>
-      <button type="button" className="activity-cell-main-button" aria-label={t(isExpanded ? "收起活动详情" : "展开活动详情")}
-        aria-expanded={isExpanded} onClick={toggleDetails}>
-        <span>{outputLabel}</span><ProcessDisclosureChevron expanded={isExpanded} />
-      </button>
-      {disclosure.mounted && <div ref={disclosure.element} aria-hidden={!isExpanded} style={{ pointerEvents: isExpanded ? "auto" : "none", overflow: "hidden" }}><pre className="activity-cell-expanded activity-cell-output-pre">{cell.outputText}</pre></div>}
-      {isExpanded && records.filter(record => record.artifactId).map(record => <button key={record.id} type="button" className="activity-cell-evidence-button" onClick={() => openArtifactPreview({
-        artifactId: record.artifactId!, kind: record.artifactKind || "text", mediaType: record.artifactMediaType,
-        name: t("完整输出"), conversationId: ownerConversationId,
-      })}>{t("查看完整输出")}</button>)}
-      {isExpanded && imageArtifacts.map(artifact => <ToolArtifactImage key={artifact.artifactId} artifact={artifact} conversationId={ownerConversationId} />)}
-    </div>;
-  }
+  if (hasRecords && records.every(isCodeModeRecord)) return null;
 
   // A user-input response is a standalone question disclosure, while its
   // pending userInput item is absent from the ordinary tool-activity list.
@@ -566,7 +546,7 @@ export const ActivityCell = memo(function ActivityCell({
                 </div>
               ))}
               {showOutputPreview && nonPlanRecords.map((record) => {
-                const output = cell.outputText ?? getRecordOutputPreview(record);
+                const output = getRecordOutputPreview(record);
                 return output.trim() ? <ToolResultText key={record.id} record={record} text={output} className="activity-cell-output-pre" /> : null;
               })}
             </>

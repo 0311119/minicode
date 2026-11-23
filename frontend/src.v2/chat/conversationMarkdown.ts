@@ -61,7 +61,7 @@ function cellMarkdown(cell: HistoryCellState): string | null {
     case "activity": return cell.toolCallRecords?.length ? cell.toolCallRecords.map(record => [
       record.displaySummary || record.displayHint || record.name, fence(JSON.stringify(record.args, null, 2), "json"), getRecordOutputText(record),
       record.errorInfo?.user_message || record.errorInfo?.user_summary || record.userSummary,
-    ].filter(Boolean).join("\n\n")).join("\n\n") : [cell.title, cell.outputText].filter(Boolean).join("\n\n");
+    ].filter(Boolean).join("\n\n")).join("\n\n") : cell.title;
     case "diff": return cell.files.map(file => `${file.changeType === "deleted" ? "Deleted" : "Wrote"} \`${file.path}\` (+${file.additions} -${file.deletions})${file.patch ? `\n\n${fence(file.patch, "diff")}` : ""}`).join("\n\n");
     case "error": return [cell.title, cell.message].filter(Boolean).join("\n\n");
     case "status_notice": return [cell.title, cell.message].filter(Boolean).join("\n\n");

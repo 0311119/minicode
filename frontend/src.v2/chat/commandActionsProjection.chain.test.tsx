@@ -173,18 +173,12 @@ describe("backend parsed command actions across live, history, resume and child 
 });
 
 describe("source-backed Codex activity disclosure transitions", () => {
-  it("keeps the original VM diagnostic inside a neutral error disclosure", () => {
+  it("keeps the original VM diagnostic in canonical data without manufacturing a command or error cell", () => {
     const raw = JSON.stringify({ cell_id: "real-cell", status: "failed", error: "TypeError: real diagnostic" });
     const record: ToolCallRecord = { id: "vm-error", name: "tool_exec", args: { code: "throw new TypeError()" }, status: "failed", startedAt: 1, outputPreview: raw };
-    const cell = projectMessagesToTurns([{ id: "answer", role: "assistant", content: "", artifacts: [], timestamp: 1, blocks: [{ type: "tool_call", record }] }], false)[0].committedCells[0];
-    expect(cell).toMatchObject({ kind: "activity", title: "错误详情", status: "failed", outputText: "TypeError: real diagnostic" });
-    if (cell.kind !== "activity") throw new Error("Missing actual VM evidence");
-    const view = render(<ActivityCell cell={cell} />);
-    expect(view.container.querySelector(".activity-cell-main-button")?.textContent).toBe("错误详情");
-    expect(view.container.querySelector("pre")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "展开活动详情" }));
-    expect(view.container.querySelector("pre")?.textContent).toBe("TypeError: real diagnostic");
-    expect(screen.queryByText("运行")).toBeNull();
+    const cells = projectMessagesToTurns([{ id: "answer", role: "assistant", content: "", artifacts: [], timestamp: 1, blocks: [{ type: "tool_call", record }] }], false)[0].committedCells;
+    expect(cells).toEqual([]);
+    expect(record.status).toBe("failed");
     expect(record.outputPreview).toBe(raw);
   });
 
