@@ -65,6 +65,7 @@ export interface WorkspaceFilePreviewTarget {
   column?: number;
   endLine?: number;
   endColumn?: number;
+  urlFragment?: string;
   isPreview?: boolean;
 }
 
@@ -368,7 +369,12 @@ export const openWorkspaceFileLink = (target: WorkspaceFilePreviewTarget,
     && desktop()?.embeddedBrowser && !runtime()?.remoteHost) {
     const browserConversationId = owner.conversationId ?? browserOwnerId(state);
     void Promise.all([embeddedBrowserGetSettings(""), embeddedBrowserFileUrl(absolute)]).then(([settings, url]) => {
-      if (settings?.browserEnabled) { openLocalFileInBrowser(url, browserConversationId); return; }
+      if (settings?.browserEnabled) {
+        const fileUrl = new URL(url);
+        fileUrl.hash = target.urlFragment == null ? "" : `#${target.urlFragment}`;
+        openLocalFileInBrowser(fileUrl.toString(), browserConversationId);
+        return;
+      }
       const current = useAppStore.getState();
       if (current.conversationId !== conversationId || current.activeConversationDraftId !== draftId || current.pendingConversationSwitchId) return;
       openWorkspaceFilePreview(preview);

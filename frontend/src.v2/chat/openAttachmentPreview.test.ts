@@ -256,6 +256,15 @@ describe("workspace file link native options", () => {
     expect(useAppStore.getState()).toMatchObject({ conversationId: "conv-file", draft: "保留草稿" });
   });
 
+  it("sets the actual HTML fragment without changing the native URL's encoded filename", async () => {
+    mocks.browserFileUrl.mockResolvedValue("file:///project/page%23draft%2520.html");
+    openWorkspaceFileLink({ ...target, path: "page#draft%20.html", urlFragment: "章节%20A" });
+    await vi.waitFor(() => expect(mocks.openLocalFileInBrowser).toHaveBeenCalledExactlyOnceWith(
+      "file:///project/page%23draft%2520.html#%E7%AB%A0%E8%8A%82%20A", "conv-file"));
+    expect(mocks.browserFileUrl).toHaveBeenCalledExactlyOnceWith("/project/page#draft%20.html");
+    expect(openWorkspaceFileTab).not.toHaveBeenCalled();
+  });
+
   it("independently disables HTML browser routing without changing the default side panel", () => {
     openWorkspaceFileLink(target, undefined, undefined, { browserEnabled: false });
     expect(openWorkspaceFileTab).toHaveBeenCalledWith(
@@ -323,9 +332,9 @@ describe("workspace file link native options", () => {
   });
 
   it("retains existing generic-link defaults for a modified HTML file and a modified source file", () => {
-    openWorkspaceFileLink({ ...target, line: 27, column: 4 }, { metaKey: true });
+    openWorkspaceFileLink({ ...target, line: 27, column: 4, endLine: 31, endColumn: 9 }, { metaKey: true });
     expect(openWorkspaceFileTab).toHaveBeenCalledWith(expect.any(Object), "/project/page.html", "page.html", 27,
-      { column: 4, endLine: undefined, endColumn: undefined, isPreview: false });
+      { column: 4, endLine: 31, endColumn: 9, isPreview: false });
     expect(mocks.openPreferredFile).not.toHaveBeenCalled();
     openWorkspaceFileLink({ ...target, path: "source.ts", line: 7 }, { metaKey: true });
     expect(mocks.openPreferredFile).toHaveBeenCalledExactlyOnceWith(

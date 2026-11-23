@@ -40,7 +40,7 @@ beforeEach(() => {
   useAppStore.setState({ conversationId: owner, activeConversationDraftId: null, pendingConversationSwitchId: null,
     workingDirectory: root, conversations: [{ id: owner, title: "HTML", updatedAt: "", executionCwd: root }],
     draft: "保留未发送草稿", attachments: [], workspaceFileTabs: [],
-    conversationWorkbenchStates: {}, editorTabs: [], rightPanelOpen: false, rightStackTab: "tasks", rightStackTabLocked: false });
+    conversationWorkbenchStates: {}, editorTabs: [], editorOpenRequests: [], rightPanelOpen: false, rightStackTab: "tasks", rightStackTabLocked: false });
   unsubscribe = subscribeBrowserRequests(request => requests.push(request));
 });
 afterEach(() => { unsubscribe(); cleanup(); __resetOpenWebInBrowserForTests(); vi.restoreAllMocks(); });
@@ -66,6 +66,19 @@ it.each([
 });
 
 it.each([
+  { path: `${root}/genghis-xiongnu.html`, href: `${root}/genghis-xiongnu.html#details`, hash: "#details" },
+  { path: `${root}/战场#附录%20.html`, href: `${pathToFileURL(`${root}/战场#附录%20.html`).href}#章节%20A`,
+    hash: "#%E7%AB%A0%E8%8A%82%20A" },
+])("retains the HTML fragment through parsing, native path conversion and the original browser owner: $href", async ({ path, href, hash }) => {
+  link(href);
+  fireEvent.click(screen.getByRole("button", { name: "打开文件" }));
+  await waitFor(() => expect(requests).toMatchObject([{ url: pathToFileURL(path).href + hash, conversationId: owner }]));
+  expect(mocks.fileUrl).toHaveBeenCalledExactlyOnceWith(path);
+  expect(mocks.preferred).not.toHaveBeenCalled();
+  expect(useAppStore.getState()).toMatchObject({ conversationId: owner, draft: "保留未发送草稿", workspaceFileTabs: [] });
+});
+
+it.each([
   { platform: "MacIntel", gesture: { metaKey: true } },
   { platform: "Win32", gesture: { ctrlKey: true } },
   { platform: "Linux x86_64", gesture: { ctrlKey: true } },
@@ -74,7 +87,7 @@ it.each([
   { platform: "Win32", gesture: { button: 1 } },
 ])("opens HTML source on the platform's actual modified gesture %j", ({ platform, gesture }) => {
   vi.spyOn(window.navigator, "platform", "get").mockReturnValue(platform);
-  link(`${root}/genghis-xiongnu.html`);
+  link(`${root}/genghis-xiongnu.html#details`);
   const button = screen.getByRole("button", { name: "打开文件" });
   if (gesture.button === 1) fireEvent(button, new MouseEvent("auxclick", { bubbles: true, button: 1 }));
   else fireEvent.click(button, gesture);
@@ -105,9 +118,22 @@ it("retains a real HTML location in the file view", () => {
   expect(requests).toEqual([]); expect(mocks.fileUrl).not.toHaveBeenCalled();
 });
 
+it.each([
+  { path: "calculator.py", location: "#L7C2-L10C8" },
+  { path: "genghis-xiongnu.html", location: "#L7C2-L10C8" },
+  { path: "calculator.py", location: ":7:2-10:8" },
+  { path: "genghis-xiongnu.html", location: ":7:2-10:8" },
+])("retains the complete parsed range in the actual file view: $path$location", ({ path, location }) => {
+  link(`${path}${location}`);
+  fireEvent.click(screen.getByRole("button", { name: "打开文件" }));
+  expect(useAppStore.getState().workspaceFileTabs[0]).toMatchObject({ path, line: 7, column: 2, endLine: 10, endColumn: 8 });
+  expect(requests).toEqual([]);
+  expect(mocks.fileUrl).not.toHaveBeenCalled();
+});
+
 it("keeps the native file view when the actual browser setting is disabled", async () => {
   mocks.settings.mockResolvedValue({ browserEnabled: false });
-  link(`${root}/genghis-xiongnu.html`);
+  link(`${root}/genghis-xiongnu.html#details`);
   fireEvent.click(screen.getByRole("button", { name: "打开文件" }));
   await waitFor(() => expect(useAppStore.getState().workspaceFileTabs[0]).toMatchObject({ path: "genghis-xiongnu.html", owner: { conversationId: owner } }));
   expect(requests).toEqual([]);
@@ -115,7 +141,7 @@ it("keeps the native file view when the actual browser setting is disabled", asy
 
 it("does not interpret a connected remote file as a local browser file", () => {
   mocks.remoteHost = { kind: "ssh" };
-  link(`${root}/genghis-xiongnu.html`);
+  link(`${root}/genghis-xiongnu.html#details`);
   fireEvent.click(screen.getByRole("button", { name: "打开文件" }));
   expect(useAppStore.getState().workspaceFileTabs[0]).toMatchObject({ owner: { conversationId: owner } });
   expect(mocks.fileUrl).not.toHaveBeenCalled(); expect(mocks.settings).not.toHaveBeenCalled(); expect(requests).toEqual([]);
@@ -124,11 +150,11 @@ it("does not interpret a connected remote file as a local browser file", () => {
 it("keeps a pending native open bound to its original conversation without changing the new reader's pane or draft", async () => {
   let release!: (settings: { browserEnabled: boolean }) => void;
   mocks.settings.mockImplementation(() => new Promise(resolve => { release = resolve; }));
-  link(`${root}/genghis-xiongnu.html`);
+  link(`${root}/genghis-xiongnu.html#details`);
   fireEvent.click(screen.getByRole("button", { name: "打开文件" }));
   act(() => useAppStore.setState({ conversationId: "other", workingDirectory: "/other", draft: "另一份草稿", rightStackTab: "tasks" }));
   await act(async () => release({ browserEnabled: true }));
-  expect(requests).toMatchObject([{ conversationId: owner, url: pathToFileURL(`${root}/genghis-xiongnu.html`).href }]);
+  expect(requests).toMatchObject([{ conversationId: owner, url: pathToFileURL(`${root}/genghis-xiongnu.html`).href + "#details" }]);
   expect(useAppStore.getState()).toMatchObject({ conversationId: "other", workingDirectory: "/other", draft: "另一份草稿", rightStackTab: "tasks" });
 });
 
@@ -190,6 +216,25 @@ it("uses one preferred-opener request for a modified source-file click", async (
   await waitFor(() => expect(useAppStore.getState().workspaceFileTabs[0]).toMatchObject({ path: "calculator.py", line: 7 }));
   expect(mocks.preferred).toHaveBeenCalledTimes(1);
   expect(mocks.preferred).toHaveBeenCalledWith(`${root}/calculator.py`, 7, { workspaceRoot: root, column: undefined });
+});
+
+it("keeps the real start column for the preferred host and the end range for its file-view receipt", async () => {
+  link("calculator.py#L7C2-L10C8");
+  fireEvent.click(screen.getByRole("button", { name: "打开文件" }), { metaKey: true });
+  await waitFor(() => expect(useAppStore.getState().workspaceFileTabs[0])
+    .toMatchObject({ path: "calculator.py", line: 7, column: 2, endLine: 10, endColumn: 8 }));
+  expect(mocks.preferred).toHaveBeenCalledExactlyOnceWith(`${root}/calculator.py`, 7, { workspaceRoot: root, column: 2 });
+  expect(requests).toEqual([]);
+});
+
+it("retains the parsed range in the existing editor owner when file links open in the editor", async () => {
+  render(<MarkdownRenderer content="[打开文件](calculator.py#L7C2-L10C8)" workspaceRoot={root}
+    conversationId={owner} openFileLinksInSidePanel={false} />);
+  fireEvent.click(screen.getByRole("button", { name: "打开文件" }));
+  await waitFor(() => expect(useAppStore.getState().editorOpenRequests)
+    .toMatchObject([{ path: "calculator.py", line: 7, column: 2, endLine: 10, endColumn: 8 }]));
+  expect(mocks.preferred).toHaveBeenCalledExactlyOnceWith(`${root}/calculator.py`, 7, { workspaceRoot: root, column: 2 });
+  expect(useAppStore.getState().draft).toBe("保留未发送草稿");
 });
 
 it("retains a real native open error without inventing a successful browser page", async () => {

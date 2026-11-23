@@ -5,7 +5,7 @@ import { decodeString } from "micromark-util-decode-string";
 import { formatHex } from "culori";
 import { StreamingMarkdownPartition, type MarkdownPart } from "./streamingMarkdown";
 import { codeBlockStyle } from "./code-block-presentation";
-import { promptFileReference } from "./prompt-file-reference";
+import { promptFileReference, type PromptPathReference } from "./prompt-file-reference";
 import { CodeBlockContent } from "./CodeBlockContent";
 import CodeThemeHighlighter from "./CodeThemeHighlighter";
 import { useMeasuredMarkdownBlock } from "./useMeasuredMarkdownBlock";
@@ -85,8 +85,8 @@ type MarkdownCodeProps = React.HTMLAttributes<HTMLElement> & {
 };
 type MarkdownElementProps<T> = T & { node?: unknown };
 type MarkdownPositionedProps<T> = T & { node?: MarkdownNodePosition };
-type EditorTarget = { path: string; line?: number; column?: number };
-type FileTarget = { path: string };
+type EditorTarget = PromptPathReference;
+type FileTarget = PromptPathReference;
 type FolderTarget = { path: string };
 
 const fallbackStrongPattern = /\*\*([^*\r\n]+?)\*\*/g;
@@ -873,10 +873,17 @@ const localImageWithinWorkspace = (url: string, workspaceRoot?: string, conversa
     : null;
 };
 
-const workspaceFileTargetFromHref = (href: string, workspaceRoot?: string, documentDirectory?: string): { path: string; line?: number; column?: number } | null => {
+const workspaceFileTargetFromHref = (href: string, workspaceRoot?: string, documentDirectory?: string): EditorTarget | null => {
+  const reference = promptFileReference(href, "")?.reference;
   const candidate = workspacePathFromHref(href, { allowLineTarget: true, workspaceRoot, documentDirectory });
-  if (!candidate) return null;
-  return parseEditorPathTarget(candidate);
+  const target = candidate ? parseEditorPathTarget(candidate) : null;
+  if (target) return reference ? { ...reference, ...target,
+    line: reference.line ?? target.line, column: reference.column ?? target.column } : target;
+  if (!reference) return null;
+  // Resolve only the decoded path through the existing workspace owner; keep
+  // the native fragment and full range separate from that filesystem path.
+  const path = workspacePathFromHref(reference.path, { workspaceRoot, documentDirectory, decodedPath: true });
+  return path && isCodeFilePath(path) ? { ...reference, path } : null;
 };
 
 const workspaceGenericFileTargetFromHref = (href: string, workspaceRoot?: string, documentDirectory?: string): FileTarget | null => {
@@ -897,7 +904,7 @@ const workspaceFolderTargetFromHref = (href: string, workspaceRoot?: string, doc
   return { path: candidate.replace(/[\\/]+$/, "") };
 };
 
-const editorTargetFromHref = (href: string, workspaceRoot?: string, documentDirectory?: string): { path: string; line?: number; column?: number } | null => {
+const editorTargetFromHref = (href: string, workspaceRoot?: string, documentDirectory?: string): EditorTarget | null => {
   if (href.startsWith("minicode-file-ref:")) {
     const params = new URLSearchParams(href.slice("minicode-file-ref:".length));
     const path = params.get("path")?.trim();
@@ -1070,20 +1077,21 @@ const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fi
   const extension = fileExtensionFromPath(target.path) || fileExtensionFromPath(label);
   const openInEditor = () => {
     if (openFileLinksInSidePanel || fileOwner || workingDirectory && !workspacePathsEqual(workingDirectory, useAppStore.getState().workingDirectory)) {
-      openWorkspaceFilePreview({ path: target.path, name: fileName, ...filePreviewScope(workingDirectory, conversationId, fileOwner),
-        line: target.line, column: target.column });
+      openWorkspaceFilePreview({ ...target, name: fileName, ...filePreviewScope(workingDirectory, conversationId, fileOwner) });
     } else {
-      useAppStore.getState().openEditorFile(target.path, undefined, { line: target.line, column: target.column });
+      useAppStore.getState().openEditorFile(target.path, undefined, {
+        line: target.line, column: target.column, endLine: target.endLine, endColumn: target.endColumn,
+      });
     }
   };
   const openFile = (event: FileReferenceGesture) => {
     if (openFileLinksInSidePanel) {
-      openWorkspaceFileLink({ path: target.path, name: fileName, ...filePreviewScope(workingDirectory, conversationId, fileOwner),
-        line: target.line, column: target.column }, event,
+      openWorkspaceFileLink({ ...target, name: fileName, ...filePreviewScope(workingDirectory, conversationId, fileOwner) }, event,
       openInEditor);
       return;
     }
-    if (isDesktop()) void openPreferredFile(fileOwner ? titlePath : target.path, fileOwner?.executionCwd ?? workingDirectory, target.line, openInEditor);
+    if (isDesktop()) void openPreferredFile(fileOwner ? titlePath : target.path, fileOwner?.executionCwd ?? workingDirectory,
+      target.line, openInEditor, { column: target.column });
     else openInEditor();
   };
   const { onContextMenu, menu } = useContextMenu(() => [
@@ -1144,11 +1152,11 @@ const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversatio
   const extension = fileExtensionFromPath(target.path) || fileExtensionFromPath(label);
   const openFile = (event: FileReferenceGesture) => {
     const openInApp = () => {
-      if (previewInsideWorkspace) openWorkspaceFilePreview({ path: target.path, name, ...filePreviewScope(workingDirectory, conversationId, fileOwner) });
+      if (previewInsideWorkspace) openWorkspaceFilePreview({ ...target, name, ...filePreviewScope(workingDirectory, conversationId, fileOwner) });
       else void openPath(titlePath);
     };
     const openPreferred = () => { void openPreferredFile(titlePath, fileOwner?.executionCwd ?? workingDirectory, undefined, openInApp); };
-    if (openFileLinksInSidePanel && previewInsideWorkspace) openWorkspaceFileLink({ path: target.path, name,
+    if (openFileLinksInSidePanel && previewInsideWorkspace) openWorkspaceFileLink({ ...target, name,
       ...filePreviewScope(workingDirectory, conversationId, fileOwner) }, event, openInApp);
     else if (isDesktop()) openPreferred();
     else openInApp();
