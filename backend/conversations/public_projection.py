@@ -17,7 +17,7 @@ from backend.agent.public_projection import (
     public_string_list,
     public_text,
 )
-from backend.secret_redaction import is_sensitive_field_name
+from backend.secret_redaction import is_sensitive_field_name, redact_secrets
 from backend.agent.value_utils import finite_number as _finite_number
 from backend.conversations.message_sources import parse_codex_delegation
 
@@ -141,36 +141,54 @@ def _public_json(
     return public_text(value, max_chars=4_096)
 
 
+def _public_diff_body(value: Any) -> str | None:
+    """Retain complete file-change data with the existing secret redaction."""
+    return redact_secrets(value) if isinstance(value, str) else None
+
+
 def _public_diff(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, Mapping):
         return None
     projected: dict[str, Any] = {}
-    for key in ("plus", "minus"):
+    diff_format = value.get("format")
+    if isinstance(diff_format, str) and diff_format in {"structured", "raw"}:
+        projected["format"] = diff_format
+    for key in ("plus", "minus", "additions", "deletions"):
         count = _nonnegative_int(value.get(key))
         if count is not None:
             projected[key] = count
-    patch = public_text(value.get("patch"), max_chars=262_144)
-    if patch:
-        projected["patch"] = patch
+    raw_stats = value.get("stats")
+    if isinstance(raw_stats, Mapping):
+        stats = {key: count for key in ("files_count", "additions", "deletions")
+                 if (count := _nonnegative_int(raw_stats.get(key))) is not None}
+        if stats:
+            projected["stats"] = stats
+    for key in ("patch", "raw"):
+        body = _public_diff_body(value.get(key))
+        if body is not None:
+            projected[key] = body
     raw_files = value.get("files")
     if isinstance(raw_files, list):
         files: list[dict[str, Any]] = []
-        for raw_file in raw_files[:2_048]:
+        for raw_file in raw_files:
             if not isinstance(raw_file, Mapping):
                 continue
             path = public_text(raw_file.get("path"), max_chars=4_096)
             if not path:
                 continue
             item: dict[str, Any] = {"path": path}
-            old_path = public_text(raw_file.get("oldPath", raw_file.get("old_path")), max_chars=4_096)
-            if old_path:
-                item["oldPath"] = old_path
-            for key in ("plus", "minus"):
+            for key in ("oldPath", "old_path"):
+                old_path = public_text(raw_file.get(key), max_chars=4_096)
+                if old_path:
+                    item[key] = old_path
+            if "oldPath" not in item and "old_path" in item:
+                item["oldPath"] = item["old_path"]
+            for key in ("plus", "minus", "additions", "deletions", "size_bytes"):
                 count = _nonnegative_int(raw_file.get(key))
                 if count is not None:
                     item[key] = count
-            file_patch = public_text(raw_file.get("patch"), max_chars=262_144)
-            if file_patch:
+            file_patch = _public_diff_body(raw_file.get("patch"))
+            if file_patch is not None:
                 item["patch"] = file_patch
             status = public_text(raw_file.get("status"), max_chars=64, single_line=True)
             if status:
