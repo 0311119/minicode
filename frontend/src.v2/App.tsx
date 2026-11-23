@@ -12,6 +12,7 @@ import { capabilityFeatureEnabled } from "./protocol/capabilities";
 import { DesktopLanguageProvider, useI18n } from "./i18n";
 import { McpAppSurfaces } from "./chat/mcp-apps/app-surfaces";
 import { TipProvider } from "./components/Tooltip";
+import { AppshotsBridge } from "./desktop/AppshotsBridge";
 
 const CommandPalette = lazy(() => import("./overlays/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const QuickOpen = lazy(() => import("./overlays/QuickOpen").then((m) => ({ default: m.QuickOpen })));
@@ -97,6 +98,7 @@ const AppContent = () => {
         <WorkbenchShell />
         <McpAppSurfaces />
       </SafeBoundary>
+      <AppshotsBridge />
       <DeferredDesktopEffectsHost />
       <ChunkErrorBoundary key={overlayRoute}>
         <Suspense fallback={<RouteLoading />}>

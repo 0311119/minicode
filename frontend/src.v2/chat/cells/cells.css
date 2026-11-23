@@ -3109,3 +3109,5 @@ html[data-theme="dark"] .error-cell-raw-error {
 .activity-cell-tool-icon[data-source-icon="pencil-light-16"] {
   opacity: 1;
 }
+
+.user-cell-content.user-cell-markdown-content { white-space: normal; }

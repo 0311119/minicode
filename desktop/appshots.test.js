@@ -1,0 +1,210 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { EventEmitter } = require("node:events");
+const { PassThrough, Writable } = require("node:stream");
+const { createAppshots, appshotDestination } = require("./appshots");
+
+const context = { processId: 101, windowNumber: 22, appName: "Editor", bundleIdentifier: "fixture.editor",
+  windowTitle: "Original window", axTree: "Original accessible text", imageName: "capture.png", imageDataUrl: "data:image/png;base64,AA==" };
+const accepting = { allowed: true, canAccept: true, isNewChatRoute: false, workspaceRoot: "/current" };
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+async function fixture(t, overrides = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-appshots-"));
+  const executable = path.join(directory, "native-helper");
+  fs.writeFileSync(executable, "fixture native helper"); fs.chmodSync(executable, 0o755);
+  const sent = [], calls = [], children = [], errors = [], focusCalls = [], windows = [];
+  const options = { appshotDestination: "automatic", appshotAlwaysSendToMini: false, appshotSoundEnabled: true };
+  const control = { failHotkey: null, holdCapture: false, focusedWindow: null, requirements: async () => ({}) };
+  const addWindow = id => {
+    const window = { isDestroyed: () => false, isFocused: () => control.focusedWindow === window,
+      webContents: { id, send: (channel, payload) => sent.push({ senderId: id, channel, payload }) } };
+    windows.push(window); return window;
+  };
+  const window = addWindow(17);
+  const emit = (child, value) => child.stdout.write(`${JSON.stringify(value)}\n`);
+  const spawnNative = () => {
+    const child = new EventEmitter();
+    children.push(child); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    child.kill = () => { queueMicrotask(() => child.emit("exit", null, "SIGTERM")); return true; };
+    child.stdin = new Writable({ write(bytes, _encoding, done) {
+      const request = JSON.parse(bytes.toString()); calls.push(request); done();
+      queueMicrotask(() => {
+        if (request.method === "configure" && request.hotkey === control.failHotkey && control.failHotkey !== null) {
+          emit(child, { type: "response", id: request.id, error: "Actual hotkey registration error" }); return;
+        }
+        if (request.method === "capture" && control.holdCapture) return;
+        if (request.method === "cancelCapture") {
+          emit(child, { type: "captureEvent", id: request.id, phase: "abandoned" });
+          emit(child, { type: "response", id: request.id, error: "Capture cancelled", abandoned: true }); return;
+        }
+        let result = null;
+        if (request.method === "initialize" || request.method === "configure") {
+          result = { supported: true, isActive: request.method === "configure" && request.hotkey !== null };
+        } else if (request.method === "frontmostWindow") result = context;
+        else if (request.method === "capture") {
+          emit(child, { type: "captureEvent", id: request.id, phase: "metadata", context });
+          emit(child, { type: "captureEvent", id: request.id, phase: "screenshot", context });
+          result = context;
+        }
+        emit(child, { type: "response", id: request.id, result });
+      });
+    } });
+    queueMicrotask(() => emit(child, { type: "ready" }));
+    return child;
+  };
+  const focus = target => {
+    if (control.focusedWindow === target) return;
+    if (control.focusedWindow) service.noteBlurredWindow(control.focusedWindow);
+    control.focusedWindow = target;
+    if (target) service.noteFocusedWindow(target);
+  };
+  const service = createAppshots({ app: { isPackaged: false, getPath: () => directory },
+    getMainWindows: () => windows, getFocusedMainWindow: () => control.focusedWindow ?? windows[0] ?? null,
+    focusMainWindow: target => { focusCalls.push(target); focus(target); }, getPreferences: () => options,
+    readRequirements: (...args) => control.requirements(...args), onError: error => errors.push(error), logger() {},
+    platform: "darwin", helperPath: executable, spawnNative, ...overrides });
+  t.after(async () => { await service.dispose(); fs.rmSync(directory, { recursive: true }); });
+  await service.initialize();
+  focus(window);
+  return { service, window, options, control, children, sent, calls, errors, directory, windows, focusCalls, focus, addWindow,
+    emit: value => emit(children.at(-1), value), shortcut: () => emit(children.at(-1), { type: "shortcutPressed" }) };
+}
+
+test("automatic needs a real recent focus; new-chat alone reuses a new-chat route", () => {
+  const now = 100_000;
+  assert.equal(appshotDestination(accepting, "automatic", now - 60_000, now), "current");
+  assert.equal(appshotDestination(accepting, "automatic", now - 60_001, now), "new");
+  assert.equal(appshotDestination({ ...accepting, isNewChatRoute: true }, "automatic", 0, now), "new");
+  assert.equal(appshotDestination(accepting, "last-chat", 0, now), "current");
+  assert.equal(appshotDestination(accepting, "new-chat", now, now), "new");
+  assert.equal(appshotDestination({ ...accepting, isNewChatRoute: true }, "new-chat", 0, now), "current");
+  for (const destination of ["automatic", "last-chat", "new-chat"]) {
+    assert.equal(appshotDestination({ ...accepting, canAccept: false }, destination, now, now), "new");
+  }
+});
+
+test("an accepted intro without registered Mini controls still routes the real main composer", async t => {
+  const f = await fixture(t);
+  f.service.acceptIntro(); f.options.appshotAlwaysSendToMini = true;
+  f.service.publishRoute(f.window, accepting); f.service.noteFocusedWindow(f.window);
+  f.shortcut(); await tick();
+  assert.deepEqual(f.sent.filter(event => event.channel === "minicode:appshots:shortcut").at(-1).payload, { destination: "current", target: context, threadTarget: null });
+  assert.equal(f.calls.some(request => request.method === "frontmostWindow"), true);
+  f.service.publishRoute(f.window, { ...accepting, canAccept: false, isNewChatRoute: true });
+  f.shortcut(); await tick();
+  assert.deepEqual(f.sent.filter(event => event.channel === "minicode:appshots:shortcut").at(-1).payload, { destination: "new", target: context, threadTarget: null });
+  assert.deepEqual(f.errors, []);
+});
+
+test("the produced Mini gate and shortcut route preserve the external target and the original fallback receiver", async t => {
+  const shortcuts = [];
+  const f = await fixture(t, { getQuickChatEnabled: () => true,
+    handleQuickChatAppshotShortcut: (threadTarget, options) => { shortcuts.push({ threadTarget, options }); return true; } });
+  f.service.acceptIntro(); f.options.appshotAlwaysSendToMini = true;
+  f.service.publishRoute(f.window, accepting);
+  assert.equal(f.service.get().quickChatEnabled, true);
+  f.shortcut(); await tick();
+  assert.equal(shortcuts.length, 1); assert.equal(shortcuts[0].threadTarget, null);
+  assert.equal(shortcuts[0].options.preferVisibleMini, true);
+  assert.deepEqual(shortcuts[0].options.target, context);
+  assert.equal(f.focusCalls.length, 0);
+  assert.equal(f.sent.some(event => event.channel === "minicode:appshots:shortcut"), false);
+  shortcuts[0].options.onUnavailable();
+  assert.equal(f.focusCalls.at(-1), f.window);
+  assert.deepEqual(f.sent.filter(event => event.channel === "minicode:appshots:shortcut").at(-1).payload,
+    { destination: "current", target: context, threadTarget: null });
+});
+
+test("an external shortcut keeps the most recently focused owner and retires it to the most recent remaining window", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 100_000 });
+  const f = await fixture(t), second = f.addWindow(18), third = f.addWindow(19);
+  for (const window of f.windows) f.service.publishRoute(window, accepting);
+  f.focus(third);
+  t.mock.timers.setTime(110_000); f.focus(f.window);
+  t.mock.timers.setTime(120_000); f.focus(second); f.focus(null);
+  f.shortcut(); await tick();
+  assert.equal(f.sent.filter(event => event.channel === "minicode:appshots:shortcut").at(-1).senderId, second.webContents.id);
+  assert.equal(f.focusCalls.at(-1), second);
+  f.focus(null); f.windows.splice(f.windows.indexOf(second), 1); f.service.releaseWindow(second.webContents.id);
+  f.shortcut(); await tick();
+  assert.equal(f.sent.filter(event => event.channel === "minicode:appshots:shortcut").at(-1).senderId, f.window.webContents.id);
+  assert.equal(f.focusCalls.at(-1), f.window);
+  assert.deepEqual(f.errors, []);
+});
+
+test("a recent owner with an unpublished or denied route never rehomes an Appshot into another allowed window", async t => {
+  const f = await fixture(t), second = f.addWindow(18);
+  f.service.publishRoute(f.window, accepting); f.focus(second); f.focus(null);
+  f.shortcut(); await tick();
+  f.service.publishRoute(second, { ...accepting, allowed: false });
+  f.shortcut(); await tick();
+  assert.equal(f.sent.filter(event => event.channel === "minicode:appshots:shortcut").length, 0);
+  assert.deepEqual(f.focusCalls, []);
+  f.service.publishRoute(second, accepting); f.shortcut(); await tick();
+  assert.equal(f.sent.filter(event => event.channel === "minicode:appshots:shortcut").at(-1).senderId, second.webContents.id);
+  assert.deepEqual(f.errors, []);
+});
+
+test("automatic uses current focus and actual blur time after a long foreground stay", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 100_000 });
+  const f = await fixture(t);
+  f.service.publishRoute(f.window, accepting);
+  t.mock.timers.setTime(160_001); f.shortcut(); await tick();
+  t.mock.timers.setTime(200_000); f.focus(null); f.shortcut(); await tick();
+  assert.deepEqual(f.sent.filter(event => event.channel === "minicode:appshots:shortcut").map(event => event.payload),
+    [{ destination: "current", target: context, threadTarget: null }, { destination: "current", target: context, threadTarget: null }]);
+  assert.deepEqual(f.errors, []);
+});
+
+test("hotkey persistence records only actual registration success and survives restart", async t => {
+  const f = await fixture(t);
+  assert.equal((await f.service.setHotkey("DoubleOption")).success, true);
+  f.control.failHotkey = "DoubleShift";
+  const rejected = await f.service.setHotkey("DoubleShift");
+  assert.equal(rejected.success, false); assert.match(rejected.error, /Actual hotkey/);
+  assert.equal(rejected.state.configuredHotkey, "DoubleOption");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.directory, "appshots-state.json"), "utf8")).configuredHotkey, "DoubleOption");
+  await f.service.dispose(); await f.service.initialize();
+  assert.equal(f.service.get().configuredHotkey, "DoubleOption");
+  assert.equal(f.calls.filter(request => request.method === "configure").at(-1).hotkey, "DoubleOption");
+});
+
+test("capture admission reads the fixed draft workspace even after the visible route changes", async t => {
+  const f = await fixture(t); const reads = [];
+  f.service.publishRoute(f.window, accepting);
+  f.control.requirements = async (window, root) => { reads.push([window, root]); return { allow_appshots: false }; };
+  await assert.rejects(f.service.capture(f.window, { id: "denied", target: context, workspaceRoot: "/owned" }), /administrator requirements/);
+  assert.equal(f.calls.some(request => request.method === "capture"), false);
+  f.service.publishRoute(f.window, { ...accepting, allowed: false, workspaceRoot: "/later" });
+  f.control.requirements = async (window, root) => { reads.push([window, root]); return { allow_appshots: true }; };
+  assert.deepEqual(await f.service.capture(f.window, { id: "owned", target: context, workspaceRoot: "/owned" }), context);
+  assert.deepEqual(reads, [[f.window, "/owned"], [f.window, "/owned"]]);
+  assert.equal(f.calls.filter(request => request.method === "capture").at(-1).soundEnabled, true);
+});
+
+test("cancelling before policy admission aborts that capture and cannot be requested by another window", async t => {
+  const f = await fixture(t); let finish; let signal;
+  f.control.requirements = (_window, _root, ownerSignal) => { signal = ownerSignal; return new Promise(resolve => { finish = resolve; }); };
+  const capture = f.service.capture(f.window, { id: "pending-policy", target: context, workspaceRoot: "/owned" });
+  await f.service.cancelCapture(999, "pending-policy"); assert.equal(signal.aborted, false);
+  await f.service.cancelCapture(f.window.webContents.id, "pending-policy"); assert.equal(signal.aborted, true);
+  const rejection = assert.rejects(capture, { name: "AbortError" }); finish({ allow_appshots: true }); await rejection;
+  assert.equal(f.calls.some(request => request.method === "capture"), false);
+});
+
+test("helper error and later exit preserve one real failure for each pending capture", async t => {
+  const f = await fixture(t); f.control.holdCapture = true;
+  const capture = f.service.capture(f.window, { id: "native-failed", target: context, workspaceRoot: "/owned" });
+  const rejected = assert.rejects(capture, /Actual native error/);
+  await tick(); const child = f.children.at(-1);
+  child.emit("error", new Error("Actual native error")); child.emit("exit", 1, null);
+  await rejected;
+  assert.equal(f.service.get().error, "Actual native error");
+  assert.equal(f.service.get().isActive, false);
+  assert.equal(f.sent.filter(event => event.channel === "minicode:appshots:captureEvent" && event.payload.phase === "failed").length, 1);
+});

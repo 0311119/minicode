@@ -89,7 +89,7 @@ export default defineConfig(async ({ command, mode }) => {
     // import graph in the initial scan so opening the editor cannot replace
     // optimized React dependencies while a lazy panel is being loaded.
     optimizeDeps: {
-      entries: ["index.html", "src.v2/panels/workspaceTypeScriptWorker.ts"],
+      entries: ["index.html", "mini-quick-chat.html", "src.v2/panels/workspaceTypeScriptWorker.ts"],
     },
     test: {
       setupFiles: [path.resolve(__dirname, "test/setup-browser.ts")],
@@ -126,7 +126,7 @@ export default defineConfig(async ({ command, mode }) => {
       outDir: desktopRelease ? ".tmp/desktop-release" : "dist",
       // An open desktop renderer may still import its previous hashed chunks.
       // Retain them until that window reloads into the newly built index.
-      emptyOutDir: desktopRelease,
+      emptyOutDir: !desktopRelease,
       chunkSizeWarningLimit: 1000,
       modulePreload: {
         resolveDependencies(_filename, dependencies) {
@@ -137,6 +137,7 @@ export default defineConfig(async ({ command, mode }) => {
         },
       },
       rollupOptions: {
+        input: { main: path.resolve(__dirname, "index.html"), miniQuickChat: path.resolve(__dirname, "mini-quick-chat.html") },
         output: {
           manualChunks(id) {
             const normalized = id.replace(/\\/g, "/");

@@ -659,6 +659,7 @@ const userCell = (message: ChatMessage | null): UserMessageCellState | null => m
       kind: "user_message",
       id: message.id,
       content: message.content,
+      localComposerFormat: message.localComposerFormat,
       contextRefs: message.contextRefs,
       quotedMessage: message.quotedMessage,
       messageSource: message.messageSource,

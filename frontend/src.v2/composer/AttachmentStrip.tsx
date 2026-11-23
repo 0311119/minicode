@@ -245,10 +245,12 @@ const openComposerAttachment = (attachment: ComposerAttachment): boolean => {
   });
 };
 
-const uploadStatusLabel = (attachment: ComposerAttachment, tr: Translate): string =>
-  attachment.uploadPhase === "processing"
-    ? tr("处理中")
+const uploadStatusLabel = (attachment: ComposerAttachment, tr: Translate): string => {
+  if (attachment.capturePhase === "permissionRequired") return tr("需要系统权限");
+  if (attachment.capturePhase === "capturing") return tr("正在截取应用快照");
+  return attachment.uploadPhase === "processing" ? tr("处理中")
     : tr("上传中 {percent}%", { percent: uploadPercent(attachment) });
+};
 
 const attachmentTitle = (attachment: ComposerAttachment, tr: Translate): string => {
   if (attachment.error) return attachment.error;

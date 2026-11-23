@@ -26,6 +26,7 @@ export interface UserMessageCellState {
   kind: "user_message";
   id: string;
   content: string;
+  localComposerFormat?: import("../localUserMessageFormats").LocalUserMessageFormat;
   contextRefs?: MessageContextRef[];
   quotedMessage?: ComposerQuote | null;
   messageSource?: ChatMessageSource;

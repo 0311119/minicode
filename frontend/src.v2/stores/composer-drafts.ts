@@ -204,7 +204,8 @@ export async function loadComposerDrafts(): Promise<RecoveredDraft[]> {
       const localFile = saved ? new File([saved.file], saved.name, { type: saved.file.type, lastModified: saved.lastModified }) : undefined;
       return { ...attachment, localFile,
         dataUrl: localFile?.type.startsWith("image/") ? URL.createObjectURL(localFile) : attachment.dataUrl,
-        ...(attachment.status === "uploading" ? { status: "error" as const, uploadPhase: undefined, progress: undefined, error: "上传已中断，可点击重试。" } : {}),
+        ...(attachment.status === "uploading" ? { status: "error" as const, uploadPhase: undefined, capturePhase: undefined, progress: undefined,
+          error: attachment.capturePhase ? "应用快照已中断，请重新截取。" : "上传已中断，可点击重试。" } : {}),
       };
     }),
   });

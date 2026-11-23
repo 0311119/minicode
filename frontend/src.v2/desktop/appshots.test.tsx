@@ -1,0 +1,207 @@
+/* @vitest-environment jsdom */
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { AppshotContext, AppshotShortcut, AppshotState, MiniCodeDesktop } from "./runtime";
+import { formatAppshotContext, formatComposerAppshots, useAppshotComposer, useAppshotsAvailability, useAppshotsState } from "./appshots";
+import { AppshotsBridge, attachFrontmostAppshot } from "./AppshotsBridge";
+import { AppshotsTab } from "../overlays/AppshotsTab";
+import { translate } from "../i18n";
+import { useAppStore } from "../stores";
+import { emptyComposerDraft } from "../stores/composer-drafts";
+
+const mocks = vi.hoisted(() => ({ requirements: vi.fn(), confirm: vi.fn(), selection: vi.fn(), pushToast: vi.fn() }));
+vi.mock("../protocol/agent-config-settings", () => ({ readAgentConfigSettings: mocks.requirements }));
+vi.mock("../overlays/DialogService", () => ({ showConfirm: mocks.confirm }));
+vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(), fetchDraftModelSelection: mocks.selection }));
+vi.mock("../overlays/ToastContainer", () => ({ pushToast: mocks.pushToast }));
+
+const state: AppshotState = { supported: true, quickChatEnabled: false, configuredHotkey: "DoubleCommand", isActive: true, hasAcceptedIntro: true, error: "" };
+const context: AppshotContext = { processId: 101, windowNumber: 22, appName: 'Browser "&<>', bundleIdentifier: "fixture&browser",
+  windowTitle: '  Title "<>&  ', axTree: 'AX <node> & "text"', imageName: 'capture&".png', imageDataUrl: "data:image/png;base64,AA==" };
+
+function bindNative() {
+  const listeners = new Set<(value: AppshotState) => void>();
+  const shortcuts = new Set<(value: AppshotShortcut) => void>();
+  const captures = new Set<(value: unknown) => void>();
+  const api = { get: vi.fn(async () => state), setHotkey: vi.fn(), acceptIntro: vi.fn(),
+    publishRoute: vi.fn(async () => {}), frontmostWindow: vi.fn(async () => context), capture: vi.fn(), cancelCapture: vi.fn(async () => {}),
+    onStateChanged: vi.fn((listener: (value: AppshotState) => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; }),
+    onShortcut: vi.fn((listener: (value: AppshotShortcut) => void) => { shortcuts.add(listener); return () => { shortcuts.delete(listener); }; }),
+    onCaptureEvent: vi.fn((listener: (value: unknown) => void) => { captures.add(listener); return () => { captures.delete(listener); }; }) };
+  window.__MINICODE_RUNTIME__ = { desktop: { appshots: api,
+    preferences: { get: async () => ({ defaultPermissionMode: "confirm", defaultTaskDirectory: "", appshotDestination: "automatic",
+      appshotAlwaysSendToMini: false, appshotSoundEnabled: true }), onChanged: () => () => {} } } as unknown as MiniCodeDesktop };
+  return { api, emit: (value: AppshotState) => listeners.forEach(listener => listener(value)), listeners,
+    shortcut: (destination: "current" | "new") => shortcuts.forEach(listener => listener({ destination, target: context, threadTarget: null })) };
+}
+
+beforeEach(() => {
+  mocks.requirements.mockReset(); mocks.confirm.mockReset(); mocks.pushToast.mockReset();
+  mocks.selection.mockReset().mockImplementation(async (root: string) => ({ provider: "custom", current_model: "fixture", model: "fixture",
+    available_models: ["fixture"], models_source: "configured", config_version: "fixture", config_cwd: root, effective_reasoning_effort: "off",
+    available_permission_modes: ["confirm", "auto", "bypass"], feature_flags: {}, composer_commands: [],
+    default_model_selection: { provider: "custom", model: "fixture", reasoning_effort: "off", conversation_id: "", working_directory: root } }));
+  useAppStore.setState({ ...emptyComposerDraft(), conversationId: "original-owner", activeConversationDraftId: null, workingDirectory: "/original",
+    appMode: "code", conversationDrafts: {}, homeConversationDraftIds: {}, workspaceComposerDrafts: {}, conversationWorkbenchStates: {},
+    conversations: [{ id: "original-owner", title: "Original", workspaceRoot: "/original" }],
+    settingsOpen: false, pendingConversationSwitchId: null, draft: "Keep authored text", composerDraftsReady: true, isConnected: true });
+});
+afterEach(() => { cleanup(); useAppStore.setState({ isConnected: false }); delete window.__MINICODE_RUNTIME__; vi.restoreAllMocks(); });
+
+it("keeps the live native state over a late read without fabricating state after a read failure", async () => {
+  const f = bindNative(); let resolve!: (value: AppshotState) => void;
+  f.api.get.mockReturnValue(new Promise(done => { resolve = done; }));
+  const view = renderHook(useAppshotsState);
+  const changed = { ...state, configuredHotkey: "DoubleOption" as const, error: "Actual native registration trace" };
+  act(() => f.emit(changed)); await act(async () => resolve(state));
+  expect(view.result.current.state).toBe(changed); expect(view.result.current.error).toBe("");
+  view.unmount(); expect(f.listeners.size).toBe(0);
+  const unavailable = bindNative(); unavailable.api.get.mockRejectedValue(new Error("Actual IPC state error"));
+  const failed = renderHook(useAppshotsState);
+  await waitFor(() => expect(failed.result.current.error).toBe("Actual IPC state error"));
+  expect(failed.result.current.state).toBeNull();
+});
+
+it.each([
+  { configuredHotkey: "DoubleCommand" as const, label: "⌘ + ⌘" },
+  { configuredHotkey: "DoubleOption" as const, label: "⌥ + ⌥" },
+  { configuredHotkey: "DoubleShift" as const, label: "⇧ + ⇧" },
+  { configuredHotkey: null, label: "无" },
+])("marks the real configured hotkey and reselects it without a pending native request ($label)", async ({ configuredHotkey, label }) => {
+  const f = bindNative(); mocks.requirements.mockResolvedValue({ requirements: {} });
+  f.api.get.mockResolvedValue({ ...state, configuredHotkey });
+  f.api.setHotkey.mockReturnValue(new Promise(() => {}));
+  render(<AppshotsTab />);
+  const trigger = await screen.findByRole("button", { name: `应用快照快捷键，当前：${label}` });
+  fireEvent.click(trigger);
+  const menu = screen.getByRole("listbox", { name: "应用快照快捷键" });
+  const selected = within(menu).getByRole("option", { name: label });
+  expect(selected.getAttribute("aria-selected")).toBe("true");
+  expect(selected.querySelector(".mc-select-check")?.getAttribute("data-visible")).toBe("true");
+  expect(within(menu).getAllByRole("option").filter(option => option.getAttribute("aria-selected") === "true")).toEqual([selected]);
+  fireEvent.click(selected);
+  expect(f.api.setHotkey).not.toHaveBeenCalled();
+  expect((trigger as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.queryByRole("listbox", { name: "应用快照快捷键" })).toBeNull();
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+});
+
+it.each([
+  { configuredHotkey: "DoubleCommand" as const, label: "⌘ + ⌘" },
+  { configuredHotkey: null, label: "无" },
+])("clears a failed registration when reselecting the real current hotkey without retrying ($label)", async ({ configuredHotkey, label }) => {
+  const f = bindNative(); mocks.requirements.mockResolvedValue({ requirements: {} });
+  const configuredState = { ...state, configuredHotkey };
+  f.api.get.mockResolvedValue(configuredState);
+  f.api.setHotkey.mockResolvedValue({ success: false, error: "Actual native registration rejection", state: configuredState });
+  render(<AppshotsTab />);
+  const trigger = await screen.findByRole("button", { name: `应用快照快捷键，当前：${label}` });
+  fireEvent.click(trigger);
+  fireEvent.click(screen.getByRole("option", { name: "⌥ + ⌥" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("Actual native registration rejection");
+  expect(f.api.setHotkey.mock.calls).toEqual([["DoubleOption"]]);
+  await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(trigger);
+  const selected = screen.getByRole("option", { name: label });
+  expect(selected.getAttribute("aria-selected")).toBe("true");
+  fireEvent.click(selected);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(f.api.setHotkey.mock.calls).toEqual([["DoubleOption"]]);
+  expect((trigger as HTMLButtonElement).disabled).toBe(false);
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+});
+
+it("formats the actual Appshot app, image name, and escaped Accessibility text only after attachment completion", () => {
+  expect(formatAppshotContext(context)).toBe('<appshot app="Browser &quot;&amp;&lt;&gt;" bundle-identifier="fixture&amp;browser" window-title="Title &quot;&lt;&gt;&amp;" image="capture&amp;&quot;.png">\nAX &lt;node&gt; &amp; "text"\n</appshot>');
+  const attachment = { id: "actual-capture", name: "Browser", type: "image/png", size: 1, status: "uploading" as const, appshotContext: context };
+  expect(formatComposerAppshots([attachment])).toBe("");
+  expect(formatComposerAppshots([{ ...attachment, status: "ready" }])).toBe(`# Applications mentioned by the user:\n${formatAppshotContext(context)}`);
+});
+
+it("reads the real administrator requirement before any frontmost-window capture or intro", async () => {
+  const f = bindNative(); mocks.requirements.mockResolvedValue({ requirements: { allow_appshots: false } });
+  const allowed = renderHook(useAppshotsAvailability);
+  await waitFor(() => expect(allowed.result.current.allowed).toBe(false));
+  expect(await attachFrontmostAppshot(f.api as never, key => translate("zh-CN", key))).toBe(false);
+  expect(f.api.frontmostWindow).not.toHaveBeenCalled(); expect(f.api.capture).not.toHaveBeenCalled(); expect(mocks.confirm).not.toHaveBeenCalled();
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "original-owner", workingDirectory: "/original", draft: "Keep authored text", attachments: [] });
+});
+
+it("keeps the original draft and does not capture when the real first-use intro is cancelled", async () => {
+  const f = bindNative(); mocks.requirements.mockResolvedValue({ requirements: {} }); mocks.confirm.mockResolvedValue(false);
+  f.api.get.mockResolvedValue({ ...state, hasAcceptedIntro: false });
+  expect(await attachFrontmostAppshot(f.api as never, key => translate("zh-CN", key))).toBe(false);
+  expect(mocks.confirm).toHaveBeenCalledOnce(); expect(f.api.acceptIntro).not.toHaveBeenCalled(); expect(f.api.capture).not.toHaveBeenCalled();
+  expect(useAppStore.getState()).toMatchObject({ draft: "Keep authored text", attachments: [] });
+});
+
+function CapturableComposer() { useAppshotComposer(true); return null; }
+function RoutedComposer() {
+  const settingsOpen = useAppStore(value => value.settingsOpen);
+  return settingsOpen ? null : <CapturableComposer />;
+}
+
+it("routes the current-chat shortcut to its existing composer and retains the actual native failure", async () => {
+  const f = bindNative(); mocks.requirements.mockResolvedValue({ requirements: {} });
+  f.api.frontmostWindow.mockResolvedValue({ ...context, appName: "MiniCode already focused" });
+  f.api.capture.mockRejectedValue(new Error("Actual window capture failure"));
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  render(<><AppshotsBridge /><RoutedComposer /></>);
+  await waitFor(() => expect(f.api.publishRoute).toHaveBeenCalledWith(expect.objectContaining({ allowed: true, canAccept: true })));
+  act(() => f.shortcut("current"));
+  await waitFor(() => expect(useAppStore.getState().attachments[0]).toMatchObject({ status: "error", error: "Actual window capture failure" }));
+  expect(f.api.capture).toHaveBeenCalledWith(expect.objectContaining({ target: context, workspaceRoot: "/original" }));
+  expect(f.api.frontmostWindow).not.toHaveBeenCalled();
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "original-owner", activeConversationDraftId: null,
+    appMode: "code", workingDirectory: "/original", draft: "Keep authored text" });
+  expect(mocks.selection).not.toHaveBeenCalled();
+  expect(mocks.pushToast).toHaveBeenCalledWith("Actual window capture failure", "error");
+  expect(errors).toHaveBeenCalledWith("Failed to attach appshot", expect.any(Error));
+});
+
+it("opens a new Cowork composer before capture from settings while retaining the original and hidden drafts", async () => {
+  const f = bindNative(); mocks.requirements.mockResolvedValue({ requirements: {} });
+  f.api.capture.mockRejectedValue(new Error("Actual new-chat capture failure"));
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const kept = { id: "existing-image", name: "Existing.png", type: "image/png", size: 17, status: "ready" as const, artifactId: "existing-artifact" };
+  const hidden = { ...emptyComposerDraft(), draft: "Hidden workspace note" };
+  useAppStore.setState({ settingsOpen: true, attachments: [kept], workspaceComposerDrafts: { "hidden-before": hidden } });
+  render(<><AppshotsBridge /><RoutedComposer /></>);
+  await waitFor(() => expect(f.api.publishRoute).toHaveBeenCalledWith(expect.objectContaining({ allowed: true, canAccept: false })));
+  act(() => f.shortcut("new"));
+  await waitFor(() => expect(f.api.capture).toHaveBeenCalledOnce());
+  await waitFor(() => expect(useAppStore.getState().attachments[0]).toMatchObject({ status: "error", error: "Actual new-chat capture failure" }));
+  const after = useAppStore.getState();
+  expect(after).toMatchObject({ conversationId: null, settingsOpen: false, appMode: "cowork", workingDirectory: "/original", draft: "" });
+  expect(after.conversationDrafts[after.activeConversationDraftId!]).toMatchObject({ appMode: "cowork", workspaceRoot: "/original" });
+  expect(after.workspaceComposerDrafts["hidden-before"]).toEqual(hidden);
+  expect(after.conversationWorkbenchStates["original-owner"]).toMatchObject({ draft: "Keep authored text", attachments: [kept] });
+  expect(f.api.capture).toHaveBeenCalledWith(expect.objectContaining({ target: context, workspaceRoot: "/original" }));
+  expect(mocks.pushToast).toHaveBeenCalledWith("Actual new-chat capture failure", "error");
+});
+
+it("keeps init diagnostics out of page bottom and hides the Mini row unless host supports Mini", async () => {
+  const f = bindNative(); mocks.requirements.mockResolvedValue({ requirements: {} });
+  f.api.get.mockResolvedValue({ ...state, error: "Input monitoring listener diagnostic" });
+  render(<AppshotsTab />);
+  await screen.findByRole("button", { name: /应用快照快捷键/ });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText("Input monitoring listener diagnostic")).toBeNull();
+  expect(screen.queryByRole("switch", { name: "可见时使用 Mini" })).toBeNull();
+});
+
+it("projects live QuickChat gate changes into the Mini row and Automatic destination description", async () => {
+  const f = bindNative(); mocks.requirements.mockResolvedValue({ requirements: {} });
+  render(<AppshotsTab />);
+  const destination = await screen.findByRole("button", { name: /应用快照目标位置/ });
+  expect(screen.queryByRole("switch", { name: "可见时使用 Mini" })).toBeNull();
+  act(() => f.emit({ ...state, quickChatEnabled: true }));
+  expect(screen.getByRole("switch", { name: "可见时使用 Mini" }).getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(destination);
+  const description = "如果最近使用过当前聊天，则使用该聊天，否则开始新聊天。在 Mini 中始终开始新聊天。";
+  expect(screen.getByText(description)).toBeTruthy();
+  act(() => f.emit({ ...state, quickChatEnabled: false }));
+  expect(screen.queryByRole("switch", { name: "可见时使用 Mini" })).toBeNull();
+  expect(screen.queryByText(description)).toBeNull();
+  expect(screen.getByText("如果最近使用过当前聊天，则使用该聊天，否则开始新聊天。")).toBeTruthy();
+});

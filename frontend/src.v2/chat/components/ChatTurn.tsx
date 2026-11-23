@@ -145,7 +145,7 @@ export const HistoryCellRenderer = memo(function HistoryCellRenderer({
 }) {
   switch (cell.kind) {
     case "user_message":
-      return <UserMessageCell cell={cell} isTranscriptMode={isTranscriptMode} conversationId={conversationId} />;
+      return <UserMessageCell cell={cell} isTranscriptMode={isTranscriptMode} conversationId={conversationId} workspaceRoot={workspaceRoot} />;
 
     case "status_notice":
       return <StatusNoticeCell cell={cell} />;

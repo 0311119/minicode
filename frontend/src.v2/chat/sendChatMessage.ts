@@ -16,6 +16,8 @@ import { adoptGeneratedConversation } from "./conversationAdoption";
 import { captureSteerTurnId } from "../lib/steer-command";
 import { submitQueuedMessageEdit } from "../composer/queued-message-edit";
 import { reconcileRetainedInputOutcome } from "../composer/retainedComposerInputs";
+import { currentSettingsHost } from "../protocol/settings-host";
+import { readLocalUserMessageFormat, saveLocalUserMessageFormat, type LocalUserMessageFormat } from "./localUserMessageFormats";
 
 export interface SendChatMessageOptions {
   /** Captured session transport and live source ownership for app actions. */
@@ -41,6 +43,7 @@ export interface SendChatMessageOptions {
   assistantMessageId?: string;
   userMessageId?: string;
   retryFromMessageId?: string;
+  userMessageFormat?: LocalUserMessageFormat;
   awaitAdmission?: boolean;
   onAdmission?: (event: CommandResultEvent) => void;
   /** The captured input has been durably admitted or entered the turn queue. */
@@ -385,7 +388,23 @@ export const sendChatMessage = (options: SendChatMessageOptions): boolean | Prom
   })();
 };
 
-const sendConfirmedChatMessage = ({
+const sendConfirmedChatMessage = (options: SendChatMessageOptions): boolean | Promise<boolean> => {
+  if (options.userMessageFormat == null && !options.retryFromMessageId) return dispatchChatMessage(options);
+  const hostId = currentSettingsHost().id;
+  const userMessageId = options.userMessageId
+    || (options.skipLocalAppend && !options.awaitAdmission ? "" : uniqueMessageId("u"));
+  return (async () => {
+    // VvpR.J preserves the original editor format; Oo9D.bv reads an existing
+    // input's record without inventing a format when that record is absent.
+    const format = options.userMessageFormat ?? await readLocalUserMessageFormat(hostId, options.retryFromMessageId!).catch(() => null);
+    await saveLocalUserMessageFormat(hostId, userMessageId, format);
+    options.signal?.throwIfAborted();
+    if (options.active?.() === false) return false;
+    return dispatchChatMessage({ ...options, userMessageId });
+  })();
+};
+
+const dispatchChatMessage = ({
   transport,
   signal,
   active,

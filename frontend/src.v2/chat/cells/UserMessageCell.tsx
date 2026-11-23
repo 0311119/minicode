@@ -23,6 +23,10 @@ import { useTranscriptSearch } from "../TranscriptSearchContext";
 import { DiffCommentAttachments } from "../../composer/DiffCommentAttachments";
 import { restoreRetainedComposerInput } from "../../composer/retainedComposerInputs";
 import { composerReferenceTextParts, type InlineComposerReference } from "../../composer/composer-references";
+import { currentSettingsHost } from "../../protocol/settings-host";
+import { useUserMessageFormat } from "../useUserMessageFormat";
+import { MarkdownRenderer, renderPromptFileReference } from "../messages/MarkdownRenderer";
+import { UserMessagePlainText } from "./UserMessagePlainText";
 
 const COLLAPSE_CHAR_THRESHOLD = 900;
 const COLLAPSE_LINE_THRESHOLD = 14;
@@ -31,10 +35,12 @@ export function UserMessageCell({
   cell,
   isTranscriptMode = false,
   conversationId,
+  workspaceRoot,
 }: {
   cell: UserMessageCellState;
   isTranscriptMode?: boolean;
   conversationId?: string;
+  workspaceRoot?: string;
 }) {
   const { t: tr } = useI18n();
   const isConnected = useAppStore((s) => s.isConnected);
@@ -44,6 +50,8 @@ export function UserMessageCell({
   const [cancelPending, setCancelPending] = useState(false);
   const recallMessage = useAppStore((s) => s.recallMessage);
   const ownerConversationId = String(conversationId || "").trim();
+  const { format: messageFormat, isPending: formatPending } = useUserMessageFormat(currentSettingsHost().id,
+    cell.messageSource?.kind === "scheduled_task" ? null : cell.id, cell.localComposerFormat);
   const canRecall = useAppStore((s) => !ownerConversationId || s.conversationId === ownerConversationId);
   const retainedFailure = useAppStore(s => isTranscriptMode ? undefined : s.retainedComposerInputs[cell.id]?.message.failureMessage);
   const livePendingInput = useAppStore(s => Boolean(s.retainedComposerInputs[cell.id]?.unconfirmed && !s.retainedComposerInputs[cell.id]?.recovered));
@@ -145,6 +153,8 @@ export function UserMessageCell({
     setExpanded(false);
   }, [cell.id, cell.content]);
 
+  if (formatPending) return null;
+
   return (
     <div className="user-cell-wrap" data-message-id={cell.id} title={recoveredUnconfirmedInput ? tr("未确认发送") : retainedFailure}>
       {cell.messageSource?.kind === "scheduled_task" ? (
@@ -202,14 +212,17 @@ export function UserMessageCell({
       )}
       {cell.quotedMessage && <div className="user-cell-quote"><MessageQuote message={cell.quotedMessage} /></div>}
       {(visibleContent || cell.queueState) && <div className="edit-bubble-wrap">
-        <div className="user-cell-bubble md-prose">
+        <div className={`user-cell-bubble${messageFormat === "markdown" ? " md-prose" : ""}`}>
           {visibleContent ? (
             <>
               <div
-                className={`user-cell-content${collapsible && !expanded ? " user-cell-content-collapsed" : ""}`}
+                className={`user-cell-content${messageFormat === "markdown" ? " user-cell-markdown-content" : ""}${collapsible && !expanded ? " user-cell-content-collapsed" : ""}`}
                 data-collapsed={collapsible && !expanded ? "true" : "false"}
               >
-                {displayContent}
+                {messageFormat === "markdown" ? <MarkdownRenderer content={displayContent}
+                  conversationId={ownerConversationId || undefined} workspaceRoot={workspaceRoot} />
+                  : <UserMessagePlainText text={displayContent.replaceAll("](codex-text-link://", "](")}
+                    renderLink={link => renderPromptFileReference(link, { conversationId: ownerConversationId || undefined, workspaceRoot })} />}
               </div>
               {collapsible ? (
                 <button

@@ -169,7 +169,7 @@ test("owned preference IPC broadcasts saved values and rejects a foreign frame",
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "ipc-handlers.js"), "utf8"), { module: moduleValue, process, console,
     require(name) { return name === "electron" ? { app: { getLocale: () => "zh-CN" }, ipcMain: { on() {}, handle(channel, callback) { handlers.set(channel, callback); } } } : require(name); },
   });
-  moduleValue.exports.init({ desktopPreferences: { ...preferences, fileOpenTargets: () => [] }, getMainWindows: () => [window], getWindowForSender: sender => sender === webContents ? window : null,
+  moduleValue.exports.init({ desktopPreferences: { ...preferences, fileOpenTargets: () => [] }, getMainWindows: () => [window], getPreferenceWindows: () => [window], getWindowForSender: sender => sender === webContents ? window : null,
     getWindowRecord: () => ({ windowInstanceId: "owned-profile" }), onLocaleChanged: () => { nativeMenus++; } });
   moduleValue.exports.registerIpcHandlers();
   const set = handlers.get("minicode:preferences:set");
@@ -199,7 +199,7 @@ test("live preference reads and writes finish independently of a shared fresh ap
   moduleValue.exports.init({ desktopPreferences: { ...preferences,
     fileOpenTargets: () => { discoveries++; return new Promise((resolve, reject) => { complete = resolve; fail = reject; }); },
     terminalShellTargets: () => [{ id: preferences.getPreferences().terminalShell, label: "Selected shell" }],
-  }, getMainWindows: () => [window], getWindowForSender: sender => sender === webContents ? window : null,
+  }, getMainWindows: () => [window], getPreferenceWindows: () => [window], getWindowForSender: sender => sender === webContents ? window : null,
   getWindowRecord: () => ({ windowInstanceId: "preference-discovery-owner" }) });
   moduleValue.exports.registerIpcHandlers();
   const event = { sender: webContents, senderFrame: webContents.mainFrame };
@@ -258,7 +258,7 @@ test("native projectless Change, cancel and Reset publish effective paths to eve
     } : require(name); },
   });
   moduleValue.exports.init({ desktopPreferences: { ...preferences, fileOpenTargets: () => [], terminalShellTargets: () => [] },
-    getMainWindows: () => windows, getWindowForSender: sender => windows.find(window => window.webContents === sender),
+    getMainWindows: () => windows, getPreferenceWindows: () => windows, getWindowForSender: sender => windows.find(window => window.webContents === sender),
     getWindowRecord: () => ({ windowInstanceId: "projectless-owner" }) });
   moduleValue.exports.registerIpcHandlers();
   const get = handlers.get("minicode:preferences:get");

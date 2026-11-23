@@ -1,0 +1,181 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { EventEmitter } = require("node:events");
+const { createMiniQuickChat, quickChatEnabled, QUICK_CHAT_GATE } = require("./mini-quick-chat");
+
+const target = { processId: 101, windowNumber: 22, appName: "Browser", bundleIdentifier: "fixture.browser", windowTitle: "Original" };
+const runtime = { apiBaseUrl: "http://127.0.0.1:8000", wsBaseUrl: "ws://127.0.0.1:8000", runtimeToken: "fixture-token", revision: 1 };
+const route = { allowed: true, canAccept: true, isNewChatRoute: true, conversationId: null, draftId: "mini-input", workspaceRoot: "", appMode: "cowork" };
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+function fixture(t, options = {}) {
+  const windows = [], sent = [], calls = [], closed = [], errors = [], released = [];
+  const control = { gate: true, focused: null, frontmost: async () => target, intro: true, load: null };
+  class Window extends EventEmitter {
+    static getFocusedWindow() { return control.focused; }
+    constructor(settings) {
+      super(); this.settings = settings; this.visible = false; this.dead = false; this.bounds = settings;
+      this.webContents = Object.assign(new EventEmitter(), { id: windows.length + 100, mainFrame: {},
+        setWindowOpenHandler: value => { this.openHandler = value; },
+        send: (channel, payload) => sent.push({ window: this, channel, payload }),
+        reload: () => { this.reloadCount = (this.reloadCount || 0) + 1; },
+        reloadIgnoringCache: () => { this.forceReloadCount = (this.forceReloadCount || 0) + 1; },
+      });
+      windows.push(this);
+    }
+    isDestroyed() { return this.dead; }
+    isVisible() { return this.visible; }
+    setMenuBarVisibility() {}
+    setAlwaysOnTop(...args) { this.alwaysOnTop = args; }
+    setVisibleOnAllWorkspaces(...args) { this.allWorkspaces = args; }
+    setFocusable(value) { this.focusable = value; }
+    showInactive() { calls.push("show"); this.visible = true; }
+    focus() { calls.push("focus"); control.focused = this; }
+    hide() { calls.push("hide"); this.visible = false; }
+    getBounds() { return this.bounds; }
+    setBounds(bounds) { this.bounds = bounds; }
+    async loadURL(url) { this.loaded = url; if (control.load) await control.load.promise; }
+    async loadFile(file) { this.loaded = file; if (control.load) await control.load.promise; }
+    close() {
+      const event = { prevented: false, preventDefault() { this.prevented = true; } };
+      this.emit("close", event);
+      if (event.prevented) return;
+      const unload = { prevented: false, preventDefault() { this.prevented = true; } };
+      this.emit("beforeunload", unload);
+      if (!unload.prevented) this.destroy();
+    }
+    destroy() { if (this.dead) return; this.dead = true; this.visible = false; this.emit("closed"); }
+  }
+  const moduleBox = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "window-manager.js"), "utf8"), {
+    module: moduleBox, process, __dirname, Buffer, URL, console, setTimeout, clearTimeout,
+    require: name => name === "electron" ? { BrowserWindow: Window, shell: {}, app: {} } : require(name),
+  });
+  const windowManager = moduleBox.exports;
+  windowManager.init({ frontendDevUrl: "http://127.0.0.1:5173/" });
+  const manager = createMiniQuickChat({ BrowserWindow: Window, screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }) },
+    windowManager, getRuntimeConfig: () => runtime, readFeatureGate: gate => { assert.equal(gate, QUICK_CHAT_GATE); return control.gate; },
+    getAppshotState: () => ({ hasAcceptedIntro: control.intro }),
+    frontmostWindow: () => { calls.push("frontmost"); return control.frontmost(); },
+    onRouteReleased: sender => released.push(sender), onClosed: record => closed.push(record), onError: error => errors.push(error),
+    platform: "darwin", ...options });
+  t.after(() => { for (const window of windows) if (!window.isDestroyed()) window.destroy(); });
+  return { manager, windowManager, windows, control, calls, sent, closed, errors, released };
+}
+
+test("the real gate and platform are required; pet/popout visibility cannot enable QuickChat", async t => {
+  assert.equal(quickChatEnabled("darwin", () => undefined), false);
+  assert.equal(quickChatEnabled("darwin", () => "true"), false);
+  assert.equal(quickChatEnabled("win32", () => true), false);
+  const f = fixture(t); f.control.gate = false;
+  assert.equal(await f.manager.open(), false); assert.equal(f.windows.length, 0); assert.deepEqual(f.calls, []);
+  assert.equal(f.manager.handleQuickChatAppshotShortcut(null, { preferVisibleMini: true }), false);
+});
+test("the Mini keeps an independent scoped owner and a sandboxed dedicated entry", async t => {
+  const f = fixture(t); await f.manager.open();
+  const window = f.windows[0], record = f.windowManager.getAuxiliaryWindowRecord(window);
+  assert.equal(record.kind, "mini-quick-chat"); assert.equal(record.windowOwnerId, "mini-quick-chat");
+  assert.match(record.windowBindingToken, /^[a-f0-9]{64}$/);
+  assert.equal(f.windowManager.getWindowForSender(window.webContents), null);
+  assert.equal(f.windowManager.getAuxiliaryWindowForSender(window.webContents, "pet"), null);
+  assert.equal(f.windowManager.getAuxiliaryWindowForSender(window.webContents, "mini-quick-chat"), window);
+  assert.equal(f.windowManager.getAuxiliaryWindowRecordByInstanceId(record.windowInstanceId, "mini-quick-chat"), record);
+  assert.equal(f.windowManager.getAuxiliaryWindowRecordByInstanceId(record.windowInstanceId, "pet"), null);
+  assert.equal(f.windowManager.getWindowRecordByInstanceId(record.windowInstanceId), null);
+  assert.equal(f.windowManager.getMainWindows().length, 0);
+  assert.equal(window.loaded, "http://127.0.0.1:5173/mini-quick-chat.html");
+  assert.equal(window.settings.webPreferences.sandbox, true); assert.equal(window.settings.webPreferences.webviewTag, false);
+  assert.match(window.settings.webPreferences.preload, /mini-quick-chat-preload\.js$/);
+  assert.deepEqual(f.calls.slice(0, 3), ["frontmost", "show", "focus"]);
+  assert.equal(window.openHandler().action, "deny");
+});
+test("hide and user close retain the same renderer, draft slot and binding; reopening reads the external target first", async t => {
+  const f = fixture(t); await f.manager.open();
+  const window = f.windows[0], record = f.windowManager.getAuxiliaryWindowRecord(window);
+  window.webContents.authoredDraft = "未发送的文字"; f.manager.publishRoute(route);
+  window.close();
+  assert.equal(window.isVisible(), false); assert.equal(window.isDestroyed(), false);
+  assert.equal(window.webContents.authoredDraft, "未发送的文字");
+  await f.manager.open();
+  assert.equal(f.windows.length, 1); assert.equal(f.windowManager.getAuxiliaryWindowRecord(window), record);
+  assert.equal(f.calls.at(-3), "frontmost"); assert.equal(f.calls.at(-1), "focus");
+  assert.equal(f.sent.filter(event => event.channel === "minicode:miniQuickChat:focus").length, 2);
+});
+test("availability changes revoke readiness and navigation releases only the Mini's actual capture route", async t => {
+  const f = fixture(t); await f.manager.open(); f.manager.publishRoute(route);
+  const window = f.windows[0];
+  f.manager.publishRoute({ ...route, canAccept: false });
+  assert.equal(f.manager.handleQuickChatAppshotShortcut(), false);
+  f.manager.publishRoute(route);
+  window.webContents.emit("did-start-navigation", {}, window.loaded, false, true);
+  assert.equal(f.manager.handleQuickChatAppshotShortcut(), false); assert.deepEqual(f.released, [window.webContents.id]);
+  f.manager.publishRoute(route);
+  f.manager.publishAppshotState({ quickChatEnabled: false });
+  assert.equal(f.sent.at(-1).payload.quickChatEnabled, false);
+});
+test("shortcuts preserve the external target and explicit thread target without focusing a main/popout window", async t => {
+  const f = fixture(t); await f.manager.open(); f.manager.publishRoute(route);
+  const threadTarget = { hostId: "local", conversationId: "existing-task" };
+  assert.equal(f.manager.handleQuickChatAppshotShortcut(threadTarget), true);
+  await tick();
+  assert.deepEqual(f.sent.filter(event => event.channel === "minicode:appshots:shortcut").at(-1).payload,
+    { destination: "current", target, threadTarget });
+  assert.equal(f.calls.filter(call => call === "frontmost").length, 1);
+  f.control.focused = {};
+  assert.equal(f.manager.handleQuickChatAppshotShortcut(threadTarget), false);
+  f.control.intro = false;
+  assert.equal(f.manager.handleQuickChatAppshotShortcut(threadTarget, { preferVisibleMini: true }), false);
+});
+test("only prefer-visible-Mini falls back when an accepted asynchronous Mini capture loses its receiver", async t => {
+  const f = fixture(t), pending = deferred();
+  f.control.frontmost = async () => null;
+  await f.manager.open(); f.manager.publishRoute(route);
+  f.control.frontmost = () => pending.promise;
+  let fallback = 0;
+  assert.equal(f.manager.handleQuickChatAppshotShortcut(null, { preferVisibleMini: true, onUnavailable: () => fallback++ }), true);
+  f.manager.hide(); pending.resolve(target); await tick();
+  assert.equal(fallback, 1); assert.equal(f.sent.some(event => event.channel === "minicode:appshots:shortcut"), false);
+  await f.manager.open(); f.manager.publishRoute(route);
+  f.control.gate = false;
+  assert.equal(f.manager.handleQuickChatAppshotShortcut(null, { preferVisibleMini: true, onUnavailable: () => fallback++ }), false);
+  assert.equal(fallback, 1);
+});
+test("a newer focus request, hiding or disposing cancels an unfinished open before it can take focus", async t => {
+  const f = fixture(t), pending = deferred();
+  f.control.frontmost = () => pending.promise;
+  const opening = f.manager.open(); f.manager.hide(); pending.resolve(target);
+  assert.equal(await opening, false); assert.equal(f.windows.length, 0);
+  const closing = deferred(); f.control.frontmost = () => closing.promise;
+  const again = f.manager.open(); await f.manager.dispose(); closing.resolve(target);
+  assert.equal(await again, false); assert.equal(f.windows.length, 0);
+});
+test("concurrent opens share creation and the latest request owns focus", async t => {
+  const f = fixture(t); f.control.load = deferred();
+  const first = f.manager.open(); await tick();
+  const second = f.manager.open(); await tick();
+  assert.equal(f.windows.length, 1); f.control.load.resolve();
+  assert.equal(await first, false); assert.equal(await second, true); assert.equal(f.calls.filter(call => call === "focus").length, 1);
+});
+test("final close waits for the same scoped unload receipt and never bypasses a pending draft commit", async t => {
+  const f = fixture(t); await f.manager.open();
+  const window = f.windows[0]; let intent;
+  const barrier = event => { event.preventDefault(); intent = f.windowManager.captureUnloadIntent(window); };
+  window.on("beforeunload", barrier);
+  let completed = false; const closing = f.manager.dispose().then(() => { completed = true; });
+  await tick(); assert.equal(completed, false); assert.equal(intent.action, "close");
+  assert.equal(f.windowManager.resumeUnload(window, "another-receipt"), false);
+  window.removeListener("beforeunload", barrier);
+  assert.equal(f.windowManager.resumeUnload(window, intent.id), true); await closing;
+  assert.equal(f.closed.length, 1); assert.equal(f.windowManager.getAuxiliaryWindows().length, 0);
+});
+test("actual renderer dimensions set native integer bounds and scoped reload resumes its original owner", async t => {
+  const f = fixture(t); await f.manager.open(); const window = f.windows[0];
+  f.manager.resize({ width: 362.1, height: 148.3 });
+  assert.equal(window.getBounds().width, 363); assert.equal(window.getBounds().height, 149);
+  const intent = f.windowManager.captureUnloadIntent(window); assert.equal(intent.action, "reload");
+  assert.equal(f.windowManager.resumeUnload(window, intent.id), true); assert.equal(window.reloadCount, 1);
+});

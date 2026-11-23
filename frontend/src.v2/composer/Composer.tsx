@@ -58,6 +58,7 @@ import { GoalBar } from "./GoalBar";
 import { enterComposerGoalMode, submitComposerGoal } from "./goal-state";
 import { hasRichComposerContent, inlineComposerReferences, type RichComposerDocument } from "./rich-composer-document";
 import { composerSkillReference, type ComposerReferenceInsertion, type InlineComposerReference } from "./composer-references";
+import { formatComposerAppshots, useAppshotComposer } from "../desktop/appshots";
 
 let initialCatalogRequested = false;
 const CodeReviewMenu = lazy(() => import("./CodeReviewMenu").then(module => ({ default: module.CodeReviewMenu })));
@@ -137,7 +138,7 @@ const buildOutgoingContext = async (requestedConversationId: string, tr: Transla
     pushToast(tr("附件已绑定到另一个会话，请切回该会话后发送。"), "warning", 4500);
     return null;
   }
-  const prefix = [skillInvocations, contextPayload, nativeContext.notes].filter(Boolean).join("\n\n");
+  const prefix = [skillInvocations, contextPayload, nativeContext.notes, formatComposerAppshots(stateAtSend.attachments)].filter(Boolean).join("\n\n");
   return {
     stateAtSend,
     contextRefs: [...contextRefs, ...comments.map(comment => ({ kind: "diff_comment" as const,
@@ -200,6 +201,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     return plan && !promptDrafts[promptDraftKey({ conversationId, requestId: `implement-plan:${plan.turnId || plan.messageId}` })]?.planImplementationSettled ? plan : null;
   }, [conversationId, pendingConversationSwitchId, planMessages, agentMode, isStreaming, promptDrafts]);
   const workingDirectory = useAppStore((s) => s.workingDirectory);
+  useAppshotComposer(!hasPendingApproval && !planImplementation && !pendingConversationSwitchId);
   const editorOwner = useRef({ conversationId, draftId: activeDraftId, workingDirectory, document: richDraft,
     key: conversationId || activeDraftId || composerWorkspaceKey(workingDirectory) });
   let editorKey = editorOwner.current.key;
@@ -730,8 +732,12 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     const composerAttachments = useAppStore.getState().attachments;
     const blockingAttachment = composerAttachments.find((a) => a.status !== "ready" || (!a.attachment && !a.contextRef));
     if (blockingAttachment) {
-      const message = blockingAttachment.status === "uploading"
-        ? tr("“{name}”仍在上传，请等待完成后发送。", { name: blockingAttachment.name })
+      const message = blockingAttachment.capturePhase === "permissionRequired"
+        ? tr("“{name}”需要系统权限，请完成授权后再发送。", { name: blockingAttachment.name })
+        : blockingAttachment.capturePhase === "capturing"
+          ? tr("“{name}”仍在截取应用快照，请等待完成后发送。", { name: blockingAttachment.name })
+        : blockingAttachment.status === "uploading"
+          ? tr("“{name}”仍在上传，请等待完成后发送。", { name: blockingAttachment.name })
         : blockingAttachment.error
           ? `“${blockingAttachment.name}”${blockingAttachment.error}`
           : tr("“{name}”上传失败，请移除或重试后发送。", { name: blockingAttachment.name });

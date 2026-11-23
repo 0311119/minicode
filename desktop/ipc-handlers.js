@@ -324,9 +324,49 @@ function registerIpcHandlers() {
     return handler(event, ...args);
   };
 
+  const getMiniWin = event => ctx.getAuxiliaryWindowForSender(event.sender, "mini-quick-chat");
+  const withMiniSender = (channel, handler) => (event, ...args) => {
+    assertWindowSender(event, getMiniWin(event), channel);
+    assertIpcCapability(channel, { logger: appendDesktopLog });
+    return handler(event, ...args);
+  };
+  ipcMain.handle("minicode:quickChat:open", withMainSender("minicode:quickChat:open", () => ctx.miniQuickChat.open()));
+  ipcMain.on("minicode:miniQuickChat:runtime", withMiniSender("minicode:miniQuickChat:runtime", event => {
+    event.returnValue = ctx.getRuntimeConfig(getMiniWin(event));
+  }));
+  ipcMain.handle("minicode:miniQuickChat:preferences", withMiniSender("minicode:miniQuickChat:preferences", () => ctx.desktopPreferences.getPreferences()));
+  ipcMain.on("minicode:miniQuickChat:unload:capture", withMiniSender("minicode:miniQuickChat:unload:capture", event => {
+    event.returnValue = ctx.captureUnloadIntent(getMiniWin(event));
+  }));
+  ipcMain.handle("minicode:miniQuickChat:unload:resume", withMiniSender("minicode:miniQuickChat:unload:resume", (event, id) => ctx.resumeUnload(getMiniWin(event), id)));
+  ipcMain.handle("minicode:miniQuickChat:hide", withMiniSender("minicode:miniQuickChat:hide", () => ctx.miniQuickChat.hide()));
+  ipcMain.handle("minicode:miniQuickChat:resize", withMiniSender("minicode:miniQuickChat:resize", (_event, bounds) => ctx.miniQuickChat.resize(bounds)));
+  ipcMain.handle("minicode:miniQuickChat:appshots:get", withMiniSender("minicode:miniQuickChat:appshots:get", () => ctx.appshots.get()));
+  ipcMain.handle("minicode:miniQuickChat:appshots:route", withMiniSender("minicode:miniQuickChat:appshots:route", (event, next) => {
+    ctx.miniQuickChat.publishRoute(next);
+    if (!next.canAccept) ctx.appshots.releaseRoute(event.sender.id);
+  }));
+  ipcMain.handle("minicode:miniQuickChat:appshots:frontmostWindow", withMiniSender("minicode:miniQuickChat:appshots:frontmostWindow", () => ctx.appshots.frontmostWindow()));
+  ipcMain.handle("minicode:miniQuickChat:appshots:capture", withMiniSender("minicode:miniQuickChat:appshots:capture", async (event, request) => {
+    try { return { context: await ctx.appshots.capture(getMiniWin(event), request) }; }
+    catch (error) { return { error: error.message, abandoned: error.name === "AbortError" }; }
+  }));
+  ipcMain.handle("minicode:miniQuickChat:appshots:cancelCapture", withMiniSender("minicode:miniQuickChat:appshots:cancelCapture", (event, id) => ctx.appshots.cancelCapture(event.sender.id, id)));
+
   // -----------------------------------------------------------------------
   // Window controls
   // -----------------------------------------------------------------------
+
+  ipcMain.handle("minicode:appshots:get", withMainSender("minicode:appshots:get", () => ctx.appshots.get()));
+  ipcMain.handle("minicode:appshots:setHotkey", withMainSender("minicode:appshots:setHotkey", (_event, hotkey) => ctx.appshots.setHotkey(hotkey)));
+  ipcMain.handle("minicode:appshots:acceptIntro", withMainSender("minicode:appshots:acceptIntro", () => ctx.appshots.acceptIntro()));
+  ipcMain.handle("minicode:appshots:publishRoute", withMainSender("minicode:appshots:publishRoute", (event, route) => ctx.appshots.publishRoute(getWin(event), route)));
+  ipcMain.handle("minicode:appshots:frontmostWindow", withMainSender("minicode:appshots:frontmostWindow", () => ctx.appshots.frontmostWindow()));
+  ipcMain.handle("minicode:appshots:capture", withMainSender("minicode:appshots:capture", async (event, request) => {
+    try { return { context: await ctx.appshots.capture(getWin(event), request) }; }
+    catch (error) { return { error: error.message, abandoned: error.name === "AbortError" }; }
+  }));
+  ipcMain.handle("minicode:appshots:cancelCapture", withMainSender("minicode:appshots:cancelCapture", (event, id) => ctx.appshots.cancelCapture(event.sender.id, id)));
 
   ipcMain.handle("minicode:personalizations:listHosts", withMainSender("minicode:personalizations:listHosts", () =>
     ctx.getRemoteDesktop().personalizationHosts()));
@@ -499,7 +539,7 @@ function registerIpcHandlers() {
     const record = getWindowRecord(getWin(event));
     ctx.desktopPreferences.migrateDictationPreferences(record.remoteHostId ? `remote:${record.remoteHostId}` : "local", legacy);
     const snapshot = await preferencesSnapshot();
-    for (const window of ctx.getMainWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
+    for (const window of ctx.getPreferenceWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
     return snapshot;
   }));
   ipcMain.handle("minicode:dictation:configure", withMainSender("minicode:dictation:configure", (_event, patch) => {
@@ -521,7 +561,7 @@ function registerIpcHandlers() {
     const sound = notificationSounds.importSound(payload, app.getPath("userData"));
     ctx.desktopPreferences.setPreferences({ notificationSound: sound });
     const snapshot = await preferencesSnapshot();
-    for (const window of ctx.getMainWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
+    for (const window of ctx.getPreferenceWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
     return snapshot;
   }));
   ipcMain.handle("minicode:preferences:set", withMainSender("minicode:preferences:set", async (_event, patch) => {
@@ -531,7 +571,7 @@ function registerIpcHandlers() {
     if ("localeOverride" in patch) ctx.onLocaleChanged();
     if ("macMenuBarEnabled" in patch || "preventSleepWhileRunning" in patch) ctx.taskPresence.syncPreferences();
     const snapshot = await preferencesSnapshot();
-    for (const window of ctx.getMainWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
+    for (const window of ctx.getPreferenceWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
     return snapshot;
   }));
   ipcMain.handle("minicode:preferences:chooseTaskDirectory", withMainSender("minicode:preferences:chooseTaskDirectory", async (event) => {
@@ -540,7 +580,7 @@ function registerIpcHandlers() {
     const selected = fs.realpathSync(result.filePaths[0]);
     ctx.desktopPreferences.setPreferences({ defaultTaskDirectory: selected });
     const snapshot = await preferencesSnapshot();
-    for (const window of ctx.getMainWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
+    for (const window of ctx.getPreferenceWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
     return snapshot;
   }));
   ipcMain.handle("minicode:browser:history", withMainSender("minicode:browser:history", (_event, query) => ctx.browserHistory.search(query)));
@@ -573,7 +613,7 @@ function registerIpcHandlers() {
       const preferredPath = assertReadablePath(options.persistPreferredTargetPath, "Preferred file open workspace");
       ctx.desktopPreferences.setPreferredFileOpenTarget(preferredPath, targetId);
       const snapshot = await preferencesSnapshot();
-      for (const window of ctx.getMainWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
+      for (const window of ctx.getPreferenceWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
     };
     if (targetId === "minicode") {
       if (options.persistPreferredTargetPath) await persistPreferredTarget();

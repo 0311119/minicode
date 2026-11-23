@@ -291,6 +291,15 @@ function trustedPathCandidates(targetPath) {
 }
 
 const IPC_CAPABILITIES = new Set([
+  "minicode:quickChat:open",
+  "minicode:miniQuickChat:runtime", "minicode:miniQuickChat:preferences",
+  "minicode:miniQuickChat:unload:capture", "minicode:miniQuickChat:unload:resume",
+  "minicode:miniQuickChat:hide", "minicode:miniQuickChat:resize",
+  "minicode:miniQuickChat:appshots:get", "minicode:miniQuickChat:appshots:route",
+  "minicode:miniQuickChat:appshots:frontmostWindow", "minicode:miniQuickChat:appshots:capture",
+  "minicode:miniQuickChat:appshots:cancelCapture",
+  "minicode:appshots:get", "minicode:appshots:setHotkey", "minicode:appshots:acceptIntro",
+  "minicode:appshots:publishRoute", "minicode:appshots:frontmostWindow", "minicode:appshots:capture", "minicode:appshots:cancelCapture",
   "minicode:personalizations:listHosts", "minicode:personalizations:request",
   "minicode:dictation:get", "minicode:dictation:configure", "minicode:dictation:suspend", "minicode:dictation:insert", "minicode:dictation:complete",
   "minicode:dictation:getLocalRuntime", "minicode:dictation:openProviderSettings", "minicode:dictation:migratePreferences",

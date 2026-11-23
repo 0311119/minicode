@@ -1,4 +1,4 @@
-const { app, BrowserWindow, crashReporter, dialog, globalShortcut, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, protocol, safeStorage, session, shell, Tray, webContents } = require("electron");
+const { app, BrowserWindow, crashReporter, dialog, globalShortcut, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, protocol, safeStorage, screen, session, shell, Tray, webContents } = require("electron");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
@@ -33,6 +33,8 @@ const notificationSounds = require("./notification-sounds");
 const { createPetManager } = require("./pet-manager");
 const { createPetActionBridge } = require("./pet-action-bridge");
 const { createDictationHotkeys } = require("./dictation-hotkeys");
+const { createAppshots } = require("./appshots");
+const { createMiniQuickChat } = require("./mini-quick-chat");
 const { createPopoutWindow } = require("./popout-window");
 const { createTaskPresence } = require("./task-presence");
 const { createDockIcon } = require("./dock-icon");
@@ -52,9 +54,45 @@ const popoutWindow = createPopoutWindow({ globalShortcut, preferences: desktopPr
   getWindowRecord: windowManager.getWindowRecord, focusMainWindow: windowManager.focusMainWindow,
   onError: error => dialog.showErrorBox("Popout Window", error.message) });
 const dockIcon = createDockIcon({ app, nativeTheme, nativeImage, getPreferences: desktopPreferences.getPreferences });
+const miniQuickChat = createMiniQuickChat({ BrowserWindow, screen, windowManager,
+  // MiniCode has no Statsig/bootstrap producer for pu3n.Pe's 1532120159 gate.
+  readFeatureGate: () => false,
+  getRuntimeConfig: getBackendRuntimeConfig,
+  getAppshotState: () => appshots.get(),
+  frontmostWindow: () => appshots.frontmostWindow(),
+  onRouteReleased: senderId => appshots.releaseRoute(senderId),
+  onClosed: record => {
+    appshots.releaseWindow(record.webContents.id);
+    void releaseWindowResources(record);
+    if (appQuitRequested && !windowManager.getMainWindows().length && !windowManager.getAuxiliaryWindows().length) app.quit();
+  },
+  onError: error => appendDesktopLog(`[mini-quick-chat] ${error.message}`),
+});
+const appshots = createAppshots({ app, getMainWindows: windowManager.getMainWindows,
+  getFocusedMainWindow: windowManager.getFocusedMainWindow, focusMainWindow: windowManager.focusMainWindow,
+  getPreferences: desktopPreferences.getPreferences, logger: appendDesktopLog,
+  getQuickChatEnabled: miniQuickChat.isEnabled,
+  handleQuickChatAppshotShortcut: (...args) => miniQuickChat.handleQuickChatAppshotShortcut(...args),
+  onError: error => { appendDesktopLog(`[appshots] ${error.message}`); dialog.showErrorBox("Appshots", error.message); },
+  readRequirements: async (window, workspaceRoot, signal) => {
+    const runtime = getWindowRuntimeConfig(window);
+    const url = new URL("/api/settings/agent-config", runtime.apiBaseUrl);
+    url.searchParams.set("workspace_root", workspaceRoot);
+    const response = await fetch(url, { headers: { "X-MiniCode-Token": runtime.runtimeToken }, cache: "no-store", signal });
+    if (!response.ok) throw new Error((await response.json()).detail);
+    return (await response.json()).requirements;
+  },
+});
+appshots.onStateChanged(state => miniQuickChat.publishAppshotState(state));
 app.on("browser-window-focus", (_event, window) => {
   dictationHotkeys.noteFocusedWindow(window);
-  if (windowManager.getMainWindows().includes(window)) popoutWindow.noteFocusedWindow(window);
+  if (windowManager.getMainWindows().includes(window)) {
+    popoutWindow.noteFocusedWindow(window);
+    appshots.noteFocusedWindow(window);
+  }
+});
+app.on("browser-window-blur", (_event, window) => {
+  if (windowManager.getMainWindows().includes(window)) appshots.noteBlurredWindow(window);
 });
 
 // ---------------------------------------------------------------------------
@@ -493,7 +531,7 @@ function getBackendRuntimeConfig() {
 }
 
 function getWindowRuntimeConfig(window) {
-  const record = windowManager.getWindowRecord(window);
+  const record = windowManager.getWindowRecord(window) || windowManager.getAuxiliaryWindowRecord(window);
   return { ...(record.remoteHostId ? record.runtime : getBackendRuntimeConfig()), windowOwnerId: record.windowOwnerId, windowInstanceId: record.windowInstanceId, windowBindingToken: record.windowBindingToken };
 }
 
@@ -543,8 +581,9 @@ async function launchManagedBackend() {
 }
 
 function publishBackendRuntimeChange(previousRuntime, nextRuntime) {
-  for (const win of windowManager.getMainWindows()) {
-    const record = windowManager.getWindowRecord(win);
+  const windows = [...windowManager.getMainWindows(), ...windowManager.getAuxiliaryWindows()];
+  for (const win of windows) {
+    const record = windowManager.getWindowRecord(win) || windowManager.getAuxiliaryWindowRecord(win);
     if (!record.remoteHostId) record.runtime = { ...nextRuntime };
   }
   if (
@@ -553,8 +592,8 @@ function publishBackendRuntimeChange(previousRuntime, nextRuntime) {
   ) {
     return;
   }
-  for (const win of windowManager.getMainWindows()) {
-    if (windowManager.getWindowRecord(win).remoteHostId) continue;
+  for (const win of windows) {
+    if ((windowManager.getWindowRecord(win) || windowManager.getAuxiliaryWindowRecord(win)).remoteHostId) continue;
     win.webContents.send("minicode:runtime:changed", getWindowRuntimeConfig(win));
   }
 }
@@ -1251,6 +1290,7 @@ windowManager.init({
       taskPresence.releaseOwner(record.dictationSenderId);
       realtimeVoiceManager.releaseWindow(record.windowInstanceId);
       dictationHotkeys.releaseWindow(record.dictationSenderId);
+      appshots.releaseRoute(record.dictationSenderId);
       updater.invalidateActivity(record.windowInstanceId, "activity.renderer_navigation");
       petActionBridge.release(record.windowInstanceId);
     });
@@ -1258,6 +1298,7 @@ windowManager.init({
       taskPresence.releaseOwner(record.dictationSenderId);
       realtimeVoiceManager.releaseWindow(record.windowInstanceId);
       dictationHotkeys.releaseWindow(record.dictationSenderId);
+      appshots.releaseRoute(record.dictationSenderId);
       updater.invalidateActivity(record.windowInstanceId, "activity.renderer_gone");
       petActionBridge.release(record.windowInstanceId);
     });
@@ -1268,11 +1309,12 @@ windowManager.init({
     petManager?.releaseActivity(record.windowInstanceId);
     petActionBridge.release(record.windowInstanceId);
     dictationHotkeys.releaseWindow(record.dictationSenderId);
+    appshots.releaseWindow(record.dictationSenderId);
     void releaseWindowResources(record);
     if (pendingDeepLink?.windowInstanceId === record.windowInstanceId) pendingDeepLink.windowInstanceId = null;
-    if (appQuitRequested && windowManager.getMainWindows().length === 0) app.quit();
+    if (appQuitRequested && windowManager.getMainWindows().length === 0 && windowManager.getAuxiliaryWindows().length === 0) app.quit();
   },
-  onMainWindowCloseCancelled: () => { appQuitRequested = false; backendSidecar.resetStopRequested(); },
+  onMainWindowCloseCancelled: () => { appQuitRequested = false; miniQuickChat.cancelClose(); backendSidecar.resetStopRequested(); },
   onDiagnosticIncident: recordDiagnosticIncident,
 });
 
@@ -1294,12 +1336,17 @@ embeddedBrowserBridge.init({
   manager: embeddedBrowserManager,
   voiceManager: realtimeVoiceManager,
   getWindowRecordByInstanceId: windowManager.getWindowRecordByInstanceId,
+  getMiniQuickChatWindowRecordByInstanceId: id => windowManager.getAuxiliaryWindowRecordByInstanceId(id, "mini-quick-chat"),
   token: EMBEDDED_BROWSER_TOKEN,
   endpoint: MANAGE_BACKEND ? "" : process.env.MINICODE_EMBEDDED_BROWSER_ENDPOINT,
   appendDesktopLog,
 });
 
 ipcHandlers.init({
+  appshots,
+  miniQuickChat,
+  getAuxiliaryWindowForSender: windowManager.getAuxiliaryWindowForSender,
+  getPreferenceWindows: () => [...windowManager.getMainWindows(), ...windowManager.getAuxiliaryWindows()],
   realtimeVoiceManager,
   dictationHotkeys,
   getBackendRuntimeConfig,
@@ -1396,6 +1443,7 @@ async function attemptAppStartup(source = "startup") {
       await backendSidecar.waitForBackendReady(runtime.apiBaseUrl, BACKEND_STARTUP_TIMEOUT_MS);
       await verifyExternalBackendHostContract(runtime.apiBaseUrl, RUNTIME_TOKEN, externalContract);
     }
+    await appshots.initialize();
     if (!petManager) {
       petManager = createPetManager({
         configRoot: process.env.MINICODE_CONFIG_DIR || path.join(app.getPath("home"), ".minicode"),
@@ -1496,6 +1544,8 @@ async function drainDesktopResources() {
     popoutWindow.dispose();
     taskPresence.dispose();
     await dictationHotkeys.dispose();
+    await miniQuickChat.dispose();
+    await appshots.dispose();
     generalMaintenance?.dispose();
     generalMaintenance = null;
     windowManager.clearWindowStateSaveTimer();
@@ -1527,6 +1577,8 @@ async function prepareAutomaticRollback() {
   rollbackPreparationInProgress = true;
   backendSidecar.requestBackendStop();
   try {
+    miniQuickChat.prepareClose();
+    await closeWindowsAfterDraftCommit(windowManager.getAuxiliaryWindows());
     await closeWindowsAfterDraftCommit(windowManager.getMainWindows());
     await drainDesktopResources();
     const pythonCommand = app.isPackaged && process.platform === "win32"
@@ -1543,8 +1595,9 @@ app.on("before-quit", (event) => {
   if (rollbackPreparationInProgress) return;
   appQuitRequested = true;
   backendSidecar.requestBackendStop();
-  const windows = windowManager.getMainWindows();
+  const windows = [...windowManager.getMainWindows(), ...windowManager.getAuxiliaryWindows()];
   if (windows.length > 0) {
+    miniQuickChat.prepareClose();
     for (const window of windows) window.close();
     return;
   }

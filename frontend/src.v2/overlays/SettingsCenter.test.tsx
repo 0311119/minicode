@@ -13,12 +13,15 @@ import { installAppThemeTokens } from "../../test/app-theme-tokens";
 import { openSettings } from "../lib/settings-navigation";
 import type { ComputerUseSettingsSnapshot } from "../protocol/computer-use-settings";
 import { handleCommandCatalogEvent } from "../chat/commandCatalogEvents";
+import type { AppshotState, AppshotsComposerApi } from "../desktop/runtime";
+import { emptyComposerDraft } from "../stores/composer-drafts";
 
 let removeThemeTokens: () => void;
 beforeEach(() => { removeThemeTokens = installAppThemeTokens(); });
 afterEach(() => removeThemeTokens());
 const desktopPreferences = vi.hoisted(() => ({ value: null as Record<string, unknown> | null }));
 const pluginsFeature = vi.hoisted(() => ({ enabled: true as boolean | undefined }));
+const appshotsNative = vi.hoisted(() => ({ api: null as Pick<AppshotsComposerApi, "get" | "onStateChanged"> | null }));
 const memoryFixture = vi.hoisted(() => ({ value: { feature_enabled: true, memories: { generate_memories: true, use_memories: true, disable_on_external_context: false }, path: "/config/settings.json", feature_locked: false, locked_fields: [] as string[] }, calls: [] as Array<{ url: string; body: Record<string, boolean> }> }));
 const computerUseFixture = vi.hoisted(() => ({ sessionId: null as string | null, data: null as ComputerUseSettingsSnapshot | null }));
 const websocketSubscribers = vi.hoisted(() => new Set<(data: unknown) => void>());
@@ -82,7 +85,9 @@ vi.mock("../protocol/ws-outbox", () => ({
 
 vi.mock("../desktop/runtime", () => ({
   runtime: () => undefined,
-  desktop: () => desktopModeMock() ? { platformInfo: { platform: "linux" }, preferences: { getOpenSourceLicenses: licensesRequest } } : null,
+  desktop: () => appshotsNative.api
+    ? { platformInfo: { platform: "darwin" }, preferences: { getOpenSourceLicenses: licensesRequest }, appshots: appshotsNative.api }
+    : desktopModeMock() ? { platformInfo: { platform: "linux" }, preferences: { getOpenSourceLicenses: licensesRequest } } : null,
   embeddedBrowserGetSettings: vi.fn(async () => ({ browserEnabled: true, downloadPolicy: "block", origin: "", permissions: [], revision: 0 })),
   browserHistorySearch: vi.fn(async () => []),
   browserHistoryRemove: vi.fn(async () => true),
@@ -102,6 +107,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     computerUseFixture.data = null;
     desktopPreferences.value = null;
     pluginsFeature.enabled = true;
+    appshotsNative.api = null;
     // Hidden integration inventories also load while testing MCP tabs. Keep
     // those reads local so a prior case cannot leave a real network retry in
     // the shared inventory request cache used by a later marketplace case.
@@ -110,6 +116,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
       if (path === "/api/plugins") return new Response(JSON.stringify({ plugins: [] }), { status: 200 });
       if (path === "/api/plugins/marketplaces") return new Response(JSON.stringify({ marketplaces: [] }), { status: 200 });
       if (path === "/api/settings/computer-use") return new Response(JSON.stringify(computerUseFixture.data), { status: 200 });
+      if (path === "/api/settings/agent-config") return Response.json({ requirements: { allow_appshots: true } });
       if (path === "/api/settings/import/detect") return Response.json({ detection_id: "empty-general", items: [], issues: [] });
       if (path === "/api/settings/import") return Response.json({ providers: [], history: [], sync: { enabled: false, item_types: [] }, connected_provider_ids: [], item_types: [], running_import: null });
       throw new Error(`Unexpected settings fixture request: ${input}`);
@@ -262,6 +269,52 @@ describe("SettingsCenter reasoning effort visibility", () => {
     vi.clearAllMocks();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("projects the native Mini gate into settings search while retaining other destinations and unsent drafts", async () => {
+    const state: AppshotState = { supported: true, quickChatEnabled: false, configuredHotkey: "DoubleCommand",
+      isActive: true, hasAcceptedIntro: true, error: "" };
+    const listeners = new Set<(value: AppshotState) => void>();
+    const api = { get: vi.fn(async () => state),
+      onStateChanged: vi.fn((listener: (value: AppshotState) => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      }) };
+    appshotsNative.api = api;
+    desktopModeMock.mockReturnValue(true);
+    const attachment = { id: "retained-image", name: "Retained.png", type: "image/png", size: 17,
+      status: "ready" as const, artifactId: "retained-artifact" };
+    const hidden = { ...emptyComposerDraft(), draft: "Hidden workspace note" };
+    useAppStore.setState({ isConnected: true, conversationId: "existing-owner", workingDirectory: "/existing-project",
+      draft: "Keep the existing unsent draft", attachments: [attachment], workspaceComposerDrafts: { "hidden-before": hidden } });
+    const view = render(<SettingsCenter />);
+    await screen.findByRole("button", { name: "应用快照", exact: true });
+    const search = screen.getByRole("searchbox", { name: "搜索设置" });
+    const navigation = screen.getByRole("navigation", { name: "设置分类" });
+    fireEvent.change(search, { target: { value: "Mini" } });
+    const otherMiniResults = within(navigation).getAllByRole("button").map(button => button.getAttribute("aria-label"));
+    fireEvent.change(search, { target: { value: "可见时使用 Mini" } });
+    expect(within(navigation).queryByRole("button", { name: "可见时使用 Mini, 应用快照", exact: true })).toBeNull();
+    act(() => listeners.forEach(listener => listener({ ...state, quickChatEnabled: true })));
+    expect(within(navigation).getByRole("button", { name: "可见时使用 Mini, 应用快照", exact: true })).toBeTruthy();
+    act(() => listeners.forEach(listener => listener({ ...state, quickChatEnabled: false })));
+    expect(within(navigation).queryByRole("button", { name: "可见时使用 Mini, 应用快照", exact: true })).toBeNull();
+    expect(search).toHaveProperty("value", "可见时使用 Mini");
+
+    for (const title of ["快捷键", "应用快照目标位置", "播放音效"]) {
+      fireEvent.change(search, { target: { value: title } });
+      expect(within(navigation).getByRole("button", { name: title + ", 应用快照", exact: true })).toBeTruthy();
+    }
+    fireEvent.change(search, { target: { value: "Mini" } });
+    expect(within(navigation).getAllByRole("button").map(button => button.getAttribute("aria-label"))).toEqual(otherMiniResults);
+    expect(within(navigation).queryByRole("button", { name: /可见时使用 Mini/ })).toBeNull();
+    expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, settingsTab: "general", conversationId: "existing-owner",
+      workingDirectory: "/existing-project", draft: "Keep the existing unsent draft", attachments: [attachment] });
+    expect(useAppStore.getState().workspaceComposerDrafts).toEqual({ "hidden-before": hidden });
+    expect(api.get).toHaveBeenCalledOnce();
+    expect(api.onStateChanged).toHaveBeenCalledOnce();
+    view.unmount();
+    expect(listeners.size).toBe(0);
   });
 
   it("opens the actual provider-backed Computer use settings and search entry without changing the composer", async () => {

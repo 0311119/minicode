@@ -54,7 +54,7 @@ it("persists a failed rich input separately from the newer draft and retrieves i
   expect(new Uint8Array(await retained.draft.attachments[0].localFile!.arrayBuffer())).toEqual(new Uint8Array([0, 127, 255]));
   const send = vi.spyOn(outbox, "sendClientCommandAwaitResult");
   render(<UserMessageCell cell={{ id: input.message.id, kind: "user", content: input.message.content } as never} conversationId={owner} />);
-  fireEvent.click(screen.getByRole("button", { name: "撤回到输入框" }));
+  fireEvent.click(await screen.findByRole("button", { name: "撤回到输入框" }));
   expect(send).not.toHaveBeenCalled();
   expect(useAppStore.getState()).toMatchObject({ draft: input.draft.draft, richDraft: input.draft.richDraft,
     retainedInputEdit: { inputId: input.message.id, backup: { draft: "newer draft" } } });

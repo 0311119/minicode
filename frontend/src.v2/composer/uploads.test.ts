@@ -1,5 +1,6 @@
 /* @vitest-environment jsdom */
 
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { waitFor } from "@testing-library/react";
 import { File as NativeFile } from "node:buffer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -47,7 +48,7 @@ vi.mock("../stores/shared-helpers", async load => ({ ...await load<typeof import
 
 vi.mock("../desktop/runtime", async (importOriginal) => ({
   ...await importOriginal<typeof import("../desktop/runtime")>(),
-  desktop: () => ({ attachments: { importRemoteFile: mocks.importRemoteFile }, preferences: { get: async () => ({ defaultPermissionMode: "confirm", defaultTaskDirectory: "" }) } }),
+  desktop: () => ({ attachments: { importRemoteFile: mocks.importRemoteFile }, preferences: { ...sidebarWidthHost, get: async () => ({ defaultPermissionMode: "confirm", defaultTaskDirectory: "" }) } }),
 }));
 
 vi.mock("../overlays/ToastContainer", () => ({
@@ -70,9 +71,111 @@ const switchProjection = (command: { type: string; conversation_id: string; clie
 afterEach(() => { useAppStore.setState({ isConnected: false }); });
 afterEach(() => { delete window.__MINICODE_RUNTIME__; vi.unstubAllGlobals(); });
 import { buildPastedTextFile } from "./pastedText";
-import { addPickedComposerAttachments, cancelComposerUpload, retryComposerAttachment, uploadComposerFiles, uploadComposerRemoteFiles } from "./uploads";
+import { addPickedComposerAttachments, applyComposerAppshotEvent, cancelComposerUpload, captureComposerOwner, completeComposerAppshot,
+  failComposerAppshot, reserveComposerAppshot, retryComposerAttachment, uploadComposerFiles, uploadComposerRemoteFiles } from "./uploads";
+
+const appshot = { processId: 101, windowNumber: 22, appName: "Browser", bundleIdentifier: "fixture.browser", windowTitle: "Original window",
+  axTree: "Original accessible text", imageName: "original.png", imageDataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6wAAAABJRU5ErkJggg==" };
 
 describe("composer uploads", () => {
+  it("keeps capture events in a hidden draft after its conversation is created but before adoption", () => {
+    useAppStore.setState({ conversationId: null, activeConversationDraftId: "capturing-draft", workingDirectory: "/original",
+      composerDraftsReady: true, draft: "Original authored draft", attachments: [],
+      conversationDrafts: { "capturing-draft": { id: "capturing-draft", conversationId: "future-owner", workspaceRoot: "/original" } as never } });
+    const owner = captureComposerOwner();
+    expect(reserveComposerAppshot("hidden-capture", appshot, owner, vi.fn())).toBe(true);
+    expect(useAppStore.getState().attachments[0]).toMatchObject({ id: "hidden-capture", draftId: "capturing-draft", capturePhase: "capturing" });
+    useAppStore.getState().snapshotWorkbenchState();
+    useAppStore.setState({ conversationId: "later", activeConversationDraftId: null, workingDirectory: "/later", draft: "Later draft", attachments: [] });
+    applyComposerAppshotEvent({ id: "hidden-capture", phase: "permissionRequired", accessibility: false, screenCapture: false });
+    expect(useAppStore.getState().workspaceComposerDrafts["capturing-draft"].attachments[0].capturePhase).toBe("permissionRequired");
+    failComposerAppshot("hidden-capture", "Actual Accessibility read error");
+    expect(useAppStore.getState().workspaceComposerDrafts["capturing-draft"]).toMatchObject({ draft: "Original authored draft",
+      attachments: [{ id: "hidden-capture", status: "error", error: "Actual Accessibility read error" }] });
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "later", workingDirectory: "/later", draft: "Later draft", attachments: [] });
+    expect(mocks.uploadAttachment).not.toHaveBeenCalled();
+  });
+
+  it("does not revive a removed capture through late native events or its stale workbench copy", async () => {
+    useAppStore.setState({ conversationId: "removed-owner", activeConversationDraftId: null, workingDirectory: "/original", composerDraftsReady: true });
+    const owner = captureComposerOwner(), cancel = vi.fn();
+    expect(reserveComposerAppshot("removed-capture", appshot, owner, cancel)).toBe(true);
+    useAppStore.getState().snapshotWorkbenchState();
+    cancelComposerUpload("removed-capture"); useAppStore.getState().removeAttachment("removed-capture");
+    applyComposerAppshotEvent({ id: "removed-capture", phase: "screenshot", context: appshot });
+    expect(await completeComposerAppshot("removed-capture", appshot, owner)).toBe(false);
+    expect(cancel).toHaveBeenCalledOnce(); expect(mocks.uploadAttachment).not.toHaveBeenCalled();
+    expect(useAppStore.getState().attachments).toEqual([]);
+    expect(useAppStore.getState().conversationWorkbenchStates["removed-owner"].attachments).toEqual([]);
+    useAppStore.getState().snapshotWorkbenchState();
+    expect(useAppStore.getState().conversationWorkbenchStates["removed-owner"].attachments).toEqual([]);
+  });
+
+  it("uploads completed native bytes in the original conversation after switching chats and records the wire image name", async () => {
+    vi.stubGlobal("File", NativeFile);
+    useAppStore.setState({ conversationId: "capture-owner", activeConversationDraftId: null, workingDirectory: "/original",
+      composerDraftsReady: true, draft: "Original draft", conversations: [{ id: "capture-owner", title: "Owner", workspaceRoot: "/original" }] });
+    const owner = captureComposerOwner(); reserveComposerAppshot("complete-capture", appshot, owner, vi.fn());
+    let finish!: (value: unknown) => void;
+    mocks.uploadAttachment.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const result = completeComposerAppshot("complete-capture", appshot, owner);
+    await waitFor(() => expect(mocks.uploadAttachment).toHaveBeenCalledOnce());
+    useAppStore.getState().snapshotWorkbenchState();
+    useAppStore.setState({ conversationId: "later", workingDirectory: "/later", draft: "Later draft", attachments: [] });
+    finish({ conversation_id: "capture-owner", file_name: "prepared-image.jpg", artifact_id: "captured-image", doc_id: "captured-doc",
+      attachment: { artifact_id: "captured-image", kind: "image", file_name: "prepared-image.jpg", media_type: "image/jpeg", data: "wire image bytes" } });
+    expect(await result).toBe(true);
+    const [, actualOwner, file, options] = mocks.uploadAttachment.mock.calls[0];
+    expect([actualOwner, options.workspaceRoot, file.name]).toEqual(["capture-owner", "/original", "original.png"]);
+    expect(Buffer.from(await file.arrayBuffer()).toString("base64")).toBe(appshot.imageDataUrl.split(",")[1]);
+    expect(useAppStore.getState().conversationWorkbenchStates["capture-owner"].attachments[0]).toMatchObject({
+      status: "ready", artifactId: "captured-image", appshotContext: { axTree: appshot.axTree, imageName: "prepared-image.jpg" } });
+    expect(useAppStore.getState().conversationWorkbenchStates["capture-owner"].attachments[0].attachment).not.toHaveProperty("data");
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "later", draft: "Later draft", attachments: [] });
+  });
+
+  it("materializes the captured hidden draft on the existing upload chain without adopting a later chat", async () => {
+    vi.stubGlobal("File", NativeFile);
+    mocks.createdOwner = "new-capture-owner";
+    useAppStore.setState({ conversationId: null, activeConversationDraftId: null, workingDirectory: "/original", composerDraftsReady: true,
+      draft: "Original local draft", conversationDrafts: {}, homeConversationDraftIds: {} });
+    const owner = captureComposerOwner();
+    expect(reserveComposerAppshot("draft-capture", appshot, owner, vi.fn())).toBe(true);
+    useAppStore.getState().snapshotWorkbenchState();
+    useAppStore.setState({ conversationId: "later", activeConversationDraftId: null, workingDirectory: "/later", draft: "Later draft", attachments: [],
+      conversations: [{ id: "later", title: "Later", workspaceRoot: "/later" }] });
+    mocks.uploadAttachment.mockResolvedValue({ conversation_id: "new-capture-owner", file_name: "original.png", artifact_id: "draft-image", doc_id: "draft-doc",
+      attachment: { artifact_id: "draft-image", file_name: "original.png", kind: "image", media_type: "image/png" } });
+    expect(await completeComposerAppshot("draft-capture", appshot, owner)).toBe(true);
+    expect(mocks.uploadAttachment.mock.calls[0][1]).toBe("new-capture-owner");
+    expect(mocks.uploadAttachment.mock.calls[0][3].workspaceRoot).toBe("/original");
+    expect(useAppStore.getState().conversationWorkbenchStates["new-capture-owner"].attachments[0]).toMatchObject({ status: "ready", artifactId: "draft-image" });
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "later", workingDirectory: "/later", draft: "Later draft", attachments: [] });
+  });
+
+  it("retains native capture bytes after disconnect and retries the original hidden owner on the reconnected session", async () => {
+    vi.stubGlobal("File", NativeFile);
+    useAppStore.setState({ conversationId: "reconnect-capture-owner", activeConversationDraftId: null, workingDirectory: "/original",
+      composerDraftsReady: true, draft: "Original draft", conversations: [{ id: "reconnect-capture-owner", title: "Owner", workspaceRoot: "/original" }] });
+    const owner = captureComposerOwner(); reserveComposerAppshot("reconnect-capture", appshot, owner, vi.fn());
+    useAppStore.getState().snapshotWorkbenchState();
+    useAppStore.setState({ conversationId: "later", activeConversationDraftId: null, workingDirectory: "/later", draft: "Later draft", attachments: [] });
+    mocks.sessionId = null;
+    expect(await completeComposerAppshot("reconnect-capture", appshot, owner)).toBe(false);
+    expect(mocks.uploadAttachment).not.toHaveBeenCalled();
+    const retained = useAppStore.getState().conversationWorkbenchStates["reconnect-capture-owner"].attachments[0];
+    expect(retained).toMatchObject({ status: "error", appshotContext: { axTree: appshot.axTree } });
+    expect(Buffer.from(await retained.localFile!.arrayBuffer()).toString("base64")).toBe(appshot.imageDataUrl.split(",")[1]);
+    mocks.sessionId = "session-2";
+    mocks.uploadAttachment.mockResolvedValue({ conversation_id: "reconnect-capture-owner", file_name: "reconnected-image.png",
+      artifact_id: "reconnected-image", doc_id: "reconnected-doc", attachment: { artifact_id: "reconnected-image", kind: "image", file_name: "reconnected-image.png" } });
+    expect(retryComposerAttachment("reconnect-capture")).toBe(true);
+    await waitFor(() => expect(useAppStore.getState().conversationWorkbenchStates["reconnect-capture-owner"].attachments[0]).toMatchObject({
+      status: "ready", artifactId: "reconnected-image", appshotContext: { axTree: appshot.axTree, imageName: "reconnected-image.png" } }));
+    expect(mocks.uploadAttachment).toHaveBeenCalledWith("session-2", "reconnect-capture-owner", expect.any(File), expect.objectContaining({ workspaceRoot: "/original" }));
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "later", workingDirectory: "/later", draft: "Later draft", attachments: [] });
+  });
+
   it("uploads only selected file bytes while retaining a native folder as context outside rich text", async () => {
     vi.stubGlobal("File", NativeFile);
     const richDraft = { markdown: "**keep**", plainTextMode: false, document: { type: "doc", content: [] } };

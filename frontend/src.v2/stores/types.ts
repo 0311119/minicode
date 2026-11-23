@@ -443,6 +443,7 @@ export type SettingsTab =
   | "skills"
   | "connectors"
   | "computerUse"
+  | "appshots"
   | "connections"
   | "browser"
   | "scheduler"
@@ -1410,6 +1411,7 @@ export interface ChatMessage {
   turnDiff?: TurnDiffState;
   role: MessageRole;
   content: string;
+  localComposerFormat?: import("../chat/localUserMessageFormats").LocalUserMessageFormat;
   /** Exact assembled model input for a user message with separate display text. */
   backendContent?: string;
   codeReview?: import("../protocol/code-review-types").CodeReviewScope;
@@ -1575,6 +1577,7 @@ export interface ConversationHistoryPage {
 
 export interface ConversationDraftContext {
   id: string;
+  quickChatDestinationDraftId?: string;
   pendingUserMessage?: ChatMessage;
   workspaceRoot: string;
   bindWorkspace: boolean;
@@ -1827,6 +1830,14 @@ export interface ComposerAttachment {
   localFile?: File;
   remoteSourcePath?: string;
   contextRef?: FileContextRef & { kind: "folder" };
+  captureId?: string;
+  capturePhase?: "capturing" | "permissionRequired";
+  appshotContext?: import("../desktop/runtime").AppshotContext;
+  miniQuickChat?: {
+    requestThreadTarget: import("../desktop/runtime").AppshotThreadTarget | null;
+    threadTarget: import("../desktop/runtime").AppshotThreadTarget | null;
+    targetLatched: boolean;
+  };
 }
 
 export interface ComposerQuote {

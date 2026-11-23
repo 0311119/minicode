@@ -8,6 +8,7 @@ const { bridgeBindTarget } = require("./backend-host-contract");
 let manager = null;
 let voiceManager = null;
 let getWindowRecordByInstanceId = () => null;
+let getMiniQuickChatWindowRecordByInstanceId = () => null;
 let token = "";
 let appendDesktopLog = () => {};
 let server = null;
@@ -23,6 +24,7 @@ function init(deps = {}) {
   manager = deps.manager || null;
   voiceManager = deps.voiceManager || null;
   if (typeof deps.getWindowRecordByInstanceId === "function") getWindowRecordByInstanceId = deps.getWindowRecordByInstanceId;
+  if (typeof deps.getMiniQuickChatWindowRecordByInstanceId === "function") getMiniQuickChatWindowRecordByInstanceId = deps.getMiniQuickChatWindowRecordByInstanceId;
   token = typeof deps.token === "string" ? deps.token : "";
   configuredEndpoint = typeof deps.endpoint === "string" ? deps.endpoint.trim() : "";
   if (typeof deps.appendDesktopLog === "function") appendDesktopLog = deps.appendDesktopLog;
@@ -34,8 +36,9 @@ function tokenMatches(value, expectedToken = token) {
   return supplied.length === expected.length && expected.length > 0 && crypto.timingSafeEqual(supplied, expected);
 }
 
-function assertWindowBinding(payload) {
-  const record = getWindowRecordByInstanceId(payload.window_instance_id);
+function assertWindowBinding(payload, identityOnly = false) {
+  const record = getWindowRecordByInstanceId(payload.window_instance_id)
+    || (identityOnly ? getMiniQuickChatWindowRecordByInstanceId(payload.window_instance_id) : null);
   const supplied = Buffer.from(typeof payload.window_binding_token === "string" ? payload.window_binding_token : "");
   const expected = Buffer.from(record?.windowBindingToken || "");
   if (!record || record.window.isDestroyed() || !expected.length || supplied.length !== expected.length
@@ -228,7 +231,8 @@ async function handleRequest(request, response) {
   }
   try {
     let payload = await readJsonBody(request);
-    const binding = ["/v1/operation", "/v1/session-control"].includes(request.url) ? null : assertWindowBinding(payload);
+    const binding = ["/v1/operation", "/v1/session-control"].includes(request.url) ? null
+      : assertWindowBinding(payload, request.url === "/v1/window-binding");
     const owner = binding || ownedOperation(payload) || assertWindowBinding(payload);
     if ((owner.remoteHostId || null) !== remoteHostId) {
       const error = new Error("Desktop bridge token belongs to a different host");

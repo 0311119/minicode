@@ -5,6 +5,7 @@ import { decodeString } from "micromark-util-decode-string";
 import { formatHex } from "culori";
 import { StreamingMarkdownPartition, type MarkdownPart } from "./streamingMarkdown";
 import { codeBlockStyle } from "./code-block-presentation";
+import { promptFileReference } from "./prompt-file-reference";
 import { CodeBlockContent } from "./CodeBlockContent";
 import CodeThemeHighlighter from "./CodeThemeHighlighter";
 import { useMeasuredMarkdownBlock } from "./useMeasuredMarkdownBlock";
@@ -1057,7 +1058,7 @@ function knownFileTarget<T extends FileTarget>(target: T | null, scope: MessageR
   return matches.size === 1 ? { ...target, path: [...matches.values()][0] } : requireKnown ? null : target;
 }
 
-const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fileOwner, openFileLinksInSidePanel, presentation = "link" }: { target: EditorTarget; children: React.ReactNode; presentation?: "link" | "code" } & MessageResourceScope) => {
+const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fileOwner, openFileLinksInSidePanel, tooltipText, presentation = "link" }: { target: EditorTarget; children: React.ReactNode; tooltipText?: string; presentation?: "link" | "code" } & MessageResourceScope) => {
   const { t } = useI18n();
   const activeWorkspace = useAppStore((s) => s.workingDirectory);
   const workingDirectory = workspaceRoot ?? activeWorkspace;
@@ -1104,7 +1105,7 @@ const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fi
   return (
     <span className="md-file-reference-wrap relative inline" onContextMenu={onContextMenu}>
       {presentation === "link" ? <InlineFileReference filename={target.path} extension={extension} label={label}
-        title={titlePath} disabled={workspaceRoot === ""} onOpen={openFile}>
+        title={tooltipText ?? titlePath} disabled={workspaceRoot === ""} onOpen={openFile}>
         {directory ? <span className="md-file-chip-directory">{directory}</span> : null}
         <span className="md-file-chip-name">{fileName}</span>
         {meta ? <>{separator}<span className="md-file-chip-meta">{meta}</span></> : null}
@@ -1113,7 +1114,7 @@ const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fi
         onClick={openFile}
         onAuxClick={event => { if (event.button === 1) openFile(event); }}
         disabled={workspaceRoot === ""}
-        title={titlePath}
+        title={tooltipText ?? titlePath}
         aria-label={label}
         className={`${fileChipClassName} md-file-code-reference`}
         data-presentation="code"
@@ -1133,7 +1134,7 @@ const FileReferenceChip = ({ target, children, workspaceRoot, conversationId, fi
   );
 };
 
-const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversationId, fileOwner, openFileLinksInSidePanel, presentation = "link" }: { target: FileTarget; children: React.ReactNode; presentation?: "link" | "code" } & MessageResourceScope) => {
+const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversationId, fileOwner, openFileLinksInSidePanel, tooltipText, presentation = "link" }: { target: FileTarget; children: React.ReactNode; tooltipText?: string; presentation?: "link" | "code" } & MessageResourceScope) => {
   const { t } = useI18n();
   const workingDirectory = useAppStore((s) => workspaceRoot ?? s.workingDirectory);
   const label = textFromReactNode(children) || target.path;
@@ -1170,7 +1171,7 @@ const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversatio
   return (
     <span className="md-file-reference-wrap relative inline" onContextMenu={onContextMenu}>
       {presentation === "link" ? <InlineFileReference filename={target.path} extension={extension} label={label}
-        title={titlePath} disabled={workspaceRoot === ""} onOpen={openFile}>
+        title={tooltipText ?? titlePath} disabled={workspaceRoot === ""} onOpen={openFile}>
         {directory ? <span className="md-file-chip-directory">{directory}</span> : null}
         <span className="md-file-chip-name">{name}</span>
       </InlineFileReference> : <button
@@ -1178,7 +1179,7 @@ const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversatio
         disabled={workspaceRoot === ""}
         onClick={openFile}
         onAuxClick={event => { if (event.button === 1) openFile(event); }}
-        title={titlePath}
+        title={tooltipText ?? titlePath}
         aria-label={label}
         className={`${fileChipClassName} md-file-code-reference`}
         data-presentation="code"
@@ -1195,7 +1196,7 @@ const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversatio
   );
 };
 
-const FolderReferenceChip = ({ target, children, workspaceRoot }: { target: FolderTarget; children: React.ReactNode } & MessageResourceScope) => {
+const FolderReferenceChip = ({ target, children, workspaceRoot, tooltipText }: { target: FolderTarget; children: React.ReactNode; tooltipText?: string } & MessageResourceScope) => {
   const { t } = useI18n();
   const workingDirectory = useAppStore((s) => workspaceRoot ?? s.workingDirectory);
   const label = textFromReactNode(children) || target.path;
@@ -1204,12 +1205,25 @@ const FolderReferenceChip = ({ target, children, workspaceRoot }: { target: Fold
 
   return (
     <InlineFileReference filename={`${target.path}/`} extension="folder" label={label} folder disabled={workspaceRoot === ""}
-      title={t("在文件树中显示 {path}", { path: titlePath })}
+      title={tooltipText ?? t("在文件树中显示 {path}", { path: titlePath })}
       onOpen={() => useAppStore.getState().requestFileTreeReveal(workspaceRoot === undefined ? target.path : titlePath, "folder")}>
       <span className="md-file-chip-name">{name}</span>
     </InlineFileReference>
   );
 };
+
+export function renderPromptFileReference(link: { elementKey: string; href: string; label: string }, scope: MessageResourceScope) {
+  const target = promptFileReference(link.href, link.label);
+  if (target === null) return null;
+  const { reference, label, tooltipText } = target;
+  if (target.isDirectory) return <FolderReferenceChip key={link.elementKey} target={{ path: reference.path.replace(/[\\/]+$/, "") }}
+    tooltipText={tooltipText} {...scope}>{label}</FolderReferenceChip>;
+  if (isCodeFilePath(reference.path) || reference.line !== undefined || reference.column !== undefined
+    || reference.endLine !== undefined || reference.endColumn !== undefined) {
+    return <FileReferenceChip key={link.elementKey} target={reference} tooltipText={tooltipText} {...scope}>{label}</FileReferenceChip>;
+  }
+  return <GenericFileReferenceChip key={link.elementKey} target={reference} tooltipText={tooltipText} {...scope}>{label}</GenericFileReferenceChip>;
+}
 
 const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, fileOwner, knownFilePaths: _knownFilePaths, openFileLinksInSidePanel: _openFileLinksInSidePanel, ...props }: React.ImgHTMLAttributes<HTMLImageElement> & MessageResourceScope) => {
   const { t } = useI18n();

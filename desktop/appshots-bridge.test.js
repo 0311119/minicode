@@ -1,0 +1,58 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+test("Appshots IPC and preload keep the native owner, system cancellation, and real capture events", async () => {
+  const handlers = new Map(), subscriptions = new Map(), calls = [];
+  const contents = { id: 17, mainFrame: {} }, window = { webContents: contents, isDestroyed: () => false };
+  const event = { sender: contents, senderFrame: contents.mainFrame };
+  const state = { supported: true, quickChatEnabled: false, configuredHotkey: "DoubleCommand", isActive: true, hasAcceptedIntro: true, error: "" };
+  const context = { processId: 101, windowNumber: 22, appName: "Browser", bundleIdentifier: "fixture.browser", windowTitle: "Original",
+    axTree: "Real captured text", imageName: "capture.png", imageDataUrl: "data:image/png;base64,AA==" };
+  let failure = null;
+  const api = { get: () => state, setHotkey: hotkey => ({ success: true, state: { ...state, configuredHotkey: hotkey } }),
+    acceptIntro: () => state, frontmostWindow: () => context,
+    publishRoute: (owner, route) => calls.push(["route", owner, route]),
+    capture: async (owner, request) => { calls.push(["capture", owner, request]); if (failure) throw failure; return context; },
+    cancelCapture: (sender, id) => calls.push(["cancel", sender, id]) };
+  const moduleBox = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "ipc-handlers.js"), "utf8"), {
+    module: moduleBox, process, console,
+    require: name => name === "electron" ? { ipcMain: { on() {}, handle: (channel, handler) => handlers.set(channel, handler) } } : require(name),
+  });
+  moduleBox.exports.init({ appshots: api, getWindowForSender: sender => sender === contents ? window : null,
+    getWindowRecord: () => ({ windowInstanceId: "original-owner" }) });
+  moduleBox.exports.registerIpcHandlers();
+  let runtime;
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "preload.js"), "utf8"), {
+    require: () => ({ ipcRenderer: { sendSync: () => ({}), on: (channel, listener) => subscriptions.set(channel, listener),
+      removeListener: channel => subscriptions.delete(channel), invoke: async (channel, ...args) => handlers.get(channel)(event, ...args) },
+      contextBridge: { exposeInMainWorld: (_name, value) => { runtime = value; } } }),
+    process: { env: {}, argv: [], contextIsolated: true, platform: "darwin", arch: "arm64" }, window: {}, console,
+  });
+  const native = runtime.desktop.appshots;
+  assert.equal(await native.get(), state);
+  assert.equal((await native.setHotkey("DoubleOption")).state.configuredHotkey, "DoubleOption");
+  assert.equal(await native.acceptIntro(), state); assert.equal(await native.frontmostWindow(), context);
+  const route = { allowed: true, canAccept: true, isNewChatRoute: false, workspaceRoot: "/original" };
+  await native.publishRoute(route);
+  const request = { id: "capture-owner", target: context, workspaceRoot: "/original" };
+  assert.equal(await native.capture(request), context);
+  await native.cancelCapture(request.id);
+  assert.deepEqual(calls, [["route", window, route], ["capture", window, request], ["cancel", 17, "capture-owner"]]);
+  failure = Object.assign(new Error("Capture cancelled by its original owner"), { name: "AbortError" });
+  await assert.rejects(native.capture(request), { name: "AbortError", message: "Capture cancelled by its original owner" });
+  failure = new Error("Actual native screenshot error");
+  await assert.rejects(native.capture(request), /Actual native screenshot error/);
+  for (const suffix of ["get", "setHotkey", "acceptIntro", "publishRoute", "frontmostWindow", "capture", "cancelCapture"]) {
+    assert.throws(() => handlers.get(`minicode:appshots:${suffix}`)({ ...event, senderFrame: {} }), { code: "ERR_UNTRUSTED_IPC_SENDER" });
+  }
+  let delivered;
+  const stop = native.onCaptureEvent(value => { delivered = value; });
+  const payload = { id: "capture-owner", phase: "permissionRequired", accessibility: false, screenCapture: true };
+  subscriptions.get("minicode:appshots:captureEvent")({}, payload); assert.equal(delivered, payload);
+  stop(); assert.equal(subscriptions.has("minicode:appshots:captureEvent"), false);
+});

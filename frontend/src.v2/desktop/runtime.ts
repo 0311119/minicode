@@ -398,6 +398,9 @@ export interface DesktopPreferences extends DictationPreferences {
   localUrlOpenTarget: "in-app-browser" | "external-browser";
   showFullUrl: boolean;
   annotationScreenshotsMode: "always" | "necessary";
+  appshotDestination: "automatic" | "last-chat" | "new-chat";
+  appshotAlwaysSendToMini: boolean;
+  appshotSoundEnabled: boolean;
 }
 export type DesktopPreferencesPatch = Partial<Omit<DesktopPreferences,
   "fileOpenTargetPerPath" | "systemLocale" | "taskDirectoryOverride" | "defaultTaskDirectory">
@@ -455,6 +458,59 @@ export interface WindowAppearanceState {
 export interface DictationHotkeyState { available: boolean; holdHotkey: string; toggleHotkey: string; error: string }
 export interface NativeDictationEvent { action: "start" | "stop" | "cancel"; token: string; targetKind: "composer" | "external" }
 
+export type AppshotHotkey = "DoubleCommand" | "DoubleOption" | "DoubleShift";
+export interface AppshotTarget {
+  processId: number;
+  windowNumber: number;
+  appName: string;
+  bundleIdentifier: string;
+  windowTitle: string | null;
+}
+export interface AppshotContext extends AppshotTarget {
+  axTree: string;
+  imageName: string;
+  imageDataUrl: string;
+  appIconDataUrl?: string;
+}
+export interface AppshotState {
+  supported: boolean;
+  quickChatEnabled: boolean;
+  configuredHotkey: AppshotHotkey | null;
+  isActive: boolean;
+  hasAcceptedIntro: boolean;
+  error: string;
+}
+export interface AppshotThreadTarget { hostId: string; conversationId: string }
+export interface AppshotShortcut {
+  destination: "current" | "new";
+  target: AppshotTarget;
+  threadTarget: AppshotThreadTarget | null;
+}
+export interface AppshotsComposerApi {
+  get(): Promise<AppshotState>;
+  publishRoute(route: AppshotRoute): Promise<void>;
+  frontmostWindow(): Promise<AppshotTarget | null>;
+  capture(request: { id: string; target: AppshotTarget; workspaceRoot: string }): Promise<AppshotContext>;
+  cancelCapture(id: string): Promise<void>;
+  onStateChanged(callback: (state: AppshotState) => void): () => void;
+  onShortcut(callback: (request: AppshotShortcut) => void): () => void;
+  onCaptureEvent(callback: (event: AppshotCaptureEvent) => void): () => void;
+}
+export interface AppshotRoute {
+  allowed: boolean;
+  canAccept: boolean;
+  isNewChatRoute: boolean;
+  conversationId: string | null;
+  draftId: string | null;
+  workspaceRoot: string;
+  appMode: "chat" | "code" | "cowork";
+}
+export type AppshotCaptureEvent = { id: string } & (
+  { phase: "metadata" | "accessibility" | "screenshot"; context: Partial<AppshotContext> }
+  | { phase: "permissionRequired"; accessibility: boolean; screenCapture: boolean }
+  | { phase: "abandoned" }
+  | { phase: "failed"; error: string }
+);
 export type DesktopVoiceClaim = { claimId: string; hostId: string; captureScreenContext: boolean; transferVoiceCall: boolean };
 export interface PersonalizationHost { id: string; displayName: string; kind: "local" | "ssh" | "wsl" }
 export type PersonalizationAction = "read-memory" | "update-memory" | "read-instructions" | "update-instructions" | "reset-memory";
@@ -464,6 +520,11 @@ export type DesktopVoiceRequest = { type: "cancel"; requestId: string } | {
 };
 
 export interface MiniCodeDesktop {
+  quickChat?: { open(): Promise<boolean> };
+  appshots?: AppshotsComposerApi & {
+    setHotkey(hotkey: AppshotHotkey | null): Promise<{ success: true; state: AppshotState } | { success: false; error: string; state: AppshotState }>;
+    acceptIntro(): Promise<AppshotState>;
+  };
   taskPresence: {
     update(snapshot: DesktopTaskPresence): Promise<void>;
     clear(): Promise<void>;
@@ -699,9 +760,23 @@ export type DesktopWindowCloseSource = "button" | "keyboard";
 export type DesktopPickedAttachment = { kind: "folder"; name: string; path: string }
   | { kind: "file"; name: string; path: string; bytes: Uint8Array; lastModified: number };
 
+export interface MiniQuickChatDesktop {
+  platformInfo: MiniCodeDesktop["platformInfo"];
+  preferences: Pick<MiniCodeDesktop["preferences"], "get" | "onChanged">;
+  windowControls: Pick<MiniCodeDesktop["windowControls"], "captureUnloadIntent" | "resumeUnload">;
+  appshots: AppshotsComposerApi;
+  miniQuickChat: {
+    hide(): Promise<void>;
+    resize(bounds: { width: number; height: number }): Promise<void>;
+    onFocus(callback: () => void): () => void;
+    onVisibilityChanged(callback: (visible: boolean) => void): () => void;
+  };
+}
+
 declare global {
   interface Window {
     __MINICODE_RUNTIME__?: {
+      windowKind?: "mini-quick-chat";
       windowOwnerId?: string;
       windowInstanceId?: string;
       windowBindingToken?: string;
@@ -719,6 +794,8 @@ export const runtime = () =>
   typeof window !== "undefined" ? window.__MINICODE_RUNTIME__ : undefined;
 
 export const desktop = (): MiniCodeDesktop | undefined => runtime()?.desktop;
+export const miniQuickChatDesktop = (): MiniQuickChatDesktop | undefined =>
+  runtime()?.windowKind === "mini-quick-chat" ? runtime()!.desktop as unknown as MiniQuickChatDesktop : undefined;
 export const getDesktopPreferences = () => desktop()!.preferences.get();
 export const getDesktopPreferenceTargets = () => desktop()!.preferences.getTargets();
 export const setDesktopPreferences = (patch: DesktopPreferencesPatch) => desktop()!.preferences.set(patch);

@@ -91,7 +91,7 @@ test("preload saves before native Dock changes and broadcast, and rejects foreig
     require: name => name === "electron" ? { app: { getLocale: () => "zh-CN" },
       ipcMain: { on() {}, handle: (channel, handler) => handlers.set(channel, handler) } } : require(name),
   });
-  moduleBox.exports.init({ desktopPreferences: preferences, dockIcon, getMainWindows: () => [window],
+  moduleBox.exports.init({ desktopPreferences: preferences, dockIcon, getMainWindows: () => [window], getPreferenceWindows: () => [window],
     getWindowForSender: sender => sender === contents ? window : null,
     getWindowRecord: () => ({ windowInstanceId: "appearance-owner" }) });
   moduleBox.exports.registerIpcHandlers();

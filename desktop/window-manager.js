@@ -29,6 +29,7 @@ function windowButtonPosition(zoomFactor) {
 // ---------------------------------------------------------------------------
 
 const mainWindows = new Map();
+const auxiliaryWindows = new Map();
 const windowStateSaveTimers = new Map();
 
 // Dependencies injected via init()
@@ -457,6 +458,36 @@ function getWindowForSender(sender) {
   return mainWindows.get(sender)?.window || null;
 }
 
+function registerAuxiliaryWindow(window, { kind, windowOwnerId, runtime }) {
+  const record = { window, webContents: window.webContents, kind, windowOwnerId, runtime,
+    remoteHostId: runtime.remoteHost?.id ?? null, windowInstanceId: crypto.randomUUID(),
+    windowBindingToken: crypto.randomBytes(32).toString("hex"),
+    nativeCloseAttempt: false, requestedReload: null, unloadIntent: null };
+  auxiliaryWindows.set(record.webContents, record);
+  window.once("closed", () => auxiliaryWindows.delete(record.webContents));
+  attachRendererDiagnostics(window, `${kind}/${record.windowInstanceId}`);
+  return record;
+}
+
+function getAuxiliaryWindowRecord(window) {
+  return auxiliaryWindows.get(window.webContents) || null;
+}
+
+function getAuxiliaryWindowRecordByInstanceId(instanceId, kind) {
+  return Array.from(auxiliaryWindows.values()).find(record => record.windowInstanceId === instanceId && record.kind === kind) || null;
+}
+
+function getAuxiliaryWindowForSender(sender, kind) {
+  const record = auxiliaryWindows.get(sender);
+  return record?.kind === kind ? record.window : null;
+}
+
+function getAuxiliaryWindows() {
+  return Array.from(auxiliaryWindows.values(), record => record.window);
+}
+
+const getOwnedWindowRecord = window => getWindowRecord(window) || getAuxiliaryWindowRecord(window);
+
 function getWindowByInstanceId(instanceId) {
   return getWindowRecordByInstanceId(instanceId)?.window || null;
 }
@@ -471,7 +502,7 @@ function getFocusedMainWindow() {
 }
 
 function captureUnloadIntent(window) {
-  const record = getWindowRecord(window);
+  const record = getOwnedWindowRecord(window);
   const intent = { id: crypto.randomUUID(), action: record.nativeCloseAttempt ? "close" : "reload",
     ignoreCache: record.nativeCloseAttempt ? false : record.requestedReload === true };
   record.requestedReload = null;
@@ -480,7 +511,7 @@ function captureUnloadIntent(window) {
 }
 
 function reloadWindow(window, ignoreCache = false) {
-  const record = getWindowRecord(window);
+  const record = getOwnedWindowRecord(window);
   record.nativeCloseAttempt = false;
   record.requestedReload = ignoreCache;
   if (ignoreCache) window.webContents.reloadIgnoringCache();
@@ -488,7 +519,7 @@ function reloadWindow(window, ignoreCache = false) {
 }
 
 function resumeUnload(window, intentId) {
-  const record = getWindowRecord(window);
+  const record = getOwnedWindowRecord(window);
   const intent = record.unloadIntent;
   if (!intent || intent.id !== intentId) return false;
   record.unloadIntent = null;
@@ -525,6 +556,11 @@ module.exports = {
   getMainWindows,
   getWindowRecord,
   getWindowForSender,
+  registerAuxiliaryWindow,
+  getAuxiliaryWindowRecord,
+  getAuxiliaryWindowRecordByInstanceId,
+  getAuxiliaryWindowForSender,
+  getAuxiliaryWindows,
   getWindowByInstanceId,
   getWindowRecordByInstanceId,
   getFocusedMainWindow,

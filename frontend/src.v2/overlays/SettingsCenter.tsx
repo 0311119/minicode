@@ -36,11 +36,14 @@ import { usePluginsFeature } from "../hooks/usePluginsFeature";
 import { useComputerUseSettings } from "../hooks/useComputerUseSettings";
 import { ComputerUseSourceIcon } from "../lib/computer-use-icons";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
+import { AppshotsSourceIcon } from "../lib/appshot-source-icons";
+import { useAppshotsAvailability, useAppshotsState } from "../desktop/appshots";
 
 const OpenSourceLicenses = lazy(() => import("./OpenSourceLicenses").then(m => ({ default: m.OpenSourceLicenses })));
 const VoiceSettings = lazy(() => import("./VoiceSettings").then(m => ({ default: m.VoiceSettings })));
 const AppearanceTab = lazy(() => import("./AppearanceTab").then(m => ({ default: m.AppearanceTab })));
 const PersonalizationTab = lazy(() => import("./PersonalizationTab").then(m => ({ default: m.PersonalizationTab })));
+const AppshotsTab = lazy(() => import("./AppshotsTab").then(m => ({ default: m.AppshotsTab })));
 const BrowserIntegrationTab = lazy(() => import("./BrowserIntegrationTab").then(m => ({ default: m.BrowserIntegrationTab })));
 const ArchivedTab = lazy(() => import("./ArchivedTab").then(m => ({ default: m.ArchivedTab })));
 const WorkspaceGitTab = lazy(() => import("./WorkspaceGitTab").then(m => ({ default: m.WorkspaceGitTab })));
@@ -94,6 +97,9 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const appMode = useAppStore((s) => s.appMode);
   const { enabled: pluginsEnabled } = usePluginsFeature();
   const computerUse = useComputerUseSettings(settingsOpen);
+  const appshots = useAppshotsState();
+  const appshotsAvailability = useAppshotsAvailability(settingsOpen);
+  const appshotsVisible = appshots.state?.supported === true && appshotsAvailability.allowed === true;
   const mcpCount = useAppStore((s) => s.mcpServers.length);
   const [skillCount, setSkillCount] = useState<number>();
   useEffect(() => { setSkillCount(undefined); }, [workingDirectory]);
@@ -256,6 +262,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     { id: "skills" as const, group: tr("集成"), label: tr("技能"), description: tr("查看任务工作流，并选择用于下一条消息。"), keywords: tr("SKILL.md 工作流 市场 安装"), icon: <SettingsSourceIcon icon="skills" /> },
     { id: "connectors" as const, group: tr("集成"), label: "MCP", description: tr("安装和管理外部工具服务、连接与认证状态。"), keywords: tr("stdio HTTP 服务 工具 市场"), icon: <SettingsSourceIcon icon="mcp" /> },
     { id: "computerUse" as const, group: tr("集成"), label: tr("电脑操控"), description: tr("管理 MiniCode 如何使用电脑上的其他应用。"), keywords: "computer use apps approvals permissions 电脑 应用 授权", icon: <ComputerUseSourceIcon /> },
+    { id: "appshots" as const, group: tr("集成"), label: tr("应用快照"), description: tr("应用快照包含视觉和文本内容，包括滚动到屏幕外的文本。"), keywords: "appshot screenshot snapshot application 应用 截图 快照", icon: <AppshotsSourceIcon /> },
     { id: "browser" as const, group: tr("集成"), label: tr("浏览器"), description: tr("管理内置浏览器页面、下载与站点权限。"), keywords: tr("控制台 网络 下载 数据 网站"), icon: <SettingsSourceIcon icon="browser" /> },
     { id: "hooks" as const, group: tr("编码"), label: tr("钩子"), description: tr("管理来自配置和已启用插件的生命周期钩子。"), keywords: "hooks lifecycle command", icon: <SettingsSourceIcon icon="hooks" /> },
     { id: "connections" as const, group: tr("编码"), label: tr("连接"), description: tr("连接到远程设备。"), keywords: tr("SSH WSL 远程 设备"), icon: <SettingsSourceIcon icon="connections" /> },
@@ -276,14 +283,17 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const documentationHref = activeTab === "config" ? "https://developers.openai.com/codex/config-basic"
     : activeTab === "hooks" ? "https://developers.openai.com/codex/hooks" : null;
   const normalizedSettingsQuery = settingsQuery.trim().toLowerCase();
-  const navigationTabs = tabs.filter(tab => !["skills", "connectors", "marketplace", "provider", "features", "scheduler"].includes(tab.id)
-    && (tab.id !== "computerUse" || computerUse.data?.navigation_visible));
+  const availableTabs = tabs.filter(tab => (tab.id !== "computerUse" || computerUse.data?.navigation_visible)
+    && (tab.id !== "appshots" || appshotsVisible));
+  const navigationTabs = availableTabs.filter(tab => !["skills", "connectors", "marketplace", "provider", "features", "scheduler"].includes(tab.id));
   const visibleTabs = normalizedSettingsQuery ? [] : navigationTabs;
 
-  const searchableOptions = [...SETTINGS_OPTIONS.map((option) => ({ ...option, sourceTitle: option.title, title: tr(option.title), description: tr(option.description) })),
+  const searchableOptions = [...SETTINGS_OPTIONS
+    .filter(option => option.tab !== "appshots" || option.title !== "可见时使用 Mini" || appshots.state?.quickChatEnabled === true)
+    .map((option) => ({ ...option, sourceTitle: option.title, title: tr(option.title), description: tr(option.description) })),
     ...SHORTCUT_DEFINITIONS.filter(shortcut => appMode === "code" || !isCodeShortcut(shortcut.id)).map((shortcut) => ({ tab: "shortcuts" as const, sourceTitle: shortcut.label, title: tr(shortcut.label), description: tr("快捷键绑定：{binding}", { binding: formatShortcut(shortcutBindings[shortcut.id]) || tr("未绑定") }), keywords: `${shortcut.action} ${formatShortcut(shortcutBindings[shortcut.id])}` })),
   ];
-  const matchingOptions = rankSettingsSearchResults(tabs.filter(tab => tab.id !== "computerUse" || computerUse.data?.navigation_visible)
+  const matchingOptions = rankSettingsSearchResults(availableTabs
     .map(tab => ({ tab: tab.id, label: tab.label, terms: tab.keywords.split(/\s+/) })), searchableOptions, settingsQuery);
   const searchResultKeys = matchingOptions.map(option => JSON.stringify([option.tab, option.label, option.target?.sourceTitle])).join("\0");
   useEffect(() => { setHighlightedSearchIndex(-1); }, [settingsQuery, searchResultKeys]);
@@ -326,6 +336,10 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   useEffect(() => {
     if (settingsOpen && activeTab === "computerUse" && computerUse.data && !computerUse.data.navigation_visible) setActiveTab("general");
   }, [settingsOpen, activeTab, computerUse.data, setActiveTab]);
+
+  useEffect(() => {
+    if (settingsOpen && activeTab === "appshots" && (appshots.state?.supported === false || appshotsAvailability.allowed === false)) setActiveTab("general");
+  }, [settingsOpen, activeTab, appshots.state?.supported, appshotsAvailability.allowed, setActiveTab]);
 
   const handleProviderChange = (id: ProviderId) => {
     setProvider(id);
@@ -505,6 +519,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
               {tab === "skills" && <SkillsTab active={settingsOpen && integrationOpen} search={integrationSearch} onSkillsChange={setSkillCount} />}
               {tab === "voice" && <VoiceSettings active={settingsOpen && tab === activeTab} />}
               {tab === "computerUse" && <ComputerUseSettings model={computerUse} />}
+              {tab === "appshots" && <AppshotsTab active={settingsOpen && tab === activeTab} />}
               {tab === "connectors" && <ConnectorsTab search={integrationSearch} editorRequest={mcpEditorRequest}
                 onEditorChange={() => { if (contentRef.current && activeTab === "connectors") contentRef.current.scrollTop = 0; }} />}
               {tab === "connections" && <ConnectionsTab active={settingsOpen && tab === activeTab} />}

@@ -34,6 +34,8 @@ test("actual main drain retains a failed closed-window operation and retries it 
     remoteDesktop: null,
     dockIcon: { dispose() { events.push("dock-icon-stopped"); } },
     popoutWindow: { dispose() { events.push("popout-stopped"); } },
+    appshots: { async dispose() { events.push("appshots-disposed"); } },
+    miniQuickChat: { async dispose() { events.push("mini-disposed"); } },
     taskPresence: { dispose() { events.push("task-presence-stopped"); } },
     dictationHotkeys: { async dispose() { events.push("dictation-stopped"); } },
     generalMaintenance: null, petManager: null, petInitialization: null,
@@ -61,6 +63,7 @@ test("actual main drain retains a failed closed-window operation and retries it 
   assert.equal(lifecycle.windowCleanupTasks.size, 0);
   assert.ok(events.indexOf("window-pty-exited") < events.indexOf("backend-exited"));
   assert.ok(events.indexOf("dictation-stopped") < events.indexOf("backend-exited"));
+  assert.ok(events.indexOf("mini-disposed") < events.indexOf("appshots-disposed"));
   assert.ok(events.indexOf("task-presence-stopped") < events.indexOf("backend-exited"));
   assert.ok(events.includes("dock-icon-stopped"));
   assert.ok(events.indexOf("dock-icon-stopped") < events.indexOf("backend-exited"));
@@ -74,8 +77,9 @@ test("actual rollback preparation orders committed closes, backend exit and trus
     rollbackPreparationInProgress: false, PYTHON_COMMAND: "must-not-select-user-override",
     app: { isPackaged: true, getPath: () => "current-user-data" },
     backendSidecar: { requestBackendStop() { events.push("restarts-disabled"); } },
-    windowManager: { getMainWindows: () => ["owned-window"] },
-    async closeWindowsAfterDraftCommit() { events.push("drafts-committed-and-windows-closed"); },
+    miniQuickChat: { prepareClose() { events.push("mini-close-prepared"); } },
+    windowManager: { getMainWindows: () => ["owned-window"], getAuxiliaryWindows: () => ["mini-window"] },
+    async closeWindowsAfterDraftCommit(windows) { events.push(windows[0] === "mini-window" ? "mini-drafts-committed-and-window-closed" : "drafts-committed-and-windows-closed"); },
     async drainDesktopResources() { events.push("all-owned-resources-exited"); },
     getAppRoot: () => "current-resources",
     updater: { async prepareRollbackData(options) { events.push("cli"); assert.equal(options.pythonCommand, path.join("current-resources", "python-runtime", "python.exe"));
@@ -83,6 +87,6 @@ test("actual rollback preparation orders committed closes, backend exit and trus
   };
   vm.runInNewContext(`${prepare}\nmodule.exports=prepareAutomaticRollback;`, context);
   assert.equal((await context.module.exports()).ok, true);
-  assert.deepEqual(events, ["restarts-disabled", "drafts-committed-and-windows-closed", "all-owned-resources-exited", "cli"]);
+  assert.deepEqual(events, ["restarts-disabled", "mini-close-prepared", "mini-drafts-committed-and-window-closed", "drafts-committed-and-windows-closed", "all-owned-resources-exited", "cli"]);
   assert.equal(context.rollbackPreparationInProgress, true);
 });

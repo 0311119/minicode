@@ -1,5 +1,5 @@
 import type { LucideProps } from "lucide-react";
-import { Folder } from "../../lib/icons";
+import { Folder } from "../../lib/codex-source-icons";
 import { createSourceIconFactory } from "../../lib/source-icon";
 import artwork from "./user-attachment-artwork.json";
 import inferredMimeKinds from "./user-attachment-mime-extensions.json";

@@ -6,7 +6,7 @@ import { conversationWorkspacePath } from "../stores/shared-helpers";
 import type { ComposerAttachment, FileContextRef } from "../stores/types";
 import { getPastedTextMetadata, PASTED_TEXT_INPUT_SOURCE } from "./pastedText";
 import { prepareNativeImageFile } from "./imagePreparation";
-import { desktop, type DesktopPickedAttachment } from "../desktop/runtime";
+import { desktop, type AppshotCaptureEvent, type AppshotContext, type AppshotTarget, type DesktopPickedAttachment } from "../desktop/runtime";
 import { mediaTypeForPath } from "../lib/media-types";
 import { workspaceFilePathsEqual } from "../lib/workspace-path";
 import { inlineComposerReferences } from "./rich-composer-document";
@@ -14,6 +14,7 @@ import { composerDraftAttachments, composerDraftOf, updateComposerDraftAttachmen
 
 const activeUploads = new Map<string, AbortController>();
 const cancelledUploads = new Set<string>();
+const activeCaptures = new Map<string, () => void>();
 
 const attachmentId = (): string => {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -64,22 +65,20 @@ const patchAttachment = (
       || Boolean(seed?.draftId && state.activeConversationDraftId === seed.draftId);
     const live = liveBelongsToOwner ? updateComposerDraftAttachment(composerDraftOf(state), id, patch) : state;
     const livePatch = { attachments: live.attachments, queuedEdit: live.queuedEdit, retainedInputEdit: live.retainedInputEdit };
-
-    if (!ownerId) {
-      const key = seed!.draftId!;
-      const draft = state.workspaceComposerDrafts[key];
-      return { ...livePatch, ...(draft ? { workspaceComposerDrafts: { ...state.workspaceComposerDrafts,
-        [key]: updateComposerDraftAttachment(draft, id, patch),
-      } } : {}) };
-    }
+    const draftKey = seed?.draftId;
+    const draft = draftKey ? state.workspaceComposerDrafts[draftKey] : undefined;
+    const draftPatch = draft ? { workspaceComposerDrafts: { ...state.workspaceComposerDrafts,
+      [draftKey!]: updateComposerDraftAttachment(draft, id, patch) } } : {};
+    if (!ownerId) return { ...livePatch, ...draftPatch };
     const existingWorkbench = state.conversationWorkbenchStates[ownerId];
-    if (!existingWorkbench) return livePatch;
+    if (!existingWorkbench) return { ...livePatch, ...draftPatch };
     const ownerWorkbench = existingWorkbench;
     return {
       ...livePatch,
+      ...draftPatch,
       conversationWorkbenchStates: {
         ...state.conversationWorkbenchStates,
-        [ownerId]: updateComposerDraftAttachment(ownerWorkbench, id, patch, seed, true),
+        [ownerId]: updateComposerDraftAttachment(ownerWorkbench, id, patch, seed, !seed?.captureId),
       },
     };
   });
@@ -198,6 +197,7 @@ const completeUpload = (
     artifactId: result.artifact_id,
     docId: result.doc_id,
     attachment: normalizedTransportAttachment(attachment.localFile, result),
+    ...(attachment.appshotContext ? { appshotContext: { ...attachment.appshotContext, imageName: result.file_name } } : {}),
     ...(result.source ? { remoteSourcePath: result.source.path, name: result.source.name,
       type: result.source.mediaType, size: result.source.sizeBytes } : {}),
     error: uploadWarning(result),
@@ -206,7 +206,7 @@ const completeUpload = (
 
 type ComposerUploadInput = { file: File } | { remotePath: string; name: string } | { folder: FileContextRef & { kind: "folder" } };
 
-const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?: string) => {
+const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?: string, owner?: CapturedComposerOwner) => {
   const sessionId = getWebSocket()?.sessionId?.trim() || "";
   let initialState = useAppStore.getState();
   if (!initialState.composerDraftsReady) {
@@ -217,9 +217,9 @@ const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?
     initialState.startConversationDraft({ bindWorkspace: Boolean(initialState.workingDirectory), appMode: initialState.appMode });
     initialState = useAppStore.getState();
   }
-  const initialConversationId = sideConversationId ?? String(initialState.conversationId || "").trim();
-  const initialDraftId = sideConversationId ? null : initialState.activeConversationDraftId;
-  const initialWorkspaceRoot = sideConversationId ? initialState.sideChats[sideConversationId].workspaceRoot ?? "" : initialState.workingDirectory;
+  const initialConversationId = sideConversationId ?? owner?.conversationId ?? String(initialState.conversationId || "").trim();
+  const initialDraftId = sideConversationId ? null : owner?.draftId ?? initialState.activeConversationDraftId;
+  const initialWorkspaceRoot = sideConversationId ? initialState.sideChats[sideConversationId].workspaceRoot ?? "" : owner?.workspaceRoot ?? initialState.workingDirectory;
   const created: ComposerAttachment[] = inputs.map((input) => {
     const file = "file" in input ? input.file : undefined;
     const folder = "folder" in input ? input.folder : undefined;
@@ -265,7 +265,8 @@ const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?
   const uploads = created.filter(attachment => !attachment.contextRef);
   if (sessionId && uploads.length > 0) {
     void (async () => {
-      const ownerConversationId = initialConversationId || (initialDraftId
+      const ownerConversationId = initialConversationId || (owner?.resolveConversationId
+        ? await owner.resolveConversationId() : initialDraftId
         ? await useAppStore.getState().materializeConversationDraft(initialDraftId) : null);
       if (!ownerConversationId) {
         for (const attachment of uploads) patchAttachment(attachment.id, { status: "error", progress: undefined,
@@ -277,7 +278,10 @@ const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?
         const result = await performUpload(attachment, sessionId, ownerConversationId, workspace);
         if (result) completeUpload(attachment, result, ownerConversationId);
       }));
-    })().finally(() => {
+    })().catch(error => {
+      for (const attachment of uploads) patchAttachment(attachment.id, { status: "error", progress: undefined,
+        uploadPhase: undefined, error: error instanceof Error ? error.message : String(error) }, initialConversationId, attachment);
+    }).finally(() => {
       for (const attachment of created) cancelledUploads.delete(attachment.id);
     });
   }
@@ -287,8 +291,8 @@ const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?
   };
 };
 
-export const uploadComposerFiles = (files: File[], sideConversationId?: string) =>
-  uploadComposerInputs(files.map(file => ({ file })), sideConversationId);
+export const uploadComposerFiles = (files: File[], sideConversationId?: string, owner?: CapturedComposerOwner) =>
+  uploadComposerInputs(files.map(file => ({ file })), sideConversationId, owner);
 
 export const addPickedComposerAttachments = (picked: DesktopPickedAttachment[]) => {
   const state = useAppStore.getState();
@@ -317,14 +321,19 @@ export const uploadComposerRemoteFiles = (paths: string[]) => uploadComposerInpu
   remotePath, name: remotePath.split(/[\\/]/).at(-1)!,
 })));
 
-export const retryComposerAttachment = (id: string): boolean => {
+export const findComposerAttachment = (id: string): ComposerAttachment | undefined => {
   const state = useAppStore.getState();
-  const attachment = composerDraftAttachments(state).find((item) => item.id === id)
+  return composerDraftAttachments(state).find((item) => item.id === id)
     ?? Object.values(state.sideChats).flatMap((thread) => thread.attachments ?? []).find((item) => item.id === id)
     ?? Object.values(state.conversationWorkbenchStates)
       .flatMap(composerDraftAttachments)
       .find((item) => item.id === id)
     ?? Object.values(state.workspaceComposerDrafts).flatMap(composerDraftAttachments).find(item => item.id === id);
+};
+
+export const retryComposerAttachment = (id: string): boolean => {
+  const state = useAppStore.getState();
+  const attachment = findComposerAttachment(id);
   if (!attachment || (!attachment.localFile && !attachment.remoteSourcePath)) return false;
   const sessionId = getWebSocket()?.sessionId?.trim() || "";
   if (!sessionId) {
@@ -358,6 +367,7 @@ export const retryComposerAttachment = (id: string): boolean => {
 };
 
 export const cancelComposerUpload = (id: string): void => {
+  activeCaptures.get(id)?.(); activeCaptures.delete(id);
   const state = useAppStore.getState();
   const pending = composerDraftAttachments(state).some((attachment) => attachment.id === id && attachment.status === "uploading")
     || Object.values(state.sideChats).some((thread) => thread.attachments?.some((attachment) => attachment.id === id && attachment.status === "uploading"))
@@ -368,6 +378,99 @@ export const cancelComposerUpload = (id: string): void => {
   activeUploads.get(id)?.abort();
   activeUploads.delete(id);
 };
+
+export interface CapturedComposerOwner {
+  conversationId: string; draftId: string | null; workspaceRoot: string;
+  resolveConversationId?: () => Promise<string | null>;
+}
+
+export function captureComposerOwner(): CapturedComposerOwner {
+  let state = useAppStore.getState();
+  if (!state.conversationId && !state.activeConversationDraftId) {
+    state.startConversationDraft({ bindWorkspace: Boolean(state.workingDirectory), appMode: state.appMode });
+    state = useAppStore.getState();
+  }
+  return { conversationId: state.conversationId || "", draftId: state.activeConversationDraftId, workspaceRoot: state.workingDirectory };
+}
+
+export function reserveComposerAppshot(id: string, target: AppshotTarget, owner: CapturedComposerOwner, cancel: () => void): boolean {
+  const state = useAppStore.getState();
+  const context = owner.draftId ? state.conversationDrafts[owner.draftId] : undefined;
+  const conversationId = owner.conversationId || context?.conversationId || "";
+  const attachment: ComposerAttachment = { id, captureId: id, capturePhase: "capturing", name: target.appName,
+    type: "image/png", size: 0, status: "uploading", uploadPhase: "processing",
+    conversationId: conversationId || undefined, draftId: owner.draftId || undefined, workspaceRoot: owner.workspaceRoot };
+  const live = Boolean(conversationId && state.conversationId === conversationId)
+    || Boolean(owner.draftId && state.activeConversationDraftId === owner.draftId);
+  if (live) state.addAttachment(attachment);
+  else if (conversationId && state.conversationWorkbenchStates[conversationId]) {
+    useAppStore.setState(current => ({ conversationWorkbenchStates: { ...current.conversationWorkbenchStates,
+      [conversationId]: { ...current.conversationWorkbenchStates[conversationId],
+        attachments: [...current.conversationWorkbenchStates[conversationId].attachments, attachment] } } }));
+  } else if (owner.draftId && state.workspaceComposerDrafts[owner.draftId]) {
+    useAppStore.setState(current => ({ workspaceComposerDrafts: { ...current.workspaceComposerDrafts,
+      [owner.draftId!]: { ...current.workspaceComposerDrafts[owner.draftId!],
+        attachments: [...current.workspaceComposerDrafts[owner.draftId!].attachments, attachment] } } }));
+  } else return false;
+  activeCaptures.set(id, cancel);
+  return true;
+}
+
+export function applyComposerAppshotEvent(event: AppshotCaptureEvent) {
+  if (!activeCaptures.has(event.id)) return;
+  const attachment = findComposerAttachment(event.id);
+  if (!attachment) return;
+  const owner = attachment.conversationId || "";
+  if (event.phase === "permissionRequired") {
+    patchAttachment(event.id, { capturePhase: "permissionRequired" }, owner, attachment);
+  } else if (event.phase === "metadata" || event.phase === "accessibility") {
+    patchAttachment(event.id, { capturePhase: "capturing" }, owner, attachment);
+  } else if (event.phase === "screenshot") {
+    patchAttachment(event.id, { dataUrl: event.context.imageDataUrl, name: event.context.appName!, capturePhase: "capturing" }, owner, attachment);
+  } else if (event.phase === "failed") failComposerAppshot(event.id, event.error);
+  else if (event.phase === "abandoned") failComposerAppshot(event.id, "应用快照已取消。");
+}
+
+export function failComposerAppshot(id: string, reason: string) {
+  activeCaptures.delete(id);
+  if (cancelledUploads.delete(id)) return;
+  const attachment = findComposerAttachment(id);
+  if (!attachment) return;
+  patchAttachment(id, { status: "error", capturePhase: undefined, uploadPhase: undefined, error: reason }, attachment.conversationId, attachment);
+}
+
+export function attachComposerAppshotContext(id: string, context: AppshotContext): ComposerAttachment | null {
+  activeCaptures.delete(id);
+  if (cancelledUploads.delete(id)) return null;
+  const attachment = findComposerAttachment(id);
+  if (!attachment) return null;
+  const image = Uint8Array.from(atob(context.imageDataUrl.slice("data:image/png;base64,".length)), character => character.charCodeAt(0));
+  const localFile = new File([image], context.imageName, { type: "image/png" });
+  patchAttachment(id, { localFile, size: localFile.size, dataUrl: context.imageDataUrl, name: context.appName,
+    appshotContext: context, capturePhase: undefined, uploadPhase: "uploading", progress: 0 }, attachment.conversationId, attachment);
+  return findComposerAttachment(id) ?? null;
+}
+
+export async function uploadComposerAttachmentToOwner(id: string, owner: CapturedComposerOwner): Promise<boolean> {
+  let attachment = findComposerAttachment(id);
+  if (!attachment) return false;
+  const conversationId = owner.conversationId || (owner.draftId
+    ? await useAppStore.getState().materializeConversationDraft(owner.draftId) : null);
+  attachment = findComposerAttachment(id);
+  if (!attachment) return false;
+  if (!conversationId) { failComposerAppshot(id, "会话尚未创建，附件已保留，可重试。"); return false; }
+  const sessionId = getWebSocket()?.sessionId || "";
+  if (!sessionId) { failComposerAppshot(id, "连接已断开，附件已保留，可在重连后重试。"); return false; }
+  const workspaceRoot = conversationWorkspacePath(useAppStore.getState().conversations.find(item => item.id === conversationId)) || owner.workspaceRoot;
+  const result = await performUpload(attachment, sessionId, conversationId, workspaceRoot);
+  if (!result) return false;
+  completeUpload(attachment, result, conversationId);
+  return true;
+}
+
+export async function completeComposerAppshot(id: string, context: AppshotContext, owner: CapturedComposerOwner): Promise<boolean> {
+  return attachComposerAppshotContext(id, context) ? uploadComposerAttachmentToOwner(id, owner) : false;
+}
 
 export const cancelConversationComposerUploads = (conversationId: string): void => {
   const state = useAppStore.getState();

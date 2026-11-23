@@ -58,6 +58,39 @@ const runtimeConfig = {
   windowBindingToken: mainRuntimeConfig?.windowBindingToken || "",
   initialNavigation: mainRuntimeConfig?.initialNavigation,
   desktop: {
+    quickChat: { open: () => ipcRenderer.invoke("minicode:quickChat:open") },
+    appshots: {
+      get: () => ipcRenderer.invoke("minicode:appshots:get"),
+      setHotkey: hotkey => ipcRenderer.invoke("minicode:appshots:setHotkey", hotkey),
+      acceptIntro: () => ipcRenderer.invoke("minicode:appshots:acceptIntro"),
+      publishRoute: route => ipcRenderer.invoke("minicode:appshots:publishRoute", route),
+      frontmostWindow: () => ipcRenderer.invoke("minicode:appshots:frontmostWindow"),
+      capture: async request => {
+        const result = await ipcRenderer.invoke("minicode:appshots:capture", request);
+        if (result.error) {
+          const error = new Error(result.error);
+          if (result.abandoned) error.name = "AbortError";
+          throw error;
+        }
+        return result.context;
+      },
+      cancelCapture: id => ipcRenderer.invoke("minicode:appshots:cancelCapture", id),
+      onStateChanged: callback => {
+        const listener = (_event, value) => callback(value);
+        ipcRenderer.on("minicode:appshots:stateChanged", listener);
+        return () => ipcRenderer.removeListener("minicode:appshots:stateChanged", listener);
+      },
+      onShortcut: callback => {
+        const listener = (_event, value) => callback(value);
+        ipcRenderer.on("minicode:appshots:shortcut", listener);
+        return () => ipcRenderer.removeListener("minicode:appshots:shortcut", listener);
+      },
+      onCaptureEvent: callback => {
+        const listener = (_event, value) => callback(value);
+        ipcRenderer.on("minicode:appshots:captureEvent", listener);
+        return () => ipcRenderer.removeListener("minicode:appshots:captureEvent", listener);
+      },
+    },
     personalizations: {
       listHosts: () => ipcRenderer.invoke("minicode:personalizations:listHosts"),
       request: (hostId, action, payload) => ipcRenderer.invoke("minicode:personalizations:request", hostId, action, payload),

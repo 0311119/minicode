@@ -46,12 +46,14 @@ import alignmentEn from "./alignment.en.json";
 import alignmentZh from "./alignment.zh-CN.json";
 import personalizationEn from "./personalization.en.json";
 import personalizationZh from "./personalization.zh-CN.json";
+import appshotsEn from "./appshots.en.json";
+import appshotsZh from "./appshots.zh-CN.json";
 import shortcutsEn from "./shortcuts.en.json";
 import shortcutsZh from "./shortcuts.zh-CN.json";
 import { resolveLocale, type Locale } from "./locale";
 
-const en = { ...coreEn, ...desktopEn, ...processEn, ...rootEn, ...guardianEn, ...connectionsEn, ...appearanceEn, ...gitEn, ...navigationEn, ...projectsEn, ...goalsEn, ...localEnvironmentsEn, ...petsEn, ...pluginMarketplacesEn, ...generalExtraEn, ...appearanceSourceEn, ...voiceEn, ...computerUseEn, ...configurationEn, ...automationsEn, ...filesEn, ...alignmentEn, ...personalizationEn, ...shortcutsEn };
-const zh = { ...coreZh, ...desktopZh, ...processZh, ...rootZh, ...guardianZh, ...connectionsZh, ...appearanceZh, ...gitZh, ...navigationZh, ...projectsZh, ...goalsZh, ...localEnvironmentsZh, ...petsZh, ...pluginMarketplacesZh, ...generalExtraZh, ...appearanceSourceZh, ...voiceZh, ...computerUseZh, ...configurationZh, ...automationsZh, ...filesZh, ...alignmentZh, ...personalizationZh, ...shortcutsZh };
+const en = { ...coreEn, ...desktopEn, ...processEn, ...rootEn, ...guardianEn, ...connectionsEn, ...appearanceEn, ...gitEn, ...navigationEn, ...projectsEn, ...goalsEn, ...localEnvironmentsEn, ...petsEn, ...pluginMarketplacesEn, ...generalExtraEn, ...appearanceSourceEn, ...voiceEn, ...computerUseEn, ...configurationEn, ...automationsEn, ...filesEn, ...alignmentEn, ...personalizationEn, ...appshotsEn, ...shortcutsEn };
+const zh = { ...coreZh, ...desktopZh, ...processZh, ...rootZh, ...guardianZh, ...connectionsZh, ...appearanceZh, ...gitZh, ...navigationZh, ...projectsZh, ...goalsZh, ...localEnvironmentsZh, ...petsZh, ...pluginMarketplacesZh, ...generalExtraZh, ...appearanceSourceZh, ...voiceZh, ...computerUseZh, ...configurationZh, ...automationsZh, ...filesZh, ...alignmentZh, ...personalizationZh, ...appshotsZh, ...shortcutsZh };
 export type TranslationKey = keyof typeof en;
 export type TranslationValues = Record<string, string | number>;
 export type Translate = (key: TranslationKey, values?: TranslationValues) => string;

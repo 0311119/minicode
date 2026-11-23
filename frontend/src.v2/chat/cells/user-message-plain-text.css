@@ -1,0 +1,19 @@
+.user-cell-plain-code-block {
+  min-width: 0;
+  max-width: 100%;
+  margin-block: 8px;
+  padding: 8px;
+  overflow-x: auto;
+  border-radius: calc(.75rem * var(--corner-radius-scale));
+  background: color-mix(in oklab, var(--text-primary) 10%, transparent);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--code-font-size);
+  white-space: pre;
+}
+
+.user-cell-plain-inline-code,
+.user-cell-plain-code-block > code {
+  font-family: var(--font-mono);
+  font-size: 1em;
+}
