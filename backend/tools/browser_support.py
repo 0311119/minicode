@@ -208,7 +208,8 @@ async def _serve_workspace_file_for_navigation(
     resulting origin passes the navigation policy for exactly this conversation.
     """
 
-    from backend.preview.launcher import start_static_preview
+    from backend.preview.launcher import mark_preview_ready, start_static_preview
+    from backend.preview.verifier import wait_until_ready
 
     workspace_root = getattr(context, "workspace_root", None)
     try:
@@ -224,6 +225,16 @@ async def _serve_workspace_file_for_navigation(
     url = str(proc.effective_url or "").strip()
     if not url:
         return "", f"Preview server for {target.name} did not report a URL."
+    try:
+        verification = await wait_until_ready(
+            url, timeout=browser_remaining_seconds(), process=proc,
+        )
+        if not verification.ok:
+            return "", f"Preview server for {target.name} did not become ready: {verification.error or 'HTTP verification failed'}"
+        if not await mark_preview_ready(proc):
+            return "", f"Preview server for {target.name} stopped or restarted before navigation."
+    except Exception as exc:
+        return "", f"Preview server for {target.name} did not become ready: {exc}"
     return url, ""
 
 
