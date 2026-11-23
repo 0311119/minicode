@@ -15,7 +15,10 @@ import {
   ResourceCodeIcon, ResourceCopiedIcon, ResourceCopyIcon, ResourceRawOutputIcon, ResourceRawCloseIcon,
 } from "../../../lib/conversation-resource-icons";
 import type { ToolCallRecord } from "../../../lib/tool-call-reducer";
+import { isTerminalToolCallStatus } from "../../../lib/tool-call-reducer";
+import { mcpCallErrorEvidence, mcpTranscriptResultDisplay } from "../../../chat/cells/mcp-call-presentation";
 import { useAppStore } from "../../../stores";
+import "../SourcesTab.css";
 
 function SourceCode({ content, language }: { content: string; language: "json" | "plaintext" }) {
   const theme = useAppStore(state => state.resolvedTheme);
@@ -187,21 +190,30 @@ function RawOutputDialog({ record, triggerRef, onClose }: {
 }
 
 /** WGuh → BGqp renders ordinary MCP content, independent of flattened logs. */
-export function McpSourceCallDetails({ record, conversationId }: { record: ToolCallRecord; conversationId: string }) {
+export function McpSourceCallDetails({ record, conversationId, variant = "sources" }: {
+  record: ToolCallRecord; conversationId: string; variant?: "sources" | "transcript";
+}) {
   const { t } = useI18n();
   const [rawOpen, setRawOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const { blocks, structuredJson } = record.mcpResult ? mcpSourceResultDisplay(record.mcpResult) : { blocks: [], structuredJson: null };
+  const { blocks, structuredJson } = record.mcpResult
+    ? (variant === "transcript" ? mcpTranscriptResultDisplay : mcpSourceResultDisplay)(record.mcpResult)
+    : { blocks: [], structuredJson: null };
+  const errors = variant === "transcript" ? mcpCallErrorEvidence(record) : [];
+  const completed = isTerminalToolCallStatus(record.status);
+  const showRaw = variant === "sources" || completed || record.mcpResult !== undefined;
   const rawLabel = t("显示原始工具调用输出");
-  return <div className="mc-conversation-source-mcp" data-call-id={record.id}>
+  return <div className="mc-conversation-source-mcp" data-call-id={record.id} data-result-variant={variant}>
     {blocks.length > 0 && <div className="mc-conversation-source-blocks">{blocks.map((block, index) =>
       <SourceContentBlock key={index} block={block} recordId={record.id} index={index} conversationId={conversationId} />)}</div>}
-    {blocks.length === 0 && structuredJson === null && <p className="mc-conversation-source-empty">{t("工具未返回内容")}</p>}
+    {errors.map((error, index) => <SourceCodeSnippet key={index} content={error} language="plaintext" />)}
+    {blocks.length === 0 && structuredJson === null && errors.length === 0 && (variant === "sources" || completed)
+      && <p className="mc-conversation-source-empty">{t("工具未返回内容")}</p>}
     {structuredJson !== null && <SourceCodeSnippet content={structuredJson} language="json" />}
-    <button type="button" className="mc-conversation-source-raw-trigger" aria-label={rawLabel} title={rawLabel} ref={triggerRef}
+    {showRaw && <button type="button" className="mc-conversation-source-raw-trigger" aria-label={rawLabel} title={rawLabel} ref={triggerRef}
       aria-haspopup="dialog" onClick={event => { event.currentTarget.focus(); setRawOpen(true); }}>
       <ResourceRawOutputIcon size={12} aria-hidden="true" />
-    </button>
+    </button>}
     {rawOpen && <RawOutputDialog record={record} triggerRef={triggerRef} onClose={() => setRawOpen(false)} />}
   </div>;
 }

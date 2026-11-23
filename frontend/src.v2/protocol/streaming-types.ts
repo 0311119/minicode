@@ -263,6 +263,7 @@ export type CommandAction =
   | { type: "unknown"; command: string };
 
 export interface ToolCallEvent {
+  mcp_source?: import("./mcp-tool-source").McpToolSource;
   mcp_app_resource_uri?: string;
   mcp_app_ui?: { resourceUri: string; preferredModelDisplayMode: "inline" | "fullscreen" };
   type: "tool_call";

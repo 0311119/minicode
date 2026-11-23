@@ -4,6 +4,8 @@ import { readableToolLabel } from "../toolDisplayName";
 import { safeJsonParse } from "../../lib/safe-parse";
 import { isCommandToolRecord, isImageViewToolRecord, isToolCallExecuting } from "../../lib/tool-call-reducer";
 import type { Locale, Translate } from "../../i18n";
+import { mcpToolSurface } from "../../protocol/mcp-tool-source";
+import { mcpCallLabel } from "./mcp-call-presentation";
 
 export interface ActivityDetail {
   label: string;
@@ -63,6 +65,7 @@ export function commandActionTarget(actions: NonNullable<ActivityToolRecord["com
 }
 
 export function isBrowserRecord(record: ActivityToolRecord): boolean {
+  if (record.mcpSource) return mcpToolSurface(record.mcpSource)?.kind === "browserUse";
   return ["browser_control", "browser", "computer"].includes(record.name)
     || record.resultKind === "browser"
     || (record.activityKind === "browser" && record.name !== "preview_server");
@@ -195,6 +198,9 @@ export function imageViewTargets(record: ActivityToolRecord): string[] {
 
 export function readableTimelineTitle(cell: ActivityCellState, t: Translate = key => key, locale: Locale = "zh-CN"): string {
   const records = cell.toolCallRecords ?? [];
+  if (records.length > 0 && records.every(record => record.mcpSource && !record.streamingAnnouncement)) {
+    return records.map(mcpCallLabel).join(" · ");
+  }
   if (records.length > 0 && records.every(isBrowserRecord)) {
     return [...new Set(records.map(record => readableRecordLabel(record, t)))].join(" · ");
   }
@@ -230,6 +236,7 @@ export function readableTimelineTitle(cell: ActivityCellState, t: Translate = ke
 }
 
 export function readableRecordLabel(record: ActivityToolRecord, t: Translate = key => key): string {
+  if (record.mcpSource && !record.streamingAnnouncement) return mcpCallLabel(record);
   if (record.name === "task" || record.name === "spawn_agent") return t("启动子智能体");
   if (record.name === "send_message") return t("发送消息");
   if (record.name === "followup_task") return t("发送后续任务");
@@ -271,6 +278,7 @@ export function readableRecordLabel(record: ActivityToolRecord, t: Translate = k
  * use the typed args as the fallback when a provider did not populate
  * inputSummary. */
 export function recordInputTarget(record: ActivityToolRecord): string {
+  if (record.mcpSource) return "";
   // An agent wait has no receiver/target label; its receipt stays in raw history.
   if (isAgentWaitRecord(record)) return "";
   const args = record.args && typeof record.args === "object"
@@ -447,7 +455,7 @@ export function describeRecordDetails(
 }
 
 export const isCodeModeRecord = (record: ActivityToolRecord): boolean =>
-  record.name === "tool_exec" || record.name === "tool_wait";
+  !record.mcpSource && (record.name === "tool_exec" || record.name === "tool_wait");
 
 export const taskResultAgentIds = (record: ActivityToolRecord): string[] => {
   const value = `${record.outputPreview || ""}\n${record.summary || ""}`;

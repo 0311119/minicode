@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 /** Invocation identity and source metadata captured from the actual MCP result. */
 export interface McpToolSource {
   server: string;
@@ -14,6 +16,54 @@ export const isMcpToolSource = (value: unknown): value is McpToolSource => {
     && (source.plugin_id === undefined || typeof source.plugin_id === "string")
     && source.result_meta !== null && typeof source.result_meta === "object" && !Array.isArray(source.result_meta);
 };
+
+const mcpToolSurfaceSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("browserUse"),
+    backend: z.enum(["chrome", "iab", "dot", "cdp", "mcpapps"]),
+    browserFamily: z.enum(["chrome", "edge", "brave", "opera", "vivaldi"]).optional(),
+  }),
+  z.object({
+    kind: z.literal("computerUse"),
+    app: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("appId"), appId: z.string().min(1) }),
+      z.object({ kind: z.literal("displayName"), displayName: z.string().min(1) }),
+    ]).nullable(),
+  }),
+]);
+
+export type McpToolSurface = z.infer<typeof mcpToolSurfaceSchema>;
+
+/** DBCl.qOc → bwpB.MO accepts surface metadata only from these real servers. */
+export function mcpToolSurface(source: McpToolSource): McpToolSurface | null {
+  if (source.server !== "node_repl" && source.server !== "cua_repl") return null;
+  const parsed = mcpToolSurfaceSchema.safeParse(source.result_meta["codex/toolSurface"]);
+  return parsed.success ? parsed.data : null;
+}
+
+const browserPageMetadataSchema = z.object({
+  "codex/toolSurface": z.object({
+    kind: z.literal("browserUse"),
+    screenshot: z.object({ pageUrl: z.url({ protocol: /^https?$/ }).optional() }).optional(),
+  }),
+  browser_use: z.object({ url: z.url({ protocol: /^https?$/ }).optional() }).optional(),
+});
+
+/** USdi._ reads the captured browser metadata; invocation arguments are not URLs. */
+export function mcpBrowserPageUrl(source: McpToolSource): string | null {
+  if (mcpToolSurface(source)?.kind !== "browserUse") return null;
+  const parsed = browserPageMetadataSchema.safeParse(source.result_meta);
+  return parsed.success
+    ? parsed.data.browser_use?.url ?? parsed.data["codex/toolSurface"].screenshot?.pageUrl ?? null
+    : null;
+}
+
+/** te2R.o_ normalizes an actual JavaScript invocation's supplied activity title. */
+export function mcpInvocationTitle(source: McpToolSource, args: Record<string, unknown>): string | undefined {
+  if (!/^[^a-z0-9]*js[^a-z0-9]*$/i.test(source.tool) || typeof args.title !== "string") return undefined;
+  const title = args.title.trim().replace(/\s+/g, " ");
+  return title.length === 0 ? undefined : title.length <= 80 ? title : `${title.slice(0, 79).trimEnd()}…`;
+}
 
 export type McpResourceActivity = "read" | "created" | "updated";
 export interface McpResourceActivityItem {

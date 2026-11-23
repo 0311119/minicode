@@ -1,0 +1,12 @@
+/* Current Codex EtR0 sprite geometry and authored keyframes. */
+.icon-LnM9nj{vertical-align:middle;flex:none;width:16px;height:16px;display:inline-flex;position:relative}
+.viewport-Cr_m53{width:100%;height:100%;display:block;overflow:hidden}
+.rows-zGFWQj{width:100%;height:calc(100% * var(--rows));display:block}
+.frames-EwrXvD{width:calc(100% * var(--columns));height:100%;animation:across-cvFKib var(--row-duration) steps(var(--columns), end) infinite;animation-play-state:var(--decorative-animation-play-state,running);background-color:currentColor;display:block;mask-size:100% 100%;mask-repeat:no-repeat}
+@keyframes across-cvFKib{to{transform:translate(-100%)}}
+.computer-ughQ3P{--columns:90;--rows:2;--row-duration:1.5s;--loop-duration:3s}
+.computer-ughQ3P .strip-TPL9eN{animation-name:hold-computer-qDW1RO;animation-duration:var(--loop-duration);animation-timing-function:step-end}
+@keyframes hold-computer-qDW1RO{0%{animation-timing-function:steps(43,end);transform:translate(0%)}23.8889%{transform:translate(-47.7778%)}26.6667%{animation-timing-function:steps(40,end);transform:translate(-53.3333%)}48.8889%{transform:translate(-97.7778%)}50%{transform:translateY(-50%)}52.7778%{animation-timing-function:steps(77,end);transform:translate(-5.55556%,-50%)}95.5556%{transform:translate(-91.1111%,-50%)}to{transform:translate(0%)}}
+.code-thinking-DPykG8{--columns:100;--rows:1;--row-duration:1.66667s;--loop-duration:1.66667s}
+.code-thinking-DPykG8 .strip-TPL9eN{animation-name:hold-code-thinking-K0I8qu;animation-duration:var(--loop-duration);animation-timing-function:step-end}
+@keyframes hold-code-thinking-K0I8qu{0%{animation-timing-function:steps(2,end);transform:translate(0%)}2%{transform:translate(-2%)}4%{transform:translate(-4%)}8%{transform:translate(-8%)}12%{transform:translate(-12%)}16%{transform:translate(-16%)}28%{animation-timing-function:steps(11,end);transform:translate(-28%)}39%{transform:translate(-39%)}43%{animation-timing-function:steps(10,end);transform:translate(-43%)}53%{transform:translate(-53%)}58%{animation-timing-function:steps(10,end);transform:translate(-58%)}68%{transform:translate(-68%)}to{transform:translate(0%)}}

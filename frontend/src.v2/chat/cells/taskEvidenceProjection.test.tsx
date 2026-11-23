@@ -1,15 +1,19 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { ActivityCell } from "./ActivityCell";
 import { ExecCell } from "./ExecCell";
 import { ToolCallCard } from "../tool-calls/ToolCallCard";
 import { InspectorTab } from "../../shell/tabs/InspectorTab";
+import { HistoryCellRenderer } from "../components/ChatTurn";
+import { projectMessagesToTurns } from "../chatSurfaceState";
+import { hydrateMessages } from "../transcriptHydration";
+import { getToolCallsFromMessage } from "../../lib/content-blocks";
 import { getRecordOutputText, getRecordOutputPreview, readableRecordLabel, readableTimelineTitle, recordInputTarget } from "./activityCellHelpers";
 import { useAppStore } from "../../stores";
 import type { ActivityCellState } from "./cellTypes";
 import type { ToolCallRecord } from "../../lib/tool-call-reducer";
-import type { ChatMessage, ViewMode } from "../../stores/types";
+import type { ViewMode } from "../../stores/types";
 import { activityKindFromToolRecord } from "../../lib/turn-projection";
 
 const source = { kind: "code_mode" as const, cell_id: "cell_private_runtime", parent_call_id: "call_private_parent", runtime_call_id: "runtime_private_call" };
@@ -32,12 +36,40 @@ const expectTaskEvidenceOnly = (element: HTMLElement) => {
     expect(text).not.toContain(diagnostic);
 };
 
-beforeEach(() => useAppStore.setState({ viewMode: "normal", conversationId: "conv_owner", workingDirectory: "C:/workspace", isConnected: false, inspectorEntries: [], inspectorFocus: null, messages: [] }));
+const hydrateHistory = (tools: ToolCallRecord[]) => {
+  const transcript = [{ id: "message_history", role: "assistant", content: "", timestamp: 1000,
+    blocks: tools.map((tool) => ({ type: "tool_call", record: tool })) }];
+  const original = JSON.stringify(transcript);
+  const messages = hydrateMessages(transcript);
+  useAppStore.getState().hydrateConversationMessages("conv_owner", messages, { activate: true, isStreaming: false });
+  expect(JSON.stringify(transcript)).toBe(original);
+  const restored = getToolCallsFromMessage(useAppStore.getState().messages[0]);
+  expect(restored).toHaveLength(tools.length);
+  restored.forEach((tool, index) => expect(tool).toMatchObject(tools[index]));
+  return restored;
+};
+
+const expectInspectorRecord = (ui: ReturnType<typeof render>, tool: ToolCallRecord) => {
+  fireEvent.click(within(ui.container).getByRole("button", {
+    name: (name) => name.includes("tool_call") && name.includes(tool.id.slice(0, 12)),
+  }));
+  expect(useAppStore.getState().inspectorFocus).toEqual({ kind: "tool_call", id: tool.id, conversationId: "conv_owner" });
+  const raw = [...ui.container.querySelectorAll("pre")].find((element) => element.textContent?.includes('"transcript.tool"'));
+  expect(raw).toBeTruthy();
+  const payload = JSON.parse(raw!.textContent || "{}");
+  expect(payload).toMatchObject({ event: "transcript.tool", conversation_id: "conv_owner", message_id: "message_history" });
+  expect(payload.record).toEqual(JSON.parse(JSON.stringify(tool)));
+  return payload.record as ToolCallRecord;
+};
+
+beforeEach(() => useAppStore.setState({ viewMode: "normal", reducedMotion: true, conversationId: "conv_owner", workingDirectory: "C:/workspace", isConnected: false,
+  inspectorEntries: [], inspectorFocus: null, messages: [], conversationMessages: {}, conversationStreaming: {}, isStreaming: false }));
 afterEach(cleanup);
 
 describe("activity disclosure content", () => {
   it.each(["tool_exec", "tool_wait"])("does not render an empty disclosure for %s", (name) => {
     const emptyReports: Partial<ToolCallRecord>[] = [
+      { status: "pending", outputPreview: undefined },
       { status: "running", outputPreview: undefined },
       { status: "running", outputPreview: JSON.stringify({ cell_id: source.cell_id, status: "running", output: [], pending_tools: [] }) },
       { status: "success", displaySummary: "Script yielded", outputPreview: JSON.stringify({ cell_id: source.cell_id, status: "running", output: [] }) },
@@ -60,32 +92,47 @@ describe("activity disclosure content", () => {
     }
   });
 
-  it("updates disclosure availability when code finishes with real output", () => {
-    const running = record({ name: "tool_exec", status: "running", activityKind: "genericTool", resultKind: "generic", durationMs: undefined,
-      args: { code: "text('result oracle');" }, outputPreview: undefined });
+  it.each(["tool_exec", "tool_wait"])("keeps %s output in raw history through completion without creating an activity owner", (name) => {
+    const emitted = 'result oracle\nconst literal = "cell_private_runtime";';
+    const running = record({ name, status: "running", activityKind: "genericTool", resultKind: "generic", durationMs: undefined,
+      args: name === "tool_exec" ? { code: "text('result oracle');" } : { cell_id: source.cell_id }, outputPreview: undefined });
     const completed = { ...running, status: "success" as const,
-      outputPreview: JSON.stringify({ cell_id: source.cell_id, status: "completed", output: ["result oracle"] }) };
+      outputPreview: JSON.stringify({ cell_id: source.cell_id, status: "completed", output: [emitted] }) };
     const ui = render(<ActivityCell cell={{ ...cell(running), collapsed: false }} />);
-    expect(ui.container.querySelector(".activity-cell-expanded")).toBeNull();
-    ui.rerender(<ActivityCell cell={{ ...cell(completed), collapsed: false }} />);
-    expect(ui.container.querySelector(".activity-cell-expanded")?.textContent).toBe("result oracle");
-    fireEvent.click(ui.getByRole("button", { name: "收起活动详情" }));
-    ui.rerender(<ActivityCell cell={{ ...cell(running), collapsed: false }} />);
-    expect(ui.container.querySelector(".activity-cell-toggle")).toBeNull();
-    ui.rerender(<ActivityCell cell={{ ...cell(completed), collapsed: false }} />);
-    expect(ui.getByRole("button", { name: "展开活动详情" }).getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(ui.getByRole("button", { name: "展开活动详情" }));
-    expect(ui.container.querySelector(".activity-cell-expanded")?.textContent).toBe("result oracle");
-    expectTaskEvidenceOnly(ui.container);
+    for (const tool of [running, completed, running, completed]) {
+      const original = JSON.stringify(tool);
+      ui.rerender(<ActivityCell cell={{ ...cell(tool), collapsed: false }} />);
+      expect(ui.container.innerHTML).toBe("");
+      expect(JSON.stringify(tool)).toBe(original);
+    }
+    expect(getRecordOutputText(completed)).toBe(emitted);
+    ui.unmount();
+    const [restored] = hydrateHistory([completed]);
+    expect(projectMessagesToTurns(useAppStore.getState().messages, false)[0].committedCells).toEqual([]);
+    const inspector = render(<InspectorTab />);
+    fireEvent.click(inspector.getByRole("button", { name: /高级诊断/ }));
+    const raw = expectInspectorRecord(inspector, restored);
+    expect(JSON.parse(raw.outputPreview!).output).toEqual([emitted]);
   });
 
-  it("retains code errors as expandable evidence", () => {
-    const tool = record({ name: "tool_wait", status: "failed", activityKind: "genericTool", resultKind: "generic", durationMs: undefined,
+  it.each(["tool_exec", "tool_wait"])("retains %s SyntaxError and its stack in Inspector without projecting a failure row", (name) => {
+    const error = "SyntaxError: Unexpected token ')'\n    at <anonymous>:1:42\n    at runCell (runtime_private_call.js:120:9)";
+    const tool = record({ name, status: "failed", activityKind: "genericTool", resultKind: "generic", durationMs: undefined,
       userSummary: "工具执行失败。",
-      args: { cell_id: source.cell_id }, outputPreview: JSON.stringify({ cell_id: source.cell_id, status: "failed", error: "operation could not complete" }) });
+      args: name === "tool_exec" ? { code: "text('unfinished'" } : { cell_id: source.cell_id },
+      outputPreview: JSON.stringify({ cell_id: source.cell_id, status: "failed", error, output: ["verified before failure"] }) });
+    const original = JSON.stringify(tool);
     const ui = render(<ActivityCell cell={cell(tool)} />);
-    fireEvent.click(ui.getByRole("button", { name: "展开活动详情" }));
-    expect(ui.container.querySelector(".activity-cell-expanded")?.textContent).toBe("operation could not complete");
+    expect(ui.container.innerHTML).toBe("");
+    expect(JSON.stringify(tool)).toBe(original);
+    ui.unmount();
+    const [restored] = hydrateHistory([tool]);
+    expect(projectMessagesToTurns(useAppStore.getState().messages, false)[0].committedCells).toEqual([]);
+    const inspector = render(<InspectorTab />);
+    fireEvent.click(inspector.getByRole("button", { name: /高级诊断/ }));
+    const raw = expectInspectorRecord(inspector, restored);
+    expect(JSON.parse(raw.outputPreview!)).toMatchObject({ status: "failed", error, output: ["verified before failure"] });
+    expect(raw.status).toBe("failed");
   });
 
   it("keeps artifact-only Fetch evidence available", () => {
@@ -134,28 +181,65 @@ describe("task evidence and runtime diagnostics have separate projections", () =
     expect(JSON.stringify(tool)).toBe(original);
   });
 
-  it.each([
-    ["failed", "失败"],
-    ["blocked", "已阻止"],
-    ["timeout", "超时"],
-    ["cancelled", "已中断"],
-    ["partial", "部分完成"],
-  ] as const)("preserves %s and its actual diagnostics without adding failure markers or a runtime envelope", (status, expectedLabel) => {
-    const tool = record({ name: "tool_wait", activityKind: "genericTool", resultKind: "generic", status,
-      args: { cell_id: source.cell_id }, inputSummary: source.cell_id,
+  it.each((["tool_exec", "tool_wait"] as const).flatMap((name) =>
+    (["failed", "blocked", "timeout", "cancelled", "partial"] as const).map((status) => ({ name, status })),
+  ))("keeps $name $status and partial output inspectable without a separate transcript item", ({ name, status }) => {
+    const tool = record({ name, activityKind: "genericTool", resultKind: "generic", status,
+      args: name === "tool_exec" ? { code: "await tools.read_file({ file_path: 'src/main.ts' });" } : { cell_id: source.cell_id }, inputSummary: source.cell_id,
       outputPreview: JSON.stringify({ cell_id: source.cell_id, status, error: "operation could not complete", output: ["verified partial output"] }),
     });
+    const original = JSON.stringify(tool);
     const ui = render(<ActivityCell cell={cell(tool)} conversationId="conv_owner" />);
-    if (status === "cancelled") expect(ui.getByRole("status").textContent).toBe(expectedLabel);
-    else expect(ui.queryByRole("status")).toBeNull();
-    if (status !== "cancelled") expect(ui.container.textContent).not.toContain(expectedLabel);
-    expect(tool.status).toBe(status);
+    expect(ui.container.innerHTML).toBe("");
+    expect(JSON.stringify(tool)).toBe(original);
+    ui.unmount();
+    const [restored] = hydrateHistory([tool]);
+    expect(projectMessagesToTurns(useAppStore.getState().messages, false)[0].committedCells).toEqual([]);
+    const inspector = render(<InspectorTab />);
+    fireEvent.click(inspector.getByRole("button", { name: /高级诊断/ }));
+    const raw = expectInspectorRecord(inspector, restored);
+    expect(raw.status).toBe(status);
+    expect(raw.args).toEqual(tool.args);
+    expect(JSON.parse(raw.outputPreview!)).toEqual({ cell_id: source.cell_id, status,
+      error: "operation could not complete", output: ["verified partial output"] });
+  });
+
+  it.each(["read_file", "run_command"])("keeps the actual failed %s owner and expandable evidence beside hidden execution receipts", (name) => {
+    const command = name === "run_command";
+    const evidence = command ? "compiler failed" : "Permission denied while reading src/main.ts";
+    const leaf = record({ id: command ? "command_failure" : "read_failure", name, status: "failed",
+      activityKind: command ? "commandExecution" : "fileRead", resultKind: command ? "command" : "file",
+      args: command ? { command: "node src/check.ts", cwd: "C:/workspace" } : { file_path: "src/main.ts" },
+      outputPreview: evidence, summary: evidence,
+      ...(command ? { stdoutPreview: "build began", stderrPreview: evidence, exitCode: 2, executionStartedAt: 1000 } : {}),
+    });
+    const wrapper = record({ id: source.parent_call_id, name: "tool_exec", status: "failed", activityKind: "genericTool", resultKind: "generic",
+      args: { code: `await tools.${name}(${JSON.stringify(leaf.args)});` },
+      outputPreview: JSON.stringify({ cell_id: source.cell_id, status: "failed", error: evidence,
+        completed_tools: [{ tool: name, status: "failed", output: evidence }] }),
+    });
+    const wait = record({ ...wrapper, id: "wait_private_receipt", name: "tool_wait", args: { cell_id: source.cell_id } });
+    const restored = hydrateHistory([wrapper, leaf, wait]);
+    const cells = projectMessagesToTurns(useAppStore.getState().messages, false)[0].committedCells;
+    expect(cells).toHaveLength(1);
+    expect(cells[0]).toMatchObject({ id: leaf.id, kind: command ? "exec" : "activity", status: "failed" });
+    if (cells[0].kind === "activity") expect(cells[0].toolCallRecords?.map((tool) => tool.id)).toEqual([leaf.id]);
+    const ui = render(<>{cells.map((item) => <HistoryCellRenderer key={item.id} cell={item} conversationId="conv_owner" workspaceRoot="C:/workspace" />)}</>);
+    expect(ui.container.querySelectorAll(".activity-cell, .exec-cell")).toHaveLength(1);
     expectTaskEvidenceOnly(ui.container);
-    fireEvent.click(ui.getByRole("button", { name: "展开活动详情" }));
+    expect(ui.container.textContent).not.toContain(evidence);
+    fireEvent.click(ui.getByRole("button", { name: /展开.*详情/ }));
     expectTaskEvidenceOnly(ui.container);
-    expect(ui.container.textContent).toContain("operation could not complete");
-    expect(ui.container.textContent).toContain("verified partial output");
-    expect(tool.args.cell_id).toBe(source.cell_id);
+    expect(ui.container.textContent).toContain(evidence);
+    if (command) {
+      expect(ui.container.textContent).toContain("build began");
+      expect(ui.container.textContent).toContain("退出码 2");
+    }
+    ui.unmount();
+    const inspector = render(<InspectorTab />);
+    fireEvent.click(inspector.getByRole("button", { name: /高级诊断/ }));
+    restored.forEach((tool) => expectInspectorRecord(inspector, tool));
+    expect(restored[1].callSource?.parent_call_id).toBe(wrapper.id);
   });
 
   it("keeps approval actionable, not a raw transition or dependency id", () => {
@@ -202,10 +286,10 @@ describe("task evidence and runtime diagnostics have separate projections", () =
 
   it("restores raw canonical diagnostics in Inspector after history hydration", () => {
     const tool = record();
-    useAppStore.setState({ messages: [{ id: "message_history", conversationId: "conv_owner", role: "assistant", content: "done", timestamp: 1000, artifacts: [], blocks: [{ type: "tool_call", record: tool }] } as ChatMessage] });
+    const [restored] = hydrateHistory([tool]);
     const ui = render(<InspectorTab />);
     fireEvent.click(ui.getByRole("button", { name: /高级诊断/ }));
-    fireEvent.click(ui.getByRole("button", { name: /tool_call.*code_private/ }));
+    expectInspectorRecord(ui, restored);
     expect(ui.container.textContent).toContain(source.cell_id);
     expect(ui.container.textContent).toContain(source.parent_call_id);
     expect(ui.container.textContent).toContain("conv_owner");

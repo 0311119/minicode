@@ -73,6 +73,29 @@ import { isUserQuestionRecord, ToolResultText, UserQuestionResult } from "../too
 import { ProcessDetailReadingContext, useTranscriptReadingPreference } from "../transcriptReadingState";
 import { useProcessDisclosure } from "../../agent-loop/components/useProcessDisclosure";
 import { useI18n } from "../../i18n";
+import { activityKindFromToolRecord } from "../../lib/turn-projection";
+import { McpToolCallCell } from "./McpToolCallCell";
+
+type ActivityCellProps = { cell: ActivityCellState; conversationId?: string; workspaceRoot?: string };
+
+export const ActivityCell = memo(function ActivityCell(props: ActivityCellProps) {
+  const { cell, conversationId, workspaceRoot } = props;
+  const records = cell.toolCallRecords ?? [];
+  if (!records.some(record => record.mcpSource && !record.streamingAnnouncement)) return <GenericActivityCell {...props} />;
+  return <>{records.map(record => {
+    const reviews = cell.automaticApprovalReviews?.filter(review => review.target_item_id === record.id || records.length === 1);
+    if (record.mcpSource && !record.streamingAnnouncement) return <McpToolCallCell key={record.id} record={record}
+      conversationId={conversationId ?? ""} reviews={reviews} guardianDeclined={cell.guardianDeclined} />;
+    const status: ActivityCellState["status"] = record.status === "success" ? "done"
+      : ["failed", "blocked", "timeout"].includes(record.status) ? "failed"
+      : record.status === "cancelled" ? "interrupted" : record.status === "partial" ? "partial"
+      : isToolCallExecuting(record) ? "running" : isToolCallAwaitingApproval(record) ? "pending_approval" : "pending";
+    return <GenericActivityCell key={record.id} conversationId={conversationId} workspaceRoot={workspaceRoot}
+      cell={{ ...cell, id: `${cell.id}:${record.id}`, activityKind: activityKindFromToolRecord(record),
+        status, toolCallRecords: [record], automaticApprovalReviews: reviews,
+        artifacts: cell.artifacts?.filter(artifact => artifact.artifactId === record.artifactId) }} />;
+  })}</>;
+});
 
 /**
  * ActivityCell — compact action + original target, with evidence on disclosure.
@@ -80,7 +103,7 @@ import { useI18n } from "../../i18n";
  * Tool failures and partial results retain their actual evidence on disclosure.
  * The compact row only shows the operation and its target.
  */
-export const ActivityCell = memo(function ActivityCell({
+const GenericActivityCell = memo(function GenericActivityCell({
   cell,
   conversationId,
   workspaceRoot,

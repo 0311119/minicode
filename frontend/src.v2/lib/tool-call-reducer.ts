@@ -386,6 +386,7 @@ export const reduceToolCallStart = (
     startedAt: existing?.startedAt ?? e.started_at ?? now,
     displayHint: e.display_hint ?? existing?.displayHint,
     inputSummary: e.input_summary ?? existing?.inputSummary,
+    mcpSource: terminal ? existing.mcpSource ?? e.mcp_source : e.mcp_source ?? existing?.mcpSource,
     mcpAppResourceUri: e.mcp_app_resource_uri ?? existing?.mcpAppResourceUri,
     mcpAppUi: e.mcp_app_ui ?? existing?.mcpAppUi,
     resultKind: e.result_kind ?? existing?.resultKind,

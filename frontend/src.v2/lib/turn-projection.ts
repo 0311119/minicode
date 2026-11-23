@@ -151,6 +151,7 @@ export const activityStatusFromToolRecords = (records: ToolCallRecord[]): TurnAc
  */
 export const activityKindFromToolRecord = (record: ToolCallRecord): TurnActivityKind => {
   if (record.streamingAnnouncement) return "genericTool";
+  if (record.mcpSource) return "mcpToolCall";
   if (record.commandPresentation && record.executionStartedAt == null && isTerminalToolCallStatus(record.status)) return "commandExecution";
   const declared = String(record.activityKind || "").trim();
   const name = String(record.name || "").trim().toLowerCase();
