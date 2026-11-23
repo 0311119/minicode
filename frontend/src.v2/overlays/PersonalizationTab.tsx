@@ -14,7 +14,7 @@ type MemoryState = { payload?: MemorySettingsPayload; loading?: boolean; pending
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
-  const { t: tr } = useI18n();
+  const { t: tr, locale } = useI18n();
   const [selectedHost, setSelectedHost] = useState<PersonalizationHost>(currentPersonalizationHost);
   const hostId = selectedHost.id;
   const currentHost = useRef(hostId);
@@ -167,6 +167,6 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
         <div className="personalization-memory-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("删除 MiniCode 记忆")}</div><div className="settings-row-description">{tr("删除 {v0} 上的全部 MiniCode 记忆", { v0: selectedHost.displayName })}</div></div><button type="button" className="settings-action-button" data-danger="true" disabled={busy} onClick={() => void resetMemory()}>{memory.resetting && <LoaderCircle className="settings-spin" aria-hidden="true" />}{tr("删除")}</button></div>
       </div>}
     </section>
-    <Section title={tr("自定义指令")}><button type="button" className="personalization-instructions-entry" aria-label={tr("编辑所选主机指令")} onClick={() => { setEditingInstructions(true); patchInstructions(hostId, { saveError: "" }); void loadInstructions(hostId); }}><span className="settings-row-copy"><span className="settings-row-title">{tr("MiniCode 指令")}</span><span className="settings-row-description">{tr("编辑所选电脑上的自定义指令，项目指令也可能适用。")}</span></span><ChevronRight aria-hidden="true" /></button></Section>
+    <Section title={tr("自定义指令")}><button type="button" className="personalization-instructions-entry" aria-label={tr("编辑所选主机指令")} onClick={() => { setEditingInstructions(true); patchInstructions(hostId, { saveError: "" }); void loadInstructions(hostId); }}><span className="settings-row-copy"><span className="settings-row-title">{tr("MiniCode 指令")}</span><span className="settings-row-description">{locale === "en-US" ? "Edit AGENTS.md on the selected computer. Project instructions may also apply." : "编辑所选电脑上的 AGENTS.md 文件。项目指令也可能适用。"}</span></span><ChevronRight aria-hidden="true" /></button></Section>
   </div>;
 };

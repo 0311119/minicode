@@ -295,6 +295,25 @@ describe("PluginsTab loading", () => {
     expect(pushToast).toHaveBeenCalledWith("已添加插件市场：team", "success");
   });
 
+  it("shows marketplace errors only for the failed request while preserving the entered form", async () => {
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => Promise.resolve(init?.method === "POST"
+      ? new Response("Repository not found", { status: 404 })
+      : Response.json({ plugins: [], marketplaces: [] }))));
+    render(<PluginsTab />);
+    await screen.findByText("还没有本地插件");
+    fireEvent.click(screen.getByRole("button", { name: "添加", exact: true }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "添加插件市场", exact: true }));
+    const source = screen.getByRole("textbox", { name: "来源", exact: true });
+    fireEvent.change(source, { target: { value: "org/missing" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加市场", exact: true }));
+    await screen.findByRole("alert");
+    expect(screen.getByRole("alert").textContent).toContain("Repository not found");
+    fireEvent.change(source, { target: { value: "org/correct" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.change(source, { target: { value: " org/missing " } });
+    expect(screen.getByRole("alert").textContent).toContain("Repository not found");
+  });
+
   it("reports the actual activation outcome when dependencies keep a plugin disabled", async () => {
     const plugin = { id: "review@team", name: "review", path: "/plugins/review", enabled: false, load_errors: ["missing dependency: parser@team"] };
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(new Response(JSON.stringify(new URL(String(input)).pathname.endsWith("/marketplaces") ? { marketplaces: [] } : { plugins: [plugin], runtime_refresh: { ok: true } }), { status: 200 }))));

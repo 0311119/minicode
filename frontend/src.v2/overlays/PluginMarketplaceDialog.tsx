@@ -12,17 +12,20 @@ export function PluginMarketplaceDialog({ onAdd, onClose }: { onAdd: (params: Ma
   const [refName, setRefName] = useState("");
   const [sparsePaths, setSparsePaths] = useState("");
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const [failure, setFailure] = useState<{ params: string; message: string } | null>(null);
+  const paths = sparsePaths.split(/[\n,]+/).map(path => path.trim()).filter(Boolean);
+  const params: MarketplaceAddParams = { source: source.trim(), ref_name: refName.trim() || null, sparse_paths: paths.length ? paths : null };
+  const fingerprint = JSON.stringify(params);
+  const error = failure?.params === fingerprint ? failure.message : "";
   const dialog = useFocusTrap(true);
   const submit = async () => {
     setSaving(true);
-    setError("");
-    const paths = sparsePaths.split(/[\n,]+/).map(path => path.trim()).filter(Boolean);
+    setFailure(null);
     try {
-      await onAdd({ source: source.trim(), ref_name: refName.trim() || null, sparse_paths: paths.length ? paths : null });
+      await onAdd(params);
       onClose();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      setFailure({ params: fingerprint, message: reason instanceof Error ? reason.message : String(reason) });
     } finally {
       setSaving(false);
     }

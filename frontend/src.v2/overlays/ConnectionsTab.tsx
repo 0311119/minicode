@@ -6,7 +6,6 @@ import { PROJECT_COLORS } from "../lib/project-appearance";
 import { useAppStore } from "../stores";
 import { useI18n } from "../i18n";
 import { ContextMenu } from "../components/ContextMenu";
-import { SelectMenu } from "../components/SelectMenu";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { copyText } from "../lib/clipboard";
 import { showConfirm } from "./DialogService";
@@ -124,7 +123,7 @@ export const ConnectionsTab = ({ active }: { active: boolean }) => {
       onClose={() => setDiscoveryOpen(false)} onRefresh={() => void discoverSsh().catch(reason => setError((reason as Error).message))} onAddManually={addManually}
       onToggle={alias => setSelectedAliases(selected => selected.includes(alias) ? selected.filter(item => item !== alias) : [...selected, alias])}
       onSave={() => void saveDiscovered()} />}
-    {editor && <ConnectionEditor draft={editor.draft} saving={busy === editor.draft.id} error={error} onClose={() => setEditor(null)} onSave={connection => void operate(connection.id, async () => {
+    {editor && <ConnectionEditor mode={editor.mode} draft={editor.draft} saving={busy === editor.draft.id} error={error} onClose={() => setEditor(null)} onSave={connection => void operate(connection.id, async () => {
       const saved = await api.save(connection); setEditor(null);
       if (editor.mode === "add" && saved) await api.connect(saved.id);
     })} />}
@@ -206,7 +205,7 @@ function ConnectionColorPicker({ color, disabled, onChange }: { color?: RemoteCo
   </>;
 }
 
-function ConnectionEditor({ draft, saving, error, onClose, onSave }: { draft: RemoteDesktopConnection; saving: boolean; error: string; onClose(): void; onSave(value: RemoteDesktopConnection): void }) {
+function ConnectionEditor({ mode, draft, saving, error, onClose, onSave }: { mode: "add" | "edit"; draft: RemoteDesktopConnection; saving: boolean; error: string; onClose(): void; onSave(value: RemoteDesktopConnection): void }) {
   const { t: tr } = useI18n();
   const discovered = draft.source === "discovered";
   const [name, setName] = useState(draft.displayName), [host, setHost] = useState((discovered ? draft.alias : draft.sshHost) || ""), [port, setPort] = useState(draft.sshPort?.toString() || "");
@@ -214,16 +213,17 @@ function ConnectionEditor({ draft, saving, error, onClose, onSave }: { draft: Re
   const [color, setColor] = useState(draft.color);
   const focus = useFocusTrap(true);
   return createPortal(<div ref={focus} className="mc-dialog-backdrop remote-connection-backdrop" data-dialog-variant="default" onMouseDown={event => { if (event.target === event.currentTarget && !saving) onClose(); }}>
-    <form className="mc-dialog-panel remote-connection-dialog" role="dialog" aria-modal="true" aria-label={tr("SSH 连接")} onKeyDown={event => { if (event.key === "Escape" && !saving) { event.stopPropagation(); onClose(); } }} onSubmit={event => {
+    <form className="mc-dialog-panel remote-connection-dialog remote-connection-editor" data-mode={mode} role="dialog" aria-modal="true" aria-label={tr(mode === "add" ? "添加 SSH 连接" : "编辑连接")} onKeyDown={event => { if (event.key === "Escape" && !saving) { event.stopPropagation(); onClose(); } }} onSubmit={event => {
       event.preventDefault(); onSave(discovered ? { ...draft, displayName: name.trim(), color } : { ...draft, source: "manual", alias: undefined, displayName: name.trim(), color, sshHost: host.trim(), sshPort: port ? Number(port) : null, identity: auth === "identity" ? identity.trim() : null });
     }}>
-      <header><h3>{tr("SSH 连接")}</h3><button type="button" className="mc-icon-btn" aria-label={tr("关闭")} disabled={saving} onClick={onClose}><X size={16} /></button></header>
-      <label>{tr("显示名称")}<input required autoFocus disabled={saving} value={name} onChange={event => setName(event.target.value)} /></label>
-      <div className="remote-connection-color-row"><span>{tr("颜色")}</span><ConnectionColorPicker color={color} disabled={saving} onChange={setColor} /></div>
-      <div className="remote-connection-host-fields"><label>{tr(discovered ? "SSH 别名" : "主机名或 SSH 别名")}<input required disabled={saving || discovered} value={host} onChange={event => setHost(event.target.value)} placeholder="user@hostname" /></label>
-        {!discovered && <label>{tr("端口")}<input type="number" min={1} max={65535} disabled={saving} value={port} placeholder="22" onChange={event => setPort(event.target.value)} /></label>}</div>
-      {!discovered && <label>{tr("身份验证")}<SelectMenu value={auth} onValueChange={setAuth} disabled={saving} ariaLabel={tr("身份验证")} className="settings-select"><option value="default">{tr("默认 SSH 配置")}</option><option value="identity">{tr("身份文件")}</option></SelectMenu></label>}
-      {!discovered && auth === "identity" && <label>{tr("身份文件路径")}<input required disabled={saving} value={identity} onChange={event => setIdentity(event.target.value)} /></label>}
+      <header><h3>{tr(mode === "add" ? "添加 SSH 连接" : "编辑连接")}</h3><button type="button" className="mc-icon-btn" aria-label={tr("关闭")} disabled={saving} onClick={onClose}><X size={16} /></button></header>
+      <div className="remote-connection-editor-fields">
+        <div className="remote-connection-name-field"><label className={mode === "edit" ? "sr-only" : undefined} htmlFor="remote-connection-display-name">{tr("显示名称")}</label><div className="remote-connection-name-input"><ConnectionColorPicker color={color} disabled={saving} onChange={setColor} /><input id="remote-connection-display-name" required autoFocus={mode === "add"} disabled={saving} value={name} onChange={event => setName(event.target.value)} /></div></div>
+        <label><span>{tr(discovered ? "SSH 别名" : "主机名")}</span><input required disabled={saving || discovered} value={host} onChange={event => setHost(event.target.value)} placeholder={discovered ? undefined : "host.com or user@host.com"} /></label>
+        {!discovered && <label><span>{tr("SSH 端口")} <span className="remote-connection-field-optional">{tr("（可选）")}</span></span><input aria-label={tr("SSH 端口")} type="number" min={1} max={65535} disabled={saving} value={port} onChange={event => setPort(event.target.value)} /></label>}
+        {!discovered && <div className="remote-connection-auth-method" role="group" aria-label={tr("SSH 身份验证方式")}><button type="button" aria-pressed={auth === "default"} disabled={saving} onClick={() => setAuth("default")}>{tr("无需认证")}</button><button type="button" aria-pressed={auth === "identity"} disabled={saving} onClick={() => setAuth("identity")}>{tr("身份文件")}</button></div>}
+        {!discovered && auth === "identity" && <label><span>{tr("身份文件路径")}</span><input required disabled={saving} value={identity} onChange={event => setIdentity(event.target.value)} /></label>}
+      </div>
       {error && <p className="settings-note" role="alert">{error}</p>}
       <footer><button type="button" className="settings-action-button" disabled={saving} onClick={onClose}>{tr("取消")}</button><button type="submit" className="settings-action-button" data-primary="true" disabled={saving}>{saving ? tr("正在保存…") : tr("保存")}</button></footer>
     </form>

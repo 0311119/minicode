@@ -15,9 +15,9 @@ export const OpenSourceLicenses = ({ onBack }: { onBack: () => void }) => {
     return () => { active = false; };
   }, []);
   return <section className="settings-open-source-licenses">
-    <button type="button" className="settings-open-source-back" onClick={onBack}><ArrowLeft size={15} aria-hidden="true" />{t("常规")}</button>
-    <header className="settings-page-heading"><h2 id="settings-page-title">{t("开源许可证")}</h2></header>
+    <button type="button" className="settings-open-source-back" onClick={onBack}><ArrowLeft size={15} aria-hidden="true" />{t("返回")}</button>
+    <header className="settings-page-heading"><h2 id="settings-page-title">{t("开源许可证")}</h2><p>{t("已打包依赖的第三方声明。")}</p></header>
     {error ? <p role="alert">{error}</p> : text === null ? <p role="status">{t("正在读取许可证…")}</p>
-      : <pre className="settings-open-source-notices">{text}</pre>}
+      : <div className="settings-card"><pre className="settings-open-source-notices">{text}</pre></div>}
   </section>;
 };

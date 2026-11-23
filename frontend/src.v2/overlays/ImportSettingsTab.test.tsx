@@ -209,7 +209,7 @@ it("keeps sync unavailable before a successful import and persists its actual co
   fireEvent.click(within(screen.getByRole("dialog", { name: "要同步的内容" })).getByRole("button", { name: "保存" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   const request = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/sync")).at(-1)!;
-  expect(JSON.parse(request[1]!.body as string)).toEqual({ enabled: true, item_types: ["skills", "instructions"] });
+  expect(JSON.parse(request[1]!.body as string)).toEqual({ enabled: true, item_types: ["skills", "instructions"], sync_all_categories: false });
 });
 
 it("does not claim a failed scan succeeded and retries the actual detection request", async () => {
@@ -486,4 +486,49 @@ it("does not publish an old progress-read error after the import page is hidden"
   await act(async () => reject(new Error("retired progress read")));
   expect(screen.queryByRole("alert")).toBeNull();
   expect(reads).toBe(2);
+});
+
+it("shows sync-save failure inside the open dialog, clears it on edits, and retries the selected preferences", async () => {
+  connected = true;
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  let fail = true;
+  vi.mocked(fetch).mockImplementation((input, init) => new URL(String(input)).pathname.endsWith("/sync") && fail
+    ? Promise.resolve(Response.json({ detail: "Sync preferences are read-only" }, { status: 500 })) : original(input, init));
+  render(<ImportSettingsTab />);
+  fireEvent.click(await screen.findByRole("button", { name: "自定义" }));
+  const dialog = screen.getByRole("dialog", { name: "要同步的内容" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+  expect((await within(dialog).findByRole("alert")).textContent).toBe("无法保存同步偏好设置，请重试");
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: "指令" }));
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+  fail = false;
+  fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const request = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/sync")).at(-1)!;
+  expect(JSON.parse(request[1]!.body as string)).toEqual({ enabled: false, item_types: ["skills", "instructions"], sync_all_categories: false });
+});
+
+it("persists future-category selection independently of the current category list and preserves it while sync is paused", async () => {
+  connected = true;
+  render(<ImportSettingsTab />);
+  fireEvent.click(await screen.findByRole("button", { name: "自定义" }));
+  fireEvent.click(screen.getByRole("switch", { name: "同步全部类别" }));
+  expect(screen.getAllByRole("checkbox").every(input => (input as HTMLInputElement).checked)).toBe(true);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.click(screen.getByRole("switch", { name: "保持导入同步" }));
+  await waitFor(() => expect(screen.getByRole("switch", { name: "保持导入同步" }).getAttribute("aria-checked")).toBe("true"));
+  const requests = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/sync"));
+  expect(requests.map(([, init]) => JSON.parse(init!.body as string).sync_all_categories)).toEqual([true, true]);
+  fireEvent.click(screen.getByRole("button", { name: "自定义" }));
+  expect(screen.getByRole("switch", { name: "同步全部类别" }).getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(screen.getByRole("checkbox", { name: "指令" }));
+  expect(screen.getByRole("switch", { name: "同步全部类别" }).getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const request = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/sync")).at(-1)!;
+  const body = JSON.parse(request[1]!.body as string);
+  expect(body.sync_all_categories).toBe(false);
+  expect(body.item_types).not.toContain("instructions");
+  expect(body.item_types).toHaveLength(categories.length - 1);
 });

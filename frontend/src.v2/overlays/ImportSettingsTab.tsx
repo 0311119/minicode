@@ -23,7 +23,7 @@ type ImportOutcome = { results: ImportResult[]; setup_errors?: string[]; workspa
 type ImportReceipt = ImportOutcome & { history: History & { workspace_root: string } };
 type ImportProgress = ImportOutcome & { id: string | null; detection_id?: string; status: "running" | "success" | "error" | "unchanged"; items: Item[]; error?: string };
 type History = ImportOutcome & { id: string; completed_at: string; automatic: boolean };
-type ImportState = { providers: { id: string; name: string }[]; history: History[]; sync: { enabled: boolean; item_types: ItemType[]; last_error?: string }; connected_provider_ids: string[]; item_types: ItemType[]; running_import: { id: string; item_types: ItemType[] } | null; import_progress: ImportProgress | null };
+type ImportState = { providers: { id: string; name: string }[]; history: History[]; sync: { enabled: boolean; item_types: ItemType[]; sync_all_categories?: boolean; last_error?: string }; connected_provider_ids: string[]; item_types: ItemType[]; running_import: { id: string; item_types: ItemType[] } | null; import_progress: ImportProgress | null };
 type Detection = { detection_id: string; items: Item[]; issues: { provider_id: string; source_path: string; status: string; message: string }[] };
 
 const EN = {
@@ -34,6 +34,7 @@ const EN = {
   import: "Import", importTo: "Import", importFrom: "Import from {provider}", importing: "Importing", importProgress: "Import in progress", checkAgain: "Check again", retry: "Retry", review: "Select items to import", reviewDetail: "Choose what to bring over. Your existing setup won’t be affected.", cancel: "Cancel", close: "Close",
   dialogTitle: "Import from other AI apps", appsFound: "Apps found", continue: "Continue", tools: "Tools & setup", toolsDetail: "Settings, instructions, plugins, skills", projectsDetail: "Use your existing project folders", chatsDetail: "Recent chats", showTools: "Show Tools & setup details", hideTools: "Hide Tools & setup details", info: "What will be imported for", imported: "Import results",
   syncTitle: "Automatic sync", sync: "Keep imports in sync", syncDetail: "Automatically sync new and updated content from connected sources", paused: "Sync paused. Your content selections are saved", content: "Content to sync", customize: "Customize", afterImport: "Available after your first import", save: "Save",
+  syncDescription: "Applies to all connected sources and projects", syncFutureHint: "Changes apply to future syncs. Content already imported stays in MiniCode", syncSaveError: "Couldn’t save sync preferences. Try again", syncShowAll: "Show all categories", syncShowAllDetail: "Choose what to sync when new categories become available", syncAllCategories: "Sync all categories", syncAllCategoriesDetail: "Include categories detected now and in the future", syncEmptyHint: "Select at least one category. To stop syncing, turn off “Keep imports in sync”.", syncCommandHint: "Imported as skills",
   history: "Import history", automatic: "Automatic sync", viewMore: "View more", noneSelected: "No content selected", categories: { sessions: "Chat sessions", projects: "Projects", instructions: "Instructions", settings: "Settings", skills: "Skills", plugins: "Plugins", mcp: "MCP servers", agents: "Agents", hooks: "Hooks", commands: "Commands", memory: "Memory" },
   status: { success: "Imported", skipped: "Skipped", unsupported: "Unsupported", error: "Failed" },
 };
@@ -45,6 +46,7 @@ const ZH: typeof EN = {
   import: "导入", importTo: "导入", importFrom: "从 {provider} 导入", importing: "正在导入", importProgress: "正在导入", checkAgain: "再次检查", retry: "重试", review: "选择要导入的内容", reviewDetail: "选择要导入的内容。现有配置不会受到影响。", cancel: "取消", close: "关闭",
   dialogTitle: "从其他 AI 应用导入", appsFound: "找到的应用", continue: "继续", tools: "工具与配置", toolsDetail: "设置、指令、插件、技能", projectsDetail: "使用现有项目文件夹", chatsDetail: "最近的聊天", showTools: "展开工具与配置详情", hideTools: "收起工具与配置详情", info: "将导入的内容", imported: "导入结果",
   syncTitle: "自动同步", sync: "保持导入同步", syncDetail: "自动同步已连接来源中新增和更新的内容", paused: "同步已暂停。你选择的内容已保存", content: "要同步的内容", customize: "自定义", afterImport: "首次导入后可用", save: "保存",
+  syncDescription: "应用于所有已连接的来源和项目", syncFutureHint: "更改适用于之后的同步。已导入的内容会保留在 MiniCode 中", syncSaveError: "无法保存同步偏好设置，请重试", syncShowAll: "显示全部类别", syncShowAllDetail: "选择新增类别可用时要同步的内容", syncAllCategories: "同步全部类别", syncAllCategoriesDetail: "包含当前与未来检测到的全部类别", syncEmptyHint: "请至少选择一个类别。如需停止同步，请关闭“保持导入同步”。", syncCommandHint: "将作为技能导入",
   history: "导入历史", automatic: "自动同步", viewMore: "查看更多", noneSelected: "未选择内容", categories: { sessions: "聊天会话", projects: "项目", instructions: "指令", settings: "设置", skills: "技能", plugins: "插件", mcp: "MCP 服务", agents: "Agent", hooks: "Hook", commands: "命令", memory: "记忆" },
   status: { success: "已导入", skipped: "已跳过", unsupported: "不支持", error: "导入失败" },
 };
@@ -84,6 +86,7 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [importing, setImporting] = useState(false);
   const [syncSaving, setSyncSaving] = useState(false);
+  const [syncError, setSyncError] = useState("");
   const [customize, setCustomize] = useState(false);
   const [showAllHistory, setShowAllHistory] = useState(false);
   const sequence = useRef(0);
@@ -162,10 +165,10 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
     }
     finally { setImporting(false); }
   };
-  const saveSync = async (enabled: boolean, itemTypes: ItemType[]) => {
-    setSyncSaving(true); setError("");
-    try { setState(await request<ImportState>("/sync", { enabled, item_types: itemTypes }, "PUT")); setCustomize(false); }
-    catch (reason) { setError(String(reason)); }
+  const saveSync = async (enabled: boolean, itemTypes: ItemType[], syncAllCategories = state?.sync.sync_all_categories ?? false) => {
+    setSyncSaving(true); setSyncError("");
+    try { setState(await request<ImportState>("/sync", { enabled, item_types: itemTypes, sync_all_categories: syncAllCategories }, "PUT")); setCustomize(false); }
+    catch (reason) { setSyncError(String(reason)); }
     finally { setSyncSaving(false); }
   };
   const detectedProviders = state?.providers.filter(provider => detection?.items.some(item => item.provider_id === provider.id)) || [];
@@ -206,8 +209,8 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
   return <div className="settings-external-import">
     {state && <section className="settings-group"><h3 className="settings-group-title">{text.syncTitle}</h3><div className="settings-card">
       <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{text.sync}</div><div className="settings-row-description">{state.sync.enabled ? text.syncDetail : text.paused}</div></div><button type="button" role="switch" className="settings-toggle" aria-label={text.sync} aria-checked={state.sync.enabled} data-active={state.sync.enabled} disabled={!connected || syncSaving} onClick={() => void saveSync(!state.sync.enabled, state.sync.item_types)}><span /></button></div>
-      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{text.content}</div><div className="settings-row-description">{connected ? state.sync.item_types.map(type => text.categories[type]).join("、") || text.noneSelected : text.afterImport}</div></div><button type="button" className="settings-action-button" disabled={!connected || syncSaving} onClick={() => setCustomize(true)}>{text.customize}</button></div>
-    </div>{state.sync.last_error && <p role="alert">{state.sync.last_error}</p>}</section>}
+      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{text.content}</div><div className="settings-row-description">{connected ? state.sync.sync_all_categories ? text.syncAllCategories : state.sync.item_types.map(type => text.categories[type]).join("、") || text.noneSelected : text.afterImport}</div></div><button type="button" className="settings-action-button" disabled={!connected || syncSaving} onClick={() => { setSyncError(""); setCustomize(true); }}>{text.customize}</button></div>
+    </div>{(syncError || state.sync.last_error) && <p role="alert">{syncError || state.sync.last_error}</p>}</section>}
     <section className="settings-group">
       {detectedProviders.length > 0 ? <header className="settings-section-heading settings-import-source-heading">
         <h3 className="settings-section-title">{text.title}</h3>
@@ -228,7 +231,7 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
     {Boolean(state?.history.length) && <section className="settings-group"><h3 className="settings-group-title">{text.history}</h3><div className="settings-card">{(showAllHistory ? state!.history : state!.history.slice(0, 3)).map(history => <details key={history.id} className="settings-import-history"><summary><span>{new Date(history.completed_at).toLocaleString(locale)}{history.automatic ? ` · ${text.automatic}` : ""}</span><span>{Object.entries(text.status).map(([status, label]) => { const count = history.results.filter(result => result.status === status).length; return count ? `${label} ${count}` : ""; }).filter(Boolean).join(" · ")}</span></summary><div>{history.results.map((result, index) => <p key={`${result.id}:${index}`}><strong>{text.status[result.status]} · {result.title}</strong><br /><span>{result.message || result.target_path}</span></p>)}{history.setup_errors?.map((message, index) => <p key={`setup-${index}`} role="alert">{message}</p>)}</div></details>)}</div>{!showAllHistory && state!.history.length > 3 && <button type="button" className="settings-action-button" onClick={() => setShowAllHistory(true)}>{text.viewMore}</button>}</section>}
     {active && selection && selectionDialog}
     {resultDialog}
-    {active && customize && state && <SyncSelectionDialog text={text} itemTypes={state.item_types} selected={state.sync.item_types} busy={syncSaving} onClose={() => setCustomize(false)} onSave={types => void saveSync(state.sync.enabled, types)} />}
+    {active && customize && state && <SyncSelectionDialog text={text} itemTypes={state.item_types} selected={state.sync.item_types} initialAllCategories={state.sync.sync_all_categories ?? false} busy={syncSaving} error={syncError} onChange={() => setSyncError("")} onClose={() => setCustomize(false)} onSave={(types, all) => void saveSync(state.sync.enabled, types, all)} />}
   </div>;
 }
 
@@ -386,10 +389,49 @@ function ImportChoiceRow({ title, count, description, icon, items, selected, dis
   </div>;
 }
 
-function SyncSelectionDialog({ text, itemTypes, selected, busy, onClose, onSave }: { text: typeof EN; itemTypes: ItemType[]; selected: ItemType[]; busy: boolean; onClose: () => void; onSave: (types: ItemType[]) => void }) {
+function SyncSelectionDialog({ text, itemTypes, selected, initialAllCategories, busy, error, onChange, onClose, onSave }: {
+  text: typeof EN; itemTypes: ItemType[]; selected: ItemType[]; initialAllCategories: boolean; busy: boolean; error: string;
+  onChange: () => void; onClose: () => void; onSave: (types: ItemType[], allCategories: boolean) => void;
+}) {
+  const allTypes = Object.keys(text.categories) as ItemType[];
   const [types, setTypes] = useState(() => new Set(selected));
+  const [allCategories, setAllCategories] = useState(initialAllCategories);
+  const [showAll, setShowAll] = useState(false);
   const dialog = useFocusTrap(true);
-  return createPortal(<div ref={dialog} className="mc-project-dialog-backdrop"><form role="dialog" aria-modal="true" aria-label={text.content} className="mc-project-dialog settings-import-dialog" tabIndex={-1} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!busy) onClose(); } }} onSubmit={event => { event.preventDefault(); onSave([...types]); }}><h2>{text.content}</h2><div className="settings-import-content">{itemTypes.map(type => <label key={type} className="settings-import-item"><input type="checkbox" disabled={busy} checked={types.has(type)} onChange={event => setTypes(current => { const next = new Set(current); event.target.checked ? next.add(type) : next.delete(type); return next; })} /><span>{text.categories[type]}</span></label>)}</div><footer><button type="button" className="settings-action-button" disabled={busy} onClick={onClose}>{text.cancel}</button><button type="submit" className="settings-action-button" data-primary="true" disabled={busy} >{text.save}</button></footer></form></div>, document.body);
+  const visibleTypes = showAll ? allTypes : itemTypes;
+  const hasSelection = allCategories || types.size > 0;
+  return createPortal(<div ref={dialog} className="mc-project-dialog-backdrop"><form role="dialog" aria-modal="true" aria-label={text.content} className="mc-project-dialog settings-import-dialog settings-import-sync-dialog" tabIndex={-1} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!busy) onClose(); } }} onSubmit={event => { event.preventDefault(); if (hasSelection && !busy) onSave(allCategories ? allTypes : [...types], allCategories); }}>
+    <header><h2>{text.content}</h2><p>{text.syncDescription}</p></header>
+    <div className="settings-import-content settings-import-sync-categories">
+      {visibleTypes.map(type => {
+        const Icon = type === "sessions" ? MessageCircle : type === "projects" ? FolderClosed : CATEGORY_ICONS[type];
+        return <label key={type} className="settings-import-sync-category">
+          <span className="settings-import-choice-icon"><Icon size={20} /></span>
+          <span className="settings-import-choice-copy"><span>{text.categories[type]}</span>{type === "commands" ? <small>{text.syncCommandHint}</small> : null}</span>
+          <input type="checkbox" disabled={busy} checked={allCategories || types.has(type)} onChange={event => {
+            const next = new Set(allCategories ? allTypes : types);
+            event.target.checked ? next.add(type) : next.delete(type);
+            setTypes(next); setAllCategories(false); onChange();
+          }} />
+        </label>;
+      })}
+    </div>
+    <div className="settings-import-sync-options">
+      <div className="settings-import-sync-all">
+        <div className="settings-import-choice-copy"><span>{text.syncAllCategories}</span><small>{text.syncAllCategoriesDetail}</small></div>
+        <button type="button" role="switch" className="settings-toggle" aria-label={text.syncAllCategories} aria-checked={allCategories} data-active={allCategories} disabled={busy}
+          onClick={() => { if (allCategories) setTypes(new Set(allTypes)); setAllCategories(!allCategories); onChange(); }}><span /></button>
+      </div>
+      {itemTypes.length < allTypes.length && <div className="settings-import-sync-all">
+        <div className="settings-import-choice-copy"><span>{text.syncShowAll}</span><small>{text.syncShowAllDetail}</small></div>
+        <button type="button" role="switch" className="settings-toggle" aria-label={text.syncShowAll} aria-checked={showAll} data-active={showAll} disabled={busy} onClick={() => setShowAll(!showAll)}><span /></button>
+      </div>}
+      <p className="settings-import-sync-hint">{text.syncFutureHint}</p>
+      {!hasSelection && <p className="settings-import-sync-hint" role="alert">{text.syncEmptyHint}</p>}
+      {error && <p className="settings-import-sync-error" role="alert">{text.syncSaveError}</p>}
+      <footer><button type="button" className="settings-action-button" disabled={busy} onClick={onClose}>{text.cancel}</button><button type="submit" className="settings-action-button" data-primary="true" disabled={busy || !hasSelection}>{text.save}</button></footer>
+    </div>
+  </form></div>, document.body);
 }
 
 export default ImportSettingsTab;

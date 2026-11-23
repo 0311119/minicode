@@ -16,6 +16,7 @@ import yaml
 from pathspec.gitignore import GitIgnoreSpec
 from backend.managed_settings import default_minicode_managed_dir
 from backend.agent.markdown_scopes import get_minicode_config_home_dir
+from backend.agent.user_instructions import canonical_user_instructions_path, resolve_user_instructions_path
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ PROJECT_INSTRUCTIONS_LOCAL_FILENAME = Path(".minicode") / "INSTRUCTIONS.local.md
 # AGENTS.md is the cross-tool instruction convention published at agents.md and
 # honoured by Codex, pi, and ~20 other harnesses, so reading it is interop with
 # the wider ecosystem rather than deference to one tool. MiniCode reads it and
-# never writes it; a repository that has one keeps working unchanged.
+# never writes the repository file; a repository that has one keeps working unchanged.
 SHARED_INSTRUCTIONS_FILENAME = "AGENTS.md"
 SHARED_INSTRUCTIONS_OVERRIDE_FILENAME = "AGENTS.override.md"
 
@@ -404,7 +405,7 @@ def _iter_guideline_specs(
 
     user_dir = get_minicode_config_home_dir()
     add_candidate(
-        user_dir / "INSTRUCTIONS.md",
+        resolve_user_instructions_path(canonical_user_instructions_path(user_dir)),
         "user_instruction",
         "User Instructions",
         10,

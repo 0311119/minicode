@@ -18,5 +18,6 @@
   "停用 {pluginName}": "Disable {pluginName}",
   "启用 {pluginName}": "Enable {pluginName}",
   "安装 {pluginName}": "Install {pluginName}",
-  "插件配置已保存，但运行时尚未完成加载。": "Plugin settings were saved, but the runtime has not finished loading."
+  "插件配置已保存，但运行时尚未完成加载。": "Plugin settings were saved, but the runtime has not finished loading.",
+  "MiniCode 可直接使用此应用，无需询问": "MiniCode can use this app without asking"
 }

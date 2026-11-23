@@ -249,6 +249,7 @@
 .settings-page-header .settings-page-heading-actions { min-height: 60px; padding-block: 12px; box-sizing: border-box; }
 .settings-page-heading-actions:empty { display: none; }
 .settings-center-main:has(.settings-tab-pane:not([hidden]) .settings-browser-history) > .settings-page-header { display: none; }
+.settings-center-main:has(.settings-tab-pane:not([hidden]) .personalization-instructions-page) > .settings-page-header { display: none; }
 .settings-browser-history { display: grid; gap: 22px; }
 .settings-browser-history .settings-page-heading { margin: 0; }
 .settings-browser-history-search { position: sticky; top: 0; z-index: 1; }

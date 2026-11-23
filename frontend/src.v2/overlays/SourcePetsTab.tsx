@@ -43,7 +43,7 @@ export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = fals
   const card = (pet: DesktopPet) => <button type="button" className="settings-pet-card" key={pet.id}
     aria-label={`${pet.displayName} ${pet.description}`} aria-pressed={state!.selectedPetId === pet.id} disabled={busy}
     onClick={() => void run(() => api!.update({ selectedPetId: pet.id }))}>
-    <span className="settings-pet-card-artwork"><PetSprite pet={pet} size={80} active={active} reducedMotion={state!.reducedMotion} /></span>
+    <span className="settings-pet-card-artwork"><PetSprite pet={pet} size={96} active={active} reducedMotion={state!.reducedMotion} /></span>
     <span className="settings-pet-card-name">{pet.displayName}</span><span className="settings-pet-card-description">{pet.description}</span>
   </button>;
   if (!api) return <p className="settings-page-note">{t("Mini 仅可在桌面端使用。")}</p>;
@@ -93,10 +93,14 @@ function PetCustomizeDialog({ size, busy, onClose, onSize }: { size: number; bus
     <section ref={focus} className="settings-pet-customize-dialog" role="dialog" aria-modal="true" aria-labelledby="pet-customize-title" tabIndex={-1}
       onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); } }}>
       <header><h3 id="pet-customize-title">{t("自定义虚拟宠物")}</h3><button type="button" className="mc-icon-btn" aria-label={t("关闭")} onClick={onClose}><X size={18} /></button></header>
-      <div className="settings-pet-size-copy"><label htmlFor="minicode-pet-size">{t("虚拟宠物大小")}</label><span>{t("调整虚拟宠物大小")}</span></div>
-      <input id="minicode-pet-size" className="settings-pet-size" type="range" min={80} max={224} step={1} value={size} aria-label={t("虚拟宠物大小")}
-        disabled={busy} onChange={event => onSize(Number(event.currentTarget.value))} />
-      <footer><button type="button" className="settings-action-button" disabled={busy || size === 112} onClick={() => onSize(112)}>{t("重置")}</button></footer>
+      <div className="settings-pet-size-row">
+        <div className="settings-pet-size-copy"><label htmlFor="minicode-pet-size">{t("虚拟宠物大小")}</label><span>{t("调整虚拟宠物大小")}</span></div>
+        <div className="settings-pet-size-control"><input id="minicode-pet-size" className="settings-pet-size" type="range" min={80} max={224} step={1} value={size} aria-label={t("虚拟宠物大小")}
+          style={{ background: `linear-gradient(to right, var(--text-primary) ${(size - 80) / 144 * 100}%, var(--border-subtle) ${(size - 80) / 144 * 100}%)` }}
+          disabled={busy} onChange={event => onSize(Number(event.currentTarget.value))} />
+          <button type="button" className="settings-action-button" disabled={busy || size === 112} onClick={() => onSize(112)}>{t("重置")}</button>
+        </div>
+      </div>
     </section>
   </div>, document.body);
 }

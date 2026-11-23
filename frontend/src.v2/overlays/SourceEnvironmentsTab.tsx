@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ChevronRight, Pencil, Plus, Bug, FlaskConical, Play, Settings2, Trash2 } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
@@ -8,7 +8,18 @@ import { openPreferredWebLink } from "../lib/open-preferred-target";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import "./SourceEnvironmentsTab.css";
 
-type Project = { path: string; name: string };
+type Project = { path: string; name: string; owner?: string | null };
+type ProjectEnvironmentEntry = EnvironmentDocument & {
+  type?: "success" | "error";
+  file_name?: string;
+  source_root?: string;
+  source_folder_name?: string;
+  error?: { code?: string; message?: string };
+};
+type ProjectEnvironmentsWithDiscovery = ProjectEnvironments & {
+  project_environments?: ProjectEnvironmentEntry[];
+  inherited_environments?: ProjectEnvironmentEntry[];
+};
 type Draft = EnvironmentDocument & { environment: LocalEnvironment; selectionWorktree: string };
 const platforms = ["default", "darwin", "linux", "win32"] as const;
 const actionIcons = { tool: Settings2, run: Play, debug: Bug, test: FlaskConical };
@@ -23,7 +34,8 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
   const [projectsError, setProjectsError] = useState("");
   const [projectsRevision, setProjectsRevision] = useState(0);
   const [project, setProject] = useState<Project | null>(null);
-  const [info, setInfo] = useState<ProjectEnvironments | null>(null);
+  const [info, setInfo] = useState<ProjectEnvironmentsWithDiscovery | null>(null);
+  const [summaryPath, setSummaryPath] = useState<string | null>(null);
   const [editPath, setEditPath] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [error, setError] = useState("");
@@ -37,6 +49,7 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
     const controller = new AbortController();
     setProjectsStatus("loading"); setProjectsError("");
     void environmentRequest<{ projects: Project[] }>({}, undefined, "", controller.signal).then(result => {
+      if (controller.signal.aborted) return;
       setProjects(result.projects); setProjectsStatus("ready");
     }).catch(reason => { if (!controller.signal.aborted) { setProjectsError(String(reason)); setProjectsStatus("error"); } });
     return () => controller.abort();
@@ -45,10 +58,13 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
     if (!active || !project) return;
     const controller = new AbortController();
     setInfo(null); setError("");
-    void environmentRequest<ProjectEnvironments>({ workspace_root: project.path, execution_root: currentRoot }, undefined, "", controller.signal).then(setInfo).catch(reason => { if (!controller.signal.aborted) setError(String(reason)); });
+    void environmentRequest<ProjectEnvironmentsWithDiscovery>({ workspace_root: project.path, execution_root: currentRoot }, undefined, "", controller.signal).then(result => { if (!controller.signal.aborted) setInfo(result); }).catch(reason => { if (!controller.signal.aborted) setError(String(reason)); });
     return () => controller.abort();
   }, [active, project, currentRoot, revision]);
-  useEffect(() => () => readOperation.current?.abort(), []);
+  useEffect(() => {
+    if (!active) { readOperation.current?.abort(); setBusy(false); }
+    return () => readOperation.current?.abort();
+  }, [active, project?.path]);
   useEffect(() => {
     if (info && createOnLoad) { setCreateOnLoad(false); createEnvironment(); }
   }, [info, createOnLoad]);
@@ -60,6 +76,7 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
     setBusy(true);
     try {
       const document = await environmentRequest<EnvironmentDocument>({ workspace_root: project!.path, config_path: configPath, execution_root: info!.worktree_path }, undefined, "", controller.signal);
+      if (controller.signal.aborted || readOperation.current !== controller) return;
       setDrafts(current => ({ ...current, [configPath]: { ...document, environment: document.environment || blankEnvironment(project!.name), selectionWorktree: info!.worktree_path } }));
       setEditPath(configPath);
     } catch (reason) { if (!controller.signal.aborted) setError(String(reason)); }
@@ -80,6 +97,7 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
       const saved = await environmentRequest<EnvironmentDocument>({}, { workspace_root: submittedProject.path, config_path: submitted.config_path, expected_revision: submitted.revision, environment, worktree_path: submitted.selectionWorktree });
       setDrafts(current => ({ ...current, [submitted.config_path]: { ...saved, environment: saved.environment!, selectionWorktree: submitted.selectionWorktree } }));
       await select(saved.config_path, submitted.selectionWorktree);
+      setSummaryPath(saved.config_path);
       setEditPath(null);
     } catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }
@@ -88,7 +106,14 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
     const path = info!.configs.length ? info!.default_config_path.replace(/environment\.toml$/, `environment-${crypto.randomUUID()}.toml`) : info!.default_config_path;
     void openEditor(path);
   };
-  return <section className={`source-environments${draft ? " source-environment-editor" : ""}`} aria-label={t("本地环境")}>
+  const entries: ProjectEnvironmentEntry[] = info ? [...(info.project_environments || info.configs), ...(info.inherited_environments || [])] : [];
+  const document = entries.find(entry => entry.config_path === summaryPath) || (summaryPath ? null : entries[0]);
+  const navigate = (item: Project, discovery: ProjectEnvironmentsWithDiscovery, configPath: string, create = false) => {
+    readOperation.current?.abort();
+    setInfo(discovery); setProject(item); setSummaryPath(configPath); setEditPath(null); setCreateOnLoad(create);
+  };
+
+  return <section className={`source-environments${project ? " source-environment-detail" : ""}${draft ? " source-environment-editor" : ""}`} aria-label={t("本地环境")}>
     {project && <nav className="source-environment-breadcrumb" aria-label={t("设置导航")}><button type="button" disabled={busy} onClick={() => { setEditPath(null); setProject(null); setInfo(null); }}>{t("环境")}</button><ChevronRight size={14} /><button type="button" disabled={busy} onClick={() => setEditPath(null)}>{project.name}</button>{draft && <><ChevronRight size={14} /><span>{t("编辑")}</span></>}</nav>}
     {error && <p role="alert">{error}</p>}
     {!project ? <>
@@ -97,7 +122,7 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
       {projectsStatus === "loading" && projects.length === 0 ? <p className="source-environment-project-loading" role="status"><SettingsSourceIcon icon="spinner" />{t("正在加载项目…")}</p>
         : projectsStatus === "error" ? <div className="settings-card source-environment-project-state"><div role="alert"><span>{t("无法加载项目")}</span><p>{projectsError}</p></div><button type="button" className="settings-action-button" onClick={() => setProjectsRevision(value => value + 1)}>{t("重试")}</button></div>
         : projects.length === 0 ? <div className="settings-card source-environment-project-state source-environment-project-empty"><p>{t("尚无项目。添加项目以配置本地环境。")}</p><button type="button" className="settings-action-button" data-primary="true" onClick={() => useAppStore.setState({ projectEditTarget: "create" })}>{t("添加项目")}</button></div>
-        : <div className="source-environment-projects" role="list" aria-label={t("可用项目")}>{projects.map(item => <div className="settings-card source-environment-project" role="listitem" key={item.path}><button type="button" className="source-environment-project-label" onClick={() => { setInfo(null); setProject(item); setEditPath(null); }}><SettingsSourceIcon icon="environmentProject" /><span title={item.path}>{item.name}</span></button><button type="button" className="settings-icon-button" aria-label={t("创建项目环境 {name}", { name: item.name })} onClick={() => { setInfo(null); setProject(item); setEditPath(null); setCreateOnLoad(true); }}><Plus size={16} /></button></div>)}</div>}
+        : <div className="source-environment-projects" role="list" aria-label={t("可用项目")}>{projects.map(item => <ProjectEnvironmentGroup key={item.path} project={item} active={active} executionRoot={currentRoot} onOpen={(discovery, configPath, create) => navigate(item, discovery, configPath, create)} />)}</div>}
     </> : draft ? <>
       <header className="settings-page-heading"><h2>{t("编辑本地环境")}</h2></header>
       <div className="settings-card source-environment-name"><label>{t("名称")}<input aria-label={t("环境名称")} value={draft.environment.name} disabled={busy} onChange={event => updateDraft({ ...draft.environment, name: event.target.value })} /></label></div>
@@ -108,17 +133,65 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
       <div className="source-environment-actions">{draft.environment.actions.length ? draft.environment.actions.map((action, index) => <ActionEditor key={index} action={action} index={index} disabled={busy} onChange={next => updateDraft({ ...draft.environment, actions: draft.environment.actions.map((item, at) => at === index ? next : item) })} onRemove={() => updateDraft({ ...draft.environment, actions: draft.environment.actions.filter((_, at) => at !== index) })} />) : <div className="settings-card source-environment-empty">{t("添加操作以从本地工具栏运行命令")}</div>}</div>
       <div className="source-environment-save"><button type="button" className="settings-action-button" disabled={busy || !draft.environment.name.trim() || draft.environment.actions.some(action => Boolean(action.name.trim()) !== Boolean(action.command.trim()))} onClick={() => void save()}>{busy ? t("正在保存…") : t("保存")}</button></div>
     </> : info ? <>
-      <div className="source-environment-section-heading"><h3>{project.name}</h3><button type="button" className="settings-action-button" disabled={busy} onClick={createEnvironment}><Plus size={14} />{t("创建本地环境")}</button></div>
-      {info.configs.length ? info.configs.map(document => <div className="settings-card source-environment-summary" key={document.config_path}><div className="source-environment-section-heading"><h3>{document.environment!.name}</h3><div><button type="button" className="settings-action-button" disabled={busy} aria-pressed={info.selected_config_path === document.config_path} onClick={() => { setBusy(true); void select(document.config_path).catch(reason => setError(String(reason))).finally(() => setBusy(false)); }}>{info.selected_config_path === document.config_path ? t("已选择") : t("选择")}</button><button type="button" className="settings-action-button" disabled={busy} aria-label={t("编辑环境 {name}", { name: document.environment!.name })} onClick={() => void openEditor(document.config_path)}><Pencil size={14} />{t("编辑")}</button></div></div><code>{document.config_path}</code><ScriptSummary label={t("设置脚本")} value={document.environment!.setup} /><ScriptSummary label={t("清理脚本")} value={document.environment!.cleanup} /><h4>{t("操作")}</h4>{document.environment!.actions.map((action, index) => <p key={index}>{action.name}<code>{action.command}</code></p>)}</div>) : <p className="settings-section-description">{t("尚未配置本地环境。")}</p>}
-    </> : !error && <p role="status">{t("正在读取本地环境…")}</p>}
+      <header className="source-environment-section-heading source-environment-summary-heading"><h2>{document?.environment?.name || project.name}</h2><button type="button" className="settings-action-button" disabled={busy} aria-label={document?.environment ? t("编辑环境 {name}", { name: document.environment.name }) : undefined} onClick={() => document ? void openEditor(document.config_path) : createEnvironment()}>{document?.environment ? <><Pencil size={14} />{t("编辑")}</> : t("创建本地环境")}</button></header>
+      {document?.error ? <div className="settings-card source-environment-project-state source-environment-project-error" role="alert"><span>{document.file_name || document.config_path}</span><p>{document.error.message || document.error.code}</p><code>{document.config_path}</code></div> : document?.environment ? <div className="source-environment-summary" key={document.config_path}>
+        <ScriptSummary kind="setup" value={document.environment.setup} />
+        <ScriptSummary kind="cleanup" value={document.environment.cleanup} />
+        <div className="source-environment-summary-actions"><h3>{t("操作")}</h3><p className="settings-section-description">{t("这些操作可以运行任意命令，并显示在任务标题栏中。")}</p><div className="settings-card">{document.environment.actions.length ? document.environment.actions.map((action, index) => <ActionSummary key={index} action={action} />) : <div className="source-environment-empty">{t("添加操作以从本地工具栏运行命令")}</div>}</div></div>
+      </div> : <p className="settings-section-description">{t("尚未配置本地环境。")}</p>}
+
+    </> : !error && <p className="source-environment-loading" role="status">{t("正在读取本地环境…")}</p>}
   </section>;
 }
 
-function ScriptSummary({ label, value }: { label: string; value: EnvironmentScript }) {
+function ProjectEnvironmentGroup({ project, active, executionRoot, onOpen }: { project: Project; active: boolean; executionRoot: string; onOpen: (info: ProjectEnvironmentsWithDiscovery, path: string, create?: boolean) => void }) {
+  const { t } = useI18n();
+  const [info, setInfo] = useState<ProjectEnvironmentsWithDiscovery | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [revision, setRevision] = useState(0);
+  const [expanded, setExpanded] = useState(false);
+  const inheritedId = useId();
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    setLoading(true); setError("");
+    void environmentRequest<ProjectEnvironmentsWithDiscovery>({ workspace_root: project.path, execution_root: executionRoot }, undefined, "", controller.signal).then(result => {
+      if (!controller.signal.aborted) { setInfo(result); setLoading(false); }
+    }).catch(reason => { if (!controller.signal.aborted) { setError(String(reason)); setLoading(false); } });
+    return () => controller.abort();
+  }, [active, project.path, executionRoot, revision]);
+  const local = info?.project_environments || info?.configs || [];
+  const inherited = info?.inherited_environments || [];
+  const defaultPath = local.find(entry => entry.config_path === info?.default_config_path)?.config_path || local[0]?.config_path;
+  const header = <><SettingsSourceIcon icon="environmentProject" /><span><span>{project.name}</span>{project.owner && <small>{project.owner}</small>}</span></>;
+  const row = (entry: ProjectEnvironmentEntry, inheritedRow = false) => {
+    const fileName = entry.file_name || entry.config_path.replaceAll("\\", "/").split("/").pop() || entry.config_path;
+    const name = entry.environment?.name || fileName;
+    const source = entry.source_folder_name || entry.source_root || "";
+    return <button type="button" className="source-environment-entry" key={entry.config_path} aria-label={inheritedRow ? t("查看来自 {source} 的环境 {name}", { source, name }) : t("查看环境 {name}", { name })} onClick={() => onOpen(info!, entry.config_path)}><span><span className={entry.type === "error" ? "source-environment-error" : undefined}>{entry.type === "error" ? t("环境需要处理") : name}</span>{(inheritedRow || fileName !== name || entry.type === "error") && <small>{inheritedRow ? t("来自 {source} · {fileName}", { source, fileName }) : fileName}</small>}</span><ChevronRight size={14} /></button>;
+  };
+  return <div className="settings-card source-environment-project-group" role="listitem" aria-label={project.name}><div className="source-environment-project">{defaultPath && !loading && !error ? <button type="button" className="source-environment-project-label" aria-label={project.name} onClick={() => onOpen(info!, defaultPath)}>{header}</button> : <div className="source-environment-project-label">{header}</div>}<button type="button" className="settings-action-button source-environment-project-add" disabled={loading || Boolean(error) || !info} aria-label={t("创建项目环境 {name}", { name: project.name })} onClick={() => onOpen(info!, info!.default_config_path, true)}><Plus size={16} /></button></div>
+    {loading ? <p className="source-environment-project-loading" role="status"><SettingsSourceIcon icon="spinner" />{t("正在读取本地环境…")}</p> : error ? <div className="source-environment-project-state"><span role="alert" title={error}>{t("环境需要处理")}</span><button type="button" className="settings-action-button" onClick={() => setRevision(value => value + 1)}>{t("重试")}</button></div> : <>{local.map(entry => row(entry))}{inherited.length > 0 && <><div className="source-environment-inherited"><span>{t("继承的环境（{count}）", { count: inherited.length })}</span><button type="button" className="settings-icon-button" aria-controls={inheritedId} aria-expanded={expanded} aria-label={expanded ? t("隐藏继承的环境") : t("显示继承的环境")} onClick={() => setExpanded(!expanded)}><ChevronRight size={14} /></button></div><div id={inheritedId} hidden={!expanded}>{inherited.map(entry => row(entry, true))}</div></>}</>}
+  </div>;
+}
+
+function ScriptSummary({ kind, value }: { kind: "setup" | "cleanup"; value: EnvironmentScript }) {
   const { t } = useI18n();
   const [platform, setPlatform] = useState<typeof platforms[number]>("default");
+  const label = kind === "setup" ? t("设置脚本") : t("清理脚本");
+  const hasScript = platforms.some(item => Boolean(item === "default" ? value.script : value[item]?.script));
+  const fallback = platform !== "default" && !value[platform]?.script && Boolean(value.script);
   const script = platform === "default" ? value.script : value[platform]?.script || value.script;
-  return <div className="source-environment-script"><h4>{label}</h4><div className="source-environment-platforms" role="tablist" aria-label={label}>{platforms.map(item => <button type="button" role="tab" aria-selected={platform === item} key={item} onClick={() => setPlatform(item)}>{item === "default" ? t("默认") : item === "darwin" ? "macOS" : item === "linux" ? "Linux" : "Windows"}</button>)}</div><pre>{script || t("未配置脚本")}</pre></div>;
+  return <div className="source-environment-script"><h3>{label}</h3><p className="settings-section-description">{kind === "setup" ? t("创建工作树时在项目根目录运行") : t("清理工作树前在项目根目录运行")}</p>{hasScript && <div className="source-environment-platforms" role="tablist" aria-label={label}>{platforms.map(item => <button type="button" role="tab" aria-selected={platform === item} key={item} onClick={() => setPlatform(item)}>{item === "default" ? t("默认") : item === "darwin" ? "macOS" : item === "linux" ? "Linux" : "Windows"}</button>)}</div>}{fallback && <p>{t("没有平台覆盖，使用默认脚本")}</p>}{script ? <pre>{script}</pre> : <div className="settings-card source-environment-empty">{platform !== "default" && hasScript ? t("此平台未配置脚本") : t("未配置脚本")}</div>}</div>;
+}
+
+function ActionSummary({ action }: { action: LocalEnvironmentAction }) {
+  const [expanded, setExpanded] = useState(false);
+  const contentId = useId();
+  const lines = action.command.trimEnd().split(/\r?\n/);
+  const Icon = actionIcons[action.icon || "tool"];
+  return <div className="source-environment-action-summary"><div><Icon size={16} /><span>{action.name}</span><code>{lines[0]}</code>{lines.length > 1 && <button type="button" className="settings-icon-button" aria-label={action.name} aria-expanded={expanded} aria-controls={contentId} onClick={() => setExpanded(!expanded)}><ChevronRight size={14} /></button>}</div>{lines.length > 1 && <pre id={contentId} hidden={!expanded}>{action.command}</pre>}</div>;
 }
 
 function ScriptEditor({ kind, value, disabled, onChange }: { kind: "setup" | "cleanup"; value: EnvironmentScript; disabled: boolean; onChange: (script: EnvironmentScript) => void }) {

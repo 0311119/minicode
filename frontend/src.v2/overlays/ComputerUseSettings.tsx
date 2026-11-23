@@ -63,7 +63,7 @@ export function ComputerUseSettings({ model }: { model: ReturnType<typeof useCom
             <div className="settings-computer-use-app">
               {app.icon_data_url ? <img className="settings-computer-use-app-icon" alt="" draggable={false} src={app.icon_data_url} />
                 : <span className="settings-computer-use-app-icon settings-computer-use-app-initial" aria-hidden="true">{app.display_name.slice(0, 1).toUpperCase()}</span>}
-              <span className="settings-row-title">{app.display_name}</span>
+              <span className="settings-row-copy"><span className="settings-row-title">{app.display_name}</span><span className="settings-row-description">{t("MiniCode 可直接使用此应用，无需询问")}</span></span>
             </div>
             {data.capabilities.revoke_app_approval && <IconButton variant="danger" label={t("移除 {displayName}", { displayName: app.display_name })}
               disabled={busy} onClick={() => void remove(app)}><Trash2 size={16} /></IconButton>}

@@ -196,6 +196,7 @@ describe("ConnectorsTab MCP lifecycle states", () => {
 
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
       type: "mcp.add", name: "quoted", transport: "stdio", command: "node",
+      conversation_id: "mcp-test-owner", workspace_root: "C:/mcp-test-workspace",
       args: ["two words", '--path="C:\\Program Files\\tool"'], env: { " TOKEN ": "local-secret" },
       env_vars: ["USERPROFILE"], cwd: "C:\\workspace", auto_start: true,
     }, "mcp.add", { timeoutMs: 300_000 }));
@@ -464,6 +465,7 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
       type: "mcp.add", name: "modern-http", transport: "http", url: "https://mcp.example/mcp", auto_start: true,
+      conversation_id: "mcp-test-owner", workspace_root: "C:/mcp-test-workspace",
       bearer_token_env_var: "MCP_TOKEN", headers: { "X-Region": "cn" }, env_http_headers: { "X-Tenant": "TENANT_ID" },
     }, "mcp.add", { timeoutMs: 300_000 }));
   });

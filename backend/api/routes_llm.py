@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from backend.agent.instruction_discovery import clear_guideline_cache
 from backend.agent.markdown_scopes import get_minicode_config_home_dir
+from backend.agent.user_instructions import canonical_user_instructions_path, resolve_user_instructions_path
 from backend.atomic_io import atomic_write_text, file_mutation_locks
 from backend.config import SETTINGS_FILE, SettingsError, load_config_layer_stack
 from backend.hooks.runtime import run_config_change_hook
@@ -48,7 +49,7 @@ from .models import (
 )
 
 router = APIRouter()
-USER_INSTRUCTIONS_FILE = get_minicode_config_home_dir() / "INSTRUCTIONS.md"
+USER_INSTRUCTIONS_FILE = canonical_user_instructions_path(get_minicode_config_home_dir())
 
 
 class MemorySettingsUpdate(BaseModel):
@@ -401,15 +402,17 @@ async def update_feature_flags_settings_api(request: FeatureFlagsUpdateRequest, 
 
 
 def _personalization_payload() -> dict[str, Any]:
-    with file_mutation_locks([USER_INSTRUCTIONS_FILE]):
+    with file_mutation_locks([USER_INSTRUCTIONS_FILE, USER_INSTRUCTIONS_FILE.with_name("INSTRUCTIONS.md")]):
         try:
-            instructions = USER_INSTRUCTIONS_FILE.read_text(encoding="utf-8") if USER_INSTRUCTIONS_FILE.is_file() else ""
+            source = resolve_user_instructions_path(USER_INSTRUCTIONS_FILE)
+            instructions = source.read_text(encoding="utf-8") if source.is_file() else ""
+            exists = source.is_file()
         except (OSError, UnicodeDecodeError) as exc:
             raise HTTPException(status_code=500, detail=f"无法读取自定义指令：{exc}") from exc
     return {
         "instructions": instructions,
         "path": str(USER_INSTRUCTIONS_FILE),
-        "exists": USER_INSTRUCTIONS_FILE.is_file(),
+        "exists": exists,
     }
 
 
@@ -427,9 +430,13 @@ def update_personalization_settings_api(
     response.headers["Cache-Control"] = "no-store"
     instructions = request.instructions.replace("\r\n", "\n")
     try:
-        with file_mutation_locks([USER_INSTRUCTIONS_FILE]):
+        with file_mutation_locks([USER_INSTRUCTIONS_FILE, USER_INSTRUCTIONS_FILE.with_name("INSTRUCTIONS.md")]):
             if instructions.strip():
                 atomic_write_text(USER_INSTRUCTIONS_FILE, instructions)
+            elif USER_INSTRUCTIONS_FILE.name == "AGENTS.md" and USER_INSTRUCTIONS_FILE.with_name("INSTRUCTIONS.md").exists():
+                # Keep the legacy document intact, but do not reactivate it
+                # when the user explicitly clears their migrated guidance.
+                atomic_write_text(USER_INSTRUCTIONS_FILE, "")
             else:
                 USER_INSTRUCTIONS_FILE.unlink(missing_ok=True)
     except OSError as exc:

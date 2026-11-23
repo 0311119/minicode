@@ -20,3 +20,7 @@
 .voice-history-copy .voice-recording-error { color: var(--text-muted); }
 .voice-dictionary-entry { display: flex; align-items: center; gap: 8px; padding: 8px 20px 8px 36px; }
 .voice-dictionary-entry input { flex: 1; min-width: 0; color: var(--text-primary); padding: 7px 10px; font-size: var(--text-sm); }
+
+.voice-history-row[data-selected="true"] .voice-history-transcript { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.voice-history-show-all { padding: 8px 16px; }
+.voice-history-show-all button { padding: 0; font-size: var(--text-sm); }

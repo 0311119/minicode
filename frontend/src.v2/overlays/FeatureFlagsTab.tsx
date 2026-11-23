@@ -124,7 +124,7 @@ export const FeatureFlagsTab = ({ active = true, searchTarget }: { active?: bool
   const visibleFlags = flags.filter((flag) => flagGroup(flag) === group);
 
   const saveFlag = async (flag: FeatureFlagEntry, nextDraft: DraftOverride) => {
-    if (flag.source === "env") return;
+    if (flag.source === "env" || flag.source === "managed") return;
     if (operationRef.current) return;
     operationRef.current = "save";
     setDrafts((current) => ({ ...current, [flag.name]: nextDraft }));
@@ -180,6 +180,8 @@ export const FeatureFlagsTab = ({ active = true, searchTarget }: { active?: bool
         {visibleFlags.map((flag) => {
           const draft = drafts[flag.name] ?? overrideToDraft(flag.override);
           const lockedByEnv = flag.source === "env";
+          const lockedByPolicy = flag.source === "managed";
+          const locked = lockedByEnv || lockedByPolicy;
           return (
             <div key={flag.name} className="feature-flag-row" style={flagRowStyle} title={flagLabels[flag.name] ? tr(flagLabels[flag.name].description) : undefined}>
               <div style={{ minWidth: 0 }}>
@@ -191,12 +193,12 @@ export const FeatureFlagsTab = ({ active = true, searchTarget }: { active?: bool
                   className="settings-select"
                   align="end"
                   ariaLabel={tr("覆盖 {v0}", { v0: flagTitle(flag, tr) })}
-                  title={lockedByEnv && flag.env_var ? tr("由 {v0} 管理", { v0: flag.env_var }) : tr("{v0} · 默认{v1}", { v0: flag.name, v1: flag.default ? tr("开启") : tr("关闭") })}
-                  value={lockedByEnv ? "default" : draft}
-                  disabled={lockedByEnv || busy}
+                  title={lockedByPolicy ? tr("此值由管理员策略管理。") : lockedByEnv && flag.env_var ? tr("由 {v0} 管理", { v0: flag.env_var }) : tr("{v0} · 默认{v1}", { v0: flag.name, v1: flag.default ? tr("开启") : tr("关闭") })}
+                  value={locked ? "default" : draft}
+                  disabled={locked || busy}
                   onValueChange={(value) => void saveFlag(flag, value as DraftOverride)}
                 >
-                  <option value="default">{lockedByEnv ? tr("环境变量 · {v0}", { v0: flag.enabled ? tr("开启") : tr("关闭") }) : tr("默认 · {v0}", { v0: flag.default ? tr("开启") : tr("关闭") })}</option>
+                  <option value="default">{lockedByPolicy ? `${tr("受管理")} · ${flag.enabled ? tr("开启") : tr("关闭")}` : lockedByEnv ? tr("环境变量 · {v0}", { v0: flag.enabled ? tr("开启") : tr("关闭") }) : tr("默认 · {v0}", { v0: flag.default ? tr("开启") : tr("关闭") })}</option>
                   <option value="on">{tr("开启")}</option>
                   <option value="off">{tr("关闭")}</option>
                 </SelectMenu>

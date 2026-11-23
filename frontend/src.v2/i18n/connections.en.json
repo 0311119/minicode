@@ -109,5 +109,10 @@
   "你正在通过 AWS GovCloud 使用 MiniCode。请在继续前阅读应用配置和安全指引。": "You are using MiniCode with AWS GovCloud. Please ensure you or your administrator have read the application configuration and security guidance before proceeding.",
   "应用配置和安全指引": "Application configuration and security guidance",
   "再次检查": "Check again",
-  "知悉": "Acknowledge"
+  "知悉": "Acknowledge",
+  "主机名": "Hostname",
+  "SSH 端口": "SSH port",
+  "（可选）": "(optional)",
+  "无需认证": "No Auth",
+  "SSH 身份验证方式": "SSH authentication method"
 }

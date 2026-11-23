@@ -1,7 +1,7 @@
 .settings-storage-page {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 40px;
 }
 
 .settings-storage-overview > .settings-section-heading {
@@ -9,7 +9,7 @@
 }
 
 .settings-storage-overview {
-  margin-bottom: 24px;
+  margin-bottom: 0;
 }
 
 .settings-storage-overview .settings-group-title {

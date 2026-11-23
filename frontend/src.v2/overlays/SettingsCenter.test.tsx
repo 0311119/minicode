@@ -1024,7 +1024,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     expect(within(page).getAllByRole("heading", { level: 2 })).toHaveLength(1);
     expect(screen.getByRole("heading", { name: "开源许可证", level: 2 })).toBeTruthy();
     expect(page.scrollTop).toBe(0);
-    fireEvent.click(within(page).getByRole("button", { name: "常规", exact: true }));
+    fireEvent.click(within(page).getByRole("button", { name: "返回", exact: true }));
     expect(screen.getByRole("heading", { name: "常规", level: 1 })).toBeTruthy();
     expect(page.scrollTop).toBe(210);
     expect(useAppStore.getState().draft).toBe("Original unsent draft");
@@ -1180,11 +1180,13 @@ describe("SettingsCenter reasoning effort visibility", () => {
   });
 
   it("opens the Source local environment project list without extra diagnostic controls", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ projects: [{ path: "C:/demo", name: "Demo" }] }), { status: 200 })));
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL) => new Response(JSON.stringify(String(url).includes("workspace_root=")
+      ? { configs: [], project_environments: [], inherited_environments: [], default_config_path: "C:/demo/.minicode/environments/environment.toml", worktree_path: "C:/demo" }
+      : { projects: [{ path: "C:/demo", name: "Demo" }] }), { status: 200 })));
     render(<SettingsCenter />);
 
     fireEvent.click(screen.getByRole("button", { name: "环境" }));
-    expect(await screen.findByRole("button", { name: "Demo" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "创建项目环境 Demo" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "打开运行状态" })).toBeNull();
     expect(screen.queryByText("运行环境")).toBeNull();
     expect(useAppStore.getState().settingsOpen).toBe(true);

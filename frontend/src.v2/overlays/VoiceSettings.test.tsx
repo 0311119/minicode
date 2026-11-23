@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { VoiceSettings } from "./VoiceSettings";
+import { pushToast } from "./ToastContainer";
 import { useAppStore } from "../stores";
 import { defaultWorkbenchPreferences } from "../lib/workbench-preferences";
 import type { DictationHotkeyState } from "../desktop/runtime";
@@ -269,4 +270,68 @@ it("refreshes service capability and the local recording list on focus only whil
   expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/status"))).toHaveLength(2);
   expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/recordings"))).toHaveLength(2);
   expect(useAppStore.getState().draft).toBe("keep current draft");
+});
+
+it("plays the selected local recording and releases its audio when stopped or the page is hidden", async () => {
+  const player = { play: vi.fn(async () => {}), pause: vi.fn(), removeAttribute: vi.fn(), onended: null as null | (() => void), onerror: null as null | (() => void) };
+  const audio = vi.fn(function () { return player; });
+  vi.stubGlobal("Audio", audio);
+  Object.defineProperty(URL, "createObjectURL", { configurable: true, value: vi.fn(() => "blob:local-recording") });
+  Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation((url, options) => String(url).endsWith("/audio") ? Promise.resolve(new Response(new Blob(["audio"], { type: "audio/webm" }))) : original(url, options));
+  const view = render(<VoiceSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: /^播放 .* 的录音$/ }));
+  await waitFor(() => expect(player.play).toHaveBeenCalledOnce());
+  expect(audio).toHaveBeenCalledWith("blob:local-recording");
+  expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith("/original-audio-id/audio"))).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: /^停止播放 .* 的录音$/ }));
+  expect(player.pause).toHaveBeenCalledOnce();
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:local-recording");
+  fireEvent.click(screen.getByRole("button", { name: /^播放 .* 的录音$/ }));
+  await waitFor(() => expect(player.play).toHaveBeenCalledTimes(2));
+  view.rerender(<VoiceSettings active={false} />);
+  expect(player.pause).toHaveBeenCalledTimes(2);
+  expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2);
+  expect(mediaDevices.getUserMedia).not.toHaveBeenCalled();
+  expect(useAppStore.getState().draft).toBe("keep current draft");
+});
+
+it("retires an audio read on navigation before it can create a player", async () => {
+  let release!: (response: Response) => void;
+  let signal!: AbortSignal;
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation((url, options) => String(url).endsWith("/audio") ? new Promise(resolve => { release = resolve; signal = options!.signal!; }) : original(url, options));
+  vi.stubGlobal("Audio", vi.fn());
+  const view = render(<VoiceSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: /^播放 .* 的录音$/ }));
+  await waitFor(() => expect(release).toBeTypeOf("function"));
+  view.rerender(<VoiceSettings active={false} />);
+  expect(signal.aborted).toBe(true);
+  await act(async () => release(new Response(new Blob(["retired audio"]))));
+  expect(Audio).not.toHaveBeenCalled();
+});
+
+it("shows a real playback failure and restores the play control", async () => {
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation((url, options) => String(url).endsWith("/audio") ? Promise.resolve(new Response("missing recording", { status: 404 })) : original(url, options));
+  render(<VoiceSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: /^播放 .* 的录音$/ }));
+  await waitFor(() => expect(pushToast).toHaveBeenCalledWith("无法播放此录音", "error"));
+  expect(screen.queryByRole("button", { name: /^停止播放/ })).toBeNull();
+});
+
+it("shows all recordings only when clearing an actual selected-recording view", async () => {
+  recordings = Array.from({ length: 22 }, (_, i) => ({ ...recording, id: `audio-${i}`, text: `Transcript ${i}` }));
+  const showAll = vi.fn();
+  const view = render(<VoiceSettings recordingId="audio-21" onShowAllRecordings={showAll} />);
+  await screen.findByText("Transcript 21");
+  expect(screen.queryByText("Transcript 0")).toBeNull();
+  expect(document.querySelectorAll('.voice-history-row[data-selected="true"]')).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "显示所有录音" }));
+  expect(showAll).toHaveBeenCalledOnce();
+  view.rerender(<VoiceSettings />);
+  expect(document.querySelectorAll(".voice-history-row")).toHaveLength(20);
+  expect(screen.queryByRole("button", { name: "显示所有录音" })).toBeNull();
+  expect(screen.queryByText("Transcript 21")).toBeNull();
 });

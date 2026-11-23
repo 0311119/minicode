@@ -35,7 +35,9 @@ beforeEach(() => {
 afterEach(cleanup);
 
 async function createEnvironment() {
-  fireEvent.click(await screen.findByRole("button", { name: "创建项目环境 App" }));
+  const create = await screen.findByRole("button", { name: "创建项目环境 App" });
+  await waitFor(() => expect(create).toHaveProperty("disabled", false));
+  fireEvent.click(create);
   await screen.findByRole("heading", { name: "编辑本地环境" });
 }
 
@@ -105,5 +107,108 @@ it("retries an actual project-list failure without making the error into an empt
   fireEvent.click(screen.getByRole("button", { name: "重试" }));
   await screen.findByRole("button", { name: "创建项目环境 App" });
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(fetchSettings).toHaveBeenCalledTimes(2);
+  expect(fetchSettings.mock.calls.filter(([url]) => !new URL(url).searchParams.has("workspace_root"))).toHaveLength(2);
+});
+
+it("surfaces per-file invalid TOML diagnostics and inherited .codex environments from the backend discovery payload", async () => {
+  const brokenPath = `${root}/.minicode/environments/broken.toml`;
+  const codexInherited = "C:/repo/.codex/environments/environment.toml";
+  fetchSettings.mockImplementation(async (input) => {
+    const url = new URL(input);
+    if (url.searchParams.has("workspace_root")) {
+      return response({
+        workspace_root: root,
+        configs: [],
+        project_environments: [{
+          type: "error",
+          config_path: brokenPath,
+          file_name: "broken.toml",
+          revision: "broken-rev",
+          environment: null,
+          error: { code: "invalid_environment_toml", message: "Unclosed array literal in broken.toml" },
+        }],
+        inherited_environments: [{
+          type: "success",
+          config_path: codexInherited,
+          file_name: "environment.toml",
+          source_folder_name: "repo",
+          inherited: true,
+          config_dir_kind: "codex",
+          revision: "codex-rev",
+          environment: { version: 2, name: "Inherited Codex Env", setup: { script: "echo codex" }, cleanup: { script: "" }, actions: [] },
+        }],
+        selected_config_path: codexInherited,
+        default_config_path: path,
+        worktree_path: "",
+      });
+    }
+    return response({ projects: [{ path: root, name: "App", owner: "khalil-wu" }] });
+  });
+  render(<SourceEnvironmentsTab />);
+  const inherited = await screen.findByRole("button", { name: "显示继承的环境" });
+  expect(inherited.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByRole("button", { name: "查看来自 repo 的环境 Inherited Codex Env" })).toBeNull();
+  expect(screen.getByText("khalil-wu")).toBeTruthy();
+  fireEvent.click(inherited);
+  expect(screen.getByRole("button", { name: "查看来自 repo 的环境 Inherited Codex Env" })).toBeTruthy();
+  expect(screen.getByText("来自 repo · environment.toml")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "查看环境 broken.toml" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("broken.toml");
+  expect(alert.textContent).toContain("Unclosed array literal in broken.toml");
+  expect(screen.queryByText("Inherited Codex Env")).toBeNull();
+  expect(screen.queryByText("尚未配置本地环境。")).toBeNull();
+});
+
+
+it("opens one environment summary, hides empty lifecycle tabs and expands multiline commands", async () => {
+  saved.environment = { version: 1, name: "App environment", setup: { script: "npm install" }, cleanup: { script: "" }, actions: [{ name: "Run", command: "npm build\nnpm start", icon: "run" }] };
+  render(<SourceEnvironmentsTab />);
+  fireEvent.click(await screen.findByRole("button", { name: "查看环境 App environment" }));
+  await screen.findByRole("heading", { name: "App environment" });
+  expect(screen.queryByRole("tablist", { name: "清理脚本" })).toBeNull();
+  fireEvent.click(within(screen.getByRole("tablist", { name: "设置脚本" })).getByRole("tab", { name: "Linux" }));
+  expect(screen.getByText("没有平台覆盖，使用默认脚本")).toBeTruthy();
+  const expand = screen.getByRole("button", { name: "Run" });
+  expect(expand.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(expand);
+  expect(document.getElementById(expand.getAttribute("aria-controls")!)?.textContent).toBe("npm build\nnpm start");
+});
+
+it("ignores a project-registry read that finishes after a newer visible read", async () => {
+  let finish!: (value: Response) => void;
+  fetchSettings.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+  const view = render(<SourceEnvironmentsTab />);
+  view.rerender(<SourceEnvironmentsTab active={false} />);
+  view.rerender(<SourceEnvironmentsTab active />);
+  await screen.findByRole("button", { name: "创建项目环境 App" });
+  await act(async () => finish(response({ projects: [{ path: "C:/stale", name: "Stale" }] })));
+  expect(screen.queryByText("Stale")).toBeNull();
+  expect(screen.getByRole("button", { name: "创建项目环境 App" })).toBeTruthy();
+});
+
+it("ignores a hidden editor read and retains the editor draft loaded after reopening", async () => {
+  let finish!: (value: Response) => void;
+  const handler = fetchSettings.getMockImplementation()!;
+  let delayed = true;
+  fetchSettings.mockImplementation((input, init) => {
+    if (new URL(input).searchParams.has("config_path") && delayed) {
+      delayed = false;
+      return new Promise<Response>(resolve => { finish = resolve; });
+    }
+    return handler(input, init);
+  });
+  const view = render(<SourceEnvironmentsTab />);
+  const create = await screen.findByRole("button", { name: "创建项目环境 App" });
+  await waitFor(() => expect(create).toHaveProperty("disabled", false));
+  fireEvent.click(create);
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  view.rerender(<SourceEnvironmentsTab active={false} />);
+  view.rerender(<SourceEnvironmentsTab active />);
+  const reopen = await screen.findByRole("button", { name: "创建本地环境" });
+  fireEvent.click(reopen);
+  const input = await screen.findByRole("textbox", { name: "环境名称" });
+  fireEvent.change(input, { target: { value: "New draft" } });
+  await act(async () => finish(response({ ...saved, environment: { version: 1, name: "Late document", setup: { script: "" }, cleanup: { script: "" }, actions: [] } })));
+  expect(screen.getByRole("textbox", { name: "环境名称" })).toHaveProperty("value", "New draft");
 });

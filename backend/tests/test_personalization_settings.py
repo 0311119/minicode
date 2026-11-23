@@ -89,3 +89,71 @@ def test_personalization_settings_save_and_discover_full_local_instructions(
     assert project.path == project_file
     assert project.content == project_instructions[:16]
     assert authored in bundle.rendered_markdown
+
+
+def test_global_agents_migration_preserves_legacy_and_uses_same_prompt_owner(tmp_path, monkeypatch):
+    from backend.agent.user_instructions import canonical_user_instructions_path
+
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    canonical = canonical_user_instructions_path(user_dir)
+    legacy = user_dir / "INSTRUCTIONS.md"
+    legacy.write_text("Legacy authored guidance", encoding="utf-8")
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    project = workspace / "AGENTS.md"
+    project.write_text("Independent project guidance", encoding="utf-8")
+    monkeypatch.setattr(routes_llm, "USER_INSTRUCTIONS_FILE", canonical)
+    monkeypatch.setattr(instruction_discovery, "get_minicode_config_home_dir", lambda: user_dir)
+    monkeypatch.setattr(instruction_discovery, "_get_managed_minicode_dir", lambda: tmp_path / "managed")
+    instruction_discovery.clear_guideline_cache()
+
+    initial = routes_llm.get_personalization_settings_api(Response())
+    assert initial == {"path": str(canonical), "instructions": "Legacy authored guidance", "exists": True}
+    assert not canonical.exists()
+    bundle = instruction_discovery.load_project_guideline_bundle(workspace)
+    assert next(block.path for block in bundle.blocks if block.source_kind == "user_instruction") == legacy
+
+    saved = routes_llm.update_personalization_settings_api(
+        PersonalizationUpdateRequest(instructions="Canonical guidance"), Response(),
+    )
+    assert saved == {"path": str(canonical), "instructions": "Canonical guidance", "exists": True}
+    assert legacy.read_text() == "Legacy authored guidance"
+    bundle = instruction_discovery.load_project_guideline_bundle(workspace)
+    user = next(block for block in bundle.blocks if block.source_kind == "user_instruction")
+    assert user.path == canonical
+    assert user.content == "Canonical guidance"
+    assert "Legacy authored guidance" not in bundle.rendered_markdown
+    assert "Independent project guidance" in bundle.rendered_markdown
+
+    cleared = routes_llm.update_personalization_settings_api(
+        PersonalizationUpdateRequest(instructions=" \n"), Response(),
+    )
+    assert cleared == {"path": str(canonical), "instructions": "", "exists": True}
+    assert canonical.read_text() == ""
+    assert legacy.read_text() == "Legacy authored guidance"
+    assert project.read_text() == "Independent project guidance"
+    bundle = instruction_discovery.load_project_guideline_bundle(workspace)
+    assert "Legacy authored guidance" not in bundle.rendered_markdown
+    assert "Canonical guidance" not in bundle.rendered_markdown
+    assert "Independent project guidance" in bundle.rendered_markdown
+
+
+def test_existing_global_agents_wins_without_touching_either_file(tmp_path, monkeypatch):
+    canonical = tmp_path / "AGENTS.md"
+    canonical.write_text("Already canonical", encoding="utf-8")
+    legacy = tmp_path / "INSTRUCTIONS.md"
+    legacy.write_text("Keep legacy bytes", encoding="utf-8")
+    monkeypatch.setattr(routes_llm, "USER_INSTRUCTIONS_FILE", canonical)
+    assert routes_llm.get_personalization_settings_api(Response())["instructions"] == "Already canonical"
+    assert legacy.read_text() == "Keep legacy bytes"
+
+
+def test_global_agents_without_legacy_retains_empty_delete_behavior(tmp_path, monkeypatch):
+    canonical = tmp_path / "AGENTS.md"
+    monkeypatch.setattr(routes_llm, "USER_INSTRUCTIONS_FILE", canonical)
+    routes_llm.update_personalization_settings_api(PersonalizationUpdateRequest(instructions="Guidance"), Response())
+    assert canonical.read_text() == "Guidance"
+    assert routes_llm.update_personalization_settings_api(PersonalizationUpdateRequest(instructions=""), Response())["exists"] is False
+    assert not canonical.exists()

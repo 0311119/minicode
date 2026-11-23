@@ -88,6 +88,19 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   }, [settingsOpen]);
 
   const activeTab = useAppStore((s) => s.settingsTab);
+  const [voiceRecordingId, setVoiceRecordingId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("recording"));
+  useEffect(() => {
+    const syncRecording = () => setVoiceRecordingId(new URLSearchParams(window.location.search).get("recording"));
+    syncRecording();
+    window.addEventListener("popstate", syncRecording);
+    return () => window.removeEventListener("popstate", syncRecording);
+  }, [activeTab, settingsOpen]);
+  const showAllVoiceRecordings = () => {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("recording");
+    window.history.replaceState(window.history.state, "", url);
+    setVoiceRecordingId(null);
+  };
   const browserSettingsSection = useAppStore((s) => s.browserSettingsSection);
   const setActiveTab = useAppStore((s) => s.setSettingsTab);
   const conversationId = useAppStore((s) => s.conversationId);
@@ -518,7 +531,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
                 /></>
               )}
               {tab === "skills" && <SkillsTab active={settingsOpen && integrationOpen} search={integrationSearch} onSkillsChange={setSkillCount} />}
-              {tab === "voice" && <VoiceSettings active={settingsOpen && tab === activeTab} />}
+              {tab === "voice" && <VoiceSettings active={settingsOpen && tab === activeTab} recordingId={voiceRecordingId} onShowAllRecordings={showAllVoiceRecordings} />}
               {tab === "computerUse" && <ComputerUseSettings model={computerUse} />}
               {tab === "appshots" && <AppshotsTab active={settingsOpen && tab === activeTab} />}
               {tab === "connectors" && <ConnectorsTab search={integrationSearch} editorRequest={mcpEditorRequest}

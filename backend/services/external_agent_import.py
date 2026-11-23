@@ -16,6 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 from backend.agent.markdown_scopes import get_minicode_config_home_dir
+from backend.agent.user_instructions import canonical_user_instructions_path, resolve_user_instructions_path
 from backend.async_cleanup import to_thread_cancel_safe
 from backend.atomic_io import atomic_write_text, file_mutation_locks
 from backend.config import DATA_ROOT, SETTINGS_FILE, STATE_ROOT
@@ -548,7 +549,10 @@ class ExternalAgentImportService:
         instruction_candidates = [directory / "CLAUDE.md"] if home_scope and provider == "claude" else [root / "CLAUDE.md", directory / "CLAUDE.md"] if provider == "claude" else [root / ".cursorrules"] if workspace else []
         for source in instruction_candidates:
             if source.is_file() and source.read_text(encoding="utf-8-sig").strip():
-                result.append(ImportItem(provider, "instructions", source.name, source, target_dir / "INSTRUCTIONS.md", workspace))
+                canonical = canonical_user_instructions_path(target_dir)
+                resolved = resolve_user_instructions_path(canonical)
+                target = target_dir / "INSTRUCTIONS.md" if workspace else resolved if resolved.exists() else canonical
+                result.append(ImportItem(provider, "instructions", source.name, source, target, workspace))
                 break
         skill_roots = [directory / "skills"]
         if provider == "cursor" and home_scope:
@@ -986,14 +990,17 @@ class ExternalAgentImportService:
         return {"conversation_id": conversation_id, "message_count": len(conversation.transcript), "project_roots": [],
                 "ownership": {"conversation_id": conversation_id, "transcript_digest": digest, "imported_title": conversation.title}}
 
-    async def set_sync(self, *, enabled: bool, item_types: list[str]) -> dict:
+    async def set_sync(self, *, enabled: bool, item_types: list[str], sync_all_categories: bool | None = None) -> dict:
         if any(kind not in ITEM_TYPES for kind in item_types):
             raise ValueError("Unknown import content category.")
         async with self._import_lock:
             ledger = self._ledger()
             if enabled and not ledger.get("connections"):
                 raise ValueError("Automatic sync is available after the first successful import.")
-            ledger["sync"] = {"enabled": enabled, "item_types": list(dict.fromkeys(item_types))}
+            all_categories = (ledger.get("sync", {}).get("sync_all_categories", False)
+                              if sync_all_categories is None else sync_all_categories)
+            ledger["sync"] = {"enabled": enabled, "item_types": list(dict.fromkeys(item_types)),
+                              "sync_all_categories": all_categories}
             _write_json(self.ledger_path, ledger)
         return self.state()
 
@@ -1047,7 +1054,7 @@ class ExternalAgentImportService:
                 current_sync = self._ledger().get("sync", {})
                 if not current_sync.get("enabled"):
                     break
-                selected_types = set(current_sync["item_types"])
+                selected_types = set(ITEM_TYPES if current_sync.get("sync_all_categories") else current_sync["item_types"])
                 selected = [item["id"] for item in detected["items"] if item["supported"] and item["item_type"] in selected_types]
                 if selected:
                     results.append(await self.import_items(detected["detection_id"], selected, automatic=True))

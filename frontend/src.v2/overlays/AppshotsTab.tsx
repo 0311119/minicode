@@ -54,7 +54,7 @@ export function AppshotsTab({ active = true }: { active?: boolean }) {
             {hotkeyError && <span className="settings-row-description settings-appshots-hotkey-error" role="alert">{hotkeyError}</span>}
           </div>}</div>
           <div className="settings-row-control"><SelectMenu value={hotkey} ariaLabel={t("应用快照快捷键")} onValueChange={value => void setHotkey(value)}
-            disabled={savingHotkey} className="settings-select settings-select-regular" align="end">
+            disabled={!active || savingHotkey} className="settings-select settings-select-regular" align="end">
             <option value="DoubleCommand">⌘ + ⌘</option><option value="DoubleOption">⌥ + ⌥</option>
             <option value="DoubleShift">⇧ + ⇧</option><option value="none">{t("无")}</option>
           </SelectMenu></div>
@@ -62,24 +62,24 @@ export function AppshotsTab({ active = true }: { active?: boolean }) {
         <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("应用快照目标位置")}</div>
           <div className="settings-row-description">{t("选择使用快捷键时将应用快照发送到哪里")}</div></div>
           <div className="settings-row-control"><SelectMenu value={preferences.appshotDestination} onValueChange={value => void update({ appshotDestination: value as typeof preferences.appshotDestination })}
-            ariaLabel={t("应用快照目标位置")} optionDescriptions={destinationDescriptions} menuWidth={320} className="settings-select settings-select-regular" align="end">
+            ariaLabel={t("应用快照目标位置")} disabled={!active} optionDescriptions={destinationDescriptions} menuWidth={320} className="settings-select settings-select-regular" align="end">
             <option value="automatic">{t("自动")}</option><option value="last-chat">{t("当前聊天")}</option><option value="new-chat">{t("新聊天")}</option>
           </SelectMenu></div>
         </div>
         {miniSupported && <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("可见时使用 Mini")}</div>
           <div className="settings-row-description">{t("Mini 未显示时，应用快照会使用你选择的目标位置")}</div></div>
           <div className="settings-row-control"><button type="button" className="settings-toggle" role="switch" aria-label={t("可见时使用 Mini")}
-            aria-checked={preferences.appshotAlwaysSendToMini} data-active={preferences.appshotAlwaysSendToMini}
+            disabled={!active} aria-checked={preferences.appshotAlwaysSendToMini} data-active={preferences.appshotAlwaysSendToMini}
             onClick={() => void update({ appshotAlwaysSendToMini: !preferences.appshotAlwaysSendToMini })}><span /></button></div>
         </div>}
         <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("播放音效")}</div></div>
           <div className="settings-row-control"><button type="button" className="settings-toggle" role="switch" aria-label={t("播放应用快照音效")}
-            aria-checked={preferences.appshotSoundEnabled} data-active={preferences.appshotSoundEnabled}
+            disabled={!active} aria-checked={preferences.appshotSoundEnabled} data-active={preferences.appshotSoundEnabled}
             onClick={() => void update({ appshotSoundEnabled: !preferences.appshotSoundEnabled })}><span /></button></div>
         </div>
       </div>
-      <video className="settings-appshots-video" aria-label={t("应用快照演示视频")} autoPlay loop muted playsInline preload="auto"
-        src={`${import.meta.env.BASE_URL}appshots/appshot-demo.mp4`} />
+      {active && <video className="settings-appshots-video" aria-label={t("应用快照演示视频")} autoPlay loop muted playsInline preload="auto"
+        src={`${import.meta.env.BASE_URL}appshots/appshot-demo.mp4`} />}
     </div>
   </div>;
 }

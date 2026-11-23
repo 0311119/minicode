@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionsTab } from "./ConnectionsTab";
@@ -6,7 +7,7 @@ import { useAppStore } from "../stores";
 
 const api = vi.hoisted(() => ({ list: vi.fn(), discover: vi.fn(), save: vi.fn(), saveMany: vi.fn(), connect: vi.fn(), open: vi.fn(), remove: vi.fn(), disconnect: vi.fn(), onChanged: vi.fn() }));
 const clipboard = vi.hoisted(() => ({ copyText: vi.fn(), pushToast: vi.fn() }));
-vi.mock("../desktop/runtime", () => ({ desktop: () => ({ connections: api, platformInfo: { platform: "win32" } }) }));
+vi.mock("../desktop/runtime", () => ({ desktop: () => ({ preferences: sidebarWidthHost, connections: api, platformInfo: { platform: "win32" } }) }));
 vi.mock("../i18n", () => ({ useI18n: () => ({ t: (key: string, values: Record<string, string> = {}) => key.replace(/\{(\w+)\}/g, (_, name) => values[name]) }) }));
 vi.mock("../lib/clipboard", () => ({ copyText: clipboard.copyText }));
 vi.mock("./ToastContainer", () => ({ pushToast: clipboard.pushToast }));
@@ -44,7 +45,7 @@ describe("desktop remote connection controls", () => {
     expect(screen.getByRole("menuitemradio", { name: "默认", exact: true }).getAttribute("aria-checked")).toBe("true");
     fireEvent.click(screen.getByRole("menuitemradio", { name: "蓝色", exact: true }));
     fireEvent.change(screen.getByLabelText("显示名称"), { target: { value: "Blue server" } });
-    fireEvent.change(screen.getByLabelText("主机名或 SSH 别名"), { target: { value: "alice@blue" } });
+    fireEvent.change(screen.getByLabelText("主机名"), { target: { value: "alice@blue" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(api.save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ color: "blue", displayName: "Blue server", sshHost: "alice@blue" })));
     await waitFor(() => expect(api.connect).toHaveBeenCalledOnce());
@@ -139,16 +140,16 @@ describe("desktop remote connection controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "添加" }));
     fireEvent.click(await screen.findByRole("button", { name: "手动添加" }));
     fireEvent.change(screen.getByLabelText("显示名称"), { target: { value: "My server" } });
-    fireEvent.change(screen.getByLabelText("主机名或 SSH 别名"), { target: { value: "alice@server" } });
-    fireEvent.change(screen.getByLabelText("端口"), { target: { value: "2222" } });
+    fireEvent.change(screen.getByLabelText("主机名"), { target: { value: "alice@server" } });
+    fireEvent.change(screen.getByLabelText("SSH 端口"), { target: { value: "2222" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(api.save).toHaveBeenCalled());
     expect(api.save).toHaveBeenCalledWith(expect.objectContaining({ source: "manual", sshHost: "alice@server", sshPort: 2222 }));
     expect(api.connect).not.toHaveBeenCalled();
-    await waitFor(() => expect((screen.getByLabelText("主机名或 SSH 别名") as HTMLInputElement).value).toBe("alice@server"));
+    await waitFor(() => expect((screen.getByLabelText("主机名") as HTMLInputElement).value).toBe("alice@server"));
     expect((screen.getByLabelText("显示名称") as HTMLInputElement).value).toBe("My server");
-    expect((screen.getByLabelText("端口") as HTMLInputElement).value).toBe("2222");
-    await waitFor(() => expect(screen.getByRole("dialog", { name: "SSH 连接" }).textContent).toContain("Configuration cannot be written"));
+    expect((screen.getByLabelText("SSH 端口") as HTMLInputElement).value).toBe("2222");
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "添加 SSH 连接" }).textContent).toContain("Configuration cannot be written"));
   });
 
   it("opens discovery only after success, sorts aliases and excludes already saved alias identities", async () => {
@@ -310,7 +311,7 @@ describe("desktop remote connection controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "添加" }));
     fireEvent.click(await screen.findByRole("button", { name: "手动添加" }));
     fireEvent.change(screen.getByLabelText("显示名称"), { target: { value: "Filtered host" } });
-    fireEvent.change(screen.getByLabelText("主机名或 SSH 别名"), { target: { value: "git@github.com" } });
+    fireEvent.change(screen.getByLabelText("主机名"), { target: { value: "git@github.com" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(api.save).toHaveBeenCalledOnce();
@@ -328,7 +329,7 @@ describe("desktop remote connection controls", () => {
     expect((within(dialog).getByRole("button", { name: "添加" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(within(dialog).getByRole("button", { name: "手动添加" }));
     fireEvent.change(screen.getByLabelText("显示名称"), { target: { value: "Manual host" } });
-    fireEvent.change(screen.getByLabelText("主机名或 SSH 别名"), { target: { value: "alice@manual" } });
+    fireEvent.change(screen.getByLabelText("主机名"), { target: { value: "alice@manual" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(api.connect).toHaveBeenCalledExactlyOnceWith("actual-manual"));
     expect(api.save).toHaveBeenCalledWith(expect.objectContaining({ source: "manual", sshHost: "alice@manual" }));
@@ -356,8 +357,8 @@ describe("desktop remote connection controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "编辑连接" }));
     expect((screen.getByLabelText("SSH 别名") as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByLabelText("SSH 别名") as HTMLInputElement).value).toBe("prod");
-    expect(screen.queryByLabelText("端口")).toBeNull();
-    expect(screen.queryByLabelText("身份验证")).toBeNull();
+    expect(screen.queryByLabelText("SSH 端口")).toBeNull();
+    expect(screen.queryByRole("group", { name: "SSH 身份验证方式" })).toBeNull();
     fireEvent.change(screen.getByLabelText("显示名称"), { target: { value: "Production renamed" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -458,7 +459,7 @@ describe("desktop remote connection controls", () => {
     expect(edit.disabled).toBe(false);
     fireEvent.click(edit);
     expect(screen.queryByRole("dialog", { name: "Connected" })).toBeNull();
-    expect(screen.getByRole("dialog", { name: "SSH 连接" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "编辑连接" })).toBeTruthy();
     expect((screen.getByLabelText("SSH 别名") as HTMLInputElement).value).toBe("prod");
   });
 

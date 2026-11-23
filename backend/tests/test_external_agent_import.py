@@ -174,7 +174,7 @@ async def test_detect_select_import_reaches_native_consumers_without_modifying_s
     assert all(path.read_bytes() == original[path] for path in original)
     assert not (home / "executed").exists()
     assert (service.config_home / "skills" / "source-skill" / "scripts" / "helper.py").is_file()
-    assert (service.config_home / "INSTRUCTIONS.md").read_text() == "Use the actual project conventions."
+    assert (service.config_home / "AGENTS.md").read_text() == "Use the actual project conventions."
     from backend.agent.instruction_discovery import load_project_guidelines
     assert "Use the actual project conventions." in load_project_guidelines(project)
 
@@ -220,14 +220,14 @@ async def test_sync_updates_owned_content_preserves_local_edits_and_obeys_pause(
     write(settings, {"env": {"IMPORTED": "v2", "KEEP": "source"}})
     synced = await service.sync_connected()
     assert synced and all(result["status"] == "success" for result in synced[0]["results"])
-    assert (service.config_home / "INSTRUCTIONS.md").read_text() == "Source v2"
+    assert (service.config_home / "AGENTS.md").read_text() == "Source v2"
     saved = read_json(service.settings_file)["shell_environment_policy"]["set"]
     assert saved == {"IMPORTED": "v2", "KEEP": "user setting"}
-    (service.config_home / "INSTRUCTIONS.md").write_text("User edited target")
+    (service.config_home / "AGENTS.md").write_text("User edited target")
     source.write_text("Source v3")
     synced = await service.sync_connected()
     assert synced[0]["results"][0]["status"] == "skipped"
-    assert (service.config_home / "INSTRUCTIONS.md").read_text() == "User edited target"
+    assert (service.config_home / "AGENTS.md").read_text() == "User edited target"
     assert await service.sync_connected() == []
     await service.set_sync(enabled=False, item_types=["instructions"])
     source.write_text("Source v4")
@@ -461,7 +461,7 @@ async def test_pausing_sync_during_detection_prevents_the_later_import(migration
     finally:
         release.set()
     assert await pending == []
-    assert (service.config_home / "INSTRUCTIONS.md").read_text() == "source version one"
+    assert (service.config_home / "AGENTS.md").read_text() == "source version one"
 
 
 @pytest.mark.asyncio
@@ -532,7 +532,7 @@ async def test_registered_sync_worker_consumes_saved_preferences_and_stops_its_a
     finally:
         await routes_import.stop_import_sync()
     assert task.done() and routes_import._sync_task is None
-    assert (service.config_home / "INSTRUCTIONS.md").read_text() == "version two"
+    assert (service.config_home / "AGENTS.md").read_text() == "version two"
     assert source.read_text() == "version two"
     assert service.state()["history"][0]["automatic"] is True
     assert "workspace_root" not in service.state()["history"][0]
@@ -629,3 +629,24 @@ async def test_detect_and_import_emit_structured_codex_classification_and_unsupp
     assert service.state()["sync"]["last_error"] == "Background sync failure"
     assert service.state()["sync"]["last_error_code"] == "sync_failed"
     assert service.state()["sync"]["last_error_at"]
+
+
+@pytest.mark.asyncio
+async def test_sync_all_categories_survives_pause_and_includes_newly_available_categories(migration):
+    service, home, _project, _ = migration
+    write(home / ".claude" / "CLAUDE.md", "Initial instructions")
+    detected = service.detect(provider_ids=["claude"])
+    await service.import_items(detected["detection_id"], [item["id"] for item in detected["items"] if item["supported"]])
+    await service.set_sync(enabled=True, item_types=["instructions"], sync_all_categories=True)
+    await service.set_sync(enabled=False, item_types=["instructions"])
+    assert service.state()["sync"]["sync_all_categories"] is True
+    write(home / ".claude" / "settings.json", {"env": {"LATER_CATEGORY": "included"}})
+    assert await service.sync_connected() == []
+    await service.set_sync(enabled=True, item_types=["instructions"])
+    result = await service.sync_connected()
+    assert any(item["item_type"] == "settings" and item["status"] == "success" for batch in result for item in batch["results"])
+    assert read_json(service.settings_file)["shell_environment_policy"]["set"]["LATER_CATEGORY"] == "included"
+    await service.set_sync(enabled=True, item_types=["instructions"], sync_all_categories=False)
+    write(home / ".claude" / "settings.json", {"env": {"LATER_CATEGORY": "excluded"}})
+    await service.sync_connected()
+    assert read_json(service.settings_file)["shell_environment_policy"]["set"]["LATER_CATEGORY"] == "included"

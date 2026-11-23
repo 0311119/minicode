@@ -33,5 +33,14 @@
   "操作平台 {index}": "Action {index} platforms",
   "所有平台": "All platforms",
   "移除操作 {index}": "Remove action {index}",
-  "测试": "Test"
+  "测试": "Test",
+  "查看来自 {source} 的环境 {name}": "View {name} from {source}",
+  "查看环境 {name}": "View {name}",
+  "环境需要处理": "Environment needs attention",
+  "来自 {source} · {fileName}": "From {source} · {fileName}",
+  "继承的环境（{count}）": "Inherited environments ({count})",
+  "隐藏继承的环境": "Hide inherited environments",
+  "显示继承的环境": "Show inherited environments",
+  "没有平台覆盖，使用默认脚本": "No platform override. Using the default script",
+  "此平台未配置脚本": "No script configured for this platform"
 }

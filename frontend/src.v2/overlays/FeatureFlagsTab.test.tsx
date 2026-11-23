@@ -66,4 +66,18 @@ describe("FeatureFlagsTab loading", () => {
     expect(screen.queryByText(/reactive_compact · default on/)).toBeNull();
     expect(screen.queryByText("Local overrides for experimental runtime and UI surfaces. Environment variables still win.")).toBeNull();
   });
+
+  it("shows the authoritative managed value and prevents an ineffective policy write", async () => {
+    const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ flags: [{ name: "reactive_compact", default: true, enabled: false, source: "managed", override: true, managed_value: false }] }), text: async () => "" });
+    vi.stubGlobal("fetch", fetch);
+    render(<FeatureFlagsTab />);
+    await screen.findByText("响应式上下文压缩");
+    const control = screen.getByLabelText("覆盖 响应式上下文压缩");
+    expect(control).toHaveProperty("disabled", true);
+    expect(control).toHaveProperty("value", "default");
+    expect(screen.getByRole("button", { name: "覆盖 响应式上下文压缩，当前：受管理 · 关闭" })).toHaveProperty("disabled", true);
+    fireEvent.change(control, { target: { value: "on" } });
+    expect(fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+  });
+
 });

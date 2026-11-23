@@ -1033,7 +1033,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
 }
 
 .settings-center-main :where(input, select, textarea, .settings-state-pill) {
-  font-family: var(--font-ui) !important;
+  font-family: var(--font-ui);
   letter-spacing: 0;
 }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Copy, Download, MoreHorizontal, Plus, Trash2, X } from "../lib/icons";
+import { ChevronDown, ChevronRight, Copy, Download, MoreHorizontal, Play, Plus, Square, Trash2, X } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { saveDictationPreferences } from "../lib/dictation-preferences";
@@ -7,13 +7,13 @@ import type { DictationPreferences } from "../lib/workbench-preferences";
 import { SelectMenu } from "../components/SelectMenu";
 import { ContextMenu } from "../components/ContextMenu";
 import { desktop, type DictationHotkeyState } from "../desktop/runtime";
-import { fetchVoiceService, listDictationRecordings, deleteDictationRecording, downloadDictationRecording, transcribeDictationRecording, type DictationRecording } from "../protocol/voice";
+import { fetchVoiceService, fetchDictationRecordingAudio, listDictationRecordings, deleteDictationRecording, downloadDictationRecording, transcribeDictationRecording, type DictationRecording } from "../protocol/voice";
 import { useVoiceService } from "../hooks/useVoiceService";
 import { pushToast } from "./ToastContainer";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import "./VoiceSettings.css";
 
-export function VoiceSettings({ active = true }: { active?: boolean }) {
+export function VoiceSettings({ active = true, recordingId, onShowAllRecordings }: { active?: boolean; recordingId?: string | null; onShowAllRecordings?: () => void }) {
   const { t: tr, locale } = useI18n();
   const settings = useAppStore((state) => state.workbenchPreferences);
   const update = (patch: Partial<DictationPreferences>) => { void saveDictationPreferences(patch).catch(reason => pushToast(reason instanceof Error ? reason.message : String(reason), "error")); };
@@ -25,6 +25,43 @@ export function VoiceSettings({ active = true }: { active?: boolean }) {
   const { service, error: serviceError, refresh: refreshService } = useVoiceService(active);
   const [history, setHistory] = useState<DictationRecording[]>([]);
   const [historyError, setHistoryError] = useState("");
+  const [playback, setPlayback] = useState<{ id: string; loading: boolean } | null>(null);
+  const playbackOwner = useRef<{ id: string; controller: AbortController; audio?: HTMLAudioElement; url?: string } | null>(null);
+  const stopPlayback = useCallback(() => {
+    const owner = playbackOwner.current;
+    playbackOwner.current = null;
+    owner?.controller.abort();
+    if (owner?.audio) { owner.audio.onended = null; owner.audio.onerror = null; owner.audio.pause(); owner.audio.removeAttribute("src"); }
+    if (owner?.url) URL.revokeObjectURL(owner.url);
+    setPlayback(null);
+  }, []);
+  useEffect(() => () => stopPlayback(), [active, recordingId, stopPlayback]);
+  const playRecording = async (record: DictationRecording) => {
+    if (!active) return;
+    const wasPlaying = playbackOwner.current?.id === record.id;
+    stopPlayback();
+    if (wasPlaying) return;
+    const owner = { id: record.id, controller: new AbortController() } as NonNullable<typeof playbackOwner.current>;
+    playbackOwner.current = owner;
+    setPlayback({ id: record.id, loading: true });
+    const failed = () => {
+      if (playbackOwner.current !== owner) return;
+      stopPlayback();
+      pushToast(locale === "en-US" ? "Couldn’t play this recording" : "无法播放此录音", "error");
+    };
+    try {
+      const bytes = await fetchDictationRecordingAudio(record.id, owner.controller.signal);
+      if (playbackOwner.current !== owner) return;
+      owner.url = URL.createObjectURL(bytes);
+      owner.audio = new Audio(owner.url);
+      owner.audio.onended = () => { if (playbackOwner.current === owner) stopPlayback(); };
+      owner.audio.onerror = failed;
+      await owner.audio.play();
+      if (playbackOwner.current === owner) setPlayback({ id: record.id, loading: false });
+    } catch { failed(); }
+  };
+  const visibleHistory = recordingId ? history.filter(record => record.id === recordingId) : history.slice(0, 20);
+  const recordingTimestamp = (record: DictationRecording) => new Date(record.created_at * 1000).toLocaleString(locale, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   const [revision, setRevision] = useState(0);
   const [native, setNative] = useState<DictationHotkeyState | null>(null);
   const [advanced, setAdvanced] = useState(false);
@@ -95,7 +132,7 @@ export function VoiceSettings({ active = true }: { active?: boolean }) {
     try {
       if (action === "copy") await navigator.clipboard.writeText(record.text);
       else if (action === "download") await downloadDictationRecording(record);
-      else if (action === "delete") await deleteDictationRecording(record.id);
+      else if (action === "delete") { if (playbackOwner.current?.id === record.id) stopPlayback(); await deleteDictationRecording(record.id); }
       else {
         const configured = await fetchVoiceService(settings.speechProvider, settings.speechModel);
         if (!settings.speechEnabled || !configured.can_attempt) throw new Error(configured.reason);
@@ -139,19 +176,23 @@ export function VoiceSettings({ active = true }: { active?: boolean }) {
       </>}
       {native?.error && <p className="voice-settings-error" role="alert">{native.error}</p>}
       <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("语言")}</div><div className="settings-row-description">{tr("按录音语言识别，也可以指定常用语言。")}</div></div>
-        <SelectMenu ariaLabel={tr("语音语言")} className="settings-select" align="end" value={settings.speechLanguage} onValueChange={value => update({ speechLanguage: value })}><option value="">{tr("自动识别")}</option><option value="zh">{tr("中文")}</option><option value="en">English</option><option value="ja">{tr("日本語")}</option></SelectMenu></div>
-      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("最近的录音")}</div><div className="settings-row-description">{tr("最近 20 段录音保存在这台设备上。")}</div></div></div>
+        <SelectMenu ariaLabel={tr("语音语言")} className="settings-select" align="end" disabled={!active} value={settings.speechLanguage} onValueChange={value => update({ speechLanguage: value })}><option value="">{tr("自动识别")}</option><option value="zh">{tr("中文")}</option><option value="en">English</option><option value="ja">{tr("日本語")}</option></SelectMenu></div>
+      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("最近的录音")}</div><div className="settings-row-description">{history.length === 0 ? (locale === "en-US" ? "No recordings yet" : "还没有录音") : tr("最近 20 段录音保存在这台设备上。")}</div></div></div>
       {historyError && <div className="voice-settings-observation"><p role="alert">{historyError}</p><button type="button" className="settings-action-button" onClick={changed}>{tr("重试")}</button></div>}
-      {history.map(record => <div key={record.id} className="voice-history-row">
+      {visibleHistory.map(record => <div key={record.id} className="voice-history-row" data-selected={record.id === recordingId}>
         <div className="voice-history-copy"><span className="voice-history-transcript">{record.text || (record.status === "cancelled" ? tr("录音已取消") : record.status === "interrupted" ? tr("录音已中断") : tr("录音已保存"))}</span>
-          <time className="voice-history-time" dateTime={new Date(record.created_at * 1000).toISOString()}>{new Date(record.created_at * 1000).toLocaleString(locale, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</time>
+          <time className="voice-history-time" dateTime={new Date(record.created_at * 1000).toISOString()}>{recordingTimestamp(record)}</time>
           {record.error && <p className="voice-recording-error">{record.error}</p>}</div>
         <div className="voice-history-actions">
+          <button type="button" className="settings-icon-button" aria-pressed={playback?.id === record.id} aria-busy={playback?.id === record.id && playback.loading}
+            aria-label={locale === "en-US" ? `${playback?.id === record.id ? "Stop playing" : "Play"} recording from ${recordingTimestamp(record)}` : `${playback?.id === record.id ? "停止播放" : "播放"} ${recordingTimestamp(record)} 的录音`}
+            disabled={!active} onClick={() => void playRecording(record)}>{playback?.id === record.id ? <Square size={16} /> : <Play size={16} />}</button>
           {record.text && <button type="button" className="settings-icon-button" aria-label={tr("复制转录文字")} title={tr("复制转录文字")} disabled={busy !== null} onClick={() => void runAction(record, "copy")}><Copy size={16} /></button>}
           {!record.text && settings.speechEnabled && service?.can_attempt && <button type="button" className="settings-action-button" aria-label={tr("重新转录")} aria-busy={busy === record.id} disabled={busy !== null} onClick={() => void runAction(record, "retry")}>{busy === record.id && <span className="settings-refresh-spinner" role="status" aria-label={tr("正在处理录音")}><SettingsSourceIcon icon="spinner" size={12} /></span>}{tr("重试")}</button>}
           <button type="button" className="settings-icon-button" aria-label={tr("录音操作")} disabled={busy !== null} onClick={event => setMenu({ record, anchor: event.currentTarget })}><MoreHorizontal size={16} /></button>
         </div>
       </div>)}
+      {recordingId && <div className="voice-history-show-all"><button type="button" className="settings-text-button" disabled={!active} onClick={onShowAllRecordings}>{locale === "en-US" ? "Show all recordings" : "显示所有录音"}</button></div>}
       <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("听写词典")}</div><div className="settings-row-description">{tr("听写时应识别的词语或短语。")}</div></div>
         <button type="button" className="settings-action-button" onMouseDown={event => event.preventDefault()} onClick={() => addEntry(dictionary.length)}><Plus size={14} />{tr("添加条目")}</button></div>
       {dictionary.map((value, index) => <div className="voice-dictionary-entry" key={index}>

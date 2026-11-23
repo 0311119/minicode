@@ -90,6 +90,7 @@ class ImportSyncRequest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     enabled: bool
     item_types: list[str]
+    sync_all_categories: bool | None = None
 
 
 @router.get("/api/settings/import")

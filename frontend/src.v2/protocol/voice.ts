@@ -54,10 +54,14 @@ export async function deleteDictationRecording(id: string): Promise<void> {
   await voiceResponse(await voiceRequest("/api/voice/recordings/" + encodeURIComponent(id), { method: "DELETE" }));
 }
 
-export async function downloadDictationRecording(recording: DictationRecording): Promise<void> {
-  const response = await voiceRequest("/api/voice/recordings/" + encodeURIComponent(recording.id) + "/audio");
+export async function fetchDictationRecordingAudio(id: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await voiceRequest("/api/voice/recordings/" + encodeURIComponent(id) + "/audio", { signal });
   if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
-  const url = URL.createObjectURL(await response.blob());
+  return response.blob();
+}
+
+export async function downloadDictationRecording(recording: DictationRecording): Promise<void> {
+  const url = URL.createObjectURL(await fetchDictationRecordingAudio(recording.id));
   const link = document.createElement("a"); link.href = url;
   link.download = "dictation-" + recording.id + (recording.mime_type.includes("mp4") ? ".mp4" : ".webm");
   link.click(); URL.revokeObjectURL(url);
