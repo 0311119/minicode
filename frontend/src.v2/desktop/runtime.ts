@@ -335,7 +335,7 @@ export interface UpdateStatus {
   message?: string;
 }
 
-export type FileOpenTargetId = "minicode" | "system" | "vscode" | "vscodeInsiders" | "visualStudio" | "cursor" | "sublimeText" | "zed" | "antigravity" | "githubDesktop" | "fileManager" | "terminal" | "gitBash" | "cmder" | "wsl" | "androidStudio" | "intellij" | "rider" | "pycharm" | "webstorm" | "phpstorm";
+export type FileOpenTargetId = "minicode" | "system" | "vscode" | "vscodeInsiders" | "visualStudio" | "cursor" | "sublimeText" | "zed" | "antigravity" | "githubDesktop" | "fileManager" | "terminal" | "gitBash" | "cmder" | "wsl" | "androidStudio" | "intellij" | "rider" | "pycharm" | "webstorm" | "phpstorm" | "devin" | "bbedit" | "emacs" | "windsurf" | "iterm2" | "kitty" | "ghostty" | "warp" | "xcode" | "goland" | "rustrover" | "textmate";
 export interface FileOpenTarget {
   id: FileOpenTargetId;
   label: string;

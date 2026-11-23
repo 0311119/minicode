@@ -88,7 +88,7 @@ export const ModelsAccountsPage = memo(function ModelsAccountsPage() {
   }, [active, searchTarget, payload]);
 
   return <main ref={pageRef} className="settings-workspace settings-center models-accounts-workspace" hidden={!active} aria-label={t("模型与账号")} tabIndex={-1}>
-    <section className="settings-center-main" aria-labelledby="models-accounts-title">
+    <section className="settings-center-main" data-settings-panel="" aria-labelledby="models-accounts-title">
       <div className="settings-page-header"><header className="settings-page-heading"><div className="settings-page-heading-copy">
         <h1 ref={headingRef} id="models-accounts-title" tabIndex={-1}>{t("模型与账号")}</h1>
       </div></header></div>

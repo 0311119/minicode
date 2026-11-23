@@ -5,9 +5,10 @@ const path = require("node:path");
 const os = require("node:os");
 const { spawn } = require("node:child_process");
 const { shell } = require("electron");
+const { pathToFileURL, URL } = require("node:url");
 
-// Windows targets and launch arguments follow Codex 26.1007.2314's
-// open-in-targets catalog. Applications without a win32 entry stay out of it.
+// Target availability and launch arguments follow the installed Codex
+// open-in-targets catalog. Each platform advertises only detected applications.
 const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
 const programRoots = [path.join(localAppData, "Programs"), process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean);
 const windowsApps = path.join(localAppData, "Microsoft", "WindowsApps");
@@ -22,9 +23,9 @@ async function firstExisting(paths) {
   return null;
 }
 
-function runProbe(command, args, encoding = "utf8") {
+function runProbe(command, args, encoding = "utf8", timeout) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], ...(timeout ? { timeout } : {}) });
     const chunks = [];
     child.stdout.on("data", chunk => chunks.push(chunk));
     child.stderr.resume();
@@ -35,7 +36,7 @@ function runProbe(command, args, encoding = "utf8") {
 
 async function commandPath(...names) {
   const directories = (process.env.Path ?? process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
-  const extensions = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";");
+  const extensions = process.platform === "win32" ? (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";") : [];
   for (const name of names) for (const directory of directories) {
     for (const suffix of path.extname(name) ? [""] : ["", ...extensions]) {
       const candidate = path.join(directory.replace(/^"|"$/g, ""), `${name}${suffix}`);
@@ -200,27 +201,245 @@ const windowsTargets = [
     detect: () => jetBrainsExecutable([`${command}64.exe`, `${command}.exe`, command], prefixes, [`${command}64.exe`, `${command}.exe`], extraPaths) })),
 ];
 
-const FILE_OPEN_TARGET_IDS = ["minicode", "system", ...windowsTargets.map(target => target.id)];
+// Codex searches system and per-user Applications, including versioned
+// bundles and JetBrains Toolbox. A directory name alone is never a CLI.
+const macApplicationRoots = ["/Applications", path.join(os.homedir(), "Applications")];
+const macVariants = file => file.startsWith("/Applications/")
+  ? [file, path.join(macApplicationRoots[1], file.slice("/Applications/".length))] : [file];
+const macExisting = files => firstExisting(files.flatMap(macVariants));
+async function macEntries(directory) {
+  try { return await fs.promises.readdir(directory); } catch { return []; }
+}
+async function macBundle(prefix) {
+  for (const root of macApplicationRoots) for (const name of await macEntries(root)) {
+    if (name.toLowerCase().startsWith(prefix.toLowerCase()) && name.toLowerCase().endsWith(".app")) {
+      const candidate = path.join(root, name);
+      if (await exists(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+async function macBundleExecutable(prefix, executable) {
+  for (const root of macApplicationRoots) for (const name of await macEntries(root)) {
+    if (name.toLowerCase().startsWith(prefix.toLowerCase()) && name.toLowerCase().endsWith(".app")) {
+      const candidate = path.join(root, name, "Contents", "MacOS", executable);
+      if (await exists(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+function macIconPath(executable) {
+  const index = executable.indexOf(".app/");
+  return index < 0 ? executable : executable.slice(0, index + 4);
+}
+const macCodeArgs = (file, line, column = 1) => ["--goto", line == null ? file : `${file}:${line}:${column}`];
+function macCodeTarget(id, label, icon, bundles, command) {
+  return { id, label, icon, kind: "editor", args: macCodeArgs,
+    detect: () => macExisting(bundles.map(bundle => `/Applications/${bundle}.app/Contents/Resources/app/bin/${command}`)) };
+}
+async function macCursor() {
+  const bundles = ["/Applications/Cursor.app", "/Applications/Cursor Preview.app", "/Applications/Cursor Nightly.app"];
+  const discovered = await macBundle("Cursor");
+  if (discovered) bundles.push(discovered);
+  for (const bundle of bundles.flatMap(macVariants)) {
+    const executable = path.join(bundle, "Contents", "MacOS", "Cursor");
+    const cli = path.join(bundle, "Contents", "Resources", "app", "out", "cli.js");
+    if (await exists(executable) && await exists(cli)) return { executable, cli };
+  }
+  return null;
+}
+function macCursorEnvironment() {
+  const environment = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
+  if (environment.NODE_OPTIONS !== undefined) environment.VSCODE_NODE_OPTIONS = environment.NODE_OPTIONS;
+  if (environment.NODE_REPL_EXTERNAL_MODULE !== undefined) environment.VSCODE_NODE_REPL_EXTERNAL_MODULE = environment.NODE_REPL_EXTERNAL_MODULE;
+  delete environment.NODE_OPTIONS;
+  delete environment.NODE_REPL_EXTERNAL_MODULE;
+  return environment;
+}
+async function macJetBrains(label, executable) {
+  const direct = await macExisting([`/Applications/${label}.app/Contents/MacOS/${executable}`])
+    ?? await macBundleExecutable(label, executable);
+  if (direct) return direct;
+  const root = path.join(os.homedir(), "Library", "Application Support", "JetBrains", "Toolbox", "apps");
+  const newest = directory => macEntries(directory).then(names => names.sort((a, b) => b.localeCompare(a)));
+  for (const product of await newest(root)) for (const channel of await newest(path.join(root, product))) {
+    for (const version of await newest(path.join(root, product, channel))) {
+      const directory = path.join(root, product, channel, version);
+      for (const name of await newest(directory)) {
+        if (!name.toLowerCase().startsWith(label.toLowerCase()) || !name.toLowerCase().endsWith(".app")) continue;
+        const candidate = path.join(directory, name, "Contents", "MacOS", executable);
+        if (await exists(candidate)) return candidate;
+      }
+    }
+  }
+  return null;
+}
+const shellQuote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
+function editorTokens(value) {
+  const result = [];
+  let token = "", quote = "", started = false;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index];
+    if (char === "\\" && quote !== "'") {
+      if (++index === value.length) return null;
+      token += value[index]; started = true;
+    } else if (quote) {
+      if (char === quote) quote = ""; else token += char;
+    } else if (char === "'" || char === '"') { quote = char; started = true; }
+    else if (/\s/.test(char)) { if (started) result.push(token); token = ""; started = false; }
+    else { token += char; started = true; }
+  }
+  if (quote) return null;
+  if (started) result.push(token);
+  return result.length ? result : null;
+}
+async function macTerminalEditor(file, line, column) {
+  if (fs.statSync(file).isDirectory()) return null;
+  const editor = process.env.VISUAL?.trim() || process.env.EDITOR?.trim() || await commandPath("nvim", "vim", "nano", "less");
+  if (!editor) return null;
+  const tokens = editorTokens(editor);
+  if (!tokens) return `cd ${shellQuote(path.dirname(file))} && ${editor} ${shellQuote(file)}`;
+  const name = path.basename(tokens[0]).replace(/\.exe$/i, "").toLowerCase();
+  const location = line == null ? [] : ["vim", "nvim"].includes(name) ? [`+call cursor(${line},${column ?? 1})`]
+    : name === "nano" ? [`+${line},${column ?? 1}`] : name === "less" ? [`+${line}g`] : [];
+  const separator = tokens.indexOf("--");
+  const args = separator < 0 ? [...tokens, ...location, file] : [...tokens.slice(0, separator), ...location, ...tokens.slice(separator), file];
+  return `cd ${shellQuote(path.dirname(file))} && ${args.map(shellQuote).join(" ")}`;
+}
+function macAppTarget(id, label, icon, bundles, appName = label, kind = "editor") {
+  const installed = () => macExisting(bundles);
+  return { id, label, icon, kind, detect: async () => await installed() ? "/usr/bin/open" : null,
+    iconPath: installed, args: file => ["-a", appName, kind === "terminal" ? containingDirectory(file) : file],
+    ...(kind !== "terminal" ? {} : { open: async (target, file, line, column) => {
+      const editor = await macTerminalEditor(file, line, column);
+      if (editor && ["terminal", "iterm2", "kitty", "ghostty"].includes(id)) {
+        const escaped = editor.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+        const command = ["terminal", "iterm2"].includes(id) ? "/usr/bin/osascript" : "/usr/bin/open";
+        const args = id === "terminal" ? ["-e", `tell application "Terminal" to do script "${escaped}"`]
+          : id === "iterm2" ? ["-e", `tell application "iTerm"\ncreate window with default profile\ntell current session of current window to write text "${escaped}"\nend tell`]
+          : ["-na", id === "kitty" ? "kitty.app" : "Ghostty.app", "--args", ...(id === "ghostty" ? ["-e"] : []), process.env.SHELL?.trim() || "/bin/zsh", "-lc", editor];
+        try { await launchTarget({ ...target, executable: command, args: () => args }, file); return; } catch { /* Native directory fallback. */ }
+      }
+      await launchTarget(target, file, line, column);
+    } }),
+  };
+}
+async function macXcode() {
+  const app = await macBundle("Xcode") ?? await macExisting(["/Applications/Xcode.app"]);
+  let xed = null;
+  try {
+    const probe = await runProbe("/usr/bin/xcode-select", ["-p"], "utf8", 1000);
+    if (probe.status === 0 && probe.stdout.trim()) xed = await firstExisting([path.join(probe.stdout.trim(), "usr", "bin", "xed")]);
+  } catch { /* Xcode may be installed without active developer tools. */ }
+  xed ??= app ? await firstExisting([path.join(app, "Contents", "Developer", "usr", "bin", "xed")]) : null;
+  return xed || app ? { app, xed } : null;
+}
+async function xcodeProject(file) {
+  let directory = containingDirectory(file), swiftPackage = null;
+  for (;;) {
+    const names = await macEntries(directory);
+    const project = names.find(name => name.endsWith(".xcworkspace")) ?? names.find(name => name.endsWith(".xcodeproj"));
+    if (project) return path.join(directory, project);
+    if (swiftPackage === null && names.includes("Package.swift")) swiftPackage = directory;
+    const parent = path.dirname(directory);
+    if (parent === directory) return swiftPackage;
+    directory = parent;
+  }
+}
+const darwinTargets = [
+  macCodeTarget("vscode", "VS Code", "vscode.png", ["Visual Studio Code", "Code"], "code"),
+  macCodeTarget("vscodeInsiders", "VS Code Insiders", "vscode-insiders.png", ["Visual Studio Code - Insiders", "Code - Insiders"], "code"),
+  { id: "cursor", label: "Cursor", icon: "cursor.png", kind: "editor", detect: async () => (await macCursor())?.executable ?? null,
+    env: macCursorEnvironment, args: async (file, line, column) => {
+      const cursor = await macCursor();
+      if (!cursor) throw new Error("Cursor CLI entrypoint not available");
+      return [cursor.cli, ...macCodeArgs(file, line, column)];
+    } },
+  macCodeTarget("devin", "Devin Desktop", "vscode.png", ["Devin"], "devin-desktop"),
+  ...[["bbedit", "BBEdit"], ["emacs", "Emacs"]].map(([id, label]) => ({
+    ...macAppTarget(id, label, "vscode.png", [`/Applications/${label}.app`]),
+    detect: async () => await macBundle(label) ? "/usr/bin/open" : null, iconPath: () => macBundle(label),
+  })),
+  { id: "sublimeText", label: "Sublime Text", icon: "sublime-text.png", kind: "editor", args: locationArgs,
+    detect: async () => {
+      const command = await commandPath("subl");
+      if (command) return command;
+      const bundle = await macBundle("Sublime Text");
+      return (bundle ? await firstExisting([path.join(bundle, "Contents", "SharedSupport", "bin", "subl")]) : null)
+        ?? macExisting(["/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl"]);
+    } },
+  { id: "zed", label: "Zed", icon: "zed.png", kind: "editor", args: locationArgs,
+    detect: async () => await commandPath("zed") ?? await macExisting(["Zed", "Zed Preview", "Zed Nightly"].map(name => `/Applications/${name}.app/Contents/MacOS/zed`)) ?? macBundleExecutable("Zed", "zed"),
+    open: async (target, file, line, column) => {
+      const bundle = macIconPath(target.executable);
+      if (!bundle.endsWith(".app")) return launchTarget(target, file, line, column);
+      await launchTarget({ ...target, executable: "/usr/bin/open", args: () => ["-a", bundle, file] }, file);
+      if (line != null) try { await launchTarget({ ...target, executable: await commandPath("zed") ?? target.executable }, file, line, column); } catch { /* Native app was opened successfully. */ }
+    } },
+  macCodeTarget("windsurf", "Windsurf", "vscode.png", ["Windsurf"], "windsurf"),
+  // Antigravity 2.x installs its editor in Antigravity IDE.app. The Hub
+  // has no file-open handler, so both bundle names require the actual CLI.
+  macCodeTarget("antigravity", "Antigravity", "antigravity.png", ["Antigravity", "Antigravity IDE"], "antigravity"),
+  { id: "fileManager", label: "Finder", icon: "finder.png", kind: "fileManager",
+    detect: () => "/usr/bin/open", iconPath: () => null, args: file => ["-R", file] },
+  macAppTarget("terminal", "Terminal", "terminal.png", ["/System/Applications/Utilities/Terminal.app"], "Terminal", "terminal"),
+  macAppTarget("iterm2", "iTerm2", "terminal.png", ["/Applications/iTerm.app", "/Applications/iTerm2.app"], "iTerm", "terminal"),
+  macAppTarget("kitty", "Kitty", "terminal.png", ["/Applications/kitty.app"], "kitty", "terminal"),
+  macAppTarget("ghostty", "Ghostty", "terminal.png", ["/Applications/Ghostty.app"], "Ghostty", "terminal"),
+  macAppTarget("warp", "Warp", "terminal.png", ["/Applications/Warp.app"], "Warp", "terminal"),
+  { id: "xcode", label: "Xcode", icon: "vscode.png", kind: "editor", detect: async () => { const found = await macXcode(); return found?.xed ?? found?.app ?? null; },
+    iconPath: async () => (await macXcode())?.app ?? null, args: file => [file],
+    open: async (target, file, line) => {
+      const found = await macXcode();
+      if (!found) throw new Error("Xcode is no longer installed");
+      const project = found.xed ? await xcodeProject(file) : null;
+      const args = found.xed ? [...(project ? ["--project", project] : []), ...(line == null ? [] : ["--line", String(line)]), file] : ["-a", found.app, file];
+      await launchTarget({ ...target, executable: found.xed ?? "/usr/bin/open", args: () => args }, file);
+    } },
+  ...[["androidStudio", "Android Studio", "android-studio.png", "studio"], ["intellij", "IntelliJ IDEA", "intellij.png", "idea"],
+    ["rider", "Rider", "rider.png", "rider"], ["goland", "GoLand", "vscode.png", "goland"], ["rustrover", "RustRover", "vscode.png", "rustrover"],
+    ["pycharm", "PyCharm", "pycharm.png", "pycharm"], ["webstorm", "WebStorm", "webstorm.svg", "webstorm"], ["phpstorm", "PhpStorm", "phpstorm.png", "phpstorm"]]
+    .map(([id, label, icon, executable]) => ({ id, label, icon, kind: "editor", detect: () => macJetBrains(label, executable), args: jetBrainsArgs })),
+  { ...macAppTarget("textmate", "TextMate", "vscode.png", ["/Applications/TextMate.app"]),
+    detect: async () => await macBundle("TextMate") ? "/usr/bin/open" : null, iconPath: () => macBundle("TextMate"),
+    args: (file, line, column = 1) => {
+      if (line == null) return ["-a", "TextMate", file];
+      const url = new URL("txmt://open/");
+      url.searchParams.set("url", pathToFileURL(file).toString());
+      url.searchParams.set("line", String(line)); url.searchParams.set("column", String(column));
+      return ["-a", "TextMate", url.toString()];
+    } },
+];
+const platformTargets = process.platform === "win32" ? windowsTargets : process.platform === "darwin" ? darwinTargets : [];
+
+const FILE_OPEN_TARGET_IDS = [...new Set(["minicode", "system", ...windowsTargets.map(target => target.id), ...darwinTargets.map(target => target.id)])];
+
+// On macOS getFileIcon(.app) may return a non-empty generic application icon.
+// Keep the bundled brand artwork (and terminal fallback) instead of replacing it.
+const macBundledIconTargets = new Set(["vscode", "vscodeInsiders", "cursor", "sublimeText", "zed", "antigravity", "fileManager",
+  "androidStudio", "intellij", "rider", "pycharm", "webstorm", "phpstorm"]);
 
 async function fileOpenTarget(id) {
   if (id === "minicode") return { id, label: "MiniCode", kind: "editor", hidden: true };
   if (id === "system") return { id, label: "Default app", kind: "systemDefault", hidden: true, icon: "apps/file-explorer.png" };
-  if (process.platform !== "win32") return null;
-  const target = windowsTargets.find(target => target.id === id);
+  const target = platformTargets.find(target => target.id === id);
   if (!target) return null;
   const executable = await target.detect();
-  return executable ? { ...target, executable, icon: `apps/${target.icon}`, iconPath: target.iconPath ? await target.iconPath(executable) : executable } : null;
+  if (!executable) return null;
+  const bundledIcon = process.platform === "darwin" && (macBundledIconTargets.has(id) || target.kind === "terminal");
+  const iconPath = bundledIcon ? null : target.iconPath ? await target.iconPath(executable) : process.platform === "darwin" ? macIconPath(executable) : executable;
+  return { ...target, executable, icon: `apps/${target.icon}`, iconPath };
 }
 
 async function fileOpenTargets() {
-  const ids = process.platform === "win32"
-    ? ["minicode", ...windowsTargets.flatMap(target => target.id === "fileManager" ? ["system", target.id] : [target.id])]
+  const ids = platformTargets.length
+    ? ["minicode", ...platformTargets.flatMap(target => target.id === "fileManager" ? ["system", target.id] : [target.id])]
     : ["minicode", "system"];
   return (await Promise.all(ids.map(fileOpenTarget))).filter(Boolean);
 }
 
 async function openInTarget(target, file, line, column) {
-  if (target.id === "fileManager") {
+  if (target.id === "fileManager" && process.platform === "win32") {
     if (fs.statSync(file).isFile()) { shell.showItemInFolder(file); return; }
     const error = await shell.openPath(file);
     if (error) throw new Error(error);
@@ -231,7 +450,12 @@ async function openInTarget(target, file, line, column) {
     if (error) throw new Error(error);
     return;
   }
-  const args = target.args(file, line, column);
+  if (target.open) return target.open(target, file, line, column);
+  return launchTarget(target, file, line, column);
+}
+
+async function launchTarget(target, file, line, column) {
+  const args = await target.args(file, line, column);
   if (target.detached) {
     await new Promise((resolve, reject) => {
       const child = spawn(target.executable, args.map(argument => argument.replaceAll(";", "\\;")), { detached: true, stdio: "ignore" });
@@ -242,7 +466,7 @@ async function openInTarget(target, file, line, column) {
   }
   const batch = /\.(cmd|bat)$/i.test(target.executable);
   await new Promise((resolve, reject) => {
-    const child = spawn(batch ? process.env.ComSpec ?? "cmd.exe" : target.executable, batch ? ["/d", "/s", "/c", target.executable, ...args] : args, { stdio: "ignore", windowsHide: true });
+    const child = spawn(batch ? process.env.ComSpec ?? "cmd.exe" : target.executable, batch ? ["/d", "/s", "/c", target.executable, ...args] : args, { stdio: "ignore", windowsHide: true, ...(target.env ? { env: target.env() } : {}) });
     child.once("error", reject);
     child.once("close", code => code === 0 ? resolve() : reject(new Error(`${target.label} exited with code ${code}`)));
   });

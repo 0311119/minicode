@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { RefreshCw } from "../lib/icons";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { ChevronDown, RefreshCw } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { workspaceRootsEqual } from "../lib/workspace-path";
@@ -36,6 +36,8 @@ export function OfficialAgentsSettings({ active }: { active: boolean }) {
   const [codes, setCodes] = useState<Record<string, string>>({});
   const [selectedModels, setSelectedModels] = useState<Record<string, string>>({});
   const [editor, setEditor] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const detailsId = useId();
   const [registryOpen, setRegistryOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -91,6 +93,7 @@ export function OfficialAgentsSettings({ active }: { active: boolean }) {
     if (current()) {
       setConnections(rows => rows.some(row => row.id === result.connection.id)
         ? rows.map(row => row.id === result.connection.id ? result.connection : row) : [...rows, result.connection]);
+      if (id === "add") setExpanded(rows => ({ ...rows, [result.connection.id]: true }));
       if (clearDraft) { setEditor(null); setDrafts(rows => { const next = { ...rows }; delete next[id]; return next; }); }
     }
   });
@@ -119,6 +122,7 @@ export function OfficialAgentsSettings({ active }: { active: boolean }) {
   const installed = (connection: OfficialAgentConnection) => {
     readOperation.current?.abort(); ++readVersion.current; setLoading(false);
     setConnections(rows => [...rows.filter(row => row.id !== connection.id), connection]);
+    setExpanded(rows => ({ ...rows, [connection.id]: true }));
   };
   const consent = (connection: OfficialAgentConnection, action: "accept" | "decline") => {
     const operation = connection.operation;
@@ -145,7 +149,7 @@ export function OfficialAgentsSettings({ active }: { active: boolean }) {
     {error && <p className="official-agents-error" role="alert">{error}</p>}
     {loading && connections.length === 0 && <p className="settings-page-note" role="status">{tr("正在读取官方智能体账号…")}</p>}
     {!loading && connections.length === 0 && !error && <div className="settings-card official-agents-empty"><p className="settings-page-note">{tr("尚未添加官方智能体账号。")}</p></div>}
-    {connections.map(connection => {
+    <div className="official-agents-list">{connections.map(connection => {
       const endpoint = `/${encodeURIComponent(connection.id)}`, operation = connection.operation;
       const provider = providers.find(item => item.id === connection.provider), providerName = provider?.name ?? connection.provider;
       const installationUrl = connection.runtime.installation_url || provider?.installation_url;
@@ -156,13 +160,24 @@ export function OfficialAgentsSettings({ active }: { active: boolean }) {
       const status = !connection.runtime.available ? tr("未安装") : authenticated ? tr("已登录") : connection.auth.status === "signed_out" ? tr("未登录") : connection.auth.status === "error" ? tr("登录验证失败") : tr("尚未验证");
       const draft = drafts[connection.id] ?? { name: connection.name, binary_path: connection.binary_path || "", arguments: (connection.arguments ?? []).join("\n") };
       const operationKey = operation ? `${connection.id}:${operation.id}` : "";
+      const isExpanded = expanded[connection.id] === true;
+      const panelId = `${detailsId}-${encodeURIComponent(connection.id)}`;
+      const modelName = connection.models.find(model => model.id === selectedModel)?.name || selectedModel || tr("默认模型");
+      const connectionError = operation?.status === "error" ? operation.message || connection.error || connection.auth.message : connection.error || (connection.auth.status === "error" ? connection.auth.message : "");
       return <section key={connection.id} className="settings-group official-agent-card" aria-label={connection.name}>
-        <div className="settings-card">
-          <div className="settings-row"><div className="official-agent-identity"><ModelBrandIcon provider={providerName} entity="provider" size={24} />
-            <div className="settings-row-copy"><h3 className="settings-row-title">{connection.name}</h3><div className="settings-row-description">{providerName}{connection.runtime.version ? ` · ${connection.runtime.version}` : ""}</div></div></div>
-            <button type="button" role="switch" className="settings-toggle" aria-label={tr("启用 {name}", { name: connection.name })} aria-checked={connection.enabled} data-active={connection.enabled} disabled={locked} onClick={() => void saveConnection(connection.id, endpoint, { enabled: !connection.enabled }, "PUT")}><span /></button>
-          </div>
-          <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{status}</div><div className="settings-row-description">{connection.auth.label || connection.auth.message || connection.error}</div></div>
+        <div className="official-agent-summary">
+          <button type="button" className="official-agent-disclosure" aria-label={connection.name} aria-expanded={isExpanded} aria-controls={panelId} disabled={busy === connection.id}
+            onClick={() => setExpanded(rows => ({ ...rows, [connection.id]: !isExpanded }))}>
+            <ModelBrandIcon provider={providerName} entity="provider" size={16} />
+            <span className="official-agent-name">{connection.name}</span>
+            <span className="official-agent-status">{status}</span>
+            <span className="official-agent-selected-model">{modelName}</span>
+            <ChevronDown className="official-agent-chevron" size={16} aria-hidden="true" />
+          </button>
+          <button type="button" role="switch" className="settings-toggle" aria-label={tr("启用 {name}", { name: connection.name })} aria-checked={connection.enabled} data-active={connection.enabled} disabled={locked} onClick={() => void saveConnection(connection.id, endpoint, { enabled: !connection.enabled }, "PUT")}><span /></button>
+        </div>
+        <div id={panelId} className="official-agent-details" hidden={!isExpanded}>
+          <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{providerName}{connection.runtime.version ? ` · ${connection.runtime.version}` : ""}</div><div className="settings-row-description">{connection.auth.label || connection.auth.message}</div></div>
             <div className="official-agent-actions">
               {!connection.runtime.available && installationUrl && <button type="button" className="settings-action-button" onClick={() => void link(installationUrl!)}>{tr("安装指南")}</button>}
               {connection.runtime.available && provider?.login_mode !== "terminal" && provider?.login_mode !== "native" && <button type="button" className="settings-action-button" disabled={locked} onClick={() => void saveConnection(connection.id, `${endpoint}/${authenticated ? "logout" : "login"}`)}>{tr(authenticated ? "退出登录" : "登录")}</button>}
@@ -179,6 +194,15 @@ export function OfficialAgentsSettings({ active }: { active: boolean }) {
           </div>)}
           <div className="settings-row">{connection.models.length > 0 ? <SelectMenu ariaLabel={tr("选择 {name} 的模型", { name: connection.name })} value={selectedModel} className="settings-select" align="end" disabled={locked} onValueChange={model => setSelectedModels(previous => ({ ...previous, [connection.id]: model }))}>{connection.models.map(model => <option key={model.id} value={model.id}>{model.name || model.id}</option>)}</SelectMenu> : <span className="settings-row-description">{tr("默认模型")}</span>}
             <button type="button" className="settings-action-button" disabled={locked || !connected || !getWebSocket()?.sessionId || !connection.enabled || !connection.can_run} onClick={() => void useConnection(connection, selectedModel)}>{tr("用于新对话")}</button></div>
+          {editor === connection.id && <form className="official-agent-editor" onSubmit={event => { event.preventDefault(); void saveConnection(connection.id, endpoint, { name: draft.name, binary_path: draft.binary_path,
+            ...(connection.provider === "acp" ? { arguments: draft.arguments.split(/\r?\n/).filter(value => value.length > 0) } : {}) }, "PUT", true); }}>
+            <label><span>{tr("名称")}</span><input className="settings-input" aria-label={tr("账号名称")} value={draft.name} disabled={locked} onChange={event => setDrafts(previous => ({ ...previous, [connection.id]: { ...draft, name: event.target.value } }))} /></label>
+            <label><span>{tr("可执行文件路径")}</span><input className="settings-input" aria-label={tr("可执行文件路径")} placeholder={connection.runtime.path || providerName} value={draft.binary_path} disabled={locked} onChange={event => setDrafts(previous => ({ ...previous, [connection.id]: { ...draft, binary_path: event.target.value } }))} /></label>
+            {connection.provider === "acp" && <label><span>{tr("启动参数（每行一个）")}</span><textarea className="settings-input" aria-label={tr("启动参数（每行一个）")} rows={3} value={draft.arguments} disabled={locked} onChange={event => setDrafts(previous => ({ ...previous, [connection.id]: { ...draft, arguments: event.target.value } }))} /></label>}
+            <div className="official-agent-actions"><button type="submit" className="settings-action-button" disabled={locked || !draft.name.trim()}>{tr("保存")}</button><button type="button" className="settings-action-button" disabled={locked} onClick={() => { setEditor(null); setDrafts(previous => { const next = { ...previous }; delete next[connection.id]; return next; }); }}>{tr("取消")}</button><button type="button" className="settings-action-button" disabled={locked} onClick={() => void remove(connection)}>{tr("移除")}</button></div>
+          </form>}
+          {connection.models.length > 0 && <details className="official-agent-models"><summary>{tr("可用模型")} · {connection.models.length}</summary>{connection.models.map(model => <div key={model.id} className="official-agent-model"><strong>{model.name || model.id}</strong><code>{model.id}</code>{model.description && <span>{model.description}</span>}{Boolean(model.reasoning_efforts?.length) && <span>{tr("推理强度")} · {model.reasoning_efforts!.join(" · ")}</span>}</div>)}</details>}
+        </div>
           {operationPending && <div className="official-agent-operation" role="status"><p>{operation.message || tr(operation.type === "login" ? "正在等待官方账号登录…" : "正在验证连接…")}</p>
             {operation.requires_consent ? <div className="official-agent-actions"><button type="button" className="settings-action-button" disabled={Boolean(busy) || !operation.authorization_url || !operation.interaction_id} onClick={() => void consent(connection, "accept")}>{tr("打开并继续")}</button><button type="button" className="settings-action-button" disabled={Boolean(busy) || !operation.interaction_id} onClick={() => void consent(connection, "decline")}>{tr("拒绝")}</button></div>
               : operation.authorization_url && <button type="button" className="settings-action-button" onClick={() => void link(operation.authorization_url!)}>{tr("打开登录页面")}</button>}
@@ -189,17 +213,8 @@ export function OfficialAgentsSettings({ active }: { active: boolean }) {
             </form>}
             {operation.type === "login" && <button type="button" className="settings-action-button" disabled={Boolean(busy)} onClick={() => void saveConnection(connection.id, `${endpoint}/login/${encodeURIComponent(operation.id)}/cancel`)}>{tr("取消登录")}</button>}
           </div>}
-          {!operationPending && (operation?.status === "error" || connection.error) && <p className="official-agents-error" role="alert">{operation?.message || connection.error}</p>}
-          {editor === connection.id && <form className="official-agent-editor" onSubmit={event => { event.preventDefault(); void saveConnection(connection.id, endpoint, { name: draft.name, binary_path: draft.binary_path,
-            ...(connection.provider === "acp" ? { arguments: draft.arguments.split(/\r?\n/).filter(value => value.length > 0) } : {}) }, "PUT", true); }}>
-            <label><span>{tr("名称")}</span><input className="settings-input" aria-label={tr("账号名称")} value={draft.name} disabled={locked} onChange={event => setDrafts(previous => ({ ...previous, [connection.id]: { ...draft, name: event.target.value } }))} /></label>
-            <label><span>{tr("可执行文件路径")}</span><input className="settings-input" aria-label={tr("可执行文件路径")} placeholder={connection.runtime.path || providerName} value={draft.binary_path} disabled={locked} onChange={event => setDrafts(previous => ({ ...previous, [connection.id]: { ...draft, binary_path: event.target.value } }))} /></label>
-            {connection.provider === "acp" && <label><span>{tr("启动参数（每行一个）")}</span><textarea className="settings-input" aria-label={tr("启动参数（每行一个）")} rows={3} value={draft.arguments} disabled={locked} onChange={event => setDrafts(previous => ({ ...previous, [connection.id]: { ...draft, arguments: event.target.value } }))} /></label>}
-            <div className="official-agent-actions"><button type="submit" className="settings-action-button" disabled={locked || !draft.name.trim()}>{tr("保存")}</button><button type="button" className="settings-action-button" disabled={locked} onClick={() => { setEditor(null); setDrafts(previous => { const next = { ...previous }; delete next[connection.id]; return next; }); }}>{tr("取消")}</button><button type="button" className="settings-action-button" disabled={locked} onClick={() => void remove(connection)}>{tr("移除")}</button></div>
-          </form>}
-          {connection.models.length > 0 && <details className="official-agent-models"><summary>{tr("可用模型")} · {connection.models.length}</summary>{connection.models.map(model => <div key={model.id} className="official-agent-model"><strong>{model.name || model.id}</strong><code>{model.id}</code>{model.description && <span>{model.description}</span>}{Boolean(model.reasoning_efforts?.length) && <span>{tr("推理强度")} · {model.reasoning_efforts!.join(" · ")}</span>}</div>)}</details>}
-        </div>
+          {!operationPending && connectionError && <p className="official-agents-error" role="alert">{connectionError}</p>}
       </section>;
-    })}
+    })}</div>
   </div>;
 }

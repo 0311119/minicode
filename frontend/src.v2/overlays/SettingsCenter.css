@@ -293,7 +293,7 @@
   gap: 40px;
 }
 
-/* Group headers and their rows share one edge; only the group has a frame. */
+/* Sections use whitespace for hierarchy; rows share the heading's left edge. */
 .settings-group {
   display: flex;
   flex-direction: column;
@@ -318,7 +318,7 @@
   margin: 0;
   padding: 0 0 6px;
   color: var(--text-primary);
-  font-size: var(--text-sm);
+  font-size: var(--text-base);
   font-weight: var(--fw-medium);
   line-height: 1.5;
 }
@@ -383,6 +383,12 @@
   gap: 2px;
 }
 
+/* AWNZ row labels inherit the native settings-panel description treatment. */
+.settings-center-main[data-settings-panel] .settings-row-copy:has(> .settings-row-description) {
+  gap: 4px;
+  padding-block: 2px;
+}
+
 .settings-row-title {
   color: var(--text-primary);
   font-size: var(--text-chrome);
@@ -403,6 +409,12 @@
   font-size: var(--text-2xs);
   font-weight: var(--font-ui-weight);
   line-height: calc(16 / 12);
+}
+
+.settings-center-main[data-settings-panel] .settings-row-description {
+  font-size: var(--text-chrome);
+  font-weight: var(--fw-regular);
+  line-height: calc(1.25 / .875);
 }
 
 .settings-section-description,
@@ -2312,3 +2324,41 @@
 .settings-mcp-tool-list > label { display: flex; align-items: flex-start; gap: 8px; padding: 8px 2px; }
 .settings-mcp-tool-list strong { font-size: var(--text-sm); font-weight: 500; }
 .settings-mcp-tool-list small { display: block; color: var(--text-muted); line-height: 1.5; margin-top: 3px; }
+
+/* Native ZEx5 default surfaces flatten inside settings; preview tiles and
+   explicit form/outlined surfaces keep their own treatments. */
+.settings-center-main[data-settings-panel] .settings-card:not(.settings-pet-preview, .source-environment-action) {
+  border: 0;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  overflow: visible;
+}
+.settings-center-main[data-settings-panel] .settings-card > .settings-row {
+  padding-inline: 0;
+  padding-block: 16px;
+}
+.settings-center-main[data-settings-panel] .settings-card > .settings-row:not(:last-child)::after {
+  inset-inline: 0;
+}
+.settings-center-main[data-settings-panel] .settings-group > .settings-group-title {
+  min-height: 0;
+  padding-bottom: 16px;
+}
+.settings-center-main[data-settings-panel] .settings-section-description {
+  font-weight: var(--fw-regular);
+}
+
+.settings-center-main[data-settings-panel] .settings-section-heading:has(> .settings-group-title) {
+  padding-bottom: 16px;
+}
+.settings-center-main[data-settings-panel] .settings-section-heading:has(> .settings-section-description) {
+  gap: 6px;
+  padding-bottom: 16px;
+}
+.settings-center-main[data-settings-panel] .settings-section-heading > .settings-group-title:has(+ .settings-section-description) {
+  min-height: 0;
+  padding: 0;
+  font-size: var(--text-lg);
+  line-height: 1.5;
+}

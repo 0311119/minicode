@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ProviderTab } from "./ProviderTab";
 import { fetchWithTimeout } from "../protocol/api";
 import type { LLMSettingsPayload } from "./settingsShared";
@@ -11,6 +11,87 @@ vi.mock("../protocol/api", async (importOriginal) => ({
 }));
 vi.mock("./ToastContainer", () => ({ pushToast: vi.fn() }));
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
+
+const disclosurePayload: LLMSettingsPayload = {
+  provider: "custom", active_model: "local-model", provider_history: [],
+  custom: { display_name: "Local gateway", base_url: "https://fixture.invalid/v1", model: "local-model", available_models: ["local-model"], wire_api: "chat", auth_header: false },
+};
+const renderDisclosure = () => render(<ProviderTab selectedProvider="custom" settingsPayload={disclosurePayload} settingsPayloadRef={{ current: disclosurePayload }} onProviderChange={vi.fn()} />);
+
+it("expands in its provider row and retains edits through keyboard collapse and reopen", async () => {
+  renderDisclosure();
+  const trigger = screen.getByRole("button", { name: "编辑 Local gateway" });
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(trigger);
+  const input = screen.getByRole("textbox", { name: "提供商显示名称" });
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  expect(input.closest(".provider-entry")).toBe(trigger.closest(".provider-entry"));
+  fireEvent.change(input, { target: { value: "Unsaved gateway" } });
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByRole("textbox", { name: "提供商显示名称" })).toBeNull();
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+  fireEvent.click(trigger);
+  expect(screen.getByRole("textbox", { name: "提供商显示名称" })).toHaveProperty("value", "Unsaved gateway");
+  expect(fetchWithTimeout).not.toHaveBeenCalled();
+});
+
+it("keeps the existing list while adding and changes provider type through the shared select", () => {
+  renderDisclosure();
+  fireEvent.click(screen.getByRole("button", { name: "添加提供商", exact: true }));
+  expect(screen.getByRole("button", { name: "编辑 Local gateway" }).getAttribute("aria-expanded")).toBe("false");
+  expect(screen.getByRole("textbox", { name: "接口地址" })).toHaveProperty("value", "");
+  fireEvent.click(screen.getByRole("button", { name: "提供商类型，当前：自定义" }));
+  fireEvent.click(screen.getByRole("option", { name: "Anthropic", exact: true }));
+  expect(screen.getByRole("button", { name: "提供商类型，当前：Anthropic" })).toBeTruthy();
+  expect(screen.getByText("Anthropic Messages", { exact: true })).toBeTruthy();
+});
+
+it("confirms discarding authored changes while collapse only retains them", async () => {
+  renderDisclosure();
+  fireEvent.click(screen.getByRole("button", { name: "编辑 Local gateway" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "提供商显示名称" }), { target: { value: "Unsaved gateway" } });
+  fireEvent.click(screen.getByRole("button", { name: "取消", exact: true }));
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.textContent).toContain("确定放弃对 Unsaved gateway 的更改吗？");
+  fireEvent.click(within(dialog).getByRole("button", { name: "取消", exact: true }));
+  expect(screen.getByRole("textbox", { name: "提供商显示名称" })).toHaveProperty("value", "Unsaved gateway");
+  await waitFor(() => expect(screen.getByRole("button", { name: "取消", exact: true })).toHaveProperty("disabled", false));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "取消", exact: true })));
+  fireEvent.click(screen.getByRole("button", { name: "取消", exact: true }));
+  fireEvent.click(await screen.findByRole("button", { name: "放弃", exact: true }));
+  await waitFor(() => expect(screen.queryByRole("textbox", { name: "提供商显示名称" })).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "编辑 Local gateway" }));
+  expect(screen.getByRole("textbox", { name: "提供商显示名称" })).toHaveProperty("value", "Local gateway");
+  expect(fetchWithTimeout).not.toHaveBeenCalled();
+});
+
+it("keeps a failed save expanded and focuses its inline error without losing draft values", async () => {
+  vi.mocked(fetchWithTimeout).mockRejectedValueOnce(new Error("Fixture save unavailable"));
+  renderDisclosure();
+  fireEvent.click(screen.getByRole("button", { name: "编辑 Local gateway" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "提供商显示名称" }), { target: { value: "Retry gateway" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+  const error = await screen.findByRole("alert");
+  expect(error.textContent).toContain("Fixture save unavailable");
+  await waitFor(() => expect(document.activeElement).toBe(error));
+  expect(screen.getByRole("textbox", { name: "提供商显示名称" })).toHaveProperty("value", "Retry gateway");
+  expect(screen.getByRole("button", { name: "编辑 Local gateway" }).getAttribute("aria-expanded")).toBe("true");
+});
+
+it("preserves the open draft when another visible provider is deleted", async () => {
+  const payload: LLMSettingsPayload = { ...disclosurePayload, provider_history: [
+    { provider: "openai", provider_id: "openai", display_name: "Other gateway", base_url: "https://other.invalid/v1", model: "other-model" },
+  ] };
+  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(Response.json(disclosurePayload));
+  render(<ProviderTab selectedProvider="custom" settingsPayload={payload} settingsPayloadRef={{ current: payload }} onProviderChange={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "编辑 Local gateway" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "提供商显示名称" }), { target: { value: "Retained gateway" } });
+  fireEvent.click(screen.getByRole("button", { name: "删除已保存的提供商 Other gateway" }));
+  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "删除", exact: true }));
+  await waitFor(() => expect(fetchWithTimeout).toHaveBeenCalledOnce());
+  await waitFor(() => expect(screen.getByRole("button", { name: "保存", exact: true })).toHaveProperty("disabled", false));
+  expect(screen.getByRole("textbox", { name: "提供商显示名称" })).toHaveProperty("value", "Retained gateway");
+});
 
 it("shows and edits the actual configured provider when it has no saved history entry", () => {
   const payload: LLMSettingsPayload = { provider: "custom", active_model: "local-model", provider_history: [], custom: {

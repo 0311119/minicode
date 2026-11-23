@@ -17,28 +17,38 @@ function load(file, overrides, testProcess = process) {
   return module.exports;
 }
 
-function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-open-targets-"));
+function fixture(t, platform = "win32") {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "minicode-open-targets-")));
   t.after(() => {
-    assert.equal(path.dirname(path.resolve(root)), path.resolve(os.tmpdir()));
+    assert.equal(path.dirname(root), fs.realpathSync(os.tmpdir()));
     fs.rmSync(root, { recursive: true });
   });
   const env = { ...process.env, LOCALAPPDATA: path.join(root, "Local"), APPDATA: path.join(root, "Roaming"),
     ProgramFiles: path.join(root, "Programs"), "ProgramFiles(x86)": path.join(root, "Programs32"),
     ProgramData: path.join(root, "ProgramData"), SystemRoot: path.join(root, "Windows"),
     Path: path.join(root, "bin"), PATHEXT: ".com;.exe;.bat;.cmd", CMDER_ROOT: "" };
+  const userHome = path.join(root, "home");
+  if (platform === "darwin") Object.assign(env, { PATH: env.Path, VISUAL: "", EDITOR: "", SHELL: "/bin/zsh" });
+  const physicalPath = file => platform === "darwin" && (file === "/Applications" || file.startsWith("/Applications/") || file.startsWith("/System/Applications/"))
+    ? path.join(root, "mac-system", file) : file;
+  const targetFs = { ...fs,
+    exists: (file, callback) => fs.exists(physicalPath(file), callback),
+    statSync: file => fs.statSync(physicalPath(file)),
+    promises: { ...fs.promises, readdir: (file, options) => fs.promises.readdir(physicalPath(file), options) },
+  };
   const launches = [], probes = [], reveals = [], openPaths = [];
   const shell = { readShortcutLink: file => ({ target: fs.readFileSync(file, "utf8") }),
     showItemInFolder: file => reveals.push(file), openPath: async file => { openPaths.push(file); return ""; } };
   const childProcess = {
     probe: () => ({ status: 1, stdout: "" }),
+    launch: () => ({ status: 0 }),
     spawn(command, args, options) {
       const child = new EventEmitter();
       child.stdout = new EventEmitter();
       child.stderr = { resume() {} };
       const record = { command, args: Array.from(args), options, unref: false };
       child.unref = () => { record.unref = true; };
-      if (["--status", "--list", "-products"].includes(args[0])) {
+      if (["--status", "--list", "-products", "-p"].includes(args[0])) {
         probes.push(record);
         Promise.resolve(childProcess.probe(command, args)).then(result => {
           if (result.stdout) child.stdout.emit("data", Buffer.from(result.stdout));
@@ -46,21 +56,27 @@ function fixture(t) {
         }, error => child.emit("error", error));
       } else {
         launches.push(record);
-        queueMicrotask(() => { child.emit("spawn"); child.emit("close", 0); });
+        Promise.resolve().then(() => childProcess.launch(command, args)).then(result => {
+          child.emit("spawn"); child.emit("close", result.status);
+        }, error => child.emit("error", error));
       }
       return child;
     },
   };
-  const testProcess = { ...process, platform: "win32", env };
-  const targets = load("open-targets.js", { electron: { shell }, "node:child_process": childProcess }, testProcess);
+  const testProcess = { ...process, platform, env };
+  const targets = load("open-targets.js", { electron: { shell }, "node:child_process": childProcess,
+    "node:fs": targetFs, "node:os": { ...os, homedir: () => userHome } }, testProcess);
   const preferences = load("preferences.js", { "./open-targets": targets }, testProcess);
   const preferencesFile = path.join(root, "preferences.json");
   preferences.init(preferencesFile);
-  const install = (file, contents = "executable fixture") => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, contents); return file; };
+  const install = (file, contents = "executable fixture") => {
+    const physical = physicalPath(file);
+    fs.mkdirSync(path.dirname(physical), { recursive: true }); fs.writeFileSync(physical, contents); return file;
+  };
   const workspace = path.join(root, "workspace");
   fs.mkdirSync(workspace);
   const file = install(path.join(workspace, "app.ts"), "export const value = 1;");
-  return { root, env, targets, preferences, preferencesFile, testProcess, childProcess, shell, launches, probes, reveals, openPaths, install, workspace, file };
+  return { root, userHome, physicalPath, env, targets, preferences, preferencesFile, testProcess, childProcess, shell, launches, probes, reveals, openPaths, install, workspace, file };
 }
 
 test("Windows discovery finds system installs, CLI executables, shortcuts and current JetBrains versions without advertising other platforms", async t => {
@@ -226,7 +242,7 @@ test("actual IPC consumer persists workspace choice and broadcasts it, but expli
   const security = require("./security");
   security.init({ initialRoots: [f.workspace], userOutputRoots: [] });
   const ipc = load("ipc-handlers.js", { electron, "./open-targets": f.targets, "./security": security });
-  ipc.init({ desktopPreferences: f.preferences, getMainWindows: () => [window],
+  ipc.init({ desktopPreferences: f.preferences, getMainWindows: () => [window], getPreferenceWindows: () => [window],
     getWindowForSender: sender => sender === webContents ? window : null,
     getWindowRecord: () => ({ windowInstanceId: "open-target-fixture" }) });
   ipc.registerIpcHandlers();
@@ -281,4 +297,202 @@ test("actual IPC consumer persists workspace choice and broadcasts it, but expli
   assert.equal(result.openInEditor, true);
   assert.equal(f.openPaths.at(-1), f.workspace);
   assert.equal(f.preferences.preferredFileOpenTarget(f.workspace), "minicode");
+});
+
+test("macOS discovers actual system and user CLIs in source order and excludes the Antigravity Hub", async t => {
+  const f = fixture(t, "darwin");
+  const code = f.install("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code");
+  const insiders = f.install(path.join(f.userHome, "Applications/Code - Insiders.app/Contents/Resources/app/bin/code"));
+  f.install("/Applications/Antigravity.app/Contents/MacOS/Antigravity");
+  f.install("/Applications/Antigravity.app/Contents/Resources/app.asar", "Agentic Desktop Hub");
+  f.install("/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal");
+  f.install("/Applications/Warp.app/Contents/MacOS/Warp");
+  const targets = await f.targets.fileOpenTargets();
+  assert.deepEqual(Array.from(targets, target => target.id), ["minicode", "vscode", "vscodeInsiders", "system", "fileManager", "terminal", "warp"]);
+  assert.equal(targets.find(target => target.id === "vscode").executable, code);
+  assert.equal(targets.find(target => target.id === "vscode").iconPath, null);
+  assert.equal(targets.find(target => target.id === "vscodeInsiders").executable, insiders);
+  assert.equal(targets.find(target => target.id === "warp").iconPath, null);
+  assert.equal(await f.targets.fileOpenTarget("antigravity"), null);
+  for (const id of ["vscode", "vscodeInsiders"]) {
+    const target = targets.find(target => target.id === id);
+    await f.targets.openInTarget(target, f.workspace);
+    await f.targets.openInTarget(target, f.file, 13, 4);
+    assert.deepEqual(f.launches.at(-2).args, ["--goto", f.workspace]);
+    assert.deepEqual(f.launches.at(-1).args, ["--goto", `${f.file}:13:4`]);
+  }
+  const cli = f.install(path.join(f.userHome, "Applications/Antigravity.app/Contents/Resources/app/bin/antigravity"));
+  const antigravity = await f.targets.fileOpenTarget("antigravity");
+  assert.equal(antigravity.executable, cli);
+  assert.equal(antigravity.icon, "apps/antigravity.png");
+  await f.targets.openInTarget(antigravity, f.file, 6, 2);
+  assert.deepEqual(f.launches.at(-1).args, ["--goto", `${f.file}:6:2`]);
+  fs.unlinkSync(f.physicalPath(cli));
+  const ideCli = f.install("/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity");
+  const separateIde = await f.targets.fileOpenTarget("antigravity");
+  assert.equal(separateIde.executable, ideCli);
+  assert.equal(separateIde.iconPath, null);
+  await f.targets.openInTarget(separateIde, f.file, 9, 2);
+  assert.equal(f.launches.at(-1).command, ideCli);
+  assert.deepEqual(f.launches.at(-1).args, ["--goto", `${f.file}:9:2`]);
+  fs.unlinkSync(f.physicalPath(code));
+  assert.equal(await f.targets.fileOpenTarget("vscode"), null);
+  for (const id of ["devin", "bbedit", "emacs", "windsurf", "iterm2", "kitty", "ghostty", "warp", "xcode", "goland", "rustrover", "textmate"]) {
+    f.preferences.setPreferences({ fileOpenTarget: id });
+    f.preferences.init(f.preferencesFile);
+    assert.equal(f.preferences.getPreferences().fileOpenTarget, id);
+  }
+  assert.equal(f.probes.every(probe => probe.command === "/usr/bin/xcode-select" && probe.options.timeout === 1000), true);
+});
+
+test("macOS Cursor requires both native executable and CLI and transfers Node environment options", async t => {
+  const f = fixture(t, "darwin");
+  const executable = f.install("/Applications/Cursor Preview.app/Contents/MacOS/Cursor");
+  assert.equal(await f.targets.fileOpenTarget("cursor"), null);
+  const cli = f.install("/Applications/Cursor Preview.app/Contents/Resources/app/out/cli.js");
+  Object.assign(f.env, { NODE_OPTIONS: "--max-old-space-size=4096", NODE_REPL_EXTERNAL_MODULE: "/actual/repl.js" });
+  const target = await f.targets.fileOpenTarget("cursor");
+  await f.targets.openInTarget(target, f.file, 8, 3);
+  const launch = f.launches.at(-1);
+  assert.equal(launch.command, executable);
+  assert.deepEqual(launch.args, [cli, "--goto", `${f.file}:8:3`]);
+  assert.equal(launch.options.env.ELECTRON_RUN_AS_NODE, "1");
+  assert.equal(launch.options.env.VSCODE_NODE_OPTIONS, f.env.NODE_OPTIONS);
+  assert.equal(launch.options.env.VSCODE_NODE_REPL_EXTERNAL_MODULE, f.env.NODE_REPL_EXTERNAL_MODULE);
+  assert.equal(Object.hasOwn(launch.options.env, "NODE_OPTIONS"), false);
+  assert.equal(Object.hasOwn(launch.options.env, "NODE_REPL_EXTERNAL_MODULE"), false);
+  fs.unlinkSync(f.physicalPath(cli));
+  await assert.rejects(f.targets.openInTarget(target, f.file), /CLI entrypoint not available/);
+});
+
+test("macOS terminals open directories or quoted editor locations, with native failure falling back to the directory", async t => {
+  const f = fixture(t, "darwin");
+  for (const bundle of ["/System/Applications/Utilities/Terminal.app", "/Applications/iTerm2.app", "/Applications/kitty.app", "/Applications/Ghostty.app", "/Applications/Warp.app"]) {
+    f.install(path.join(bundle, "Contents/Info.plist"));
+  }
+  const targets = await f.targets.fileOpenTargets();
+  const target = id => targets.find(target => target.id === id);
+  f.env.VISUAL = "nvim --";
+  f.env.EDITOR = "nano";
+  const quotedFile = f.install(path.join(f.workspace, "a'b $x.ts"));
+  await f.targets.openInTarget(target("terminal"), f.workspace);
+  assert.deepEqual(f.launches.at(-1).args, ["-a", "Terminal", f.workspace]);
+  await f.targets.openInTarget(target("terminal"), quotedFile, 7, 2);
+  assert.equal(f.launches.at(-1).command, "/usr/bin/osascript");
+  assert.match(f.launches.at(-1).args[1], /\+call cursor\(7,2\)/);
+  await f.targets.openInTarget(target("kitty"), quotedFile, 7, 2);
+  assert.deepEqual(f.launches.at(-1).args.slice(0, 6), ["-na", "kitty.app", "--args", "/bin/zsh", "-lc", `cd '${f.workspace}' && 'nvim' '+call cursor(7,2)' '--' '${quotedFile.replaceAll("'", "'\\''")}'`]);
+  await f.targets.openInTarget(target("ghostty"), f.file, 3, 1);
+  assert.deepEqual(f.launches.at(-1).args.slice(0, 6), ["-na", "Ghostty.app", "--args", "-e", "/bin/zsh", "-lc"]);
+  await f.targets.openInTarget(target("iterm2"), f.file, 5, 1);
+  assert.match(f.launches.at(-1).args[1], /create window with default profile/);
+  await f.targets.openInTarget(target("warp"), f.file);
+  assert.deepEqual(f.launches.at(-1).args, ["-a", "Warp", f.workspace]);
+  f.childProcess.launch = command => command === "/usr/bin/osascript" ? { status: 1 } : { status: 0 };
+  await f.targets.openInTarget(target("terminal"), f.file, 5, 1);
+  assert.deepEqual(f.launches.at(-1).args, ["-a", "Terminal", f.workspace]);
+  f.env.VISUAL = "";
+  f.env.EDITOR = "nano";
+  await f.targets.openInTarget(target("kitty"), f.file, 9, 4);
+  assert.ok(f.launches.at(-1).args.at(-1).includes("'nano' '+9,4'"));
+  await f.targets.openInTarget(target("fileManager"), f.file);
+  assert.deepEqual(f.launches.at(-1).args, ["-R", f.file]);
+});
+
+test("macOS native editor factories cover versioned bundles, Toolbox, Zed locations and TextMate URLs", async t => {
+  const f = fixture(t, "darwin");
+  const entries = [
+    ["devin", "/Applications/Devin.app/Contents/Resources/app/bin/devin-desktop"],
+    ["bbedit", "/Applications/BBEdit 15.app/Contents/MacOS/BBEdit"],
+    ["emacs", "/Applications/Emacs 30.app/Contents/MacOS/Emacs"],
+    ["sublimeText", "/Applications/Sublime Text 4.app/Contents/SharedSupport/bin/subl"],
+    ["zed", "/Applications/Zed Preview.app/Contents/MacOS/zed"],
+    ["windsurf", "/Applications/Windsurf.app/Contents/Resources/app/bin/windsurf"],
+    ["goland", "/Applications/GoLand 2026.2.app/Contents/MacOS/goland"],
+    ["rustrover", path.join(f.userHome, "Library/Application Support/JetBrains/Toolbox/apps/rustrover/ch-0/2026.2/RustRover.app/Contents/MacOS/rustrover")],
+    ["textmate", "/Applications/TextMate 2.app/Contents/MacOS/TextMate"],
+  ];
+  for (const [, file] of entries) f.install(file);
+  f.install(path.join(f.userHome, "Library/Application Support/JetBrains/Toolbox/apps/rustrover/ch-0/2025.1/RustRover.app/Contents/MacOS/rustrover"));
+  const targets = await f.targets.fileOpenTargets();
+  assert.deepEqual(Array.from(targets, target => target.id), ["minicode", ...entries.slice(0, 6).map(([id]) => id), "system", "fileManager", ...entries.slice(6).map(([id]) => id)]);
+  for (const [id, executable] of entries.filter(([id]) => !["bbedit", "emacs", "textmate"].includes(id))) {
+    assert.equal(targets.find(target => target.id === id).executable, executable);
+  }
+  const target = id => targets.find(target => target.id === id);
+  await f.targets.openInTarget(target("goland"), f.file, 3, 2);
+  assert.deepEqual(f.launches.at(-1).args, ["--line", "3", "--column", "2", f.file]);
+  await f.targets.openInTarget(target("sublimeText"), f.file, 3, 2);
+  assert.deepEqual(f.launches.at(-1).args, [`${f.file}:3:2`]);
+  await f.targets.openInTarget(target("bbedit"), f.file, 3, 2);
+  assert.deepEqual(f.launches.at(-1).args, ["-a", "BBEdit", f.file]);
+  await f.targets.openInTarget(target("zed"), f.file, 3, 2);
+  assert.deepEqual(f.launches.at(-2).args, ["-a", "/Applications/Zed Preview.app", f.file]);
+  assert.deepEqual(f.launches.at(-1).args, [`${f.file}:3:2`]);
+  await f.targets.openInTarget(target("textmate"), f.file, 3, 2);
+  const url = new URL(f.launches.at(-1).args[2]);
+  assert.equal(url.protocol, "txmt:");
+  assert.equal(url.searchParams.get("url"), require("node:url").pathToFileURL(f.file).toString());
+  assert.equal(url.searchParams.get("line"), "3");
+  assert.equal(url.searchParams.get("column"), "2");
+});
+
+test("macOS Xcode uses the selected developer tools and nearest workspace, then native application fallback", async t => {
+  const f = fixture(t, "darwin");
+  const app = "/Applications/Xcode 26.app";
+  f.install(`${app}/Contents/Info.plist`);
+  const developer = path.join(f.root, "selected-developer");
+  const xed = f.install(path.join(developer, "usr/bin/xed"));
+  f.childProcess.probe = () => ({ status: 0, stdout: developer + "\n" });
+  const workspace = path.join(f.workspace, "App.xcworkspace");
+  f.install(path.join(workspace, "contents.xcworkspacedata"));
+  f.install(path.join(f.workspace, "Package.swift"));
+  const target = await f.targets.fileOpenTarget("xcode");
+  assert.equal(target.executable, xed);
+  assert.equal(target.iconPath, app);
+  await f.targets.openInTarget(target, f.file, 4, 2);
+  assert.deepEqual(f.launches.at(-1).args, ["--project", workspace, "--line", "4", f.file]);
+  assert.equal(f.probes.every(probe => probe.options.timeout === 1000), true);
+  f.childProcess.probe = () => ({ status: 1, stdout: "" });
+  const fallback = await f.targets.fileOpenTarget("xcode");
+  await f.targets.openInTarget(fallback, f.file, 4, 2);
+  assert.equal(f.launches.at(-1).command, "/usr/bin/open");
+  assert.deepEqual(f.launches.at(-1).args, ["-a", app, f.file]);
+});
+
+test("macOS settings IPC retains bundled brand icons and validates real installed targets again when opening", async t => {
+  const f = fixture(t, "darwin");
+  const code = f.install("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code");
+  f.install("/Applications/Antigravity.app/Contents/MacOS/Antigravity");
+  f.install("/Applications/Warp.app/Contents/MacOS/Warp");
+  const handlers = new Map(), icons = [];
+  const webContents = { mainFrame: {}, send() {} };
+  const window = { webContents, isDestroyed: () => false };
+  const electron = { shell: f.shell,
+    app: { getLocale: () => "zh-CN", getFileIcon: async file => {
+      icons.push(file); return { isEmpty: () => false, toDataURL: () => "data:image/png;base64,fixture" };
+    } },
+    ipcMain: { handle: (channel, handler) => handlers.set(channel, handler), on() {} },
+  };
+  const security = require("./security");
+  security.init({ initialRoots: [f.workspace], userOutputRoots: [] });
+  const ipc = load("ipc-handlers.js", { electron, "./open-targets": f.targets, "./security": security }, f.testProcess);
+  ipc.init({ desktopPreferences: f.preferences, getMainWindows: () => [window], getPreferenceWindows: () => [window],
+    getWindowForSender: sender => sender === webContents ? window : null,
+    getWindowRecord: () => ({ windowInstanceId: "mac-open-target-fixture" }) });
+  ipc.registerIpcHandlers();
+  const event = { sender: webContents, senderFrame: webContents.mainFrame };
+  const result = await handlers.get("minicode:preferences:getTargets")(event);
+  assert.deepEqual(Array.from(result.fileOpenTargets, target => target.id), ["minicode", "vscode", "system", "fileManager", "warp"]);
+  assert.equal(result.fileOpenTargets.find(target => target.id === "vscode").icon, "apps/vscode.png");
+  assert.equal(result.fileOpenTargets.find(target => target.id === "warp").icon, "apps/terminal.png");
+  assert.deepEqual(icons, []);
+  f.preferences.setPreferences({ fileOpenTarget: "vscode" });
+  f.preferences.init(f.preferencesFile);
+  const open = handlers.get("minicode:openPreferredPath");
+  await open(event, f.file, 14, { workspaceRoot: f.workspace });
+  assert.equal(f.launches.at(-1).command, code);
+  assert.deepEqual(f.launches.at(-1).args, ["--goto", `${f.file}:14:1`]);
+  fs.unlinkSync(f.physicalPath(code));
+  await assert.rejects(open(event, f.file, 14, { targetId: "vscode" }), /no longer installed/);
 });

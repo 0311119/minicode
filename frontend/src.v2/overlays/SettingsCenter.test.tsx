@@ -740,7 +740,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     fireEvent.click(screen.getByRole("button", { name: "浏览数据, 浏览器" }));
 
     expect(screen.getByRole("heading", { name: "浏览器", level: 1 })).toBeTruthy();
-    expect(document.querySelectorAll("[data-settings-panel]")).toHaveLength(0);
+    expect(document.querySelectorAll("button[data-settings-panel]")).toHaveLength(0);
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "" } });
     expect(screen.getByRole("button", { name: "浏览器" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "模型" })).toBeNull();
@@ -903,7 +903,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     const page = within(navigation).getByRole("button", { name: "外观", exact: true });
     expect(page.querySelector(".settings-center-tab-icon")).toBeTruthy();
     expect(page.querySelector(".settings-search-result-panel")).toBeNull();
-    expect(document.querySelectorAll("[data-settings-panel]")).toHaveLength(0);
+    expect(document.querySelectorAll("button[data-settings-panel]")).toHaveLength(0);
     fireEvent.change(search, { target: { value: "字号" } });
     const destination = within(navigation).getByRole("button", { name: "界面字号, 外观", exact: true });
     expect(within(navigation).getAllByRole("button")).toHaveLength(2);
@@ -922,7 +922,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     expect(within(navigation).getByRole("button", { name: "常规", exact: true })).toBeTruthy();
     expect(within(navigation).getByRole("button", { name: "外观", exact: true })).toBeTruthy();
     fireEvent.change(search, { target: { value: "   " } });
-    expect(document.querySelectorAll("[data-settings-panel]").length).toBeGreaterThan(1);
+    expect(document.querySelectorAll("button[data-settings-panel]").length).toBeGreaterThan(1);
   });
 
   it.each(["altKey", "ctrlKey", "metaKey", "shiftKey"] as const)("does not select a settings search result with %s + Enter", modifier => {
@@ -979,7 +979,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
 
   it("selects adjacent visible categories with arrows and stops at both boundaries", () => {
     render(<SettingsCenter />);
-    const categories = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-settings-panel]"));
+    const categories = Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-settings-panel]"));
     categories[0].focus();
     fireEvent.keyDown(categories[0], { key: "ArrowUp" });
     expect(document.activeElement).toBe(categories[0]);

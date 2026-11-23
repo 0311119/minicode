@@ -342,10 +342,10 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
         </div>
         <nav className="settings-center-tabs" aria-label={tr("设置分类")} onKeyDown={event => {
           if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-          const current = (event.target as Element).closest<HTMLButtonElement>("[data-settings-panel]");
+          const current = (event.target as Element).closest<HTMLButtonElement>("button[data-settings-panel]");
           if (!current) return;
           event.preventDefault();
-          const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("[data-settings-panel]:not(:disabled)"));
+          const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button[data-settings-panel]:not(:disabled)"));
           const next = buttons[buttons.indexOf(current) + (event.key === "ArrowDown" ? 1 : -1)];
           next?.focus(); next?.click();
         }}>
@@ -391,7 +391,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
         </nav>
       </aside>
 
-      <section className="settings-center-main" ref={contentRef} onScroll={(event) => { if (!(activeTab === "general" && licensesOpen)) pagePositions.current.set(activeTab, event.currentTarget.scrollTop); }} aria-labelledby="settings-page-title">
+      <section className="settings-center-main" data-settings-panel="" ref={contentRef} onScroll={(event) => { if (!(activeTab === "general" && licensesOpen)) pagePositions.current.set(activeTab, event.currentTarget.scrollTop); }} aria-labelledby="settings-page-title">
             {!(activeTab === "general" && licensesOpen) && <div className="settings-page-header"><header className="settings-page-heading">
               <div className="settings-page-heading-copy">
               <h1 id="settings-page-title">{activeTab === "storage" ? tr("存储空间") : activeTabMeta.label}</h1>

@@ -1,7 +1,7 @@
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { ArrowLeft, Check, ExternalLink, LoaderCircle, LogIn, LogOut, Pencil, Play, Plus, RefreshCw, Save, Trash2 } from "../lib/icons";
+import { ChevronDown, Check, ExternalLink, LoaderCircle, LogIn, LogOut, Play, Plus, RefreshCw, Trash2 } from "../lib/icons";
 import { pushToast } from "./ToastContainer";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { commandResultSucceeded, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
@@ -40,10 +40,8 @@ import {
   formatProviderError,
   inputStyle,
   statusStyle,
-  actionBarStyle,
-  primaryActionStyle,
-  secondaryActionStyle,
 } from "./settingsShared";
+import "./ProviderTab.css";
 
 const credentialEndpointIdentity = (value: string): string => {
   const raw = String(value || "").trim();
@@ -126,7 +124,7 @@ type ProviderCard = {
   source: "saved" | "history" | "preset";
 };
 
-type ProviderOperation = "" | "save" | "models" | "delete" | "oauth" | "bedrock";
+type ProviderOperation = "" | "save" | "models" | "delete" | "oauth" | "bedrock" | "discard";
 
 export const ProviderTab = ({
   selectedProvider,
@@ -189,6 +187,13 @@ export const ProviderTab = ({
   const [deletingHistoryKey, setDeletingHistoryKey] = useState("");
   const [activeOperation, setActiveOperation] = useState<ProviderOperation>("");
   const [providerView, setProviderView] = useState<"list" | "detail" | "bedrock">("list");
+  const detailId = useId();
+  const detailTrigger = useRef<HTMLButtonElement | null>(null);
+  const initialDrafts = useRef(new Map<string, string>());
+  const captureInitialDraft = useRef(false);
+  const [saveError, setSaveError] = useState("");
+  const saveErrorRef = useRef<HTMLDivElement>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const bedrockEntryRef = useRef<HTMLButtonElement>(null);
   const bedrockReturnFocus = useRef(false);
   const [activeIdentityOverride, setActiveIdentityOverride] = useState("");
@@ -357,7 +362,34 @@ export const ProviderTab = ({
     if (operationRef.current) return;
     rememberDetail();
     setProviderView("list");
+    requestAnimationFrame(() => detailTrigger.current?.focus({ preventScroll: true }));
   };
+  const cancelDetail = async () => {
+    if (!beginOperation("discard")) return;
+    const initial = initialDrafts.current.get(detailKey.current);
+    if (initial && initial !== JSON.stringify(draftFromState()) && !await showConfirm({
+      title: tr("放弃更改"), message: tr("确定放弃对 {v0} 的更改吗？", { v0: displayName.trim() || providerConfig.label }),
+      confirmLabel: tr("放弃"), cancelLabel: tr("取消"), danger: true,
+    })) {
+      endOperation("discard");
+      requestAnimationFrame(() => cancelButtonRef.current?.focus({ preventScroll: true }));
+      return;
+    }
+    if (initial) restoreDetailDraft(JSON.parse(initial) as ProviderDraft);
+    detailDrafts.current.delete(detailKey.current);
+    detailKey.current = "";
+    clearDetailDraftPin();
+    setSaveError("");
+    setProviderView("list");
+    endOperation("discard");
+    requestAnimationFrame(() => detailTrigger.current?.focus({ preventScroll: true }));
+  };
+  useEffect(() => {
+    if (captureInitialDraft.current && providerView === "detail") {
+      initialDrafts.current.set(detailKey.current, JSON.stringify(draftFromState()));
+      captureInitialDraft.current = false;
+    }
+  });
   useEffect(() => {
     if (providerView === "detail" && bedrockReturnFocus.current) {
       bedrockReturnFocus.current = false;
@@ -397,6 +429,9 @@ export const ProviderTab = ({
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
       const savedPayload = await response.json() as LLMSettingsPayload;
       profileSaved = true;
+      // The list stays visible while setup applies to its initiating session.
+      // Keep the prior active row until that separate operation succeeds.
+      setActiveIdentityOverride(activeCardIdentity || "__unapplied__");
       settingsPayloadRef.current = savedPayload;
       onSettingsPayloadChange?.(savedPayload);
       const section = savedPayload.custom!;
@@ -427,6 +462,11 @@ export const ProviderTab = ({
 
   useEffect(() => {
     if (!searchTarget) return;
+    if (!detailKey.current) {
+      const section = savedOrHistorySectionForUiProvider(settingsPayloadRef.current, selectedProvider);
+      detailKey.current = cardIdentityForDraft(selectedProvider, section ?? {});
+      captureInitialDraft.current = true;
+    }
     pinDetailDraft();
     setProviderView("detail");
   }, [searchTarget]);
@@ -548,13 +588,16 @@ export const ProviderTab = ({
 
   const addProvider = () => {
     if (operationRef.current) return;
+    if (providerView === "detail" && detailKey.current === "new") { openProviderList(); return; }
     rememberDetail();
+    setSaveError("");
     detailKey.current = "new";
     const existingDraft = detailDrafts.current.get("new");
     if (existingDraft) {
       restoreDetailDraft(existingDraft); pinDetailDraft(); setProviderView("detail"); onProviderChange(existingDraft.provider);
       return;
     }
+    captureInitialDraft.current = true;
     setProvider("custom");
     applyProviderSection("custom", {
       display_name: "",
@@ -631,7 +674,16 @@ export const ProviderTab = ({
       const savedPayload = await res.json() as LLMSettingsPayload;
       settingsPayloadRef.current = savedPayload;
       onSettingsPayloadChange?.(savedPayload);
-      applyProviderSection(provider, savedOrHistorySectionForUiProvider(savedPayload, provider));
+      const deletedIdentity = cardIdentityForDraft(providerForHistoryEntry(entry), sectionFromHistoryEntry(entry) ?? {});
+      detailDrafts.current.delete(deletedIdentity);
+      initialDrafts.current.delete(deletedIdentity);
+      if (detailKey.current === deletedIdentity) {
+        detailKey.current = "";
+        clearDetailDraftPin();
+        setProviderView("list");
+        setSaveError("");
+      }
+      if (!detailDraftPinnedRef.current) applyProviderSection(provider, savedOrHistorySectionForUiProvider(savedPayload, provider));
       if (localDictationProvider) window.dispatchEvent(new CustomEvent("dictation:service-changed", { detail: { provider: entry.provider || backendProvider(provider) } }));
       pushToast(tr("提供商配置已删除"), "success");
     } catch (error) {
@@ -711,6 +763,7 @@ export const ProviderTab = ({
     };
     let profileSaved = false;
     setSaving(true);
+    setSaveError("");
     try {
       const res = await fetchWithTimeout(`${apiBase()}/api/llm/settings`, {
         method: "PUT",
@@ -816,10 +869,20 @@ export const ProviderTab = ({
         );
       }
       setProviderView("list");
-      if (!options.activate) { detailDrafts.current.delete(detailKey.current); detailKey.current = ""; }
+      if (!options.activate) {
+        detailDrafts.current.delete(detailKey.current);
+        initialDrafts.current.delete(detailKey.current);
+        detailKey.current = "";
+        requestAnimationFrame(() => detailTrigger.current?.focus({ preventScroll: true }));
+      }
       clearDetailDraftPin();
     } catch (error) {
-      pushToast(`${profileSaved ? tr("提供商已保存，但应用失败") : tr("提供商保存失败")}：${formatProviderError(error)}`, "error");
+      const message = `${profileSaved ? tr("提供商已保存，但应用失败") : tr("提供商保存失败")}：${formatProviderError(error)}`;
+      pushToast(message, "error");
+      if (!options.activate) {
+        setSaveError(message);
+        requestAnimationFrame(() => saveErrorRef.current?.focus());
+      }
     } finally {
       setSaving(false);
       endOperation("save");
@@ -874,14 +937,16 @@ export const ProviderTab = ({
 
   const editProviderCard = (card: ProviderCard) => {
     if (operationRef.current) return;
-    rememberDetail();
     const key = cardKeyFor(card.provider, card.section, "saved").replace(/::saved$/, "");
+    if (providerView === "detail" && detailKey.current === key) { openProviderList(); return; }
+    rememberDetail();
+    setSaveError("");
     detailKey.current = key;
     pinDetailDraft();
     setProvider(card.provider);
     const savedDraft = detailDrafts.current.get(key);
     if (savedDraft) restoreDetailDraft(savedDraft);
-    else applyProviderSection(card.provider, card.section);
+    else { captureInitialDraft.current = true; applyProviderSection(card.provider, card.section); }
     setModelsStatus("idle");
     setModelsResult(null);
     setProviderView("detail");
@@ -891,6 +956,7 @@ export const ProviderTab = ({
   const useProviderCard = async (card: ProviderCard) => {
     if (operationRef.current) return;
     rememberDetail();
+    setProviderView("list");
     clearDetailDraftPin();
     setProvider(card.provider);
     applyProviderSection(card.provider, card.section);
@@ -1148,13 +1214,17 @@ export const ProviderTab = ({
   addOAuthTarget(oauthFlow?.verificationUri, tr("设备验证页面"));
   for (const link of oauthFlow?.links ?? []) addOAuthTarget(link.url, link.label || tr("相关页面"));
 
-  const providerList = (
-    <div className="provider-settings">
+  const providerList = () => (
+    <div className="provider-settings" onKeyDown={(event) => {
+      if (event.key === "Escape" && !event.defaultPrevented && providerView === "detail") {
+        event.preventDefault(); event.stopPropagation(); openProviderList();
+      }
+    }}>
       <div className="provider-settings-header">
         <div className="provider-settings-heading">
           <h3>{tr("模型提供商")}</h3>
         </div>
-        <button type="button" onClick={addProvider} disabled={busy} className="provider-add-button">
+        <button type="button" onClick={(event) => { detailTrigger.current = event.currentTarget; addProvider(); }} disabled={busy} className="settings-action-button provider-add-button" aria-expanded={providerView !== "list" && detailKey.current === "new"} aria-controls={detailId}>
           <Plus size={14} />
           <span>{tr("添加提供商")}</span>
         </button>
@@ -1166,47 +1236,40 @@ export const ProviderTab = ({
           const cardIdentity = card.key.replace(/::(?:saved|history-\d+)$/, "");
           const active = activeCardIdentity === cardIdentity;
           const editing = draftCardIdentity === cardIdentity;
+          const expanded = providerView !== "list" && detailKey.current === cardIdentity;
           return (
-            <div key={card.key} className="provider-card" data-active={active ? "true" : "false"} data-editing={editing ? "true" : "false"}>
+            <div key={card.key} className="provider-entry">
+            <div className="provider-card" data-active={active ? "true" : "false"} data-editing={editing ? "true" : "false"}>
               <button
                 type="button"
-                onClick={() => editProviderCard(card)}
+                onClick={(event) => { detailTrigger.current = event.currentTarget; editProviderCard(card); }}
                 disabled={busy}
                 className="provider-card-main"
+                aria-label={tr("编辑 {v0}", { v0: card.title })}
+                aria-expanded={expanded}
+                aria-controls={detailId}
                 title={[card.subtitle, card.section.base_url, card.model, wireApiLabel(card.wireApi)].filter(Boolean).join(" · ")}
               >
                 <ModelBrandIcon
                   entity="provider"
                   provider={`${card.provider} ${card.title} ${card.section.base_url || ""}`}
                   websiteUrl={card.section.base_url}
-                  size={21}
+                  size={16}
                 />
                 <span className="provider-card-copy">
                   <span className="provider-card-title">{card.title}</span>
-                  <span className="provider-card-url">{card.section.base_url || tr("未配置接口地址")}</span>
                   <span className="provider-card-meta">
-                    <span>{card.subtitle}</span>
-                    <i aria-hidden="true" />
                     <span>{card.model}</span>
                   </span>
                 </span>
+                <ChevronDown size={16} className="provider-row-chevron" aria-hidden="true" />
               </button>
               <div className="provider-card-actions">
                 <button
                   type="button"
-                  onClick={() => editProviderCard(card)}
-                  disabled={busy}
-                  className="provider-icon-action"
-                  aria-label={tr("编辑 {v0}", { v0: card.title })}
-                  title={tr("编辑")}
-                >
-                  <Pencil size={14} />
-                </button>
-                <button
-                  type="button"
                   onClick={() => void useProviderCard(card)}
                   disabled={active || busy}
-                  className="provider-use-action"
+                  className="settings-action-button provider-use-action"
                   data-active={active ? "true" : "false"}
                   aria-label={active ? tr("{v0} 已启用", { v0: card.title }) : tr("使用 {v0}", { v0: card.title })}
                   title={active ? tr("已启用") : tr("使用提供商")}
@@ -1219,7 +1282,7 @@ export const ProviderTab = ({
                     type="button"
                     onClick={() => void deleteHistoryEntry(card.entry!, card.historyIndex!)}
                     disabled={busy}
-                    className="provider-icon-action provider-delete-action"
+                    className="settings-action-button provider-icon-action provider-delete-action"
                     title={tr("删除已保存的提供商")}
                     aria-label={deletingHistoryKey === historyEntryKey(card.entry, card.historyIndex)
                       ? tr("正在删除提供商 {v0}", { v0: card.title })
@@ -1232,6 +1295,8 @@ export const ProviderTab = ({
                 )}
               </div>
             </div>
+            {expanded && expandedDetails}
+            </div>
           );
         })}
         </div>
@@ -1241,18 +1306,15 @@ export const ProviderTab = ({
           <div>{tr("添加提供商，填写接口地址、API 密钥和模型即可开始使用。")}</div>
         </div>
       )}
+      {providerView !== "list" && !providerCards.some(card => card.key.replace(/::(?:saved|history-\d+)$/, "") === detailKey.current) && expandedDetails}
     </div>
   );
 
   const providerDetails = (
-    <div className="provider-settings provider-settings-detail">
+    <div id={detailId} role="region" aria-label={draftTitle} className="provider-settings-detail">
       <div className="provider-detail-header">
-        <button type="button" onClick={openProviderList} disabled={busy} className="provider-detail-back" aria-label={tr("返回提供商列表")} title={tr("返回提供商列表")}><ArrowLeft /></button>
-        <div className="provider-detail-heading">
-          <div>{draftTitle}</div>
-          <p>{tr("配置提供商的连接方式、凭据和默认模型。")}</p>
-          {detailKey.current && <span className="settings-unsaved">{tr("编辑草稿会保留")}</span>}
-        </div>
+        <span className="provider-detail-title">{detailKey.current === "new" ? tr("添加提供商") : draftTitle}</span>
+        <button type="button" onClick={openProviderList} disabled={busy} className="settings-action-button provider-detail-collapse" aria-label={tr("返回提供商列表")} title={tr("编辑草稿会保留")}>{tr("收起")}<ChevronDown size={16} /></button>
       </div>
 
       {searchTarget && ((searchTarget.startsWith("Responses") && effectiveWireApi !== "responses")
@@ -1270,26 +1332,20 @@ export const ProviderTab = ({
           onChange={(e) => setDisplayName(e.target.value)}
           placeholder={provider === "custom" && baseUrl ? hostLabel(baseUrl) : tr("{v0} 配置", { v0: providerConfig.label })}
           spellCheck={false}
-          style={{ ...inputStyle, fontFamily: "var(--font-ui)" }}
+          className="provider-input"
         />
       </Section>
 
       <Section title={tr("提供商类型")}>
-        <div style={presetGridStyle}>
-          {PROVIDERS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => selectProviderPreset(item.id)}
-              disabled={busy}
-              style={presetButtonStyle(provider === item.id && !isBedrockProvider)}
-            >
-              <ModelBrandIcon entity="provider" provider={item.id} size={19} />
-              <span style={presetTitleStyle}>{item.label}</span>
-            </button>
-          ))}
-          <button ref={bedrockEntryRef} type="button" onClick={openBedrockSetup} disabled={busy} style={presetButtonStyle(isBedrockProvider)}>
-            <ModelBrandIcon entity="provider" provider="Amazon Bedrock" size={19} /><span style={presetTitleStyle}>{tr("使用 Amazon Bedrock")}</span>
+        <div className="provider-type-controls">
+          <SelectMenu ariaLabel={tr("提供商类型")} className="settings-select settings-select-regular" value={isBedrockProvider ? "bedrock" : provider} disabled={busy}
+            onValueChange={(value) => value === "bedrock" ? openBedrockSetup() : selectProviderPreset(value as ProviderId)}
+            renderOptionIcon={(value) => <ModelBrandIcon entity="provider" provider={value === "bedrock" ? "Amazon Bedrock" : value} size={16} />}>
+            {PROVIDERS.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+            <option value="bedrock">Amazon Bedrock</option>
+          </SelectMenu>
+          <button ref={bedrockEntryRef} type="button" onClick={openBedrockSetup} disabled={busy} className="settings-action-button provider-bedrock-action">
+            {tr("使用 Amazon Bedrock")}
           </button>
         </div>
       </Section>
@@ -1307,7 +1363,7 @@ export const ProviderTab = ({
               clearDiscoveredModels();
             }}
             placeholder="https://api.example.com/v1"
-            style={inputStyle}
+            className="provider-input"
           />
         </Section>
       )}
@@ -1325,7 +1381,7 @@ export const ProviderTab = ({
           placeholder={providerConfig.placeholder}
           autoComplete="off"
           spellCheck={false}
-          style={inputStyle}
+          className="provider-input"
         />
       </Section>}
 
@@ -1348,17 +1404,17 @@ export const ProviderTab = ({
 
       {showFixedAnthropicFormat && (
         <Section title={tr("API 格式")}>
-          <div style={readOnlyFormatStyle}>Anthropic Messages</div>
+          <div className="provider-input provider-readonly">Anthropic Messages</div>
         </Section>
       )}
 
       <Section title={tr("模型")} description={tr("只显示你添加的模型；模型 ID 会原样出现在 Composer 中。")}>
-        <div style={{ display: "grid", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
-            <button type="button" onClick={discoverModels} disabled={!canDiscoverModels} title={hasRequiredBaseUrl ? tr("从接口获取模型列表") : tr("请先填写接口地址")} style={secondaryActionStyle}>
+        <div className="provider-models">
+          <div className="provider-model-toolbar">
+            <button type="button" onClick={discoverModels} disabled={!canDiscoverModels} title={hasRequiredBaseUrl ? tr("从接口获取模型列表") : tr("请先填写接口地址")} className="settings-action-button provider-action">
               <RefreshCw size={14} />{modelsStatus === "loading" ? tr("正在获取…") : tr("获取模型列表")}
             </button>
-            <button type="button" onClick={addModelMapping} disabled={busy} title={tr("添加一个模型映射")} style={secondaryActionStyle}>
+            <button type="button" onClick={addModelMapping} disabled={busy} title={tr("添加一个模型映射")} className="settings-action-button provider-action">
               <Plus size={14} />{tr("添加模型")}</button>
           </div>
           {modelsStatus !== "idle" && (
@@ -1375,9 +1431,12 @@ export const ProviderTab = ({
             </div>
           )}
           {availableModelList.length === 0 && (
-            <div style={{ padding: "18px 12px", border: "1px dashed var(--border-subtle)", borderRadius: 8, color: "var(--text-tertiary)", fontSize: "var(--mc-font-body)", textAlign: "center" }}>
+            <div className="provider-model-empty">
               {tr("尚未添加模型")}</div>
           )}
+          {availableModelList.length > 0 && <div className="provider-model-labels" aria-hidden="true">
+            <span>{tr("实际请求模型 ID")}</span><span>{tr("{v0} 上下文窗口", { v0: "" }).trim()}</span>
+          </div>}
           {availableModelList.map((modelId) => {
             const metadata = modelMetadata[modelId] ?? {};
             const isDraft = isDraftModelId(modelId);
@@ -1416,7 +1475,7 @@ export const ProviderTab = ({
                     }}
                     placeholder={tr("实际请求模型 ID")}
                     spellCheck={false}
-                    style={{ ...inputStyle, fontFamily: "var(--font-mono)" }}
+                    className="provider-input provider-input-mono"
                   />
                 )}
                 <input
@@ -1428,9 +1487,9 @@ export const ProviderTab = ({
                   disabled={busy}
                   onChange={(event) => updateModelContext(modelId, event.target.value)}
                   placeholder={tr("例如 128000")}
-                  style={inputStyle}
+                  className="provider-input"
                 />
-                <button type="button" onClick={() => removeModelMapping(modelId)} disabled={busy} title={tr("移除模型映射")} style={secondaryActionStyle} aria-label={tr("移除 {v0}", { v0: modelId })}><Trash2 size={14} /></button>
+                <button type="button" onClick={() => removeModelMapping(modelId)} disabled={busy} title={tr("移除模型映射")} className="settings-action-button provider-action" aria-label={tr("移除 {v0}", { v0: modelId })}><Trash2 size={14} /></button>
               </div>
             );
           })}
@@ -1443,11 +1502,11 @@ export const ProviderTab = ({
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <span style={capabilityValueStyle}>{oauthConfigured ? tr("已登录") : oauthFlow ? oauthPhaseLabel(tr, oauthFlow.phase) : tr("未登录")}</span>
             {oauthConfigured ? (
-              <button type="button" onClick={() => void oauthAction("logout")} disabled={busy} title={tr("退出 OAuth 登录")} style={secondaryActionStyle}>
+              <button type="button" onClick={() => void oauthAction("logout")} disabled={busy} title={tr("退出 OAuth 登录")} className="settings-action-button provider-action">
                 <LogOut size={14} />{activeOperation === "oauth" ? tr("正在退出…") : tr("退出登录")}
               </button>
             ) : (
-              <button type="button" onClick={() => void oauthAction("login")} disabled={busy} title={tr("登录 OAuth 提供商")} style={secondaryActionStyle}>
+              <button type="button" onClick={() => void oauthAction("login")} disabled={busy} title={tr("登录 OAuth 提供商")} className="settings-action-button provider-action">
                 <LogIn size={14} />{activeOperation === "oauth" ? tr("正在登录…") : tr("登录")}
               </button>
             )}
@@ -1486,7 +1545,7 @@ export const ProviderTab = ({
                     <button
                       type="button"
                       onClick={() => void openOAuthTarget(target.url)}
-                      style={secondaryActionStyle}
+                      className="settings-action-button provider-action"
                       title={tr("在系统浏览器中打开{v0}", { v0: target.label })}
                     >
                       <ExternalLink size={14} />{tr("打开")}</button>
@@ -1498,13 +1557,13 @@ export const ProviderTab = ({
         </Section>
       )}
 
-      <details style={{ borderTop: "1px solid var(--border-subtle)", marginTop: 4 }}>
-        <summary style={{ cursor: "pointer", padding: "10px 0", color: "var(--text-secondary)", fontSize: "var(--text-sm)" }}>
+      <details className="provider-advanced">
+        <summary>
           {tr("高级设置")}</summary>
         <div style={{ display: "grid", gap: 10 }}>
       {localDictationProvider && effectiveWireApi !== "anthropic" && <Section title={tr("听写模型")} description={tr("使用此服务的音频转录接口，留空以停用。随提供商配置保存。") }>
         <input aria-label={tr("转录模型")} value={dictationModel} disabled={busy} autoComplete="off"
-          placeholder={tr("填写服务商支持的转录模型")} onChange={(event) => setDictationModel(event.target.value)} style={inputStyle} />
+          placeholder={tr("填写服务商支持的转录模型")} onChange={(event) => setDictationModel(event.target.value)} className="provider-input" />
       </Section>}
       <Section
         title={tr("网络连接")}
@@ -1663,7 +1722,7 @@ export const ProviderTab = ({
             disabled={busy}
             onChange={(e) => setThinkingBudget(Math.max(0, Number(e.target.value) || 0))}
             placeholder="0"
-            style={inputStyle}
+            className="provider-input"
           />
         </Section>
       )}
@@ -1678,7 +1737,7 @@ export const ProviderTab = ({
           disabled={busy}
           onChange={(event) => setMaxTokens(Math.max(0, Math.trunc(Number(event.target.value) || 0)))}
           placeholder={tr("0（自动）")}
-          style={inputStyle}
+          className="provider-input"
         />
       </Section>
 
@@ -1690,22 +1749,25 @@ export const ProviderTab = ({
           disabled={busy}
           onChange={(e) => setSmallFastModel(e.target.value)}
           placeholder={modelName || tr("默认使用主模型")}
-          style={inputStyle}
+          className="provider-input"
         />
       </Section>
         </div>
       </details>
 
-      <div className="provider-detail-actions" style={actionBarStyle}>
-        <button type="button" onClick={() => void saveProvider()} disabled={!canSaveProvider} title={!hasRequiredBaseUrl ? tr("请先填写接口地址") : !hasRequiredModel ? tr("请先添加模型") : hasIncompleteModelMapping ? tr("请完成或删除空模型行") : tr("保存提供商")} style={primaryActionStyle}><Save size={14} />{saving ? tr("正在保存…") : tr("保存")}</button>
+      {saveError && <div ref={saveErrorRef} className="provider-save-error" role="alert" tabIndex={-1}>{saveError}</div>}
+      <div className="provider-detail-actions">
+        <button ref={cancelButtonRef} type="button" onClick={() => void cancelDetail()} disabled={busy} className="settings-action-button">{tr("取消")}</button>
+        <button type="button" onClick={() => void saveProvider()} disabled={!canSaveProvider} title={!hasRequiredBaseUrl ? tr("请先填写接口地址") : !hasRequiredModel ? tr("请先添加模型") : hasIncompleteModelMapping ? tr("请完成或删除空模型行") : tr("保存提供商")} className="settings-action-button provider-save-button">{saving ? tr("正在保存…") : tr("保存")}</button>
       </div>
     </div>
   );
 
-  return providerView === "bedrock" ? <Suspense fallback={<p role="status">{tr("正在加载…")}</p>}><BedrockSetup onSubmit={configureBedrock} onCheckGovCloud={checkBedrockGovCloud}
+  const expandedDetails = providerView === "bedrock" ? <div id={detailId} className="provider-settings-detail"><Suspense fallback={<p role="status">{tr("正在加载…")}</p>}><BedrockSetup onSubmit={configureBedrock} onCheckGovCloud={checkBedrockGovCloud}
     onBack={() => { bedrockReturnFocus.current = true; setProviderView("detail"); }}
-    onComplete={() => { detailKey.current = ""; clearDetailDraftPin(); setProviderView("list"); }} /></Suspense>
-    : providerView === "list" ? providerList : providerDetails;
+    onComplete={() => { detailKey.current = ""; clearDetailDraftPin(); setProviderView("list"); }} /></Suspense></div>
+    : providerDetails;
+  return providerList();
 };
 
 const toActiveUiProvider = (payload: LLMSettingsPayload | null): ProviderId | "" => {
@@ -1789,12 +1851,6 @@ const SettingSelect = ({
     </SelectMenu>
   </div>
 );
-
-const readOnlyFormatStyle = {
-  ...inputStyle,
-  fontFamily: "var(--font-ui)",
-  color: "var(--text-secondary)",
-};
 
 const settingSelectRowStyle: CSSProperties = {
   display: "grid",
@@ -1887,35 +1943,4 @@ const oauthUrlStyle: CSSProperties = {
   fontFamily: "var(--font-mono)",
   fontSize: "var(--mc-font-caption)",
   overflowWrap: "anywhere",
-};
-
-const presetGridStyle: CSSProperties = {
-  display: "grid",
-  gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
-  gap: 8,
-};
-
-const presetButtonStyle = (active: boolean): CSSProperties => ({
-  minHeight: 52,
-  display: "grid",
-  gridTemplateColumns: "30px minmax(0, 1fr)",
-  alignItems: "center",
-  gap: 9,
-  padding: "8px 9px",
-  borderRadius: "var(--radius-sm, 8px)",
-  border: active ? "1px solid var(--accent-primary)" : "1px solid var(--border-subtle)",
-  backgroundColor: active ? "var(--surface-active)" : "var(--surface-soft)",
-  color: "var(--text-secondary)",
-  cursor: "pointer",
-  textAlign: "left",
-});
-
-const presetTitleStyle: CSSProperties = {
-  display: "block",
-  color: "var(--text-primary)",
-  fontSize: "var(--mc-font-body)",
-  fontWeight: "var(--fw-bold)",
-  overflow: "hidden",
-  textOverflow: "ellipsis",
-  whiteSpace: "nowrap",
 };
