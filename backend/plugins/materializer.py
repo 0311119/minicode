@@ -48,6 +48,7 @@ MAX_MATERIALIZED_BYTES = 200 * 1024 * 1024
 MAX_MATERIALIZED_FILES = 100_000
 _GIT_SAFE_BARE_REPOSITORY_CONFIG = "safe.bareRepository=explicit"
 _GIT_SSH_COMMAND_CONFIG = "core.sshCommand=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"
+_PROXY_DNS_NETWORKS = (ipaddress.ip_network("198.18.0.0/15"), ipaddress.ip_network("2001:2::/48"))
 
 
 class _MarketplaceRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -305,8 +306,9 @@ def materialize_source(
     staged = _stage_dir(destination.parent)
     try:
         if parsed.kind == "git":
-            _validate_git_locator(parsed.locator, resolve_host=command_runner is None)
-            _clone_git(parsed, staged, command_runner=command_runner, timeout_seconds=timeout_seconds)
+            proxy_runner = _git_proxy_runner(parsed.locator) if command_runner is None else None
+            _validate_git_locator(parsed.locator, resolve_host=command_runner is None, proxy_dns=proxy_runner is not None)
+            _clone_git(parsed, staged, command_runner=command_runner or proxy_runner, timeout_seconds=timeout_seconds)
             root = staged
             if parsed.subpath:
                 normalized_subpath = parsed.subpath.replace("\\", "/")
@@ -788,15 +790,17 @@ def _git_remote_host(locator: str) -> str:
     return host
 
 
-def _validate_git_locator(locator: str, *, resolve_host: bool = True) -> None:
+def _validate_git_locator(locator: str, *, resolve_host: bool = True, proxy_dns: bool = False) -> None:
     _validate_untrusted_component(locator, "git locator")
     host = _git_remote_host(locator)
     if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost") or host.endswith(".local"):
         raise MaterializationError("git marketplace source resolves to a local host")
     try:
         addresses = {str(ipaddress.ip_address(host))}
+        literal = True
     except ValueError:
         addresses = set()
+        literal = False
     if not addresses and resolve_host:
         try:
             addresses = {
@@ -808,8 +812,80 @@ def _validate_git_locator(locator: str, *, resolve_host: bool = True) -> None:
             raise MaterializationError(f"unable to resolve git marketplace host: {host}") from exc
     for address in addresses:
         ip = ipaddress.ip_address(address)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:
+        # Fake-IP DNS is meaningful only for a hostname sent to an explicit,
+        # bound remote-DNS proxy. It never authorizes a literal private target.
+        if proxy_dns and not literal and any(ip in network for network in _PROXY_DNS_NETWORKS):
+            continue
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified or ip.is_multicast:
             raise MaterializationError("git marketplace source resolves to a private address")
+
+
+def _git_proxy_runner(locator: str) -> CommandRunner | None:
+    """Resolve and bind the exact HTTP Git route used for proxy-owned DNS.
+
+    DNS exceptions must not depend on proxy-variable presence while Git uses
+    a different URL-specific setting, remote override, or NO_PROXY route.
+    Config queries are local only; all network commands share this snapshot.
+    """
+    parsed = urllib.parse.urlsplit(locator)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    env = _command_environment()
+
+    def query(*args: str) -> subprocess.CompletedProcess[str]:
+        try:
+            return _default_command_runner(_git_args(*args), timeout=5, env=env)
+        except Exception as exc:
+            raise MaterializationError("unable to resolve Git proxy configuration") from exc
+
+    proxies = urllib.request.getproxies_environment()
+    if urllib.request.proxy_bypass_environment(parsed.netloc, proxies):
+        return None
+    configured = query("config", "--get-urlmatch", "http.proxy", locator)
+    remote = query("config", "--get", "remote.origin.proxy")
+    if configured.returncode not in {0, 1} or remote.returncode not in {0, 1}:
+        raise MaterializationError("unable to resolve Git proxy configuration")
+    proxy = (remote.stdout.strip() if remote.returncode == 0 else configured.stdout.strip()
+             if configured.returncode == 0 else str(proxies.get(parsed.scheme) or proxies.get("all") or "").strip())
+    if not proxy:
+        return None
+    try:
+        _validate_untrusted_component(proxy, "Git proxy")
+        proxy_url = urllib.parse.urlsplit(proxy)
+        if proxy_url.scheme not in {"http", "https", "socks5h"} or not proxy_url.hostname:
+            return None
+        _ = proxy_url.port
+        if proxy_url.fragment or proxy_url.query:
+            return None
+    except ValueError:
+        return None
+    effective = query("ls-remote", "--get-url", "--", locator)
+    if effective.returncode != 0 or effective.stdout.strip() != locator:
+        # URL rewrites can change both the host and transport after validation.
+        # Keep the strict DNS path for these ambiguous configurations.
+        return None
+    env["MINICODE_MARKETPLACE_PROXY"] = proxy
+    env["NO_PROXY"] = env["no_proxy"] = ""
+    proxy_options = [
+        "--config-env=http.proxy=MINICODE_MARKETPLACE_PROXY",
+        f"--config-env=http.{locator}.proxy=MINICODE_MARKETPLACE_PROXY",
+        "--config-env=remote.origin.proxy=MINICODE_MARKETPLACE_PROXY",
+        "-c", "http.followRedirects=false",
+        "-c", f"http.{locator}.followRedirects=false",
+    ]
+    secrets = [proxy]
+    for secret in (proxy_url.username, proxy_url.password):
+        if secret:
+            secrets.extend((secret, urllib.parse.unquote(secret)))
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        result = _default_command_runner([args[0], *proxy_options, *args[1:]], env=env, **kwargs)
+        stderr = str(result.stderr or "")
+        for secret in sorted(set(secrets), key=len, reverse=True):
+            stderr = stderr.replace(secret, "[redacted]")
+        return subprocess.CompletedProcess(result.args, result.returncode, result.stdout, stderr)
+
+    return run
 
 
 def _git_head(
@@ -840,7 +916,7 @@ def _command_environment() -> dict[str, str]:
 
 def _default_command_runner(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     kwargs.setdefault("stdin", subprocess.DEVNULL)
-    env = _command_environment()
+    env = kwargs.pop("env", None) or _command_environment()
     return subprocess.run(args, capture_output=True, text=True, check=False, env=env, **kwargs)
 
 

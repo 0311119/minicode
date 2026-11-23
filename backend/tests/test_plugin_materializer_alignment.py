@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import socket
 import subprocess
 import tarfile
+import threading
+import urllib.parse
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -207,6 +212,151 @@ def test_legitimate_ssh_and_github_sources_remain_supported(shorthand: str) -> N
     assert ssh.ref == "release"
     assert ssh_url.locator == "ssh://git@github.com/owner/repo.git"
     assert ssh_url.ref == "release"
+
+
+@pytest.fixture
+def isolated_git_proxy(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "gitconfig"
+    config.write_text("")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    return config
+
+
+def test_fake_dns_git_clone_and_pinned_fetch_use_the_bound_proxy(tmp_path, monkeypatch, isolated_git_proxy):
+    repository = tmp_path / "source"
+    repository.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repository), *args], text=True).strip()
+    git("init", "--quiet", "--initial-branch=main")
+    (repository / "marker.txt").write_text("pinned revision")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--quiet", "-m", "first")
+    revision = git("rev-parse", "HEAD")
+    (repository / "marker.txt").write_text("latest revision")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--quiet", "-am", "second")
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(repository), str(tmp_path / "repo.git")], check=True)
+    subprocess.run(["git", "--git-dir", str(tmp_path / "repo.git"), "config", "uploadpack.allowReachableSHA1InWant", "true"], check=True)
+    requests = []
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+        def do_GET(self):
+            self.serve_git()
+        def do_POST(self):
+            self.serve_git()
+        def serve_git(self):
+            url = urllib.parse.urlsplit(self.path)
+            requests.append((self.command, url.hostname, url.path))
+            if url.hostname != "catalog.example.test":
+                self.send_error(400)
+                return
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            env = {**os.environ, "GIT_PROJECT_ROOT": str(tmp_path), "GIT_HTTP_EXPORT_ALL": "1",
+                "REQUEST_METHOD": self.command, "PATH_INFO": url.path, "QUERY_STRING": url.query,
+                "CONTENT_TYPE": self.headers.get("Content-Type", ""), "CONTENT_LENGTH": str(len(body))}
+            result = subprocess.run(["git", "http-backend"], input=body, capture_output=True, env=env, check=True)
+            headers, payload = result.stdout.split(b"\r\n\r\n", 1)
+            lines = [line.decode().split(":", 1) for line in headers.split(b"\r\n")]
+            status = next((int(value.strip().split()[0]) for key, value in lines if key.lower() == "status"), 200)
+            self.send_response(status)
+            for key, value in lines:
+                if key.lower() != "status":
+                    self.send_header(key, value.strip())
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        # The effective Git URL-specific proxy overrides the unusable env proxy.
+        isolated_git_proxy.write_text(f'[http "http://catalog.example.test/repo.git"]\nproxy = http://127.0.0.1:{server.server_port}\n')
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        original_dns = socket.getaddrinfo
+        monkeypatch.setattr(materializer_module.socket, "getaddrinfo", lambda host, *args, **kwargs:
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.4", 80)),
+             (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:2::4", 80, 0, 0))]
+            if host == "catalog.example.test" else original_dns(host, *args, **kwargs))
+        result = materialize_source(MarketplaceSource("git", "http://catalog.example.test/repo.git", sha=revision), tmp_path / "installed")
+        assert (result.path / "marker.txt").read_text() == "pinned revision"
+        assert all(host == "catalog.example.test" for _, host, _ in requests)
+        assert sum(method == "POST" and path.endswith("git-upload-pack") for method, _, path in requests) >= 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=5)
+
+
+@pytest.mark.parametrize("addresses", [
+    ["127.0.0.1"], ["10.0.0.1"], ["172.16.0.1"], ["192.168.1.1"], ["169.254.169.254"],
+    ["fc00::1"], ["::1"], ["0.0.0.0"], ["224.0.0.1"], ["198.18.0.4", "10.0.0.1"],
+])
+def test_bound_proxy_keeps_private_and_mixed_dns_blocked(monkeypatch, addresses):
+    monkeypatch.setattr(materializer_module.socket, "getaddrinfo", lambda *_args, **_kwargs:
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 443)) for address in addresses])
+    with pytest.raises(MaterializationError, match="private address"):
+        materializer_module._validate_git_locator("https://example.test/repo.git", proxy_dns=True)
+
+
+@pytest.mark.parametrize("host", ["198.18.0.4", "[2001:2::4]", "127.0.0.1", "10.0.0.1", "localhost", "repo.localhost", "repo.local"])
+def test_bound_proxy_does_not_authorize_literal_or_local_targets(host):
+    with pytest.raises(MaterializationError, match="private address|local host"):
+        materializer_module._validate_git_locator(f"https://{host}/repo.git", proxy_dns=True)
+
+
+@pytest.mark.parametrize("mode", ["none", "bypass", "wildcard", "direct-config", "direct-remote", "socks5", "ssh", "rewrite"])
+def test_proxy_dns_exception_requires_the_effective_remote_dns_route(tmp_path, monkeypatch, isolated_git_proxy, mode):
+    locator = "https://example.test/repo.git"
+    if mode != "none":
+        monkeypatch.setenv("https_proxy", "socks5://127.0.0.1:9" if mode == "socks5" else "http://127.0.0.1:9")
+    if mode in {"bypass", "wildcard"}:
+        monkeypatch.setenv("no_proxy", "example.test" if mode == "bypass" else "*")
+    if mode == "direct-config":
+        isolated_git_proxy.write_text('[http "https://example.test/repo.git"]\nproxy =\n')
+    if mode == "direct-remote":
+        isolated_git_proxy.write_text('[remote "origin"]\nproxy =\n')
+    if mode == "ssh":
+        locator = "ssh://git@example.test/repo.git"
+    if mode == "rewrite":
+        isolated_git_proxy.write_text('[url "http://127.0.0.1/"]\ninsteadOf = https://example.test/\n')
+    runner = materializer_module._git_proxy_runner(locator)
+    assert runner is None
+    monkeypatch.setattr(materializer_module.socket, "getaddrinfo", lambda *_args, **_kwargs:
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.4", 443))])
+    with pytest.raises(MaterializationError, match="private address"):
+        materializer_module._validate_git_locator(locator, proxy_dns=runner is not None)
+
+
+def test_bound_proxy_freezes_route_clears_bypass_and_redacts_credentials(monkeypatch, isolated_git_proxy):
+    proxy = "http://fixture-user:fixture-secret@127.0.0.1:9"
+    monkeypatch.setenv("https_proxy", proxy)
+    monkeypatch.setenv("no_proxy", "unrelated.test")
+    runner = materializer_module._git_proxy_runner("https://example.test/repo.git")
+    assert runner is not None
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "*")
+    calls = []
+    def command(args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 1, "", f"Proxy failed: {proxy} fixture-secret")
+    monkeypatch.setattr(materializer_module, "_default_command_runner", command)
+    with pytest.raises(MaterializationError, match="Proxy failed") as error:
+        materializer_module._run_command(runner, ["git", "clone", "--", "https://example.test/repo.git", "target"], timeout_seconds=1)
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert not any("fixture-secret" in arg for arg in args)
+    assert "--config-env=http.https://example.test/repo.git.proxy=MINICODE_MARKETPLACE_PROXY" in args
+    assert "--config-env=remote.origin.proxy=MINICODE_MARKETPLACE_PROXY" in args
+    assert "http.followRedirects=false" in args
+    assert kwargs["env"]["MINICODE_MARKETPLACE_PROXY"] == proxy
+    assert kwargs["env"]["NO_PROXY"] == kwargs["env"]["no_proxy"] == ""
+    assert "fixture-secret" not in str(error.value) and "fixture-user" not in str(error.value)
 
 
 def test_archive_materialization_is_atomic_and_writes_provenance(tmp_path: Path) -> None:
