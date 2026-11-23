@@ -20,6 +20,10 @@ vi.mock("./overlays/SettingsCenter", () => ({ SettingsCenter: () => {
   if (lifecycle.pendingSettings) throw lifecycle.pendingSettings;
   return <main>Settings page<textarea aria-label="settings draft" value={draft} onChange={(event) => setDraft(event.target.value)} /></main>;
 } }));
+vi.mock("./overlays/ModelsAccountsPage", () => ({ ModelsAccountsPage: () => {
+  const [draft, setDraft] = useState("");
+  return <main aria-label="模型与账号"><textarea aria-label="model draft" value={draft} onChange={event => setDraft(event.target.value)} /></main>;
+} }));
 vi.mock("./overlays/AgentEditor", () => ({ AgentEditor: () => {
   const [draft, setDraft] = useState("");
   return <textarea aria-label="agent draft" value={draft} onChange={(event) => setDraft(event.target.value)} />;
@@ -28,7 +32,7 @@ vi.mock("./overlays/CommandPalette", () => ({ CommandPalette: () => <main>Comman
 vi.mock("./shell/WorkbenchShell", () => ({ WorkbenchShell: () => {
   const [draft, setDraft] = useState("");
   const draftRef = useRef<HTMLTextAreaElement>(null);
-  const settingsOpen = useAppStore((state) => state.settingsOpen);
+  const settingsOpen = useAppStore((state) => state.settingsOpen || state.modelsOpen);
   useLayoutEffect(() => {
     // Chromium drops focus when the focused workbench subtree becomes hidden.
     if (settingsOpen && document.activeElement === draftRef.current) draftRef.current!.blur();
@@ -44,8 +48,32 @@ vi.mock("./shell/WorkbenchShell", () => ({ WorkbenchShell: () => {
 import { useAppStore } from "./stores";
 import { App } from "./App";
 
-beforeEach(() => { vi.spyOn(navigator, "language", "get").mockReturnValue("zh-CN"); });
+beforeEach(() => { useAppStore.setState({ modelsOpen: false, modelsSearchTarget: null }); vi.spyOn(navigator, "language", "get").mockReturnValue("zh-CN"); });
 afterEach(() => { cleanup(); lifecycle.failSettings = false; lifecycle.failQuickOpen = false; lifecycle.pendingSettings = null; vi.restoreAllMocks(); });
+
+it("retains independent model, settings and composer drafts across main navigation", async () => {
+  useAppStore.setState({ settingsOpen: false, modelsOpen: false, commandPaletteOpen: false, quickOpenVisible: false,
+    shortcutsHelpOpen: false, skillsMarketplaceOpen: false, liveArtifactsOpen: false, agentEditorOpen: false, projectEditTarget: null });
+  render(<App />);
+  const composer = screen.getByRole("textbox", { name: "side-chat draft" });
+  fireEvent.change(composer, { target: { value: "authored chat" } }); composer.focus();
+  act(() => useAppStore.getState().openModelsAccounts());
+  const model = await screen.findByRole("textbox", { name: "model draft" });
+  fireEvent.change(model, { target: { value: "unsaved model account" } });
+  expect(screen.queryByRole("textbox", { name: "side-chat draft" })).toBeNull();
+  expect(composer.isConnected).toBe(true);
+  act(() => useAppStore.getState().toggleSettings());
+  const settings = await screen.findByRole("textbox", { name: "settings draft" });
+  fireEvent.change(settings, { target: { value: "authored settings" } });
+  expect(model.isConnected).toBe(true);
+  act(() => useAppStore.getState().openModelsAccounts());
+  expect(screen.getByRole("textbox", { name: "model draft" })).toBe(model);
+  expect(model).toHaveProperty("value", "unsaved model account");
+  expect(settings).toHaveProperty("value", "authored settings");
+  act(() => useAppStore.setState({ modelsOpen: false }));
+  expect(screen.getByRole("textbox", { name: "side-chat draft" })).toBe(composer);
+  expect(composer).toHaveProperty("value", "authored chat");
+});
 
 it("retires a failed quick-open route and lets the next explicit opening retry", async () => {
   useAppStore.setState({ quickOpenVisible: true, settingsOpen: false, commandPaletteOpen: false,

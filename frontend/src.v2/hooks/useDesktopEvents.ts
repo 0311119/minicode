@@ -28,7 +28,7 @@ const markViewedConversationRead = (isWindowFocused: () => boolean, pendingReads
     && conversation?.hasUnreadTurn && conversation.readState
     && !state.conversationHydration[conversationId]?.isHydrating
     && !automaticReadHolds.has(conversationId)
-    && desktopNotificationConversationVisible(conversationId, conversationId, state.settingsOpen, state.pendingConversationSwitchId)) {
+    && desktopNotificationConversationVisible(conversationId, conversationId, state.settingsOpen || state.modelsOpen, state.pendingConversationSwitchId)) {
     if (pendingReads.has(conversationId)) return;
     pendingReads.add(conversationId);
     const revision = conversation.readState.revision;
@@ -40,7 +40,7 @@ const markViewedConversationRead = (isWindowFocused: () => boolean, pendingReads
         const current = useAppStore.getState();
         if (!isWindowFocused() || !current.isConnected || current.conversationId !== conversationId
           || automaticReadHolds.has(conversationId)
-          || !desktopNotificationConversationVisible(conversationId, current.conversationId, current.settingsOpen, current.pendingConversationSwitchId)) return;
+          || !desktopNotificationConversationVisible(conversationId, current.conversationId, current.settingsOpen || current.modelsOpen, current.pendingConversationSwitchId)) return;
         const viewed = current.conversations.find(item => item.id === conversationId);
         if (!viewed?.hasUnreadTurn || !viewed.readState) return;
         if (current.conversationHydration[conversationId]?.isHydrating) return;
@@ -116,7 +116,7 @@ export const useDesktopEvents = () => {
     const unsubscribe = useAppStore.subscribe((state, previous) => {
       if (state.conversationId !== previous.conversationId && state.conversationId) automaticReadHolds.delete(state.conversationId);
       if (state.conversations !== previous.conversations || state.conversationId !== previous.conversationId
-        || state.settingsOpen !== previous.settingsOpen || state.pendingConversationSwitchId !== previous.pendingConversationSwitchId
+        || state.settingsOpen !== previous.settingsOpen || state.modelsOpen !== previous.modelsOpen || state.pendingConversationSwitchId !== previous.pendingConversationSwitchId
         || state.conversationHydration !== previous.conversationHydration
         || state.isConnected !== previous.isConnected) readViewedConversation();
       if (state.appMode !== previous.appMode || state.workbenchLayout !== previous.workbenchLayout || state.panelSlots !== previous.panelSlots) requestAnimationFrame(readViewedConversation);
@@ -152,6 +152,7 @@ export const useDesktopEvents = () => {
         if (action === "find") window.dispatchEvent(new Event("settings:request-search"));
         return;
       }
+      if (store.modelsOpen) return;
       const editor = store.appMode === "code" && store.panelSlots.find(slot => slot.focused)?.kind === "editor"
         && !document.activeElement?.closest(".mc-sidebar-right");
       window.dispatchEvent(new Event(editor ? `editor:${action}` : action === "find" ? "chat:request-search" : `chat:${action}`));
@@ -183,7 +184,7 @@ export const useDesktopEvents = () => {
       "new-project": () => {
         const store = useAppStore.getState();
         if (store.settingsOpen) store.toggleSettings();
-        useAppStore.setState({ skillsMarketplaceOpen: false, projectEditTarget: "create" });
+        useAppStore.setState({ modelsOpen: false, skillsMarketplaceOpen: false, projectEditTarget: "create" });
       },
       "open-browser-tab": openNewBrowserTab,
       "focus-browser-address-bar": focusBrowserAddressBar,
@@ -252,7 +253,7 @@ export const useDesktopEvents = () => {
     const updateMenuState = () => {
       if (!desktopRuntime) return;
       const state = useAppStore.getState();
-      const workspaceVisible = !state.settingsOpen && !state.skillsMarketplaceOpen && !state.projectsOpen;
+      const workspaceVisible = !state.settingsOpen && !state.modelsOpen && !state.skillsMarketplaceOpen && !state.projectsOpen;
       const menuState = {
         terminalEnabled: workspaceVisible && state.isConnected && Boolean(state.conversationId) && !state.pendingConversationSwitchId,
         bottomPanelToggleEnabled: workspaceVisible,
@@ -279,7 +280,7 @@ export const useDesktopEvents = () => {
       if (state.appMode !== previous.appMode || state.isConnected !== previous.isConnected
         || state.conversationId !== previous.conversationId || state.pendingConversationSwitchId !== previous.pendingConversationSwitchId
         || state.workingDirectory !== previous.workingDirectory
-        || state.settingsOpen !== previous.settingsOpen || state.skillsMarketplaceOpen !== previous.skillsMarketplaceOpen
+        || state.settingsOpen !== previous.settingsOpen || state.modelsOpen !== previous.modelsOpen || state.skillsMarketplaceOpen !== previous.skillsMarketplaceOpen
         || state.projectsOpen !== previous.projectsOpen || state.shortcutBindings !== previous.shortcutBindings) updateMenuState();
     });
     const observeShortcutRecording = new MutationObserver(updateMenuState);
@@ -288,14 +289,14 @@ export const useDesktopEvents = () => {
     const hideViewedNotifications = () => {
       const state = useAppStore.getState();
       const conversationId = state.conversationId;
-      if (conversationId && desktopNotificationConversationVisible(conversationId, conversationId, state.settingsOpen, state.pendingConversationSwitchId)) {
+      if (conversationId && desktopNotificationConversationVisible(conversationId, conversationId, state.settingsOpen || state.modelsOpen, state.pendingConversationSwitchId)) {
         void desktopRuntime?.hideNotifications({ conversationId, onlyIfFocused: true });
         markViewedConversationRead(() => isNativeWindowFocused, pendingReads.current);
       }
     };
     const removeNotificationOwner = useAppStore.subscribe((state, previous) => {
       if (state.conversationId !== previous.conversationId && state.conversationId) automaticReadHolds.delete(state.conversationId);
-      if (state.conversationId !== previous.conversationId || state.settingsOpen !== previous.settingsOpen || state.pendingConversationSwitchId !== previous.pendingConversationSwitchId
+      if (state.conversationId !== previous.conversationId || state.settingsOpen !== previous.settingsOpen || state.modelsOpen !== previous.modelsOpen || state.pendingConversationSwitchId !== previous.pendingConversationSwitchId
         || state.conversations !== previous.conversations || state.isConnected !== previous.isConnected
         || state.conversationHydration !== previous.conversationHydration) hideViewedNotifications();
       if (state.appMode !== previous.appMode || state.workbenchLayout !== previous.workbenchLayout || state.panelSlots !== previous.panelSlots || state.skillsMarketplaceOpen !== previous.skillsMarketplaceOpen) requestAnimationFrame(hideViewedNotifications);

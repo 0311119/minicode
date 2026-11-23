@@ -640,6 +640,7 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
       void get().materializeConversationDraft(unfinishedDraft.id);
       return;
     }
+    set({ modelsOpen: false });
     get().setAppMode("cowork");
     if (targetId === get().conversationId && !get().pendingConversationSwitchId) return;
     if (get().activeConversationDraftId) {

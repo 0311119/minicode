@@ -58,7 +58,7 @@ describe("useKeyboardShortcuts modal routing", () => {
   beforeEach(() => {
     useAppStore.setState({
       commandPaletteOpen: false,
-      settingsOpen: true,
+      settingsOpen: true, modelsOpen: false,
       shortcutsHelpOpen: true,
       quickOpenVisible: false,
       skillsMarketplaceOpen: true,
@@ -251,12 +251,14 @@ describe("useKeyboardShortcuts modal routing", () => {
     expect(useAppStore.getState().commandPaletteOpen).toBe(true);
   });
 
-  it("does not let application shortcuts pass through a modal input", () => {
+  it.each(["dialog", "models"])("does not let application shortcuts pass through a %s input", kind => {
     const createConversation = vi.fn();
-    useAppStore.setState({ createConversation, appMode: "chat" });
+    useAppStore.setState({ createConversation, appMode: "chat", ...(kind === "models" ? {
+      modelsOpen: true, settingsOpen: false, shortcutsHelpOpen: false, skillsMarketplaceOpen: false, liveArtifactsOpen: false,
+    } : {}) });
     render(
       <>
-        <div role="dialog"><input aria-label="API key" /></div>
+        <div role={kind === "dialog" ? "dialog" : undefined} className={kind === "models" ? "settings-workspace" : undefined}><input aria-label="API key" /></div>
         <ShortcutHarness />
       </>,
     );

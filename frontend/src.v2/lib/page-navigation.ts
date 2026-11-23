@@ -4,11 +4,11 @@ import type { AppStore } from "../stores/types";
 import { closeAutomations, getAutomationsPageState, openAutomations, useAutomationsPageState } from "./automations-navigation";
 import { currentNewConversationOptions } from "./new-conversation";
 
-export type NavigationRoot = "home" | "plugins" | "automations" | "projects";
+export type NavigationRoot = "home" | "plugins" | "automations" | "projects" | "models";
 type PageTarget =
   | { kind: "conversation" | "draft"; id: string }
   | { kind: "home"; options: ReturnType<typeof currentNewConversationOptions> }
-  | { kind: "automations" | "projects" }
+  | { kind: "automations" | "projects" | "models" }
   | { kind: "settings"; tab: AppStore["settingsTab"]; browserSection: AppStore["browserSettingsSection"] }
   | { kind: "plugins"; tab: AppStore["skillsMarketplaceTab"]; plugin: string | null; category: string | null; returnTarget: AppStore["skillsMarketplaceReturnTarget"] };
 type PageHistory = { entries: PageTarget[]; index: number };
@@ -32,6 +32,7 @@ function visitedAreas(navigation: PageNavigationState, page: PageTarget) {
 }
 function visiblePage(state: AppStore, automationsOpen: boolean): PageTarget {
   if (state.settingsOpen) return { kind: "settings", tab: state.settingsTab, browserSection: state.browserSettingsSection };
+  if (state.modelsOpen) return { kind: "models" };
   if (automationsOpen) return { kind: "automations" };
   if (state.projectsOpen) return { kind: "projects" };
   if (state.skillsMarketplaceOpen) return { kind: "plugins", tab: state.skillsMarketplaceTab,
@@ -52,6 +53,9 @@ function applyPage(target: PageTarget): PageTarget {
   else closeAutomations();
   useAppStore.setState({
     settingsOpen: target.kind === "settings",
+    modelsOpen: target.kind === "models",
+    ...(target.kind === "models" ? { commandPaletteOpen: false, quickOpenVisible: false, shortcutsHelpOpen: false,
+      liveArtifactsOpen: false, agentEditorOpen: false } : {}),
     ...(target.kind === "settings" ? { settingsTab: target.tab, browserSettingsSection: target.browserSection } : {}),
     projectsOpen: target.kind === "projects",
     skillsMarketplaceOpen: target.kind === "plugins",
@@ -84,6 +88,14 @@ export function visitNavigationRoot(root: NavigationRoot) {
   if (state.pendingConversationSwitchId) return;
   const saved = state.pageNavigation.roots[root];
   if (root === "home") state.setAppMode("cowork");
+  if (root === "models") {
+    const target: PageTarget = { kind: "models" };
+    useAppStore.setState({ pageNavigation: { ...state.pageNavigation, activeRoot: root, pending: null,
+      areas: visitedAreas(state.pageNavigation, target),
+      roots: { ...state.pageNavigation.roots, [root]: saved ?? { entries: [target], index: 0 } } } });
+    applyPage(target);
+    return;
+  }
   if (saved && root === state.pageNavigation.activeRoot) {
     const page = visiblePage(state, getAutomationsPageState().open);
     const area = state.pageNavigation.areas?.[root];

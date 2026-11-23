@@ -5,6 +5,7 @@ import { animate, AnimatePresence, motion, useMotionValue, useTransform } from "
 import type { SendButtonState } from "../lib/send-state";
 import { useAppStore } from "../stores";
 import { RealtimeComposerActions } from "./RealtimeComposerActions";
+import { OfficialAgentModelPicker } from "./OfficialAgentModelPicker";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { addPickedComposerAttachments, uploadComposerFiles, uploadComposerRemoteFiles } from "./uploads";
 import type { EffortLevel, PermissionMode } from "../stores/types";
@@ -612,6 +613,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
 
         {!minimal && (!isDesktop() || preferences?.showContextWindowUsage) && <ContextUsageRing />}
 
+        <OfficialAgentModelPicker>
         <div ref={dropdownRef} className="composer-model-controls composer-model-picker" role="group" aria-label={tr("模型与推理强度")}>
           <button
             type="button"
@@ -657,6 +659,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
             onConfigure={() => { setModelOpen(false); openSettings("provider"); }}
           />}
         </div>
+        </OfficialAgentModelPicker>
 
         {sendState === "queue" && onStop ? (
           <Button

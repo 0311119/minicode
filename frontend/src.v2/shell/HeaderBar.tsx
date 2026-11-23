@@ -70,7 +70,7 @@ export const HeaderBar = ({
   const connectionError = useAppStore((s) => s.connectionError);
   const workingDirectory = useAppStore((s) => s.workingDirectory);
   const appMode = useAppStore((state) => state.appMode);
-  const settingsOpen = useAppStore((state) => state.settingsOpen);
+  const settingsOpen = useAppStore((state) => state.settingsOpen || state.modelsOpen);
   const toggleCommandPalette = useAppStore((s) => s.toggleCommandPalette);
   const dockCollapsed = useAppStore((s) => s.dockCollapsed);
   const rightPanelExpanded = useAppStore((s) => s.rightPanelExpanded);

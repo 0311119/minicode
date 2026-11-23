@@ -6,6 +6,6 @@ export const isModalTarget = (target: EventTarget | null): boolean =>
   && Boolean(target.closest("[role='dialog'], .modal-content, .overlay-backdrop, .settings-workspace"));
 
 export const isTopLevelModalOpen = (state: AppStore): boolean =>
-  state.commandPaletteOpen || state.quickOpenVisible || state.settingsOpen
+  state.commandPaletteOpen || state.quickOpenVisible || state.settingsOpen || state.modelsOpen
   || state.shortcutsHelpOpen || state.liveArtifactsOpen
   || (state.agentEditorOpen && capabilityFeatureEnabled(state.runtimeCapabilities, "agent_editor", true));

@@ -200,7 +200,7 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
         if (panelSlots !== state.panelSlots) persistPanelSlots(panelSlots);
         return {
           gitReviewRequest: { ...request, id: uniqueMessageId("git-review") },
-          settingsOpen: false,
+          settingsOpen: false, modelsOpen: false,
           skillsMarketplaceOpen: false,
           panelSlots,
         };

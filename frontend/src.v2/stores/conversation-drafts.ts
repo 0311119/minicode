@@ -166,7 +166,7 @@ export const selectConversationDraft = (id: string, options: { snapshotCurrent?:
     plan: null, todos: [], subagents: [], agentProgress: [], activeGoal: null,
     workingDirectory: context.workspaceRoot, workspaceGit: null, previewOwnerConversationId: null,
     pendingConversationSwitchId: null, pendingConversationCreateId: null,
-    settingsOpen: false, projectsOpen: false, skillsMarketplaceOpen: false, availableSkills: [],
+    settingsOpen: false, modelsOpen: false, projectsOpen: false, skillsMarketplaceOpen: false, availableSkills: [],
     mentionResults: [], slashPanelOpen: false, mentionPanelOpen: false, actionChip: null,
   });
   useAppStore.getState().setAppMode(context.appMode);

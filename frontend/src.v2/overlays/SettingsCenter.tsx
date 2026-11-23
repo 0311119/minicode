@@ -2,31 +2,25 @@ import { useI18n } from "../i18n";
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   CalendarClock,
-  Cpu,
   FlaskConical,
   Search,
-  ServerOff,
   X,
 } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_RAIL_MIN_WIDTH, visibleLeftSidebarWidth } from "../stores/shared-helpers";
-import { fetchLLMSettings } from "../protocol/api";
 import { runtime } from "../desktop/runtime";
 import { openDictationProviderSettings } from "../lib/dictation-preferences";
+import { openModelsAccounts } from "../lib/settings-navigation";
 import { pushToast } from "./ToastContainer";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { useEscapeKey } from "../hooks/useFocusTrap";
 import "./SettingsCenter.css";
 import {
   type Tab,
-  type ProviderId,
-  type LLMSettingsPayload,
-  toUiProvider,
 } from "./settingsShared";
 import { GeneralTab as GeneralTabComponent } from "./GeneralTab";
 import { FeatureFlagsTab as FeatureFlagsTabComponent } from "./FeatureFlagsTab";
 import { PluginsTab as PluginsTabComponent, PluginSettingsToolbar } from "./PluginsTab";
-import { formatSettingsLoadError } from "./settingsLoad";
 import { SETTINGS_OPTIONS, rankSettingsSearchResults, settingsPanelTab } from "./settingsSearch";
 import { formatShortcut, isCodeShortcut, SHORTCUT_DEFINITIONS } from "../lib/keyboard-shortcuts";
 import { ImportSettingsTab as ImportSettingsTabComponent } from "./ImportSettingsTab";
@@ -48,7 +42,6 @@ const BrowserIntegrationTab = lazy(() => import("./BrowserIntegrationTab").then(
 const ArchivedTab = lazy(() => import("./ArchivedTab").then(m => ({ default: memo(m.ArchivedTab) })));
 const WorkspaceGitTab = lazy(() => import("./WorkspaceGitTab").then(m => ({ default: memo(m.WorkspaceGitTab) })));
 const ShortcutsTab = lazy(() => import("./ShortcutsTab").then(m => ({ default: memo(m.ShortcutsTab) })));
-const ProviderTab = lazy(() => import("./ProviderTab").then(m => ({ default: memo(m.ProviderTab) })));
 const ConnectorsTab = lazy(() => import("./ConnectorsTab").then(m => ({ default: memo(m.ConnectorsTab) })));
 const ConnectionsTab = lazy(() => import("./ConnectionsTab").then(m => ({ default: memo(m.ConnectionsTab) })));
 const SchedulerTab = lazy(() => import("./SchedulerTab").then(m => ({ default: memo(m.SchedulerTab) })));
@@ -132,13 +125,6 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const setPluginCount = useCallback((count: number) => reportInventoryCount("plugins", count), [reportInventoryCount]);
   const setMarketplaceCount = useCallback((count: number) => reportInventoryCount("marketplaces", count), [reportInventoryCount]);
   const { skills: skillCount, plugins: pluginCount, marketplaces: marketplaceCount } = inventoryCounts.owner === inventoryOwner ? inventoryCounts : {};
-  const [provider, setProvider] = useState<ProviderId>("custom");
-  const [settingsPayload, setSettingsPayload] = useState<LLMSettingsPayload | null>(null);
-  const settingsPayloadRef = useRef<LLMSettingsPayload | null>(null);
-  const settingsLoadEpochRef = useRef(0);
-  const settingsLoadController = useRef<AbortController | null>(null);
-  const [settingsLoadState, setSettingsLoadState] = useState<"idle" | "loading" | "ready" | "error">("idle");
-  const [settingsLoadError, setSettingsLoadError] = useState("");
   const [settingsQuery, setSettingsQuery] = useState("");
   const settingsSearchRef = useRef<HTMLInputElement>(null);
   const searchResultsRef = useRef<HTMLDivElement>(null);
@@ -202,60 +188,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     observer.observe(pageRef.current!, { childList: true, subtree: true });
     locate();
     return () => { observer.disconnect(); window.clearTimeout(clearHighlight); highlighted?.classList.remove("settings-search-highlight"); };
-  }, [activeTab, searchTarget, settingsOpen, settingsLoadState, pageRef]);
-
-  const loadSettings = () => {
-    settingsLoadController.current?.abort();
-    const controller = settingsLoadController.current = new AbortController();
-    const epoch = ++settingsLoadEpochRef.current;
-    setSettingsLoadState("loading");
-    setSettingsLoadError("");
-    void fetchLLMSettings(controller.signal)
-      .then((payload) => {
-        if (epoch !== settingsLoadEpochRef.current) return;
-        const p = toUiProvider(payload);
-        const data = payload as LLMSettingsPayload;
-        settingsPayloadRef.current = data;
-        setSettingsPayload(data);
-        setProvider(p);
-        setSettingsLoadState("ready");
-      })
-      .catch((error: unknown) => {
-        if (epoch !== settingsLoadEpochRef.current) return;
-        setSettingsLoadError(formatSettingsLoadError(error));
-        setSettingsLoadState("error");
-      });
-  };
-
-  // Force a fresh settings load each time the dialog opens, so values changed
-  // externally (provider/model/config) are reflected instead of a stale cached
-  // payload from the first load. Within one open session, tab switches still
-  // reuse the cached payload (no refetch spam).
-  useEffect(() => {
-    if (settingsOpen) {
-      settingsPayloadRef.current = null;
-    }
-  }, [settingsOpen]);
-
-  useEffect(() => {
-    if (!settingsOpen) return;
-    if (activeTab !== "provider") return;
-    if (settingsPayloadRef.current) {
-      setSettingsLoadState("ready");
-      return;
-    }
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      if (!cancelled) loadSettings();
-    }, 0);
-    return () => {
-      cancelled = true;
-      settingsLoadEpochRef.current += 1;
-      settingsLoadController.current?.abort();
-      settingsLoadController.current = null;
-      window.clearTimeout(timer);
-    };
-  }, [settingsOpen, activeTab]);
+  }, [activeTab, searchTarget, settingsOpen, pageRef]);
 
   useEffect(() => {
     if (settingsOpen && activeTab === "skills") {
@@ -263,9 +196,6 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     }
     if (settingsOpen && activeTab === "connectors") {
       sendClientCommand({ type: "mcp.list" }, { silent: true });
-    }
-    if (settingsOpen && activeTab === "provider") {
-      sendClientCommand({ type: "runtime.capabilities.inspect", source: "settings.provider" }, { silent: true });
     }
   }, [settingsOpen, activeTab, conversationId, workingDirectory]);
 
@@ -291,7 +221,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     { id: "personalization" as const, group: tr("个人"), label: tr("个性化"), description: tr("管理主机记忆与自定义指令。"), keywords: tr("INSTRUCTIONS.md AGENTS.md 摘要 偏好 规则"), icon: <SettingsSourceIcon icon="personalization" /> },
     { id: "pets" as const, group: tr("个人"), label: tr("Mini 与虚拟宠物"), description: tr("Mini 管理聊天并显示需要关注的事项"), keywords: "mini pets avatar sprite hatch", icon: <SourcePetIcon active={activeTab === "pets"} /> },
     { id: "shortcuts" as const, group: tr("个人"), label: tr("键盘快捷键"), description: tr("查看当前可用的键盘操作。"), keywords: tr("命令面板 终端 侧栏 发送 换行"), icon: <SettingsSourceIcon icon="shortcuts" /> },
-    { id: "provider" as const, group: tr("个人"), label: tr("模型与 API"), description: tr("配置提供商、接口、认证与默认模型。"), keywords: tr("API 密钥 Base URL 推理 供应商"), icon: <Cpu /> },
+    { id: "provider" as const, group: tr("个人"), label: tr("模型与账号"), description: tr("配置提供商、接口、认证与默认模型。"), keywords: tr("API 密钥 Base URL 推理 供应商"), icon: <SettingsSourceIcon icon="config" /> },
     { id: "plugins" as const, group: tr("集成"), label: tr("插件"), description: tr("管理插件、技能和 MCP。"), keywords: tr("导入 Zip 验证 打包 Hook App MCP 技能 服务"), icon: <SettingsSourceIcon icon="plugins" /> },
     { id: "marketplace" as const, group: tr("集成"), label: tr("插件市场"), description: tr("管理插件市场"), keywords: "marketplace git source upgrade", icon: <SettingsSourceIcon icon="plugins" /> },
     { id: "skills" as const, group: tr("集成"), label: tr("技能"), description: tr("查看任务工作流，并选择用于下一条消息。"), keywords: tr("SKILL.md 工作流 市场 安装"), icon: <SettingsSourceIcon icon="skills" /> },
@@ -340,6 +270,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
       void openDictationProviderSettings().catch(error => pushToast(error instanceof Error ? error.message : String(error), "error"));
       return;
     }
+    if (option.tab === "provider") { openModelsAccounts(option.target?.title); return; }
     if (option.tab === "browser") useAppStore.getState().setBrowserSettingsSection("general");
     setActiveTab(option.tab);
     setSearchTarget(option.target ? { tab: option.tab, ...option.target } : null);
@@ -376,18 +307,9 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     if (settingsOpen && activeTab === "appshots" && (appshots.state?.supported === false || appshotsAvailability.allowed === false)) setActiveTab("general");
   }, [settingsOpen, activeTab, appshots.state?.supported, appshotsAvailability.allowed, setActiveTab]);
 
-  const handleProviderChange = useCallback((id: ProviderId) => {
-    setProvider(id);
-  }, []);
-  const handleSettingsPayloadChange = useCallback((payload: LLMSettingsPayload) => {
-    settingsLoadController.current?.abort();
-    settingsLoadController.current = null;
-    settingsLoadEpochRef.current += 1;
-    settingsPayloadRef.current = payload;
-    setSettingsPayload(payload);
-    setSettingsLoadState("ready");
-    setSettingsLoadError("");
-  }, []);
+  useEffect(() => {
+    if (settingsOpen && activeTab === "provider") openModelsAccounts();
+  }, [settingsOpen, activeTab]);
 
   return (
     <main
@@ -506,7 +428,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
                 placeholder={activeTab === "connectors" ? tr("搜索 MCP 服务器") : activeTab === "skills" ? tr("搜索技能") : activeTab === "marketplace" ? tr("搜索插件市场") : tr("搜索插件")} />
             </label></div>}
             <div className="settings-page-body">
-              {Array.from(new Set([...visitedTabs, ...(settingsOpen ? [activeTab, ...(integrationOpen ? ["plugins" as const, "connectors" as const, "skills" as const] : [])] : [])])).filter(tab => tab !== "marketplace").map((tab) => <div
+              {Array.from(new Set([...visitedTabs, ...(settingsOpen ? [activeTab, ...(integrationOpen ? ["plugins" as const, "connectors" as const, "skills" as const] : [])] : [])])).filter(tab => tab !== "marketplace" && tab !== "provider").map((tab) => <div
                 className="settings-tab-pane" key={tab} data-settings-tab={tab === "plugins" && activeTab === "marketplace" ? "marketplace" : tab} hidden={tab !== activeTab && !(activeTab === "marketplace" && tab === "plugins")}>
               <Suspense fallback={<div className="settings-load-state" role="status" aria-label={tr("正在加载设置")}><span className="settings-load-state-spinner" aria-hidden="true" /></div>}>
               {tab === "appearance" && <AppearanceTab active={settingsOpen && tab === activeTab} />}
@@ -521,37 +443,6 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
                 <><div hidden={licensesOpen}><GeneralTab active={settingsOpen && tab === activeTab && !licensesOpen}
                   onOpenLicenses={openLicenses}
                 /></div>{licensesOpen && <OpenSourceLicenses onBack={closeLicenses} />}</>
-              )}
-              {tab === "provider" && (
-                settingsLoadState === "error" && !settingsPayload ? (
-                  <div className="settings-load-state" data-tone="danger" role="alert">
-                    <span className="settings-load-state-icon" aria-hidden="true"><ServerOff /></span>
-                    <div className="settings-load-state-copy">
-                      <strong>{tr("模型设置暂时不可用")}</strong>
-                      <span>{tr("检查后端连接后重试。")}</span>
-                      <code>{settingsLoadError}</code>
-                    </div>
-                    <button type="button" className="settings-action-button" onClick={loadSettings}>{tr("重试")}</button>
-                  </div>
-                ) : !settingsPayload ? (
-                  <div className="settings-load-state" aria-live="polite">
-                    <span className="settings-load-state-spinner" aria-hidden="true" />
-                    <div className="settings-load-state-copy"><strong>{tr("正在加载模型设置")}</strong><span>{tr("正在读取提供商与模型配置。")}</span></div>
-                  </div>
-                ) : <>
-                  {settingsLoadState === "error" && <div className="settings-load-state" data-tone="danger" role="alert">
-                    <div className="settings-load-state-copy"><strong>{tr("模型设置刷新失败，编辑草稿已保留")}</strong><code>{settingsLoadError}</code></div>
-                    <button type="button" className="settings-action-button" onClick={loadSettings}>{tr("重试")}</button>
-                  </div>}
-                  <ProviderTab
-                  selectedProvider={provider}
-                  settingsPayload={settingsPayload}
-                  settingsPayloadRef={settingsPayloadRef}
-                  onProviderChange={handleProviderChange}
-                  onSettingsPayloadChange={handleSettingsPayloadChange}
-                  searchTarget={searchTarget?.tab === "provider" ? searchTarget.title : undefined}
-                  isActive={settingsOpen && tab === activeTab}
-                /></>
               )}
               {tab === "skills" && <SkillsTab active={settingsOpen && tab === activeTab} loadInventory={settingsOpen && integrationOpen} search={integrationSearch} onSkillsChange={setSkillCount} />}
               {tab === "voice" && <VoiceSettings active={settingsOpen && tab === activeTab} recordingId={voiceRecordingId} onShowAllRecordings={showAllVoiceRecordings} />}

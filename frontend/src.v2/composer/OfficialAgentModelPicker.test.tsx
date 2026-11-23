@@ -1,0 +1,73 @@
+/* @vitest-environment jsdom */
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { OfficialAgentModelPicker } from "./OfficialAgentModelPicker";
+import { useAppStore } from "../stores";
+const mocks = vi.hoisted(() => ({ fetch: vi.fn(), toast: vi.fn(), sessionId: "session-one" }));
+vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: mocks.sessionId }) }));
+vi.mock("../protocol/api", async original => ({ ...await original<typeof import("../protocol/api")>(), apiBase: () => "http://fixture.test", fetchWithTimeout: mocks.fetch }));
+vi.mock("../overlays/ToastContainer", () => ({ pushToast: mocks.toast }));
+const selection = (model = "alpha", label = "Codex") => ({ binding: { connection_id: "official-one", provider: "codex", label, model }, models: [{ id: "alpha", name: "Alpha" }, { id: "beta", name: "Beta" }] });
+const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
+const view = () => render(<OfficialAgentModelPicker><button>API model picker</button></OfficialAgentModelPicker>);
+const picker = () => screen.getByRole("button", { name: /^官方智能体模型，/ });
+beforeEach(() => { useAppStore.setState({ conversationId: "thread-one", isConnected: true, pendingConversationSwitchId: null, isStreaming: false,
+  modelsOpen: false, settingsOpen: false, skillsMarketplaceOpen: false, projectsOpen: false }); mocks.sessionId = "session-one"; });
+afterEach(() => { cleanup(); vi.clearAllMocks(); });
+
+it("shows the original API picker only after the current session confirms no official binding", async () => {
+  let finish!: (value: Response) => void;
+  mocks.fetch.mockReturnValueOnce(new Promise(resolve => { finish = resolve; })); view();
+  expect(screen.queryByRole("button", { name: "API model picker" })).toBeNull();
+  expect(screen.getByRole("button", { name: "正在读取智能体模型" })).toHaveProperty("disabled", true);
+  await act(async () => finish(response({ binding: null, models: [] })));
+  expect(screen.getByRole("button", { name: "API model picker" })).toBeTruthy();
+  expect(String(mocks.fetch.mock.calls[0][0])).toBe("http://fixture.test/api/official-agents/conversations/thread-one?session_id=session-one");
+});
+
+it("uses the official binding API and preserves the selected model on a running-turn rejection", async () => {
+  mocks.fetch.mockResolvedValueOnce(response(selection())).mockResolvedValueOnce(response({ detail: "Turn is running" }, 409)); view();
+  await screen.findByRole("button", { name: /Codex · Alpha/ });
+  expect(screen.queryByRole("button", { name: "API model picker" })).toBeNull();
+  fireEvent.click(picker()); fireEvent.click(screen.getByRole("option", { name: "Beta", exact: true }));
+  await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith("Turn is running", "error"));
+  expect(picker().textContent).toContain("Codex · Alpha");
+  const [, init] = mocks.fetch.mock.calls[1]; expect(init.method).toBe("PATCH"); expect(JSON.parse(init.body)).toEqual({ model: "beta" });
+  mocks.fetch.mockResolvedValueOnce(response(selection("beta")));
+  fireEvent.click(picker()); fireEvent.click(screen.getByRole("option", { name: "Beta", exact: true }));
+  await waitFor(() => expect(picker().textContent).toContain("Codex · Beta"));
+});
+
+it("retires the old conversation read and ignores its delayed completion", async () => {
+  let old!: (value: Response) => void;
+  mocks.fetch.mockReturnValueOnce(new Promise(resolve => { old = resolve; })).mockResolvedValueOnce(response(selection("beta", "Claude Code"))); view();
+  act(() => useAppStore.setState({ conversationId: "thread-two" }));
+  await screen.findByRole("button", { name: /Claude Code · Beta/ });
+  expect(mocks.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+  await act(async () => old(response(selection())));
+  expect(picker().textContent).toContain("Claude Code · Beta");
+});
+
+it("does not let a previous owner's pending selection override the next conversation", async () => {
+  let finish!: (value: Response) => void;
+  mocks.fetch.mockResolvedValueOnce(response(selection())).mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValueOnce(response({ binding: null, models: [] })); view();
+  await screen.findByRole("button", { name: /Codex · Alpha/ });
+  fireEvent.click(picker()); fireEvent.click(screen.getByRole("option", { name: "Beta", exact: true }));
+  await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(2));
+  act(() => useAppStore.setState({ conversationId: "thread-two" }));
+  await screen.findByRole("button", { name: "API model picker" });
+  await act(async () => finish(response(selection("beta"))));
+  expect(screen.queryByRole("button", { name: /^官方智能体模型，/ })).toBeNull();
+  expect(mocks.toast).not.toHaveBeenCalled();
+});
+
+it("reads only while the conversation is visible and disables changing models during a turn", async () => {
+  useAppStore.setState({ modelsOpen: true }); mocks.fetch.mockImplementation(async () => response(selection())); view();
+  expect(mocks.fetch).not.toHaveBeenCalled();
+  act(() => useAppStore.setState({ modelsOpen: false, isStreaming: true }));
+  await screen.findByRole("button", { name: /Codex · Alpha/ });
+  expect(picker()).toHaveProperty("disabled", true);
+  act(() => useAppStore.setState({ settingsOpen: true }));
+  expect(mocks.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+  expect(mocks.fetch).toHaveBeenCalledOnce();
+});

@@ -17,6 +17,7 @@ import { AppshotsBridge } from "./desktop/AppshotsBridge";
 const CommandPalette = lazy(() => import("./overlays/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const QuickOpen = lazy(() => import("./overlays/QuickOpen").then((m) => ({ default: m.QuickOpen })));
 const SettingsCenter = lazy(() => import("./overlays/SettingsCenter").then((m) => ({ default: m.SettingsCenter })));
+const ModelsAccountsPage = lazy(() => import("./overlays/ModelsAccountsPage").then((m) => ({ default: m.ModelsAccountsPage })));
 const KeyboardShortcutsHelp = lazy(() => import("./overlays/KeyboardShortcutsHelp").then((m) => ({ default: m.KeyboardShortcutsHelp })));
 const LiveArtifacts = lazy(() => import("./overlays/LiveArtifacts").then((m) => ({ default: m.LiveArtifacts })));
 const AgentEditor = lazy(() => import("./overlays/AgentEditor").then((m) => ({ default: m.AgentEditor })));
@@ -41,10 +42,10 @@ const DeferredDesktopEffectsHost = () => {
   return ready ? <Suspense fallback={null}><DeferredDesktopEffects /></Suspense> : null;
 };
 
-const RouteLoading = ({ settings = false }: { settings?: boolean }) => {
+const RouteLoading = ({ settings = false, label }: { settings?: boolean; label?: string }) => {
   const { t } = useI18n();
   return (
-  <div className="app-route-loading" data-scope={settings ? "settings" : "overlay"} role="status" aria-label={settings ? t("正在加载设置") : t("正在加载页面")}>
+  <div className="app-route-loading" data-scope={settings ? "settings" : "overlay"} role="status" aria-label={label ?? (settings ? t("正在加载设置") : t("正在加载页面"))}>
     <LoaderCircle className="animate-spin" aria-hidden="true" />
   </div>
 );
@@ -60,6 +61,8 @@ const AppContent = () => {
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
   const quickOpenVisible = useAppStore((s) => s.quickOpenVisible);
   const settingsOpen = useAppStore((s) => s.settingsOpen);
+  const modelsOpen = useAppStore((s) => s.modelsOpen);
+  const pageOpen = settingsOpen || modelsOpen;
   const shortcutsHelpOpen = useAppStore((s) => s.shortcutsHelpOpen);
   const liveArtifactsOpen = useAppStore((s) => s.liveArtifactsOpen);
   const agentEditorOpen = useAppStore((s) => s.agentEditorOpen);
@@ -68,27 +71,29 @@ const AppContent = () => {
   const settingsStageRef = useRef<HTMLDivElement>(null);
   const settingsReturnFocus = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => useAppStore.subscribe(
-    (state) => state.settingsOpen,
+    (state) => state.settingsOpen || state.modelsOpen,
     (open) => {
       // Capture before the workbench is hidden, including the first lazy visit.
       if (open) settingsReturnFocus.current = document.activeElement as HTMLElement;
     },
   ), []);
   useLayoutEffect(() => {
-    if (settingsOpen) return;
+    if (pageOpen) return;
     const previous = settingsReturnFocus.current;
     settingsReturnFocus.current = null;
     if (previous?.isConnected && (settingsStageRef.current!.contains(document.activeElement) || document.activeElement === document.body)) {
       previous.focus({ preventScroll: true });
     }
-  }, [settingsOpen]);
+  }, [pageOpen]);
   const agentEditorEnabled = capabilityFeatureEnabled(runtimeCapabilities, "agent_editor", true);
   const [settingsVisited, setSettingsVisited] = useState(settingsOpen);
+  const [modelsVisited, setModelsVisited] = useState(modelsOpen);
   const [agentEditorVisited, setAgentEditorVisited] = useState(agentEditorOpen && agentEditorEnabled);
   useEffect(() => { if (settingsOpen) setSettingsVisited(true); }, [settingsOpen]);
+  useEffect(() => { if (modelsOpen) setModelsVisited(true); }, [modelsOpen]);
   useEffect(() => { if (agentEditorOpen && agentEditorEnabled) setAgentEditorVisited(true); }, [agentEditorOpen, agentEditorEnabled]);
   const overlayRoute = [
-    commandPaletteOpen, quickOpenVisible, settingsOpen, shortcutsHelpOpen,
+    commandPaletteOpen, quickOpenVisible, settingsOpen, modelsOpen, shortcutsHelpOpen,
     liveArtifactsOpen, agentEditorOpen && agentEditorEnabled, projectEditTarget,
   ].join(":");
 
@@ -109,12 +114,21 @@ const AppContent = () => {
           {projectEditTarget && <ProjectDialogHost />}
         </Suspense>
       </ChunkErrorBoundary>
-      <div ref={settingsStageRef} hidden={!settingsOpen} style={{ display: settingsOpen ? "contents" : "none" }}>
+      <div ref={settingsStageRef} hidden={!pageOpen} style={{ display: pageOpen ? "contents" : "none" }}>
+      <div hidden={!settingsOpen} style={{ display: settingsOpen ? "contents" : "none" }}>
         <ChunkErrorBoundary resetKey={settingsOpen}>
           <Suspense fallback={<RouteLoading settings />}>
             {(settingsVisited || settingsOpen) && <SettingsCenter withGlobalRail />}
           </Suspense>
         </ChunkErrorBoundary>
+      </div>
+      <div hidden={!modelsOpen} style={{ display: modelsOpen ? "contents" : "none" }}>
+        <ChunkErrorBoundary resetKey={modelsOpen}>
+          <Suspense fallback={<RouteLoading settings label={t("正在加载模型与账号")} />}>
+            {(modelsVisited || modelsOpen) && <ModelsAccountsPage />}
+          </Suspense>
+        </ChunkErrorBoundary>
+      </div>
       </div>
       <div hidden={!agentEditorOpen || !agentEditorEnabled} style={{ display: agentEditorOpen && agentEditorEnabled ? "contents" : "none" }}>
         <ChunkErrorBoundary resetKey={agentEditorOpen}>

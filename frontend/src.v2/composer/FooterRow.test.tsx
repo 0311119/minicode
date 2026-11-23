@@ -221,7 +221,7 @@ describe("FooterRow permission picker", () => {
       effortLevel: "high",
       prMonitor: null,
       prStatusIssue: null,
-      settingsOpen: false,
+      settingsOpen: false, modelsOpen: false,
       settingsTab: "general",
       workspaceGit: null,
       contextUsage: null,
@@ -309,8 +309,8 @@ describe("FooterRow permission picker", () => {
     fireEvent.click(screen.getByRole("button", { name: "选择模型" }));
     expect(screen.getByText("尚未配置模型")).toBeTruthy();
     fireEvent.click(screen.getByRole("menuitem", { name: "配置模型…" }));
-    expect(useAppStore.getState().settingsOpen).toBe(true);
-    expect(useAppStore.getState().settingsTab).toBe("provider");
+    expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, modelsOpen: true });
+    expect(useAppStore.getState().pageNavigation.activeRoot).toBe("models");
   });
 
   it("keeps stop and queue as separate accessible controls", () => {
@@ -610,7 +610,7 @@ describe("FooterRow permission picker", () => {
     expect(screen.queryByRole("group", { name: "选择模型" })).toBeNull();
   });
 
-  it("offers configuration when no models are available and retains an open settings dialog", async () => {
+  it("routes empty-model configuration from ordinary settings to models and accounts", async () => {
     useAppStore.setState({
       currentModel: "",
       availableModels: [],
@@ -623,8 +623,8 @@ describe("FooterRow permission picker", () => {
     fireEvent(document, new CustomEvent("open-model-menu"));
     fireEvent.click(screen.getByText("配置模型…"));
 
-    expect(useAppStore.getState().settingsOpen).toBe(true);
-    await waitFor(() => expect(useAppStore.getState().settingsTab).toBe("provider"));
+    expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, modelsOpen: true });
+    await waitFor(() => expect(useAppStore.getState().pageNavigation.activeRoot).toBe("models"));
   });
 
   it("uses the shared compact menu surface for the model picker", () => {

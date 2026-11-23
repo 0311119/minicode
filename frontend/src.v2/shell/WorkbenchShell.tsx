@@ -219,7 +219,7 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
   }, [skillsMarketplaceOpen]);
   const sideChatOpen = useAppStore((s) => s.sideChatOpen);
   const appMode = useAppStore((s) => s.appMode);
-  const settingsOpen = useAppStore((s) => s.settingsOpen);
+  const settingsOpen = useAppStore((s) => s.settingsOpen || s.modelsOpen);
   const { open: automationsOpen, sidebarOpen: automationsSidebarOpen } = useAutomationsPageState();
   const [automationsVisited, setAutomationsVisited] = useState(automationsOpen);
   useEffect(() => { if (automationsOpen) setAutomationsVisited(true); }, [automationsOpen]);

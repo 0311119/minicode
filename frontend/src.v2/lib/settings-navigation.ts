@@ -3,7 +3,10 @@ import type { Tab } from "../overlays/settingsShared";
 import type { RightStackTab } from "../stores/types";
 import { isCompactWorkbenchViewport } from "../stores/shared-helpers";
 
+export const openModelsAccounts = (searchTarget?: string) => useAppStore.getState().openModelsAccounts(searchTarget);
+
 export const openSettings = (tab?: Tab) => {
+  if (tab === "provider") { openModelsAccounts(); return; }
   const state = useAppStore.getState();
   if (tab) state.setSettingsTab(tab);
   if (!state.settingsOpen) state.toggleSettings();
@@ -12,6 +15,7 @@ export const openSettings = (tab?: Tab) => {
 
 export const openRightPanelFromSettings = (tab: RightStackTab) => {
   const state = useAppStore.getState();
+  if (state.modelsOpen) useAppStore.setState({ modelsOpen: false });
   if (isCompactWorkbenchViewport()) {
     if (state.rightPanelOpen) state.toggleRightPanel();
     if (useAppStore.getState().settingsOpen) useAppStore.getState().toggleSettings();

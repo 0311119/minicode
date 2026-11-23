@@ -6,7 +6,10 @@ import { sendClientCommand } from "../protocol/ws-outbox";
 import { useAppStore } from "../stores";
 import type { LLMSettingsPayload } from "./settingsShared";
 import { ProviderTab } from "./ProviderTab";
-import { SettingsCenter } from "./SettingsCenter";
+import { SettingsCenter as SettingsCenterComponent } from "./SettingsCenter";
+import { ModelsAccountsPage } from "./ModelsAccountsPage";
+vi.mock("./OfficialAgentsSettings", () => ({ OfficialAgentsSettings: () => <div>Official agent settings</div> }));
+const SettingsCenter = (props: Parameters<typeof SettingsCenterComponent>[0]) => <><SettingsCenterComponent {...props} /><ModelsAccountsPage /></>;
 import { SkillsMarketplace } from "./SkillsMarketplace";
 import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
@@ -229,7 +232,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
       },
     });
     useAppStore.setState({
-      settingsOpen: true,
+      settingsOpen: true, modelsOpen: false, modelsSearchTarget: null,
       skillsMarketplaceOpen: false,
       settingsTab: "general",
       browserSettingsSection: "general",
@@ -791,9 +794,9 @@ describe("SettingsCenter reasoning effort visibility", () => {
     render(<SettingsCenter />);
     fireEvent.click(await screen.findByRole("button", { name: "编辑 DeepSeek" }));
     fireEvent.change(screen.getByLabelText("API 密钥"), { target: { value: "unsaved-credential" } });
-    fireEvent.keyDown(screen.getByRole("main", { name: "设置" }), { key: "Escape" });
+    fireEvent.keyDown(screen.getByRole("main", { name: "模型与账号" }), { key: "Escape" });
     fetchLLMSettingsMock.mockRejectedValueOnce(new Error("refresh offline"));
-    act(() => useAppStore.setState({ settingsOpen: true }));
+    act(() => useAppStore.getState().openModelsAccounts());
     expect(await screen.findByText("模型设置刷新失败，编辑草稿已保留")).toBeTruthy();
     expect(screen.getByLabelText("API 密钥")).toHaveProperty("value", "unsaved-credential");
   });
@@ -814,13 +817,13 @@ describe("SettingsCenter reasoning effort visibility", () => {
     useAppStore.setState({ settingsTab: "provider" });
     render(<SettingsCenter />);
     fireEvent.click(await screen.findByRole("button", { name: "编辑 DeepSeek" }));
-    fireEvent.keyDown(screen.getByRole("main", { name: "设置" }), { key: "Escape" });
+    fireEvent.keyDown(screen.getByRole("main", { name: "模型与账号" }), { key: "Escape" });
 
     let resolveRead!: (payload: LLMSettingsPayload) => void;
     let rejectRead!: (reason: Error) => void;
     const pendingRead = new Promise<LLMSettingsPayload>((resolve, reject) => { resolveRead = resolve; rejectRead = reject; });
     fetchLLMSettingsMock.mockReturnValueOnce(pendingRead);
-    act(() => useAppStore.setState({ settingsOpen: true }));
+    act(() => useAppStore.getState().openModelsAccounts());
     await waitFor(() => expect(fetchLLMSettingsMock).toHaveBeenCalledTimes(2));
     fireEvent.change(screen.getByLabelText("提供商显示名称"), { target: { value: "Saved gateway" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
@@ -848,9 +851,9 @@ describe("SettingsCenter reasoning effort visibility", () => {
       provider_history: saved.provider_history?.map(entry => entry.provider_id === "deepseek"
         ? { ...entry, display_name: "Fresh external gateway" } : entry),
     };
-    fireEvent.keyDown(screen.getByRole("main", { name: "设置" }), { key: "Escape" });
+    fireEvent.keyDown(screen.getByRole("main", { name: "模型与账号" }), { key: "Escape" });
     fetchLLMSettingsMock.mockResolvedValueOnce(external);
-    act(() => useAppStore.setState({ settingsOpen: true }));
+    act(() => useAppStore.getState().openModelsAccounts());
     await screen.findByRole("button", { name: "编辑 Fresh external gateway" });
     expect(fetchLLMSettingsMock).toHaveBeenCalledTimes(3);
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
@@ -1396,7 +1399,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     expect(fetchLLMSettingsMock).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/settings/feature-flags"))).toBe(false);
     expect(screen.queryByRole("button", { name: "编辑 DeepSeek" })).toBeNull();
-    expect(within(screen.getByRole("navigation", { name: "设置分类" })).queryByRole("button", { name: "模型与 API" })).toBeNull();
+    expect(within(screen.getByRole("navigation", { name: "设置分类" })).queryByRole("button", { name: "模型与账号" })).toBeNull();
     expect(screen.queryByText("响应式上下文压缩")).toBeNull();
     act(() => openSettings("provider"));
     fireEvent.click(await screen.findByRole("button", { name: "编辑 DeepSeek" }));

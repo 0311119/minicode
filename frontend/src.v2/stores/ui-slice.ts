@@ -63,10 +63,12 @@ import { openWebInBrowser } from "../chat/openWebInBrowser";
 import { pushToast } from "../overlays/ToastContainer";
 import { readDiffViewPreference } from "../chat/diff/diff-view-preferences";
 import { threadSummaryDisplayMode } from "../chat/thread-summary-layout";
+import { visitNavigationRoot } from "../lib/page-navigation";
 
 const CLOSED_OVERLAYS = {
   commandPaletteOpen: false,
   settingsOpen: false,
+  modelsOpen: false,
   shortcutsHelpOpen: false,
   skillsMarketplaceOpen: false,
   liveArtifactsOpen: false,
@@ -354,7 +356,9 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   commandPaletteOpen: false,
   pageNavigation: { activeRoot: "home", roots: {}, pending: null },
   settingsOpen: false,
+  modelsOpen: false,
   settingsTab: "general" as const,
+  modelsSearchTarget: null,
   projectsOpen: false,
   projectEditTarget: null,
   browserSettingsSection: "general",
@@ -609,6 +613,12 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
       };
     }),
   setSettingsTab: (tab) => set({ settingsTab: tab }),
+  openModelsAccounts: (searchTarget) => {
+    if (get().pendingConversationSwitchId) return;
+    visitNavigationRoot("models");
+    if (searchTarget !== undefined) set({ modelsSearchTarget: searchTarget });
+  },
+  setModelsSearchTarget: (target) => set({ modelsSearchTarget: target }),
   toggleShortcutsHelp: () =>
     set((s) => {
       if (s.shortcutsHelpOpen) {
@@ -1105,6 +1115,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
         workspaceSearchOpen: false,
         rightPanelExpanded: false,
         settingsOpen: false,
+        modelsOpen: false,
         skillsMarketplaceOpen: false,
         fileTreeRevealRequests: [
           ...s.fileTreeRevealRequests,

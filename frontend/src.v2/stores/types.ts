@@ -495,6 +495,8 @@ export interface UISlice {
   commandPaletteOpen: boolean;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
+  modelsOpen: boolean;
+  modelsSearchTarget: string | null;
   browserSettingsSection: "general" | "history" | "downloads" | "passwords" | "contacts" | "sites";
   setBrowserSettingsSection: (section: UISlice["browserSettingsSection"]) => void;
   shortcutsHelpOpen: boolean;
@@ -570,6 +572,8 @@ export interface UISlice {
   toggleCommandPalette: () => void;
   toggleSettings: () => void;
   setSettingsTab: (tab: SettingsTab) => void;
+  openModelsAccounts: (searchTarget?: string) => void;
+  setModelsSearchTarget: (target: string | null) => void;
   toggleShortcutsHelp: () => void;
   toggleQuickOpen: () => void;
   toggleSkillsMarketplace: (returnTarget?: "app" | "settings", tab?: "plugins" | "skills") => void;

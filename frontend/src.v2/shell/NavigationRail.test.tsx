@@ -30,7 +30,7 @@ beforeEach(() => {
   fixture.getState.mockReset().mockImplementation(async () => state);
   fixture.changed.mockImplementation(listener => { listeners.add(listener); return () => listeners.delete(listener); });
   fixture.update.mockReset().mockImplementation(async patch => { publish({ ...state, ...patch, miniOpen: patch.petVisible }); return state; });
-  useAppStore.setState({ pageNavigation: { activeRoot: "home", roots: {}, pending: null }, conversationId: "original-owner", pendingConversationSwitchId: null, settingsOpen: false, settingsTab: "general", appMode: "code",
+  useAppStore.setState({ pageNavigation: { activeRoot: "home", roots: {}, pending: null }, conversationId: "original-owner", pendingConversationSwitchId: null, settingsOpen: false, modelsOpen: false, settingsTab: "general", appMode: "code",
     shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS },
     skillsMarketplaceOpen: false, skillsMarketplaceTab: "skills", skillsMarketplaceReturnTarget: "app", projectsOpen: false,
     leftSidebarWidth: 0, leftSidebarExpandedWidth: 336, draft: "Original chat draft", workingDirectory: "C:/original-workspace",
@@ -44,14 +44,14 @@ it("routes every global rail destination without borrowing the owner, expanding 
   render(<NavigationRail />);
   const original = useAppStore.getState();
   const rail = screen.getByRole("navigation", { name: "应用导航" });
-  expect(within(rail).getAllByRole("button")).toHaveLength(5);
+  expect(within(rail).getAllByRole("button")).toHaveLength(6);
   expect(screen.queryByRole("button", { name: "代码", exact: true })).toBeNull();
   act(() => useAppStore.setState({ settingsOpen: true }));
   fireEvent.click(within(rail).getByRole("button", { name: "首页" }));
   expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, appMode: "cowork", leftSidebarWidth: 0 });
   expect(within(rail).getByRole("button", { name: "首页" }).querySelector("svg")?.getAttribute("data-source-icon")).toBe("home-fill-light-20");
   fireEvent.click(within(rail).getByRole("button", { name: "定时任务" }));
-  expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, settingsTab: "general" });
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, modelsOpen: false, settingsTab: "general" });
   expect(getAutomationsPageState().open).toBe(true);
   expect(within(rail).getByRole("button", { name: "定时任务" }).getAttribute("aria-current")).toBe("page");
   expect(within(rail).getByRole("button", { name: "定时任务" }).querySelector("svg")?.getAttribute("data-source-icon")).toBe("clock-fill-light-20");
@@ -65,6 +65,9 @@ it("routes every global rail destination without borrowing the owner, expanding 
   act(() => useAppStore.setState({ skillsMarketplaceTab: "skills", skillsMarketplaceReturnTarget: "settings" }));
   fireEvent.click(within(rail).getByRole("button", { name: "插件" }));
   expect(useAppStore.getState()).toMatchObject({ skillsMarketplaceOpen: true, skillsMarketplaceTab: "plugins", skillsMarketplaceReturnTarget: "app" });
+  fireEvent.click(within(rail).getByRole("button", { name: "模型与账号" }));
+  expect(useAppStore.getState()).toMatchObject({ modelsOpen: true, settingsOpen: false, skillsMarketplaceOpen: false });
+  expect(within(rail).getByRole("button", { name: "模型与账号" }).getAttribute("aria-current")).toBe("page");
   fireEvent.click(within(rail).getByRole("button", { name: "探索" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "项目", exact: true }));
   expect(useAppStore.getState()).toMatchObject({ projectsOpen: true, skillsMarketplaceOpen: false, leftSidebarWidth: 0 });

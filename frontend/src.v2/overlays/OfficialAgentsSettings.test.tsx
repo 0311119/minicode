@@ -1,0 +1,164 @@
+/* @vitest-environment jsdom */
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { useAppStore } from "../stores";
+import { OfficialAgentsSettings } from "./OfficialAgentsSettings";
+
+const fixture = vi.hoisted(() => ({ fetch: vi.fn(), open: vi.fn(), socket: { sessionId: "official-session" as string | undefined } }));
+vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(),
+  apiBase: () => "http://official.test", authHeaders: () => ({}), fetchWithTimeout: fixture.fetch }));
+vi.mock("../lib/open-preferred-target", () => ({ openPreferredWebLink: fixture.open }));
+vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => fixture.socket }));
+const providers = [{ id: "fixture-official", name: "Fixture Official", login_mode: "browser", installation_url: "https://official.example/install" }];
+const connection = { id: "account-1", provider: "fixture-official", name: "Work account", binary_path: "", enabled: true, can_run: false,
+  runtime: { available: true, version: "1.2.3", path: "/usr/local/bin/fixture", installation_url: "https://official.example/install" },
+  auth: { status: "unknown", message: "No verified session" }, models: [] as { id: string; name: string }[], operation: null as Record<string, unknown> | null };
+const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
+const writes = () => fixture.fetch.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+beforeEach(() => { fixture.fetch.mockReset(); fixture.open.mockReset(); fixture.socket.sessionId = "official-session"; useAppStore.setState({ isConnected: true }); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
+
+it("renders only server-declared providers and creates the selected official connection", async () => {
+  fixture.fetch.mockImplementation(async (_url, init) => init?.method === "POST" ? response({ connection }) : response({ providers, connections: [] }));
+  render(<OfficialAgentsSettings active />);
+  await screen.findByText("尚未添加官方智能体账号。");
+  fireEvent.click(screen.getByRole("button", { name: /^添加官方智能体账号，/ }));
+  expect(screen.queryByRole("option", { name: "Codex" })).toBeNull();
+  fireEvent.click(screen.getByRole("option", { name: "Fixture Official" }));
+  await screen.findByRole("region", { name: "Work account" });
+  expect(JSON.parse(writes()[0][1].body)).toEqual({ provider: "fixture-official" });
+  expect(writes()[0][0].pathname).toBe("/api/official-agents");
+  expect(screen.getByText("尚未验证")).toBeTruthy();
+});
+
+it("shows installation guidance without suggesting an uninstalled connection is authenticated", async () => {
+  fixture.fetch.mockResolvedValue(response({ providers, connections: [{ ...connection, runtime: { available: false }, auth: { status: "signed_out" } }] }));
+  render(<OfficialAgentsSettings active />); await screen.findByText("未安装");
+  expect(screen.queryByRole("button", { name: "登录", exact: true })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "安装指南" }));
+  expect(fixture.open).toHaveBeenCalledExactlyOnceWith("https://official.example/install");
+  expect(writes()).toHaveLength(0);
+});
+
+it("keeps drafts during background login polling and only renders verified models after the server confirms sign-in", async () => {
+  let current = { ...connection };
+  fixture.fetch.mockImplementation(async (url, init) => {
+    if (init?.method === "POST" && url.pathname.endsWith("/login")) current = { ...current, operation: { id: "login-1", type: "login", status: "pending", authorization_url: "https://official.example/login", user_code: "ABCD" } };
+    return response(init?.method === "POST" ? { connection: current } : { providers, connections: [current] });
+  });
+  const view = render(<OfficialAgentsSettings active />); await screen.findByText("尚未验证");
+  fireEvent.click(screen.getByRole("button", { name: "编辑", exact: true }));
+  fireEvent.change(screen.getByRole("textbox", { name: "账号名称" }), { target: { value: "Unsaved custom name" } });
+  fireEvent.click(screen.getByRole("button", { name: "登录", exact: true }));
+  await screen.findByText("ABCD"); expect(screen.queryByText("已登录")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "打开登录页面" }));
+  expect(fixture.open).toHaveBeenCalledExactlyOnceWith("https://official.example/login");
+  expect(screen.getByRole("textbox", { name: "账号名称" })).toHaveProperty("value", "Unsaved custom name");
+  vi.useFakeTimers();
+  view.rerender(<OfficialAgentsSettings active={false} />);
+  const reads = fixture.fetch.mock.calls.length;
+  await act(async () => vi.advanceTimersByTimeAsync(3000));
+  expect(fixture.fetch).toHaveBeenCalledTimes(reads);
+  current = { ...current, auth: { status: "signed_in", message: "Official account verified" }, models: [{ id: "real-model", name: "Returned model" }], operation: { id: "login-1", type: "login", status: "completed" } };
+  await act(async () => view.rerender(<OfficialAgentsSettings active />));
+  expect(screen.getByText("已登录")).toBeTruthy();
+  expect(screen.getAllByText("Returned model").length).toBeGreaterThan(0);
+  expect(screen.getByRole("textbox", { name: "账号名称" })).toHaveProperty("value", "Unsaved custom name");
+});
+
+it("binds submitted authorization codes and cancellation to the currently displayed login operation", async () => {
+  const pending = { ...connection, operation: { id: "login A/B", type: "login", status: "pending", requires_code: true } };
+  fixture.fetch.mockImplementation(async (_url, init) => response(init?.method === "POST" ? { connection: pending } : { providers, connections: [pending] }));
+  render(<OfficialAgentsSettings active />); await screen.findByRole("textbox", { name: "授权代码" });
+  fireEvent.change(screen.getByRole("textbox", { name: "授权代码" }), { target: { value: "  one-time-code  " } });
+  fireEvent.click(screen.getByRole("button", { name: "提交", exact: true }));
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(writes()[0][0].pathname).toBe("/api/official-agents/account-1/login/login%20A%2FB/submit");
+  expect(JSON.parse(writes()[0][1].body)).toEqual({ code: "one-time-code" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "取消登录" })).toHaveProperty("disabled", false));
+  fireEvent.click(screen.getByRole("button", { name: "取消登录" }));
+  await waitFor(() => expect(writes()).toHaveLength(2));
+  expect(writes()[1][0].pathname).toBe("/api/official-agents/account-1/login/login%20A%2FB/cancel");
+});
+
+it("does not delete after a late confirmation from a deactivated page", async () => {
+  fixture.fetch.mockImplementation(async () => response({ providers, connections: [connection] }));
+  const view = render(<OfficialAgentsSettings active />); await screen.findByText("尚未验证");
+  fireEvent.click(screen.getByRole("button", { name: "编辑", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "移除", exact: true }));
+  const dialog = await screen.findByRole("dialog", { name: "移除官方智能体账号？" });
+  view.rerender(<OfficialAgentsSettings active={false} />);
+  fireEvent.click(within(dialog).getByRole("button", { name: "移除", exact: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(writes()).toHaveLength(0);
+});
+
+it("keeps unknown server failures visible without claiming sign-in success", async () => {
+  fixture.fetch.mockImplementation(async (_url, init) => init?.method === "POST" ? response({ detail: "Official session rejected" }, 409) : response({ providers, connections: [connection] }));
+  render(<OfficialAgentsSettings active />); await screen.findByText("尚未验证");
+  fireEvent.click(screen.getByRole("button", { name: "登录", exact: true }));
+  await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Official session rejected"));
+  expect(screen.queryByText("已登录")).toBeNull();
+});
+
+it.each([false, true])("starts a server-owned official conversation and fences a late response (deactivate=%s)", async deactivate => {
+  let finish!: (response: Response) => void;
+  const ready = { ...connection, can_run: true, models: [{ id: "official-model-id", name: "Official model" }] };
+  fixture.fetch.mockImplementation(async (_url, init) => init?.method === "POST" ? new Promise<Response>(resolve => { finish = resolve; }) : response({ providers, connections: [ready] }));
+  useAppStore.setState({ conversationId: "original-chat", activeConversationDraftId: null, workingDirectory: "/original-workspace", draft: "Retain until the new chat is acknowledged" });
+  const switchConversation = vi.spyOn(useAppStore.getState(), "requestConversationSwitch").mockImplementation(() => {});
+  const view = render(<OfficialAgentsSettings active />);
+  fireEvent.click(await screen.findByRole("button", { name: "用于新对话" }));
+  expect(writes()).toHaveLength(1);
+  expect(writes()[0][0].pathname).toBe("/api/official-agents/connections/account-1/conversations");
+  expect(JSON.parse(writes()[0][1].body)).toEqual({ workspace_root: "/original-workspace", model: "official-model-id", session_id: "official-session" });
+  if (deactivate) view.rerender(<OfficialAgentsSettings active={false} />);
+  await act(async () => finish(response({ conversation_id: "server-created-chat" })));
+  if (deactivate) expect(switchConversation).not.toHaveBeenCalled();
+  else expect(switchConversation).toHaveBeenCalledExactlyOnceWith("server-created-chat");
+});
+
+it("uses server run eligibility for terminal agents and never presents a browser login for them", async () => {
+  fixture.fetch.mockResolvedValue(response({ providers: [{ ...providers[0], login_mode: "terminal", login_command: "fixture auth login" }],
+    connections: [{ ...connection, can_run: false, models: [{ id: "listed-model", name: "Listed model" }] }] }));
+  render(<OfficialAgentsSettings active />);
+  await screen.findByText("fixture auth login");
+  expect(screen.queryByRole("button", { name: "登录", exact: true })).toBeNull();
+  expect(screen.getByRole("button", { name: "用于新对话" })).toHaveProperty("disabled", true);
+});
+
+it("starts with the official default when the runtime is runnable without a model catalog", async () => {
+  fixture.fetch.mockImplementation(async (_url, init) => init?.method === "POST"
+    ? response({ conversation_id: "official-default-chat" })
+    : response({ providers, connections: [{ ...connection, can_run: true, models: [] }] }));
+  useAppStore.setState({ conversationId: "original-chat", activeConversationDraftId: null, workingDirectory: "/original-workspace" });
+  const switchConversation = vi.spyOn(useAppStore.getState(), "requestConversationSwitch").mockImplementation(() => {});
+  render(<OfficialAgentsSettings active />);
+  const start = await screen.findByRole("button", { name: "用于新对话" });
+  expect(start).toHaveProperty("disabled", false);
+  expect(screen.getByText("默认模型")).toBeTruthy();
+  fireEvent.click(start);
+  await waitFor(() => expect(switchConversation).toHaveBeenCalledExactlyOnceWith("official-default-chat"));
+  expect(JSON.parse(writes()[0][1].body)).toEqual({ workspace_root: "/original-workspace", model: "", session_id: "official-session" });
+});
+
+it("requires the real websocket session before creating an official conversation", async () => {
+  fixture.socket.sessionId = undefined;
+  fixture.fetch.mockResolvedValue(response({ providers, connections: [{ ...connection, can_run: true, models: [{ id: "listed-model", name: "Listed model" }] }] }));
+  render(<OfficialAgentsSettings active />);
+  expect(await screen.findByRole("button", { name: "用于新对话" })).toHaveProperty("disabled", true);
+  expect(writes()).toHaveLength(0);
+});
+
+it("polls a pending native operation only while the page is active", async () => {
+  vi.useFakeTimers();
+  fixture.fetch.mockImplementation(async () => response({ providers, connections: [{ ...connection, operation: { id: "refresh-1", type: "refresh", status: "pending" } }] }));
+  let view!: ReturnType<typeof render>;
+  await act(async () => { view = render(<OfficialAgentsSettings active />); });
+  expect(fixture.fetch).toHaveBeenCalledTimes(1);
+  await act(async () => vi.advanceTimersByTimeAsync(1600));
+  expect(fixture.fetch).toHaveBeenCalledTimes(2);
+  act(() => view.rerender(<OfficialAgentsSettings active={false} />));
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(fixture.fetch).toHaveBeenCalledTimes(2);
+});

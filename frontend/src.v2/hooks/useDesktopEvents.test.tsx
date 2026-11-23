@@ -58,7 +58,7 @@ describe("useDesktopEvents open actions", () => {
     useAppStore.setState({
       ...originalActions,
       shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS },
-      settingsOpen: false,
+      settingsOpen: false, modelsOpen: false,
       projectsOpen: false,
       projectEditTarget: null,
       shortcutsHelpOpen: false,
@@ -114,7 +114,11 @@ describe("useDesktopEvents open actions", () => {
     fireEvent(window, new Event("find-next-in-thread"));
     expect(settings).toHaveBeenCalledTimes(1);
     expect(chat).not.toHaveBeenCalled(); expect(editor).not.toHaveBeenCalled();
-    act(() => useAppStore.setState({ settingsOpen: false }));
+    act(() => useAppStore.setState({ settingsOpen: false, modelsOpen: true }));
+    fireEvent(window, new Event("find-in-thread"));
+    fireEvent(window, new Event("find-next-in-thread"));
+    expect(chat).not.toHaveBeenCalled(); expect(editor).not.toHaveBeenCalled();
+    act(() => useAppStore.setState({ modelsOpen: false }));
     fireEvent(window, new Event("find-in-thread"));
     expect(chat).toHaveBeenCalledTimes(1);
     view.unmount();

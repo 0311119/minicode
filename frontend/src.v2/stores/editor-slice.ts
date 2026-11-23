@@ -78,7 +78,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
     workspaceSearchOpen: false,
     workspaceSearchTarget: null,
     openWorkspaceSearch: (target) => set((state) => {
-      if (target) return { workspaceSearchTarget: target, commandPaletteOpen: true, settingsOpen: false, skillsMarketplaceOpen: false };
+      if (target) return { workspaceSearchTarget: target, commandPaletteOpen: true, settingsOpen: false, modelsOpen: false, skillsMarketplaceOpen: false };
       const panelSlots = ensureCodePanelSlots(state.panelSlots).map((slot) => ({ ...slot, focused: slot.kind === "editor" }));
       persistPanelSlots(panelSlots);
       return {
@@ -88,7 +88,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
         workspaceSearchOpen: true,
         workspaceSearchTarget: null,
         rightPanelExpanded: false,
-        settingsOpen: false,
+        settingsOpen: false, modelsOpen: false,
         skillsMarketplaceOpen: false,
       };
     }),

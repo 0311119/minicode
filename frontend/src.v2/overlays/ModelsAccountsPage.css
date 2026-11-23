@@ -1,0 +1,18 @@
+.settings-workspace.settings-center.models-accounts-workspace {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.models-accounts-workspace .settings-center-main {
+  grid-column: 1;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.models-accounts-body {
+  display: grid;
+  gap: 40px;
+}
+
+.models-accounts-workspace h1:focus {
+  outline: none;
+}
