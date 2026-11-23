@@ -1,8 +1,6 @@
 Official OpenAI Codex prompt resources copied from https://github.com/openai/codex.
 
 Source revision: `822e58cc3d666166c7446c5b1ea2e52f5d09594c` (2026-10-06).
-Checkout: `.tmp/codex-src`, branch `codex/upstream-20261006`, tracking `origin/main`.
-Previous checkout revision `588b781ab4924ce7352488394028e63d74cf807f` is retained on its original `main` branch.
 
 Source: `codex-rs/models-manager/prompt.md` and `models.json`.
 `multi-agent-mode.json` preserves the bundled mode strings from `codex-rs/prompts/src/model_messages/multi_agent.rs` and any catalog mode overrides. Ultra selection follows `ModelInfo::resolve_reasoning_effort` and the source's proactive mode selection; it is retained locally while the ordinary inference request uses the model-owned wire effort.
@@ -31,4 +29,4 @@ The permission-owned legacy plan-file workflow remains independent.
 Codex desktop `26.1007.2314.0`, `webview/assets/code-review-aae677399d79.js`
 (asset SHA-256 `bee20a5cfea1d5fa4f628cfeb6fcad9b74d50ae47604d4130a591a832ea80119`).
 It belongs to the ordinary Markdown review turn path, independently of the
-Rust `ReviewTask` JSON rubric. See the source audit under `docs/validation/`.
+Rust `ReviewTask` JSON rubric.

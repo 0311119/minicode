@@ -1,9 +1,9 @@
-# Executor services (R1)
+# Executor services
 
 This package implements the configured executor service boundary from Codex
 Source `822e58cc3d666166c7446c5b1ea2e52f5d09594c`. It does not select a thread's
 environment, convert MiniCode permissions, route existing tools, or add desktop
-SSH/WSL hosts. Those receiving-thread and tool boundaries belong to R0/R2.
+SSH/WSL hosts. Receiving threads and tool dispatch own those boundaries.
 
 `EnvironmentManager(config_dir, *, local_backend, environ, client_name,
 inbound_request)` reads only `config_dir / "environments.toml"`. A missing file
@@ -32,7 +32,7 @@ thread_lease = manager.borrow(selected_environment_id)
 environment = thread_lease.environment
 sdk_lease = thread_lease.clone()
 
-# R0 supplies the captured Source wire sandbox explicitly.
+# The caller supplies the captured Source wire sandbox explicitly.
 process = await environment.process.start(
     argv, cwd_uri, sandbox=wire_sandbox, pipe_stdin=True,
 )
@@ -102,16 +102,6 @@ Only Source's transient error classes trigger recovery; malformed protocol,
 authentication/TLS, a missing launcher and permission failures are not treated
 as interchangeable network failures.
 
-## Validation boundary
-
-The formal local batch uses the project's bundled Python 3.11 via
-`output/ci-repair-20261015/pytest-python311.py`. The Source native interop test
-requires an explicit `MINICODE_SOURCE_EXECUTOR` executable and launches only an
-owned hidden stdio child with an isolated child `CODEX_HOME`. If unavailable,
-that specific test is skipped and must not be counted as passed. URL transport,
-replacement, recovery, cancellation and teardown use controlled WebSocket peers.
-
-No R0/R2 bootstrap/permissions/tool dispatch, R3 MCP/Skill integration or R4
-desktop SSH/WSL UI is claimed by these tests. The local harness execution host
-and a selected remote executor attachment remain different objects; H4's host
-classification must not be derived from an attachment's URL.
+The local harness execution host and a selected remote executor attachment
+remain different objects; host classification must not be derived from an
+attachment's URL.

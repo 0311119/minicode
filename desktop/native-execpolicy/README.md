@@ -33,7 +33,7 @@ approval policy. These transport values replace the large Source protocol and
 core ownership types. Their producer must bind them to the admitted model and
 the exact final executable request. This helper alone does **not** establish
 backend approval authority, persistent approval acceptance, prompt injection,
-or the complete agent producer chain. Those consumers are separate work.
+or the complete agent producer chain.
 
 Policy snapshots include the original Source `format_allow_prefixes` output,
 including token-count / length / lexicographic ordering, JSON token escaping,
@@ -49,28 +49,24 @@ use the original native `Policy::add_prefix_rule` and Source's already-allowed
 check before model filtering. The host must append this list only after the
 native durable writer succeeds.
 
-Build/test using the actual pinned toolchain, for example on this Windows host:
+Build/test with the pinned Rust 1.95.0 toolchain from this directory:
 
 ```powershell
-$env:Path = 'C:\Users\ago\.rustup\toolchains\1.95.0-x86_64-pc-windows-msvc\bin;' + $env:Path
-cargo fetch --locked
-cargo test --locked --offline --workspace --no-fail-fast -j 2
+rustup run 1.95.0 cargo fetch --locked
+rustup run 1.95.0 cargo test --locked --offline --workspace --no-fail-fast -j 2
 ```
 
-Stage a release runtime with the preparation script. Supply an isolated output
-while a production desktop batch is frozen:
+Stage a release runtime from the MiniCode checkout root:
 
 ```powershell
 python desktop/scripts/prepare-execpolicy-runtime.py `
-  --cargo C:/Users/ago/.rustup/toolchains/1.95.0-x86_64-pc-windows-msvc/bin/cargo.exe `
-  --output-directory output/native-execpolicy-runtime-stage
+  --cargo (rustup which --toolchain 1.95.0 cargo) `
+  --output-directory .tmp/native-execpolicy-runtime
 ```
 
 The script verifies original Source hashes, uses the pinned compiler and locked
 offline dependencies, compiles the release executable, executes its actual
 identity operation, and stages binary hashes, Source provenance, upstream
-LICENSE / NOTICE and dependency license text. Runtime resource packaging and
-the complete backend consumer chain are separate follow-up steps; a successful
-helper test must not be reported as their completion. The Source PowerShell
-subprocess parser is a test-only oracle; production classification never
+LICENSE / NOTICE and dependency license text. The Source PowerShell subprocess
+parser is a test-only oracle; production classification never
 executes the submitted shell script.

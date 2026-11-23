@@ -1,4 +1,4 @@
-# Executor HTTP capability (R1 increment)
+# Executor HTTP capability
 
 `Environment.http` is an `ExecutorHttpClient`. It forwards requests over that
 environment's original exec-server RPC connection; it never opens a host HTTP
@@ -33,10 +33,10 @@ headers, bodyBase64, timeoutMs, redirectPolicy, requestId and streamResponse.
 None timeout is omitted and means no HTTP deadline; literal body bytes and
 header prefixes are preserved. A `HttpHeader.value_env_var` is sent only if the
 actual executor metadata advertises `httpHeaderEnvVars`. The name is resolved
-by the executor, whose own denylist remains authoritative. R3 still decides
-MCP credential provenance, environment selection, ordinary env_http_headers
-and headers-helper policy. This generic capability does not implicitly borrow
-host credentials or override R3's source restrictions.
+by the executor, whose own denylist remains authoritative. MCP integration owns
+credential provenance, environment selection, ordinary env_http_headers and
+headers-helper policy. This generic capability does not implicitly borrow host
+credentials or override those source restrictions.
 
 Source has `http/request` and `http/request/bodyDelta`; there is **no
 `http/cancel` RPC**. Cancelling before headers or during recv, closing the body,
@@ -54,7 +54,7 @@ also hold their own cloned lease while retaining an environment capability.
 their terminal outcome, and cleanup never waits on that same stream through
 an environment-close cycle.
 
-The stdio launcher now builds its environment with the existing public
+The stdio launcher builds its environment with the existing public
 `shell_subprocess_env(extra=spec.env,
 allow_process_control_overrides=True, vault_scope=None)` and then removes
 Source's exact non-inheritable set. The helper's defaults preserve ordinary
@@ -62,12 +62,3 @@ ambient and explicit user execution variables, remove MiniCode's precise
 runtime/browser/eval/audit context, and retain its existing opt-in Actions
 scrub. No suffix-based secret scan or vault injection was added. This trusted
 launcher configuration still uses the helper's existing override validation.
-
-Formal validation uses project bundled Python 3.11: 51/51, comprising the
-unchanged 35-case R1 baseline, 12 HTTP cases and 4 actual launcher-child cases.
-The installed Source stdio exec-server performed real buffered/streamed HTTP
-against an owned loopback endpoint, resolving a deliberately different child
-environment header value and exiting normally. URL recovery/cancellation
-uses controlled WebSocket peers; this does not claim native Source WS or an
-external SSH/WSL host was tested. Original baseline evidence remains frozen in
-`output/remote-executor-r1-delivery-20261015`.

@@ -2,7 +2,7 @@
 
 MiniCode 的 Linux 后端支持 x86_64、glibc >= 2.31、Python >= 3.11。最低构建和安装验证环境为 Ubuntu 20.04/glibc 2.31。Node 功能使用 Node.js 22；本机命令、搜索和沙箱需要 bash、Git 2.36+、ripgrep、bubblewrap。Git 2.36 引入 Source 工作树协议实际使用的 `git worktree list --porcelain -z`，Ubuntu 20.04 自带的 Git 2.25 不满足这条能力；应安装合适版本并让登录 PATH 选择它，不改用会损失特殊路径表示的旧协议。沙箱还要求系统允许相应的 user/mount/network namespaces；安装成功不代表系统已允许这些内核操作。
 
-Linux backend wheel 包含 MiniCode 自己的 backend/harness，以及固定 Source `822e58cc3d666166c7446c5b1ea2e52f5d09594c` 的 execpolicy/network 原生组件。它不是 Codex app-server，也不需要官方账号登录。当前没有 Linux 桌面安装包、PyPI 发布或 SSH 自动安装/更新服务。
+Linux backend wheel 包含 MiniCode 自己的 backend/harness，以及固定 Source `970111f6cb62cc02fe36a82ea7d71b37a2889c97` 的 execpolicy/network 原生组件。它不是 Codex app-server，也不需要官方账号登录。当前没有 Linux 桌面安装包、PyPI 发布或 SSH 自动安装/更新服务。
 
 ## 安装经过 CI 冷验的 wheel
 
@@ -33,7 +33,7 @@ export MINICODE_EDITOR_NODE=/absolute/path/to/node
 
 ## 从源码准备 Linux native resources
 
-使用该 Linux 主机上的 Rust 1.95.0（execpolicy）与 1.99.1（network）、Python >=3.11，以及 C/C++ compiler、pkg-config、libssl-dev、cmake 等构建依赖；网络构建还在 CI 中配有 clang。两个运行时固定在不同的 Source 提交：execpolicy 为 822e58cc，network 为 970111f6（network 脚本自行从 checkout 取该提交，不依赖工作树所在的提交）。以下命令在 MiniCode checkout 根目录执行：
+使用该 Linux 主机上的 Rust 1.95.0（execpolicy）与 1.99.1（network）、Python >=3.11，以及 C/C++ compiler、pkg-config、libssl-dev、cmake 等构建依赖；网络构建还在 CI 中配有 clang。execpolicy 与 network 均固定到 Source `970111f6`（network 脚本自行从 checkout 取该提交，不依赖工作树所在的提交）。以下命令在 MiniCode checkout 根目录执行：
 
 ```sh
 git clone https://github.com/openai/codex .tmp/codex-src

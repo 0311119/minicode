@@ -95,6 +95,7 @@ data/backend-startup.*.log
 cc/
 nul
 desktop/python-runtime/
+/backend/mcp/resources/*-apple-darwin/cua-macos
 desktop/github-runtime/
 data/sidechains/
 data/swarm/
@@ -193,7 +194,6 @@ data/windows-sandbox/
 data/worktree-snapshots/
 
 # Local development notes
-/AGENTS.md
 /design.md
 /docs/validation/
 /docs/harness-*.md
@@ -203,3 +203,9 @@ data/worktree-snapshots/
 /docs/*checkpoint*.md
 /docs/*ledger*.md
 /docs/validation-*.md
+desktop/dictation-runtime/
+
+# Local workstation and review files
+.DS_Store
+/.claude/worktrees/
+/frontend/output/
