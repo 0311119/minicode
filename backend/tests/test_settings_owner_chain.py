@@ -5,6 +5,7 @@ import pytest
 
 from backend.config import AppConfig, LLMSettings
 from backend.conversations.repository import ConversationRepository
+from backend.official_agents.session_store import OfficialSessionStore
 from backend.ws.command_handlers import SessionCommandHandlersMixin
 from backend.ws.handlers.misc import handle_llm_config_set
 
@@ -55,6 +56,45 @@ async def test_provider_profile_applies_only_to_its_original_conversation(tmp_pa
         session.context_builder.bind_llm.assert_not_called()
         session.send_llm_state.assert_not_awaited()
     assert session.emit_command_result.await_args.kwargs["level"] == "success"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["settings.provider.save", "settings.provider.activate"])
+@pytest.mark.parametrize("active_owner", ["conv-official", "conv-other"])
+async def test_api_provider_save_cannot_apply_to_an_official_conversation(tmp_path, monkeypatch, source, active_owner):
+    repository = ConversationRepository(tmp_path / "conversations")
+    official = repository.create_conversation(conversation_id="conv-official", workspace_root=str(tmp_path),
+        model_selection={"provider": "openai", "model": "preserved-api-default"})
+    other = repository.create_conversation(conversation_id="conv-other", workspace_root=str(tmp_path),
+        model_selection={"provider": "custom", "model": "preserved-other"})
+    bindings = OfficialSessionStore(repository)
+    bindings.bind(official.id, connection_id="account-fixture", provider="codex", label="Codex", model="native-model")
+    bindings.update(official.id, native_session_id="preserved-native-session")
+    before = bindings.get(official.id)
+    load = Mock(side_effect=AssertionError("A bound official conversation must not apply an API profile"))
+    monkeypatch.setattr("backend.config.load_config", load)
+    owner = Mock(side_effect=AssertionError("An official account must not enter the API model owner"))
+    monkeypatch.setattr("backend.ws.handlers.misc._model_execution_owner", owner)
+    session = SimpleNamespace(conversation_repo=repository, active_conversation_id=active_owner,
+        provider="custom", selected_model="preserved-other", send_event=AsyncMock(), send_llm_state=AsyncMock(),
+        emit_command_result=AsyncMock(), session_lifecycle=SimpleNamespace(send_runtime_capabilities=AsyncMock()))
+    assert await handle_llm_config_set(session, {"source": source, "conversation_id": official.id,
+        "workspace_root": str(tmp_path), "provider": "openai", "model": "new-api-model"})
+    assert bindings.get(official.id) == before
+    assert repository.get_conversation(official.id).model_selection["model"] == "preserved-api-default"
+    assert repository.get_conversation(other.id).model_selection["model"] == "preserved-other"
+    assert session.provider == "custom"
+    assert session.selected_model == "preserved-other"
+    load.assert_not_called()
+    owner.assert_not_called()
+    session.send_llm_state.assert_not_awaited()
+    session.session_lifecycle.send_runtime_capabilities.assert_not_awaited()
+    session.emit_command_result.assert_not_awaited()
+    event = session.send_event.await_args.args[0]
+    assert event.type == "command.result"
+    assert event.data["command"] == "llm.config.set"
+    assert event.data["level"] == "error"
+    assert "官方智能体" in event.data["message"]
 
 
 def test_side_chat_retry_reuses_committed_id_without_overwriting_content(tmp_path):

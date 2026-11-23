@@ -39,14 +39,18 @@ def _snapshot(session, conversation_id):
         raise HTTPException(404, "Conversation does not exist")
     binding = OfficialSessionStore(session.conversation_repo).get(conversation_id)
     if binding is None:
-        return {"binding": None, "models": []}
+        return {"binding": None, "models": [], "connection": None, "unavailable_reason": None}
     try:
         connection = get_official_agents_service().get_connection(binding["connection_id"])["connection"]
     except OfficialAgentError as error:
         if error.status_code != 404:
             raise HTTPException(error.status_code, str(error)) from error
-        return {"binding": {k: binding[k] for k in ("connection_id", "provider", "label", "model")}, "models": []}
-    return {"binding": {k: binding[k] for k in ("connection_id", "provider", "label", "model")}, "models": connection.get("models", [])}
+        return {"binding": {k: binding[k] for k in ("connection_id", "provider", "label", "model")},
+            "models": [], "connection": None, "unavailable_reason": "removed"}
+    return {"binding": {**{k: binding[k] for k in ("connection_id", "provider", "label", "model")}, "label": connection["name"]},
+        "models": connection.get("models", []),
+        "connection": {k: connection[k] for k in ("id", "name", "enabled", "can_run", "state")},
+        "unavailable_reason": None if connection["can_run"] else connection["state"]}
 
 
 @router.get("/conversations/{conversation_id}")
@@ -68,10 +72,17 @@ async def set_official_conversation_model(conversation_id: str, request: Officia
         snapshot = await asyncio.to_thread(_snapshot, session, conversation_id)
         if snapshot["binding"] is None:
             raise HTTPException(409, "Conversation does not use an official agent")
-        if request.model and request.model not in {m["id"] for m in snapshot["models"]}:
-            raise HTTPException(422, "Model is not available from this official agent; refresh its model list")
-        await asyncio.to_thread(OfficialSessionStore(session.conversation_repo).update, conversation_id, model=request.model)
-        return await asyncio.to_thread(_snapshot, session, conversation_id)
+        service = get_official_agents_service()
+        async with service._lock(snapshot["binding"]["connection_id"]):
+            # Recheck after taking the same lock used by logout, disable and
+            # removal; the first snapshot may predate an account mutation.
+            snapshot = await asyncio.to_thread(_snapshot, session, conversation_id)
+            if snapshot.get("unavailable_reason"):
+                raise HTTPException(409, "当前聊天的官方智能体账号不可用，请在模型与账号中检查连接。")
+            if request.model and request.model not in {m["id"] for m in snapshot["models"]}:
+                raise HTTPException(422, "Model is not available from this official agent; refresh its model list")
+            await asyncio.to_thread(OfficialSessionStore(session.conversation_repo).update, conversation_id, model=request.model)
+            return await asyncio.to_thread(_snapshot, session, conversation_id)
     finally:
         guard.release_transition(transition)
 
@@ -83,31 +94,34 @@ async def new_official_conversation(connection_id: str, request: NewOfficialConv
 
     session = _session(request.session_id)
     service = get_official_agents_service()
-    try:
-        connection = service.get_connection(connection_id)["connection"]
-    except OfficialAgentError as error:
-        raise HTTPException(error.status_code, str(error)) from error
-    if not connection.get("can_run"):
-        raise HTTPException(409, "Install, sign in and refresh this official agent before starting a conversation")
-    if request.model and request.model not in {m["id"] for m in connection.get("models", [])}:
-        raise HTTPException(422, "Model is not available from this official agent")
-    workspace = request.workspace_root.strip()
-    if workspace:
-        activation = parse_workspace_activation_request(workspace)
-        if activation.error_event is not None:
-            raise HTTPException(422, "Workspace is not an available local directory")
-        workspace = str(activation.project_path)
-        if not is_workspace_trusted(Path(workspace)):
-            raise HTTPException(403, "Open and trust this project before starting an official agent")
-    created = await asyncio.to_thread(session.conversation_repo.create_conversation,
-        workspace_root=workspace, execution_cwd=workspace, title="New chat", memory_mode="disabled", permission_mode="confirm")
-    try:
-        await asyncio.to_thread(OfficialSessionStore(session.conversation_repo).bind, created.id,
-            connection_id=connection_id, provider=connection["provider"],
-            label=connection.get("name") or connection["provider"], model=request.model)
-    except Exception:
-        # The new conversation has no user input yet, so a failed binding must
-        # not leave an ordinary API conversation behind the official-agent CTA.
-        await asyncio.to_thread(session.conversation_repo.delete_conversation, created.id)
-        raise
-    return {"conversation_id": created.id}
+    # Account deletion or disabling must not finish between readiness checking
+    # and publishing a newly bound conversation.
+    async with service._lock(connection_id):
+        try:
+            connection = service.get_connection(connection_id)["connection"]
+        except OfficialAgentError as error:
+            raise HTTPException(error.status_code, str(error)) from error
+        if not connection.get("can_run"):
+            raise HTTPException(409, "Install, sign in and refresh this official agent before starting a conversation")
+        if request.model and request.model not in {m["id"] for m in connection.get("models", [])}:
+            raise HTTPException(422, "Model is not available from this official agent")
+        workspace = request.workspace_root.strip()
+        if workspace:
+            activation = parse_workspace_activation_request(workspace)
+            if activation.error_event is not None:
+                raise HTTPException(422, "Workspace is not an available local directory")
+            workspace = str(activation.project_path)
+            if not is_workspace_trusted(Path(workspace)):
+                raise HTTPException(403, "Open and trust this project before starting an official agent")
+        created = await asyncio.to_thread(session.conversation_repo.create_conversation,
+            workspace_root=workspace, execution_cwd=workspace, title="New chat", memory_mode="disabled", permission_mode="confirm")
+        try:
+            await asyncio.to_thread(OfficialSessionStore(session.conversation_repo).bind, created.id,
+                connection_id=connection_id, provider=connection["provider"],
+                label=connection.get("name") or connection["provider"], model=request.model)
+        except Exception:
+            # The new conversation has no user input yet, so a failed binding must
+            # not leave an ordinary API conversation behind the official-agent CTA.
+            await asyncio.to_thread(session.conversation_repo.delete_conversation, created.id)
+            raise
+        return {"conversation_id": created.id}

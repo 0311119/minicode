@@ -84,6 +84,7 @@ async def test_catalog_configuration_and_rest_are_independent_of_conversations(t
     persisted = json.loads(service.config_path.read_text())
     assert set(persisted["connections"][0]) == {"id", "provider", "name", "binary_path", "enabled", "arguments"}
     assert not service.get_connection(connection_id)["connection"]["can_run"]
+    assert service.get_connection(connection_id)["connection"]["state"] == "unverified"
     await service.close()
 
 
@@ -93,11 +94,13 @@ async def test_codex_refresh_uses_account_and_native_model_list(tmp_path, monkey
     service, connection_id = await create_service(tmp_path, monkeypatch, client=native)
     result = await service.start(connection_id, "refresh")
     assert result["connection"]["operation"]["status"] == "pending"
+    assert result["connection"]["state"] == "checking"
     connection = await settle(service, connection_id)
     assert native.calls == [("account/read", {}), ("model/list", {"cursor": None, "limit": 100})]
     assert connection["auth"]["label"] == "fixture@example.test"
     assert connection["models"][0]["id"] == "model-real"
     assert connection["can_run"]
+    assert connection["state"] == "ready"
     assert native.closed
     assert "fixture@example.test" not in service.config_path.read_text()
     await service.close()
@@ -110,6 +113,7 @@ async def test_signed_out_native_account_never_marks_connection_ready(tmp_path, 
     await service.start(connection_id, "refresh")
     connection = await settle(service, connection_id)
     assert connection["auth"]["status"] == "signed_out"
+    assert connection["state"] == "signed_out"
     assert connection["models"] == []
     assert not connection["can_run"]
     assert [method for method, _ in native.calls] == ["account/read"]
@@ -152,16 +156,27 @@ async def test_native_login_success_is_followed_by_real_account_and_models(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_disable_stops_registered_native_sessions_and_invalidates_status(tmp_path, monkeypatch):
+async def test_disable_stops_sessions_and_retains_verified_installation_for_reenable(tmp_path, monkeypatch):
     service, connection_id = await create_service(tmp_path, monkeypatch)
+    await service.start(connection_id, "refresh")
+    before = await settle(service, connection_id)
     stopped = []
     async def stop(): stopped.append(True)
     service.register_session(connection_id, stop)
     await service.update(connection_id, {"enabled": False})
     assert stopped == [True]
-    assert not service.get_connection(connection_id)["connection"]["can_run"]
+    disabled = service.get_connection(connection_id)["connection"]
+    assert disabled["state"] == "disabled"
+    assert not disabled["can_run"]
+    assert disabled["runtime"] == before["runtime"]
+    assert disabled["auth"] == before["auth"]
+    assert disabled["models"] == before["models"]
     with pytest.raises(OfficialAgentError, match="停用"):
         service.register_session(connection_id, stop)
+    reenabled = (await service.update(connection_id, {"enabled": True}))["connection"]
+    assert reenabled["state"] == "ready"
+    assert reenabled["can_run"]
+    assert stopped == [True]
     await service.close()
 
 
@@ -188,6 +203,7 @@ async def test_missing_binary_does_not_claim_installed_or_logged_in(tmp_path, mo
     await service.start(connection_id, "refresh")
     result = await settle(service, connection_id)
     assert not result["runtime"]["available"]
+    assert result["state"] == "not_installed"
     assert result["operation"]["status"] == "error"
     assert not result["can_run"]
     await service.close()
@@ -229,6 +245,7 @@ async def test_logout_uses_native_owner_after_stopping_sessions(tmp_path, monkey
     assert order == ["stopped"]
     assert native.calls == [("account/logout", {})]
     assert result["connection"]["auth"]["status"] == "signed_out"
+    assert result["connection"]["state"] == "signed_out"
     await service.close()
 
 
@@ -419,4 +436,113 @@ async def test_connection_mutation_blocks_new_session_while_existing_session_sto
     await update
     assert service.get_connection_config(connection_id)["enabled"] is False
     assert not service._sessions
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_renaming_a_verified_account_preserves_runtime_models_and_active_session(tmp_path, monkeypatch):
+    native = NativeClient()
+    service, connection_id = await create_service(tmp_path, monkeypatch, client=native)
+    await service.start(connection_id, "refresh")
+    before = await settle(service, connection_id)
+    stopped = []
+    service.register_session(connection_id, lambda: stopped.append(True))
+    renamed = (await service.update(connection_id, {"name": "Renamed account"}))["connection"]
+    assert renamed["name"] == "Renamed account"
+    assert renamed["state"] == "ready"
+    assert renamed["can_run"]
+    for field in ("runtime", "auth", "models", "operation"):
+        assert renamed[field] == before[field]
+    assert stopped == []
+    assert [method for method, _ in native.calls] == ["account/read", "model/list"]
+    changed = (await service.update(connection_id, {"binary_path": str(tmp_path / "new-executable")}))["connection"]
+    assert stopped == [True]
+    assert changed["state"] == "unverified"
+    assert not changed["can_run"]
+    assert changed["auth"]["status"] == "unknown"
+    assert changed["models"] == []
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_renaming_during_login_keeps_the_native_authorization_owner(tmp_path, monkeypatch):
+    native = NativeClient()
+    service, connection_id = await create_service(tmp_path, monkeypatch, client=native)
+    started = await service.start(connection_id, "login")
+    operation_id = started["connection"]["operation"]["id"]
+    async with asyncio.timeout(5):
+        while not service.get_connection(connection_id)["connection"]["operation"].get("authorization_url"):
+            await asyncio.sleep(0)
+    task = service._tasks[connection_id]
+    renamed = (await service.update(connection_id, {"name": "Name during sign-in"}))["connection"]
+    assert renamed["state"] == "checking"
+    assert renamed["operation"]["id"] == operation_id
+    assert renamed["operation"]["authorization_url"]
+    assert service._tasks[connection_id] is task
+    assert not task.done()
+    assert not native.closed
+    native.notifications.put_nowait({"method": "account/login/completed", "params": {"loginId": "native-login", "success": True}})
+    ready = await settle(service, connection_id)
+    assert ready["name"] == "Name during sign-in"
+    assert ready["state"] == "ready"
+    assert not any(method == "account/login/cancel" for method, _ in native.calls)
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_removing_during_login_cancels_the_exact_owner_and_preserves_native_files(tmp_path, monkeypatch):
+    native = NativeClient()
+    service, connection_id = await create_service(tmp_path, monkeypatch, client=native)
+    profile = Path(service.connection_launch_spec(connection_id)["profile_path"])
+    retained = profile / "native-profile-fixture.json"
+    retained.write_text('{"fixture":"preserve"}')
+    stopped = []
+    service.register_session(connection_id, lambda: stopped.append(True))
+    await service.start(connection_id, "login")
+    async with asyncio.timeout(5):
+        while not service.get_connection(connection_id)["connection"]["operation"].get("native_login_id"):
+            await asyncio.sleep(0)
+    assert (await service.remove(connection_id))["removed"]
+    assert native.closed
+    assert ("account/login/cancel", {"loginId": "native-login"}) in native.calls
+    assert not any(method == "account/logout" for method, _ in native.calls)
+    assert stopped == [True]
+    assert retained.read_text() == '{"fixture":"preserve"}'
+    assert connection_id not in service._snapshots
+    assert connection_id not in service._tasks
+    assert not service._sessions
+    assert not service._operation_clients
+    assert service.list_connections()["connections"] == []
+    with pytest.raises(OfficialAgentError) as missing:
+        await service.start(connection_id, "login")
+    assert missing.value.status_code == 404
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_removing_acp_account_cancels_pending_browser_consent(tmp_path, monkeypatch):
+    class ConsentClient(NativeClient):
+        async def request(self, method, params=None, timeout=30):
+            if method == "authenticate":
+                self.notifications.put_nowait({"id": "url-request", "method": "elicitation/create", "params": {
+                    "mode": "url", "elicitationId": "login-interaction", "url": "https://fixture.test/login"}})
+                await asyncio.Event().wait()
+            return await super().request(method, params, timeout)
+    native = ConsentClient()
+    native.initialize_result["authMethods"] = [{"id": "browser", "name": "Browser login"}]
+    service, connection_id = await create_service(tmp_path, monkeypatch, "acp", native)
+    await service.start(connection_id, "refresh")
+    await settle(service, connection_id)
+    started = await service.start(connection_id, "login", "browser")
+    async with asyncio.timeout(5):
+        while connection_id not in service._consent_waiters:
+            await asyncio.sleep(0)
+    await service.remove(connection_id)
+    assert native.closed
+    assert not service._consent_waiters
+    assert not service._code_waiters
+    assert not service._operation_clients
+    with pytest.raises(OfficialAgentError) as missing:
+        await service.respond_login(connection_id, started["connection"]["operation"]["id"], "login-interaction", "accept")
+    assert missing.value.status_code == 404
     await service.close()

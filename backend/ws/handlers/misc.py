@@ -1247,6 +1247,11 @@ async def handle_llm_config_set(session: "WebSocketSession", data: dict[str, Any
                 raise ValueError("The conversation that requested this provider change is unavailable")
             if not conversation_id and session.active_conversation_id:
                 raise ValueError("The blank conversation that requested this provider change is no longer active")
+            if conversation_id:
+                from backend.official_agents.session_store import OfficialSessionStore
+
+                if OfficialSessionStore(session.conversation_repo).get(conversation_id) is not None:
+                    raise ValueError("当前聊天使用官方智能体，不能应用 API 供应商；请新建 API 对话。")
             workspace = session.session_lifecycle.workspace_root_for_conversation(conversation)
             if bool(requested_workspace) != bool(workspace) or (workspace and Path(requested_workspace).resolve() != Path(workspace).resolve()):
                 raise ValueError("The conversation workspace changed while the provider was being saved")

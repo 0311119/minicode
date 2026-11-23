@@ -151,15 +151,32 @@ class OfficialAgentsService:
         from backend.official_agents.runtime import supports_execution
         auth = cached.get("auth", {"status": "unknown"})
         login_command = PROVIDERS[row["provider"]].get("login_command")
+        runtime = cached.get("runtime")
+        operation = cached.get("operation") or {}
+        can_run = bool(row["enabled"] and runtime and runtime.get("available") and cached.get("probe_succeeded")
+            and not cached.get("error")
+            and auth.get("status") not in {"signed_out", "error"} and supports_execution(row["provider"]))
+        if not row["enabled"]:
+            state = "disabled"
+        elif operation.get("status") == "pending":
+            state = "checking"
+        elif runtime is not None and not runtime.get("available"):
+            state = "not_installed"
+        elif auth.get("status") == "signed_out":
+            state = "signed_out"
+        elif cached.get("error") or auth.get("status") == "error":
+            state = "error"
+        else:
+            state = "ready" if can_run else "unverified"
         return {
             **row,
-            "runtime": cached.get("runtime", {"available": False, "version": None, "path": None,
-                "installation_url": PROVIDERS[row["provider"]]["installation_url"]}),
+            "state": state,
+            "runtime": runtime or {"available": False, "version": None, "path": None,
+                "installation_url": PROVIDERS[row["provider"]]["installation_url"]},
             "auth": {**auth, **({"login_command": login_command} if login_command else {}),
                 **({"methods": cached["auth_methods"], "supports_logout": cached.get("auth_logout_supported", False)} if "auth_methods" in cached else {})},
             "models": cached.get("models", []),
-            "can_run": bool(row["enabled"] and cached.get("probe_succeeded")
-                and auth.get("status") not in {"signed_out", "error"} and supports_execution(row["provider"])),
+            "can_run": can_run,
             **({"operation": cached["operation"]} if cached.get("operation") else {}),
             **({"error": cached["error"]} if cached.get("error") else {}),
         }
@@ -234,14 +251,18 @@ class OfficialAgentsService:
             config = self._validate_config(payload, current)
             if {**current, **config} == current:
                 return self.get_connection(connection_id)
-            await self._cancel_current(connection_id)
-            await self._stop_sessions(connection_id)
+            execution_changed = any(config.get(key) != current.get(key) for key in ("binary_path", "arguments", "auth_method_id"))
+            disabling = current["enabled"] and not config["enabled"]
+            if execution_changed or disabling:
+                await self._cancel_current(connection_id)
+                await self._stop_sessions(connection_id)
             with file_mutation_locks([self.config_path]):
                 rows = self._read()
                 if not any(row["id"] == connection_id for row in rows):
                     raise OfficialAgentError("官方智能体连接不存在。", 404)
                 self._write([{**{k: v for k, v in row.items() if k not in {"registry_install", "auth_method_id"}}, **config} if row["id"] == connection_id else row for row in rows])
-            self._snapshots.pop(connection_id, None)
+            if execution_changed:
+                self._snapshots.pop(connection_id, None)
             return self.get_connection(connection_id)
 
     async def remove(self, connection_id: str) -> dict:
@@ -252,6 +273,7 @@ class OfficialAgentsService:
             with file_mutation_locks([self.config_path]):
                 self._write([row for row in self._read() if row["id"] != connection_id])
             self._snapshots.pop(connection_id, None)
+            self._tasks.pop(connection_id, None)
         # Retain native profile and conversation history; removing a connection
         # is not authority to erase the official runtime's files.
         return {"removed": True, "id": connection_id}
