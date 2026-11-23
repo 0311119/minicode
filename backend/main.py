@@ -63,6 +63,8 @@ from backend.api.routes_general_maintenance import router as general_maintenance
 from backend.api.routes_llm import router as llm_router
 from backend.api.routes_voice import router as voice_router
 from backend.api.routes_github import router as github_router
+from backend.api.routes_official_agents import router as official_agents_router
+from backend.api.routes_official_conversations import router as official_conversations_router
 from backend.api.routes_git_settings import router as git_settings_router
 from backend.api.routes_projects import router as projects_router
 from backend.api.routes_thread_metadata import router as thread_metadata_router
@@ -209,6 +211,8 @@ async def lifespan(app: FastAPI):
             yield
         finally:
             await stop_import_sync()
+            from backend.services.official_agents_service import close_official_agents_service
+            await close_official_agents_service()
     finally:
         bootstrap.begin_drain()
         try:
@@ -402,6 +406,8 @@ app.include_router(general_maintenance_router)
 app.include_router(llm_router)
 app.include_router(voice_router)
 app.include_router(github_router)
+app.include_router(official_agents_router)
+app.include_router(official_conversations_router)
 app.include_router(git_settings_router)
 app.include_router(projects_router)
 app.include_router(thread_metadata_router)

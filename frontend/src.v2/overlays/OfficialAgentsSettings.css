@@ -12,7 +12,8 @@
 .official-agent-operation p { margin: 0; font-size: var(--text-sm); color: var(--text-secondary); }
 .official-agent-operation code { user-select: all; font-family: var(--font-mono); }
 .official-agent-editor > label { display: flex; flex-direction: column; gap: 6px; width: 100%; font-size: var(--text-sm); }
-.official-agent-editor input { width: 100%; min-width: 0; }
+.official-agent-editor input, .official-agent-editor textarea { width: 100%; min-width: 0; }
+.official-agent-editor textarea { resize: vertical; font-family: var(--font-mono); }
 .official-agent-code { display: flex; gap: 8px; width: 100%; }
 .official-agent-code input { min-width: 0; flex: 1; }
 .official-agents-error { margin: 0; color: var(--color-text-danger, var(--state-danger)); font-size: var(--text-sm); overflow-wrap: anywhere; }

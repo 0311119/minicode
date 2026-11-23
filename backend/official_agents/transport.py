@@ -1,0 +1,234 @@
+"""Owned newline-delimited JSON-RPC subprocesses (Codex app-server and ACP).
+
+Commands are argument vectors, never shell scripts. Both authentication and
+turn execution use the launch specification supplied by the connection owner.
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import json
+import os
+import signal
+from typing import Any
+
+
+class AgentProtocolError(RuntimeError):
+    def __init__(self, message: str, *, code: int | None = None):
+        super().__init__(message)
+        self.code = code
+
+
+class JsonRpcClient:
+    def __init__(self, spec: dict[str, Any]):
+        self.spec = spec
+        self.notifications: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=4096)
+        self.initialize_result: dict[str, Any] = {}
+        self.process: asyncio.subprocess.Process | None = None
+        self._pending: dict[str, asyncio.Future] = {}
+        self._tasks: list[asyncio.Task] = []
+        self._counter = 0
+        self._write_lock = asyncio.Lock()
+        self._closed = False
+        self._eof = False
+        self.closed = asyncio.Event()
+
+    async def __aenter__(self):
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_):
+        await self.close()
+
+    async def start(self):
+        if self.process is not None:
+            return
+        if self._closed:
+            raise AgentProtocolError("Agent connection is closed")
+        self.process = await asyncio.create_subprocess_exec(
+            self.spec["command"], *self.spec.get("args", []),
+            cwd=self.spec.get("cwd"), env=self.spec.get("env", dict(os.environ)),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024,
+            start_new_session=os.name != "nt",
+        )
+        self._tasks = [asyncio.create_task(self._read()), asyncio.create_task(self._drain_stderr())]
+
+    async def _drain_stderr(self):
+        # Agent stderr can include OAuth URLs or credentials. Never log it or
+        # retain it in persisted connection state; drain to avoid pipe deadlock.
+        assert self.process and self.process.stderr
+        while await self.process.stderr.read(65536):
+            pass
+
+    def _fail_pending(self, exc: Exception):
+        for future in list(self._pending.values()):
+            if not future.done():
+                future.set_exception(exc)
+        self._pending.clear()
+
+    async def _read(self):
+        assert self.process and self.process.stdout
+        failure = AgentProtocolError("Official agent exited before completing the request")
+        try:
+            while line := await self.process.stdout.readline():
+                try:
+                    payload = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    raise AgentProtocolError("Official agent returned invalid JSON") from None
+                if not isinstance(payload, dict):
+                    raise AgentProtocolError("Official agent returned an invalid protocol message")
+                if "id" in payload and "method" not in payload:
+                    future = self._pending.pop(str(payload["id"]), None)
+                    if future is None or future.done():
+                        continue
+                    error = payload.get("error")
+                    if error:
+                        future.set_exception(AgentProtocolError(
+                            str(error.get("message") or "Agent request failed"), code=error.get("code")))
+                    else:
+                        future.set_result(payload.get("result", {}))
+                else:
+                    # A bounded queue prevents a failed consumer from retaining
+                    # unbounded tool output. Fail closed rather than drop events.
+                    self.notifications.put_nowait(payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            failure = exc if isinstance(exc, AgentProtocolError) else AgentProtocolError("Official agent protocol stream failed")
+        finally:
+            self._eof = True
+            self.closed.set()
+            self._fail_pending(failure)
+            try:
+                self.notifications.put_nowait({"method": "_transport/closed", "params": {"message": str(failure)}})
+            except asyncio.QueueFull:
+                # Preserve an explicit failure terminal even after overflow;
+                # otherwise a consumer can drain the queue and wait forever.
+                self.notifications.get_nowait()
+                self.notifications.put_nowait({"method": "_transport/closed", "params": {"message": str(failure)}})
+
+    async def _write(self, payload: dict[str, Any]):
+        if self._closed or self._eof or self.process is None or self.process.returncode is not None:
+            raise AgentProtocolError("Official agent is not running")
+        assert self.process.stdin
+        async with self._write_lock:
+            try:
+                self.process.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode())
+                await self.process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                raise AgentProtocolError("Official agent closed its input") from None
+
+    async def request(self, method: str, params: dict | None = None, timeout: float | None = 30):
+        self._counter += 1
+        request_id = str(self._counter)
+        future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        try:
+            await self._write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}})
+            return await asyncio.wait_for(future, timeout)
+        finally:
+            self._pending.pop(request_id, None)
+            if not future.done():
+                future.cancel()
+
+    async def notify(self, method: str, params: dict | None = None):
+        await self._write({"jsonrpc": "2.0", "method": method, "params": params or {}})
+
+    async def respond(self, request_id: Any, result: Any = None, error: dict | None = None):
+        await self._write({"jsonrpc": "2.0", "id": request_id,
+                           **({"error": error} if error is not None else {"result": result or {}})})
+
+    async def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self.closed.set()
+        process = self.process
+        self._fail_pending(AgentProtocolError("Official agent connection closed"))
+        if process is not None:
+            if process.stdin:
+                process.stdin.close()
+            if process.returncode is None:
+                self._signal(signal.SIGTERM)
+                try:
+                    await asyncio.wait_for(process.wait(), 3)
+                except TimeoutError:
+                    self._signal(signal.SIGKILL)
+                    await process.wait()
+            # Grandchildren may outlive a wrapper that exited independently.
+            if os.name != "nt":
+                self._signal(signal.SIGTERM)
+        for task in self._tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    def _signal(self, sig: int):
+        if self.process is None:
+            return
+        try:
+            if os.name == "nt":
+                self.process.terminate() if sig == signal.SIGTERM else self.process.kill()
+            else:
+                os.killpg(self.process.pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # macOS can reject a group signal while an exited group leader is
+            # being reaped. Its owned child handle remains safe to signal.
+            try:
+                self.process.send_signal(sig)
+            except ProcessLookupError:
+                pass
+
+
+async def await_client_response(client, response, *, terminal=None):
+    """Release a pending host approval when its native request owner exits."""
+    answer = asyncio.ensure_future(response)
+    closed = asyncio.create_task(client.closed.wait())
+    try:
+        watched = {answer, closed}
+        if terminal is not None:
+            watched.add(terminal)
+        done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+        if closed in done or terminal is not None and terminal in done:
+            raise AgentProtocolError("Official agent ended while awaiting a response")
+        return answer.result()
+    finally:
+        for task in (answer, closed):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(answer, closed, return_exceptions=True)
+
+
+class CodexClient(JsonRpcClient):
+    async def initialize(self):
+        self.initialize_result = await self.request("initialize", {
+            "clientInfo": {"name": "minicode", "title": "MiniCode", "version": "0.1.0"},
+            "capabilities": {"experimentalApi": True},
+        })
+        await self.notify("initialized")
+
+
+class AcpClient(JsonRpcClient):
+    async def initialize(self):
+        self.initialize_result = await self.request("initialize", {
+            "protocolVersion": 1,
+            "clientInfo": {"name": "minicode", "version": "0.1.0"},
+            # Agents own their tools. Do not advertise client filesystem or
+            # terminal execution until those request handlers are installed.
+            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False,
+                **({"elicitation": {"url": {}}} if self.spec.get("auth_setup") else {})},
+        })
+
+
+@asynccontextmanager
+async def open_official_agent(spec: dict[str, Any]):
+    protocol = spec.get("protocol") or ("codex" if spec.get("provider") == "codex" else "acp")
+    if protocol not in {"codex", "acp"}:
+        raise AgentProtocolError(f"{protocol} uses a dedicated agent transport")
+    client = CodexClient(spec) if protocol == "codex" else AcpClient(spec)
+    async with client:
+        await client.initialize()
+        yield client

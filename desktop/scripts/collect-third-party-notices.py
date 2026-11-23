@@ -92,7 +92,8 @@ def node_notices(project: Path):
 
 def collect_notices(repository: Path) -> tuple[str, int]:
     sections = []
-    for project in (repository / "frontend", repository / "desktop", repository / "desktop/language-services"):
+    for project in (repository / "frontend", repository / "desktop", repository / "desktop/language-services",
+                    repository / "backend/official_agents/node"):
         sections.extend(node_notices(project))
     runtime = repository / "desktop/python-runtime"
     if runtime.is_dir():

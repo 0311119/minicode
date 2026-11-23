@@ -1,0 +1,10 @@
+.official-agent-registry { margin: 0; }
+.official-agent-registry-search { display: flex; flex-direction: column; gap: 12px; width: 100%; }
+.official-agent-registry-search input { width: 100%; }
+.official-agent-registry-entry { align-items: flex-start; }
+.official-agent-registry-entry > .settings-row-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.official-agent-registry-entry > .official-agent-actions { flex-shrink: 0; }
+.official-agent-registry-message { display: flex; align-items: center; gap: 12px; margin: 0; padding: 16px; }
+@media (max-width: 760px) {
+  .official-agent-registry-entry { flex-wrap: wrap; gap: 12px; }
+}

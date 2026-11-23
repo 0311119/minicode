@@ -2400,5 +2400,16 @@
   "用于新对话": "Use for a new conversation",
   "重试读取智能体模型": "Retry loading agent models",
   "正在读取智能体模型": "Loading agent models",
-  "官方智能体模型": "Official agent model"
+  "官方智能体模型": "Official agent model",
+  "智能体目录": "Agent directory",
+  "搜索智能体目录": "Search agent directory",
+  "正在读取智能体目录…": "Loading agent directory…",
+  "没有找到匹配的智能体。": "No matching agents found.",
+  "当前设备不支持此智能体。": "This agent is unavailable on this device.",
+  "已安装。请验证连接并按智能体要求登录。": "Installed. Verify the connection and sign in as required by the agent.",
+  "配置以下环境变量，然后验证连接。": "Set these environment variables, then verify the connection.",
+  "配置说明": "Setup instructions",
+  "打开并继续": "Open and continue",
+  "启动参数（每行一个）": "Launch arguments (one per line)",
+  "正在安装…": "Installing…"
 }

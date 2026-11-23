@@ -1,0 +1,131 @@
+"""Claude Agent SDK bridge, preserving its native sessions and tool approvals."""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import uuid
+
+from backend.agent.message import AgentEvent
+from backend.official_agents.transport import AgentProtocolError, JsonRpcClient, await_client_response
+
+
+def _bridge_spec(spec):
+    from backend.official_agents.sdk_runtime import _bridge_spec as sdk_bridge_spec
+    return {**sdk_bridge_spec(spec), "args": [str(Path(__file__).with_name("node") / "claude.mjs")]}
+
+
+async def probe_claude(spec):
+    async with JsonRpcClient(_bridge_spec(spec)) as client:
+        return await client.request("probe", {"command": spec["command"], "cwd": spec["cwd"]}, timeout=60)
+
+
+async def run_claude(spec, *, prompt, model, session_id, emit, approve, save_session):
+    turn_key = uuid.uuid4().hex
+    texts, open_items, announced_tools = {}, set(), set()
+    message_number = 0
+    message_ordinals = {}
+
+    async def complete_messages():
+        for item_id in tuple(open_items):
+            await emit(AgentEvent.agent_message_completed(texts[item_id], item_id=item_id))
+            open_items.discard(item_id)
+
+    async with JsonRpcClient(_bridge_spec(spec)) as client:
+        task = asyncio.create_task(client.request("run", {"command": spec["command"], "cwd": spec["cwd"],
+            "prompt": prompt, "model": model, "session_id": session_id, "permission_mode": spec.get("permission_mode", "confirm")}, timeout=None))
+        event_task = None
+        try:
+            while not task.done() or not client.notifications.empty():
+                event_task = asyncio.create_task(client.notifications.get())
+                done, _ = await asyncio.wait([task, event_task], return_when=asyncio.FIRST_COMPLETED)
+                if event_task not in done:
+                    if client.notifications.empty():
+                        event_task.cancel()
+                        await asyncio.gather(event_task, return_exceptions=True)
+                        break
+                    value = await event_task
+                else:
+                    value = event_task.result()
+                event_task = None
+                method = value.get("method")
+                if method == "_transport/closed":
+                    if not task.done(): raise AgentProtocolError("Claude SDK closed before completing the turn")
+                    continue
+                if method == "sdk/approval":
+                    payload = value.get("params") or {}
+                    answer = await await_client_response(client,
+                        approve(str(payload.get("tool") or "Claude tool"), payload.get("args") or {}), terminal=task)
+                    await client.respond(value["id"], result=answer)
+                    continue
+                if method != "sdk/message": continue
+                message = value.get("params") or {}
+                if isinstance(message.get("session_id"), str) and message["session_id"]:
+                    await save_session(message["session_id"])
+                if message.get("type") == "stream_event":
+                    event = message.get("event") or {}
+                    kind = event.get("type")
+                    if kind == "message_start":
+                        message_number += 1
+                        native_id = (event.get("message") or {}).get("id")
+                        if native_id: message_ordinals[native_id] = message_number
+                    item_id = f"claude-{turn_key}-{message_number}-{event.get('index', 0)}"
+                    if kind == "content_block_delta":
+                        delta = event.get("delta") or {}
+                        if delta.get("type") == "text_delta" and delta.get("text"):
+                            if item_id not in texts:
+                                texts[item_id] = ""
+                                open_items.add(item_id)
+                                await emit(AgentEvent.agent_message_started(item_id=item_id))
+                            texts[item_id] += str(delta["text"])
+                            await emit(AgentEvent.agent_message_delta(str(delta["text"]), item_id=item_id))
+                        elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                            await emit(AgentEvent.thinking_chunk(str(delta["thinking"]), item_id=item_id, source="claude"))
+                    elif kind == "message_stop": await complete_messages()
+                elif message.get("type") == "assistant":
+                    native_message = message.get("message") or {}
+                    native_id = native_message.get("id")
+                    if native_id not in message_ordinals:
+                        message_number += 1
+                        if native_id: message_ordinals[native_id] = message_number
+                    ordinal = message_ordinals.get(native_id, message_number)
+                    content = native_message.get("content", [])
+                    for index, block in enumerate(content):
+                        if not isinstance(block, dict): continue
+                        if block.get("type") == "tool_use":
+                            tool_id = str(block.get("id") or "")
+                            if tool_id and tool_id not in announced_tools:
+                                announced_tools.add(tool_id)
+                                await emit(AgentEvent.tool_call(tool_id, str(block.get("name") or "Claude tool"), block.get("input") or {}))
+                        elif block.get("type") == "text" and block.get("text"):
+                            item_id = f"claude-{turn_key}-{ordinal}-{index}"
+                            if item_id not in texts:
+                                texts[item_id] = str(block["text"])
+                                open_items.add(item_id)
+                                await emit(AgentEvent.agent_message_started(item_id=item_id))
+                                await emit(AgentEvent.agent_message_delta(texts[item_id], item_id=item_id))
+                    await complete_messages()
+                elif message.get("type") == "user":
+                    content = (message.get("message") or {}).get("content", [])
+                    if not isinstance(content, list): continue
+                    for block in content:
+                        if not isinstance(block, dict) or block.get("type") != "tool_result": continue
+                        output = block.get("content", "")
+                        if isinstance(output, list):
+                            output = "\n".join(str(part.get("text") or "") for part in output if isinstance(part, dict))
+                        tool_id = str(block.get("tool_use_id") or "")
+                        if tool_id:
+                            await emit(AgentEvent.tool_result(tool_id, str(output)[:60000], is_error=bool(block.get("is_error"))))
+                elif message.get("type") == "result":
+                    fallback = message.get("result")
+                    if isinstance(fallback, str) and fallback and not texts:
+                        item_id = f"claude-{turn_key}-final"
+                        await emit(AgentEvent.agent_message_started(item_id=item_id))
+                        await emit(AgentEvent.agent_message_delta(fallback, item_id=item_id))
+                        await emit(AgentEvent.agent_message_completed(fallback, item_id=item_id))
+            await complete_messages()
+            return await task
+        finally:
+            if event_task is not None and not event_task.done():
+                event_task.cancel()
+            if not task.done(): task.cancel()
+            await asyncio.gather(task, *([event_task] if event_task else []), return_exceptions=True)

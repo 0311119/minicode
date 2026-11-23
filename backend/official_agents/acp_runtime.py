@@ -1,0 +1,208 @@
+"""ACP v1 agent sessions, streaming updates, model selection and approvals."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+
+from backend.agent.message import AgentEvent
+from .transport import AgentProtocolError, await_client_response, open_official_agent
+
+
+def _content_text(block):
+    if not isinstance(block, dict):
+        return ""
+    if block.get("type") == "text":
+        return str(block.get("text") or "")
+    if block.get("type") == "resource":
+        resource = block.get("resource") or {}
+        return str(resource.get("text") or resource.get("uri") or "")
+    if block.get("type") == "resource_link":
+        return str(block.get("uri") or "")
+    return f"[{block.get('type', 'content')}]"
+
+
+async def run_acp(spec, *, prompt, model, session_id, emit, approve, save_session):
+    async with open_official_agent(spec) as client:
+        if spec.get("provider") == "antigravity":
+            await client.request("authenticate", {"methodId": "oauth-personal"})
+        elif spec.get("provider") == "grok":
+            await client.request("authenticate", {"methodId": "xai.api_key" if spec.get("env", {}).get("XAI_API_KEY") else "cached_token"})
+        caps = client.initialize_result.get("agentCapabilities", {})
+        if session_id and not caps.get("loadSession"):
+            history = spec.get("history", [])
+            if not history:
+                raise AgentProtocolError("This ACP agent cannot resume its session and no conversation handoff is available")
+            handoff = "\n\n".join(f"{m['role']}: {m['content']}" for m in history)
+            if len(handoff) > 400000:
+                raise AgentProtocolError("Conversation is too large to hand off to this ACP agent; start a new conversation")
+            prompt = "Continue the following conversation in this workspace. Prior conversation:\n" + handoff + "\n\nNew user message:\n" + prompt
+            session_id = ""
+        async def open_session():
+            return await client.request("session/load" if session_id else "session/new",
+                {"cwd": spec["cwd"], "mcpServers": [], **({"sessionId": session_id} if session_id else {})})
+
+        try:
+            result = await open_session()
+        except AgentProtocolError as error:
+            if error.code != -32000 or spec.get("provider") != "acp":
+                raise
+            # ACP authentication may be process-local even with stored native
+            # credentials. Reapply the previously selected method once.
+            methods = [method for method in client.initialize_result.get("authMethods", [])
+                       if method.get("type", "agent") == "agent"]
+            selected = next((m for m in methods if m.get("id") == spec.get("auth_method_id")), None)
+            if selected is None and not spec.get("auth_method_id") and len(methods) == 1:
+                selected = methods[0]
+            if selected is None:
+                raise AgentProtocolError("Choose an authentication method in Models and accounts before continuing") from error
+            # No browser/elicitation capability is advertised during a turn.
+            # Interactive login belongs to the account setup flow.
+            await client.request("authenticate", {"methodId": selected["id"]})
+            result = await open_session()
+        if not session_id:
+            session_id = result["sessionId"]
+            await save_session(session_id)
+        config_options = result.get("configOptions") or []
+        model_option = next((option for option in config_options
+                             if option.get("category") == "model" or option.get("id") == "model"), None)
+        if model and model_option:
+            if model_option.get("currentValue") != model:
+                await client.request("session/set_config_option", {"sessionId": session_id,
+                    "configId": model_option["id"], "value": model})
+        elif model:
+            current = (result.get("models") or {}).get("currentModelId")
+            if current != model:
+                await client.request("session/set_model", {"sessionId": session_id, "modelId": model})
+        # Apply only an advertised native mode. Never substitute full access
+        # when the provider does not expose the requested permission setting.
+        modes = (result.get("modes") or {}).get("availableModes", [])
+        full_access = spec.get("permission_mode") in {"bypass", "full_access", "bypassPermissions"}
+        if spec.get("provider") == "kiro":
+            await client.request("session/set_config_option", {"sessionId": session_id,
+                "configId": "autopilot", "value": "on" if full_access else "off"})
+        wanted = {"yolo", "bypassPermissions", "full-access"} if full_access else {"default", "ask", "supervised"}
+        if spec.get("permission_mode") == "plan":
+            wanted = {"plan", "read-only"}
+        native_mode = next((m.get("id") for m in modes if m.get("id") in wanted), None)
+        mode_option = next((option for option in config_options if option.get("category") == "mode"
+                            or option.get("id") in {"permissionMode", "permission_mode"}
+                            or spec.get("provider") == "fx" and option.get("id") == "mode"), None)
+        configured_mode = False
+        if mode_option:
+            options = mode_option.get("options", [])
+            selected = next((option.get("value") for option in options if option.get("value") in wanted), None)
+            if selected:
+                await client.request("session/set_config_option", {"sessionId": session_id,
+                    "configId": mode_option["id"], "value": selected})
+                native_mode = selected
+                configured_mode = True
+        if spec.get("permission_mode") == "plan" and not native_mode:
+            raise AgentProtocolError("This ACP agent does not advertise a read-only plan mode")
+        if native_mode and not configured_mode:
+            await client.request("session/set_mode", {"sessionId": session_id, "modeId": native_mode})
+        # Discard replay notifications produced by session/load: existing
+        # history already belongs to MiniCode's durable conversation transcript.
+        while not client.notifications.empty():
+            notification = client.notifications.get_nowait()
+            if "id" in notification:
+                await client.respond(notification["id"], error={"code": -32601, "message": "Unsupported client request during session setup"})
+        prompt_task = asyncio.create_task(client.request("session/prompt", {
+            "sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]}, timeout=None))
+        read_task = None
+        text, item_number, item_id = "", 0, ""
+        tools = {}
+        usage = {}
+
+        async def finish_text():
+            nonlocal text, item_id
+            if item_id:
+                await emit(AgentEvent.agent_message_completed(text, item_id=item_id))
+                text, item_id = "", ""
+
+        async def update(message):
+            nonlocal text, item_number, item_id, usage
+            method, params = message.get("method"), message.get("params") or {}
+            if method == "_transport/closed":
+                raise AgentProtocolError("Official ACP agent exited during the turn")
+            if params.get("sessionId", session_id) != session_id:
+                return
+            if "id" in message:
+                if method == "session/request_permission":
+                    tool = params.get("toolCall") or {}
+                    response = await await_client_response(client,
+                        approve(str(tool.get("title") or tool.get("kind") or "agent_tool"),
+                                {"tool": tool, "options": params.get("options", [])}), terminal=prompt_task)
+                    allowed = response.get("action") == "approve"
+                    options = params.get("options", [])
+                    kind = "allow_once" if allowed else "reject_once"
+                    option = next((o for o in options if o.get("kind") == kind), None)
+                    outcome = {"outcome": "selected", "optionId": option["optionId"]} if option else {"outcome": "cancelled"}
+                    await client.respond(message["id"], {"outcome": outcome})
+                else:
+                    await client.respond(message["id"], error={"code": -32601, "message": "Client capability not advertised"})
+                return
+            if method != "session/update":
+                return
+            data = params.get("update") or {}
+            kind = data.get("sessionUpdate")
+            if kind == "agent_message_chunk":
+                chunk = _content_text(data.get("content"))
+                if not chunk:
+                    return
+                if not item_id:
+                    item_number += 1
+                    item_id = f"acp-message-{item_number}"
+                    await emit(AgentEvent.agent_message_started(item_id=item_id))
+                text += chunk
+                await emit(AgentEvent.agent_message_delta(chunk, item_id=item_id))
+            elif kind == "agent_thought_chunk":
+                chunk = _content_text(data.get("content"))
+                if chunk:
+                    await emit(AgentEvent.thinking_chunk(chunk, source="model"))
+            elif kind in {"tool_call", "tool_call_update"}:
+                await finish_text()
+                key = str(data.get("toolCallId") or "agent-tool")
+                previous = tools.get(key, {})
+                tools[key] = tool = {**previous, **data}
+                if not previous:
+                    await emit(AgentEvent.tool_call(key, str(tool.get("title") or tool.get("kind") or "agent_tool"),
+                                                   tool.get("rawInput") if isinstance(tool.get("rawInput"), dict) else {}))
+                content = "\n".join(_content_text(c.get("content", c)) for c in tool.get("content", []))
+                if data.get("status") in {"completed", "failed"}:
+                    await emit(AgentEvent.tool_result(key, content[:60000] or str(tool.get("title") or ""), is_error=data["status"] == "failed"))
+                elif content and content != previous.get("_output"):
+                    prior = previous.get("_output", "")
+                    # ACP tool content is a replacement snapshot, not a delta.
+                    # A rewritten snapshot is shown by its terminal result.
+                    delta = content[len(prior):] if content.startswith(prior) else ""
+                    if delta:
+                        await emit(AgentEvent.tool_output_delta(key, delta[:60000]))
+                    tool["_output"] = content
+            elif kind == "plan":
+                await emit(AgentEvent("turn.plan.updated", {"plan": [{"step": e.get("content", ""), "status": e.get("status", "pending")}
+                                                                      for e in data.get("entries", [])]}))
+            elif kind == "usage_update":
+                usage = {"input_tokens": int(data.get("inputTokens") or 0), "output_tokens": int(data.get("outputTokens") or 0)}
+
+        try:
+            while True:
+                if prompt_task.done() and client.notifications.empty():
+                    result = prompt_task.result()
+                    await finish_text()
+                    return {"status": "cancelled" if result.get("stopReason") == "cancelled" else "completed", "usage": usage}
+                read_task = asyncio.create_task(client.notifications.get())
+                done, _ = await asyncio.wait({read_task, prompt_task}, return_when=asyncio.FIRST_COMPLETED)
+                if read_task in done:
+                    await update(read_task.result())
+                else:
+                    read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
+        except asyncio.CancelledError:
+            with suppress(Exception):
+                await client.notify("session/cancel", {"sessionId": session_id})
+            raise
+        finally:
+            for task in (read_task, prompt_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            await asyncio.gather(*(task for task in (read_task, prompt_task) if task is not None), return_exceptions=True)

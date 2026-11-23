@@ -4083,6 +4083,14 @@ class SessionAgentRunnerMixin:
         )
         try:
             run_metadata["conversation_run_generation"] = query_claim.generation
+            from backend.official_agents.session_store import OfficialSessionStore
+            official_binding = await asyncio.to_thread(OfficialSessionStore(self.conversation_repo).get, target_conversation_id)
+            if official_binding is not None:
+                from backend.official_agents.session_runner import run_official_conversation
+                await run_official_conversation(self, conversation_id=target_conversation_id,
+                    binding=official_binding, prompt=user_message, metadata=run_metadata,
+                    run_context=run_context, cancel_event=cancel_event, attachments=attachments)
+                return
             if (run_context.start_request is None
                     and self.conversation_repo.get_conversation_summary(target_conversation_id) is not None):
                 run_context.start_request = self.capture_agent_run_request(target_conversation_id)

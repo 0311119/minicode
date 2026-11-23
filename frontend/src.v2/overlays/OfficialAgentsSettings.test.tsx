@@ -15,7 +15,8 @@ const connection = { id: "account-1", provider: "fixture-official", name: "Work 
   auth: { status: "unknown", message: "No verified session" }, models: [] as { id: string; name: string }[], operation: null as Record<string, unknown> | null };
 const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 const writes = () => fixture.fetch.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
-beforeEach(() => { fixture.fetch.mockReset(); fixture.open.mockReset(); fixture.socket.sessionId = "official-session"; useAppStore.setState({ isConnected: true }); });
+const originalConversationSwitch = useAppStore.getState().requestConversationSwitch;
+beforeEach(() => { fixture.fetch.mockReset(); fixture.open.mockReset(); fixture.socket.sessionId = "official-session"; useAppStore.setState({ isConnected: true, requestConversationSwitch: originalConversationSwitch }); });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 it("renders only server-declared providers and creates the selected official connection", async () => {
@@ -161,4 +162,53 @@ it("polls a pending native operation only while the page is active", async () =>
   act(() => view.rerender(<OfficialAgentsSettings active={false} />));
   await act(async () => vi.advanceTimersByTimeAsync(5000));
   expect(fixture.fetch).toHaveBeenCalledTimes(2);
+});
+
+it("preserves custom ACP launch arguments as literal lines through editing", async () => {
+  const custom = { ...connection, provider: "acp", arguments: ["--stdio"] };
+  fixture.fetch.mockImplementation(async (_url, init) => response(init?.method === "PUT" ? { connection: custom }
+    : { providers: [{ ...providers[0], id: "acp", login_mode: "native" }], connections: [custom] }));
+  render(<OfficialAgentsSettings active />); await screen.findByText("尚未验证");
+  fireEvent.click(screen.getByRole("button", { name: "编辑", exact: true }));
+  const argumentsInput = screen.getByRole("textbox", { name: "启动参数（每行一个）" });
+  expect(argumentsInput).toHaveProperty("value", "--stdio");
+  fireEvent.change(argumentsInput, { target: { value: "acp\n--stdio\npath with spaces\n$(literal)" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(JSON.parse(writes()[0][1].body).arguments).toEqual(["acp", "--stdio", "path with spaces", "$(literal)"]);
+});
+
+it("uses declared native auth methods and keeps terminal and environment setup explicit", async () => {
+  const native = { ...connection, auth: { status: "unknown", methods: [
+    { id: "native-login", type: "agent", name: "Official account" },
+    { id: "terminal", type: "terminal", name: "Terminal account", command: "fixture --login" },
+    { id: "env", type: "env_var", name: "Environment account", env_var_names: ["FIXTURE_API_KEY"], link: "https://fixture.example/setup" },
+  ] } };
+  fixture.fetch.mockImplementation(async (_url, init) => response(init?.method === "POST" ? { connection: native }
+    : { providers: [{ ...providers[0], login_mode: "native" }], connections: [native] }));
+  render(<OfficialAgentsSettings active />); await screen.findByText("fixture --login");
+  expect(screen.getByText("FIXTURE_API_KEY")).toBeTruthy();
+  expect(screen.getAllByRole("button", { name: "登录", exact: true })).toHaveLength(1);
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "登录", exact: true }));
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(JSON.parse(writes()[0][1].body)).toEqual({ method_id: "native-login" });
+});
+
+it.each([false, true])("sends URL consent only after an explicit successful browser open (failure=%s)", async failOpen => {
+  const pending = { ...connection, operation: { id: "native-operation", type: "login", status: "pending",
+    requires_consent: true, interaction_id: "interaction-one", authorization_url: "https://fixture.example/auth" } };
+  fixture.fetch.mockImplementation(async (_url, init) => response(init?.method === "POST" ? { connection: pending }
+    : { providers: [{ ...providers[0], login_mode: "native" }], connections: [pending] }));
+  fixture.open.mockImplementation(async () => { if (failOpen) throw new Error("Browser could not open"); });
+  render(<OfficialAgentsSettings active />); await screen.findByRole("button", { name: "打开并继续" });
+  expect(fixture.open).not.toHaveBeenCalled(); expect(writes()).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "打开并继续" }));
+  await waitFor(() => expect(fixture.open).toHaveBeenCalledExactlyOnceWith("https://fixture.example/auth"));
+  if (failOpen) { await screen.findByText("Browser could not open"); expect(writes()).toHaveLength(0); }
+  else {
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(writes()[0][0].pathname).toBe("/api/official-agents/account-1/login/native-operation/respond");
+    expect(JSON.parse(writes()[0][1].body)).toEqual({ interaction_id: "interaction-one", action: "accept" });
+  }
 });

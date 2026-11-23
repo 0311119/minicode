@@ -1,0 +1,844 @@
+"""Independent connections to official agent runtimes; credentials stay with the CLI.
+
+Codex speaks app-server JSON-RPC. Antigravity speaks ACP and owns its Google
+login. This service does not turn either agent into a MiniCode HTTP LLM adapter.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import sys
+import time
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
+import uuid
+
+from backend.atomic_io import atomic_write_text, file_mutation_locks
+from backend.config import STATE_ROOT
+from backend.secret_redaction import redact_secrets
+
+
+PROVIDERS = {
+    "codex": {"name": "Codex", "command": "codex", "protocol": "codex", "args": ["app-server"], "login_mode": "browser", "installation_url": "https://developers.openai.com/codex/cli/"},
+    "claude": {"name": "Claude Code", "command": "claude", "protocol": "claude", "args": [], "login_command": "claude auth login", "installation_url": "https://claude.com/product/claude-code"},
+    "cursor": {"name": "Cursor", "command": "node", "protocol": "cursor", "args": [], "login_mode": "browser", "installation_url": "https://cursor.com/docs/api/sdk/typescript"},
+    "grok": {"name": "Grok Build", "command": "grok", "protocol": "acp", "args": ["--permission-mode", "default", "agent", "stdio"], "login_command": "grok login", "installation_url": "https://x.ai/cli"},
+    "kiro": {"name": "Kiro", "command": "kiro-cli", "protocol": "acp", "args": ["acp", "--agent-engine=v3", "--auth-method=cli"], "login_command": "kiro-cli login", "installation_url": "https://kiro.dev/docs/cli/"},
+    "opencode": {"name": "OpenCode", "command": "opencode", "protocol": "opencode", "args": [], "login_command": "opencode auth login", "installation_url": "https://opencode.ai"},
+    "pi": {"name": "Pi", "command": "pi", "protocol": "pi", "args": ["--mode", "rpc", "--no-session"], "login_command": "pi（启动后使用 /login）", "installation_url": "https://pi.dev"},
+    "antigravity": {"name": "Antigravity", "command": "agy", "protocol": "acp", "args": [], "login_mode": "browser", "installation_url": "https://antigravity.google/docs/getting-started"},
+    "muse": {"name": "Muse Code", "command": "muse", "protocol": "muse", "args": [], "login_command": "muse login", "installation_url": "https://dev.meta.ai/docs/muse-code"},
+    "fx": {"name": "fx", "command": "fx", "protocol": "acp", "args": ["acp"], "login_command": "fx login", "installation_url": "https://fx.sh"},
+    "acp": {"name": "ACP 智能体", "command": "", "protocol": "acp", "args": [], "login_mode": "native", "login_command": "按所选 ACP 智能体的官方说明登录", "installation_url": "https://agentclientprotocol.com/"},
+}
+_REMOVED_ENV = {
+    "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_HOME", "CODEX_MANAGED_BY_NPM",
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI",
+    "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "AGY_ACP_CCPA_PROJECT", "AGY_ACP_ENABLE_OAUTH",
+    "GEMINI_HOME", "AGY_ACP_FORCE_FILE_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE", "BROWSER",
+}
+
+
+class OfficialAgentError(ValueError):
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _safe_message(error: BaseException) -> str:
+    # Never publish arbitrary CLI stderr or protocol bodies; some runtimes put
+    # credential exchanges in diagnostic output.
+    if isinstance(error, OfficialAgentError):
+        return str(error)
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+        return "官方智能体响应超时，请重试。"
+    if isinstance(error, FileNotFoundError):
+        return "找不到官方智能体程序，请安装或指定可执行文件。"
+    return "官方智能体连接失败，请检查安装和登录状态后重试。"
+
+
+def _text(value: Any, field: str, *, limit: int = 1024) -> str:
+    if not isinstance(value, str):
+        raise OfficialAgentError(f"{field} 必须是文本。")
+    result = value.strip()
+    if len(result) > limit or any(ord(c) < 32 for c in result):
+        raise OfficialAgentError(f"{field} 不是有效文本。")
+    return result
+
+
+def _authorization_url(value: Any, provider: str) -> str:
+    if not isinstance(value, str) or len(value) > 16384 or any(c.isspace() for c in value):
+        raise OfficialAgentError("官方智能体返回了无效授权地址。", 502)
+    parsed = urlsplit(value)
+    allowed = {"auth.openai.com", "auth0.openai.com", "chatgpt.com"} if provider == "codex" else {"accounts.google.com"}
+    if provider == "cursor":
+        allowed = {parsed.hostname} if parsed.hostname and (parsed.hostname == "cursor.com" or parsed.hostname.endswith(".cursor.com")) else set()
+    if parsed.scheme != "https" or parsed.hostname not in allowed or parsed.username or parsed.password:
+        raise OfficialAgentError("官方智能体返回了非官方授权地址。", 502)
+    if provider == "antigravity":
+        query = parse_qs(parsed.query)
+        if (parsed.path != "/o/oauth2/auth" or parsed.fragment or query.get("response_type") != ["code"]
+            or query.get("redirect_uri") != ["https://antigravity.google/oauth-callback"]
+            or len(query.get("state", [])) != 1 or not query["state"][0] or len(query["state"][0]) > 512):
+            raise OfficialAgentError("Antigravity 返回了无效的 Google 登录请求。", 502)
+    return value
+
+
+class OfficialAgentsService:
+    def __init__(self, *, state_dir: Path | None = None, client_factory: Callable | None = None):
+        self.state_dir = Path(state_dir) if state_dir is not None else STATE_ROOT / ".minicode"
+        self.config_path = self.state_dir / "official-agents.json"
+        self._client_factory = client_factory
+        self._snapshots: dict[str, dict] = {}
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._operation_clients: dict[str, Any] = {}
+        self._code_waiters: dict[str, asyncio.Future] = {}
+        self._consent_waiters: dict[str, tuple[str, asyncio.Future]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._sessions: dict[str, set[Callable]] = {}
+        self._closed = False
+        self._registry = None
+
+    @property
+    def registry(self):
+        if self._registry is None:
+            from backend.services.official_agent_registry import OfficialAgentRegistry
+            self._registry = OfficialAgentRegistry(self.state_dir)
+        return self._registry
+
+    def _read(self) -> list[dict]:
+        if not self.config_path.exists():
+            return []
+        try:
+            payload = json.loads(self.config_path.read_text(encoding="utf-8"))
+            rows = payload["connections"]
+            if not isinstance(rows, list):
+                raise ValueError("invalid connections")
+            seen = set()
+            normalized = []
+            for row in rows:
+                if not isinstance(row, dict) or not re.fullmatch(r"[a-f0-9]{32}", str(row.get("id", ""))):
+                    raise ValueError("invalid connection")
+                if row["id"] in seen or row.get("provider") not in PROVIDERS:
+                    raise ValueError("invalid provider")
+                seen.add(row["id"])
+                normalized.append({"id": row["id"], **self._validate_config({key: value for key, value in row.items() if key != "id"})})
+            return normalized
+        except (OSError, KeyError, ValueError) as exc:
+            raise OfficialAgentError("官方智能体配置无法读取；请保留原文件并检查其格式。", 500) from exc
+
+    def _write(self, rows: list[dict]) -> None:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(self.config_path, json.dumps({"version": 1, "connections": rows}, ensure_ascii=False, indent=2) + "\n")
+
+    def get_connection_config(self, connection_id: str) -> dict:
+        row = next((row for row in self._read() if row["id"] == connection_id), None)
+        if row is None:
+            raise OfficialAgentError("官方智能体连接不存在。", 404)
+        return dict(row)
+
+    def _snapshot(self, row: dict) -> dict:
+        cached = self._snapshots.get(row["id"], {})
+        from backend.official_agents.runtime import supports_execution
+        auth = cached.get("auth", {"status": "unknown"})
+        login_command = PROVIDERS[row["provider"]].get("login_command")
+        return {
+            **row,
+            "runtime": cached.get("runtime", {"available": False, "version": None, "path": None,
+                "installation_url": PROVIDERS[row["provider"]]["installation_url"]}),
+            "auth": {**auth, **({"login_command": login_command} if login_command else {}),
+                **({"methods": cached["auth_methods"], "supports_logout": cached.get("auth_logout_supported", False)} if "auth_methods" in cached else {})},
+            "models": cached.get("models", []),
+            "can_run": bool(row["enabled"] and cached.get("probe_succeeded")
+                and auth.get("status") not in {"signed_out", "error"} and supports_execution(row["provider"])),
+            **({"operation": cached["operation"]} if cached.get("operation") else {}),
+            **({"error": cached["error"]} if cached.get("error") else {}),
+        }
+
+    def list_connections(self) -> dict:
+        return {"connections": [self._snapshot(row) for row in self._read()], "providers": [
+            {"id": provider, "name": meta["name"], "installation_url": meta["installation_url"],
+             "login_mode": meta.get("login_mode", "terminal"),
+             **({"login_command": meta["login_command"]} if meta.get("login_command") else {})}
+            for provider, meta in PROVIDERS.items()]}
+
+    def get_connection(self, connection_id: str) -> dict:
+        return {"connection": self._snapshot(self.get_connection_config(connection_id))}
+
+    def _lock(self, connection_id: str) -> asyncio.Lock:
+        return self._locks.setdefault(connection_id, asyncio.Lock())
+
+    def _validate_config(self, payload: dict, current: dict | None = None) -> dict:
+        current = current or {}
+        if set(payload) - {"provider", "name", "binary_path", "enabled", "arguments", "registry_install", "auth_method_id"}:
+            raise OfficialAgentError("官方智能体配置含不支持的字段。")
+        provider = payload.get("provider", current.get("provider"))
+        if provider not in PROVIDERS:
+            raise OfficialAgentError("不支持的官方智能体类型。")
+        if current and provider != current["provider"]:
+            raise OfficialAgentError("不能更改连接的智能体类型；请添加新连接。")
+        name = _text(payload.get("name", current.get("name", PROVIDERS[provider]["name"])), "名称", limit=100)
+        binary_path = _text(payload.get("binary_path", current.get("binary_path", "")), "可执行文件路径", limit=4096)
+        enabled = payload.get("enabled", current.get("enabled", True))
+        if not isinstance(enabled, bool):
+            raise OfficialAgentError("enabled 必须是布尔值。")
+        if binary_path and not Path(binary_path).expanduser().is_absolute():
+            raise OfficialAgentError("请填写可执行文件的绝对路径。")
+        arguments = payload.get("arguments", current.get("arguments", []))
+        if not isinstance(arguments, list) or len(arguments) > 64:
+            raise OfficialAgentError("启动参数必须是最多 64 项的文本数组。")
+        if any(not isinstance(value, str) or len(value) > 4096 or any(ord(c) < 32 for c in value) for value in arguments):
+            raise OfficialAgentError("启动参数必须是有效文本。")
+        arguments = list(arguments)
+        if arguments and provider != "acp":
+            raise OfficialAgentError("仅自定义 ACP 智能体接受额外启动参数。")
+        registry_install = payload.get("registry_install", current.get("registry_install"))
+        if registry_install is not None and (provider != "acp" or not re.fullmatch(r"[a-f0-9]{32}", str(registry_install))):
+            raise OfficialAgentError("ACP 安装记录无效。")
+        auth_method_id = payload.get("auth_method_id", current.get("auth_method_id"))
+        if auth_method_id is not None:
+            if provider != "acp": raise OfficialAgentError("仅 ACP 智能体接受原生认证方式。")
+            auth_method_id = _text(auth_method_id, "认证方式", limit=128)
+            if not auth_method_id: raise OfficialAgentError("认证方式不能为空。")
+        if current and (binary_path != current["binary_path"] or arguments != current.get("arguments", [])):
+            auth_method_id = None
+            if binary_path != current["binary_path"]:
+                registry_install = None
+        return {"provider": provider, "name": name or PROVIDERS[provider]["name"], "binary_path": binary_path,
+            "enabled": enabled, "arguments": arguments,
+            **({"registry_install": registry_install} if registry_install else {}),
+            **({"auth_method_id": auth_method_id} if auth_method_id else {})}
+
+    async def create(self, payload: dict) -> dict:
+        config = self._validate_config(payload)
+        row = {"id": uuid.uuid4().hex, **config}
+        with file_mutation_locks([self.config_path]):
+            rows = self._read()
+            if len(rows) >= 32:
+                raise OfficialAgentError("最多可以保存 32 个官方智能体连接。")
+            self._write([*rows, row])
+        return self.get_connection(row["id"])
+
+    async def update(self, connection_id: str, payload: dict) -> dict:
+        async with self._lock(connection_id):
+            current = self.get_connection_config(connection_id)
+            config = self._validate_config(payload, current)
+            if {**current, **config} == current:
+                return self.get_connection(connection_id)
+            await self._cancel_current(connection_id)
+            await self._stop_sessions(connection_id)
+            with file_mutation_locks([self.config_path]):
+                rows = self._read()
+                if not any(row["id"] == connection_id for row in rows):
+                    raise OfficialAgentError("官方智能体连接不存在。", 404)
+                self._write([{**{k: v for k, v in row.items() if k not in {"registry_install", "auth_method_id"}}, **config} if row["id"] == connection_id else row for row in rows])
+            self._snapshots.pop(connection_id, None)
+            return self.get_connection(connection_id)
+
+    async def remove(self, connection_id: str) -> dict:
+        async with self._lock(connection_id):
+            self.get_connection_config(connection_id)
+            await self._cancel_current(connection_id)
+            await self._stop_sessions(connection_id)
+            with file_mutation_locks([self.config_path]):
+                self._write([row for row in self._read() if row["id"] != connection_id])
+            self._snapshots.pop(connection_id, None)
+        # Retain native profile and conversation history; removing a connection
+        # is not authority to erase the official runtime's files.
+        return {"removed": True, "id": connection_id}
+
+    def register_session(self, connection_id: str, stop: Callable) -> Callable:
+        row = self.get_connection_config(connection_id)
+        if not row["enabled"] or self._closed:
+            raise OfficialAgentError("官方智能体连接已停用。", 409)
+        if self._lock(connection_id).locked():
+            raise OfficialAgentError("官方智能体连接正在更新，请稍后重试。", 409)
+        stops = self._sessions.setdefault(connection_id, set())
+        stops.add(stop)
+        return lambda: stops.discard(stop)
+
+    async def _stop_sessions(self, connection_id: str) -> None:
+        for stop in tuple(self._sessions.get(connection_id, ())):
+            result = stop()
+            if inspect.isawaitable(result):
+                await result
+        self._sessions.pop(connection_id, None)
+
+    def _resolve_binary(self, row: dict) -> str | None:
+        configured = row.get("binary_path", "")
+        if configured:
+            path = Path(configured).expanduser()
+            return str(path) if path.is_file() and os.access(path, os.X_OK) else None
+        if row["provider"] == "cursor":
+            editor_node = os.environ.get("MINICODE_EDITOR_NODE")
+            if editor_node and Path(editor_node).is_file() and os.access(editor_node, os.X_OK):
+                return editor_node
+        command = PROVIDERS[row["provider"]]["command"]
+        return shutil.which(command) if command else None
+
+    def connection_launch_spec(self, connection_id: str, cwd: str | Path | None = None) -> dict:
+        row = self.get_connection_config(connection_id)
+        binary = self._resolve_binary(row)
+        if not binary:
+            raise OfficialAgentError("找不到官方智能体程序，请安装或指定可执行文件。", 503)
+        if not row["enabled"]:
+            raise OfficialAgentError("官方智能体连接已停用。", 409)
+        profile = self.state_dir / "official-agents" / row["provider"] / connection_id
+        profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        removed = _REMOVED_ENV if row["provider"] in {"codex", "antigravity"} else ({"META_API_KEY"} if row["provider"] == "muse" else set())
+        environment = {key: value for key, value in os.environ.items() if key.upper() not in removed}
+        if row["provider"] == "codex":
+            environment["CODEX_HOME"] = str(profile)
+            args = ["app-server"]
+        elif row["provider"] == "antigravity":
+            acp = profile / "antigravity-acp"
+            acp.mkdir(parents=True, exist_ok=True, mode=0o700)
+            settings_path = acp / "settings.json"
+            with file_mutation_locks([settings_path]):
+                if not settings_path.exists():
+                    atomic_write_text(settings_path, '{"auth":{"type":"oauth-personal"}}\n')
+            # Native 1.5 requires an SSH environment to isolate file-backed
+            # Google credentials across profiles (T3's official ACP integration).
+            environment.update({"GEMINI_HOME": str(profile), "AGY_ACP_FORCE_FILE_STORAGE": "1",
+                "AGY_CLI_DISABLE_AUTO_UPDATE": "1", "SSH_CONNECTION": "127.0.0.1 0 127.0.0.1 0",
+                "PYTHONUNBUFFERED": "1"})
+            helper = profile / "browser_noop.py"
+            if not helper.exists():
+                atomic_write_text(helper, "# Browser navigation belongs to MiniCode's explicit login action.\n")
+            environment["BROWSER"] = f"{shlex.quote(sys.executable)} {shlex.quote(str(helper))} %s"
+            args = ["acp", "--gemini-dir", str(profile), "--app-data-dir", "antigravity-acp"]
+        else:
+            args = list(PROVIDERS[row["provider"]]["args"])
+            if row["provider"] == "acp":
+                args.extend(row.get("arguments", []))
+                if row.get("registry_install"):
+                    environment.update(self.registry.launch_environment(row["registry_install"], binary))
+        workspace = Path(cwd) if cwd is not None else profile / "setup"
+        if cwd is None:
+            workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return {"command": binary, "args": args, "env": environment, "cwd": str(workspace),
+            "provider": row["provider"], "profile_path": str(profile), "protocol": PROVIDERS[row["provider"]]["protocol"],
+            **({"auth_method_id": row["auth_method_id"]} if row.get("auth_method_id") else {})}
+
+    def _client(self, connection_id: str, *, auth_setup=False):
+        spec = self.connection_launch_spec(connection_id)
+        if auth_setup:
+            spec["auth_setup"] = True
+        if self._client_factory is not None:
+            return self._client_factory(spec)
+        from backend.official_agents.transport import open_official_agent
+        return open_official_agent(spec)
+
+    def _publish(self, connection_id: str, **changes) -> None:
+        self._snapshots.setdefault(connection_id, {}).update(changes)
+
+    def _operation(self, connection_id: str, operation_id: str, **changes) -> None:
+        operation = self._snapshots.get(connection_id, {}).get("operation", {})
+        if operation.get("id") == operation_id:
+            self._publish(connection_id, operation={**operation, **changes})
+
+    async def start(self, connection_id: str, kind: str, method_id: str | None = None) -> dict:
+        if kind not in {"refresh", "login"}:
+            raise OfficialAgentError("不支持的连接操作。")
+        async with self._lock(connection_id):
+            row = self.get_connection_config(connection_id)
+            if self._closed or not row["enabled"]:
+                raise OfficialAgentError("官方智能体连接已停用。", 409)
+            if kind == "login" and PROVIDERS[row["provider"]].get("login_mode") not in {"browser", "native"}:
+                raise OfficialAgentError("请在本机终端运行 " + PROVIDERS[row["provider"]]["login_command"] + "，完成后刷新连接。", 409)
+            if kind == "login" and row["provider"] == "acp":
+                methods = self._snapshots.get(connection_id, {}).get("auth_methods", [])
+                if method_id is None:
+                    usable = [method for method in methods if method["type"] == "agent"]
+                    if len(usable) != 1:
+                        raise OfficialAgentError("请先刷新连接，并选择智能体实际提供的登录方式。", 409)
+                    method_id = usable[0]["id"]
+                if not any(method["id"] == method_id and method["type"] == "agent" for method in methods):
+                    raise OfficialAgentError("此登录方式不可用，请按智能体提供的终端或凭据说明完成登录。", 409)
+            pending = self._tasks.get(connection_id)
+            if pending is not None and not pending.done():
+                raise OfficialAgentError("该连接已有正在进行的操作。", 409)
+            operation_id = uuid.uuid4().hex
+            self._publish(connection_id, error=None, probe_succeeded=False, operation={"id": operation_id, "type": kind,
+                "status": "pending", "started_at": int(time.time() * 1000)})
+            task = asyncio.create_task(self._perform(connection_id, operation_id, kind, method_id), name=f"official-agent-{kind}:{connection_id}")
+            self._tasks[connection_id] = task
+            return self.get_connection(connection_id)
+
+    async def _perform(self, connection_id: str, operation_id: str, kind: str, method_id: str | None = None) -> None:
+        try:
+            row = self.get_connection_config(connection_id)
+            binary = self._resolve_binary(row)
+            self._publish(connection_id, runtime={"available": binary is not None, "version": None, "path": binary,
+                "installation_url": PROVIDERS[row["provider"]]["installation_url"]})
+            if not binary:
+                raise OfficialAgentError("找不到官方智能体程序，请安装或指定可执行文件。", 503)
+            async with asyncio.timeout(360 if kind == "login" else 90):
+                if PROVIDERS[row["provider"]]["protocol"] in {"claude", "pi", "cursor", "muse", "opencode"}:
+                    if row["provider"] == "cursor" and kind == "login":
+                        from backend.official_agents.sdk_runtime import start_cursor_login
+                        async def on_url(value):
+                            self._operation(connection_id, operation_id, authorization_url=_authorization_url(value, "cursor"),
+                                message="在浏览器中完成 Cursor 登录。")
+                        await start_cursor_login(self.connection_launch_spec(connection_id), on_url)
+                    await self._dedicated_refresh(connection_id, row["provider"])
+                    self._publish(connection_id, probe_succeeded=True)
+                    self._operation(connection_id, operation_id, status="completed", authorization_url=None)
+                    return
+                if row["provider"] == "antigravity" and kind == "login":
+                    await self._antigravity_login(connection_id, operation_id)
+                async with self._client(connection_id, auth_setup=kind == "login" and row["provider"] == "acp") as client:
+                    self._operation_clients[connection_id] = client
+                    self._capture_version(connection_id, client)
+                    if row["provider"] == "codex":
+                        if kind == "login":
+                            await self._codex_login(connection_id, operation_id, client)
+                        await self._codex_refresh(connection_id, client)
+                    elif row["provider"] == "antigravity":
+                        await self._antigravity_refresh(connection_id, client)
+                    else:
+                        if row["provider"] == "acp":
+                            self._capture_auth_methods(connection_id, client)
+                            if kind == "login":
+                                await self._acp_login(connection_id, operation_id, client, method_id)
+                        await self._other_refresh(connection_id, client)
+            self._publish(connection_id, probe_succeeded=True)
+            self._operation(connection_id, operation_id, status="completed", authorization_url=None, requires_code=False, requires_consent=False)
+        except asyncio.CancelledError:
+            self._operation(connection_id, operation_id, status="cancelled", authorization_url=None, requires_code=False, requires_consent=False)
+            raise
+        except Exception as exc:
+            message = _safe_message(exc)
+            self._publish(connection_id, error=message, probe_succeeded=False)
+            self._operation(connection_id, operation_id, status="error", message=message, authorization_url=None, requires_code=False, requires_consent=False)
+        finally:
+            self._operation_clients.pop(connection_id, None)
+            consent = self._consent_waiters.pop(connection_id, None)
+            if consent is not None and not consent[1].done():
+                consent[1].cancel()
+            waiter = self._code_waiters.pop(connection_id, None)
+            if waiter is not None and not waiter.done():
+                waiter.cancel()
+
+    def _capture_version(self, connection_id: str, client: Any) -> None:
+        initialized = getattr(client, "initialize_result", {}) or {}
+        version = (initialized.get("agentInfo") or {}).get("version")
+        if not version:
+            match = re.search(r"/(\d+[^\s]*)", str(initialized.get("userAgent", "")))
+            version = match.group(1) if match else None
+        runtime = self._snapshots.get(connection_id, {}).get("runtime", {})
+        self._publish(connection_id, runtime={**runtime, "version": str(version)[:100] if version else None})
+
+    def _capture_auth_methods(self, connection_id: str, client: Any) -> None:
+        methods = []
+        initialized = getattr(client, "initialize_result", {}) or {}
+        spec = self.connection_launch_spec(connection_id)
+        seen = set()
+        for entry in initialized.get("authMethods", [])[:32]:
+            if not isinstance(entry, dict): continue
+            method_id = entry.get("id")
+            kind = entry.get("type", "agent")
+            if (not isinstance(method_id, str) or not method_id or len(method_id) > 128
+                or method_id in seen or kind not in {"agent", "terminal", "env_var"}): continue
+            method = {"id": method_id, "name": str(entry.get("name") or method_id)[:160],
+                "description": str(entry.get("description") or "")[:1024], "type": kind}
+            if kind == "terminal":
+                from backend.services.official_agent_registry import _arguments
+                try:
+                    options = _arguments(entry)
+                    prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in options["env"].items())
+                    parts = [spec["command"], *spec["args"], *options["args"]]
+                    command = ((prefix + " ") if prefix else "") + shlex.join(parts)
+                    if len(command) <= 4096:
+                        method["command"] = command
+                except ValueError:
+                    continue
+            if kind == "env_var":
+                method["env_var_names"] = [variable["name"] for variable in entry.get("vars", [])[:16]
+                    if isinstance(variable, dict) and isinstance(variable.get("name"), str)
+                    and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", variable["name"])]
+                try:
+                    from backend.services.official_agent_registry import _https
+                    if entry.get("link"): method["link"] = _https(entry["link"])
+                except ValueError:
+                    pass
+            seen.add(method_id)
+            methods.append(method)
+        self._publish(connection_id, auth_methods=methods,
+            auth_logout_supported=bool(((initialized.get("agentCapabilities") or {}).get("auth") or {}).get("logout")))
+
+    async def _acp_login(self, connection_id: str, operation_id: str, client: Any, method_id: str) -> None:
+        # Recheck the freshly initialized runtime, because an executable can be
+        # upgraded after discovery. Only native agent methods use authenticate.
+        if not any(method["id"] == method_id and method["type"] == "agent"
+            for method in self._snapshots[connection_id].get("auth_methods", [])):
+            raise OfficialAgentError("智能体不再提供所选登录方式，请刷新后重试。", 409)
+        authenticate = asyncio.create_task(client.request("authenticate", {"methodId": method_id}, timeout=None))
+        next_event = None
+        try:
+            while not authenticate.done():
+                next_event = asyncio.create_task(client.notifications.get())
+                done, _ = await asyncio.wait([authenticate, next_event], return_when=asyncio.FIRST_COMPLETED)
+                if authenticate in done:
+                    break
+                event = next_event.result()
+                next_event = None
+                if event.get("method") == "_transport/closed":
+                    raise OfficialAgentError("ACP 登录进程已退出，请重新登录。", 502)
+                if "id" not in event: continue
+                if event.get("method") != "elicitation/create":
+                    await client.respond(event["id"], error={"code": -32601, "message": "Account setup does not execute tools"})
+                    continue
+                request = event.get("params") or {}
+                from backend.services.official_agent_registry import _https
+                try:
+                    url = _https(request.get("url"))
+                    interaction_id = _text(request.get("elicitationId"), "授权请求", limit=128)
+                    if request.get("mode") != "url" or not interaction_id: raise ValueError("unsupported elicitation")
+                except (ValueError, OfficialAgentError):
+                    await client.respond(event["id"], result={"action": "decline"})
+                    continue
+                waiter = asyncio.get_running_loop().create_future()
+                self._consent_waiters[connection_id] = (interaction_id, waiter)
+                self._operation(connection_id, operation_id, authorization_url=url, requires_consent=True,
+                    interaction_id=interaction_id, message="此智能体请求在浏览器中继续登录。")
+                done, _ = await asyncio.wait([waiter, authenticate], return_when=asyncio.FIRST_COMPLETED)
+                if authenticate in done:
+                    await authenticate
+                    break
+                action = waiter.result()
+                self._consent_waiters.pop(connection_id, None)
+                await client.respond(event["id"], result={"action": action})
+                self._operation(connection_id, operation_id, requires_consent=False)
+            await authenticate
+            with file_mutation_locks([self.config_path]):
+                rows = self._read()
+                if not any(row["id"] == connection_id for row in rows):
+                    raise OfficialAgentError("官方智能体连接不存在。", 404)
+                self._write([{**row, "auth_method_id": method_id} if row["id"] == connection_id else row for row in rows])
+        finally:
+            for task in (authenticate, next_event):
+                if task is not None and not task.done(): task.cancel()
+            await asyncio.gather(*(task for task in (authenticate, next_event) if task is not None), return_exceptions=True)
+
+    async def respond_login(self, connection_id: str, operation_id: str, interaction_id: str, action: str) -> dict:
+        self.get_connection_config(connection_id)
+        operation = self._snapshots.get(connection_id, {}).get("operation", {})
+        waiting = self._consent_waiters.get(connection_id)
+        if (operation.get("id") != operation_id or operation.get("status") != "pending"
+            or not waiting or waiting[0] != interaction_id or waiting[1].done()):
+            raise OfficialAgentError("该登录授权请求已失效。", 409)
+        if action not in {"accept", "decline"}: raise OfficialAgentError("无效的授权操作。")
+        waiting[1].set_result(action)
+        return self.get_connection(connection_id)
+
+    async def _codex_login(self, connection_id: str, operation_id: str, client: Any) -> None:
+        result = await client.request("account/login/start", {"type": "chatgpt"})
+        login_id = result.get("loginId")
+        if not isinstance(login_id, str) or not login_id:
+            raise OfficialAgentError("Codex 未返回有效的登录请求。", 502)
+        url = _authorization_url(result.get("authUrl"), "codex")
+        self._operation(connection_id, operation_id, authorization_url=url, native_login_id=login_id,
+            message="在浏览器中完成 OpenAI 登录。")
+        completed = False
+        try:
+            while True:
+                event = await client.notifications.get()
+                if event.get("method") == "_transport/closed":
+                    raise OfficialAgentError("Codex 登录进程已退出，请重新登录。", 502)
+                if "id" in event and event.get("method"):
+                    await client.respond(event["id"], error={"code": -32601, "message": "Account setup does not execute agent tools"})
+                    continue
+                if event.get("method") != "account/login/completed":
+                    continue
+                params = event.get("params") or {}
+                if params.get("loginId") != login_id:
+                    continue
+                if not params.get("success"):
+                    raise OfficialAgentError("OpenAI 登录未完成，请重新登录。", 502)
+                completed = True
+                break
+        finally:
+            if not completed:
+                with contextlib.suppress(Exception):
+                    await client.request("account/login/cancel", {"loginId": login_id}, timeout=5)
+
+    async def _codex_refresh(self, connection_id: str, client: Any) -> None:
+        result = await client.request("account/read", {})
+        account = result.get("account")
+        if not isinstance(account, dict):
+            self._publish(connection_id, auth={"status": "signed_out"}, models=[])
+            return
+        label = account.get("email") or account.get("name") or ("ChatGPT" if account.get("type") == "chatgpt" else "Codex")
+        auth = {"status": "signed_in", "label": redact_secrets(str(label))[:200], "type": account.get("type")}
+        models, cursor, seen = [], None, set()
+        for _ in range(20):
+            response = await client.request("model/list", {"cursor": cursor, "limit": 100})
+            for model in response.get("data", []):
+                if not isinstance(model, dict):
+                    continue
+                model_id = model.get("model") or model.get("id")
+                if not isinstance(model_id, str) or not model_id or model_id in seen:
+                    continue
+                seen.add(model_id)
+                efforts = [entry.get("reasoningEffort") for entry in model.get("supportedReasoningEfforts", []) if isinstance(entry, dict)]
+                models.append({"id": model_id, "name": model.get("displayName") or model_id,
+                    "description": model.get("description") or "", "reasoning_efforts": [e for e in efforts if isinstance(e, str)]})
+            next_cursor = response.get("nextCursor")
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+        self._publish(connection_id, auth=auth, models=models, error=None)
+
+    async def _antigravity_refresh(self, connection_id: str, client: Any) -> None:
+        initialized = getattr(client, "initialize_result", {}) or {}
+        version = str((initialized.get("agentInfo") or {}).get("version", ""))
+        numbers = re.match(r"(\d+)\.(\d+)", version)
+        if numbers and tuple(map(int, numbers.groups())) < (1, 5):
+            raise OfficialAgentError("Antigravity 需要 1.5 或更新版本。", 409)
+        await client.request("authenticate", {"methodId": "oauth-personal"}, timeout=30)
+        result = await client.request("session/new", {"cwd": self.connection_launch_spec(connection_id)["cwd"], "mcpServers": []})
+        self._publish(connection_id, auth={"status": "signed_in", "label": "Google / Antigravity"},
+            models=self._acp_models(result), error=None)
+
+    @staticmethod
+    def _acp_models(result: dict) -> list[dict]:
+        models = []
+        for model in (result.get("models") or {}).get("availableModels", []):
+            if isinstance(model, dict) and isinstance(model.get("modelId"), str):
+                models.append({"id": model["modelId"], "name": model.get("name") or model["modelId"],
+                    "description": model.get("description") or "", "reasoning_efforts": []})
+        for option in result.get("configOptions", []):
+            if not isinstance(option, dict) or option.get("id") != "model":
+                continue
+            def append_options(options):
+                for choice in options:
+                    if not isinstance(choice, dict):
+                        continue
+                    if isinstance(choice.get("options"), list):
+                        append_options(choice["options"])
+                    elif isinstance(choice.get("value"), str):
+                        models.append({"id": choice["value"], "name": choice.get("name") or choice["value"],
+                            "description": choice.get("description") or "", "reasoning_efforts": []})
+            append_options(option.get("options", []))
+        unique = {model["id"]: model for model in models}
+        return list(unique.values())
+
+    async def _other_refresh(self, connection_id: str, client: Any) -> None:
+        probe = getattr(client, "probe", None)
+        if callable(probe):
+            result = await probe()
+            auth = result.get("auth", {"status": "unknown"})
+            if auth.get("status") not in {"unknown", "signed_in", "signed_out", "error"}:
+                raise OfficialAgentError("官方智能体返回了无效的登录状态。", 502)
+            public_auth = {"status": auth["status"], **{key: redact_secrets(str(auth[key]))[:500]
+                for key in ("label", "message", "type") if auth.get(key)}}
+            public_models = [{"id": str(model["id"])[:500], "name": str(model.get("name") or model["id"])[:500],
+                "description": str(model.get("description") or "")[:1000],
+                "reasoning_efforts": [str(value)[:100] for value in model.get("reasoning_efforts", []) if isinstance(value, str)]}
+                for model in result.get("models", [])[:2000] if isinstance(model, dict) and model.get("id")]
+            self._publish(connection_id, auth=public_auth, models=public_models, error=None)
+            return
+        row = self.get_connection_config(connection_id)
+        if PROVIDERS[row["provider"]]["protocol"] != "acp":
+            raise OfficialAgentError("该智能体的原生连接组件尚未就绪。", 503)
+        if row["provider"] == "grok":
+            spec = self.connection_launch_spec(connection_id)
+            await client.request("authenticate", {"methodId": "xai.api_key" if spec["env"].get("XAI_API_KEY") else "cached_token"})
+        try:
+            result = await client.request("session/new", {"cwd": self.connection_launch_spec(connection_id)["cwd"], "mcpServers": []})
+        except Exception as exc:
+            if getattr(exc, "code", None) == -32000:
+                self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None)
+                return
+            raise
+        # A successful session is usable; ACP does not promise an account or
+        # billing identity. Keep account status honest when no auth probe exists.
+        self._publish(connection_id, auth={"status": "signed_in" if row["provider"] == "grok" else "unknown"},
+            models=self._acp_models(result), error=None)
+
+    async def _dedicated_refresh(self, connection_id: str, provider: str) -> None:
+        if provider in {"cursor", "muse"}:
+            from backend.official_agents import sdk_runtime
+            probe = getattr(sdk_runtime, "probe_" + provider)
+        elif provider == "opencode":
+            from backend.official_agents.opencode_runtime import probe_opencode
+            probe = probe_opencode
+        elif provider == "claude":
+            from backend.official_agents.claude_runtime import probe_claude
+            probe = probe_claude
+        else:
+            from backend.official_agents.pi_runtime import probe_pi
+            probe = probe_pi
+        result = await probe(self.connection_launch_spec(connection_id))
+        # Reuse the whitelisted publication boundary used by native clients.
+        class ProbeResult:
+            async def probe(self): return result
+        await self._other_refresh(connection_id, ProbeResult())
+        if result.get("version"):
+            runtime = self._snapshots[connection_id]["runtime"]
+            self._publish(connection_id, runtime={**runtime, "version": str(result["version"])[:100]})
+
+    async def _antigravity_login(self, connection_id: str, operation_id: str) -> None:
+        spec = self.connection_launch_spec(connection_id)
+        environment = {key: value for key, value in spec["env"].items() if key not in {"DISPLAY", "WAYLAND_DISPLAY"}}
+        child = await asyncio.create_subprocess_exec(spec["command"], *spec["args"], "--login",
+            cwd=spec["cwd"], env=environment, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=32768,
+            start_new_session=os.name != "nt")
+        waiter = asyncio.get_running_loop().create_future()
+        self._code_waiters[connection_id] = waiter
+
+        async def output():
+            while line := await child.stdout.readline():
+                value = line.decode("utf-8", errors="replace").strip()
+                if value.startswith("https://accounts.google.com/"):
+                    url = _authorization_url(value, "antigravity")
+                    self._operation(connection_id, operation_id, authorization_url=url, requires_code=True,
+                        message="在 Google 登录后，将 Antigravity 页面显示的代码粘贴到此处。")
+
+        async def submit():
+            code = await waiter
+            child.stdin.write((code + "\n").encode())
+            await child.stdin.drain()
+
+        async def drain():
+            while await child.stderr.read(16384):
+                pass
+
+        readers = [asyncio.create_task(output()), asyncio.create_task(submit()), asyncio.create_task(drain())]
+        exited = asyncio.create_task(child.wait())
+        try:
+            while not exited.done():
+                done, _ = await asyncio.wait([exited, *[task for task in readers if not task.done()]], return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    if task is not exited:
+                        task.result()
+            exit_code = await exited
+            await readers[0]
+            if exit_code != 0:
+                raise OfficialAgentError("Google 登录未完成，请重新登录。", 502)
+        finally:
+            if child.returncode is None:
+                if os.name == "nt":
+                    child.terminate()
+                else:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGTERM)
+                try:
+                    await asyncio.wait_for(child.wait(), 3)
+                except asyncio.TimeoutError:
+                    if os.name == "nt":
+                        child.kill()
+                    else:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(child.pid, signal.SIGKILL)
+                    await child.wait()
+            for task in [*readers, exited]:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*readers, exited, return_exceptions=True)
+
+    async def submit_code(self, connection_id: str, operation_id: str, code: str) -> dict:
+        async with self._lock(connection_id):
+            operation = self.get_connection(connection_id)["connection"].get("operation", {})
+            if operation.get("id") != operation_id or operation.get("status") != "pending" or not operation.get("requires_code"):
+                raise OfficialAgentError("该登录请求已失效。", 409)
+            value = _text(code, "登录代码", limit=8192)
+            if value.startswith("https://"):
+                parsed = urlsplit(value)
+                pending_url = urlsplit(operation.get("authorization_url", ""))
+                pending = parse_qs(pending_url.query)
+                values = parse_qs(parsed.query)
+                if (f"{parsed.scheme}://{parsed.netloc}{parsed.path}" != "https://antigravity.google/oauth-callback"
+                    or len(values.get("state", [])) != 1 or values["state"] != pending.get("state")
+                    or len(values.get("code", [])) != 1 or not values["code"][0]):
+                    raise OfficialAgentError("请粘贴 Antigravity 页面显示的代码或官方回调地址。")
+            elif not re.fullmatch(r"[\w./~-]{1,2048}", value, re.ASCII):
+                raise OfficialAgentError("请填写有效的登录代码。")
+            if not value or any(c.isspace() for c in value):
+                raise OfficialAgentError("请填写有效的登录代码。")
+            waiter = self._code_waiters.get(connection_id)
+            if waiter is None or waiter.done():
+                raise OfficialAgentError("该登录请求已失效。", 409)
+            waiter.set_result(value)
+            self._operation(connection_id, operation_id, requires_code=False, message="正在校验账号和加载模型…")
+            return self.get_connection(connection_id)
+
+    async def _cancel_current(self, connection_id: str) -> None:
+        task = self._tasks.get(connection_id)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            operation = self._snapshots.get(connection_id, {}).get("operation", {})
+            if operation.get("status") == "pending":
+                self._operation(connection_id, operation["id"], status="cancelled", authorization_url=None, requires_code=False)
+
+    async def cancel(self, connection_id: str, operation_id: str) -> dict:
+        async with self._lock(connection_id):
+            operation = self.get_connection(connection_id)["connection"].get("operation", {})
+            if operation.get("id") != operation_id:
+                raise OfficialAgentError("该登录请求已失效。", 409)
+            await self._cancel_current(connection_id)
+            return self.get_connection(connection_id)
+
+    async def logout(self, connection_id: str) -> dict:
+        async with self._lock(connection_id):
+            row = self.get_connection_config(connection_id)
+            if row["provider"] not in {"codex", "antigravity", "cursor", "acp"}:
+                raise OfficialAgentError("请使用该智能体的官方终端退出登录，再刷新连接状态。", 409)
+            await self._cancel_current(connection_id)
+            await self._stop_sessions(connection_id)
+            try:
+                if row["provider"] == "cursor":
+                    from backend.official_agents.sdk_runtime import logout_cursor
+                    await logout_cursor(self.connection_launch_spec(connection_id))
+                    self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None, operation=None)
+                    return self.get_connection(connection_id)
+                async with self._client(connection_id) as client:
+                    if row["provider"] == "codex":
+                        await client.request("account/logout", {})
+                    else:
+                        initialized = getattr(client, "initialize_result", {}) or {}
+                        if not ((initialized.get("agentCapabilities") or {}).get("auth") or {}).get("logout"):
+                            raise OfficialAgentError("此智能体未声明原生退出登录能力，请按官方说明退出登录。", 409)
+                        await client.request("logout", {})
+            except OfficialAgentError:
+                raise
+            except Exception as exc:
+                raise OfficialAgentError(_safe_message(exc), 502) from exc
+            self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None, operation=None)
+            return self.get_connection(connection_id)
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._registry is not None:
+            await self._registry.close()
+        for connection_id in tuple(self._tasks):
+            await self._cancel_current(connection_id)
+        for connection_id in tuple(self._sessions):
+            await self._stop_sessions(connection_id)
+
+
+_service: OfficialAgentsService | None = None
+
+
+def get_official_agents_service() -> OfficialAgentsService:
+    global _service
+    if _service is None or _service._closed:
+        _service = OfficialAgentsService()
+    return _service
+
+
+async def close_official_agents_service() -> None:
+    if _service is not None:
+        await _service.close()

@@ -1,0 +1,164 @@
+"""Official JavaScript SDK hosts with an owned process and native sessions."""
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+import shutil
+import signal
+
+from backend.agent.message import AgentEvent
+from backend.official_agents.transport import AgentProtocolError, JsonRpcClient, await_client_response
+
+_BRIDGE = Path(__file__).with_name("node") / "bridge.mjs"
+
+
+def _bridge_spec(spec: dict) -> dict:
+    env = dict(spec.get("env", os.environ))
+    node = env.get("MINICODE_EDITOR_NODE") or shutil.which("node", path=env.get("PATH"))
+    if not node:
+        raise AgentProtocolError("Official agent SDKs require Node.js 22.13 or later")
+    if env.get("MINICODE_EDITOR_NODE"):
+        env["ELECTRON_RUN_AS_NODE"] = "1"
+    return {"command": node, "args": [str(_BRIDGE)], "env": env, "cwd": spec.get("cwd")}
+
+
+async def _descendants(pid: int) -> list[int]:
+    """Remember detached SDK children before their parent can disappear."""
+    if os.name == "nt":
+        return []
+    process = await asyncio.create_subprocess_exec(
+        "ps", "-eo", "pid=,ppid=", stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    output, _ = await process.communicate()
+    pairs = [tuple(map(int, line.split())) for line in output.splitlines() if len(line.split()) == 2]
+    owned = {pid}
+    while True:
+        children = {child for child, parent in pairs if parent in owned}
+        if children <= owned:
+            return sorted(owned - {pid}, reverse=True)
+        owned.update(children)
+
+
+async def _close_bridge(client: JsonRpcClient):
+    process = client.process
+    descendants = await _descendants(process.pid) if process and process.returncode is None else []
+    if process and process.returncode is None:
+        try:
+            await client.notify("cancel")
+            await asyncio.wait_for(process.wait(), 2)
+        except (TimeoutError, AgentProtocolError, BrokenPipeError):
+            pass
+        if os.name != "nt" and process.returncode is None:
+            descendants = list(set(descendants) | set(await _descendants(process.pid)))
+        if os.name == "nt" and process.returncode is None:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill", "/PID", str(process.pid), "/T", "/F",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            await killer.wait()
+    await client.close()
+    # Muse owns a detached process group; killing only the Node group is not
+    # enough after an interrupted handshake or a stalled SDK shutdown.
+    for pid in descendants:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _agent_event(row: dict) -> AgentEvent | None:
+    kind, item_id = row.get("kind"), str(row.get("id") or "")
+    if kind == "text_start":
+        return AgentEvent.agent_message_started(item_id=item_id)
+    if kind == "text_delta" and row.get("text"):
+        return AgentEvent.agent_message_delta(row["text"], item_id=item_id)
+    if kind == "text_end":
+        return AgentEvent.agent_message_completed(
+            row.get("text", ""), item_id=item_id,
+            source=row.get("source", "model_final"), status=row.get("status", "completed"),
+        )
+    if kind == "thinking":
+        return AgentEvent.thinking_chunk(
+            row.get("text", ""), item_id=item_id,
+            source="model_reasoning", lifecycle=row.get("lifecycle", "delta"),
+        )
+    if kind == "tool_start":
+        return AgentEvent.tool_call(item_id, row.get("name", "tool"), row.get("args", {}))
+    if kind == "tool_output":
+        return AgentEvent.tool_output_delta(item_id, row.get("text", ""), stream=row.get("stream", "stdout"))
+    if kind == "tool_end":
+        return AgentEvent.tool_result(
+            item_id, row.get("text", ""), is_error=row.get("status") == "failed",
+            status=row.get("status", "completed"),
+        )
+    return None
+
+
+def _usage(provider: str, usage: dict) -> dict:
+    if not usage or "input_tokens" in usage:
+        return usage
+    mapping = {"inputTokens": "input_tokens", "outputTokens": "output_tokens",
+               "cacheReadTokens": "cache_read_input_tokens", "cacheWriteTokens": "cache_creation_input_tokens",
+               "reasoningTokens": "reasoning_output_tokens"}
+    if provider in {"cursor", "muse"}:
+        return {target: usage[source] for source, target in mapping.items() if source in usage}
+    return usage
+
+
+async def _invoke_sdk(provider: str, spec: dict, *, action="run", prompt="", model="",
+                      session_id="", emit=None, approve=None, save_session=None, on_url=None) -> dict:
+    client = JsonRpcClient(_bridge_spec(spec))
+    try:
+        await client.start()
+        await client.notify("start", {
+            "provider": provider, "action": action, "spec": spec,
+            "prompt": prompt, "model": model, "session_id": session_id,
+        })
+        while True:
+            row = await client.notifications.get()
+            method, data = row.get("method"), row.get("params", {})
+            if method == "bridge/done":
+                if isinstance(data.get("usage"), dict):
+                    data["usage"] = _usage(provider, data["usage"])
+                return data
+            if method in {"bridge/error", "_transport/closed"}:
+                raise AgentProtocolError(data.get("message") or "Official SDK connection failed")
+            if method == "bridge/session" and save_session:
+                await save_session(data["id"])
+            elif method == "bridge/url" and on_url:
+                await on_url(data["url"])
+            elif method == "bridge/event" and emit:
+                event = _agent_event(data)
+                if event:
+                    await emit(event)
+            elif method == "bridge/approve":
+                answer = await await_client_response(client, approve(data.get("name", "tool"), data)) if approve else {"action": "reject"}
+                await client.respond(row["id"], answer)
+    finally:
+        await _close_bridge(client)
+
+
+async def run_cursor(spec: dict, **kwargs) -> dict:
+    return await _invoke_sdk("cursor", spec, **kwargs)
+
+
+async def run_muse(spec: dict, **kwargs) -> dict:
+    return await _invoke_sdk("muse", spec, **kwargs)
+
+
+async def probe_cursor(spec: dict) -> dict:
+    return await asyncio.wait_for(_invoke_sdk("cursor", spec, action="probe"), 30)
+
+
+async def probe_muse(spec: dict) -> dict:
+    return await asyncio.wait_for(_invoke_sdk("muse", spec, action="probe"), 30)
+
+
+async def start_cursor_login(spec: dict, on_url) -> dict:
+    return await _invoke_sdk("cursor", spec, action="login", on_url=on_url)
+
+
+async def logout_cursor(spec: dict) -> dict:
+    return await _invoke_sdk("cursor", spec, action="logout")

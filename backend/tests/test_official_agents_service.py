@@ -1,0 +1,422 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import json
+from pathlib import Path
+import sys
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from backend.services.official_agents_service import OfficialAgentError, OfficialAgentsService
+
+
+class NativeClient:
+    def __init__(self, *, signed_in=True):
+        self.initialize_result = {"userAgent": "codex/0.166.0", "agentInfo": {"version": "1.5.12"},
+            "agentCapabilities": {"auth": {"logout": True}}}
+        self.notifications = asyncio.Queue()
+        self.calls = []
+        self.signed_in = signed_in
+        self.closed = False
+
+    async def request(self, method, params=None, timeout=30):
+        self.calls.append((method, params))
+        if method == "account/read":
+            return {"account": {"type": "chatgpt", "email": "fixture@example.test"} if self.signed_in else None}
+        if method == "model/list":
+            return {"data": [{"id": "model-internal", "model": "model-real", "displayName": "Official model",
+                "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}], "nextCursor": None}
+        if method == "account/login/start":
+            return {"loginId": "native-login", "authUrl": "https://auth.openai.com/oauth/authorize?state=fixture"}
+        if method == "session/new":
+            return {"sessionId": "native-session", "configOptions": [{"id": "model", "options": [
+                {"group": "Google", "options": [{"value": "account-model", "name": "Account model"}]}]}]}
+        return {}
+
+    async def respond(self, request_id, result=None, error=None):
+        self.calls.append(("respond", {"id": request_id, "error": error}))
+
+
+def factory_for(client):
+    @asynccontextmanager
+    async def factory(spec):
+        try:
+            yield client
+        finally:
+            client.closed = True
+    return factory
+
+
+async def create_service(tmp_path, monkeypatch, provider="codex", client=None):
+    # No native profile, user's vault, or real login is opened by these tests.
+    import backend.official_agents.runtime as runtime
+    monkeypatch.setattr(runtime, "supports_execution", lambda value: value in {"codex", "antigravity", "grok", "kiro", "fx", "acp"})
+    service = OfficialAgentsService(state_dir=tmp_path / "state", client_factory=factory_for(client or NativeClient()))
+    result = await service.create({"provider": provider, "binary_path": sys.executable})
+    return service, result["connection"]["id"]
+
+
+async def settle(service, connection_id):
+    await service._tasks[connection_id]
+    return service.get_connection(connection_id)["connection"]
+
+
+@pytest.mark.asyncio
+async def test_catalog_configuration_and_rest_are_independent_of_conversations(tmp_path, monkeypatch):
+    service, connection_id = await create_service(tmp_path, monkeypatch)
+    assert {row["id"] for row in service.list_connections()["providers"]} == {
+        "codex", "claude", "cursor", "grok", "kiro", "opencode", "pi", "antigravity", "muse", "fx", "acp"}
+    from backend.api import routes_official_agents
+    monkeypatch.setattr(routes_official_agents, "get_official_agents_service", lambda: service)
+    app = FastAPI()
+    app.include_router(routes_official_agents.router)
+    with TestClient(app) as http:
+        response = http.get("/api/official-agents")
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["connections"][0]["id"] == connection_id
+        assert http.get("/api/official-agents/not-a-connection").status_code == 404
+        assert http.post("/api/official-agents", json={"provider": "invented"}).status_code == 400
+        assert http.post("/api/official-agents", json={"provider": "codex", "token": "not-saved"}).status_code == 422
+    persisted = json.loads(service.config_path.read_text())
+    assert set(persisted["connections"][0]) == {"id", "provider", "name", "binary_path", "enabled", "arguments"}
+    assert not service.get_connection(connection_id)["connection"]["can_run"]
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_refresh_uses_account_and_native_model_list(tmp_path, monkeypatch):
+    native = NativeClient()
+    service, connection_id = await create_service(tmp_path, monkeypatch, client=native)
+    result = await service.start(connection_id, "refresh")
+    assert result["connection"]["operation"]["status"] == "pending"
+    connection = await settle(service, connection_id)
+    assert native.calls == [("account/read", {}), ("model/list", {"cursor": None, "limit": 100})]
+    assert connection["auth"]["label"] == "fixture@example.test"
+    assert connection["models"][0]["id"] == "model-real"
+    assert connection["can_run"]
+    assert native.closed
+    assert "fixture@example.test" not in service.config_path.read_text()
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_signed_out_native_account_never_marks_connection_ready(tmp_path, monkeypatch):
+    native = NativeClient(signed_in=False)
+    service, connection_id = await create_service(tmp_path, monkeypatch, client=native)
+    await service.start(connection_id, "refresh")
+    connection = await settle(service, connection_id)
+    assert connection["auth"]["status"] == "signed_out"
+    assert connection["models"] == []
+    assert not connection["can_run"]
+    assert [method for method, _ in native.calls] == ["account/read"]
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_login_requires_matching_native_completion_and_cancel_cleans_owner(tmp_path, monkeypatch):
+    native = NativeClient()
+    service, connection_id = await create_service(tmp_path, monkeypatch, client=native)
+    first = await service.start(connection_id, "login")
+    await asyncio.sleep(0)
+    native.notifications.put_nowait({"method": "account/login/completed", "params": {"loginId": "other", "success": True}})
+    await asyncio.sleep(0)
+    assert not service._tasks[connection_id].done()
+    with pytest.raises(OfficialAgentError, match="已失效"):
+        await service.cancel(connection_id, "wrong-operation")
+    assert not service._tasks[connection_id].done()
+    await service.cancel(connection_id, first["connection"]["operation"]["id"])
+    assert ("account/login/cancel", {"loginId": "native-login"}) in native.calls
+    assert service.get_connection(connection_id)["connection"]["operation"]["status"] == "cancelled"
+    assert not service._operation_clients
+    assert native.closed
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_native_login_success_is_followed_by_real_account_and_models(tmp_path, monkeypatch):
+    native = NativeClient()
+    service, connection_id = await create_service(tmp_path, monkeypatch, client=native)
+    await service.start(connection_id, "login")
+    await asyncio.sleep(0)
+    native.notifications.put_nowait({"method": "account/login/completed", "params": {"loginId": "native-login", "success": True}})
+    connection = await settle(service, connection_id)
+    assert connection["operation"]["status"] == "completed"
+    assert connection["operation"]["authorization_url"] is None
+    assert connection["can_run"]
+    assert [method for method, _ in native.calls] == ["account/login/start", "account/read", "model/list"]
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_disable_stops_registered_native_sessions_and_invalidates_status(tmp_path, monkeypatch):
+    service, connection_id = await create_service(tmp_path, monkeypatch)
+    stopped = []
+    async def stop(): stopped.append(True)
+    service.register_session(connection_id, stop)
+    await service.update(connection_id, {"enabled": False})
+    assert stopped == [True]
+    assert not service.get_connection(connection_id)["connection"]["can_run"]
+    with pytest.raises(OfficialAgentError, match="停用"):
+        service.register_session(connection_id, stop)
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_managed_profiles_remove_competing_auth_and_preserve_user_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-ambient")
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture-ambient")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "user-codex"))
+    service, connection_id = await create_service(tmp_path, monkeypatch)
+    spec = service.connection_launch_spec(connection_id)
+    assert "OPENAI_API_KEY" not in spec["env"]
+    assert "GEMINI_API_KEY" not in spec["env"]
+    assert spec["env"]["CODEX_HOME"] != str(tmp_path / "user-codex")
+    assert not (tmp_path / "user-codex").exists()
+    assert spec["protocol"] == "codex"
+    assert "token" not in service.config_path.read_text().lower()
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_missing_binary_does_not_claim_installed_or_logged_in(tmp_path, monkeypatch):
+    service, connection_id = await create_service(tmp_path, monkeypatch)
+    await service.update(connection_id, {"binary_path": str(tmp_path / "absent")})
+    await service.start(connection_id, "refresh")
+    result = await settle(service, connection_id)
+    assert not result["runtime"]["available"]
+    assert result["operation"]["status"] == "error"
+    assert not result["can_run"]
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_real_code_child_and_session_validation(tmp_path, monkeypatch):
+    executable = tmp_path / "agy-fixture"
+    executable.write_text("#!" + sys.executable + "\nimport sys\nprint('https://accounts.google.com/o/oauth2/auth?state=expected&response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback',flush=True)\ncode=sys.stdin.readline().strip()\nsys.exit(0 if code == 'fixture-code' else 2)\n")
+    executable.chmod(0o700)
+    native = NativeClient()
+    service, connection_id = await create_service(tmp_path, monkeypatch, "antigravity", native)
+    await service.update(connection_id, {"binary_path": str(executable)})
+    started = await service.start(connection_id, "login")
+    operation_id = started["connection"]["operation"]["id"]
+    async with asyncio.timeout(5):
+        while not service.get_connection(connection_id)["connection"].get("operation", {}).get("requires_code"):
+            await asyncio.sleep(0.01)
+    with pytest.raises(OfficialAgentError, match="官方回调"):
+        await service.submit_code(connection_id, operation_id, "https://antigravity.google/oauth-callback?state=wrong&code=fixture-code")
+    await service.submit_code(connection_id, operation_id, "fixture-code")
+    connection = await settle(service, connection_id)
+    assert connection["operation"]["status"] == "completed"
+    assert connection["auth"]["status"] == "signed_in"
+    assert connection["models"][0]["id"] == "account-model"
+    assert [method for method, _ in native.calls] == ["authenticate", "session/new"]
+    assert not service._code_waiters
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_logout_uses_native_owner_after_stopping_sessions(tmp_path, monkeypatch):
+    native = NativeClient()
+    service, connection_id = await create_service(tmp_path, monkeypatch, client=native)
+    order = []
+    async def stop(): order.append("stopped")
+    service.register_session(connection_id, stop)
+    result = await service.logout(connection_id)
+    assert order == ["stopped"]
+    assert native.calls == [("account/logout", {})]
+    assert result["connection"]["auth"]["status"] == "signed_out"
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_immediate_cancel_never_leaves_pending_login(tmp_path, monkeypatch):
+    service, connection_id = await create_service(tmp_path, monkeypatch)
+    result = await service.start(connection_id, "login")
+    operation_id = result["connection"]["operation"]["id"]
+    await service.cancel(connection_id, operation_id)
+    assert service.get_connection(connection_id)["connection"]["operation"]["status"] == "cancelled"
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_native_transport_handshake_and_profile_env_end_to_end(tmp_path, monkeypatch):
+    executable = tmp_path / "codex-fixture"
+    executable.write_text("#!" + sys.executable + '''
+import json,os,sys
+assert sys.argv[1:] == ["app-server"]
+assert "OPENAI_API_KEY" not in os.environ
+assert "official-agents/codex" in os.environ["CODEX_HOME"]
+for line in sys.stdin:
+    request=json.loads(line)
+    method=request["method"]
+    if "id" not in request: continue
+    result={}
+    if method=="initialize": result={"userAgent":"codex/0.166.0"}
+    elif method=="account/read": result={"account":{"type":"chatgpt","email":"native@example.test"}}
+    elif method=="model/list": result={"data":[{"model":"native-model","displayName":"Native model"}]}
+    print(json.dumps({"id":request["id"],"result":result}),flush=True)
+''')
+    executable.chmod(0o700)
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-must-not-leak")
+    service, connection_id = await create_service(tmp_path, monkeypatch)
+    service._client_factory = None
+    await service.update(connection_id, {"binary_path": str(executable)})
+    await service.start(connection_id, "refresh")
+    connection = await settle(service, connection_id)
+    assert connection["operation"]["status"] == "completed"
+    assert connection["runtime"]["version"] == "0.166.0"
+    assert connection["auth"]["label"] == "native@example.test"
+    assert connection["models"][0]["id"] == "native-model"
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_auth_methods_are_native_and_url_consent_belongs_to_exact_login(tmp_path, monkeypatch):
+    from backend.official_agents.transport import AgentProtocolError
+    class NativeAcp(NativeClient):
+        def __init__(self):
+            super().__init__(signed_in=False)
+            self.initialize_result["authMethods"] = [
+                {"id": "browser", "name": "Native OAuth"},
+                {"id": "terminal", "name": "Terminal", "type": "terminal", "args": ["login", "space arg"]},
+                {"id": "key", "name": "Key", "type": "env_var", "vars": [{"name": "FIXTURE_KEY"}], "link": "https://fixture.test/keys"}]
+            self.consent = asyncio.Future()
+        async def request(self, method, params=None, timeout=30):
+            if method == "authenticate":
+                self.calls.append((method, params))
+                self.notifications.put_nowait({"id": "tool", "method": "fs/write_text_file", "params": {}})
+                self.notifications.put_nowait({"id": "url", "method": "elicitation/create", "params": {
+                    "mode": "url", "elicitationId": "native-interaction", "url": "https://fixture.test/login"}})
+                assert await self.consent == "accept"
+                self.signed_in = True
+                return {}
+            if method == "session/new" and not self.signed_in:
+                raise AgentProtocolError("Authentication required", code=-32000)
+            return await super().request(method, params, timeout)
+        async def respond(self, request_id, result=None, error=None):
+            await super().respond(request_id, result, error)
+            if request_id == "url": self.consent.set_result(result["action"])
+    native = NativeAcp()
+    service, connection_id = await create_service(tmp_path, monkeypatch, "acp", native)
+    await service.start(connection_id, "refresh")
+    refreshed = await settle(service, connection_id)
+    assert refreshed["auth"]["status"] == "signed_out"
+    assert not refreshed["can_run"]
+    methods = refreshed["auth"]["methods"]
+    assert [method["type"] for method in methods] == ["agent", "terminal", "env_var"]
+    assert methods[1]["command"].endswith("login 'space arg'")
+    assert methods[2]["env_var_names"] == ["FIXTURE_KEY"]
+    for invalid in ("key", "terminal", "not-advertised"):
+        with pytest.raises(OfficialAgentError): await service.start(connection_id, "login", invalid)
+    started = await service.start(connection_id, "login", "browser")
+    operation_id = started["connection"]["operation"]["id"]
+    async with asyncio.timeout(5):
+        while not service._consent_waiters: await asyncio.sleep(0.001)
+    pending = service.get_connection(connection_id)["connection"]["operation"]
+    assert pending["requires_consent"]
+    assert pending["authorization_url"] == "https://fixture.test/login"
+    with pytest.raises(OfficialAgentError): await service.respond_login(connection_id, "wrong", "native-interaction", "accept")
+    with pytest.raises(OfficialAgentError): await service.respond_login(connection_id, operation_id, "wrong", "accept")
+    assert not native.consent.done()
+    await service.respond_login(connection_id, operation_id, "native-interaction", "accept")
+    completed = await settle(service, connection_id)
+    assert completed["operation"]["status"] == "completed"
+    assert completed["can_run"]
+    assert ("authenticate", {"methodId": "browser"}) in native.calls
+    assert any(method == "respond" and params["id"] == "tool" and params["error"]["code"] == -32601 for method, params in native.calls)
+    assert not service._consent_waiters
+    assert service.get_connection_config(connection_id)["auth_method_id"] == "browser"
+    assert service.connection_launch_spec(connection_id)["auth_method_id"] == "browser"
+    restored = OfficialAgentsService(state_dir=service.state_dir)
+    assert restored.connection_launch_spec(connection_id)["auth_method_id"] == "browser"
+    await restored.close()
+    assert "fixture.test/login" not in service.config_path.read_text()
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_rechecks_advertised_methods_before_authenticate(tmp_path, monkeypatch):
+    native = NativeClient()
+    native.initialize_result["authMethods"] = [{"id": "browser", "name": "Native OAuth"}]
+    service, connection_id = await create_service(tmp_path, monkeypatch, "acp", native)
+    await service.start(connection_id, "refresh")
+    await settle(service, connection_id)
+    native.initialize_result["authMethods"] = []
+    await service.start(connection_id, "login", "browser")
+    connection = await settle(service, connection_id)
+    assert connection["operation"]["status"] == "error"
+    assert "不再提供" in connection["error"]
+    assert not any(method == "authenticate" for method, _ in native.calls)
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_exit_during_browser_consent_does_not_leave_login_waiting(tmp_path, monkeypatch):
+    from backend.official_agents.transport import AgentProtocolError
+    exit_now = asyncio.Event()
+    class ExitingAcp(NativeClient):
+        async def request(self, method, params=None, timeout=30):
+            if method == "authenticate":
+                self.notifications.put_nowait({"id": "url", "method": "elicitation/create", "params": {
+                    "mode": "url", "elicitationId": "native-interaction", "url": "https://fixture.test/login"}})
+                await exit_now.wait()
+                raise AgentProtocolError("Fixture process exited")
+            return await super().request(method, params, timeout)
+    native = ExitingAcp()
+    native.initialize_result["authMethods"] = [{"id": "browser", "name": "Native OAuth"}]
+    service, connection_id = await create_service(tmp_path, monkeypatch, "acp", native)
+    await service.start(connection_id, "refresh")
+    await settle(service, connection_id)
+    await service.start(connection_id, "login", "browser")
+    async with asyncio.timeout(5):
+        while not service._consent_waiters: await asyncio.sleep(0.001)
+        exit_now.set()
+        connection = await settle(service, connection_id)
+    assert connection["operation"]["status"] == "error"
+    assert not connection["operation"]["requires_consent"]
+    assert not service._consent_waiters
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_arguments_remain_literal_and_executable_changes_clear_auth_method(tmp_path, monkeypatch):
+    service, connection_id = await create_service(tmp_path, monkeypatch, "acp")
+    literal = [" leading", "trailing ", " both ", "", "--label=a b"]
+    await service.update(connection_id, {"arguments": literal})
+    assert service.get_connection_config(connection_id)["arguments"] == literal
+    assert service.connection_launch_spec(connection_id)["args"] == literal
+    rows = service._read()
+    rows[0]["auth_method_id"] = "fixture-auth"
+    service._write(rows)
+    await service.update(connection_id, {"name": "renamed"})
+    assert service.connection_launch_spec(connection_id)["auth_method_id"] == "fixture-auth"
+    await service.update(connection_id, {"arguments": ["new"]})
+    assert "auth_method_id" not in service.connection_launch_spec(connection_id)
+    for invalid in (["line\nbreak"], ["null\0byte"], [42]):
+        with pytest.raises(OfficialAgentError): await service.update(connection_id, {"arguments": invalid})
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_connection_mutation_blocks_new_session_while_existing_session_stops(tmp_path, monkeypatch):
+    service, connection_id = await create_service(tmp_path, monkeypatch)
+    stopping, release = asyncio.Event(), asyncio.Event()
+    async def stop():
+        stopping.set()
+        await release.wait()
+    service.register_session(connection_id, stop)
+    update = asyncio.create_task(service.update(connection_id, {"enabled": False}))
+    await asyncio.wait_for(stopping.wait(), 5)
+    assert service.get_connection_config(connection_id)["enabled"] is True
+    with pytest.raises(OfficialAgentError, match="正在更新") as error:
+        service.register_session(connection_id, lambda: None)
+    assert error.value.status_code == 409
+    release.set()
+    await update
+    assert service.get_connection_config(connection_id)["enabled"] is False
+    assert not service._sessions
+    await service.close()

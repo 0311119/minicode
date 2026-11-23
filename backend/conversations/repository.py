@@ -667,6 +667,9 @@ class ConversationRepository:
             # source owner's mutable plan.
             from backend.agent.plans import cleanup_plan_file, copy_plan_for_fork
 
+            from backend.official_agents.session_store import OfficialSessionStore
+            official_sessions = OfficialSessionStore(self)
+
             copied_plan_path = None
             try:
                 _new_slug, copied_plan_path = copy_plan_for_fork(
@@ -674,10 +677,12 @@ class ConversationRepository:
                     clone.context_snapshot,
                     clone.execution_cwd or source.execution_cwd or None,
                 )
+                official_sessions.clone(source.id, clone.id)
                 self._commit_record(clone)
             except Exception:
                 if attach_to_source:
                     self.delete_conversation(clone.id, lifecycle_lock=clone_lock)
+                official_sessions.delete(clone.id)
                 cleanup_plan_file(copied_plan_path)
                 raise
             self._cache_record(clone)
@@ -720,6 +725,11 @@ class ConversationRepository:
             if source.merged_into_conversation_id and source.merged_into_conversation_id != target.id:
                 return source, target, "already_merged_elsewhere"
 
+            from backend.official_agents.session_store import OfficialSessionStore
+            official_sessions = OfficialSessionStore(self)
+            if not official_sessions.merge_compatible(source.id, target.id):
+                return source, target, "official_agent_mismatch"
+
             source_messages = copy.deepcopy(source.transcript)
             rebind_transcript_turn_diffs(source_messages, target.id)
             target_messages = target.transcript
@@ -760,6 +770,7 @@ class ConversationRepository:
             source.merged_into_conversation_id = target.id
             source.merged_at = target.updated_at
             source.updated_at = target.updated_at
+            official_sessions.reset_native_session(target.id)
             self._commit_record(target)
             self._commit_record(source)
             self._cache_record(target)
@@ -998,6 +1009,11 @@ class ConversationRepository:
                             path,
                             exc,
                         )
+            from backend.official_agents.session_store import OfficialSessionStore
+            try:
+                OfficialSessionStore(self).delete(conversation_id)
+            except OSError:
+                logger.warning("Failed to remove official agent binding for %s", conversation_id, exc_info=True)
             return True
 
     def append_transcript_message(
