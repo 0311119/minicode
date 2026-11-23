@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 
 
-NON_NOTICE_SUFFIXES = {".py", ".pyc", ".pyo", ".js", ".cjs", ".mjs"}
+NON_NOTICE_SUFFIXES = {".py", ".pyc", ".pyo", ".js", ".cjs", ".mjs", ".ts", ".tsx"}
 
 
 class LicenseHtmlText(HTMLParser):
@@ -59,9 +59,10 @@ def notice_text(path: Path) -> str:
 
 
 def package_notices(directory: Path) -> list[Path]:
-    files = [file for file in directory.iterdir() if file.is_file() and notice_file(file)]
-    for folder in (directory / "licenses", directory / "LICENSES"):
-        if folder.is_dir():
+    entries = list(directory.iterdir())
+    files = [file for file in entries if file.is_file() and notice_file(file)]
+    for folder in entries:
+        if folder.name.casefold() == "licenses" and folder.is_dir():
             files.extend(file for file in folder.rglob("*") if file.is_file()
                 and "__pycache__" not in file.parts and file.suffix.casefold() not in NON_NOTICE_SUFFIXES)
     return sorted(set(files), key=lambda file: str(file).casefold())

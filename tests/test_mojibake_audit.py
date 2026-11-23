@@ -121,9 +121,10 @@ def test_high_risk_mojibake_audit_covers_agent_product_surfaces() -> None:
     assert nonexistent == []
 
 
-def test_license_collection_keeps_documents_and_excludes_executable_helpers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("directory_name", ["licenses", "LICENSES", "Licenses"])
+def test_license_collection_keeps_documents_and_excludes_executable_helpers(tmp_path: Path, directory_name: str) -> None:
     collector = runpy.run_path("desktop/scripts/collect-third-party-notices.py")
-    licenses = tmp_path / "licenses"
+    licenses = tmp_path / directory_name
     cache = licenses / "__pycache__"
     cache.mkdir(parents=True)
     primary = tmp_path / "LICENSE"
