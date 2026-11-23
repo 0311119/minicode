@@ -20,7 +20,6 @@ from .layout import PLUGIN_MANIFEST_DIRECTORY, MARKETPLACE_MANIFEST_FILENAME, pl
 from .materializer import (
     MaterializationError,
     MaterializedSource,
-    _split_ref,
     is_safe_marketplace_name,
     materialize_source,
     parse_marketplace_source,
@@ -780,9 +779,8 @@ class MarketplaceRegistry:
         sparse_paths: Iterable[str] = (), policy: Any | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Add a desktop marketplace using its manifest's declared identity."""
-        base, inline_ref = _split_ref(source.strip())
-        parsed = parse_marketplace_source(base)
-        ref = (ref_name or inline_ref or "").strip()
+        parsed = parse_marketplace_source(source.strip())
+        ref = (ref_name or parsed.ref or "").strip()
         paths = tuple(sparse_paths)
         if parsed.kind not in {"directory", "git"}:
             raise ValueError("expected a GitHub repo, Git URL, or local marketplace folder")

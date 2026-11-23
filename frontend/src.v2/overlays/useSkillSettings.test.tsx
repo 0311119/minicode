@@ -91,6 +91,24 @@ it("refreshes the Marketplace inventory with its existing include-projects GET o
     && !init.method && init.cache === "no-store")).toBe(true);
 });
 
+it("defers the inventory read when a pending change completes on a hidden page", async () => {
+  const write = deferred();
+  let changed = false;
+  mocks.fetch.mockImplementation((_url, init) => init?.method === "PUT" ? write.promise : Promise.resolve(response(payload("C:/A", changed))));
+  const view = renderHook(({ active }) => useSkillSettings(active), { initialProps: { active: true } });
+  await waitFor(() => expect(view.result.current.skills).toHaveLength(1));
+  let mutation!: Promise<void>;
+  act(() => { mutation = view.result.current.toggle(user); });
+  view.rerender({ active: false });
+  changed = true;
+  await act(async () => { write.resolve(response(payload("C:/A", true))); await mutation; });
+  expect(mocks.fetch).toHaveBeenCalledTimes(2);
+  expect(view.result.current.pendingPath).toBe("");
+  view.rerender({ active: true });
+  await waitFor(() => expect(view.result.current.skills[0].enabled).toBe(false));
+  expect(mocks.fetch).toHaveBeenCalledTimes(3);
+});
+
 it.each(["workspace", "base", "token"] as const)("keeps a notification-triggered old read out of the new %s owner", async field => {
   const old = deferred();
   let reads = 0;

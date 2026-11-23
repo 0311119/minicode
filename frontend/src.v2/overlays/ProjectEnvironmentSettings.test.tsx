@@ -77,10 +77,53 @@ it("aborts the old setup and does not append its late stream to the new owner", 
   await waitFor(() => expect(signal).toBeTruthy());
   await act(async () => { stream.enqueue(new TextEncoder().encode('{"output":"old output"}\n')); });
   await screen.findByText("old output");
-  await act(async () => { useAppStore.setState({ conversationId: "two" }); });
+  await act(async () => {
+    stream.enqueue(new TextEncoder().encode('{"output":"late old output"}\n{"exit_code":0}\n'));
+    useAppStore.setState({ conversationId: "two" });
+  });
   await screen.findByText("/target/npm install");
   expect(signal?.aborted).toBe(true);
-  await act(async () => { stream.enqueue(new TextEncoder().encode('{"output":"late old output"}\n{"exit_code":0}\n')); stream.close(); });
   expect(screen.queryByText(/old output/)).toBeNull();
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+
+it.each([0, 7])("consumes an unterminated final setup event and releases the reader (exit=%s)", async (exitCode) => {
+  const body = new Response(`{"output":"installed output"}\n{"exit_code":${exitCode}}`);
+  vi.mocked(fetch).mockImplementation(async (_url, init) => init?.method === "POST" ? body : new Response(JSON.stringify(status())));
+  render(<ProjectEnvironmentSettings workspaceRoot={root} />);
+  await screen.findByText("/target/npm install");
+  fireEvent.click(screen.getByRole("button", { name: "运行" }));
+  if (exitCode) expect((await screen.findByRole("alert")).textContent).toBe("命令退出码 7");
+  else { await screen.findByText(/已完成/); expect(screen.queryByRole("alert")).toBeNull(); }
+  expect(body.body?.locked).toBe(false);
+  expect(screen.queryByRole("button", { name: "取消 安装 Node.js 依赖" })).toBeNull();
+});
+
+it("cancels an idle setup stream, releases its reader and permits retry", async () => {
+  const cancel = vi.fn();
+  const body = new Response(new ReadableStream({ cancel }));
+  vi.mocked(fetch).mockImplementation(async (_url, init) => init?.method === "POST" ? body : new Response(JSON.stringify(status())));
+  render(<ProjectEnvironmentSettings workspaceRoot={root} />);
+  await screen.findByText("/target/npm install");
+  fireEvent.click(screen.getByRole("button", { name: "运行" }));
+  const cancelButton = await screen.findByRole("button", { name: "取消 安装 Node.js 依赖" });
+  fireEvent.click(cancelButton);
+  expect((await screen.findByRole("alert")).textContent).toBe("已取消初始化。");
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(body.body?.locked).toBe(false);
+  expect(screen.getByRole("button", { name: "运行" })).toHaveProperty("disabled", false);
+});
+
+it("does not start setup from a confirmation resolved after unmount and opens only one confirmation", async () => {
+  let confirm!: (value: boolean) => void;
+  vi.mocked(showConfirm).mockImplementationOnce(() => new Promise(resolve => { confirm = resolve; }));
+  const view = render(<ProjectEnvironmentSettings workspaceRoot={root} />);
+  await screen.findByText("/target/npm install");
+  fireEvent.click(screen.getByRole("button", { name: "运行" }));
+  fireEvent.click(screen.getByRole("button", { name: "运行" }));
+  expect(showConfirm).toHaveBeenCalledTimes(1);
+  view.unmount();
+  await act(async () => confirm(true));
+  expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
 });

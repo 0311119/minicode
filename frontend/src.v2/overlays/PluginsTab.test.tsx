@@ -50,7 +50,8 @@ vi.mock("../chat/messages/MarkdownRenderer", () => ({ MarkdownRenderer: ({ conte
 
 describe("PluginsTab loading", () => {
   beforeEach(() => {
-    useAppStore.setState({ workingDirectory: "", mcpServers: [] });
+    useAppStore.setState({ workingDirectory: "", mcpServers: [], settingsOpen: false, skillsMarketplaceOpen: false,
+      skillsMarketplaceSelectedCategoryId: null, skillsMarketplaceSelectedPluginId: null, skillsMarketplaceReturnTarget: "app" });
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("boom")));
   });
 
@@ -293,6 +294,65 @@ describe("PluginsTab loading", () => {
     await waitFor(() => expect(fetch).toHaveBeenCalledWith("http://test.local/api/plugins/marketplaces", expect.objectContaining({ method: "POST", body: JSON.stringify({ source: "org/plugins", ref_name: "release", sparse_paths: [".agents/plugins", "plugins/review", "plugins/build"], workspace_root: "" }) })));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(pushToast).toHaveBeenCalledWith("已添加插件市场：team", "success");
+  });
+
+  it.each([false, true])("opens the added marketplace's actual personal directory from settings (list read fails: %s)", async failReload => {
+    const marketplace = { name: "new-team", directory: "personal", status: "ready", source: {},
+      plugins: [{ id: "review@new-team", name: "review", interface: { displayName: "New review" } }] };
+    const other = { name: "other-team", directory: "personal", status: "ready", source: {},
+      plugins: [{ id: "other@other-team", name: "other" }] };
+    let added = false;
+    let failedRead = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") { added = true; return Response.json({ marketplace, already_added: false }); }
+      if (added && failReload && !failedRead && new URL(String(input)).pathname.endsWith("/marketplaces")) {
+        failedRead = true;
+        return new Response("marketplace read failed", { status: 500 });
+      }
+      return Response.json(new URL(String(input)).pathname.endsWith("/marketplaces")
+        ? { marketplaces: added ? [other, marketplace] : [other] } : { plugins: [] });
+    }));
+    useAppStore.setState({ settingsOpen: true });
+    const settings = render(<PluginsTab managedToolbar marketplaceRequest={1} />);
+    fireEvent.change(screen.getByRole("textbox", { name: "来源", exact: true }), { target: { value: "org/new-team" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加市场", exact: true }));
+    await waitFor(() => expect(useAppStore.getState().skillsMarketplaceOpen).toBe(true));
+    expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, skillsMarketplaceTab: "plugins",
+      skillsMarketplaceReturnTarget: "settings", skillsMarketplaceSelectedCategoryId: "new-team" });
+    if (failReload) {
+      expect(pushToast).toHaveBeenCalledWith("插件市场已添加，但目录刷新失败。", "warning");
+      expect(pushToast).not.toHaveBeenCalledWith("已添加插件市场：new-team", "success");
+    }
+    settings.unmount();
+    render(<PluginsTab catalog />);
+    expect(await screen.findByRole("button", { name: "查看插件详情 review@new-team" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "查看插件详情 other@other-team" })).toBeNull();
+    expect(screen.getByRole("heading", { level: 1, name: "new-team" })).toBeTruthy();
+  });
+
+  it("reports a committed marketplace upgrade with a failed list read and retries only that read", async () => {
+    const marketplace = { name: "team", status: "ready", source: { source: "git", url: "https://example.com/team.git" }, plugins: [] };
+    let upgraded = false;
+    let failRead = true;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") { upgraded = true; return Response.json({ marketplace }); }
+      if (new URL(String(input)).pathname.endsWith("/marketplaces")) {
+        return upgraded && failRead ? new Response("marketplace read failed", { status: 500 }) : Response.json({ marketplaces: [marketplace] });
+      }
+      return Response.json({ plugins: [] });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<PluginsTab managedView="marketplaces" />);
+    const upgrade = await screen.findByRole("button", { name: "升级插件市场 team" });
+    await waitFor(() => expect(upgrade).toHaveProperty("disabled", false));
+    fireEvent.click(upgrade);
+    await waitFor(() => expect(pushToast).toHaveBeenCalledWith("插件市场已更新，但目录刷新失败。", "warning"));
+    expect(pushToast).not.toHaveBeenCalledWith("插件目录已同步", "success");
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", expect.stringContaining("marketplace read failed"));
+    failRead = false;
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByRole("button", { name: "升级插件市场 team" })).toBeTruthy();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
   });
 
   it("shows marketplace errors only for the failed request while preserving the entered form", async () => {

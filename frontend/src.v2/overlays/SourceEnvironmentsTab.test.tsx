@@ -212,3 +212,28 @@ it("ignores a hidden editor read and retains the editor draft loaded after reope
   await act(async () => finish(response({ ...saved, environment: { version: 1, name: "Late document", setup: { script: "" }, cleanup: { script: "" }, actions: [] } })));
   expect(screen.getByRole("textbox", { name: "环境名称" })).toHaveProperty("value", "New draft");
 });
+
+
+it("keeps a pending save locked through hiding and reopening the editor", async () => {
+  const handler = fetchSettings.getMockImplementation()!;
+  let finishSave!: () => void;
+  fetchSettings.mockImplementation((input, init) => {
+    if (init?.method === "PUT" && !new URL(input).pathname.endsWith("/selection")) {
+      return new Promise<Response>(resolve => { finishSave = () => resolve(handler(input, init)); });
+    }
+    return handler(input, init);
+  });
+  const view = render(<SourceEnvironmentsTab />);
+  await createEnvironment();
+  fireEvent.change(screen.getByRole("textbox", { name: "设置脚本 · default" }), { target: { value: "authored setup" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  view.rerender(<SourceEnvironmentsTab active={false} />);
+  view.rerender(<SourceEnvironmentsTab active />);
+  expect(screen.getByRole("textbox", { name: "设置脚本 · default" })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "正在保存…" })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("textbox", { name: "设置脚本 · default" })).toHaveProperty("value", "authored setup");
+  await act(async () => finishSave());
+  await screen.findByRole("button", { name: "编辑环境 App" });
+  expect(fetchSettings.mock.calls.filter(([input, init]) => init?.method === "PUT" && !new URL(input).pathname.endsWith("/selection"))).toHaveLength(1);
+  expect(useAppStore.getState().draft).toBe("untouched conversation draft");
+});

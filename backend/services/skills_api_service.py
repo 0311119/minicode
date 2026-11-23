@@ -8,6 +8,7 @@ from backend.atomic_io import canonical_file_path_key
 from backend.async_cleanup import to_thread_cancel_safe
 from backend.config import SETTINGS_FILE, _update_settings_json
 from backend.hooks.runtime import raise_if_config_change_blocked, run_config_change_hook
+from backend.skills.loader import SkillDiscoveryCache
 
 from backend.skills.marketplace import (
     bundled_skills_marketplace,
@@ -21,7 +22,8 @@ MarketplaceLoader = Callable[..., Awaitable[dict[str, Any]]]
 
 
 def skills_settings_payload(*, skill_manager: Any, workspace_root: str = "", include_projects: bool = False) -> dict[str, Any]:
-    snapshot = skill_manager.snapshot(workspace_root or None)
+    discovery_cache = SkillDiscoveryCache()
+    snapshot = skill_manager.snapshot(workspace_root or None, discovery_cache=discovery_cache)
     inventory = snapshot.list_settings()
     skills = [{**skill, "uninstall_name": user_skill_uninstall_name(skill["path"])}
         for skill in inventory if skill["source_level"] != "plugin"]
@@ -47,7 +49,7 @@ def skills_settings_payload(*, skill_manager: Any, workspace_root: str = "", inc
 
         def project_skills(item: tuple[str, str, str]) -> list[dict[str, Any]]:
             root, group_id, group_name = item
-            project = snapshot.snapshot(root, force_reload=True)
+            project = snapshot.snapshot(root, force_reload=True, discovery_cache=discovery_cache)
             return [scoped(skill, root, group_id, group_name) for skill in project.list_settings(source_level="workspace")]
 
         if other_roots:

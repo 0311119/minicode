@@ -1165,6 +1165,7 @@
   "添加环境变量": "Add environment variable",
   "环境变量名称": "Environment variable name",
   "名称": "Name",
+  "描述": "Description",
   "值": "Value",
   "未设置固定环境变量": "No fixed environment variables",
   "环境变量透传": "Environment variable passthrough",

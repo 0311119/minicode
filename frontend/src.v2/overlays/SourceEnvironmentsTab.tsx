@@ -43,6 +43,7 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
   const [revision, setRevision] = useState(0);
   const [createOnLoad, setCreateOnLoad] = useState(false);
   const readOperation = useRef<AbortController | null>(null);
+  const writePending = useRef(false);
   const draft = editPath ? drafts[editPath] : null;
   useEffect(() => {
     if (!active) return;
@@ -62,7 +63,7 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
     return () => controller.abort();
   }, [active, project, currentRoot, revision]);
   useEffect(() => {
-    if (!active) { readOperation.current?.abort(); setBusy(false); }
+    if (!active) { readOperation.current?.abort(); if (!writePending.current) setBusy(false); }
     return () => readOperation.current?.abort();
   }, [active, project?.path]);
   useEffect(() => {
@@ -89,6 +90,8 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
     setRevision(value => value + 1);
   };
   const save = async () => {
+    if (writePending.current) return;
+    writePending.current = true;
     const submitted = draft!;
     const submittedProject = project!;
     setBusy(true); setError("");
@@ -100,7 +103,7 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
       setSummaryPath(saved.config_path);
       setEditPath(null);
     } catch (reason) { setError(String(reason)); }
-    finally { setBusy(false); }
+    finally { writePending.current = false; setBusy(false); }
   };
   const createEnvironment = () => {
     const path = info!.configs.length ? info!.default_config_path.replace(/environment\.toml$/, `environment-${crypto.randomUUID()}.toml`) : info!.default_config_path;

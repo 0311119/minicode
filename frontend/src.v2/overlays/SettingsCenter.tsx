@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   CalendarClock,
   Cpu,
@@ -23,13 +23,13 @@ import {
   type LLMSettingsPayload,
   toUiProvider,
 } from "./settingsShared";
-import { GeneralTab } from "./GeneralTab";
-import { FeatureFlagsTab } from "./FeatureFlagsTab";
-import { PluginsTab, PluginSettingsToolbar } from "./PluginsTab";
+import { GeneralTab as GeneralTabComponent } from "./GeneralTab";
+import { FeatureFlagsTab as FeatureFlagsTabComponent } from "./FeatureFlagsTab";
+import { PluginsTab as PluginsTabComponent, PluginSettingsToolbar } from "./PluginsTab";
 import { formatSettingsLoadError } from "./settingsLoad";
 import { SETTINGS_OPTIONS, rankSettingsSearchResults, settingsPanelTab } from "./settingsSearch";
 import { formatShortcut, isCodeShortcut, SHORTCUT_DEFINITIONS } from "../lib/keyboard-shortcuts";
-import { ImportSettingsTab } from "./ImportSettingsTab";
+import { ImportSettingsTab as ImportSettingsTabComponent } from "./ImportSettingsTab";
 import { createPetChat } from "../pets/createPetChat";
 import { SourcePetIcon } from "../pets/SourcePetIcon";
 import { usePluginsFeature } from "../hooks/usePluginsFeature";
@@ -39,27 +39,32 @@ import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import { AppshotsSourceIcon } from "../lib/appshot-source-icons";
 import { useAppshotsAvailability, useAppshotsState } from "../desktop/appshots";
 
-const OpenSourceLicenses = lazy(() => import("./OpenSourceLicenses").then(m => ({ default: m.OpenSourceLicenses })));
-const VoiceSettings = lazy(() => import("./VoiceSettings").then(m => ({ default: m.VoiceSettings })));
-const AppearanceTab = lazy(() => import("./AppearanceTab").then(m => ({ default: m.AppearanceTab })));
-const PersonalizationTab = lazy(() => import("./PersonalizationTab").then(m => ({ default: m.PersonalizationTab })));
-const AppshotsTab = lazy(() => import("./AppshotsTab").then(m => ({ default: m.AppshotsTab })));
-const BrowserIntegrationTab = lazy(() => import("./BrowserIntegrationTab").then(m => ({ default: m.BrowserIntegrationTab })));
-const ArchivedTab = lazy(() => import("./ArchivedTab").then(m => ({ default: m.ArchivedTab })));
-const WorkspaceGitTab = lazy(() => import("./WorkspaceGitTab").then(m => ({ default: m.WorkspaceGitTab })));
-const ShortcutsTab = lazy(() => import("./ShortcutsTab").then(m => ({ default: m.ShortcutsTab })));
-const ProviderTab = lazy(() => import("./ProviderTab").then(m => ({ default: m.ProviderTab })));
-const ConnectorsTab = lazy(() => import("./ConnectorsTab").then(m => ({ default: m.ConnectorsTab })));
-const ConnectionsTab = lazy(() => import("./ConnectionsTab").then(m => ({ default: m.ConnectionsTab })));
-const SchedulerTab = lazy(() => import("./SchedulerTab").then(m => ({ default: m.SchedulerTab })));
-const SourceEnvironmentsTab = lazy(() => import("./SourceEnvironmentsTab").then(m => ({ default: m.SourceEnvironmentsTab })));
-const SkillsTab = lazy(() => import("./SkillsTab").then(m => ({ default: m.SkillsTab })));
-const ConfigTab = lazy(() => import("./ConfigTab").then(m => ({ default: m.ConfigTab })));
-const HooksTab = lazy(() => import("./HooksTab").then(m => ({ default: m.HooksTab })));
-const StorageTab = lazy(() => import("./StorageTab").then(m => ({ default: m.StorageTab })));
-const WorktreesTab = lazy(() => import("./WorktreesTab").then(m => ({ default: m.WorktreesTab })));
-const SourcePetsTab = lazy(() => import("./SourcePetsTab").then(m => ({ default: m.SourcePetsTab })));
-const ComputerUseSettings = lazy(() => import("./ComputerUseSettings").then(m => ({ default: m.ComputerUseSettings })));
+const OpenSourceLicenses = lazy(() => import("./OpenSourceLicenses").then(m => ({ default: memo(m.OpenSourceLicenses) })));
+const VoiceSettings = lazy(() => import("./VoiceSettings").then(m => ({ default: memo(m.VoiceSettings) })));
+const AppearanceTab = lazy(() => import("./AppearanceTab").then(m => ({ default: memo(m.AppearanceTab) })));
+const PersonalizationTab = lazy(() => import("./PersonalizationTab").then(m => ({ default: memo(m.PersonalizationTab) })));
+const AppshotsTab = lazy(() => import("./AppshotsTab").then(m => ({ default: memo(m.AppshotsTab) })));
+const BrowserIntegrationTab = lazy(() => import("./BrowserIntegrationTab").then(m => ({ default: memo(m.BrowserIntegrationTab) })));
+const ArchivedTab = lazy(() => import("./ArchivedTab").then(m => ({ default: memo(m.ArchivedTab) })));
+const WorkspaceGitTab = lazy(() => import("./WorkspaceGitTab").then(m => ({ default: memo(m.WorkspaceGitTab) })));
+const ShortcutsTab = lazy(() => import("./ShortcutsTab").then(m => ({ default: memo(m.ShortcutsTab) })));
+const ProviderTab = lazy(() => import("./ProviderTab").then(m => ({ default: memo(m.ProviderTab) })));
+const ConnectorsTab = lazy(() => import("./ConnectorsTab").then(m => ({ default: memo(m.ConnectorsTab) })));
+const ConnectionsTab = lazy(() => import("./ConnectionsTab").then(m => ({ default: memo(m.ConnectionsTab) })));
+const SchedulerTab = lazy(() => import("./SchedulerTab").then(m => ({ default: memo(m.SchedulerTab) })));
+const SourceEnvironmentsTab = lazy(() => import("./SourceEnvironmentsTab").then(m => ({ default: memo(m.SourceEnvironmentsTab) })));
+const SkillsTab = lazy(() => import("./SkillsTab").then(m => ({ default: memo(m.SkillsTab) })));
+const ConfigTab = lazy(() => import("./ConfigTab").then(m => ({ default: memo(m.ConfigTab) })));
+const HooksTab = lazy(() => import("./HooksTab").then(m => ({ default: memo(m.HooksTab) })));
+const StorageTab = lazy(() => import("./StorageTab").then(m => ({ default: memo(m.StorageTab) })));
+const WorktreesTab = lazy(() => import("./WorktreesTab").then(m => ({ default: memo(m.WorktreesTab) })));
+const SourcePetsTab = lazy(() => import("./SourcePetsTab").then(m => ({ default: memo(m.SourcePetsTab) })));
+const ComputerUseSettings = lazy(() => import("./ComputerUseSettings").then(m => ({ default: memo(m.ComputerUseSettings) })));
+
+const GeneralTab = memo(GeneralTabComponent);
+const FeatureFlagsTab = memo(FeatureFlagsTabComponent);
+const PluginsTab = memo(PluginsTabComponent);
+const ImportSettingsTab = memo(ImportSettingsTabComponent);
 
 export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = false }: { withGlobalRail?: boolean }) {
   const { t: tr } = useI18n();
@@ -88,6 +93,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   }, [settingsOpen]);
 
   const activeTab = useAppStore((s) => s.settingsTab);
+  const integrationOpen = ["plugins", "skills", "connectors", "marketplace"].includes(activeTab);
   const [voiceRecordingId, setVoiceRecordingId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("recording"));
   useEffect(() => {
     const syncRecording = () => setVoiceRecordingId(new URLSearchParams(window.location.search).get("recording"));
@@ -108,18 +114,29 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const shortcutBindings = useAppStore((s) => s.shortcutBindings);
   const reducedMotion = useAppStore((s) => s.reducedMotion);
   const appMode = useAppStore((s) => s.appMode);
-  const { enabled: pluginsEnabled } = usePluginsFeature();
+  const { enabled: pluginsEnabled } = usePluginsFeature(settingsOpen);
   const computerUse = useComputerUseSettings(settingsOpen);
   const appshots = useAppshotsState();
   const appshotsAvailability = useAppshotsAvailability(settingsOpen);
   const appshotsVisible = appshots.state?.supported === true && appshotsAvailability.allowed === true;
   const mcpCount = useAppStore((s) => s.mcpServers.length);
-  const [skillCount, setSkillCount] = useState<number>();
-  useEffect(() => { setSkillCount(undefined); }, [workingDirectory]);
+  const inventoryOwner = useMemo(() => ({}), [settingsOpen && integrationOpen, workingDirectory]);
+  const currentInventoryOwner = useRef(inventoryOwner);
+  currentInventoryOwner.current = inventoryOwner;
+  const [inventoryCounts, setInventoryCounts] = useState<{ owner: object; skills?: number; plugins?: number; marketplaces?: number }>({ owner: inventoryOwner });
+  const reportInventoryCount = useCallback((kind: "skills" | "plugins" | "marketplaces", count: number) => {
+    if (currentInventoryOwner.current !== inventoryOwner) return;
+    setInventoryCounts(previous => ({ ...(previous.owner === inventoryOwner ? previous : {}), owner: inventoryOwner, [kind]: count }));
+  }, [inventoryOwner]);
+  const setSkillCount = useCallback((count: number) => reportInventoryCount("skills", count), [reportInventoryCount]);
+  const setPluginCount = useCallback((count: number) => reportInventoryCount("plugins", count), [reportInventoryCount]);
+  const setMarketplaceCount = useCallback((count: number) => reportInventoryCount("marketplaces", count), [reportInventoryCount]);
+  const { skills: skillCount, plugins: pluginCount, marketplaces: marketplaceCount } = inventoryCounts.owner === inventoryOwner ? inventoryCounts : {};
   const [provider, setProvider] = useState<ProviderId>("custom");
   const [settingsPayload, setSettingsPayload] = useState<LLMSettingsPayload | null>(null);
   const settingsPayloadRef = useRef<LLMSettingsPayload | null>(null);
   const settingsLoadEpochRef = useRef(0);
+  const settingsLoadController = useRef<AbortController | null>(null);
   const [settingsLoadState, setSettingsLoadState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [settingsLoadError, setSettingsLoadError] = useState("");
   const [settingsQuery, setSettingsQuery] = useState("");
@@ -140,10 +157,11 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const contentRef = useRef<HTMLElement>(null);
   const [toolbarHost, setToolbarHost] = useState<HTMLDivElement | null>(null);
   const [integrationSearch, setIntegrationSearch] = useState("");
-  const [pluginCount, setPluginCount] = useState<number>();
-  const [marketplaceCount, setMarketplaceCount] = useState<number>();
   const [licensesOpen, setLicensesOpen] = useState(false);
   const generalBeforeLicenses = useRef(0);
+  const openLicenses = useCallback(() => { generalBeforeLicenses.current = contentRef.current?.scrollTop || 0; setLicensesOpen(true); }, []);
+  const closeLicenses = useCallback(() => setLicensesOpen(false), []);
+  const onMcpEditorChange = useCallback(() => { if (contentRef.current && useAppStore.getState().settingsTab === "connectors") contentRef.current.scrollTop = 0; }, []);
   useEffect(() => { if (activeTab !== "general") setLicensesOpen(false); }, [activeTab]);
   useLayoutEffect(() => {
     if (activeTab === "general" && contentRef.current) contentRef.current.scrollTop = licensesOpen ? 0 : generalBeforeLicenses.current;
@@ -187,10 +205,12 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   }, [activeTab, searchTarget, settingsOpen, settingsLoadState, pageRef]);
 
   const loadSettings = () => {
+    settingsLoadController.current?.abort();
+    const controller = settingsLoadController.current = new AbortController();
     const epoch = ++settingsLoadEpochRef.current;
     setSettingsLoadState("loading");
     setSettingsLoadError("");
-    void fetchLLMSettings()
+    void fetchLLMSettings(controller.signal)
       .then((payload) => {
         if (epoch !== settingsLoadEpochRef.current) return;
         const p = toUiProvider(payload);
@@ -231,6 +251,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     return () => {
       cancelled = true;
       settingsLoadEpochRef.current += 1;
+      settingsLoadController.current?.abort();
+      settingsLoadController.current = null;
       window.clearTimeout(timer);
     };
   }, [settingsOpen, activeTab]);
@@ -258,7 +280,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     });
   }, [activeTab, settingsOpen, reducedMotion]);
 
-  const tabs = [
+  const tabs = useMemo(() => [
     { id: "general" as const, group: tr("个人"), label: tr("常规"), description: tr("设置工作方式、消息跟进、过程展示与内容加载。"), keywords: "permissions composer notifications terminal updates", icon: <SettingsSourceIcon icon="general" /> },
     { id: "import" as const, group: tr("个人"), label: tr("导入"), description: tr("将其他 AI 应用的配置、项目和聊天导入 MiniCode"), keywords: "Claude Code Cursor", icon: <SettingsSourceIcon icon="import" /> },
     { id: "appearance" as const, group: tr("个人"), label: tr("外观"), description: tr("调整界面主题、字号与显示密度。"), keywords: tr("系统 浅色 深色 紧凑 字号"), icon: <SettingsSourceIcon icon="appearance" /> },
@@ -284,8 +306,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     { id: "features" as const, group: tr("编码"), label: tr("实验功能"), description: tr("启用或停用当前运行时支持的实验能力。"), keywords: tr("开关 运行时 SDK 预览"), icon: <FlaskConical /> },
     { id: "advanced" as const, group: tr("编码"), label: tr("环境"), description: tr("本地环境用于配置项目工作树的设置脚本和操作。"), keywords: "environment setup cleanup actions worktree", icon: <SettingsSourceIcon icon="advanced" /> },
     { id: "worktrees" as const, group: tr("编码"), label: "Worktrees", description: tr("查看工作副本，并选择保留多少个旧工作树。"), keywords: "worktree root upstream cleanup", icon: <SettingsSourceIcon icon="worktrees" /> },
-  ];
-  const integrationOpen = ["plugins", "skills", "connectors", "marketplace"].includes(activeTab);
+  ], [tr, activeTab === "pets"]);
   useEffect(() => {
     if (settingsOpen && ((pluginsEnabled === false && ["plugins", "skills", "marketplace"].includes(activeTab)) || (activeTab === "plugins" && pluginCount === 0) || (activeTab === "skills" && skillCount === 0) || (activeTab === "marketplace" && marketplaceCount === 0))) {
       setActiveTab("connectors");
@@ -301,11 +322,11 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const navigationTabs = availableTabs.filter(tab => !["skills", "connectors", "marketplace", "provider", "features", "scheduler"].includes(tab.id));
   const visibleTabs = normalizedSettingsQuery ? [] : navigationTabs;
 
-  const searchableOptions = [...SETTINGS_OPTIONS
+  const searchableOptions = useMemo(() => [...SETTINGS_OPTIONS
     .filter(option => option.tab !== "appshots" || option.title !== "可见时使用 Mini" || appshots.state?.quickChatEnabled === true)
     .map((option) => ({ ...option, sourceTitle: option.title, title: tr(option.title), description: tr(option.description) })),
     ...SHORTCUT_DEFINITIONS.filter(shortcut => appMode === "code" || !isCodeShortcut(shortcut.id)).map((shortcut) => ({ tab: "shortcuts" as const, sourceTitle: shortcut.label, title: tr(shortcut.label), description: tr("快捷键绑定：{binding}", { binding: formatShortcut(shortcutBindings[shortcut.id]) || tr("未绑定") }), keywords: `${shortcut.action} ${formatShortcut(shortcutBindings[shortcut.id])}` })),
-  ];
+  ], [tr, appMode, shortcutBindings, appshots.state?.quickChatEnabled]);
   const matchingOptions = rankSettingsSearchResults(availableTabs
     .map(tab => ({ tab: tab.id, label: tab.label, terms: tab.keywords.split(/\s+/) })), searchableOptions, settingsQuery);
   const searchResultKeys = matchingOptions.map(option => JSON.stringify([option.tab, option.label, option.target?.sourceTitle])).join("\0");
@@ -355,16 +376,18 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     if (settingsOpen && activeTab === "appshots" && (appshots.state?.supported === false || appshotsAvailability.allowed === false)) setActiveTab("general");
   }, [settingsOpen, activeTab, appshots.state?.supported, appshotsAvailability.allowed, setActiveTab]);
 
-  const handleProviderChange = (id: ProviderId) => {
+  const handleProviderChange = useCallback((id: ProviderId) => {
     setProvider(id);
-  };
-  const handleSettingsPayloadChange = (payload: LLMSettingsPayload) => {
+  }, []);
+  const handleSettingsPayloadChange = useCallback((payload: LLMSettingsPayload) => {
+    settingsLoadController.current?.abort();
+    settingsLoadController.current = null;
     settingsLoadEpochRef.current += 1;
     settingsPayloadRef.current = payload;
     setSettingsPayload(payload);
     setSettingsLoadState("ready");
     setSettingsLoadError("");
-  };
+  }, []);
 
   return (
     <main
@@ -496,8 +519,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
               {tab === "shortcuts" && <ShortcutsTab active={settingsOpen && tab === activeTab} toolbarHost={toolbarHost} searchTarget={searchTarget?.tab === "shortcuts" ? searchTarget.title : undefined} />}
               {tab === "general" && (
                 <><div hidden={licensesOpen}><GeneralTab active={settingsOpen && tab === activeTab && !licensesOpen}
-                  onOpenLicenses={() => { generalBeforeLicenses.current = contentRef.current?.scrollTop || 0; setLicensesOpen(true); }}
-                /></div>{licensesOpen && <OpenSourceLicenses onBack={() => setLicensesOpen(false)} />}</>
+                  onOpenLicenses={openLicenses}
+                /></div>{licensesOpen && <OpenSourceLicenses onBack={closeLicenses} />}</>
               )}
               {tab === "provider" && (
                 settingsLoadState === "error" && !settingsPayload ? (
@@ -530,12 +553,12 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
                   isActive={settingsOpen && tab === activeTab}
                 /></>
               )}
-              {tab === "skills" && <SkillsTab active={settingsOpen && integrationOpen} search={integrationSearch} onSkillsChange={setSkillCount} />}
+              {tab === "skills" && <SkillsTab active={settingsOpen && tab === activeTab} loadInventory={settingsOpen && integrationOpen} search={integrationSearch} onSkillsChange={setSkillCount} />}
               {tab === "voice" && <VoiceSettings active={settingsOpen && tab === activeTab} recordingId={voiceRecordingId} onShowAllRecordings={showAllVoiceRecordings} />}
               {tab === "computerUse" && <ComputerUseSettings model={computerUse} />}
               {tab === "appshots" && <AppshotsTab active={settingsOpen && tab === activeTab} />}
-              {tab === "connectors" && <ConnectorsTab search={integrationSearch} editorRequest={mcpEditorRequest}
-                onEditorChange={() => { if (contentRef.current && activeTab === "connectors") contentRef.current.scrollTop = 0; }} />}
+              {tab === "connectors" && <ConnectorsTab active={settingsOpen && tab === activeTab} search={integrationSearch} editorRequest={mcpEditorRequest}
+                onEditorChange={onMcpEditorChange} />}
               {tab === "connections" && <ConnectionsTab active={settingsOpen && tab === activeTab} />}
               {tab === "browser" && <BrowserIntegrationTab active={settingsOpen && tab === activeTab} />}
               {tab === "scheduler" && <SchedulerTab active={settingsOpen && tab === activeTab} title={tr("定时任务")} description={tr("自动运行的任务和最近结果。")} />}

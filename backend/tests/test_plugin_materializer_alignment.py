@@ -195,13 +195,14 @@ def test_git_clone_uses_validated_branch_and_terminates_locator_options(
     assert not any("fetch" in command for command in commands)
 
 
-def test_legitimate_ssh_and_github_sources_remain_supported() -> None:
-    github = parse_marketplace_source("owner/repo@main")
+@pytest.mark.parametrize("shorthand", ["owner/repo@main", "owner/repo#main", "owner/repo@release/main", "owner/repo#release/main"])
+def test_legitimate_ssh_and_github_sources_remain_supported(shorthand: str) -> None:
+    github = parse_marketplace_source(shorthand)
     ssh = parse_marketplace_source("git@github.com:owner/repo.git#release")
     ssh_url = parse_marketplace_source("ssh://git@github.com/owner/repo.git#release")
 
     assert github.locator == "https://github.com/owner/repo.git"
-    assert github.ref == "main"
+    assert github.ref == ("release/main" if "release/" in shorthand else "main")
     assert ssh.locator == "git@github.com:owner/repo.git"
     assert ssh.ref == "release"
     assert ssh_url.locator == "ssh://git@github.com/owner/repo.git"

@@ -83,6 +83,31 @@ describe("Plugins and skills workspace", () => {
     openPublic();
     expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/api/skills/marketplace"), expect.anything());
   });
+  it.each(["hidden", "source"])("retires a public catalog read when it leaves the %s page", async destination => {
+    let finish!: (value: Response) => void;
+    let catalogReads = 0;
+    const originalFetch = fetch;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).pathname === "/api/skills/marketplace") {
+        catalogReads++;
+        return catalogReads === 1 ? new Promise<Response>(resolve => { finish = resolve; }) : Promise.resolve(json(catalog));
+      }
+      return originalFetch(input, init);
+    }));
+    render(<SkillsMarketplace />);
+    await screen.findAllByRole("button", { name: "查看技能详情 docs" });
+    openPublic();
+    const signal = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/api/skills/marketplace"))![1]!.signal as AbortSignal;
+    if (destination === "hidden") act(() => useAppStore.setState({ skillsMarketplaceOpen: false }));
+    else fireEvent.click(screen.getByRole("button", { name: "个人", exact: true }));
+    expect(signal.aborted).toBe(true);
+    await act(async () => finish(json({ ...catalog, skills: [{ ...catalog.skills[0], name: "obsolete" }] })));
+    expect(useAppStore.getState().marketplaceSkills).toEqual([]);
+    if (destination === "hidden") act(() => useAppStore.setState({ skillsMarketplaceOpen: true }));
+    else openPublic();
+    await screen.findByRole("button", { name: "安装技能 remote-review" });
+    expect(catalogReads).toBe(2);
+  });
   it("opens complete row details and keeps the Add menu state separate from row actions", async () => {
     render(<SkillsMarketplace />);
     await openSkill("docs");
@@ -209,9 +234,9 @@ describe("Plugins and skills workspace", () => {
     render(<SkillsMarketplace />);
     fireEvent.keyDown(screen.getByRole("tab", { name: "技能", exact: true }), { key: "ArrowLeft" });
     expect(useAppStore.getState().skillsMarketplaceTab).toBe("plugins");
-    fireEvent.click(screen.getByRole("button", { name: "返回技能设置" }));
+    fireEvent.click(screen.getByRole("button", { name: "返回插件设置" }));
     expect(useAppStore.getState().settingsOpen).toBe(true);
-    expect(useAppStore.getState().settingsTab).toBe("skills");
+    expect(useAppStore.getState().settingsTab).toBe("plugins");
   });
 
   it("keeps the installed overview while filtering the source group", async () => {

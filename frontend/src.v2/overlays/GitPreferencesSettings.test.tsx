@@ -55,3 +55,47 @@ it("keeps an acknowledged choice when an earlier settings read returns late", as
   await act(async () => { completeRead(new Response(JSON.stringify(preferences))); });
   expect(screen.getByRole("button", { name: "压缩合并", exact: true }).getAttribute("aria-pressed")).toBe("true");
 });
+
+
+it("saves independent preferences concurrently and keeps each control pending until its own write settles", async () => {
+  const preferences = { branch_prefix: "codex/", always_force_push: false, create_draft_pull_requests: true,
+    pull_request_merge_method: "merge", commit_instructions: "", pull_request_instructions: "", review_delivery: "inline" };
+  const writes: { patch: Record<string, unknown>; resolve: (response: Response) => void }[] = [];
+  const fetchMock = vi.fn(async (_url, init?: RequestInit) => init?.method === "PUT"
+    ? new Promise<Response>(resolve => writes.push({ patch: JSON.parse(String(init.body)), resolve }))
+    : new Response(JSON.stringify(preferences)));
+  vi.stubGlobal("fetch", fetchMock);
+  render(<GitPreferencesSettings />);
+  const force = await screen.findByRole("switch", { name: "始终强制推送" });
+  await waitFor(() => expect(force).toHaveProperty("disabled", false));
+  fireEvent.click(force);
+  const draft = screen.getByRole("switch", { name: "创建草稿 Pull Request" });
+  expect(force).toHaveProperty("disabled", true);
+  expect(draft).toHaveProperty("disabled", false);
+  fireEvent.click(draft);
+  await act(async () => writes[0].resolve(new Response(JSON.stringify({ ...preferences, ...writes[0].patch }))));
+  expect(force.getAttribute("aria-checked")).toBe("true");
+  expect(force).toHaveProperty("disabled", false);
+  expect(draft).toHaveProperty("disabled", true);
+  await act(async () => writes[1].resolve(new Response(JSON.stringify({ ...preferences, ...writes[1].patch }))));
+  expect(force.getAttribute("aria-checked")).toBe("true");
+  expect(draft.getAttribute("aria-checked")).toBe("false");
+  expect(draft).toHaveProperty("disabled", false);
+});
+
+it("ignores a failed old read after a successful preference change", async () => {
+  const preferences = { branch_prefix: "codex/", always_force_push: false, create_draft_pull_requests: true,
+    pull_request_merge_method: "merge", commit_instructions: "", pull_request_instructions: "", review_delivery: "inline" };
+  let failRead!: (reason: Error) => void;
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify(preferences)));
+  vi.stubGlobal("fetch", fetchMock);
+  const view = render(<GitPreferencesSettings />);
+  await waitFor(() => expect(screen.getByRole("switch", { name: "始终强制推送" })).toHaveProperty("disabled", false));
+  view.rerender(<GitPreferencesSettings active={false} />);
+  fetchMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { failRead = reject; }));
+  view.rerender(<GitPreferencesSettings active />);
+  fireEvent.click(screen.getByRole("switch", { name: "始终强制推送" }));
+  await waitFor(() => expect(screen.getByRole("switch", { name: "始终强制推送" }).getAttribute("aria-checked")).toBe("true"));
+  await act(async () => failRead(new Error("Obsolete read failure")));
+  expect(screen.queryByRole("alert")).toBeNull();
+});

@@ -14,10 +14,11 @@ import "./SkillDetailsDialog.css";
 export type SettingsSkill = SkillInfo & { path: string; enabled: boolean; uninstall_name?: string | null;
   catalog_scope?: { workspace_root: string; group_id: string; group_name: string } };
 
-export function SkillDetailsDialog({ skill, workspaceRoot, pending, readOnly = false, canToggle = true, canOpen, canReveal, onOpen, onReveal, onToggle, onUninstall, onTry, onClose, publicPreview }: {
+export function SkillDetailsDialog({ skill, workspaceRoot, pending, readOnly = false, canToggle = true, canOpen, canReveal, onOpen, onReveal, onToggle, onUninstall, onTry, onClose, publicPreview, presentation = "settings" }: {
   skill: SettingsSkill; workspaceRoot: string; pending: boolean;
   canOpen: boolean; canReveal: boolean; onOpen: () => void; onReveal: () => void;
   readOnly?: boolean;
+  presentation?: "settings" | "catalog";
   canToggle?: boolean;
   onToggle: () => void; onTry: () => void; onClose: () => void;
   onUninstall?: () => void;
@@ -53,20 +54,21 @@ export function SkillDetailsDialog({ skill, workspaceRoot, pending, readOnly = f
   }, [skill.path, workspaceRoot, publicPreview?.name, t, reload]);
   const name = skill.display_name || skill.name;
   return createPortal(<div className="skill-details-backdrop" onClick={onClose}>
-    <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className="skill-details-dialog"
+    <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className="skill-details-dialog" data-presentation={presentation}
       onClick={event => event.stopPropagation()} onKeyDown={event => {
         if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); }
       }}>
       <header className="skill-details-toolbar">
-        <SkillIcon value={name} size={40} iconUrl={skill.icon_large || skill.icon} iconAsset={publicPreview?.iconAsset} />
-        <div>{!readOnly && <>{canToggle && <button type="button" className="settings-toggle" role="switch" aria-checked={skill.enabled} data-active={skill.enabled}
+        <div className="skill-details-heading"><SkillIcon value={name} size={40} iconUrl={skill.icon_large || skill.icon} iconAsset={publicPreview?.iconAsset} /><h2 id={titleId}>{name}</h2></div>
+        <div className="skill-details-header-actions">{!readOnly && <>{canToggle && <button type="button" className="settings-toggle" role="switch" aria-checked={skill.enabled} data-active={skill.enabled}
           disabled={pending} aria-label={`${skill.enabled ? t("停用") : t("启用")} ${name}`} onClick={onToggle}><span /></button>}
           <button type="button" className="skill-details-more" aria-label={t("技能更多操作")} title={t("技能更多操作")}
             aria-haspopup="menu" aria-expanded={Boolean(menu)} onClick={event => setMenu(menu ? null : event.currentTarget)}><MoreHorizontal size={18} /></button></>}
           <button type="button" className="skill-details-close" aria-label={t("关闭技能详情")} onClick={onClose}><X size={18} /></button></div>
       </header>
       <div className="skill-details-scroll">
-        <h2 id={titleId}>{name}</h2><p className="skill-details-description">{skill.description}</p>
+        {presentation === "settings" ? <dl className="skill-details-metadata"><dt>{t("名称")}</dt><dd>{skill.name}</dd><dt>{t("描述")}</dt><dd>{skill.description}</dd></dl>
+          : <p className="skill-details-description">{skill.description}</p>}
         {loading && <p className="skill-details-loading" aria-live="polite">{t("正在读取技能…")}</p>}
         {error && <div role="alert"><p>{error}</p><button type="button" className="settings-action-button" onClick={() => setReload(value => value + 1)}>{t("重试")}</button></div>}
         {detail && <div className="skill-details-body"><MarkdownRenderer content={detail.content.replace(/^# [^\r\n]*(?:\r?\n|$)/, "")} workspaceRoot={skill.path.replace(/[/\\][^/\\]+$/, "")} /></div>}

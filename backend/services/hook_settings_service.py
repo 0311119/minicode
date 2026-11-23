@@ -1,6 +1,7 @@
 """Desktop hook controls backed by the same registry used for turn admission."""
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ def hook_settings(workspace_root: str = "") -> dict[str, Any]:
 
 
 async def update_hook_settings(updates: list[dict[str, Any]], workspace_root: str = "") -> dict[str, Any]:
-    before = hook_settings(workspace_root)
+    before = await asyncio.to_thread(hook_settings, workspace_root)
     by_key = {entry["key"]: entry for entry in before["hooks"]}
     patches: dict[str, dict[str, Any]] = {}
     for update in updates:
@@ -53,8 +54,8 @@ async def update_hook_settings(updates: list[dict[str, Any]], workspace_root: st
         for key, patch in patches.items():
             states[key] = {**states.get(key, {}), **patch}
 
-    _update_settings_json(apply)
-    after = hook_settings(workspace_root)
+    await asyncio.to_thread(_update_settings_json, apply)
+    after = await asyncio.to_thread(hook_settings, workspace_root)
     for entry in after["hooks"]:
         if entry["key"] in patches and any(entry[key] != value for key, value in patches[entry["key"]].items()):
             raise ValueError("Another config layer overrides these hook settings.")

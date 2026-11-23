@@ -11,9 +11,12 @@ import os
 import re
 import stat
 import yaml
+from concurrent.futures import Future
+from copy import deepcopy
 from dataclasses import dataclass, field
 from collections import deque
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from backend.agent.instruction_discovery import _get_managed_minicode_dir
@@ -68,6 +71,30 @@ class SkillFull:
     def token_estimate(self) -> int:
         """估算 Layer 2 内容的 token 数。"""
         return len(self.content) // 4
+
+
+class SkillDiscoveryCache:
+    """Share physical root reads only within one settings inventory request."""
+
+    def __init__(self) -> None:
+        self._roots: dict[tuple[str, Path, bool], Future[list[SkillMeta]]] = {}
+        self._lock = Lock()
+
+    def read(self, loader: SkillLoader, level: str, root: Path, direct_children: bool) -> list[SkillMeta]:
+        key = (level, root, direct_children)
+        with self._lock:
+            future = self._roots.get(key)
+            owner = future is None
+            if owner:
+                future = self._roots[key] = Future()
+        if owner:
+            try:
+                future.set_result([meta for path in loader.skill_files_for_root(root, direct_children=direct_children)
+                    if (meta := loader._parse_frontmatter(path, level)) is not None])
+            except BaseException as error:
+                future.set_exception(error)
+        # Each project applies its own enablement, plugin and role policy.
+        return deepcopy(future.result())
 
 
 class SkillLoader:
@@ -294,7 +321,7 @@ class SkillLoader:
                         self._disabled_plugin_roots.add(self._path_key(skills_dir))
         return dirs
 
-    def discover(self) -> list[SkillMeta]:
+    def discover(self, *, discovery_cache: SkillDiscoveryCache | None = None) -> list[SkillMeta]:
         """
         Recursively discover Agent Skills, stopping at each skill root.
 
@@ -323,9 +350,12 @@ class SkillLoader:
             root_key = self._path_key(base_dir)
             agent_plugin = root_key in self._direct_skill_roots
             plugin_enabled = root_key not in self._disabled_plugin_roots
-            skill_files = self.skill_files_for_root(base_dir, direct_children=agent_plugin)
-            for skill_file in skill_files:
-                meta = self._parse_frontmatter(skill_file, level)
+            if discovery_cache is None:
+                metas = (self._parse_frontmatter(path, level)
+                    for path in self.skill_files_for_root(base_dir, direct_children=agent_plugin))
+            else:
+                metas = discovery_cache.read(self, level, base_dir, agent_plugin)
+            for meta in metas:
                 if meta:
                     meta.alias_root = base_dir
                     meta.agent_plugin = agent_plugin

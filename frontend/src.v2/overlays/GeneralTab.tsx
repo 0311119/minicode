@@ -349,7 +349,7 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
       <SettingsRow title={t("打开源许可证")} description={t("已打包依赖的第三方声明。") }>
         <button type="button" className="settings-action-button" onClick={onOpenLicenses}>{t("查看")}</button>
       </SettingsRow>
-      <PluginsFeaturePreference />
+      <PluginsFeaturePreference active={active} />
     </SettingsGroup>
 
     {active && fullAccessConfirmation && <FullAccessAvailabilityDialog onClose={() => setFullAccessConfirmation(false)} onConfirm={() => {
@@ -417,9 +417,9 @@ const ToysPreferences = () => {
   </SettingsGroup>;
 };
 
-const PluginsFeaturePreference = () => {
+const PluginsFeaturePreference = ({ active }: { active: boolean }) => {
   const { t } = useI18n();
-  const feature = usePluginsFeature();
+  const feature = usePluginsFeature(active);
   const [saving, setSaving] = useState(false);
   const [changed, setChanged] = useState(false);
   if (feature.error) return <p role="alert">{feature.error}</p>;

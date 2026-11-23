@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from backend.skills.loader import SkillLoader, SkillFull, SkillMeta
+from backend.skills.loader import SkillDiscoveryCache, SkillLoader, SkillFull, SkillMeta
 from backend.skills.errors import RequiredSkillUnavailableError
 
 logger = logging.getLogger(__name__)
@@ -82,7 +82,7 @@ class SkillManager:
             for name in requirement.skill_names:
                 raise RequiredSkillUnavailableError(f"Required skill {json.dumps(name, ensure_ascii=False)} from environment {json.dumps(requirement.environment_id, ensure_ascii=False)} is unavailable")
 
-    def discover(self) -> list[SkillMeta]:
+    def discover(self, *, discovery_cache: SkillDiscoveryCache | None = None) -> list[SkillMeta]:
         """
         扫描并发现所有可用的 Skills。
 
@@ -92,7 +92,7 @@ class SkillManager:
         if self.runtime_roots is not None:
             self._loader.set_extra_roots(self.runtime_roots.roots)
             self._runtime_roots_revision = self.runtime_roots.revision
-        skills = self._loader.discover()
+        skills = self._loader.discover(discovery_cache=discovery_cache) if discovery_cache is not None else self._loader.discover()
         self._discovered = True
         return skills
 
@@ -107,9 +107,10 @@ class SkillManager:
         self._loader = snapshot._loader
         self._discovered = snapshot._discovered
 
-    def snapshot(self, project_root: Path | str | None | object = _KEEP_PROJECT_ROOT, *, role_config: dict[str, Any] | None = None, role_features: dict[str, bool] | None = None, config_stack: Any = None, force_reload: bool = False) -> SkillManager:
+    def snapshot(self, project_root: Path | str | None | object = _KEEP_PROJECT_ROOT, *, role_config: dict[str, Any] | None = None, role_features: dict[str, bool] | None = None, config_stack: Any = None, force_reload: bool = False, discovery_cache: SkillDiscoveryCache | None = None) -> SkillManager:
         """Capture discovery for a task without rebinding the window's loader."""
-        self._ensure_discovered()
+        if discovery_cache is None:
+            self._ensure_discovered()
         source_loader = self._loader
         if isinstance(source_loader, SkillLoader) and config_stack is not None:
             # The captured turn supplies this binding below. Copying the old
@@ -120,6 +121,8 @@ class SkillManager:
         snapshot = SkillManager(loader)
         snapshot._discovered = self._discovered
         snapshot._is_snapshot = True
+        if discovery_cache is not None and self.runtime_roots is not None:
+            loader.set_extra_roots(self.runtime_roots.roots)
         if self.executor_catalog is not None:
             snapshot._implicit_invocations = set(self._implicit_invocations)
             snapshot._implicit_invocation_turn_id = self._implicit_invocation_turn_id
@@ -132,7 +135,7 @@ class SkillManager:
             if config_stack is not None:
                 loader._config_stack = config_stack
             role_changed = loader.restrict_role(role_config or {}, role_features or {})
-            if (self._is_snapshot or self.executor_catalog is not None) and loader._discovered and not config_changed and not force_reload:
+            if discovery_cache is None and (self._is_snapshot or self.executor_catalog is not None) and loader._discovered and not config_changed and not force_reload:
                 # One turn owns one discovered host inventory. Later prompt,
                 # role and executor projections narrow that captured scan.
                 if role_changed:
@@ -141,7 +144,7 @@ class SkillManager:
                 return snapshot
         # Discovery belongs to the turn boundary. A new turn sees installed,
         # edited and removed skills; the in-flight snapshot remains stable.
-        snapshot.discover()
+        snapshot.discover(discovery_cache=discovery_cache)
         snapshot.attach_executor_catalog(self.executor_catalog)
         return snapshot
 

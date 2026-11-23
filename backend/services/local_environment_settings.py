@@ -122,7 +122,8 @@ def _selections() -> dict:
 
 
 def selected_config(root: Path, worktree: Path | None = None, *,
-                    git_metadata: Callable[..., Any] | None = None) -> Path | None:
+                    git_metadata: Callable[..., Any] | None = None,
+                    discovered: list[dict[str, Any]] | None = None) -> Path | None:
     with file_mutation_locks([SELECTIONS_FILE]):
         selections = _selections()
     if worktree is not None:
@@ -135,7 +136,7 @@ def selected_config(root: Path, worktree: Path | None = None, *,
     selected = selections["workspaces"].get(canonical_file_path_key(root))
     if selected is not None:
         return config_path_for(root, selected) if selected else None
-    for entry in discover_environments(root, git_metadata=git_metadata):
+    for entry in discovered if discovered is not None else discover_environments(root, git_metadata=git_metadata):
         if entry["type"] == "success" and entry["file_name"] == "environment.toml":
             return Path(entry["config_path"])
     return None
@@ -326,7 +327,7 @@ def project_environments(root: Path) -> dict:
     local_entries = [entry for entry in all_configs if not entry["inherited"]]
     inherited_entries = [entry for entry in all_configs if entry["inherited"]]
     configs = [entry for entry in local_entries if entry["type"] == "success"]
-    selected = selected_config(root)
+    selected = selected_config(root, discovered=all_configs)
     return {
         "workspace_root": str(root),
         "configs": configs,

@@ -208,17 +208,15 @@ def parse_marketplace_source(
         package = raw[4:].strip()
         _validate_untrusted_component(package, "npm package")
         return MarketplaceSource("npm", package)
-    if _looks_like_github_shorthand(raw):
-        base, ref = _split_ref(raw)
+    base, ref = _split_ref(raw)
+    if _looks_like_github_shorthand(base):
         return MarketplaceSource("git", f"https://github.com/{base}.git", ref=ref or "")
     if raw.startswith(("git@", "ssh://")):
-        base, ref = _split_ref(raw)
         _validate_untrusted_component(base, "git locator")
         if ref:
             _validate_untrusted_component(ref, "git ref")
         return MarketplaceSource("git", base, ref=ref or "")
     if raw.startswith(("http://", "https://")):
-        base, ref = _split_ref(raw)
         # Archive URLs are downloaded/extracted; other HTTP(S) URLs follow
         # MiniCode's git marketplace convention.
         if _looks_like_archive(base):

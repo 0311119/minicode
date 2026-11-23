@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -72,6 +74,80 @@ def write_marketplace(root: Path, name: str = "project-market") -> Path:
     skill.parent.mkdir(parents=True)
     skill.write_text("---\nname: review\ndescription: Review real changes\n---\nInspect changes.\n", encoding="utf8")
     return plugin
+
+
+@pytest.mark.parametrize("folder", ["marketplace", "marketplace#review", "marketplace@team"])
+def test_local_git_marketplace_add_install_toggle_remove_lifecycle(catalog_home, folder):
+    env = catalog_home
+    root = env.root / folder
+    source = write_marketplace(root, "local-market")
+    for args in (("init", "--quiet"), ("add", "."),
+                 ("-c", "user.name=Plugin fixture", "-c", "user.email=fixture@example.test",
+                  "commit", "--quiet", "-m", "Local marketplace fixture")):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True)
+    original_head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True)
+    client = env.client
+    request = {"source": str(root), "workspace_root": ""}
+    added = client.post("/api/plugins/marketplaces", json=request)
+    assert added.status_code == 200, added.text
+    assert added.json()["marketplace"]["name"] == "local-market"
+    assert added.json()["already_added"] is False
+    duplicate = client.post("/api/plugins/marketplaces", json=request)
+    assert duplicate.status_code == 200 and duplicate.json()["already_added"] is True
+    listing = client.get("/api/plugins/marketplaces", params={"workspace_root": ""})
+    market = next(item for item in listing.json()["marketplaces"] if item["name"] == "local-market")
+    assert market["plugins"][0]["id"] == "review@local-market"
+
+    installed = client.post("/api/plugins/install", json={"marketplace": "local-market", "plugin_name": "review",
+        "refresh_marketplace": False, "workspace_root": ""})
+    assert installed.status_code == 200, installed.text
+    inventory = client.get("/api/plugins", params={"workspace_root": ""}).json()["plugins"]
+    assert [(item["id"], item["enabled"], item["skill_count"]) for item in inventory] == [("review@local-market", True, 1)]
+    for enabled in (False, True):
+        toggled = client.put("/api/plugins/review%40local-market/state", json={"enabled": enabled, "workspace_root": ""})
+        assert toggled.status_code == 200, toggled.text
+        assert toggled.json()["plugins"][0]["enabled"] is enabled
+        assert client.get("/api/plugins", params={"workspace_root": ""}).json()["plugins"][0]["enabled"] is enabled
+
+    removed = client.delete("/api/plugins/review%40local-market", params={"workspace_root": ""})
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["plugins"] == []
+    unregistered = client.delete("/api/plugins/marketplaces/local-market", params={"workspace_root": ""})
+    assert unregistered.status_code == 200, unregistered.text
+    assert all(item["name"] != "local-market" for item in unregistered.json()["marketplaces"])
+    assert (source / ".codex-plugin/plugin.json").is_file()
+    assert subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True) == original_head
+    assert subprocess.check_output(["git", "-C", str(root), "status", "--porcelain"], text=True) == ""
+    assert json.loads(env.settings.read_text())["unrelated"] == "keep"
+
+
+def test_package_import_duplicate_and_remove_lifecycle(catalog_home):
+    env = catalog_home
+    package_path = env.root / "review.zip"
+    with zipfile.ZipFile(package_path, "w") as archive:
+        archive.writestr(".minicode-plugin/plugin.json", json.dumps({"name": "review", "version": "1.0.0"}))
+        archive.writestr("marker.txt", "original package")
+    imported = env.client.post("/api/plugins/import", json={"source_path": str(package_path)})
+    assert imported.status_code == 200, imported.text
+    assert [item["id"] for item in imported.json()["plugins"]] == ["review@local"]
+    duplicate = env.client.post("/api/plugins/import", json={"source_path": str(package_path)})
+    assert duplicate.status_code == 409, duplicate.text
+    removed = env.client.delete("/api/plugins/review%40local", params={"workspace_root": ""})
+    assert removed.status_code == 200 and removed.json()["plugins"] == []
+    assert package_path.is_file()
+    staging = env.state / "extensions/plugins/installed/.package-imports"
+    assert not staging.exists() or not list(staging.iterdir())
+
+
+@pytest.mark.parametrize("source_path", ["", "  "])
+def test_empty_local_install_does_not_import_backend_working_directory(catalog_home, monkeypatch, source_path):
+    env = catalog_home
+    source = write_marketplace(env.root / "catalog")
+    monkeypatch.chdir(source)
+    response = env.client.post("/api/plugins/install", json={"source_path": source_path, "workspace_root": ""})
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "Plugin source path is required"
+    assert env.client.get("/api/plugins", params={"workspace_root": ""}).json()["plugins"] == []
 
 
 def test_bundled_catalog_install_runtime_and_feature_switch(catalog_home):

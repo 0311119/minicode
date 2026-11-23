@@ -7,9 +7,10 @@ import { pushToast } from "./ToastContainer";
 import { useEffect, useRef } from "react";
 import { workspaceRootsEqual } from "../lib/workspace-path";
 
-export function InstalledSkillDetailsDialog({ skill, workspaceRoot, pending, readOnly = skill.plugin_enabled === false, onToggle, onUninstall, onClose }: {
+export function InstalledSkillDetailsDialog({ skill, workspaceRoot, pending, readOnly = skill.plugin_enabled === false, onToggle, onUninstall, onClose, presentation = "settings" }: {
   skill: SettingsSkill; workspaceRoot: string; pending: boolean; readOnly?: boolean;
   onToggle: () => void; onUninstall?: () => Promise<boolean>; onClose: () => void;
+  presentation?: "settings" | "catalog";
 }) {
   const selected = useRef({ path: skill.path, workspaceRoot });
   if (selected.current.path !== skill.path || !workspaceRootsEqual(selected.current.workspaceRoot, workspaceRoot)) {
@@ -18,7 +19,7 @@ export function InstalledSkillDetailsDialog({ skill, workspaceRoot, pending, rea
   const owner = selected.current;
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  return <SkillDetailsDialog skill={skill} workspaceRoot={workspaceRoot} pending={pending} readOnly={readOnly}
+  return <SkillDetailsDialog skill={skill} workspaceRoot={workspaceRoot} pending={pending} readOnly={readOnly} presentation={presentation}
     onUninstall={!readOnly && skill.source_level === "user" && skill.uninstall_name && onUninstall
       ? () => { void onUninstall().then(removed => { if (removed && mounted.current && selected.current === owner) onClose(); }); } : undefined}
     canOpen={!window.__MINICODE_RUNTIME__?.remoteHost} canReveal={isDesktop() && !window.__MINICODE_RUNTIME__?.remoteHost}

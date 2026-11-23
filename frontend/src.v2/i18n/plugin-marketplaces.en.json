@@ -36,6 +36,7 @@
   "无法移除插件市场。重试以继续。": "Unable to remove the marketplace. Retry to continue.",
   "卸载并移除": "Uninstall & remove",
   "插件市场已添加，但目录刷新失败。": "The marketplace was added, but the directory could not be refreshed.",
+  "插件市场已更新，但目录刷新失败。": "The marketplace was updated, but the directory could not be refreshed.",
   "已移除插件市场：{name}": "Removed marketplace: {name}",
   "从插件市场浏览并安装插件。": "Browse and install plugins from a marketplace.",
   "立即试用": "Try now",

@@ -4,6 +4,8 @@ from copy import deepcopy
 from contextvars import ContextVar
 from pathlib import Path
 import threading
+from collections import Counter
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -76,6 +78,64 @@ def test_uninstall_identity_uses_owned_directory_and_excludes_other_user_roots(s
     assert by_path[external]["uninstall_name"] is None
     assert "uninstall_name" not in payload["plugin_skills"][0]
     assert external.exists() and fixture.paths["one"].exists()
+
+
+def test_project_inventory_reads_shared_roots_once_per_request_and_refreshes_disk_edits(skills_settings, tmp_path, monkeypatch):
+    from backend.workspace import recent_projects
+
+    fixture = skills_settings
+    roots = [tmp_path / f"project-{index}" for index in range(3)]
+    for root in roots:
+        path = root / ".agents/skills/review/SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\nname: review\ndescription: {root.name}\n---\nInstructions", encoding="utf-8")
+    monkeypatch.setattr(recent_projects, "DEFAULT_STORE_PATH", tmp_path / "recent-projects.json")
+    store = recent_projects.RecentProjectStore()
+    for root in roots:
+        store.add(str(root), root.name)
+    search = SkillLoader._search_dirs
+    parse = SkillLoader._parse_frontmatter
+    parsed = Counter()
+    monkeypatch.setattr(SkillLoader, "_search_dirs", lambda loader: [*search(loader),
+        *(([("workspace", loader._project_root / ".agents/skills")]) if loader._project_root else [])])
+    def counted(loader, path, level):
+        parsed[path] += 1
+        return parse(loader, path, level)
+    monkeypatch.setattr(SkillLoader, "_parse_frontmatter", counted)
+    payload = skills_api_service.skills_settings_payload(skill_manager=fixture.manager,
+        workspace_root=str(roots[0]), include_projects=True)
+    assert len([skill for skill in payload["skills"] if skill["source_level"] == "workspace"]) == 3
+    assert parsed == Counter({path: 1 for path in [*fixture.paths.values(),
+        *(root / ".agents/skills/review/SKILL.md" for root in roots)]})
+    path = fixture.paths["one"]
+    stamp = path.stat()
+    path.write_text(path.read_text(encoding="utf-8").replace("one workflow", "new workflow"), encoding="utf-8")
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    next_payload = skills_api_service.skills_settings_payload(skill_manager=fixture.manager,
+        workspace_root=str(roots[0]), include_projects=True)
+    assert next(skill for skill in next_payload["skills"] if skill["name"] == "one")["description"] == "new workflow"
+    assert set(parsed.values()) == {2}
+    assert next(skill for skill in payload["skills"] if skill["name"] == "one")["description"] == "one workflow"
+
+
+def test_shared_discovery_keeps_each_project_configuration_and_metadata_independent(skills_settings, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.skills.loader import SkillDiscoveryCache
+
+    fixture = skills_settings
+    roots = [tmp_path / f"project-{index}" for index in range(3)]
+    def stack(*, cwd=None, **_kwargs):
+        settings = deepcopy(fixture.settings)
+        settings["skills"]["config"].append({"name": "one", "enabled": Path(cwd) != roots[0]})
+        return ConfigLayerStack((ConfigLayer(ConfigLayerSource("user", file=str(tmp_path / "settings.json")), settings),))
+    monkeypatch.setattr("backend.config.load_config_layer_stack", stack)
+    cache = SkillDiscoveryCache()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        snapshots = list(pool.map(lambda root: fixture.manager.snapshot(root, discovery_cache=cache), roots))
+    assert [next(skill for skill in snapshot.list_settings() if skill["name"] == "one")["enabled"]
+        for snapshot in snapshots] == [False, True, True]
+    snapshots[1].get_meta_by_path(fixture.paths["one"]).description = "Only this snapshot"
+    assert snapshots[2].get_meta_by_path(fixture.paths["one"]).description == "one workflow"
 
 
 @pytest.mark.asyncio

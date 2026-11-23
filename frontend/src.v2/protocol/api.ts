@@ -421,9 +421,9 @@ export const errorMessageFromResponseText = (text: string, fallback: string): st
   return trimmed;
 };
 
-export const fetchLLMSettings = async (): Promise<unknown> => {
+export const fetchLLMSettings = async (signal?: AbortSignal): Promise<unknown> => {
   const res = await fetchWithTimeout(`${apiBase()}/api/llm/settings`, {
-    cache: "no-store",
+    signal, cache: "no-store",
     headers: authHeaders(),
   });
   if (!res.ok) {

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -169,36 +170,52 @@ def list_managed_worktrees(*, repository=None, ws_manager=None) -> list[dict]:
             records.append({"path": str(path), "repo_root": str(path.parents[2]), "branch": conversation.git_branch,
                 "created_at": conversation.created_at, "last_used_at": conversation.updated_at, "auto_cleanup_eligible": False})
             known_paths.add(canonical_file_path_key(path))
+    # Resolve each conversation/session path once per listing. A project can
+    # have many trees; repeating filesystem resolution for every tree turns a
+    # settings refresh into trees × conversations path walks. Keep this cache
+    # local so a subsequent removal still checks fresh ownership and trust.
+    @lru_cache(maxsize=None)
+    def resolved(value):
+        return Path(value).resolve()
+
+    @lru_cache(maxsize=None)
+    def trusted(repo_root):
+        return is_workspace_trusted(repo_root)
+
+    conversation_paths = [(conversation, tuple(resolved(value) for value in dict.fromkeys((
+        conversation.worktree_path, conversation.execution_cwd, conversation.workspace_root)) if value))
+        for conversation in conversations]
+    session_roots = [resolved(root) for session in sessions
+        if (root := session.session_lifecycle.current_workspace_root()) is not None]
+    live_agent_paths = {resolved(agent["worktree_path"]) for agent in agents if agent.get("worktree_path")
+        and (agent["status"] in {"running", "pending", "blocked"} or agent.get("cleanup_pending"))}
     results = []
     for record in records:
         if record.get("removed_at"):
             continue
         try:
-            path = Path(record["path"]).resolve()
-            repo_root = Path(record["repo_root"]).resolve()
+            path = resolved(record["path"])
+            repo_root = resolved(record["repo_root"])
         except OSError:
             continue
         if not path.is_dir():
             continue
-        matches = [conversation for conversation in conversations
-            if any(value and Path(value).resolve().is_relative_to(path) for value in (
-                conversation.worktree_path, conversation.execution_cwd, conversation.workspace_root))]
+        matches = [conversation for conversation, paths in conversation_paths
+            if any(value.is_relative_to(path) for value in paths)]
         ids = [conversation.id for conversation in matches]
         reason = ""
         if any(conversation.pinned for conversation in matches):
             reason = "pinned"
-        elif not is_workspace_trusted(repo_root):
+        elif not trusted(repo_root):
             reason = "repository_not_trusted"
         elif any(conversation.id in loaded or conversation_query_guards().active_claim(conversation.id) is not None
                  or conversation_query_guards().has_transition(conversation.id) for conversation in matches):
             reason = "loaded_or_running_conversation"
-        elif any((root := session.session_lifecycle.current_workspace_root()) is not None
-                 and Path(root).resolve().is_relative_to(path) for session in sessions):
+        elif any(root.is_relative_to(path) for root in session_roots):
             reason = "loaded_workspace"
         elif sessions and any(any(conversation_activity_blockers(sessions[0], conversation.id).values()) for conversation in matches):
             reason = "live_workspace_resources"
-        elif any(agent.get("worktree_path") and Path(agent["worktree_path"]).resolve() == path
-                 and (agent["status"] in {"running", "pending", "blocked"} or agent.get("cleanup_pending")) for agent in agents):
+        elif path in live_agent_paths:
             reason = "live_agent"
         results.append({**record, "conversation_ids": ids, "pinned": any(conversation.pinned for conversation in matches),
             "auto_cleanup_eligible": record.get("auto_cleanup_eligible", True),

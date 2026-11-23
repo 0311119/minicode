@@ -1,5 +1,5 @@
 /* @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { BrowserPersonalDataSettings } from "./BrowserPersonalDataSettings";
 import type { BrowserContact, BrowserSavedPassword } from "../desktop/runtime";
@@ -78,4 +78,36 @@ it("unavailable OS encryption exposes an explicit unavailable state and never re
   await screen.findByText("操作系统安全存储不可用，无法管理浏览器个人数据。");
   expect(api.listContacts).not.toHaveBeenCalled();
   expect(screen.queryByRole("button", { name: "添加", exact: true })).toBeNull();
+});
+
+
+it.each(["passwords", "contacts"] as const)("preserves an unsaved %s editor while another settings page is visible", async section => {
+  const view = render(<BrowserPersonalDataSettings section={section} active breadcrumb={breadcrumb} />);
+  fireEvent.click(await screen.findByRole("button", {name: "添加", exact: true}));
+  const field = section === "passwords" ? "用户名" : "姓名";
+  fireEvent.change(screen.getByLabelText(field), {target: {value: "Unsaved personal draft"}});
+  view.rerender(<BrowserPersonalDataSettings section={section} active={false} breadcrumb={breadcrumb} />);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  const reads = api.listPasswords.mock.calls.length;
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(api.listPasswords).toHaveBeenCalledTimes(reads);
+  view.rerender(<BrowserPersonalDataSettings section={section} active breadcrumb={breadcrumb} />);
+  expect(screen.getByLabelText(field)).toHaveProperty("value", "Unsaved personal draft");
+  expect(api.savePassword).not.toHaveBeenCalled();
+  expect(api.saveContact).not.toHaveBeenCalled();
+});
+
+it("retires a pending password read when the settings page is hidden", async () => {
+  records.passwords = [{id: "saved", origin: "https://example.test", username: "fixture-user", password: "fixture-secret"}];
+  let release!: (value: BrowserSavedPassword) => void;
+  api.getPassword.mockReturnValueOnce(new Promise(resolve => {release = resolve;}));
+  const view = render(<BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />);
+  fireEvent.click(await screen.findByRole("button", {name: "example.test fixture-user"}));
+  view.rerender(<BrowserPersonalDataSettings section="passwords" active={false} breadcrumb={breadcrumb} />);
+  await act(async () => release(records.passwords[0]));
+  view.rerender(<BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />);
+  await screen.findByRole("button", {name: "example.test fixture-user"});
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(screen.getByRole("button", {name: "添加", exact: true}));
+  expect(screen.getByLabelText("密码")).toHaveProperty("value", "");
 });

@@ -18,15 +18,13 @@ export function ProjectEnvironmentSettings({ workspaceRoot }: { workspaceRoot: s
   const conversationId = useAppStore((state) => state.conversationId);
   const operation = useRef<AbortController | null>(null);
   const loaded = useRef<LoadedEnvironment | null>(null);
-  const owns = (snapshot: LoadedEnvironment) => Boolean(loaded.current
-    && loaded.current.value.registration_id === snapshot.value.registration_id
-    && loaded.current.value.environment_id === snapshot.value.environment_id
+  const owns = (snapshot: LoadedEnvironment) => Boolean(loaded.current === snapshot
     && useAppStore.getState().conversationId === snapshot.conversationId
     && useAppStore.getState().workingDirectory === snapshot.root);
   useEffect(() => {
     operation.current?.abort(); loaded.current = null;
     setEnvironment(null); setBusy(""); setOutput(""); setError("");
-    return () => operation.current?.abort();
+    return () => { loaded.current = null; operation.current?.abort(); operation.current = null; };
   }, [workspaceRoot, conversationId]);
   const endpoint = (path = "", owner?: WorkspaceRequestOwner) => { const url = new URL("/api/workspace/environment" + path, apiBase()); url.searchParams.set("workspace_root", workspaceRoot); appendWorkspaceOwner(url, owner); return url; };
   useEffect(() => {
@@ -45,34 +43,56 @@ export function ProjectEnvironmentSettings({ workspaceRoot }: { workspaceRoot: s
   }, [workspaceRoot, conversationId, revision]);
   const run = async (action: string) => {
     const snapshot = loaded.current;
-    if (!snapshot || !await showConfirm({ title: tr(labels[action]), message: tr("在") + " " + workspaceRoot + " " + tr("运行：") + "\n" + snapshot.value.display_commands[action] + "\n" + tr("依赖安装会执行项目配置的安装脚本。"), confirmLabel: tr("运行") })) return;
-    if (!owns(snapshot)) return;
+    if (!snapshot || operation.current) return;
     const controller = operation.current = new AbortController();
-    setBusy(action); setError(""); setOutput("");
     try {
+      if (!await showConfirm({ title: tr(labels[action]), message: tr("在") + " " + workspaceRoot + " " + tr("运行：") + "\n" + snapshot.value.display_commands[action] + "\n" + tr("依赖安装会执行项目配置的安装脚本。"), confirmLabel: tr("运行") })
+        || !owns(snapshot) || controller.signal.aborted) return;
+      setBusy(action); setError(""); setOutput("");
       const owner = snapshot.value.registration_id ? workspaceFileOwner(snapshot.value) : snapshot.owner;
       const response = await fetch(endpoint("/setup", owner), { method: "POST", headers: authHeaders({ "content-type": "application/json" }), signal: controller.signal, body: JSON.stringify({ action, expected_registration_id: snapshot.value.registration_id ?? "" }) });
+      if (!owns(snapshot) || controller.signal.aborted) return;
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
-      const reader = response.body!.getReader();
+      if (!response.body) throw new Error(tr("连接中断，命令没有返回完成状态。"));
+      const reader = response.body.getReader();
+      const cancelReader = () => { void reader.cancel().catch(() => {}); };
+      controller.signal.addEventListener("abort", cancelReader, { once: true });
       const decoder = new TextDecoder();
       let pending = "";
       let completed = false;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (!owns(snapshot) || controller.signal.aborted) return;
-        pending += decoder.decode(value, { stream: !done });
-        const lines = pending.split("\n"); pending = lines.pop()!;
-        for (const line of lines.filter(Boolean)) {
-          const event = JSON.parse(line) as { output?: string; exit_code?: number };
-          if (event.output) setOutput((previous) => previous + event.output);
-          if (event.exit_code != null) { completed = true; if (event.exit_code !== 0) throw new Error("命令退出码 " + event.exit_code); }
+      const receive = (line: string) => {
+        const event = JSON.parse(line) as { output?: string; exit_code?: number };
+        if (event.output) setOutput((previous) => previous + event.output);
+        if (event.exit_code != null) { completed = true; if (event.exit_code !== 0) throw new Error("命令退出码 " + event.exit_code); }
+      };
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (!owns(snapshot) || controller.signal.aborted) return;
+          pending += decoder.decode(value, { stream: !done });
+          const lines = pending.split("\n"); pending = lines.pop()!;
+          for (const line of lines.filter(line => line.trim())) receive(line);
+          if (done) { if (pending.trim()) receive(pending); break; }
         }
-        if (done) break;
+      } finally {
+        controller.signal.removeEventListener("abort", cancelReader);
+        if (!completed) await reader.cancel().catch(() => {});
+        reader.releaseLock();
       }
       if (!completed) throw new Error(tr("连接中断，命令没有返回完成状态。"));
       setOutput((previous) => previous + "\n已完成。"); setRevision((value) => value + 1);
-    } catch (reason) { if (owns(snapshot)) setError(controller.signal.aborted ? tr("已取消初始化。") : reason instanceof Error ? reason.message : String(reason)); }
-    finally { if (owns(snapshot) && operation.current === controller) setBusy(""); }
+    } catch (reason) {
+      if (owns(snapshot)) setError(controller.signal.aborted ? tr("已取消初始化。") : reason instanceof Error ? reason.message : String(reason));
+      controller.abort();
+    } finally {
+      if (operation.current === controller) {
+        operation.current = null;
+        if (owns(snapshot)) {
+          setBusy("");
+          if (controller.signal.aborted) setError(previous => previous || tr("已取消初始化。"));
+        }
+      }
+    }
   };
   return <section className="settings-group"><h3 className="settings-group-title">{tr("项目环境初始化")}</h3>
     {!workspaceRoot ? <p className="settings-section-description">{tr("打开项目后配置开发环境。")}</p> : <div className="settings-card">

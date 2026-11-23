@@ -1,5 +1,5 @@
 import { useI18n, type Translate } from "../i18n";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { ArrowLeft, ExternalLink, Plus, Search, Trash2 } from "../lib/icons";
 import { useAppStore } from "../stores";
 import {
@@ -138,25 +138,28 @@ const showCommandFeedback = (tr: Translate, result: CommandResultEvent, message:
 const operationError = (tr: Translate, error: unknown): string =>
   error instanceof Error ? error.message : String(error || tr("未知错误"));
 
+const EMPTY_MCP_SERVERS: ReturnType<typeof useAppStore.getState>["mcpServers"] = [];
+
 export interface ConnectorsTabProps {
+  active?: boolean;
   editorRequest?: number;
   search?: string;
   onEditorChange?: (open: boolean) => void;
 }
 
-export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEditorChange }: ConnectorsTabProps = {}) => {
+export const ConnectorsTab = ({ active = true, editorRequest = 0, search: externalSearch, onEditorChange }: ConnectorsTabProps = {}) => {
   const { t: tr } = useI18n();
-  const mcpServers = useAppStore((s) => s.mcpServers);
+  const mcpServers = useAppStore((s) => active ? s.mcpServers : EMPTY_MCP_SERVERS);
   const [localSearch, setSearch] = useState("");
   const search = externalSearch ?? localSearch;
   const query = search.trim().toLowerCase();
-  const visibleServers = mcpServers.filter(server =>
+  const visibleServers = useMemo(() => mcpServers.filter(server =>
     [server.name, server.pluginServerName || server.name].some(name => name.toLowerCase().includes(query)))
     .sort((left, right) => {
       const leftName = (left.pluginServerName || left.name).toLowerCase();
       const rightName = (right.pluginServerName || right.name).toLowerCase();
       return leftName < rightName ? -1 : leftName > rightName ? 1 : left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
-    });
+    }), [mcpServers, query]);
   const standaloneServers = visibleServers.filter(server => !server.pluginId);
   const pluginServers = visibleServers.filter(server => server.pluginId);
   const conversationId = useAppStore((s) => s.conversationId);
@@ -185,7 +188,10 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
   const [authenticationStarts, setAuthenticationStarts] = useState<Record<string, boolean>>({});
   const [oauthLogins, setOAuthLogins] = useState<Record<string, OAuthLogin>>({});
   const completedLogins = useRef(new Set<string>());
-  useEffect(() => subscribeWebSocketEvents(event => {
+  const watchAuthentication = active || Object.keys(authenticationStarts).length > 0 || Object.keys(oauthLogins).length > 0;
+  useEffect(() => {
+    if (!watchAuthentication) return;
+    return subscribeWebSocketEvents(event => {
     if ((event as { type?: string }).type !== "mcp.oauth.login.completed") return;
     const completed = event as McpOAuthLoginCompletedEvent;
     const key = authenticationKey(completed.workspace_root, completed.name);
@@ -196,7 +202,8 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
       delete next[key];
       return next;
     });
-  }), []);
+    });
+  }, [watchAuthentication]);
 
   const currentDraft = { newServerName, newServerCommand, newServerArgs, newServerTransport, newServerUrl, newServerCwd,
     newServerEnv, newServerHeaders, newServerBearerToken, newServerEnvHeaders, newServerEnvVars,
@@ -264,10 +271,10 @@ export const ConnectorsTab = ({ editorRequest = 0, search: externalSearch, onEdi
   useEffect(() => { editorChangeCallback.current?.(editorOpen); }, [editorOpen]);
   const handledEditorRequest = useRef(0);
   useEffect(() => {
-    if (editorRequest === handledEditorRequest.current) return;
+    if (!active || editorRequest === handledEditorRequest.current) return;
     handledEditorRequest.current = editorRequest;
     openNewEditor();
-  }, [editorRequest]);
+  }, [active, editorRequest]);
   const canAddServer = Boolean(
     newServerName.trim()
     && (newServerTransport === "stdio" ? newServerCommand.trim() : newServerUrl.trim()),

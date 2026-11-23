@@ -246,6 +246,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     } else state.addPanel({ id: "main-chat", kind: "chat", label: t("对话") });
     window.requestAnimationFrame(() => window.dispatchEvent(new Event("composer:focus")));
   };
+  const selectedCategoryId = useAppStore(state => state.skillsMarketplaceSelectedCategoryId);
   const requestedPluginId = useAppStore(state => state.skillsMarketplaceSelectedPluginId);
   const [runtimeWarnings, setRuntimeWarnings] = useState<string[]>([]);
   const detailRef = useRef<HTMLElement>(null);
@@ -272,6 +273,13 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
   useEffect(() => { if (detail) detailRef.current?.focus(); }, [detail]);
   useEffect(() => { if (searchTarget === "插件来源" || searchTarget === "添加插件市场") setMarketplaceDialogOpen(true); }, [searchTarget]);
   useEffect(() => { if (marketplaceRequest > 0) setMarketplaceDialogOpen(true); }, [marketplaceRequest]);
+  useEffect(() => {
+    if (catalog && active && selectedCategoryId !== null) setQuery("");
+  }, [catalog, active, selectedCategoryId]);
+  useEffect(() => {
+    if (catalog && active && selectedCategoryId !== null && marketplaces.some(source =>
+      source.name === selectedCategoryId && (source.directory ?? "personal") === "personal")) setDirectory("personal");
+  }, [catalog, active, selectedCategoryId, marketplaces]);
 
   const loadMarketplaces = useCallback(async () => {
     marketplaceRequestRef.current?.abort();
@@ -494,6 +502,9 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     }
     return Array.from(sections, ([id, section]) => ({ id, ...section }));
   }, [directorySources, directory, q]);
+  const visibleCatalogSections = selectedCategoryId === null ? catalogSections : catalogSections.filter(section => section.id === selectedCategoryId);
+  const selectedMarketplace = directory === "personal" ? directorySources.find(source => source.name === selectedCategoryId) : undefined;
+  const categoryTitle = selectedMarketplace ? marketplaceName(selectedMarketplace) : undefined;
   const catalogLogo = (plugin: CatalogPlugin, size: number) => {
     const asset = resolvedTheme === "dark" ? plugin.iconDarkAsset || plugin.iconAsset : plugin.iconAsset;
     if (asset) return <img className="plugin-catalog-asset" src={new URL(asset, document.baseURI).href} width={size} height={size} alt="" />;
@@ -557,8 +568,9 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       }, { timeoutMs: LONG_HTTP_TIMEOUT_MS, timeoutMessage: "插件来源操作超时，请刷新查看状态。" });
       await requireSuccessfulResponse(response, "插件来源更新失败");
       publishExtensionSettingsChange("marketplaces", owner, marketplaceRequestRef);
-      await loadMarketplaces();
-      pushToast("插件目录已同步", "success");
+      const reloaded = await loadMarketplaces();
+      if (reloaded) pushToast("插件目录已同步", "success");
+      else pushToast(t("插件市场已更新，但目录刷新失败。"), "warning");
     } catch (error) {
       pushToast(operationError(error), "error");
     } finally {
@@ -576,9 +588,15 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     const payload = await response.json() as { marketplace: PluginMarketplace; already_added: boolean };
     publishExtensionSettingsChange("marketplaces", owner, marketplaceRequestRef);
     const reloaded = await loadMarketplaces();
-    pushToast(payload.already_added ? `已添加过插件市场：${payload.marketplace.name}` : `已添加插件市场：${payload.marketplace.name}`, "success");
-    if (!reloaded) pushToast(t("插件市场已添加，但目录刷新失败。"), "warning");
+    if (reloaded) pushToast(payload.already_added ? `已添加过插件市场：${payload.marketplace.name}` : `已添加插件市场：${payload.marketplace.name}`, "success");
+    else pushToast(t("插件市场已添加，但目录刷新失败。"), "warning");
+    if (!extensionSettingsOwnerMatches(owner) || !workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)) return;
+    setQuery("");
+    setDetail(null);
     if (catalog) setDirectory("personal");
+    else if (!useAppStore.getState().skillsMarketplaceOpen) useAppStore.getState().toggleSkillsMarketplace("settings", "plugins");
+    useAppStore.setState({ skillsMarketplaceTab: "plugins", skillsMarketplaceSelectedPluginId: null,
+      skillsMarketplaceSelectedCategoryId: payload.marketplace.name });
   };
 
   const loadMarketplacePlugins = useCallback(async (name: string, signal: AbortSignal) => {
@@ -755,8 +773,9 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
         return toolbarHost ? createPortal(toolbar, toolbarHost) : toolbar;
       })()}
       {catalog && <>
+        {categoryTitle && <nav className="plugin-detail-breadcrumb" aria-label={t("插件位置")}><button type="button" className="plugin-detail-back" aria-label={t("返回插件列表")} onClick={() => useAppStore.setState({ skillsMarketplaceSelectedCategoryId: null })}>{t("插件")}<ChevronRight size={14} /></button><span>{categoryTitle}</span></nav>}
         <header className="plugin-catalog-page-header">
-          <div className="skills-page-heading"><h1>{t("插件")}</h1><p>{t("连接插件，让 MiniCode 在你的各类工具中协同工作")}</p></div>
+          <div className="skills-page-heading"><h1>{categoryTitle || t("插件")}</h1><p>{t("连接插件，让 MiniCode 在你的各类工具中协同工作")}</p></div>
           <div className="plugin-catalog-toolbar">
             <label className="skills-search"><Search aria-hidden="true" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("搜索插件")} aria-label={t("搜索插件")} /></label>
             <button type="button" className="skills-icon-button" disabled={busy || marketplacesLoading} onClick={() => { void refresh({ showToast: true }); void loadMarketplaces(); }} aria-label={t("刷新插件")} title={t("刷新插件")}><RefreshCw className={loading || marketplacesLoading ? "settings-spin" : undefined} /></button>
@@ -768,10 +787,10 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
           event.preventDefault();
           const next = event.key === "Home" ? "public" : event.key === "End" ? "personal" : directory === "public" ? "personal" : "public";
-          setDirectory(next); event.currentTarget.querySelector<HTMLButtonElement>(`[data-directory="${next}"]`)?.focus();
+          setDirectory(next); useAppStore.setState({ skillsMarketplaceSelectedCategoryId: null }); event.currentTarget.querySelector<HTMLButtonElement>(`[data-directory="${next}"]`)?.focus();
         }}>
           {(["public", "personal"] as const).map(value => <button type="button" key={value} role="tab" data-directory={value} id={`plugin-directory-${value}`} aria-controls="plugin-directory-results"
-            aria-selected={directory === value} tabIndex={directory === value ? 0 : -1} onClick={() => setDirectory(value)}>{value === "public" ? t("公开") : t("个人")}</button>)}
+            aria-selected={directory === value} tabIndex={directory === value ? 0 : -1} onClick={() => { setDirectory(value); useAppStore.setState({ skillsMarketplaceSelectedCategoryId: null }); }}>{value === "public" ? t("公开") : t("个人")}</button>)}
         </div>
       </>}
       {(!catalog || plugins.length > 0 || loadError) && <section className={catalog ? "plugin-catalog-section" : "settings-group plugin-settings-group"}>
@@ -866,7 +885,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
         {marketplaceError && <div className="plugin-load-error" role="alert" aria-label="插件来源加载失败"><span>{marketplaceError}</span><button type="button" onClick={() => void loadMarketplaces()}>重试来源</button></div>}
         {directorySources.filter(source => source.error).map(source => <div className="plugin-load-error" role="alert" key={source.name}><span>{marketplaceName(source)}：{source.error}</span><button type="button" disabled={busy} onClick={() => void upgradeMarketplace(source.name)}>{t("重试")}</button></div>)}
         {marketplacesLoading && marketplaces.length === 0 && <div className="plugin-empty" role="status">{t("正在加载插件…")}</div>}
-        {catalogSections.map(section => <section className="plugin-source-catalog" key={section.id} aria-label={section.title}>
+        {visibleCatalogSections.map(section => <section className="plugin-source-catalog" key={section.id} aria-label={section.title}>
           <div className="plugin-catalog-heading"><h3>{section.title}</h3></div>
             <div className="plugin-discover-grid">{section.items.map(({ plugin, source }) => {
               const installed = installedPluginIds.has(plugin.id);
@@ -883,7 +902,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
               </article>;
             })}</div>
           </section>)}
-        {!marketplacesLoading && !marketplaceError && catalogSections.length === 0 && <div className="plugin-empty" role="status"><strong>{t("没有找到插件")}</strong>
+        {!marketplacesLoading && !marketplaceError && visibleCatalogSections.length === 0 && <div className="plugin-empty" role="status"><strong>{t("没有找到插件")}</strong>
           {directory === "personal" && directorySources.length === 0 && <p>{t("添加 GitHub 仓库、Git 地址或本地插件市场。")}</p>}
         </div>}
       </section>}

@@ -25,6 +25,8 @@ export function useSkillSettings(active: boolean, onSkillsChange?: (count: numbe
   const source = useRef({}).current;
   const mounted = useRef(false);
   const pending = useRef(false);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; request.current?.abort(); }; }, []);
   useEffect(() => { setSkills([]); setPluginSkills([]); setError(""); }, [workspaceRoot]);
   const receive = useCallback((payload: SkillsSettingsPayload) => {
@@ -38,6 +40,7 @@ export function useSkillSettings(active: boolean, onSkillsChange?: (count: numbe
   }, [onSkillsChange]);
   const reload = useCallback(async () => {
     request.current?.abort();
+    if (!activeRef.current || !mounted.current) return;
     const controller = new AbortController(); request.current = controller;
     const root = useAppStore.getState().workingDirectory;
     const owner = captureExtensionSettingsOwner();
@@ -67,7 +70,7 @@ export function useSkillSettings(active: boolean, onSkillsChange?: (count: numbe
     if (store.activeConversationDraftId) void invalidateConversationDraftSelection(store.activeConversationDraftId);
     else sendClientCommand({ type: "skills.list", conversation_id: store.conversationId || undefined,
       workspace_root: store.workingDirectory }, { silent: true });
-    if (!mounted.current) return;
+    if (!mounted.current || !activeRef.current) return;
     return reload();
   };
   const toggle = async (skill: SettingsSkill) => {

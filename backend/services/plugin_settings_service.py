@@ -829,9 +829,10 @@ async def import_plugin_from_path(
             status_code=403,
         )
 
-    source = Path(str(source_path or "")).expanduser()
-    if not str(source).strip():
+    source_text = str(source_path or "")
+    if not source_text.strip():
         raise PluginSettingsError("Plugin source path is required", status_code=400)
+    source = Path(source_text).expanduser()
     if source.is_file():
         return await import_plugin_package(
             source,
@@ -844,7 +845,6 @@ async def import_plugin_from_path(
             _marketplace_source_descriptor=_marketplace_source_descriptor,
             _expected_plugin_id=_expected_plugin_id,
         )
-    source_text = str(source_path or "").strip()
     if _looks_like_remote_plugin_source(source_text):
         from backend.plugins.materializer import (
             MaterializationError,

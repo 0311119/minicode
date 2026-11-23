@@ -50,14 +50,20 @@ export function GithubConnection({ active = true }: { active?: boolean }) {
   useEffect(() => () => operation.current?.abort(), []);
 
   const connect = async () => {
+    if (operation.current) return;
     const controller = operation.current = new AbortController();
+    const owns = () => operation.current === controller && !controller.signal.aborted;
     setConnecting(true); setAuthorization(null); setCopied(false); setError(""); setMessage(tr("正在准备 GitHub 授权…"));
     try {
       const response = await fetch(new URL("/api/github/login", apiBase()), {
         method: "POST", headers: authHeaders(), signal: controller.signal,
       });
+      if (!owns()) { await response.body?.cancel().catch(() => {}); return; }
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
-      const reader = response.body!.getReader();
+      if (!response.body) throw new Error(tr("授权连接中断，尚未收到 GitHub 的完成状态，请重新连接。"));
+      const reader = response.body.getReader();
+      const cancelReader = () => { void reader.cancel().catch(() => {}); };
+      controller.signal.addEventListener("abort", cancelReader, { once: true });
       const decoder = new TextDecoder();
       let pending = "";
       let completed = false;
@@ -79,15 +85,20 @@ export function GithubConnection({ active = true }: { active?: boolean }) {
       try {
         while (true) {
           const { done, value } = await reader.read();
+          if (!owns()) return;
           pending += decoder.decode(value, { stream: !done });
           const lines = pending.split("\n"); pending = lines.pop()!;
           for (const line of lines.filter(Boolean)) receive(line);
           if (done) { if (pending.trim()) receive(pending); break; }
         }
-      } finally { reader.releaseLock(); }
+      } finally {
+        controller.signal.removeEventListener("abort", cancelReader);
+        if (!completed) await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
       if (!completed) throw new Error(tr("授权连接中断，尚未收到 GitHub 的完成状态，请重新连接。"));
     } catch (reason) {
-      if (!controller.signal.aborted) { controller.abort(); setError(reason instanceof Error ? reason.message : String(reason)); setAuthorization(null); }
+      if (owns()) { controller.abort(); setError(reason instanceof Error ? reason.message : String(reason)); setAuthorization(null); }
     } finally {
       if (operation.current === controller) { operation.current = null; setConnecting(false); }
     }
@@ -97,6 +108,7 @@ export function GithubConnection({ active = true }: { active?: boolean }) {
     setConnecting(false); setAuthorization(null); setError(""); setMessage(tr("已取消连接。"));
   };
   const openAuthorization = async () => {
+    const controller = operation.current;
     try {
       const target = authorization!.verification_uri!;
       if (isDesktop()) {
@@ -104,7 +116,7 @@ export function GithubConnection({ active = true }: { active?: boolean }) {
       } else {
         window.open(target, "_blank", "noopener,noreferrer");
       }
-    } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+    } catch (reason) { if (operation.current === controller && !controller?.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason)); }
   };
   const knownAccount = connection?.available && connection.authenticated ? connection.login : null;
   const connected = Boolean(connection?.available && connection.authenticated && !error);
@@ -127,7 +139,8 @@ export function GithubConnection({ active = true }: { active?: boolean }) {
         <p>{message || tr("正在等待 GitHub 授权…")}</p>
         {authorization?.user_code && <>
           <div className="github-authorization-code"><code aria-label={tr("GitHub 授权码")}>{authorization.user_code}</code><button type="button" className="settings-icon-button" aria-label={copied ? tr("授权码已复制") : tr("复制授权码")} onClick={() => {
-            void copyText(authorization.user_code!, tr("授权码")).then((success) => setCopied(success));
+            const controller = operation.current;
+            void copyText(authorization.user_code!, tr("授权码")).then((success) => { if (operation.current === controller && !controller?.signal.aborted) setCopied(success); });
           }}>{copied ? <Check size={15} /> : <Copy size={15} />}</button></div>
           <p className="github-authorization-help">{tr("在 GitHub 授权页面输入验证码并确认。完成后，这里会显示连接账号。")}</p>
         </>}

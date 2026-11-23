@@ -33,7 +33,10 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
     });
     void Promise.all(reads).then(([next, managed]) => { if (!controller.signal.aborted) { setPreferences(next as Preferences); setTrees((managed as { worktrees: ManagedWorktree[] }).worktrees); } })
       .catch(reason => { if (!controller.signal.aborted) setError(String(reason)); });
-    void Promise.allSettled(reads).then(() => { if (!controller.signal.aborted) setLoading(false); });
+    void Promise.allSettled(reads).then(() => {
+      if (!controller.signal.aborted) setLoading(false);
+      if (readOperation.current === controller) readOperation.current = undefined;
+    });
     return () => controller.abort();
   }, [active, revision]);
   const save = async (patch: Partial<Preferences>) => {
@@ -42,14 +45,21 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
     const interrupted = readOperation.current && !readOperation.current.signal.aborted;
     readOperation.current?.abort(); setLoading(false);
     setBusy(true); setError("");
+    let saved = false;
     try {
       const response = await fetchWithTimeout(new URL("/api/settings/worktrees", apiBase()), { method: "PUT", headers: authHeaders({ "content-type": "application/json" }), body: JSON.stringify(patch) });
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
       setPreferences(await response.json() as Preferences);
+      saved = true; setError("");
       if ("worktree_root" in patch) setRoot(null);
       if ("keep_count" in patch) setCount(null);
     } catch (reason) { setError(String(reason)); }
-    finally { setBusy(false); if (interrupted) setRevision(value => value + 1); }
+    finally {
+      const overlapped = readOperation.current && !readOperation.current.signal.aborted;
+      readOperation.current?.abort(); readOperation.current = undefined;
+      setLoading(false); setBusy(false);
+      if (saved && (interrupted || overlapped)) setRevision(value => value + 1);
+    }
   };
   const remove = async (tree: ManagedWorktree) => {
     if (!await showConfirm({ title: t("删除工作树"), message: tree.path, confirmLabel: t("删除"), danger: true })) return;

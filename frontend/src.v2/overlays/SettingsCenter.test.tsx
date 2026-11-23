@@ -2552,10 +2552,9 @@ describe("SettingsCenter reasoning effort visibility", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "来源", exact: true }), { target: { value: "C:/team-market" } });
     fireEvent.click(screen.getByRole("button", { name: "添加市场", exact: true }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(useAppStore.getState().skillsMarketplaceOpen).toBe(false);
-    expect(await screen.findByRole("button", { name: "插件市场", exact: true })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "浏览目录" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "个人", exact: true }));
+    expect(useAppStore.getState().skillsMarketplaceOpen).toBe(true);
+    expect(useAppStore.getState().skillsMarketplaceTab).toBe("plugins");
+    expect(useAppStore.getState().skillsMarketplaceSelectedCategoryId).toBe("local-team");
     const install = await screen.findByRole("button", { name: "安装插件 review@local-team" });
     await waitFor(() => expect(install).toHaveProperty("disabled", false));
     fireEvent.click(install);
@@ -2738,4 +2737,26 @@ describe("SettingsCenter reasoning effort visibility", () => {
     expect(webOpen).not.toHaveBeenCalled();
     expect(openExternalMock).not.toHaveBeenCalled();
   });
+});
+
+
+it("waits for fresh inventory when returning after installing a plugin in the directory", async () => {
+  let installed = false;
+  let release!: (value: Response) => void;
+  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    if (new URL(String(input)).pathname === "/api/plugins" && installed) return new Promise<Response>(resolve => { release = resolve; });
+    return Promise.resolve(Response.json({plugins: [], marketplaces: []}));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  useAppStore.setState({settingsOpen: true, settingsTab: "plugins"});
+  render(<SettingsCenter />);
+  await waitFor(() => expect(useAppStore.getState().settingsTab).toBe("connectors"));
+  act(() => useAppStore.setState({settingsOpen: false}));
+  installed = true;
+  act(() => useAppStore.setState({settingsOpen: true, settingsTab: "plugins"}));
+  await waitFor(() => expect(release).toBeTypeOf("function"));
+  expect(useAppStore.getState().settingsTab).toBe("plugins");
+  await act(async () => release(Response.json({plugins: [{id: "new@local", name: "new", path: "/plugins/new", enabled: true}]})));
+  expect(useAppStore.getState().settingsTab).toBe("plugins");
+  expect(await screen.findByRole("button", {name: "已安装插件"})).toBeTruthy();
 });

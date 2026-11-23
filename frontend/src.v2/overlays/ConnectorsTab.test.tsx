@@ -778,3 +778,18 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     expect(screen.getByRole("button", { name: "删除环境变量" })).toHaveProperty("disabled", true);
   });
 });
+
+
+it("suspends idle websocket listeners while hidden and retains the editor draft on return", async () => {
+  const view = render(<ConnectorsTab active={false} editorRequest={1} />);
+  expect(nativeSandbox.listeners.size).toBe(0);
+  expect(screen.queryByRole("textbox", {name: "服务名称"})).toBeNull();
+  view.rerender(<ConnectorsTab active editorRequest={1} />);
+  expect(nativeSandbox.listeners.size).toBe(1);
+  fireEvent.change(screen.getByRole("textbox", {name: "服务名称"}), {target: {value: "unsaved-server"}});
+  view.rerender(<ConnectorsTab active={false} editorRequest={1} />);
+  expect(nativeSandbox.listeners.size).toBe(0);
+  view.rerender(<ConnectorsTab active editorRequest={1} />);
+  expect(screen.getByRole("textbox", {name: "服务名称"})).toHaveProperty("value", "unsaved-server");
+  expect(nativeSandbox.listeners.size).toBe(1);
+});

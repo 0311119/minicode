@@ -158,3 +158,43 @@ it("aborts its owned authorization request when a malformed stream cannot be con
   expect(screen.queryByRole("button", { name: "取消连接" })).toBeNull();
   expect(screen.queryByText("已连接")).toBeNull();
 });
+
+
+it("ignores a buffered completion after cancel and does not settle a replacement login", async () => {
+  const firstBody = new Response(stream);
+  let nextController!: ReadableStreamDefaultController<Uint8Array>;
+  const nextBody = new Response(new ReadableStream<Uint8Array>({ start(controller) { nextController = controller; } }));
+  const postBodies = [firstBody, nextBody];
+  vi.mocked(fetch).mockImplementation(async (_url, init) => init?.method === "POST" ? postBodies.shift()! : new Response(JSON.stringify(disconnected)));
+  render(<GithubConnection />);
+  await screen.findByText("尚未连接");
+  fireEvent.click(screen.getByRole("button", { name: "连接 GitHub" }));
+  await screen.findByRole("button", { name: "取消连接" });
+  await act(async () => {
+    emit({ phase: "connected", message: "Obsolete completion", connection: { ...disconnected, authenticated: true, login: "old-account" } });
+    fireEvent.click(screen.getByRole("button", { name: "取消连接" }));
+  });
+  fireEvent.click(screen.getByRole("button", { name: "连接 GitHub" }));
+  expect(screen.queryByText("old-account")).toBeNull();
+  expect(screen.queryByText("Obsolete completion")).toBeNull();
+  expect(screen.getByRole("button", { name: "取消连接" })).toBeTruthy();
+  expect(firstBody.body?.locked).toBe(false);
+  await act(async () => { nextController.enqueue(new TextEncoder().encode(JSON.stringify({ phase: "authorizing", user_code: "NEW-1234" }) + "\n")); });
+  expect((await screen.findByLabelText("GitHub 授权码")).textContent).toBe("NEW-1234");
+  fireEvent.click(screen.getByRole("button", { name: "取消连接" }));
+  await waitFor(() => expect(nextBody.body?.locked).toBe(false));
+});
+
+it("ignores a late authorization-page failure after cancellation", async () => {
+  let rejectOpen!: (error: Error) => void;
+  vi.mocked(openExternal).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOpen = reject; }));
+  render(<GithubConnection />);
+  await screen.findByText("尚未连接");
+  fireEvent.click(screen.getByRole("button", { name: "连接 GitHub" }));
+  await act(async () => emit({ phase: "authorizing", verification_uri: "https://github.com/login/device" }));
+  fireEvent.click(screen.getByRole("button", { name: "打开授权页面" }));
+  fireEvent.click(screen.getByRole("button", { name: "取消连接" }));
+  await act(async () => rejectOpen(new Error("Obsolete browser failure")));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("已取消连接。")).toBeTruthy();
+});

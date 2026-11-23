@@ -55,7 +55,8 @@ def get_environments(response: Response, workspace_root: str = "", config_path: 
             worktree = execution_checkout if execution_checkout is not None and is_managed_worktree_path(execution_checkout, source_checkout_root(root)) else None
             if config_path: return read_environment(_document_root(root, config_path, worktree), config_path)
             info = project_environments(root)
-            selected = selected_config(root, worktree)
+            selected = (selected_config(root, worktree, discovered=info["all_configs"]) if worktree is not None
+                        else Path(info["selected_config_path"]) if info["selected_config_path"] else None)
             if selected is not None and str(selected) not in {item["config_path"] for item in info["configs"]}:
                 info["configs"].append(read_environment(_document_root(root, str(selected), worktree), str(selected)))
             default_root = worktree / root.relative_to(source_checkout_root(root)) if worktree is not None else root

@@ -78,6 +78,7 @@ export const FeatureFlagsTab = ({ active = true, searchTarget }: { active?: bool
   const [loadError, setLoadError] = useState("");
   const [group, setGroup] = useState<typeof GROUPS[number]>("Runtime");
   const loadSeqRef = useRef(0);
+  const readOperation = useRef<AbortController | null>(null);
   const operationRef = useRef<"" | "refresh" | "save">("");
   useEffect(() => {
     const flag = Object.values(flagLabels).find((flag) => flag.title === searchTarget);
@@ -87,6 +88,7 @@ export const FeatureFlagsTab = ({ active = true, searchTarget }: { active?: bool
   const refresh = useCallback(async (options: { showToast?: boolean } = {}) => {
     if (operationRef.current) return;
     operationRef.current = "refresh";
+    const controller = readOperation.current = new AbortController();
     const seq = loadSeqRef.current + 1;
     loadSeqRef.current = seq;
     setLoading(true);
@@ -95,7 +97,8 @@ export const FeatureFlagsTab = ({ active = true, searchTarget }: { active?: bool
       const payload = await fetchJsonWithStartupRetry<FeatureFlagPayload>(`${apiBase()}/api/settings/feature-flags`, {
         cache: "no-store",
         headers: authHeaders(),
-      }, { cacheKey: "settings.feature_flags" });
+        signal: controller.signal,
+      });
       if (loadSeqRef.current !== seq) return;
       const nextFlags = Array.isArray(payload.flags) ? payload.flags : [];
       setFlags(nextFlags);
@@ -107,12 +110,22 @@ export const FeatureFlagsTab = ({ active = true, searchTarget }: { active?: bool
       if (options.showToast) pushToast(tr("功能开关加载失败：{v0}", { v0: message }), "error");
     } finally {
       if (loadSeqRef.current === seq) setLoading(false);
-      if (operationRef.current === "refresh") operationRef.current = "";
+      if (readOperation.current === controller) {
+        readOperation.current = null;
+        if (operationRef.current === "refresh") operationRef.current = "";
+      }
     }
   }, [tr]);
 
   useEffect(() => {
     if (active) void refresh();
+    return () => {
+      readOperation.current?.abort();
+      readOperation.current = null;
+      loadSeqRef.current += 1;
+      if (operationRef.current === "refresh") operationRef.current = "";
+      setLoading(false);
+    };
   }, [active, refresh]);
 
   const counts = useMemo(() => {

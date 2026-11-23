@@ -4,11 +4,11 @@ import { SkillIcon } from "../components/SkillIcon";
 import { useSkillSettings } from "./useSkillSettings";
 import { InstalledSkillDetailsDialog } from "./InstalledSkillDetailsDialog";
 
-export function SkillsTab({ active = true, search = "", onSkillsChange }: {
-  active?: boolean; search?: string; onSkillsChange?: (count: number) => void;
+export function SkillsTab({ active = true, loadInventory = active, search = "", onSkillsChange }: {
+  active?: boolean; loadInventory?: boolean; search?: string; onSkillsChange?: (count: number) => void;
 }) {
   const { t: tr } = useI18n();
-  const { workspaceRoot, skills, loading, error, pendingPath, reload, toggle, uninstall } = useSkillSettings(active, onSkillsChange);
+  const { workspaceRoot, skills, loading, error, pendingPath, reload, toggle, uninstall } = useSkillSettings(loadInventory, onSkillsChange);
   const [detailPath, setDetailPath] = useState<string | null>(null);
   useEffect(() => { setDetailPath(null); }, [workspaceRoot]);
   const selected = skills.find(skill => skill.path === detailPath);

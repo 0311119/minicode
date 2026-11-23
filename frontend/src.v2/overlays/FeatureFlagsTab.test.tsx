@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pushToast } from "./ToastContainer";
 import { FeatureFlagsTab } from "./FeatureFlagsTab";
@@ -78,6 +78,28 @@ describe("FeatureFlagsTab loading", () => {
     expect(screen.getByRole("button", { name: "覆盖 响应式上下文压缩，当前：受管理 · 关闭" })).toHaveProperty("disabled", true);
     fireEvent.change(control, { target: { value: "on" } });
     expect(fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+  });
+
+  it("aborts a hidden page read and reads afresh without an obsolete load clearing its pending state", async () => {
+    let settleOld!: (response: Response) => void;
+    let settleNew!: (response: Response) => void;
+    const fetchMock = vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { settleOld = resolve; }))
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { settleNew = resolve; }));
+    vi.stubGlobal("fetch", fetchMock);
+    const view = render(<FeatureFlagsTab />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const signal = fetchMock.mock.calls[0][1].signal as AbortSignal;
+    view.rerender(<FeatureFlagsTab active={false} />);
+    expect(signal.aborted).toBe(true);
+    view.rerender(<FeatureFlagsTab active />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await act(async () => settleOld(new Response(JSON.stringify({ flags: [{ name: "obsolete_flag", enabled: true, default: true }] }))));
+    expect(screen.queryByText("obsolete flag")).toBeNull();
+    expect(screen.getByRole("button", { name: "刷新功能开关" })).toHaveProperty("disabled", true);
+    await act(async () => settleNew(new Response(JSON.stringify({ flags: [{ name: "reactive_compact", default: true, enabled: false, source: "default", override: false }] }))));
+    expect(screen.getByLabelText("覆盖 响应式上下文压缩")).toHaveProperty("value", "off");
+    expect(screen.getByRole("button", { name: "刷新功能开关" })).toHaveProperty("disabled", false);
+    expect(pushToast).not.toHaveBeenCalled();
   });
 
 });

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppStore } from "../stores";
 import type { MarketplaceSkill } from "../stores/types";
 import { sendClientCommand } from "../protocol/ws-outbox";
-import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout, LONG_HTTP_TIMEOUT_MS } from "../protocol/api";
+import { authHeaders, errorMessageFromResponseText, fetchWithTimeout, LONG_HTTP_TIMEOUT_MS } from "../protocol/api";
 import { SkillIcon } from "../components/SkillIcon";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { isDesktop, pickDirectory } from "../desktop/runtime";
@@ -32,8 +32,8 @@ export const SkillsMarketplace = () => {
   const pageRef = useRef<HTMLElement>(null);
   const close = useCallback(() => {
     useAppStore.getState().toggleSkillsMarketplace();
-    if (returnTarget === "settings") openSettings("skills");
-  }, [returnTarget]);
+    if (returnTarget === "settings") openSettings(tab);
+  }, [returnTarget, tab]);
   useEffect(() => {
     if (!open) return;
     const trigger = document.activeElement as HTMLElement | null;
@@ -50,7 +50,7 @@ export const SkillsMarketplace = () => {
       event.preventDefault(); event.stopPropagation(); close();
     }}>
     <header className="skills-workspace-toolbar">
-      <button type="button" className="skills-icon-button" hidden={leftSidebarVisible && returnTarget !== "settings"} onClick={close} aria-label={returnTarget === "settings" ? "返回技能设置" : "返回应用"}><ArrowLeft /></button>
+      <button type="button" className="skills-icon-button" hidden={leftSidebarVisible && returnTarget !== "settings"} onClick={close} aria-label={returnTarget === "settings" ? tab === "plugins" ? "返回插件设置" : "返回技能设置" : "返回应用"}><ArrowLeft /></button>
       <div data-sidebar-visible={leftSidebarVisible} className="skills-product-tabs" role="tablist" aria-label="扩展" onKeyDown={(event) => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         event.preventDefault();
@@ -83,28 +83,32 @@ const SkillsCatalog = ({ active }: { active: boolean }) => {
   const [operation, setOperation] = useState("");
   const pendingRef = useRef(false);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const publicActiveRef = useRef(false);
+  publicActiveRef.current = active && scope === "public";
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [detail, setDetail] = useState<{ kind: "public"; skill: PublicSkill } | null>(null);
   const [installedDetailPath, setInstalledDetailPath] = useState<string | null>(null);
   useEffect(() => { setInstalledDetailPath(null); }, [workspaceRoot]);
   const loadMarketplace = useCallback(async (force = false) => {
     loadAbortRef.current?.abort();
+    if (!publicActiveRef.current) return;
     const controller = new AbortController();
     loadAbortRef.current = controller;
+    const owner = captureExtensionSettingsOwner();
     setLoading(true); setLoadError("");
     try {
-      const response = await fetchWithTimeout(`${apiBase()}/api/skills/marketplace${force ? "?refresh=true" : ""}`, {
+      const response = await fetchWithTimeout(`${owner.base}/api/skills/marketplace${force ? "?refresh=true" : ""}`, {
         cache: "no-store", headers: authHeaders(), signal: controller.signal,
       }, { timeoutMessage: "技能目录加载超时，请重试。" });
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), `目录请求失败（${response.status}）`));
       const payload = await response.json();
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !extensionSettingsOwnerMatches(owner)) return;
       useAppStore.getState().setMarketplaceSkills((payload.skills ?? []).map((skill: MarketplaceSkill) => ({ ...skill, triggers: skill.triggers ?? [] })));
       const status = payload.source_status?.openai_skills;
       if (status?.ok === false) setLoadError(`OpenAI 技能目录暂不可用${status.error ? `：${status.error}` : ""}`);
       else if (status?.source === "disabled") setLoadError("公开技能目录已由此环境停用，可继续导入和使用本地技能。");
     } catch (error) {
-      if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : String(error));
+      if (!controller.signal.aborted && extensionSettingsOwnerMatches(owner)) setLoadError(error instanceof Error ? error.message : String(error));
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
@@ -114,8 +118,11 @@ const SkillsCatalog = ({ active }: { active: boolean }) => {
     sendClientCommand({ type: "skills.list" }, { silent: true });
     void reloadSkills();
   }, [loadMarketplace, scope, reloadSkills]);
-  useEffect(() => { if (active && scope === "public") void loadMarketplace(); }, [active, scope, loadMarketplace]);
-  useEffect(() => () => loadAbortRef.current?.abort(), []);
+  useEffect(() => {
+    if (active && scope === "public") void loadMarketplace();
+    else setLoading(false);
+    return () => loadAbortRef.current?.abort();
+  }, [active, scope, loadMarketplace]);
   useEffect(() => { if (!active) setMenu(null); }, [active]);
 
   const mutate = async (kind: "install" | "import", name = "") => {
@@ -212,11 +219,11 @@ const SkillsCatalog = ({ active }: { active: boolean }) => {
     return <button type="button" className="skills-show-more" onClick={() => change(!expanded)}>{expanded ? "收起" : `查看${names}${remaining > 0 ? `，另有 ${remaining} 项` : ""}`}</button>;
   };
   return <div className="skills-workspace-content skills-catalog-content">
-    {active && selected && <InstalledSkillDetailsDialog skill={selected} workspaceRoot={selected.catalog_scope?.workspace_root ?? workspaceRoot} pending={Boolean(pendingPath || operation) || skillsLoading} onToggle={() => void toggleSkill(selected)}
+    {active && selected && <InstalledSkillDetailsDialog skill={selected} presentation="catalog" workspaceRoot={selected.catalog_scope?.workspace_root ?? workspaceRoot} pending={Boolean(pendingPath || operation) || skillsLoading} onToggle={() => void toggleSkill(selected)}
       onUninstall={() => uninstallSkill(selected)} onClose={() => setInstalledDetailPath(null)} />}
     {settingsError && <div className="skills-detail-note" role="alert">{settingsError}</div>}
     {active && detail && <SkillDetailsDialog skill={{ name: detail.skill.name, display_name: detail.skill.title,
-      description: detail.skill.description, path: detail.skill.path || "", enabled: false }} workspaceRoot="" pending={Boolean(operation)} readOnly
+      description: detail.skill.description, path: detail.skill.path || "", enabled: false }} workspaceRoot="" pending={Boolean(operation)} readOnly presentation="catalog"
       canOpen={false} canReveal={false} onOpen={() => {}} onReveal={() => {}} onToggle={() => {}} onTry={() => {}} onClose={() => setDetail(null)}
       publicPreview={{ name: detail.skill.name, iconAsset: detail.skill.iconAsset, installed: Boolean(detailInstalled), onInstall: () => void mutate("install", detail.skill.name) }} />}
     <div>

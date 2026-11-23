@@ -37,6 +37,7 @@ it("trusts the displayed hook hash and reloads the returned effective state", as
   const hook = { key: "config:pre_tool_use:0", event: "pre_tool_use", handler_type: "command", command: "node hook.js", source: "user", source_path: "C:/settings.json", enabled: true, is_managed: false, current_hash: "changed-hash", trust_status: "modified", timeout_seconds: 30 };
   mocks.fetch.mockImplementation(async (_url, init) => response({ hooks: [{ ...hook, ...(init?.method === "PUT" ? { trust_status: "trusted" } : {}) }], warnings: [] }));
   render(<HooksTab />);
+  fireEvent.click(await screen.findByRole("button", { name: "用户配置", exact: true }));
   const trust = await screen.findByRole("button", { name: "全部信任" });
   expect(screen.getByRole("switch")).toHaveProperty("disabled", true);
   fireEvent.click(trust);
