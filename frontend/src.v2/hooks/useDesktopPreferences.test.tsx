@@ -202,3 +202,37 @@ it("retires a pending behavior read before teardown and reads fresh preferences 
   expect(native.listeners.size).toBe(0);
   expect(native.stop).toHaveBeenCalledTimes(2);
 });
+
+
+it("retains authored legacy composer behavior until the host commits a shared preference", async () => {
+  const native = bindNative();
+  useAppStore.getState().setSendShortcut("cmdIfMultiline");
+  useAppStore.getState().setFollowUpBehavior("steer");
+  useAppStore.setState({ draft: "Unsent composer settings draft" });
+  const view = renderHook(() => { useDesktopBehaviorPreferences(); return useDesktopPreferences(); });
+  await waitFor(() => expect(view.result.current.preferences).toBe(native.initial));
+  expect(useAppStore.getState()).toMatchObject({ sendShortcut: "cmdIfMultiline", followUpBehavior: "steer" });
+  expect(native.set).not.toHaveBeenCalled();
+  act(() => native.emit({ ...native.initial, showBottomPanel: false }));
+  expect(useAppStore.getState()).toMatchObject({ sendShortcut: "cmdIfMultiline", followUpBehavior: "steer" });
+  const committed = { ...native.initial, sendShortcut: "mod-enter", followUpBehavior: "queue" } as DesktopPreferences;
+  act(() => native.emit(committed));
+  expect(useAppStore.getState()).toMatchObject({ sendShortcut: "mod-enter", followUpBehavior: "queue", draft: "Unsent composer settings draft" });
+  expect(localStorage.getItem("minicode.composer.sendShortcut")).toBe("mod-enter");
+  expect(localStorage.getItem("minicode.composer.followUpBehavior")).toBe("queue");
+  native.set.mockRejectedValueOnce(new Error("Composer preference disk error"));
+  await act(async () => { await view.result.current.update({ sendShortcut: "enter", followUpBehavior: "steer" }); });
+  expect(useAppStore.getState()).toMatchObject({ sendShortcut: "mod-enter", followUpBehavior: "queue", draft: "Unsent composer settings draft" });
+  expect(localStorage.getItem("minicode.composer.sendShortcut")).toBe("mod-enter");
+  expect(pushToast).toHaveBeenCalledWith("Composer preference disk error", "error");
+});
+
+it("hydrates composer behavior from shared host preferences after opening another window", async () => {
+  const native = bindNative();
+  const saved = { ...native.initial, sendShortcut: "enter", followUpBehavior: "steer" } as DesktopPreferences;
+  native.get.mockResolvedValueOnce(saved);
+  useAppStore.setState({ sendShortcut: "mod-enter", followUpBehavior: "queue" });
+  renderHook(useDesktopBehaviorPreferences);
+  await waitFor(() => expect(useAppStore.getState()).toMatchObject({ sendShortcut: "enter", followUpBehavior: "steer" }));
+  expect(native.set).not.toHaveBeenCalled();
+});

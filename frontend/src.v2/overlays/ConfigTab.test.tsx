@@ -404,3 +404,25 @@ it("does not invent workspace-bundle repair controls without an installed runtim
   expect(screen.queryByRole("button", { name: "重新安装" })).toBeNull();
   expect(screen.queryByRole("switch", { name: /依赖项/ })).toBeNull();
 });
+
+it("keeps the saved config when a read started during the write returns after revisiting settings", async () => {
+  let finishWrite!: (response: Response) => void;
+  let finishRead!: (response: Response) => void;
+  let reads = 0;
+  mocks.fetch.mockImplementation(async (_url, init) => {
+    if (init?.method === "PUT") return new Promise<Response>(resolve => { finishWrite = resolve; });
+    if (++reads > 2) return new Promise<Response>(resolve => { finishRead = resolve; });
+    return Response.json(snapshot());
+  });
+  const view = render(<ConfigTab active />); await ready();
+  choose("输出详细程度", "高");
+  await waitFor(() => expect(finishWrite).toBeTypeOf("function"));
+  view.rerender(<ConfigTab active={false} />);
+  view.rerender(<ConfigTab active />);
+  await waitFor(() => expect(finishRead).toBeTypeOf("function"));
+  await act(async () => finishWrite(Response.json(snapshot({ model_verbosity: "high" }))));
+  await act(async () => finishRead(Response.json(snapshot())));
+  expect(button("输出详细程度").textContent).toBe("高");
+  expect(button("输出详细程度")).toHaveProperty("disabled", false);
+  expect(useAppStore.getState().draft).toBe("Unsent chat");
+});

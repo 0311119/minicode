@@ -11,6 +11,7 @@ import { SkillsMarketplace } from "./SkillsMarketplace";
 import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
 import { openSettings } from "../lib/settings-navigation";
+import { LanguageProvider } from "../i18n";
 import type { ComputerUseSettingsSnapshot } from "../protocol/computer-use-settings";
 import { handleCommandCatalogEvent } from "../chat/commandCatalogEvents";
 import type { AppshotState, AppshotsComposerApi } from "../desktop/runtime";
@@ -733,13 +734,22 @@ describe("SettingsCenter reasoning effort visibility", () => {
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "下载" } });
 
     expect(screen.getByRole("heading", { name: "常规", level: 1 })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "下载, 浏览器" }));
+    fireEvent.click(screen.getByRole("button", { name: "浏览数据, 浏览器" }));
 
     expect(screen.getByRole("heading", { name: "浏览器", level: 1 })).toBeTruthy();
     expect(document.querySelectorAll("[data-settings-panel]")).toHaveLength(0);
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "" } });
     expect(screen.getByRole("button", { name: "浏览器" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "模型" })).toBeNull();
+  });
+
+  it("returns browser search destinations to their owning settings page from a nested detail", async () => {
+    useAppStore.setState({ browserSettingsSection: "history", draft: "Unsent browser search draft" });
+    render(<SettingsCenter />);
+    fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "浏览数据" } });
+    fireEvent.click(screen.getByRole("button", { name: "浏览数据, 浏览器" }));
+    await screen.findByRole("heading", { name: "浏览器", level: 1 });
+    expect(useAppStore.getState()).toMatchObject({ settingsTab: "browser", browserSettingsSection: "general", draft: "Unsent browser search draft" });
   });
 
   it("ends shortcut recording when its page is hidden or settings is closed", () => {
@@ -846,32 +856,62 @@ describe("SettingsCenter reasoning effort visibility", () => {
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
   });
 
+  it.each([
+    { locale: "zh-CN", searchLabel: "搜索设置", panel: "常规", followUp: "后续消息处理方式", plain: "纯文本编辑器", sleep: "运行时防止系统休眠" },
+    { locale: "en-US", searchLabel: "Search settings", panel: "General", followUp: "Follow-up behavior", plain: "Plain text composer", sleep: "Prevent sleep while running" },
+  ] as const)("finds and focuses current General control titles in $locale", async ({ locale, searchLabel, panel, followUp, plain, sleep }) => {
+    desktopModeMock.mockReturnValue(true);
+    desktopPreferences.value = {
+      defaultTaskDirectory: "C:/tasks", fileOpenTarget: "system", terminalShell: "shell", localeOverride: locale,
+      confirmBeforeClose: "never", showFullAccess: false, showBottomPanel: true, autoArchiveAfterDays: 0, localHistoryCompression: false,
+      turnCompletionNotifications: "onlyWhenUnfocused", permissionNotifications: true, questionNotifications: true,
+      notificationSound: "default", preventSleepWhileRunning: false, composerPlainTextMode: false,
+    };
+    useAppStore.setState({ draft: "Unsent general search draft", followUpBehavior: "queue", composerPlainTextMode: false });
+    const view = render(<LanguageProvider locale={locale}><SettingsCenter /></LanguageProvider>);
+    const search = screen.getByRole("searchbox", { name: searchLabel });
+    for (const title of [followUp, plain, sleep]) {
+      fireEvent.change(search, { target: { value: title } });
+      fireEvent.click(screen.getByRole("button", { name: `${title}, ${panel}`, exact: true }));
+      const control = title === followUp
+        ? within(screen.getByRole("radiogroup", { name: title })).getAllByRole("radio")[0]
+        : screen.getByRole("switch", { name: title });
+      await waitFor(() => expect(document.activeElement).toBe(control));
+      expect(search).toHaveProperty("value", title);
+    }
+    expect(useAppStore.getState()).toMatchObject({ draft: "Unsent general search draft", followUpBehavior: "queue", composerPlainTextMode: false });
+    view.rerender(<LanguageProvider locale="zh-CN">{null}</LanguageProvider>);
+  });
+
   it("finds reduced motion by an animation synonym and focuses the real option", async () => {
     render(<SettingsCenter />);
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "减少动画" } });
-    fireEvent.click(screen.getByRole("button", { name: "减少动画, 外观" }));
+    fireEvent.click(screen.getByRole("button", { name: "减少动态效果, 外观" }));
     expect(screen.getByRole("heading", { name: "外观", level: 1 })).toBeTruthy();
     await waitFor(() => expect(document.activeElement).toBe(within(screen.getByRole("radiogroup", { name: "减少动态效果" })).getByRole("radio", { name: "系统" })));
   });
 
-  it("replaces categories with one native destination per page and restores them after clearing", async () => {
+  it("retains individual settings destinations on the same page and restores categories after clearing", async () => {
     useAppStore.setState({ draft: "Keep this unsent settings draft" });
     render(<SettingsCenter />);
     const search = screen.getByRole("searchbox", { name: "搜索设置" });
     const navigation = screen.getByRole("navigation", { name: "设置分类" });
     fireEvent.change(search, { target: { value: "外观" } });
-    expect(within(navigation).getAllByRole("button")).toHaveLength(1);
     const page = within(navigation).getByRole("button", { name: "外观", exact: true });
     expect(page.querySelector(".settings-center-tab-icon")).toBeTruthy();
     expect(page.querySelector(".settings-search-result-panel")).toBeNull();
     expect(document.querySelectorAll("[data-settings-panel]")).toHaveLength(0);
     fireEvent.change(search, { target: { value: "字号" } });
-    const destination = within(navigation).getByRole("button", { name: "字号, 外观", exact: true });
-    expect(within(navigation).getAllByRole("button")).toHaveLength(1);
+    const destination = within(navigation).getByRole("button", { name: "界面字号, 外观", exact: true });
+    expect(within(navigation).getAllByRole("button")).toHaveLength(2);
     expect(destination.querySelector(".settings-search-result-panel")?.textContent).toBe("外观");
     expect(within(navigation).queryByText("调整 MiniCode 的基础字号")).toBeNull();
     fireEvent.click(destination);
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("spinbutton", { name: "界面字号" })));
+    const codeSize = within(navigation).getByRole("button", { name: "代码字体大小, 外观", exact: true });
+    expect(codeSize.id).not.toBe(destination.id);
+    fireEvent.click(codeSize);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("spinbutton", { name: "代码字体大小" })));
     expect(search).toHaveProperty("value", "字号");
     expect(useAppStore.getState().draft).toBe("Keep this unsent settings draft");
     fireEvent.click(screen.getByRole("button", { name: "清除搜索" }));
@@ -957,7 +997,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     fireEvent.click(screen.getByRole("button", { name: "代码字体大小, 外观" }));
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("spinbutton", { name: "代码字体大小" })));
     fireEvent.change(search, { target: { value: "pointer" } });
-    fireEvent.click(screen.getByRole("button", { name: "pointer, 外观" }));
+    fireEvent.click(screen.getByRole("button", { name: "使用指针光标, 外观" }));
     const pointer = screen.getByRole("switch", { name: "使用指针光标" });
     await waitFor(() => expect(document.activeElement).toBe(pointer));
     fireEvent.click(pointer);

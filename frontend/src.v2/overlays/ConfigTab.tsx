@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
@@ -54,6 +54,7 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
   const { t } = useI18n();
   const workspaceRoot = useAppStore(state => state.workingDirectory);
   const [pages, setPages] = useState<Record<string, ConfigPage>>({});
+  const reads = useRef(new Map<string, AbortController>());
   const updatePage = (owner: string, update: (page: ConfigPage) => ConfigPage) => {
     setPages(current => ({ ...current, [owner]: update(current[owner] ?? newPage()) }));
   };
@@ -75,6 +76,7 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
   useEffect(() => {
     if (!active) return;
     const controller = new AbortController();
+    reads.current.set(workspaceRoot, controller);
     updatePage(workspaceRoot, current => ({ ...current, loading: true, loadError: "" }));
     void readConfig(workspaceRoot, controller.signal).then(next => {
       if (!controller.signal.aborted) updatePage(workspaceRoot, current => ({ ...current, snapshot: next }));
@@ -83,13 +85,17 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
     }).finally(() => {
       if (!controller.signal.aborted) updatePage(workspaceRoot, current => ({ ...current, loading: false }));
     });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (reads.current.get(workspaceRoot) === controller) reads.current.delete(workspaceRoot);
+    };
   }, [active, workspaceRoot]);
 
   const save = (field: Field, requested: AgentConfigFields[Field] | null) => {
     const owner = workspaceRoot;
     const targetId = scope!.id;
-    updatePage(owner, current => ({ ...current, pending: { ...current.pending, [targetId]: [...(current.pending[targetId] ?? []), field] },
+    reads.current.get(owner)?.abort();
+    updatePage(owner, current => ({ ...current, loading: false, pending: { ...current.pending, [targetId]: [...(current.pending[targetId] ?? []), field] },
       errors: { ...current.errors, [targetId]: { ...current.errors[targetId], [field]: undefined } },
       overrides: { ...current.overrides, [targetId]: { ...current.overrides[targetId], [field]: undefined } } }));
     // Serialize writes and refresh the chosen layer version at dispatch; the
@@ -104,7 +110,10 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
         });
         if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
         const next = await response.json() as AgentConfigSnapshot;
-        updatePage(owner, state => ({ ...state, snapshot: next, overrides: { ...state.overrides,
+        // A return to this page can start a read during the write. Retire it
+        // before publishing the saved snapshot.
+        reads.current.get(owner)?.abort();
+        updatePage(owner, state => ({ ...state, snapshot: next, loading: false, loadError: "", overrides: { ...state.overrides,
           [targetId]: { ...state.overrides[targetId], [field]: next.write?.status === "overridden" ? next.write.fields[field] : undefined } } }));
       } catch (reason) {
         updatePage(owner, current => ({ ...current, errors: { ...current.errors,

@@ -134,3 +134,21 @@ it("replaces stale controls with the actual host read error and retries the same
   await screen.findByRole("switch", { name: "启用 MiniCode 记忆" });
   expect(mocks.request.mock.calls.at(-1)).toEqual(["local", "read-memory"]);
 });
+
+it("keeps the saved memory value when a read started during the write returns after revisiting settings", async () => {
+  const saved = deferred<ReturnType<typeof memory>>();
+  const stale = deferred<ReturnType<typeof memory>>();
+  let reads = 0;
+  mocks.request.mockImplementation(async (_host, action) => action === "update-memory" ? saved.promise
+    : action === "read-memory" && ++reads > 1 ? stale.promise : memory());
+  const view = render(<PersonalizationTab />);
+  fireEvent.click(await screen.findByRole("switch", { name: "启用 MiniCode 记忆" }));
+  view.rerender(<PersonalizationTab active={false} />);
+  view.rerender(<PersonalizationTab active />);
+  await waitFor(() => expect(reads).toBe(2));
+  await act(async () => saved.resolve(memory(false)));
+  await act(async () => stale.resolve(memory(true)));
+  expect(screen.getByRole("switch", { name: "启用 MiniCode 记忆" }).getAttribute("aria-checked")).toBe("false");
+  expect(screen.getByRole("switch", { name: "启用 MiniCode 记忆" })).toHaveProperty("disabled", false);
+  expect(mocks.request.mock.calls.filter(([, action]) => action === "update-memory")).toEqual([["local", "update-memory", { enabled: false }]]);
+});

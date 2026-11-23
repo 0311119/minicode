@@ -24,7 +24,15 @@ export function useDesktopBehaviorPreferences() {
           primaryNumberShortcutTarget: preferences.primaryNumberShortcutTarget });
       }
     }
-    if (preferences) mirrorDictationPreferences(preferences);
+    if (preferences) {
+      const state = useAppStore.getState();
+      // Missing host fields retain preferences authored before desktop sharing.
+      if (preferences.sendShortcut !== undefined && state.sendShortcut !== preferences.sendShortcut)
+        state.setSendShortcut(preferences.sendShortcut);
+      if (preferences.followUpBehavior !== undefined && state.followUpBehavior !== preferences.followUpBehavior)
+        state.setFollowUpBehavior(preferences.followUpBehavior);
+      mirrorDictationPreferences(preferences);
+    }
   }, [preferences]);
   useEffect(() => {
     if (isDesktop()) return;

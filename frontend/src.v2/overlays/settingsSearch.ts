@@ -10,11 +10,11 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
   ...options("general", [
     ["语言", "应用界面的语言。", "language locale English 简体中文 自动检测 auto detect"],
     ["发送快捷键", "选择 Enter 或 Ctrl+Enter 发送消息。", "发送 换行 输入"],
-    ["纯文本输入", "编写消息时，将代码、Markdown 和链接保留为字面文本。", "plain text rich composer 富文本 输入 代码 列表 链接"],
-    ["跟进行为", "选择运行中的消息排队或引导方式。", "队列 补充 消息"],
+    ["纯文本编辑器", "编写消息时，将代码、Markdown 和链接保留为纯文本", "plain text rich composer 纯文本输入 富文本 输入 代码 列表 链接"],
+    ["后续消息处理方式", "任务运行时发送新消息的方式。", "follow-up queue steer 跟进行为 队列 排队 引导 补充 消息"],
     ["默认终端位置", "选择终端快捷键和环境动作打开终端标签页的位置。", "terminal location bottom right 终端 底部 右侧 快捷键"],
     ["在菜单栏中显示", "主窗口关闭后，仍在 macOS 菜单栏中保留 MiniCode。", "macOS tray menu bar 菜单栏 常驻"],
-    ["任务运行时防止睡眠", "MiniCode 执行任务时保持电脑唤醒。", "prevent sleep awake power 保持唤醒 电源 睡眠 运行"],
+    ["运行时防止系统休眠", "MiniCode 执行任务时保持电脑唤醒。", "prevent sleep awake power 任务运行时防止睡眠 保持唤醒 电源 睡眠 休眠 运行"],
     ["默认使用完整视图", "在新聊天中以完整视图打开内容标签页。", "full view content tabs 完整视图 内容 标签页"],
     ["自动下载更新", "发现新版本时自动下载；安装前仍会确认并检查未保存的工作。关闭后可在“帮助”菜单手动下载。", "update auto download 更新 版本 下载 安装 手动 检查更新"],
   ]),
@@ -142,65 +142,45 @@ export function settingsPanelTab(tab: Tab): Tab {
     : tab === "features" ? "config" : tab;
 }
 
-type SearchText = { text: string; option: SearchableSettingsOption | null };
-type TextScore = (text: string) => number;
-
-function bestText(texts: readonly SearchText[], queryScore: TextScore, tokenScores: readonly TextScore[]) {
-  let best: { item: SearchText; score: number } | null = null;
-  for (const item of texts) {
-    const score = Math.max(queryScore(item.text), ...tokenScores.map(match => match(item.text)));
-    if (score > 0 && (best === null || score > best.score)) best = { item, score };
-  }
-  return best;
-}
-
-function groupScore(panelLabel: string, texts: readonly SearchText[], tokenScores: readonly TextScore[], messageScores = tokenScores): number {
-  const scores = tokenScores.map((match, index) => Math.max(0, match(panelLabel), ...texts.map(item => messageScores[index](item.text))));
-  return scores.some(score => score === 0) ? 0 : scores.reduce((sum, score) => sum + score, 0);
-}
-
-/** Choose and rank native section destinations before deduplicating their containing pages. */
+/** Native DDOY.s9 returns each matching catalog entry, followed by matching page destinations. */
 export function rankSettingsSearchResults(panels: readonly SettingsSearchPanel[], options: readonly SearchableSettingsOption[], query: string): SettingsSearchResult[] {
   const trimmed = query.trim();
   if (trimmed.length === 0) return [];
   const normalized = trimmed.toLocaleLowerCase();
-  const tokens = trimmed.split(/\s+/);
   const queryScore = createNativeTextMatcher(trimmed);
-  const tokenScores = tokens.map(createNativeTextMatcher);
-  const contains = (text: string, token: string) => text.toLocaleLowerCase().includes(token.toLocaleLowerCase());
-  const messageQueryScore: TextScore = text => contains(text, trimmed) ? queryScore(text) : 0;
-  const messageScores = tokens.map((token, index): TextScore => text => contains(text, token) ? tokenScores[index](text) : 0);
+  const panelByTab = new Map(panels.map(panel => [panel.tab, panel]));
+  const destination = (tab: Tab) => {
+    const panelTab = settingsPanelTab(tab);
+    return { panelTab, panelLabel: (panelByTab.get(panelTab) ?? panelByTab.get(tab))!.label };
+  };
+  const seenEntries = new Set<string>();
+  const entries = options.flatMap(option => {
+    if (!panelByTab.has(option.tab)) return [];
+    const score = queryScore(option.title);
+    const descriptionMatches = option.description.toLocaleLowerCase().includes(normalized);
+    const keywordMatches = option.keywords.split(/\s+/).some(keyword => queryScore(keyword) > 0);
+    if (score === 0 && !descriptionMatches && !keywordMatches) return [];
+    const identity = JSON.stringify([option.tab, option.sourceTitle]);
+    if (seenEntries.has(identity)) return [];
+    seenEntries.add(identity);
+    return [{
+      tab: option.tab, ...destination(option.tab), label: option.title,
+      target: { title: option.title, sourceTitle: option.sourceTitle }, score,
+    }];
+  }).sort((left, right) => right.score - left.score)
+    .map(({ score: _score, ...entry }) => entry);
+
+  const tokenScores = trimmed.split(/\s+/u).map(createNativeTextMatcher);
   const environmentPrefix = panels.some(panel => panel.tab === "advanced" && panel.label.toLocaleLowerCase().startsWith(normalized));
   const environmentOrder = (tab: Tab) => tab === "advanced" ? 0 : tab === "worktrees" ? 1 : 2;
-  const matches = panels.flatMap<SettingsSearchResult & { priority: number; score: number; order: number }>((panel, order) => {
-    const panelTab = settingsPanelTab(panel.tab);
-    const panelLabel = panels.find(candidate => candidate.tab === panelTab)!.label;
-    const panelScore = queryScore(panel.label);
-    if (panelScore > 0) return [{ tab: panel.tab, panelTab, panelLabel, label: panel.label, target: null, priority: 0, score: panelScore, order }];
-
-    const pageOptions = options.filter(option => option.tab === panel.tab);
-    const terms: SearchText[] = [...pageOptions.flatMap(option => option.keywords.split(/\s+/).filter(Boolean).map(text => ({ text, option }))),
-      ...(panel.terms ?? []).map(text => ({ text, option: null }))];
-    const termScore = groupScore(panel.label, terms, tokenScores);
-    const term = termScore === 0 ? null : bestText(terms, queryScore, tokenScores);
-    const panelTokenMatches = tokenScores.map(match => match(panel.label) > 0);
-    const groups = pageOptions.map(option => [option.title, option.description].map(text => ({ text, option })))
-      .filter(group => messageScores.every((match, index) => panelTokenMatches[index] || group.some(item => match(item.text) > 0)));
-    const uniqueTexts = new Map<string, SearchText>();
-    for (const item of groups.flat()) if (!uniqueTexts.has(item.text)) uniqueTexts.set(item.text, item);
-    const texts = Array.from(uniqueTexts.values());
-    const textScore = groupScore(panel.label, texts, tokenScores, messageScores);
-    const message = textScore === 0 ? null : bestText(texts, messageQueryScore, messageScores);
-    if (termScore === 0 && textScore === 0) return [];
-    const useMessage = termScore === 0 || textScore > 0 && message !== null && (term === null || message.score > term.score);
-    const best = useMessage ? message : term;
-    const option = best?.item.option;
-    const text = best?.item.text ?? panel.label;
+  const pages = panels.flatMap(panel => {
+    if (entries.some(entry => entry.tab === panel.tab && entry.label === panel.label)) return [];
+    const score = queryScore(panel.label);
+    const scores = tokenScores.map(match => match(panel.label));
+    if (score === 0 && scores.some(value => value <= 0)) return [];
     return [{
-      tab: panel.tab, panelTab, panelLabel,
-      label: /[<{]/u.test(text) ? panel.label : text,
-      target: option ? { title: option.title, sourceTitle: option.sourceTitle } : null,
-      priority: useMessage ? 2 : 1, score: useMessage ? textScore : termScore, order,
+      tab: panel.tab, ...destination(panel.tab), label: panel.label, target: null,
+      score: score || scores.reduce((sum, value) => sum + value, 0), matchesWholeQuery: score > 0,
     }];
   }).sort((left, right) => {
     if (environmentPrefix) {
@@ -208,13 +188,13 @@ export function rankSettingsSearchResults(panels: readonly SettingsSearchPanel[]
       if (order !== 0) return order;
     }
     const exact = (label: string) => label.toLocaleLowerCase() === normalized;
-    return Number(exact(right.label)) - Number(exact(left.label)) || left.priority - right.priority
-      || right.score - left.score || left.order - right.order;
+    return Number(exact(right.label)) - Number(exact(left.label))
+      || Number(right.matchesWholeQuery) - Number(left.matchesWholeQuery) || right.score - left.score;
   });
-  const seen = new Set<Tab>();
-  return matches.filter(result => {
-    if (seen.has(result.panelTab)) return false;
-    seen.add(result.panelTab);
+  const seenPages = new Set<Tab>();
+  return [...entries, ...pages.filter(page => {
+    if (seenPages.has(page.panelTab)) return false;
+    seenPages.add(page.panelTab);
     return true;
-  }).map(({ priority: _priority, score: _score, order: _order, ...result }) => result);
+  }).map(({ score: _score, matchesWholeQuery: _matchesWholeQuery, ...page }) => page)];
 }

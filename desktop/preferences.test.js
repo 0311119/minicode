@@ -505,3 +505,29 @@ test("the selected shell is actually passed to native spawn rather than only cha
   exit({ exitCode: 0 });
   ptyManager.acknowledgeExitedSession(result.session_id, "shell-owner", "test-window");
 });
+
+
+test("composer behavior preferences preserve legacy absence and publish only durable validated values", (t) => {
+  const { directory, file } = fixture();
+  t.after(() => fs.rmSync(directory, { recursive: true }));
+  assert.equal(preferences.getPreferences().sendShortcut, undefined);
+  assert.equal(preferences.getPreferences().followUpBehavior, undefined);
+  preferences.setPreferences({ showBottomPanel: false });
+  preferences.init(file);
+  assert.equal(preferences.getPreferences().sendShortcut, undefined);
+  assert.equal(preferences.getPreferences().followUpBehavior, undefined);
+  preferences.setPreferences({ sendShortcut: "cmdIfMultiline", followUpBehavior: "steer" });
+  preferences.init(file);
+  assert.equal(preferences.getPreferences().sendShortcut, "cmdIfMultiline");
+  assert.equal(preferences.getPreferences().followUpBehavior, "steer");
+  assert.equal(preferences.getPreferences().showBottomPanel, false);
+  const before = fs.readFileSync(file, "utf8");
+  for (const patch of [{ sendShortcut: "invalid" }, { followUpBehavior: "interrupt" }])
+    assert.throws(() => preferences.setPreferences(patch), /Unsupported desktop preference/);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  t.mock.method(fs, "renameSync", () => { throw new Error("Composer preference disk error"); });
+  assert.throws(() => preferences.setPreferences({ sendShortcut: "mod-enter", followUpBehavior: "queue" }), /Composer preference disk error/);
+  assert.equal(preferences.getPreferences().sendShortcut, "cmdIfMultiline");
+  assert.equal(preferences.getPreferences().followUpBehavior, "steer");
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});

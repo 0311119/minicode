@@ -12,54 +12,65 @@ const panels: SettingsSearchPanel[] = [
 const option = (tab: SearchableSettingsOption["tab"], title: string, description = "", keywords = ""): SearchableSettingsOption => ({ tab, title, sourceTitle: title, description, keywords });
 
 describe("Native Settings search destinations", () => {
-  it("returns the page label before its individual matches", () => {
-    expect(rankSettingsSearchResults(panels, catalog, " 外观 ")).toEqual([
-      { tab: "appearance", panelTab: "appearance", panelLabel: "外观", label: "外观", target: null },
-    ]);
+  it("retains the page destination when its title matches", () => {
+    const results = rankSettingsSearchResults(panels, catalog, " 外观 ");
+    expect(results.at(-1)).toEqual({ tab: "appearance", panelTab: "appearance", panelLabel: "外观", label: "外观", target: null });
   });
 
-  it("deduplicates a broad font search while preserving precise advanced-control destinations", () => {
+  it("keeps each matching font control with its actual title and destination", () => {
     const broad = rankSettingsSearchResults(panels, catalog, "字号");
-    expect(broad).toHaveLength(1);
-    expect(broad[0]).toMatchObject({ tab: "appearance", target: { sourceTitle: "界面字号" } });
+    expect(broad.map(result => result.label)).toEqual(["界面字号", "代码字体大小"]);
+    expect(broad.map(result => result.target?.sourceTitle)).toEqual(["界面字号", "代码字体大小"]);
     expect(rankSettingsSearchResults(panels, catalog, "代码字体大小")).toEqual([
       { tab: "appearance", panelTab: "appearance", panelLabel: "外观", label: "代码字体大小", target: { title: "代码字体大小", sourceTitle: "代码字体大小" } },
     ]);
   });
 
-  it("matches all message tokens within one actual option group", () => {
-    const groups = [option("general", "Alpha", "Beta"), option("general", "Gamma", "Delta")];
-    const matched = rankSettingsSearchResults([{ tab: "general", label: "General" }], groups, "alpha beta");
-    expect(matched).toHaveLength(1);
-    expect(matched[0].target?.sourceTitle).toBe("Alpha");
-    expect(rankSettingsSearchResults([{ tab: "general", label: "General" }], groups, "alpha delta")).toEqual([]);
+  it.each([
+    ["跟进行为", "后续消息处理方式"], ["纯文本输入", "纯文本编辑器"], ["任务运行时防止睡眠", "运行时防止系统休眠"],
+  ])("keeps the old General label %s as a search alias for %s", (query, title) => {
+    expect(rankSettingsSearchResults(panels, catalog, query)).toContainEqual({
+      tab: "general", panelTab: "general", panelLabel: "常规", label: title,
+      target: { title, sourceTitle: title },
+    });
   });
 
-  it("keeps message-text substring gating while section labels can match camel initials", () => {
-    expect(rankSettingsSearchResults([{ tab: "general", label: "General" }], [option("general", "FooBar")], "FB")).toEqual([]);
+  it("matches a whole description query without combining unrelated entries", () => {
+    const groups = [option("general", "Alpha", "Beta gamma"), option("general", "Delta", "Epsilon")];
+    expect(rankSettingsSearchResults([{ tab: "general", label: "General" }], groups, "beta gamma"))
+      .toMatchObject([{ label: "Alpha", target: { sourceTitle: "Alpha" } }]);
+    expect(rankSettingsSearchResults([{ tab: "general", label: "General" }], groups, "gamma epsilon")).toEqual([]);
+  });
+
+  it("matches catalog titles by native camel initials", () => {
+    expect(rankSettingsSearchResults([{ tab: "general", label: "General" }], [option("general", "FooBar")], "FB"))
+      .toMatchObject([{ label: "FooBar", target: { sourceTitle: "FooBar" } }]);
     expect(rankSettingsSearchResults([{ tab: "general", label: "FooBar" }], [], "FB")).toMatchObject([{ label: "FooBar", target: null }]);
   });
 
-  it("sorts equal labels by native term priority before original section order", () => {
+  it("ranks title matches ahead of keyword matches and displays catalog titles", () => {
     const ordered: SettingsSearchPanel[] = [{ tab: "appearance", label: "Appearance" }, { tab: "general", label: "General" }];
     const entries = [option("appearance", "needle"), option("general", "Control", "", "needle")];
-    expect(rankSettingsSearchResults(ordered, entries, "needle").map(result => result.tab)).toEqual(["general", "appearance"]);
+    expect(rankSettingsSearchResults(ordered, entries, "needle").map(result => result.label)).toEqual(["needle", "Control"]);
   });
 
-  it("uses real section terms for page destinations without inventing an option anchor", () => {
-    expect(rankSettingsSearchResults([{ tab: "general", label: "General", terms: ["permissions"] }], [], "permissions"))
-      .toEqual([{ tab: "general", panelTab: "general", panelLabel: "General", label: "permissions", target: null }]);
+  it("does not invent catalog entries from page-only keywords", () => {
+    expect(rankSettingsSearchResults([{ tab: "general", label: "General", terms: ["permissions"] }], [], "permissions")).toEqual([]);
   });
 
-  it("deduplicates containing plugin pages after selecting the actual child destination", () => {
+  it("keeps distinct MCP controls and child destinations within the same containing page", () => {
     const matched = rankSettingsSearchResults(panels, catalog, "MCP");
-    expect(matched.filter(result => result.panelTab === "plugins")).toHaveLength(1);
-    expect(matched.find(result => result.panelTab === "plugins")).toMatchObject({ tab: "connectors", panelLabel: "插件", label: "MCP" });
+    expect(matched.filter(result => result.panelTab === "plugins").map(result => [result.tab, result.label]))
+      .toEqual([["connectors", "MCP 服务"], ["connectors", "服务名称"], ["connectors", "MCP"]]);
   });
 
-  it("prioritizes the actual environment section and treats whitespace as inactive search", () => {
-    const matched = rankSettingsSearchResults(panels, [option("general", "环"), option("advanced", "本地环境")], "环");
-    expect(matched[0].tab).toBe("advanced");
+  it("deduplicates repeated catalog identities, while retaining same labels in distinct sections", () => {
+    const entries = [option("general", "Control"), option("general", "Control"), option("appearance", "Control")];
+    expect(rankSettingsSearchResults(panels, entries, "Control").map(result => result.tab)).toEqual(["general", "appearance"]);
+  });
+
+  it("prioritizes local environments among page matches and treats whitespace as inactive search", () => {
+    expect(rankSettingsSearchResults(panels, [], "环")[0].tab).toBe("advanced");
     expect(rankSettingsSearchResults(panels, catalog, " \t\n ")).toEqual([]);
     expect(rankSettingsSearchResults(panels, catalog, "no-setting-matches-987654")).toEqual([]);
   });

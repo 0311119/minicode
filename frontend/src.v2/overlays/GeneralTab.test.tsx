@@ -19,7 +19,7 @@ vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => 
 vi.mock("../hooks/useDesktopPreferenceTargets", () => ({ useDesktopPreferenceTargets: () => ({ targets: fixture.targets, error: fixture.targetsError }) }));
 vi.mock("../hooks/usePluginsFeature", () => ({ usePluginsFeature: () => ({ enabled: false, locked: false, error: "" }), setPluginsFeatureEnabled: vi.fn() }));
 vi.mock("../desktop/runtime", () => ({ isDesktop: () => true, desktop: () => ({ platformInfo: { platform: fixture.platform },
-  preferences: { getStartupStatus: async () => false }, updates: { getStatus: fixture.updates } }) }));
+  preferences: { initializeSidebarWidth: () => undefined, getStartupStatus: async () => false }, updates: { getStatus: fixture.updates } }) }));
 beforeEach(() => {
   vi.clearAllMocks(); fixture.update.mockResolvedValue(undefined);
   fixture.targets = { fileOpenTargets: [{ id: "minicode", label: "MiniCode", kind: "editor" }], terminalShellTargets: [] };
@@ -107,4 +107,15 @@ it("records the native global accelerator, supports clear and withdraws recordin
   view.rerender(<GeneralTab active={false} />);
   fireEvent.keyDown(window, { key: "x", code: "KeyX", ctrlKey: true });
   expect(fixture.update).toHaveBeenCalledTimes(2);
+});
+
+
+it("writes composer behaviors through the desktop owner without changing the local draft before confirmation", () => {
+  render(<GeneralTab />);
+  fireEvent.click(screen.getByRole("button", { name: /^发送快捷键，当前：/ }));
+  fireEvent.click(screen.getByRole("option", { name: "总是使用 Ctrl + Enter" }));
+  expect(fixture.update).toHaveBeenLastCalledWith({ sendShortcut: "mod-enter" });
+  fireEvent.click(screen.getByRole("radio", { name: "引导" }));
+  expect(fixture.update).toHaveBeenLastCalledWith({ followUpBehavior: "steer" });
+  expect(useAppStore.getState()).toMatchObject({ sendShortcut: "enter", followUpBehavior: "queue", draft: "Original unsent draft" });
 });

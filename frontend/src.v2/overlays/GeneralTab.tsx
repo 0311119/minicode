@@ -70,10 +70,15 @@ export const GeneralTab = ({
   onOpenLicenses?: () => void;
 }) => {
   const { t } = useI18n();
-  const sendShortcut = useAppStore((s) => s.sendShortcut);
+  const localSendShortcut = useAppStore((s) => s.sendShortcut);
   const setSendShortcut = useAppStore((s) => s.setSendShortcut);
-  const followUpBehavior = useAppStore((s) => s.followUpBehavior);
+  const localFollowUpBehavior = useAppStore((s) => s.followUpBehavior);
   const setFollowUpBehavior = useAppStore((s) => s.setFollowUpBehavior);
+  const { preferences, update } = useDesktopPreferences();
+  const desktopPreferences = isDesktop();
+  const sendShortcut = preferences?.sendShortcut ?? localSendShortcut;
+  const followUpBehavior = preferences?.followUpBehavior ?? localFollowUpBehavior;
+  const composerPreferencesDisabled = !active || desktopPreferences && !preferences;
   const modifierSymbol = navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl";
   const invertFollowUpShortcutLabel = formatShortcutForDisplay(sendShortcut === "enter" ? "Mod+Enter" : "Mod+Shift+Enter");
   return (
@@ -84,13 +89,19 @@ export const GeneralTab = ({
         {isDesktop() && <ComposerContextUsagePreference />}
         <SettingsRow title={t("发送快捷键")} description={t("选择按 Enter 时是发送提示词还是换行")}>
           <SelectMenu ariaLabel={t("发送快捷键")} className="settings-select settings-select-regular" align="end" value={sendShortcut}
-            disabled={!active} onValueChange={(value) => setSendShortcut(value as SendShortcut)}>
+            disabled={composerPreferencesDisabled} onValueChange={(value) => {
+              if (desktopPreferences) void update({ sendShortcut: value as SendShortcut });
+              else setSendShortcut(value as SendShortcut);
+            }}>
             {SEND_SHORTCUT_CHOICES.map(choice => <option key={choice.id} value={choice.id} title={t(choice.title)}>{t(choice.label, { modifierSymbol })}</option>)}
           </SelectMenu>
         </SettingsRow>
         <SettingsRow title={t("后续消息处理方式")} description={t("MiniCode 运行时将后续消息排队，或引导当前任务。按 {invertFollowUpShortcutLabel} 可对单条消息执行相反行为。", { invertFollowUpShortcutLabel })}>
           <SegmentedPreference label={t("后续消息处理方式")} value={followUpBehavior} choices={FOLLOW_UP_CHOICES}
-            onSelect={setFollowUpBehavior} disabled={!active} />
+            onSelect={(value) => {
+              if (desktopPreferences) void update({ followUpBehavior: value });
+              else setFollowUpBehavior(value);
+            }} disabled={composerPreferencesDisabled} />
         </SettingsRow>
       </SettingsGroup>
 

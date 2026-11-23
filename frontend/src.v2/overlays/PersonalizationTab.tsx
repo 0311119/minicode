@@ -102,7 +102,13 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
     const owner = hostId;
     memoryEpoch.current[owner] = (memoryEpoch.current[owner] ?? 0) + 1;
     patchMemory(owner, { pending: true, loading: false, error: "" });
-    try { patchMemory(owner, { payload: await personalizationRequest<MemorySettingsPayload>(owner, "update-memory", updates) }); }
+    try {
+      const payload = await personalizationRequest<MemorySettingsPayload>(owner, "update-memory", updates);
+      // Revisiting this host may have started another read while the write
+      // was pending. Its older snapshot must not replace the saved value.
+      memoryEpoch.current[owner] = (memoryEpoch.current[owner] ?? 0) + 1;
+      patchMemory(owner, { payload, loading: false, loadError: "" });
+    }
     catch (error) { patchMemory(owner, { error: errorMessage(error) }); }
     finally { patchMemory(owner, { pending: false }); }
   };

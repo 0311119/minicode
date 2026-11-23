@@ -78,6 +78,8 @@ const OPTIONS = {
   macMenuBarEnabled: [true, false],
   preventSleepWhileRunning: [true, false],
   composerPlainTextMode: [true, false],
+  sendShortcut: ["enter", "cmdIfMultiline", "mod-enter"],
+  followUpBehavior: ["queue", "steer"],
   urlOpenTarget: ["in-app-browser", "external-browser"],
   localUrlOpenTarget: ["in-app-browser", "external-browser"],
   showFullUrl: [true, false],

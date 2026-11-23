@@ -306,6 +306,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
       void openDictationProviderSettings().catch(error => pushToast(error instanceof Error ? error.message : String(error), "error"));
       return;
     }
+    if (option.tab === "browser") useAppStore.getState().setBrowserSettingsSection("general");
     setActiveTab(option.tab);
     setSearchTarget(option.target ? { tab: option.tab, ...option.target } : null);
   };
@@ -391,7 +392,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
           next?.focus(); next?.click();
         }}>
           {matchingOptions.length > 0 && <div ref={searchResultsRef} id={searchResultsId} className="settings-search-results" aria-label={tr("设置选项结果")}>
-            {matchingOptions.map((option, index) => <button key={option.panelTab} type="button"
+            {matchingOptions.map((option, index) => <button key={JSON.stringify([option.tab, option.target?.sourceTitle ?? null])} type="button"
               id={`${searchResultsId}-${index}`} aria-current={navigationTab === option.panelTab ? "page" : undefined}
               aria-label={option.label === option.panelLabel ? option.label : `${option.label}, ${option.panelLabel}`}
               data-highlighted={highlightedSearchIndex === index || undefined}

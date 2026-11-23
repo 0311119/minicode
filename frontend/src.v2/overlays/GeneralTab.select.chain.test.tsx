@@ -2,7 +2,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GeneralTab } from "./GeneralTab";
-import { initialSendShortcut } from "../stores/shared-helpers";
 import { useAppStore } from "../stores";
 import type { DesktopPreferences, DesktopPreferenceTargets } from "../desktop/runtime";
 
@@ -13,7 +12,7 @@ vi.mock("../hooks/usePluginsFeature", () => ({ usePluginsFeature: () => pluginsF
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ ...native, error: "" }) }));
 vi.mock("../hooks/useDesktopPreferenceTargets", () => ({ useDesktopPreferenceTargets: () => ({ targets: native.targets, error: "" }) }));
 vi.mock("../desktop/runtime", () => ({ isDesktop: () => true, desktop: () => ({ platformInfo: { platform: "win32" },
-  preferences: { pickNotificationSound: native.pickNotificationSound, importNotificationSound: native.importNotificationSound, previewNotificationSound: native.previewNotificationSound,
+  preferences: { initializeSidebarWidth: () => undefined, pickNotificationSound: native.pickNotificationSound, importNotificationSound: native.importNotificationSound, previewNotificationSound: native.previewNotificationSound,
     getStartupStatus: native.getStartupStatus, openStartupSettings: native.openStartupSettings },
   openExternal: native.openExternal, updates: {
   getStatus: () => Promise.resolve({ status: "unavailable" }), onStatus: () => () => {},
@@ -158,9 +157,9 @@ it("changes the actual composer choices and keeps unrelated stored media prefere
   render(<GeneralTab />);
   fireEvent.click(screen.getByRole("button", { name: "发送快捷键，当前：按 Enter 键" }));
   fireEvent.click(screen.getByRole("option", { name: "总是使用 Ctrl + Enter" }));
-  expect(useAppStore.getState().sendShortcut).toBe("mod-enter");
+  expect(native.update).toHaveBeenLastCalledWith({ sendShortcut: "mod-enter" });
   fireEvent.click(screen.getByRole("radio", { name: "引导" }));
-  expect(useAppStore.getState().followUpBehavior).toBe("steer");
+  expect(native.update).toHaveBeenLastCalledWith({ followUpBehavior: "steer" });
   expect(screen.queryByText("高级", { selector: "summary" })).toBeNull();
   expect(screen.queryByRole("button", { name: /远程 Markdown 图片/ })).toBeNull();
   expect(screen.queryByRole("button", { name: "清除列表" })).toBeNull();
@@ -169,16 +168,19 @@ it("changes the actual composer choices and keeps unrelated stored media prefere
 });
 
 it("keeps Queue and Steer as one keyboard-accessible segmented preference", () => {
-  render(<GeneralTab />);
+  const view = render(<GeneralTab />);
   const queue = screen.getByRole("radio", { name: "排队" });
   const steer = screen.getByRole("radio", { name: "引导" });
   expect(queue.getAttribute("aria-checked")).toBe("true");
   queue.focus();
   fireEvent.keyDown(queue, { key: "ArrowRight" });
-  expect(useAppStore.getState().followUpBehavior).toBe("steer");
+  expect(native.update).toHaveBeenLastCalledWith({ followUpBehavior: "steer" });
+  native.preferences = { ...native.preferences!, followUpBehavior: "steer" };
+  view.rerender(<GeneralTab />);
+  expect(steer.getAttribute("aria-checked")).toBe("true");
   expect(document.activeElement).toBe(steer);
   fireEvent.keyDown(steer, { key: "Home" });
-  expect(useAppStore.getState().followUpBehavior).toBe("queue");
+  expect(native.update).toHaveBeenLastCalledWith({ followUpBehavior: "queue" });
   expect(useAppStore.getState().draft).toBe("ORIGINAL UNSENT DRAFT");
 });
 
@@ -236,15 +238,17 @@ it("the global plugins switch uses the true feature mutation and preserves per-c
   expect(useAppStore.getState().draft).toBe("ORIGINAL UNSENT DRAFT");
 });
 
-it("selects Source's multiline Enter mode and restores that exact preference without changing the current draft", () => {
-  render(<GeneralTab />);
+it("selects Source's multiline Enter mode and displays the committed preference without changing the current draft", () => {
+  const view = render(<GeneralTab />);
   fireEvent.click(screen.getByRole("button", { name: "发送快捷键，当前：按 Enter 键" }));
   expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual([
     "按 Enter 键", "Ctrl + Enter 用于多行提示", "总是使用 Ctrl + Enter",
   ]);
   fireEvent.click(screen.getByRole("option", { name: "Ctrl + Enter 用于多行提示" }));
+  expect(native.update).toHaveBeenLastCalledWith({ sendShortcut: "cmdIfMultiline" });
+  native.preferences = { ...native.preferences!, sendShortcut: "cmdIfMultiline" };
+  view.rerender(<GeneralTab />);
   expect(screen.getByRole("button", { name: "发送快捷键，当前：Ctrl + Enter 用于多行提示" })).toBeTruthy();
-  expect(initialSendShortcut()).toBe("cmdIfMultiline");
   expect(useAppStore.getState()).toMatchObject({ draft: "ORIGINAL UNSENT DRAFT", followUpBehavior: "queue", permissionMode: "confirm" });
 });
 
