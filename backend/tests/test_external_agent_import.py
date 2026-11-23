@@ -650,3 +650,36 @@ async def test_sync_all_categories_survives_pause_and_includes_newly_available_c
     write(home / ".claude" / "settings.json", {"env": {"LATER_CATEGORY": "excluded"}})
     await service.sync_connected()
     assert read_json(service.settings_file)["shell_environment_policy"]["set"]["LATER_CATEGORY"] == "included"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("canonical_content", ["original", "User customization", ""])
+@pytest.mark.parametrize("migrate_after_detection", [False, True])
+async def test_legacy_instruction_sync_adopts_canonical_owner_and_preserves_local_edits(
+    migration, canonical_content, migrate_after_detection,
+):
+    service, home, _project, _ = migration
+    source = write(home / ".claude" / "CLAUDE.md", "original")
+    legacy = write(service.config_home / "INSTRUCTIONS.md", "")
+    detected = service.detect(provider_ids=["claude"])
+    await service.import_items(detected["detection_id"], [item["id"] for item in detected["items"] if item["supported"]])
+    assert legacy.read_text() == "original"
+    canonical = service.config_home / "AGENTS.md"
+    source.write_text("upstream update")
+    if not migrate_after_detection:
+        write(canonical, canonical_content)
+    detected = service.detect(provider_ids=["claude"])
+    selected = [item["id"] for item in detected["items"] if item["item_type"] == "instructions"]
+    if migrate_after_detection:
+        write(canonical, canonical_content)
+    result = (await service.import_items(detected["detection_id"], selected))["results"][0]
+    assert result["target_path"] == str(canonical)
+    if canonical_content == "original":
+        assert result["status"] == "success"
+        assert canonical.read_text() == "upstream update"
+        assert service._ledger()["owned"][selected[0]]["target_path"] == str(canonical)
+    else:
+        assert result["status"] == "skipped"
+        assert result["code"] == "local_changes_preserved"
+        assert canonical.read_text() == canonical_content
+    assert legacy.read_text() == "original"

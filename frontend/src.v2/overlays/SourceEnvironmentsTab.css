@@ -21,7 +21,9 @@
 .source-environment-name input, .source-environment-action input { width: 100%; box-sizing: border-box; }
 .source-environment-script { position: relative; display: grid; gap: 10px; }
 .source-environment-script > p { margin: -2px 0 0; }
-.source-environments textarea { width: 100%; box-sizing: border-box; padding: 12px; resize: vertical; color: var(--text-primary); background: var(--surface-base); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); font-family: var(--font-mono); font-size: var(--mc-font-caption); line-height: 1.55; }
+.source-environments textarea { width: 100%; box-sizing: border-box; padding: 12px; resize: vertical; color: var(--text-primary); background: var(--surface-base); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); font-size: var(--mc-font-caption); line-height: 1.55; }
+/* Script fields override the app-wide #root control font reset. */
+#root .source-environments textarea { font-family: var(--font-mono); }
 .source-environments textarea::placeholder { color: var(--text-muted); }
 .source-environment-platforms { display: flex; align-items: center; gap: 4px; }
 .source-environment-platforms > button { border: 0; border-radius: var(--radius-full); padding: 3px 10px; background: transparent; color: var(--text-muted); font: inherit; font-size: var(--mc-font-secondary); cursor: pointer; }

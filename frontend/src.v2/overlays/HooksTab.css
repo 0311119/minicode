@@ -1,0 +1,54 @@
+.settings-hooks-sources { display: flex; flex-direction: column; gap: 40px; }
+.settings-hooks-source { width: 100%; border: 0; background: transparent; color: var(--text-primary); text-align: left; font: inherit; cursor: pointer; }
+.settings-hooks-source + .settings-hooks-source { border-top: 1px solid var(--border-subtle); }
+.settings-hooks-source:hover { background: var(--surface-hover); }
+.settings-hooks-source > svg { flex-shrink: 0; color: var(--text-secondary); }
+.settings-hooks-source-trailing, .settings-hooks-review-count { display: flex; align-items: center; gap: 12px; }
+.settings-hooks-source-trailing > svg { color: var(--text-secondary); }
+.settings-hooks-review-count { font-size: var(--text-sm); white-space: nowrap; }
+.settings-hooks-review-count > svg, .settings-hooks-attention { color: var(--state-warning); }
+.settings-hooks-error, .settings-hooks-warning { margin: 0; font-size: var(--text-sm); line-height: 18px; overflow-wrap: anywhere; }
+.settings-hooks-error { color: var(--state-danger); }
+.settings-hooks-warning { color: var(--text-secondary); }
+.settings-hooks-backdrop { position: fixed; inset: 0; z-index: var(--z-dialog); display: grid; place-items: center; padding: 32px; background: var(--dialog-overlay); font-family: var(--font-ui); }
+/* VwOf: xwide dialog, max-h min(680px, viewport - 4rem). */
+.settings-hooks-dialog { display: flex; flex-direction: column; gap: 12px; position: relative; box-sizing: border-box; width: min(680px, 100%); max-height: min(680px, calc(100dvh - 64px)); min-height: 0; overflow: hidden; padding: 20px; border: .5px solid var(--border-subtle); border-radius: 24px; background: color-mix(in srgb, var(--surface-raised) 90%, transparent); backdrop-filter: blur(24px); box-shadow: var(--shadow-strong-overlay); color: var(--text-primary); font-size: var(--text-base); }
+.settings-hooks-dialog-heading { position: relative; flex-shrink: 0; padding-right: 24px; }
+.settings-hooks-dialog-heading h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: var(--text-heading-sm); line-height: 28px; font-weight: var(--fw-semibold); }
+.settings-hooks-dialog-heading h2 > svg { flex-shrink: 0; color: var(--text-secondary); }
+.settings-hooks-dialog-heading p { margin: 4px 0 0; color: var(--text-secondary); font-size: var(--text-base); line-height: 24px; overflow-wrap: anywhere; }
+.settings-hooks-close { position: absolute; top: 0; right: 0; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); cursor: pointer; }
+.settings-hooks-close:hover { background: var(--surface-hover); }
+.settings-hooks-trust-banner { display: flex; align-items: center; gap: 12px; flex-shrink: 0; padding: 12px; border: 1px solid color-mix(in srgb, var(--state-warning) 30%, transparent); border-radius: 8px; background: color-mix(in srgb, var(--state-warning) 5%, transparent); font-size: var(--text-sm); line-height: 20px; }
+.settings-hooks-trust-banner > svg { flex-shrink: 0; color: var(--state-warning); }
+.settings-hooks-trust-banner > span { flex: 1; }
+.settings-hooks-trust-banner > button { flex-shrink: 0; }
+.settings-hooks-dialog-content { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
+.settings-hooks-dialog .settings-card { overflow: hidden; border: 1px solid var(--border-subtle); border-radius: 16px; }
+.settings-hooks-event + .settings-hooks-event { border-top: 1px solid var(--border-subtle); }
+.settings-hooks-event-heading { display: flex; align-items: center; gap: 12px; padding: 12px 16px; }
+.settings-hooks-event-heading > svg { flex-shrink: 0; color: var(--text-secondary); }
+.settings-hooks-event-heading h3 { margin: 0; font-size: var(--text-base); line-height: 20px; font-weight: var(--fw-medium); }
+.settings-hooks-event-heading p { margin: 2px 0 0; font-size: var(--text-sm); line-height: 18px; color: var(--text-secondary); }
+.settings-hooks-hook { padding: 0 12px; }
+.settings-hooks-hook[data-expanded="true"] { padding-bottom: 8px; }
+.settings-hooks-hook + .settings-hooks-hook { border-top: .5px solid var(--border-subtle); }
+.settings-hooks-event-heading + .settings-hooks-hook { border-top: 1px solid var(--border-subtle); }
+.settings-hooks-event-heading::after { content: none; }
+.settings-hooks-hook-row { position: relative; display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.settings-hooks-hook-row { margin: 0 -12px; padding: 0 12px; }
+.settings-hooks-hook-row:hover { background: var(--surface-hover); }
+.settings-hooks-hook-control { position: relative; display: flex; min-width: 0; flex: 1; }
+.settings-hooks-hook-disclosure { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; padding: 8px 24px 8px 28px; border: 0; background: transparent; color: var(--text-primary); text-align: left; font: inherit; font-size: var(--text-sm); line-height: 20px; overflow-wrap: anywhere; cursor: pointer; }
+.settings-hooks-hook-disclosure[data-openable="true"] { padding-right: 48px; }
+.settings-hooks-hook-chevron { position: absolute; top: 50%; right: 4px; transform: translateY(-50%); color: var(--text-secondary); pointer-events: none; }
+.settings-hooks-hook-chevron[data-expanded="true"] { transform: translateY(-50%) rotate(180deg); }
+.settings-hooks-open-config { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; position: absolute; top: 50%; right: 24px; transform: translateY(-50%); border: 0; border-radius: 4px; background: transparent; color: var(--text-tertiary); cursor: pointer; }
+.settings-hooks-open-config:hover { color: var(--text-primary); background: var(--surface-hover); }
+.settings-hooks-trust-one { min-height: 24px; font-size: var(--text-sm); padding: 2px 8px; }
+.settings-hooks-details { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 16px; row-gap: 8px; margin: 8px 0 0 28px; padding: 12px; border: 1px solid var(--border-subtle); border-radius: 6px; font-size: var(--text-sm); line-height: 20px; }
+.settings-hooks-details dt { color: var(--text-secondary); }
+.settings-hooks-details dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.settings-hooks-details pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--text-xs); }
+.settings-hooks-details code { font-family: var(--font-mono); font-size: var(--text-xs); }
+@media (max-width: 480px) { .settings-hooks-backdrop { padding: 16px; } .settings-hooks-trust-banner { flex-wrap: wrap; } .settings-hooks-review-count > span { display: none; } }

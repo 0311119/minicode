@@ -1,12 +1,14 @@
 /* @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { HooksTab } from "./HooksTab";
 import { useAppStore } from "../stores";
 
-const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
+const mocks = vi.hoisted(() => ({ fetch: vi.fn(), openTarget: vi.fn() }));
 vi.mock("../protocol/api", async original => ({ ...await original<typeof import("../protocol/api")>(),
   apiBase: () => "http://hooks.test", authHeaders: () => ({}), fetchWithTimeout: mocks.fetch }));
+
+vi.mock("../desktop/runtime", () => ({ desktop: () => null, openManagedSettingsTarget: mocks.openTarget }));
 
 const hook = { key: "user:pre_tool_use:0", event: "pre_tool_use", handler_type: "command", matcher: "*", command: "node hook.js",
   prompt: null, url: null, source_path: "C:/settings.json", source: "user", plugin_id: null, enabled: true, is_managed: false,
@@ -16,9 +18,11 @@ const response = (value: unknown, status = 200) => new Response(JSON.stringify(v
 const deferred = () => { let resolve!: (value: Response) => void; const promise = new Promise<Response>(done => { resolve = done; }); return { promise, resolve }; };
 const refresh = () => screen.getByRole("button", { name: "重新加载钩子" });
 const toggle = () => screen.getByRole("switch", { name: "pre_tool_use: node hook.js" });
+const openSource = async (name = "用户配置") => { fireEvent.click(await screen.findByRole("button", { name, exact: true })); return screen.findByRole("dialog", { name }); };
 
 beforeEach(() => {
   mocks.fetch.mockReset();
+  mocks.openTarget.mockReset();
   useAppStore.setState({ draft: "Keep authored draft", workingDirectory: "C:/project-A" });
 });
 afterEach(cleanup);
@@ -29,9 +33,9 @@ it.each([false, true])("keeps committed hook state after a prior refresh settles
   mocks.fetch.mockImplementation(async (_url, init) => init?.method === "PUT" ? response(snapshot(false))
     : ++reads === 1 ? response(snapshot()) : oldRead.promise);
   const view = render(<HooksTab />);
-  await screen.findByRole("switch");
-  const details = view.container.querySelector("details")!;
-  details.open = true;
+  await openSource();
+  const details = screen.getByRole("button", { name: "钩子 1" });
+  fireEvent.click(details);
   fireEvent.click(refresh());
   const signal = mocks.fetch.mock.calls[1][1].signal as AbortSignal;
   expect(refresh()).toHaveProperty("disabled", true);
@@ -43,8 +47,8 @@ it.each([false, true])("keeps committed hook state after a prior refresh settles
   expect(toggle()).toHaveProperty("disabled", false);
   expect(refresh()).toHaveProperty("disabled", false);
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(view.container.querySelector("details")).toBe(details);
-  expect(details.open).toBe(true);
+  expect(screen.getByRole("button", { name: "钩子 1" })).toBe(details);
+  expect(details.getAttribute("aria-expanded")).toBe("true");
   expect(useAppStore.getState().draft).toBe("Keep authored draft");
   expect(mocks.fetch).toHaveBeenCalledTimes(3);
   expect(JSON.parse(mocks.fetch.mock.calls[2][1].body)).toEqual({ workspace_root: "", updates: [{ key: hook.key, enabled: false }] });
@@ -56,7 +60,7 @@ it.each([false, true])("retires the read started when a pending save's hidden pa
   mocks.fetch.mockImplementation(async (_url, init) => init?.method === "PUT" ? write.promise
     : ++reads === 1 ? response(snapshot()) : reopenedRead.promise);
   const view = render(<HooksTab />);
-  await screen.findByRole("switch");
+  await openSource();
   fireEvent.click(toggle());
   view.rerender(<HooksTab active={false} />);
   act(() => useAppStore.setState({ workingDirectory: "C:/project-B" }));
@@ -81,7 +85,7 @@ it("retains an actual write failure and permits a fresh read after cancelling ov
   mocks.fetch.mockImplementation(async (_url, init) => init?.method === "PUT" ? response({ detail: "Hook config is read-only" }, 403)
     : ++reads === 2 ? oldRead.promise : response(snapshot()));
   render(<HooksTab />);
-  await screen.findByRole("switch");
+  await openSource();
   fireEvent.click(refresh());
   fireEvent.click(toggle());
   expect((await screen.findByRole("alert")).textContent).toBe("Error: Hook config is read-only");
@@ -101,7 +105,7 @@ it.each([false, true])("settles a reopened read error with the subsequent write 
   mocks.fetch.mockImplementation(async (_url, init) => init?.method === "PUT" ? write.promise
     : ++reads === 1 ? response(snapshot()) : reopenedRead.promise);
   const view = render(<HooksTab />);
-  await screen.findByRole("switch");
+  await openSource();
   fireEvent.click(toggle());
   view.rerender(<HooksTab active={false} />);
   view.rerender(<HooksTab active />);
@@ -123,14 +127,100 @@ it("keeps hidden pages idle and ignores their late load while reading afresh on 
   const view = render(<HooksTab active={false} />);
   expect(mocks.fetch).not.toHaveBeenCalled();
   view.rerender(<HooksTab active />);
-  await screen.findByRole("switch");
+  await openSource();
   fireEvent.click(refresh());
   const signal = mocks.fetch.mock.calls[1][1].signal as AbortSignal;
   view.rerender(<HooksTab active={false} />);
   expect(signal.aborted).toBe(true);
   await act(async () => oldRead.resolve(response(snapshot(false))));
-  expect(toggle().getAttribute("aria-checked")).toBe("true");
+  expect(screen.queryByRole("dialog")).toBeNull();
   view.rerender(<HooksTab active />);
   await waitFor(() => expect(toggle().getAttribute("aria-checked")).toBe("false"));
   expect(mocks.fetch).toHaveBeenCalledTimes(3);
+});
+
+
+it("groups sources, scopes trust-all to its dialog and displays untrusted hooks as off", async () => {
+  const initial = { hooks: [
+    { ...hook, trust_status: "untrusted" },
+    { ...hook, key: "plugin-hook", source: "plugin", plugin_id: "example@bundled", trust_status: "modified" },
+    { ...hook, key: "managed-hook", source: "policy", is_managed: true, enabled: false },
+  ], warnings: [] };
+  mocks.fetch.mockImplementation(async (_url, init) => response(init?.method === "PUT" ? { ...initial, hooks: initial.hooks.map(item => item.key === hook.key ? { ...item, trust_status: "trusted" } : item) } : initial));
+  render(<HooksTab />);
+  await screen.findByRole("button", { name: "用户配置", exact: true });
+  expect(screen.queryByRole("switch")).toBeNull();
+  expect(screen.getByRole("button", { name: "example", exact: true })).toBeTruthy();
+  const dialog = await openSource();
+  expect(within(dialog).getByRole("region", { name: "PreToolUse" })).toBeTruthy();
+  expect(toggle().getAttribute("aria-checked")).toBe("false");
+  expect(toggle()).toHaveProperty("disabled", true);
+  fireEvent.click(within(dialog).getByRole("button", { name: "全部信任" }));
+  await waitFor(() => expect(toggle()).toHaveProperty("disabled", false));
+  expect(toggle().getAttribute("aria-checked")).toBe("true");
+  const write = mocks.fetch.mock.calls.find(([, init]) => init?.method === "PUT")!;
+  expect(JSON.parse(write[1].body).updates).toEqual([{ key: hook.key, trusted_hash: hook.current_hash }]);
+  fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
+  await openSource("管理员");
+  expect(toggle().getAttribute("aria-checked")).toBe("true");
+  expect(toggle()).toHaveProperty("disabled", true);
+  expect(screen.queryByRole("button", { name: "全部信任" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "打开配置文件" })).toBeNull();
+});
+
+it("restores source focus after Escape and preserves other source disclosure isolation", async () => {
+  mocks.fetch.mockResolvedValue(response({ hooks: [hook, { ...hook, key: "project-hook", source: "project", source_path: "C:/project-A/.minicode/settings.json", status_message: "Check project policy" }], warnings: [] }));
+  render(<HooksTab />);
+  const trigger = await screen.findByRole("button", { name: "用户配置", exact: true });
+  trigger.focus();
+  await openSource();
+  fireEvent.click(screen.getByRole("button", { name: "钩子 1" }));
+  expect(screen.getByText(hook.command)).toBeTruthy();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+  await openSource("project-A");
+  expect(screen.getByRole("button", { name: "1 - Check project policy" }).getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByText(hook.command)).toBeNull();
+});
+
+
+it("keeps per-event expansion and opens only the registered hook target", async () => {
+  mocks.fetch.mockResolvedValue(response({ hooks: [hook, { ...hook, key: "second-event", event: "post_tool_use", command: "echo after", status_message: "After tools" }], warnings: [] }));
+  render(<HooksTab />);
+  const dialog = await openSource();
+  const firstEvent = within(dialog).getByRole("region", { name: "PreToolUse" });
+  const secondEvent = within(dialog).getByRole("region", { name: "PostToolUse" });
+  fireEvent.click(within(firstEvent).getByRole("button", { name: "钩子 1" }));
+  fireEvent.click(within(secondEvent).getByRole("button", { name: "1 - After tools" }));
+  expect(within(firstEvent).getByText(hook.command)).toBeTruthy();
+  expect(within(secondEvent).getByText("echo after")).toBeTruthy();
+  fireEvent.click(within(firstEvent).getByRole("button", { name: "打开配置文件" }));
+  expect(mocks.openTarget).toHaveBeenCalledWith({ kind: "hook", hookKey: hook.key });
+  expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+});
+
+it.each(["prompt", "agent"])("shows the full %s hook prompt for review before trusting it", async handlerType => {
+  const prompt = "Review the proposed tool call.\nPreserve <user_input> literally and check the workspace.";
+  mocks.fetch.mockResolvedValue(response({ hooks: [{ ...hook, handler_type: handlerType, command: null, prompt, trust_status: "untrusted" }], warnings: [] }));
+  render(<HooksTab />);
+  const dialog = await openSource();
+  expect(within(dialog).queryByText(prompt, { normalizer: value => value })).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "钩子 1" }));
+  expect(within(dialog).getByText(prompt, { normalizer: value => value }).textContent).toBe(prompt);
+  expect(within(dialog).getByRole("switch")).toHaveProperty("disabled", true);
+  expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+});
+
+it("shows the complete MCP input alongside its server and tool before trusting it", async () => {
+  const input = { path: "C:/project-A/report.json", options: { overwrite: false, fields: ["summary", "warnings"] } };
+  mocks.fetch.mockResolvedValue(response({ hooks: [{ ...hook, handler_type: "mcp_tool", command: null, server: "review-server", tool: "inspect_changes", input, trust_status: "modified" }], warnings: [] }));
+  render(<HooksTab />);
+  const dialog = await openSource();
+  fireEvent.click(within(dialog).getByRole("button", { name: "钩子 1" }));
+  expect(within(dialog).getByText("review-server")).toBeTruthy();
+  expect(within(dialog).getByText("inspect_changes")).toBeTruthy();
+  expect(within(dialog).getByText(JSON.stringify(input, null, 2), { normalizer: value => value }).textContent).toBe(JSON.stringify(input, null, 2));
+  expect(within(dialog).getByRole("switch")).toHaveProperty("disabled", true);
+  expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
 });

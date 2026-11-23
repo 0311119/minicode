@@ -87,5 +87,5 @@
 .settings-popout-error { display: block; margin-top: 4px; color: var(--text-primary); }
 .settings-action-button.settings-general-task-reset { border-color: transparent; background: transparent; font-weight: var(--fw-regular); }
 
-.settings-open-source-licenses .settings-page-heading { display: block; }
-.settings-open-source-licenses .settings-page-heading > p { margin: 8px 0 0; color: var(--text-secondary); font-size: var(--text-sm); line-height: 20px; }
+.settings-open-source-licenses .settings-page-heading { display: grid; gap: 4px; margin-bottom: 32px; }
+.settings-open-source-licenses .settings-page-heading > p { margin: 0; color: var(--text-secondary); font-size: var(--text-base); line-height: 24px; }

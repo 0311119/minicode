@@ -493,7 +493,7 @@ class ExternalAgentImportService:
         pending = []
         for item in items:
             old = owned.get(item.id)
-            if old and old.get("target_path"):
+            if old and old.get("target_path") and not (item.item_type == "instructions" and not item.workspace_root):
                 item.target = Path(old["target_path"])
             if old and old.get("source_digest") == _source_digest(item):
                 continue
@@ -687,6 +687,7 @@ class ExternalAgentImportService:
                                 failure_stage=stage,
                             )
                     result.pop("ownership", None)
+                    result["target_path"] = str(item.target)
                     results.append(result)
                     progress["completed"] = len(results)
                 connections = ledger.setdefault("connections", {})
@@ -720,6 +721,17 @@ class ExternalAgentImportService:
                 raise
 
     def _import_item(self, item: ImportItem, previous: dict | None) -> dict:
+        if item.item_type == "instructions" and not item.workspace_root:
+            canonical = canonical_user_instructions_path(self.config_home)
+            # A settings save can migrate the owner after detection. Resolve it
+            # under the same locks as settings, then verify its current digest.
+            with file_mutation_locks([canonical, canonical.with_name("INSTRUCTIONS.md")]):
+                item.target = resolve_user_instructions_path(canonical)
+                result = self._import_item_content(item, previous)
+                return {**result, "target_path": str(item.target)}
+        return self._import_item_content(item, previous)
+
+    def _import_item_content(self, item: ImportItem, previous: dict | None) -> dict:
         if item.item_type == "projects":
             from backend.workspace.recent_projects import RecentProjectStore
             if not Path(item.workspace_root).is_dir():
@@ -754,7 +766,7 @@ class ExternalAgentImportService:
         target = item.target
         if item.item_type in {"skills", "instructions", "agents", "commands", "memory"}:
             empty_instruction = item.item_type == "instructions" and target.is_file() and not target.read_text(encoding="utf-8-sig").strip()
-            if target.exists() and not empty_instruction:
+            if target.exists() and (not empty_instruction or previous):
                 if not previous or previous.get("target_digest") != _digest(target):
                     raise ImportSkipped(
                         "The destination contains local changes and was preserved.",

@@ -1,18 +1,33 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { openManagedSettingsTarget } from "../desktop/runtime";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import { Tip } from "../components/Tooltip";
+import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
+import { CircleAlert, ChevronDown, ChevronRight, X } from "../lib/icons";
+import type { TranslationKey } from "../i18n";
+import "./HooksTab.css";
 
 type Hook = { key: string; event: string; handler_type: string; matcher: string | null; command: string | null; prompt: string | null; url: string | null;
-  server?: string | null; tool?: string | null; input?: unknown;
+  server?: string | null; tool?: string | null; input?: unknown; status_message?: string | null; display_order?: number;
   source_path: string; source: string; plugin_id: string | null; enabled: boolean; is_managed: boolean; current_hash: string; trust_status: string; timeout_seconds: number | null };
 type Snapshot = { hooks: Hook[]; warnings: string[] };
 const hookHandlerLabel = (hook: Hook): string => hook.handler_type === "mcp_tool"
   ? [hook.server, hook.tool].filter(Boolean).join(".") || hook.handler_type
   : hook.command || hook.url || hook.handler_type;
+type HookSourceGroup = { key: string; source: string; title: string; subtitle: string; hooks: Hook[] };
+const hookNeedsTrust = (hook: Hook) => !hook.is_managed && ["untrusted", "modified"].includes(hook.trust_status);
+const eventName = (event: string) => event.split("_").map(part => part[0]?.toUpperCase() + part.slice(1)).join("");
+const eventDescriptions: Record<string, TranslationKey> = {
+  pre_model_request: "在向模型发送请求前", post_model_request: "在收到模型响应后", pre_tool_use: "在工具执行前",
+  permission_request: "在请求权限时", post_tool_use: "在工具执行后", pre_compact: "在压缩对话前", post_compact: "在压缩对话后",
+  session_start: "在新会话开始时", session_end: "在会话结束时", user_prompt_submit: "在用户提交提示词时",
+  subagent_start: "在子智能体启动时", subagent_stop: "在子智能体停止时", stop: "在 MiniCode 结束回合前", interrupt: "在回合被中断时",
+};
+const projectFromHook = (hook: Hook) => hook.source_path.replaceAll("\\", "/").replace(/\/[^/]*$/, "").replace(/\/\.(?:minicode|codex)$/, "");
+const sourceIcon = (source: string) => source === "plugin" ? "plugins" : source === "project" ? "environmentProject" : source === "user" ? "personalization" : "config";
 export function HooksTab({ active = true, toolbarHost }: { active?: boolean; toolbarHost?: HTMLElement | null }) {
   const { t } = useI18n();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -21,6 +36,13 @@ export function HooksTab({ active = true, toolbarHost }: { active?: boolean; too
   const [loading, setLoading] = useState(active);
   const [revision, setRevision] = useState(0);
   const readOperation = useRef<AbortController>();
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [expandedHooks, setExpandedHooks] = useState<Record<string, string | null>>({});
+  const sourceTrigger = useRef<HTMLButtonElement | null>(null);
+  const dialogTitleId = useId();
+  const dialogOpen = active && selectedKey !== null;
+  const dialogRef = useFocusTrap(dialogOpen, sourceTrigger);
+  useEscapeKey(() => setSelectedKey(null), dialogOpen, dialogRef);
   useEffect(() => {
     if (!active) return;
     const controller = readOperation.current = new AbortController();
@@ -46,33 +68,79 @@ export function HooksTab({ active = true, toolbarHost }: { active?: boolean; too
     } catch (reason) { setError(String(reason)); }
     finally { readOperation.current?.abort(); setLoading(false); setBusy(false); }
   };
-  const needsTrust = snapshot?.hooks.filter(hook => !hook.is_managed && ["untrusted", "modified"].includes(hook.trust_status)) || [];
-  const groups = [
-    { label: t("来自配置"), hooks: snapshot?.hooks.filter(hook => !["plugin", "project"].includes(hook.source)) || [] },
-    { label: t("来自插件"), hooks: snapshot?.hooks.filter(hook => hook.source === "plugin") || [] },
-    { label: t("来自项目"), hooks: snapshot?.hooks.filter(hook => hook.source === "project") || [] },
+  const sources = new Map<string, HookSourceGroup>();
+  for (const hook of snapshot?.hooks || []) {
+    const source = hook.is_managed ? "admin" : hook.source;
+    const projectRoot = source === "project" ? projectFromHook(hook) : "";
+    const key = source === "plugin" ? `plugin:${hook.plugin_id || ""}` : source === "project" ? `project:${projectRoot}` : source;
+    let group = sources.get(key);
+    if (!group) {
+      const title = source === "user" ? t("用户配置") : source === "admin" ? t("管理员")
+        : source === "plugin" ? hook.plugin_id?.split("@")[0] || t("未知插件")
+        : source === "project" ? projectRoot.split("/").pop() || projectRoot : source;
+      group = { key, source, title, subtitle: source === "project" ? projectRoot : t("全部项目"), hooks: [] };
+      sources.set(key, group);
+    }
+    group.hooks.push(hook);
+  }
+  const selected = selectedKey ? sources.get(selectedKey) : undefined;
+  const needsTrust = selected?.hooks.filter(hookNeedsTrust) || [];
+  const sourceGroups = [
+    { label: t("来自配置"), entries: [...sources.values()].filter(group => ["user", "admin"].includes(group.source)) },
+    { label: t("来自插件"), entries: [...sources.values()].filter(group => group.source === "plugin") },
+    { label: t("来自项目"), entries: [...sources.values()].filter(group => group.source === "project") },
+    { label: t("其他来源"), entries: [...sources.values()].filter(group => !["user", "admin", "plugin", "project"].includes(group.source)) },
   ];
+  const events = new Map<string, Hook[]>();
+  for (const hook of selected?.hooks || []) events.set(hook.event, [...(events.get(hook.event) || []), hook]);
+  const errorMessage = error && <p role="alert" className="settings-hooks-error">{error}</p>;
   const reload = <Tip content={t("重新加载钩子")}><button type="button" className="settings-icon-button settings-refresh-button settings-hooks-refresh" aria-label={t("重新加载钩子")} disabled={busy || loading} aria-busy={loading} onClick={() => setRevision(value => value + 1)}><SettingsSourceIcon icon="refresh" /></button></Tip>;
   return <>
     {toolbarHost && active && createPortal(reload, toolbarHost)}
     {!toolbarHost && reload}
-    {error && <p role="alert">{error}</p>}
-    {!snapshot && !error && <p role="status">{t("正在加载钩子…")}</p>}
-    {snapshot?.warnings.map(warning => <p key={warning} className="settings-page-note">{warning}</p>)}
-    {needsTrust.length > 0 && <div className="settings-row"><span>{t("钩子在沙箱外运行，可能不安全。")}</span><button type="button" className="settings-action-button" disabled={busy} onClick={() => void update(needsTrust.map(hook => ({ key: hook.key, trusted_hash: hook.current_hash })))}>{t("全部信任")}</button></div>}
-    {snapshot?.hooks.length === 0 && <div className="settings-card"><div className="settings-row"><div className="settings-row-copy">
-      <div className="settings-row-title">{t("未找到钩子")}</div><div className="settings-row-description">{t("已配置的钩子将显示在这里。")}</div>
-    </div></div></div>}
-    {groups.filter(group => group.hooks.length > 0).map(group => <section className="settings-group" key={group.label}><h3 className="settings-group-title">{group.label}</h3><div className="settings-card">{group.hooks.map(hook => <details key={hook.key} className="settings-detail-block">
-      <summary className="settings-row"><span className="settings-row-copy"><span className="settings-row-title">{hook.event}</span><span className="settings-row-description">{hookHandlerLabel(hook)}</span></span>
-        <button type="button" className="settings-toggle" role="switch" aria-label={`${hook.event}: ${hookHandlerLabel(hook)}`} disabled={busy || hook.is_managed || needsTrust.includes(hook)} title={hook.is_managed ? t("受管理的钩子始终开启。") : undefined} aria-checked={hook.enabled} data-active={hook.enabled} onClick={event => { event.preventDefault(); void update([{ key: hook.key, enabled: !hook.enabled }]); }}><span /></button>
-      </summary>
-      <div className="settings-page-note"><dl className="settings-hook-details"><dt>{t("来源")}</dt><dd>{hook.plugin_id || hook.source_path}</dd><dt>{t("钩子类型")}</dt><dd>{hook.handler_type}</dd>
-        {hook.matcher && <><dt>{t("匹配规则")}</dt><dd>{hook.matcher}</dd></>}
-        <dt>{t("处理程序")}</dt><dd><pre>{hook.command || hook.prompt || hook.url || hookHandlerLabel(hook)}</pre>{hook.handler_type === "mcp_tool" && hook.input !== undefined && <pre>{JSON.stringify(hook.input, null, 2)}</pre>}</dd>
-        {hook.timeout_seconds !== null && <><dt>{t("超时")}</dt><dd>{hook.timeout_seconds}s</dd></>}
-      </dl><button type="button" className="settings-action-button" onClick={() => { void openManagedSettingsTarget({ kind: "hook", hookKey: hook.key })?.catch(reason => setError(String(reason))); }}>{t("打开配置文件")}</button>
-      {needsTrust.includes(hook) && <button type="button" className="settings-action-button" disabled={busy} onClick={() => void update([{ key: hook.key, trusted_hash: hook.current_hash }])}>{t("信任")}</button>}</div>
-    </details>)}</div></section>)}
+    {!dialogOpen && errorMessage}
+    {!snapshot && !error && <p className="settings-page-note" role="status">{t("正在加载钩子…")}</p>}
+    {snapshot?.warnings.map(warning => <p key={warning} className="settings-hooks-warning">{warning}</p>)}
+    {snapshot?.hooks.length === 0 && <div className="settings-card"><div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("未找到钩子")}</div><div className="settings-row-description">{t("已配置的钩子将显示在这里。")}</div></div></div></div>}
+    <div className="settings-hooks-sources">{sourceGroups.filter(group => group.entries.length > 0).map(group => <section className="settings-group" key={group.label}><h3 className="settings-group-title">{group.label}</h3><div className="settings-card">{group.entries.map(entry => {
+      const reviewCount = entry.hooks.filter(hookNeedsTrust).length;
+      return <button type="button" className="settings-row settings-hooks-source" key={entry.key} aria-label={entry.title} onClick={event => { sourceTrigger.current = event.currentTarget; setExpandedHooks({}); setSelectedKey(entry.key); }}><SettingsSourceIcon icon={sourceIcon(entry.source)} /><span className="settings-row-copy"><span className="settings-row-title">{entry.title}</span><span className="settings-row-description">{t("{count} 个钩子", { count: entry.hooks.length })}</span></span><span className="settings-hooks-source-trailing">{reviewCount > 0 && <span className="settings-hooks-review-count"><CircleAlert size={16} /><span>{t("{count} 个需要审查", { count: reviewCount })}</span></span>}<ChevronRight size={14} /></span></button>;
+    })}</div></section>)}</div>
+    {dialogOpen && createPortal(<div className="settings-hooks-backdrop" onClick={event => { if (event.target === event.currentTarget) setSelectedKey(null); }}><div className="settings-hooks-dialog" role="dialog" aria-modal="true" aria-labelledby={dialogTitleId} ref={dialogRef} tabIndex={-1}>
+      <header className="settings-hooks-dialog-heading"><h2 id={dialogTitleId}>{selected && <SettingsSourceIcon icon={sourceIcon(selected.source)} size={20} />}{selected?.title || t("来源")}</h2><p>{selected?.subtitle}</p><button type="button" className="settings-hooks-close" aria-label={t("关闭")} onClick={() => setSelectedKey(null)}><X size={14} /></button></header>
+      {needsTrust.length > 0 && <div className="settings-hooks-trust-banner"><CircleAlert size={18} /><span>{t("钩子在沙箱外运行，可能不安全。")}</span><button type="button" className="settings-action-button" disabled={busy} onClick={() => void update(needsTrust.map(hook => ({ key: hook.key, trusted_hash: hook.current_hash })))}>{t("全部信任")}</button></div>}
+      {errorMessage}
+      <div className="settings-hooks-dialog-content">
+        {!selected && loading ? <p role="status">{t("正在加载钩子…")}</p> : !selected ? <p>{t("未找到钩子")}</p> : <div className="settings-card">{[...events].map(([event, hooks]) => <section className="settings-hooks-event" key={event} aria-label={eventName(event)}><header className="settings-row settings-hooks-event-heading"><SettingsSourceIcon icon="hooks" /><div className="settings-row-copy"><h3>{eventName(event)}</h3>{eventDescriptions[event] && <p className="settings-row-description">{t(eventDescriptions[event])}</p>}</div>{hooks.some(hookNeedsTrust) && <CircleAlert size={14} className="settings-hooks-attention" />}</header>
+          {[...hooks].sort((a, b) => (a.display_order ?? 0) - (b.display_order ?? 0)).map((hook, index) => {
+            const needsReview = hookNeedsTrust(hook);
+            const checked = hook.is_managed || hook.enabled && !needsReview;
+            const expanded = expandedHooks[event] === hook.key;
+            const label = hook.status_message?.trim() ? `${index + 1} - ${hook.status_message.trim()}` : t("钩子 {index}", { index: index + 1 });
+            return <div className="settings-hooks-hook" key={hook.key} data-expanded={expanded}>
+              <div className="settings-hooks-hook-row">
+                <div className="settings-hooks-hook-control">
+                  <button type="button" className="settings-hooks-hook-disclosure" data-openable={!hook.is_managed} aria-expanded={expanded} onClick={() => setExpandedHooks(value => ({ ...value, [event]: expanded ? null : hook.key }))}>{label}</button>
+                  {!hook.is_managed && <Tip content={t("打开配置文件")}><button type="button" className="settings-hooks-open-config" aria-label={t("打开配置文件")} title={hook.source_path} onClick={() => { void openManagedSettingsTarget({ kind: "hook", hookKey: hook.key })?.catch(reason => setError(String(reason))); }}><SettingsSourceIcon icon="openConfig" size={14} /></button></Tip>}
+                  <ChevronDown size={14} className="settings-hooks-hook-chevron" data-expanded={expanded} aria-hidden="true" />
+                </div>
+                {needsReview && <Tip content={hook.trust_status === "modified" ? t("钩子自上次信任后已更改") : t("新钩子")}><button type="button" className="settings-action-button settings-hooks-trust-one" disabled={busy} onClick={() => void update([{ key: hook.key, trusted_hash: hook.current_hash }])}>{t("信任")}</button></Tip>}
+                <button type="button" className="settings-toggle" role="switch" aria-label={`${hook.event}: ${hookHandlerLabel(hook)}`} disabled={busy || hook.is_managed || needsReview} title={hook.is_managed ? t("受管理的钩子始终开启。") : needsReview ? t("信任后才能启用钩子") : undefined} aria-checked={checked} data-active={checked} onClick={() => void update([{ key: hook.key, enabled: !hook.enabled }])}><span /></button>
+              </div>
+              {expanded && <dl className="settings-hooks-details">
+                <dt>{t("钩子类型")}</dt><dd>{eventName(hook.event)}</dd>
+                {(hook.handler_type === "prompt" || hook.handler_type === "agent") && <><dt>{t("处理程序")}</dt><dd>{t(hook.handler_type === "prompt" ? "钩子提示词" : "智能体")}</dd><dt>{t("钩子提示词")}</dt><dd><pre>{hook.prompt}</pre></dd></>}
+                {hook.handler_type === "command" && <><dt>{t("钩子命令")}</dt><dd><pre>{hook.command}</pre></dd></>}
+                {hook.handler_type === "mcp_tool" && <><dt>{t("钩子服务器")}</dt><dd><code>{hook.server}</code></dd><dt>{t("钩子工具")}</dt><dd><code>{hook.tool}</code></dd></>}
+                {hook.handler_type === "mcp_tool" && hook.input !== undefined && <><dt>{t("参数")}</dt><dd><pre>{JSON.stringify(hook.input, null, 2)}</pre></dd></>}
+                {hook.url && <><dt>URL</dt><dd><code>{hook.url}</code></dd></>}
+                {hook.matcher !== null && <><dt>{t("匹配规则")}</dt><dd><code>{hook.matcher}</code></dd></>}
+                {hook.timeout_seconds !== null && <><dt>{t("超时")}</dt><dd>{hook.timeout_seconds}s</dd></>}
+              </dl>}
+            </div>;
+          })}
+        </section>)}</div>}
+      </div>
+    </div></div>, document.body)}
   </>;
 }
