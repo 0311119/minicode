@@ -77,6 +77,7 @@ it("uses Source worktree confirmation before persisting automatic deletion chang
   let prefs = { worktree_root: "", default_worktree_root: "C:/home/worktrees", auto_cleanup_enabled: true, keep_count: 15, upstream_refresh_mode: "never" };
   mocks.fetch.mockImplementation(async (url, init) => {
     if (new URL(url).pathname.endsWith("/managed")) return response({ worktrees: [] });
+    if (new URL(url).pathname.endsWith("/repositories")) return response({ repositories: [] });
     if (init?.method === "PUT") prefs = { ...prefs, ...JSON.parse(init.body) };
     return response(prefs);
   });
@@ -90,17 +91,18 @@ it("uses Source worktree confirmation before persisting automatic deletion chang
   expect(JSON.parse(mocks.fetch.mock.calls.find(([, init]) => init?.method === "PUT")![1].body)).toEqual({ auto_cleanup_enabled: false });
 });
 
-it.each([false, true])("keeps both Worktrees refresh reads pending and retains an unsaved draft (first read fails=%s)", async firstFails => {
+it.each([false, true])("keeps all Worktrees refresh reads pending and retains an unsaved draft (first read fails=%s)", async firstFails => {
   const prefs = { worktree_root: "C:/original-worktrees", default_worktree_root: "C:/home/worktrees", auto_cleanup_enabled: true, keep_count: 15, upstream_refresh_mode: "never" };
   const reads: { path: string; finish: (value: Response) => void }[] = [];
   mocks.fetch.mockImplementation(url => new Promise<Response>(finish => { reads.push({ path: new URL(url).pathname, finish }); }));
   render(<WorktreesTab />);
   const refresh = screen.getByRole("button", { name: "刷新" });
   expect(refresh).toHaveProperty("disabled", true);
-  expect(reads.map(read => read.path)).toEqual(["/api/settings/worktrees", "/api/settings/worktrees/managed"]);
+  expect(reads.map(read => read.path)).toEqual(["/api/settings/worktrees", "/api/settings/worktrees/managed", "/api/settings/worktrees/repositories"]);
   await act(async () => {
     reads[0].finish(response(prefs));
     reads[1].finish(response({ worktrees: [] }));
+    reads[2].finish(response({ repositories: [] }));
   });
   await waitFor(() => expect(refresh).toHaveProperty("disabled", false));
   const root = screen.getByRole("textbox", { name: "工作树根目录" });
@@ -109,8 +111,8 @@ it.each([false, true])("keeps both Worktrees refresh reads pending and retains a
   fireEvent.click(refresh);
   expect(refresh).toHaveProperty("disabled", true);
   expect(refresh.getAttribute("aria-busy")).toBe("true");
-  expect(reads.slice(2).map(read => read.path)).toEqual(["/api/settings/worktrees", "/api/settings/worktrees/managed"]);
-  await act(async () => { reads[2].finish(firstFails
+  expect(reads.slice(3).map(read => read.path)).toEqual(["/api/settings/worktrees", "/api/settings/worktrees/managed", "/api/settings/worktrees/repositories"]);
+  await act(async () => { reads[3].finish(firstFails
     ? new Response(JSON.stringify({ detail: "Actual prefs read failed" }), { status: 500 })
     : response({ ...prefs, worktree_root: "C:/refreshed-server-root" })); });
   if (firstFails) expect(screen.getByRole("alert").textContent).toContain("Actual prefs read failed");
@@ -118,8 +120,10 @@ it.each([false, true])("keeps both Worktrees refresh reads pending and retains a
   expect(refresh.getAttribute("aria-busy")).toBe("true");
   expect(root).toHaveProperty("value", "C:/unsaved-root-draft");
   await act(async () => {
-    reads[3].finish(response({ worktrees: [{ path: "C:/managed/tree", repo_root: "C:/repo", branch: "feature", pinned: false, conversation_ids: [], can_remove: true, protection_reason: "" }] }));
+    reads[4].finish(response({ worktrees: [{ path: "C:/managed/tree", repo_root: "C:/repo", branch: "feature", pinned: false, conversation_ids: [], can_remove: true, protection_reason: "" }] }));
   });
+  expect(refresh).toHaveProperty("disabled", true);
+  await act(async () => reads[5].finish(response({ repositories: [] })));
   await waitFor(() => expect(refresh).toHaveProperty("disabled", false));
   expect(refresh.getAttribute("aria-busy")).toBe("false");
   expect(root).toHaveProperty("value", "C:/unsaved-root-draft");

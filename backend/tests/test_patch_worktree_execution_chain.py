@@ -98,7 +98,7 @@ def recorded_git(tmp_path, monkeypatch):
     repository = tmp_path / "repo"
     (repository / ".git").mkdir(parents=True)
     from backend.services.worktree_settings_service import WorktreePreferences, update_worktree_preferences
-    update_worktree_preferences(WorktreePreferences(worktree_root=str(repository / ".minicode" / "worktrees")))
+    update_worktree_preferences(WorktreePreferences(worktree_root=str(repository / ".minicode" / "worktrees"), default_creation_preference="always"))
     captures = []
     class Runner:
         def __init__(self, policy, *, env_filter=None):
@@ -307,7 +307,7 @@ def test_public_worktree_create_snapshot_restore_in_a_private_repository(tmp_pat
     repository = tmp_path / "repo"
     repository.mkdir()
     from backend.services.worktree_settings_service import WorktreePreferences, update_worktree_preferences
-    update_worktree_preferences(WorktreePreferences(worktree_root=str(repository / ".minicode" / "worktrees")))
+    update_worktree_preferences(WorktreePreferences(worktree_root=str(repository / ".minicode" / "worktrees"), default_creation_preference="always"))
     def git(*args):
         return subprocess.run(["git", *args], cwd=repository, capture_output=True, check=True)
     git("init")

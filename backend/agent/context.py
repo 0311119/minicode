@@ -718,6 +718,7 @@ class ContextBuilder:
         self._git_status_context: str | None = None
         self._git_status_workspace: str = ""
         self._git_status_authority: tuple[Any, ...] | None = None
+        self._worktree_preference_context = ""
         self._tool_execution_context: ToolExecutionContext | None = None
         self._prepared_environment_snapshot = None
         self._environment_project_guidelines = ""
@@ -1110,6 +1111,7 @@ class ContextBuilder:
 
     async def prepare_system_prompt(self, state: AgentState) -> str:
         await self._ensure_environment_project_instructions()
+        await self._ensure_worktree_preference_context(self._workspace_root_for_state(state))
         return self.base_system_prompt(state)
 
     def _get_project_guidelines(
@@ -1322,6 +1324,7 @@ class ContextBuilder:
     async def start_turn(self, user_message: str, state: AgentState, *, input_role: str = "user") -> LLMMessage | None:
         """Render and store one model-visible user turn."""
         user_message = str(user_message or "")
+        await self._ensure_worktree_preference_context(self._workspace_root_for_state(state))
         self._sync_realtime_world_state()
         self._sync_model_catalog(state)
         agent_inputs = state.prompt_context.get("agent_input_messages")
@@ -1473,6 +1476,7 @@ class ContextBuilder:
 
         workspace_root = self._workspace_root_for_state(active_state)
         await self._ensure_environment_project_instructions()
+        await self._ensure_worktree_preference_context(workspace_root)
         self._rehydrate_attachment_refs(active_state, workspace_root)
         if (
             self._prepared_prompt_state is active_state
@@ -1934,6 +1938,45 @@ class ContextBuilder:
         self._prepared_prompt_parts = None
         self._prepared_prompt_state = None
 
+    async def _ensure_worktree_preference_context(self, workspace_root: Path | None) -> None:
+        from backend.async_cleanup import to_thread_cancel_safe
+        from backend.services.worktree_settings_service import (
+            effective_worktree_creation_preference, get_worktree_preferences,
+            resolve_execution_worktree_repository, render_worktree_preference_context,
+        )
+
+        context = self._tool_execution_context
+        snapshot = self._execution_environment_snapshot()
+        if snapshot is not None:
+            from backend.agent.environment_selection import TurnEnvironment
+            from backend.workspace.executor_paths import ExecutorPath
+            primary = snapshot.primary()
+            # Host-local settings must not read a remote executor's cwd as a
+            # path on this machine or apply a local repository's saved rule.
+            workspace_root = (Path(ExecutorPath.parse(primary.selection.cwd).native) if isinstance(primary, TurnEnvironment)
+                and not primary.is_remote else None)
+        elif context is not None and context.turn_environment is not None and context.turn_environment.is_remote:
+            workspace_root = None
+        if workspace_root is None:
+            self._worktree_preference_context = ""
+            return
+        preferences = await to_thread_cancel_safe(get_worktree_preferences)
+        repository = None
+        if preferences.repository_preferences:
+            import subprocess
+            from backend.agent.loop_preflight import PhaseDeadlineExceeded
+            from backend.sandbox.runner import SandboxUnavailableError
+            try:
+                repository = await resolve_execution_worktree_repository(context, workspace_root)
+            except PhaseDeadlineExceeded:
+                raise
+            except (OSError, subprocess.TimeoutExpired, SandboxUnavailableError):
+                # Optional repo lookup follows Source getRepository's fallback
+                # to the default. Tool creation still fails its own preflight.
+                pass
+        self._worktree_preference_context = render_worktree_preference_context(
+            effective_worktree_creation_preference(repository=repository, preferences=preferences))
+
     async def _ensure_git_status_context(self, workspace_root: Path | None) -> None:
         workspace_key = str(workspace_root or "")
         context = self._tool_execution_context
@@ -2348,6 +2391,7 @@ class ContextBuilder:
     def _build_runtime_context_prefix(self, state: AgentState) -> str:
         blocks = [
             self._build_environment_context_xml(state),
+            self._worktree_preference_context,
             ContextBuilder._build_agent_mode_block(state),
             ContextBuilder._build_turn_aborted_block(state),
         ]

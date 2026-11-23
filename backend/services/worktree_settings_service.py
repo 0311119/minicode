@@ -6,7 +6,8 @@ import logging
 import subprocess
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from threading import Lock
+from typing import Callable, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -20,6 +21,28 @@ from backend.runtime_env import sanitized_git_env
 logger = logging.getLogger(__name__)
 WORKTREE_PREFERENCES_FILE = get_minicode_config_home_dir() / "worktree-preferences.json"
 MANAGED_WORKTREES_FILE = get_minicode_config_home_dir() / "managed-worktrees.json"
+WorktreeCreationPreference = Literal["ask", "always", "dirty", "never"]
+_PREFERENCE_SUBSCRIPTIONS: set[WorktreePreferenceSubscription] = set()
+_PREFERENCE_SUBSCRIPTIONS_LOCK = Lock()
+
+
+class WorktreeRepository(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    host_id: Literal["local"] = "local"
+    common_dir: str
+    root: str
+
+    @field_validator("common_dir", "root")
+    @classmethod
+    def absolute_path(cls, value: str) -> str:
+        if not Path(value).is_absolute():
+            raise ValueError("Repository paths must be absolute")
+        return value
+
+
+class WorktreeRepositoryPreference(WorktreeRepository):
+    preference: WorktreeCreationPreference
 
 
 class WorktreePreferences(BaseModel):
@@ -29,6 +52,9 @@ class WorktreePreferences(BaseModel):
     auto_cleanup_enabled: bool = True
     keep_count: int = Field(default=15, ge=1)
     upstream_refresh_mode: Literal["never", "best-effort"] = "never"
+    default_creation_preference: WorktreeCreationPreference = "ask"
+    confirm_before_delete: bool = True
+    repository_preferences: list[WorktreeRepositoryPreference] = Field(default_factory=list)
 
     @field_validator("worktree_root")
     @classmethod
@@ -56,7 +82,179 @@ def update_worktree_preferences(updates: WorktreePreferences) -> WorktreePrefere
     with file_mutation_locks([WORKTREE_PREFERENCES_FILE]):
         preferences = _read_preferences().model_copy(update=updates.model_dump(exclude_unset=True))
         atomic_write_text(WORKTREE_PREFERENCES_FILE, json.dumps(preferences.model_dump(), ensure_ascii=False, indent=2) + "\n")
+        _publish_worktree_preferences(preferences)
         return preferences
+
+
+def resolve_worktree_repository(cwd: str | Path) -> WorktreeRepository | None:
+    """Git's common directory identifies a repository across linked checkouts."""
+    try:
+        directory = Path(cwd).expanduser().resolve()
+        result = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"],
+            cwd=directory, env=sanitized_git_env(), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        return _repository_from_git_result(result.returncode, result.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _repository_from_git_result(returncode: int, output: str) -> WorktreeRepository | None:
+    values = output.splitlines()
+    if returncode or len(values) != 2:
+        return None
+    common = Path(values[0]).resolve()
+    root = common.parent if common.name == ".git" else Path(values[1]).resolve()
+    return WorktreeRepository(common_dir=str(common), root=str(root))
+
+
+async def resolve_execution_worktree_repository(context, cwd: Path) -> WorktreeRepository | None:
+    """Model-side metadata uses the same captured Git sandbox as creation."""
+    from backend.async_cleanup import to_thread_cancel_safe
+    from backend.tools.git_support import _run_git
+
+    if context is None:
+        return await to_thread_cancel_safe(resolve_worktree_repository, cwd)
+    result = await _run_git(["git", "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"],
+        root=cwd, context=context, sandbox_policy=context.sandbox_policy, timeout=10)
+    return _repository_from_git_result(result.returncode, result.stdout.decode("utf-8", errors="replace"))
+
+
+def _same_worktree_repository(left: WorktreeRepository, right: WorktreeRepository) -> bool:
+    return (left.host_id == right.host_id
+        and canonical_file_path_key(left.common_dir) == canonical_file_path_key(right.common_dir))
+
+
+def effective_worktree_creation_preference(
+    cwd: str | Path | None = None, *, repository: WorktreeRepository | None = None,
+    preferences: WorktreePreferences | None = None,
+) -> WorktreeCreationPreference:
+    preferences = preferences if preferences is not None else get_worktree_preferences()
+    if preferences.repository_preferences and repository is None and cwd is not None:
+        repository = resolve_worktree_repository(cwd)
+    if repository is not None:
+        saved = next((entry for entry in reversed(preferences.repository_preferences)
+            if _same_worktree_repository(entry, repository)), None)
+        if saved is not None:
+            return saved.preference
+    return preferences.default_creation_preference
+
+
+def list_worktree_repository_preferences(*, workspace_roots=None) -> list[dict]:
+    from backend.workspace.recent_projects import RecentProjectStore
+
+    saved = get_worktree_preferences().repository_preferences
+    rows = {canonical_file_path_key(entry.common_dir): {
+        "repository": entry.model_dump(exclude={"preference"}), "preference": entry.preference, "cwd": None,
+    } for entry in saved}
+    if workspace_roots is None:
+        workspace_roots = [root for project in RecentProjectStore().list() for root in project.workspace_roots]
+    roots = {canonical_file_path_key(cwd): cwd for cwd in workspace_roots}
+    for cwd in roots.values():
+        repository = resolve_worktree_repository(cwd)
+        if repository is not None:
+            rows.setdefault(canonical_file_path_key(repository.common_dir), {
+                "repository": repository.model_dump(), "preference": None, "cwd": str(cwd),
+            })
+    return sorted(rows.values(), key=lambda row: (Path(row["repository"]["root"]).name.casefold(), row["repository"]["root"]))
+
+
+def update_worktree_repository_preference(
+    repository: WorktreeRepository, preference: WorktreeCreationPreference | None, *, cwd: str | None = None,
+    verified_repository: WorktreeRepository | None = None,
+) -> None:
+    # Re-resolve current project rows before writing, as the folder may now
+    # belong to a different Git repository. Saved rules remain resettable
+    # after their checkout has been moved or removed.
+    with file_mutation_locks([WORKTREE_PREFERENCES_FILE]):
+        settings = _read_preferences()
+        known = next((entry for entry in settings.repository_preferences
+            if _same_worktree_repository(entry, repository)), None)
+        if verified_repository is not None or cwd is not None or known is None:
+            current = verified_repository or resolve_worktree_repository(cwd if cwd is not None else repository.root)
+            if current is None or not _same_worktree_repository(current, repository):
+                raise ValueError("Worktree repository is unavailable or has changed")
+            repository = current
+        elif known is not None:
+            repository = WorktreeRepository.model_validate(known.model_dump(exclude={"preference"}))
+        entries = [entry for entry in settings.repository_preferences if not _same_worktree_repository(entry, repository)]
+        if preference is not None:
+            entries.append(WorktreeRepositoryPreference(**repository.model_dump(), preference=preference))
+        settings.repository_preferences = entries
+        atomic_write_text(WORKTREE_PREFERENCES_FILE, json.dumps(settings.model_dump(), ensure_ascii=False, indent=2) + "\n")
+        _publish_worktree_preferences(settings)
+
+
+def _publish_worktree_preferences(preferences: WorktreePreferences) -> None:
+    with _PREFERENCE_SUBSCRIPTIONS_LOCK:
+        subscriptions = tuple(_PREFERENCE_SUBSCRIPTIONS)
+    for subscription in subscriptions:
+        if subscription.path == WORKTREE_PREFERENCES_FILE:
+            subscription.changed(preferences)
+
+
+class WorktreePreferenceSubscription:
+    """A pending request observes preference changes; the existing UI owns its answer."""
+
+    def __init__(self, repository: WorktreeRepository, on_change: Callable[[str], None]):
+        self.repository, self.on_change = repository, on_change
+        self.path = WORKTREE_PREFERENCES_FILE
+        # Reading and subscribing share the settings mutation lock, so no
+        # update can disappear between an initial ask and listener admission.
+        with file_mutation_locks([self.path]):
+            self.preference = effective_worktree_creation_preference(repository=repository, preferences=_read_preferences())
+            self.initial_preference = self.preference
+            self.active = self.preference == "ask"
+            if self.active:
+                with _PREFERENCE_SUBSCRIPTIONS_LOCK:
+                    _PREFERENCE_SUBSCRIPTIONS.add(self)
+
+    def close(self) -> None:
+        with file_mutation_locks([self.path]):
+            self.active = False
+            with _PREFERENCE_SUBSCRIPTIONS_LOCK:
+                _PREFERENCE_SUBSCRIPTIONS.discard(self)
+
+    def changed(self, preferences: WorktreePreferences) -> None:
+        # Called while the publisher still holds the settings mutation lock.
+        if not self.active:
+            return
+        preference = effective_worktree_creation_preference(repository=self.repository, preferences=preferences)
+        if preference != "ask":
+            self.preference = preference
+            self.close()
+            self.on_change(preference)
+
+    def answer(self, preference: str, verified_repository: WorktreeRepository | None = None) -> str:
+        with file_mutation_locks([self.path]):
+            if not self.active:
+                return self.preference
+            if preference not in {"once", "dismiss", "always", "dirty", "never"}:
+                raise ValueError("Unknown worktree preference answer")
+            if preference not in {"once", "dismiss"}:
+                if verified_repository is None or not _same_worktree_repository(self.repository, verified_repository):
+                    raise ValueError("Worktree repository changed before saving its preference")
+                # Keep the listener active until the durable write succeeds;
+                # this write publishes to every pending request for the repo.
+                update_worktree_repository_preference(self.repository, preference, verified_repository=verified_repository)
+            else:
+                self.preference = preference
+                self.close()
+            return self.preference
+
+
+def worktree_preference_context(cwd: str | Path | None = None, *, repository: WorktreeRepository | None = None) -> str:
+    preference = effective_worktree_creation_preference(cwd, repository=repository)
+    return render_worktree_preference_context(preference)
+
+
+def render_worktree_preference_context(preference: WorktreeCreationPreference) -> str:
+    return (f"<worktree_preference>{preference}</worktree_preference>\n"
+        "<worktree_preference_guidance>Follow the latest app-supplied worktree_preference when editing Git repositories. "
+        "With always, reuse or create a worktree before editing. With dirty, use one only if the checkout has confirmed "
+        "uncommitted changes, including untracked files. With ask, use the worktree permission prompt when isolation is needed. "
+        "With never, create only on explicit request.</worktree_preference_guidance>")
 
 
 def default_worktree_root() -> Path:

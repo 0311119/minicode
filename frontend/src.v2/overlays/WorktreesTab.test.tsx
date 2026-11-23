@@ -1,15 +1,126 @@
 /* @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { WorktreesTab } from "./WorktreesTab";
 const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
 vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(),
   apiBase: () => "http://worktrees.test", authHeaders: () => ({}), fetchWithTimeout: mocks.fetch }));
-const preferences = { worktree_root: "", default_worktree_root: "C:/worktrees", auto_cleanup_enabled: true, keep_count: 15, upstream_refresh_mode: "never" };
+const preferences = { default_creation_preference: "ask", confirm_before_delete: true, worktree_root: "", default_worktree_root: "C:/worktrees", auto_cleanup_enabled: true, keep_count: 15, upstream_refresh_mode: "never" };
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-const snapshot = (url: URL) => response(url.pathname.endsWith("/managed") ? { worktrees: [] } : preferences);
+const snapshot = (url: URL) => response(url.pathname.endsWith("/managed") ? { worktrees: [] } : url.pathname.endsWith("/repositories") ? { repositories: [] } : preferences);
 const toggle = () => screen.getByRole("switch", { name: "创建工作树前始终获取上游更新" });
 afterEach(() => { cleanup(); mocks.fetch.mockReset(); });
+
+const ready = () => waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toHaveProperty("disabled", false));
+const managedTree = { path: "/managed/tree", repo_root: "/projects/repo", branch: "audit", pinned: false, conversation_ids: [], can_remove: true, protection_reason: "" };
+
+it("saves each creation choice without resetting independent preferences", async () => {
+  let current = { ...preferences };
+  mocks.fetch.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") { current = { ...current, ...JSON.parse(init.body) }; return response(current); }
+    return url.pathname === "/api/settings/worktrees" ? response(current) : snapshot(url);
+  });
+  render(<WorktreesTab />); await ready();
+  for (const [value, label] of [["always", "始终允许"], ["dirty", "工作区有未提交更改时允许"], ["never", "从不创建"], ["ask", "需要时询问"]]) {
+    fireEvent.click(screen.getByRole("button", { name: /^为编辑创建工作树，/ }));
+    fireEvent.click(screen.getByRole("option", { name: label }));
+    await waitFor(() => expect(current.default_creation_preference).toBe(value));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^为编辑创建工作树，/ })).toHaveProperty("disabled", false));
+  }
+  expect(current.confirm_before_delete).toBe(true);
+  expect(current.keep_count).toBe(15);
+  expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method !== "PUT")).toHaveLength(3);
+});
+
+it("writes repository identity and resets only its override to inherit", async () => {
+  const repository = { host_id: "local", root: "/one/repo", common_dir: "/one/repo/.git" };
+  const other = { host_id: "local", root: "/two/repo", common_dir: "/two/repo/.git" };
+  let rows = [{ repository, preference: null as string | null, cwd: "/one/repo/linked" }, { repository: other, preference: "never", cwd: null }];
+  mocks.fetch.mockImplementation(async (url, init) => {
+    if (url.pathname.endsWith("/repositories")) {
+      if (init?.method === "PUT") { const request = JSON.parse(init.body); expect(request.repository).toEqual(repository); expect(request.cwd).toBe("/one/repo/linked"); rows = rows.map(row => row.repository.common_dir === request.repository.common_dir ? { ...row, preference: request.preference } : row); }
+      return response({ repositories: rows });
+    }
+    return snapshot(url);
+  });
+  render(<WorktreesTab />); await ready();
+  fireEvent.click(screen.getByRole("button", { name: "仓库规则 · 已保存 1 项" }));
+  expect(screen.getByText("/one/repo")).toBeTruthy(); expect(screen.getByText("/two/repo")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /^\/one\/repo 的工作树偏好，/ }));
+  fireEvent.click(screen.getByRole("option", { name: "始终允许" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "将 /one/repo 重置为默认值" })).toHaveProperty("disabled", false));
+  fireEvent.click(screen.getByRole("button", { name: "将 /one/repo 重置为默认值" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "将 /one/repo 重置为默认值" })).toBeNull());
+  expect(rows.map(row => row.preference)).toEqual([null, "never"]);
+  expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "PUT").map(([, init]) => JSON.parse(init.body).preference)).toEqual(["always", null]);
+});
+
+it.each([false, true])("only persists don't ask again and removes after confirmation (confirm=%s)", async confirm => {
+  let current = { ...preferences }, trees = [managedTree];
+  mocks.fetch.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") { current = { ...current, ...JSON.parse(init.body) }; return response(current); }
+    if (init?.method === "POST") { expect(JSON.parse(init.body)).toEqual({ path: managedTree.path }); trees = []; return response({ removed: true }); }
+    if (url.pathname.endsWith("/managed")) return response({ worktrees: trees });
+    return url.pathname === "/api/settings/worktrees" ? response(current) : snapshot(url);
+  });
+  render(<WorktreesTab />); await ready();
+  const summary = screen.getByText("repo · audit").closest("details")!; summary.open = true;
+  fireEvent.click(screen.getByRole("button", { name: "删除", exact: true }));
+  const dialog = await screen.findByRole("dialog", { name: "删除此工作树？" });
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: "不再询问" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: confirm ? "删除工作树" : "取消", exact: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  if (confirm) {
+    await waitFor(() => expect(screen.queryByText("repo · audit")).toBeNull());
+    expect(current.confirm_before_delete).toBe(false);
+    expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "PUT" || init?.method === "POST").map(([, init]) => init.method)).toEqual(["PUT", "POST"]);
+  } else expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "PUT" || init?.method === "POST")).toHaveLength(0);
+});
+
+it.each([["Worktree has local changes", "工作树有未提交的更改，无法删除。"], ["Removal rejected by host", "Removal rejected by host"]])("uses the persisted deletion preference while keeping server removal protections (%s)", async (error, expected) => {
+  mocks.fetch.mockImplementation(async (url, init) => {
+    if (init?.method === "POST") return response({ removed: false, error });
+    if (url.pathname.endsWith("/managed")) return response({ worktrees: [managedTree] });
+    return url.pathname === "/api/settings/worktrees" ? response({ ...preferences, confirm_before_delete: false }) : snapshot(url);
+  });
+  render(<WorktreesTab />); await ready();
+  screen.getByText("repo · audit").closest("details")!.open = true;
+  fireEvent.click(screen.getByRole("button", { name: "删除", exact: true }));
+  await waitFor(() => expect(screen.getByRole("alert").textContent).toBe(expected));
+  expect(screen.queryByRole("dialog")).toBeNull(); expect(screen.getByText("repo · audit")).toBeTruthy();
+});
+
+it("owns one deletion through confirmation and releases it on cancellation", async () => {
+  mocks.fetch.mockImplementation(async url => url.pathname.endsWith("/managed") ? response({ worktrees: [managedTree] }) : snapshot(url));
+  render(<WorktreesTab />); await ready();
+  screen.getByText("repo · audit").closest("details")!.open = true;
+  const remove = screen.getByRole("button", { name: "删除", exact: true });
+  fireEvent.click(remove); fireEvent.click(remove);
+  const dialog = await screen.findByRole("dialog", { name: "删除此工作树？" });
+  expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  expect(remove).toHaveProperty("disabled", true);
+  fireEvent.click(within(dialog).getByRole("button", { name: "取消", exact: true }));
+  await waitFor(() => expect(remove).toHaveProperty("disabled", false));
+  fireEvent.click(remove);
+  const next = await screen.findByRole("dialog", { name: "删除此工作树？" });
+  fireEvent.click(within(next).getByRole("button", { name: "取消", exact: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+});
+
+it.each(["unmount", "deactivate"])("does not apply a late confirmation after %s", async lifecycle => {
+  mocks.fetch.mockImplementation(async url => url.pathname.endsWith("/managed") ? response({ worktrees: [managedTree] }) : snapshot(url));
+  const view = render(<WorktreesTab />); await ready();
+  screen.getByText("repo · audit").closest("details")!.open = true;
+  fireEvent.click(screen.getByRole("button", { name: "删除", exact: true }));
+  const dialog = await screen.findByRole("dialog", { name: "删除此工作树？" });
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: "不再询问" }));
+  if (lifecycle === "unmount") view.unmount();
+  else { view.rerender(<WorktreesTab active={false} />); view.rerender(<WorktreesTab active />); }
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除工作树", exact: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "PUT" || init?.method === "POST")).toHaveLength(0);
+});
 
 it("does not scan the worktree inventory again after a settled preference-only write", async () => {
   mocks.fetch.mockImplementation(async (url, init) => init?.method === "PUT"
@@ -18,7 +129,7 @@ it("does not scan the worktree inventory again after a settled preference-only w
   await waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toHaveProperty("disabled", false));
   fireEvent.click(toggle());
   await waitFor(() => expect(toggle().getAttribute("aria-checked")).toBe("true"));
-  expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method !== "PUT")).toHaveLength(2);
+  expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method !== "PUT")).toHaveLength(3);
 });
 
 it.each([false, true])("retires reopened reads and preserves the write outcome (failure=%s)", async failed => {
@@ -27,16 +138,16 @@ it.each([false, true])("retires reopened reads and preserves the write outcome (
   let count = 0;
   mocks.fetch.mockImplementation(async (url, init) => init?.method === "PUT"
     ? new Promise<Response>(resolve => { finishWrite = resolve; })
-    : ++count <= 2 ? snapshot(url) : new Promise<Response>(resolve => { reads.push(resolve); }));
+    : ++count <= 3 ? snapshot(url) : new Promise<Response>(resolve => { reads.push(resolve); }));
   const view = render(<WorktreesTab />);
   await waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toHaveProperty("disabled", false));
   fireEvent.click(toggle());
   view.rerender(<WorktreesTab active={false} />);
   view.rerender(<WorktreesTab active />);
-  const signal = mocks.fetch.mock.calls[3][1].signal as AbortSignal;
+  const signal = mocks.fetch.mock.calls[4][1].signal as AbortSignal;
   await act(async () => finishWrite(failed ? response({ detail: "Preference write denied" }, 403) : response({ ...preferences, upstream_refresh_mode: "best-effort" })));
   expect(signal.aborted).toBe(true);
-  await act(async () => { reads[0](response({ detail: "Obsolete reopened read" }, 503)); reads[1](response({ worktrees: [] })); });
+  await act(async () => { reads[0](response({ detail: "Obsolete reopened read" }, 503)); reads[1](response({ worktrees: [] })); reads[2](response({ repositories: [] })); });
   expect(toggle().getAttribute("aria-checked")).toBe(String(!failed));
   if (failed) expect(screen.getByRole("alert").textContent).toContain("Preference write denied");
   else expect(screen.queryByRole("alert")).toBeNull();

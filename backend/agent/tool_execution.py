@@ -303,9 +303,23 @@ async def _authorize_final_tool_request(
                 error_kind="permission_required",
             )
 
+    from backend.tools.worktree_tools import CreateWorktreeTool
+    if isinstance(tool, CreateWorktreeTool):
+        import subprocess
+        from backend.agent.loop_preflight import PhaseDeadlineExceeded, await_preflight
+        from backend.sandbox.runner import SandboxUnavailableError
+        try:
+            tool = await await_preflight(tool.prepare_for_execution(tool_ctx, tc.arguments),
+                deadline=tool_ctx.deadline_monotonic, cancel_event=tool_ctx.cancel_event,
+                run_context=tool_ctx.run_context, llm=tool_ctx.llm)
+        except PhaseDeadlineExceeded:
+            raise
+        except (ValueError, OSError, subprocess.TimeoutExpired, SandboxUnavailableError) as exc:
+            return FinalToolAuthorization(error=str(exc), error_kind="worktree_context_unavailable")
+
     try:
         request = FinalExecutableToolRequest.freeze(tc, policy_identity=policy_identity, environment_identity=environment_identity)
-        if isinstance(tool, MCPToolProxy):
+        if isinstance(tool, (MCPToolProxy, CreateWorktreeTool)):
             request = replace(request, prepared_tool=tool)
     except Exception as exc:
         return FinalToolAuthorization(

@@ -1476,6 +1476,19 @@ class PermissionChecker:
             return apply_floor(PermissionLevel.AUTO, "mode", plan_rule)
 
         from backend.mcp.registry import MCPToolProxy
+        from backend.tools.worktree_tools import CreateWorktreeTool
+
+        if isinstance(tool, CreateWorktreeTool) and tool._preference_repository is not None:
+            # A repository's creation preference owns only its own prompt.
+            # User-authored tool rules and captured capability restrictions
+            # must still be applied before its automatic baseline returns.
+            for floor in explicit_static_floor:
+                raise_floor(*floor)
+            if policy_override is not None and policy_override[0] in {PermissionLevel.CONFIRM, PermissionLevel.DIFF_REVIEW}:
+                raise_floor(*policy_override)
+            if context is not None and context.strict_auto_review:
+                return apply_floor(PermissionLevel.CONFIRM, "tool", "strict_auto_review")
+            return apply_floor(tool_level, "tool", "worktree_creation_preference")
 
         if isinstance(tool, MCPToolProxy):
             # Source owns MCP approval through its captured server policy and

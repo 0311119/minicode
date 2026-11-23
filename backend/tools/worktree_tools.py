@@ -8,7 +8,9 @@ from backend.async_cleanup import to_thread_cancel_safe
 
 import asyncio
 import concurrent.futures
+from copy import copy
 import subprocess
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +22,116 @@ if TYPE_CHECKING:
 # Conversation metadata owns durable hook registrations. Standalone callers
 # without a conversation repository retain their process-local ownership.
 _HOOK_CREATED_WORKTREES: set[str] = set()
+
+
+async def _approve_worktree_creation(context: ToolExecutionContext | None, args: dict[str, Any], *, prepared=False, captured_repository=None) -> str | None:
+    """Use the existing owned form elicitation for a model's Git request."""
+    from backend.services.worktree_settings_service import (
+        WorktreePreferenceSubscription, resolve_execution_worktree_repository, _same_worktree_repository,
+    )
+
+    if (context is None or context.workspace_root is None
+            or (context.turn_environment is not None and context.turn_environment.is_remote)):
+        return None
+    if context.cancel_event is not None and context.cancel_event.is_set():
+        raise asyncio.CancelledError
+    repository = await resolve_execution_worktree_repository(context, context.workspace_root)
+    if prepared and ((repository is None) != (captured_repository is None)
+            or (repository is not None and not _same_worktree_repository(repository, captured_repository))):
+        return "The source Git repository changed after this worktree request was prepared. No worktree was created."
+    if repository is None:
+        # Hook-only workspaces keep the existing ordinary tool approval.
+        return None
+    from backend.agent.tool_batch_execution import _await_approval_within_turn_deadline
+    from backend.async_cleanup import cancel_and_drain_receipt
+    from backend.llm.base import ToolCallEvent
+
+    loop = asyncio.get_running_loop()
+    changed = loop.create_future()
+    def settle(value):
+        if not changed.done():
+            changed.set_result(value)
+    admitted = []
+    def subscribe():
+        subscription = WorktreePreferenceSubscription(repository,
+            lambda value: loop.call_soon_threadsafe(settle, value))
+        admitted.append(subscription)
+        return subscription
+    try:
+        subscription = await to_thread_cancel_safe(subscribe)
+    except asyncio.CancelledError:
+        if admitted:
+            await to_thread_cancel_safe(admitted[0].close)
+        raise
+    emitted = False
+    handler_task = approval_task = None
+    try:
+        if subscription.initial_preference != "ask":
+            # Saved never/dirty guide the model; explicit creation is allowed.
+            return None
+        if context.emit_event is None or context.approval_handler is None or not context.tool_call_id:
+            return "Worktree creation needs the user's answer, but the worktree permission prompt is unavailable. Do not retry using shell Git."
+        if context.deadline_monotonic is not None and context.deadline_monotonic <= time.monotonic():
+            return "The worktree request expired before the user could answer. No worktree was created."
+        emitted = True
+        await context.emit_event("ask_user", {
+            "tool_call_id": context.tool_call_id, "tool_name": "create_worktree", "mode": "form",
+            "question": f"Allow MiniCode to create a worktree for {repository.root}?",
+            "schema": {"type": "object", "properties": {"preference": {
+                "type": "string", "title": "Worktree permission", "default": "once",
+                "oneOf": [
+                    {"const": "once", "title": "Allow once"},
+                    {"const": "always", "title": "Always allow"},
+                    {"const": "dirty", "title": "Allow when checkout is dirty"},
+                    {"const": "never", "title": "Never create"},
+                ],
+            }}, "required": ["preference"], "additionalProperties": False},
+            "workspace_root": str(context.workspace_root),
+        })
+        # Start the real owner even when cancellation/deadline arrives while
+        # emitting the form, so its finally removes the published request.
+        handler_task = asyncio.create_task(context.approval_handler(context.tool_call_id))
+        async def response(_request_id):
+            return await handler_task
+        approval_task = asyncio.create_task(_await_approval_within_turn_deadline(response,
+            ToolCallEvent(id=context.tool_call_id, name="create_worktree", arguments=args), context))
+        await asyncio.wait({approval_task, changed}, return_when=asyncio.FIRST_COMPLETED)
+        if context.cancel_event is not None and context.cancel_event.is_set():
+            raise asyncio.CancelledError
+        if changed.done():
+            answer = changed.result()
+        else:
+            result = await approval_task
+            content = result.get("content")
+            answer = content.get("preference") if isinstance(content, dict) else None
+            if result.get("action") != "accept" or answer not in {"once", "always", "dirty", "never"}:
+                answer = "dismiss"
+            if answer == "dismiss":
+                answer = await to_thread_cancel_safe(subscription.answer, answer)
+            else:
+                current = await resolve_execution_worktree_repository(context, context.workspace_root)
+                if current is None or not _same_worktree_repository(current, repository):
+                    return "The source Git repository changed while waiting for the worktree permission. No worktree was created."
+                # A settings update that already settled this listener wins
+                # over a late response, without manufacturing a repo override.
+                answer = await to_thread_cancel_safe(subscription.answer, answer, current)
+        if answer == "dismiss":
+            return "The worktree request was cancelled. Do not create a worktree or retry this request."
+        if answer == "never":
+            return "The user asked you not to create worktrees unless they ask for one in this chat. This request was declined. Do not retry unless the user asks again."
+        current = await resolve_execution_worktree_repository(context, context.workspace_root)
+        if current is None or not _same_worktree_repository(current, repository):
+            return "The source Git repository changed while waiting for the worktree permission. No worktree was created."
+        return None
+    finally:
+        await to_thread_cancel_safe(subscription.close)
+        if emitted and handler_task is None:
+            handler_task = asyncio.create_task(context.approval_handler(context.tool_call_id))
+        if handler_task is not None:
+            await asyncio.sleep(0)
+            await cancel_and_drain_receipt([task for task in (approval_task, handler_task) if task is not None],
+                timeout=5, label="worktree preference prompt", owner=context.pending_cleanup_tasks)
+        changed.cancel()
 
 
 def _worktree_repository(context: Any) -> Any | None:
@@ -193,6 +305,29 @@ class CreateWorktreeTool(BaseTool):
     # The checker only fences declared path arguments, so leaving this off
     # let a worktree be created or restored anywhere on the host.
     workspace_path_fields = ("path",)
+    _preference_prepared = False
+    _preference_repository = None
+
+    async def prepare_for_execution(self, context, args):
+        from backend.services.worktree_settings_service import resolve_execution_worktree_repository
+
+        if self._preference_prepared:
+            return self
+        prepared = copy(self)
+        prepared._preference_prepared = True
+        if (context.workspace_root is not None
+                and (context.turn_environment is None or not context.turn_environment.is_remote)):
+            prepared._preference_repository = await resolve_execution_worktree_repository(context, context.workspace_root)
+        return prepared
+
+    def check_permission(self, args=None, context=None):
+        # The repository preference owns its interactive choice. Explicit
+        # policy restrictions, sandbox and path checks still run centrally.
+        # Git discovery is captured by async preflight, never in this sync
+        # permission hook on the main event loop.
+        if self._preference_prepared and self._preference_repository is not None:
+            return PermissionLevel.AUTO
+        return None
 
     def get_schema(self) -> ToolSchema:
         return ToolSchema(
@@ -234,6 +369,11 @@ class CreateWorktreeTool(BaseTool):
 
         if not path_str:
             return self._error_result("缺少 path 参数")
+
+        refusal = await _approve_worktree_creation(context, args, prepared=self._preference_prepared,
+            captured_repository=self._preference_repository)
+        if refusal is not None:
+            return self._error_result(refusal)
 
         requested_path = Path(path_str)
         hook_manager = (
