@@ -153,11 +153,16 @@ def prepare_query_recovery(
             continue
         metadata[key] = value
     if selected_plugins := resume_payload.get("selected_plugins"):
-        from backend.services.plugin_settings_service import resolve_enabled_plugin_mentions
+        from backend.services.plugin_settings_service import (
+            connected_app_connectors_from_mcp_manager,
+            resolve_enabled_plugin_mentions,
+        )
 
+        connected_apps = connected_app_connectors_from_mcp_manager(mcp_manager)
         state.prompt_context["plugin_injections"] = resolve_enabled_plugin_mentions(
             selected_plugins,
             connected_mcp_servers=connected_mcp_servers,
+            connected_app_connectors=connected_apps,
             workspace_root=state.workspace_root,
         )
     metadata["checkpoint_origin"] = {

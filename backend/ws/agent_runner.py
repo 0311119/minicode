@@ -5587,10 +5587,19 @@ class SessionAgentRunnerMixin:
                 dict(item) for item in selected_skills if isinstance(item, dict)
             ]
         if isinstance(selected_plugins, list):
-            from backend.services.plugin_settings_service import resolve_enabled_plugin_mentions
+            from backend.services.plugin_settings_service import (
+                connected_app_connectors_from_mcp_manager,
+                resolve_enabled_plugin_mentions,
+            )
+            connected_apps = connected_app_connectors_from_mcp_manager(
+                mcp_manager,
+                config_stack=run_config.config_layer_stack,
+            )
             plugin_injections = resolve_enabled_plugin_mentions(
                 [item for item in selected_plugins if isinstance(item, dict)],
                 connected_mcp_servers=connected_mcp_servers,
+                connected_app_connectors=connected_apps,
+                config_stack=run_config.config_layer_stack,
                 workspace_root=run_workspace_root,
             )
             if plugin_injections:

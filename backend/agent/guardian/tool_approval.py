@@ -35,6 +35,8 @@ async def review_tool_request(request, context, registry):
     if isinstance(tool, MCPToolProxy):
         mcp_metadata = {"server": tool.server_name, "tool_name": tool._tool_def.name,
             "tool_title": tool._tool_def.title, "tool_description": tool.description,
+            **({"connector_id": tool._connector_id} if getattr(tool, "_connector_id", None) else {}),
+            **({"connector_name": tool._connector_name} if getattr(tool, "_connector_name", None) else {}),
             "annotations": {"read_only_hint": tool._read_only_hint,
                 "destructive_hint": tool._destructive_hint, "open_world_hint": tool._open_world_hint}}
     elif browser_strict:

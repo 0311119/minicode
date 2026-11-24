@@ -80,7 +80,7 @@ class RequestPluginInstallTool(BaseTool):
         suggestion_id = f"request_plugin_install_{request_id}"
         meta = {"codex_approval_kind": "tool_suggestion", "persist": "always", "tool_type": "plugin", "suggest_type": "install",
             "suggest_reason": reason, "tool_id": candidate.id, "tool_name": candidate.name, "suggestion_id": suggestion_id,
-            "app_connector_ids": [], "marketplace": candidate.marketplace, "plugin_name": candidate.plugin_name}
+            "app_connector_ids": list(candidate.app_connector_ids), "marketplace": candidate.marketplace, "plugin_name": candidate.plugin_name}
         meta["source"] = candidate.source
         await context.emit_event("ask_user", {"tool_call_id": request_id, "tool_name": self.name, "question": reason,
             "schema": {"type": "object", "properties": {}}, "mode": "form", "_meta": meta,

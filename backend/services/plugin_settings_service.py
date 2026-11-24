@@ -378,12 +378,14 @@ def get_plugin_settings(
                 "mcp_server_count": 0,
                 "mcp_server_names": [],
                 "app_count": 0,
+                "apps": [],
+                "app_connector_ids": [],
                 "hook_count": 0,
                 "extension_count": 0,
                 "runtime_support": {
                     "skills": True,
                     "mcp_servers": True,
-                    "apps": False,
+                    "apps": True,
                     "hooks": True,
                     "extensions": True,
                 },
@@ -413,15 +415,34 @@ def get_plugin_settings(
                 plugin_dir, marketplace, raw_manifest,
             )
         if entry.get("manifest_format") == "agent_plugin":
-            entry["runtime_support"].update(hooks=False, extensions=False)
+            entry["runtime_support"].update(hooks=False, extensions=False, apps=False)
+        from backend.plugins.manifest import _manifest_app_declarations
+
         servers = _manifest_mcp_servers(manifest_path, loaded, plugin_id=plugin_id)
+        app_declarations = _manifest_app_declarations(manifest_path, loaded=loaded)
         counts = _manifest_component_counts(manifest_path, plugin_id=plugin_id, loaded=loaded, servers=servers)
         entry["mcp_server_count"] += counts["mcp_server_count"]
         entry["mcp_server_names"] = sorted({
             *entry.get("mcp_server_names", []),
             *_manifest_mcp_server_names(manifest_path, plugin_id=plugin_id, loaded=loaded, servers=servers),
         }, key=str.casefold)
-        entry["app_count"] += counts["app_count"]
+        existing_apps = list(entry.get("apps", []))
+        existing_app_keys = {(item.get("name"), item.get("connector_id")) for item in existing_apps if isinstance(item, Mapping)}
+        for decl in app_declarations:
+            key_pair = (decl.get("name"), decl.get("connector_id"))
+            if key_pair not in existing_app_keys:
+                existing_app_keys.add(key_pair)
+                existing_apps.append(decl)
+        entry["apps"] = existing_apps
+        connector_ids = list(entry.get("app_connector_ids", []))
+        seen_cids = set(connector_ids)
+        for decl in existing_apps:
+            cid = str(decl.get("connector_id") or "").strip() if isinstance(decl, Mapping) else ""
+            if cid and cid not in seen_cids:
+                seen_cids.add(cid)
+                connector_ids.append(cid)
+        entry["app_connector_ids"] = connector_ids
+        entry["app_count"] = len(existing_apps)
         entry["hook_count"] += counts["hook_count"]
         entry["extension_count"] += counts["extension_count"]
 
@@ -1363,23 +1384,196 @@ def load_enabled_plugin_extension_sources(
     return sources
 
 
+def _plugin_app_declarations_for_inventory_item(plugin: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw_apps = plugin.get("apps")
+    if isinstance(raw_apps, list) and all(isinstance(item, Mapping) for item in raw_apps):
+        return [
+            {
+                "name": str(item.get("name") or "").strip(),
+                "connector_id": str(item.get("connector_id") or "").strip(),
+                **({"category": item["category"]} if item.get("category") else {}),
+            }
+            for item in raw_apps
+            if str(item.get("connector_id") or "").strip() and str(item.get("name") or "").strip()
+        ]
+    plugin_path = str(plugin.get("path") or "").strip()
+    if not plugin_path:
+        return []
+    from backend.plugins.app_connectors import load_plugin_app_declarations
+
+    return [decl.to_dict() for decl in load_plugin_app_declarations(Path(plugin_path), raw_apps)]
+
+
+def build_connector_snapshot(
+    *,
+    config_stack: Any | None = None,
+    plugin_roots: Iterable[Path] | None = None,
+) -> Any:
+    """Build immutable `ConnectorSnapshot` across enabled and disabled plugins."""
+    from backend.plugins.app_connectors import (
+        AppToolPolicyEvaluator,
+        ConnectorSnapshot,
+        PluginConnectorSource,
+    )
+
+    if config_stack is None:
+        from backend.config import load_config_layer_stack
+
+        config_stack = load_config_layer_stack()
+    snapshot = get_plugin_snapshot(plugin_roots, config_stack=config_stack)
+    plugins = snapshot.get("plugins", ())
+    sources: list[PluginConnectorSource] = []
+    disabled_plugin_ids: list[str] = []
+    plugins_enabled = snapshot.get("plugins_enabled") is not False
+
+    for plugin in plugins:
+        if not isinstance(plugin, Mapping):
+            continue
+        pid = str(plugin.get("id") or plugin.get("name") or "").strip()
+        display_name = str(plugin.get("displayName") or plugin.get("name") or pid).strip()
+        declarations = _plugin_app_declarations_for_inventory_item(plugin)
+        connector_ids = [
+            str(item.get("connector_id") or "").strip()
+            for item in declarations
+            if str(item.get("connector_id") or "").strip()
+        ]
+        if not connector_ids:
+            connector_ids = [
+                str(cid).strip()
+                for cid in (plugin.get("app_connector_ids") or ())
+                if str(cid).strip()
+            ]
+        if not connector_ids:
+            continue
+        sources.append(PluginConnectorSource.from_connector_ids(pid, display_name, connector_ids))
+        if not plugins_enabled or not bool(plugin.get("enabled")):
+            disabled_plugin_ids.append(pid)
+
+    evaluator = AppToolPolicyEvaluator(config_stack)
+    all_connector_ids = {cid for source in sources for cid in source.connector_ids}
+    canonical_disabled = {cid for cid in all_connector_ids if not evaluator.app_enabled(cid)}
+    return ConnectorSnapshot.from_plugin_sources(
+        sources,
+        disabled_plugin_ids=disabled_plugin_ids,
+        canonical_disabled_connector_ids=canonical_disabled,
+    )
+
+
+def connected_app_connectors_from_mcp_manager(
+    mcp_manager: Any | None,
+    *,
+    config_stack: Any | None = None,
+) -> dict[str, str]:
+    """Return callable `{connector_id: runtime_name}` for a connected `codex_apps` server."""
+    if mcp_manager is None:
+        return {}
+    get_all_tools = getattr(mcp_manager, "get_all_tools", None)
+    if not callable(get_all_tools):
+        return {}
+    all_tools = get_all_tools() or {}
+    codex_apps_tools = all_tools.get("codex_apps") or ()
+    if not codex_apps_tools:
+        return {}
+    from backend.plugins.app_connectors import installed_connector_runtime
+
+    return {
+        row.id: (row.runtime_name or row.id)
+        for row in installed_connector_runtime(config_stack, codex_apps_tools)
+        if row.enabled and row.callable
+    }
+
+
+def list_apps_runtime_snapshot(
+    *,
+    config_stack: Any | None = None,
+    mcp_manager: Any | None = None,
+    workspace_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build combined App Connectors view across plugin `.app.json` and live `codex_apps` MCP."""
+    from backend.plugins.app_connectors import (
+        AppToolPolicyEvaluator,
+        CODEX_APPS_MCP_SERVER_NAME,
+        installed_connector_runtime,
+        resolve_codex_apps_gateway,
+    )
+
+    if config_stack is None:
+        from backend.config import load_config_layer_stack
+
+        config_stack = load_config_layer_stack(cwd=workspace_root)
+    snapshot = get_plugin_snapshot(config_stack=config_stack)
+    connector_snapshot = build_connector_snapshot(config_stack=config_stack)
+    evaluator = AppToolPolicyEvaluator(config_stack)
+    route_available, _ = resolve_codex_apps_gateway(config_stack)
+
+    codex_apps_tools: list[Any] = []
+    if mcp_manager is not None and callable(getattr(mcp_manager, "get_all_tools", None)):
+        codex_apps_tools = list((mcp_manager.get_all_tools() or {}).get(CODEX_APPS_MCP_SERVER_NAME) or ())
+    runtime_rows = {row.id: row for row in installed_connector_runtime(config_stack, codex_apps_tools)}
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for plugin in snapshot.get("plugins", ()):
+        if not isinstance(plugin, Mapping):
+            continue
+        pid = str(plugin.get("id") or plugin.get("name") or "")
+        for decl in _plugin_app_declarations_for_inventory_item(plugin):
+            cid = decl["connector_id"]
+            entry = by_id.setdefault(cid, {
+                "id": cid,
+                "name": decl["name"],
+                "category": decl.get("category"),
+                "enabled": evaluator.app_enabled(cid),
+                "callable": False,
+                "plugin_ids": [],
+                "plugin_names": list(connector_snapshot.plugin_display_names_for_connector_id(cid)),
+            })
+            if pid and pid not in entry["plugin_ids"]:
+                entry["plugin_ids"].append(pid)
+
+    for cid, row in runtime_rows.items():
+        entry = by_id.setdefault(cid, {
+            "id": cid,
+            "name": row.runtime_name or cid,
+            "category": None,
+            "enabled": row.enabled,
+            "callable": row.callable,
+            "plugin_ids": [],
+            "plugin_names": list(connector_snapshot.plugin_display_names_for_connector_id(cid)),
+        })
+        if row.runtime_name:
+            entry["runtime_name"] = row.runtime_name
+        entry["enabled"] = row.enabled
+        entry["callable"] = row.callable
+
+    apps = sorted(by_id.values(), key=lambda item: (str(item.get("name") or "").casefold(), item["id"]))
+    return {
+        "apps": apps,
+        "installed_ids": sorted(connector_snapshot.connector_ids),
+        "disabled_ids": sorted(connector_snapshot.disabled_connector_ids),
+        "route_available": route_available or bool(codex_apps_tools),
+    }
+
+
 def resolve_enabled_plugin_mentions(
     mentions: Iterable[Mapping[str, Any]],
     *,
     connected_mcp_servers: Iterable[str] = (),
+    connected_app_connectors: Iterable[str] | Mapping[str, str] = (),
     config_stack: Any | None = None,
     workspace_root: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve structured ``plugin://`` mentions against enabled local plugins.
 
     Client-supplied display metadata is ignored, disabled or missing plugins
-    are dropped, and only MCP
-    servers that are actually connected for this session are advertised.
+    are dropped, and only MCP servers / App Connectors that are connected and
+    policy-enabled for this session are advertised.
     """
     if config_stack is None:
         from backend.config import load_config_layer_stack
 
         config_stack = load_config_layer_stack(cwd=workspace_root)
+    from backend.plugins.app_connectors import AppToolPolicyEvaluator, CODEX_APPS_MCP_SERVER_NAME
+
     inventory_by_id: dict[str, Mapping[str, Any]] = {}
     inventory_by_name: dict[str, list[Mapping[str, Any]]] = {}
     snapshot = get_plugin_snapshot(config_stack=config_stack)
@@ -1397,6 +1591,13 @@ def resolve_enabled_plugin_mentions(
         if name_key:
             inventory_by_name.setdefault(name_key, []).append(item)
     connected = {str(name).strip() for name in connected_mcp_servers if str(name).strip()}
+    if isinstance(connected_app_connectors, Mapping):
+        connected_connectors = {str(k).strip(): str(v).strip() for k, v in connected_app_connectors.items() if str(k).strip()}
+    else:
+        connected_connectors = {str(k).strip(): "" for k in connected_app_connectors if str(k).strip()}
+    codex_apps_connected = CODEX_APPS_MCP_SERVER_NAME in connected
+    evaluator = AppToolPolicyEvaluator(config_stack)
+
     resolved: list[dict[str, Any]] = []
     seen: set[str] = set()
     for mention in mentions:
@@ -1426,15 +1627,29 @@ def resolve_enabled_plugin_mentions(
             for name in plugin.get("mcp_server_names", [])
             if str(name).strip()
         }
+        available_apps: list[str] = []
+        seen_apps: set[str] = set()
+        for decl in _plugin_app_declarations_for_inventory_item(plugin):
+            cid = decl["connector_id"]
+            if not evaluator.app_enabled(cid):
+                continue
+            if cid in connected_connectors:
+                label = connected_connectors[cid] or decl["name"]
+            elif codex_apps_connected and not connected_connectors:
+                label = decl["name"]
+            else:
+                continue
+            if label and label not in seen_apps:
+                seen_apps.add(label)
+                available_apps.append(label)
+
         resolved.append({
             "config_name": str(plugin["id"]),
             "display_name": str(plugin.get("displayName") or plugin.get("name") or config_name),
             "description": str(plugin.get("shortDescription") or plugin.get("description") or ""),
             "has_skills": int(plugin.get("skill_count") or 0) > 0,
             "mcp_server_names": sorted(declared_servers & connected, key=str.casefold),
-            # MiniCode does not expose plugin apps in the Agent runtime yet, so
-            # do not claim they are available merely because the manifest lists them.
-            "available_apps": [],
+            "available_apps": available_apps,
         })
     return resolved
 

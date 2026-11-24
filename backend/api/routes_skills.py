@@ -32,6 +32,7 @@ from backend.plugins.policy import PluginSettingsError
 from backend.services.plugin_settings_service import (
     get_plugin_settings,
     import_plugin_from_path,
+    list_apps_runtime_snapshot,
     remove_plugin,
     resolve_plugin_asset,
     update_plugin_enabled,
@@ -425,6 +426,20 @@ class PluginInstallPromptRequest(BaseModel):
     conversation_id: str
     turn_id: str
     message_id: str = ""
+
+
+@router.get("/api/apps")
+async def list_apps_api(response: Response, workspace_root: str | None = None) -> dict[str, Any]:
+    """Return App Connector declarations merged with live `codex_apps` runtime projection."""
+    response.headers["Cache-Control"] = "no-store"
+    stack, root = await to_thread_cancel_safe(_plugin_scope, workspace_root)
+    mcp_manager = getattr(_state.bootstrap, "mcp_manager", None) if _state.bootstrap is not None else None
+    return await to_thread_cancel_safe(
+        list_apps_runtime_snapshot,
+        config_stack=stack,
+        mcp_manager=mcp_manager,
+        workspace_root=root,
+    )
 
 
 @router.post("/api/plugins/install-request")

@@ -414,7 +414,13 @@ def _read_marketplace_plugins(root: Path, marketplace: str) -> list[dict[str, An
                 except MaterializationError as exc:
                     item["load_error"] = str(exc)
         if item.get("resolved_path") and not item.get("load_error"):
-            from backend.plugins.manifest import _load_plugin_manifest, _merge_manifest_metadata, _manifest_mcp_server_names, plugin_skill_sources
+            from backend.plugins.manifest import (
+                _load_plugin_manifest,
+                _manifest_app_connector_ids,
+                _manifest_mcp_server_names,
+                _merge_manifest_metadata,
+                plugin_skill_sources,
+            )
             from backend.skills.loader import SkillLoader
 
             plugin_root = Path(item["resolved_path"])
@@ -431,6 +437,7 @@ def _read_marketplace_plugins(root: Path, marketplace: str) -> list[dict[str, An
                     item.update({key: value for key, value in metadata.items() if key not in {"manifest_format", "skill_discovery_mode"}})
                     item["interface"] = interface
                     item["mcp_server_names"] = _manifest_mcp_server_names(manifest_path, plugin_id=item["id"])
+                    item["app_connector_ids"] = _manifest_app_connector_ids(manifest_path, loaded=loaded)
                     skill_roots, direct_children = plugin_skill_sources(plugin_root, [manifest_path])
                     loader = SkillLoader()
                     skills = [loader._parse_frontmatter(path, "plugin") for skill_root in skill_roots if skill_root.is_dir()

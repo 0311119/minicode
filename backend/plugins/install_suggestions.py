@@ -27,10 +27,12 @@ class PluginInstallCandidate:
     has_skills: bool
     mcp_server_names: tuple[str, ...]
     source: dict
+    app_connector_ids: tuple[str, ...] = ()
 
     def entry(self):
         return {"id": self.id, "name": self.name, "description": self.description[:240], "tool_type": "plugin",
-            "has_skills": self.has_skills, "mcp_server_names": list(self.mcp_server_names), "app_connector_ids": []}
+            "has_skills": self.has_skills, "mcp_server_names": list(self.mcp_server_names),
+            "app_connector_ids": list(self.app_connector_ids)}
 
 
 def discover_install_candidates(config_stack, workspace_root: Path | None) -> tuple[PluginInstallCandidate, ...]:
@@ -52,14 +54,16 @@ def discover_install_candidates(config_stack, workspace_root: Path | None) -> tu
             identity = entry["id"]
             if (identity not in configured and identity not in DEFAULT_PLUGIN_IDS or identity in installed or identity in disabled
                     or entry.get("load_error") or entry.get("installation", {}).get("available") is False
-                    or entry.get("policy", {}).get("installation") == "NOT_AVAILABLE" or entry.get("app_connector_ids")
-                    or entry.get("apps")):
+                    or entry.get("policy", {}).get("installation") == "NOT_AVAILABLE"):
                 continue
             if policy.managed_state(identity, str(entry.get("version") or "")) is False:
                 continue
+            connector_ids = tuple(
+                dict.fromkeys(str(cid).strip() for cid in (entry.get("app_connector_ids") or ()) if str(cid).strip())
+            )
             candidates.append(PluginInstallCandidate(identity, entry.get("interface", {}).get("displayName") or entry["name"],
                 entry["name"], market["name"], entry.get("description", ""), bool(entry.get("skill_summaries") or entry.get("skills")),
-                tuple(entry.get("mcp_server_names", ())), deepcopy(entry.get("source", {}))))
+                tuple(entry.get("mcp_server_names", ())), deepcopy(entry.get("source", {})), app_connector_ids=connector_ids))
     return tuple(sorted(candidates, key=lambda entry: (entry.name, entry.id)))
 
 

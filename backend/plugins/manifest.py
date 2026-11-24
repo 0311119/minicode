@@ -551,7 +551,7 @@ def _manifest_component_counts(manifest_path: Path, *, plugin_id: str | None = N
     raw = loaded.payload if loaded is not None else {}
     plugin_dir = plugin_directory_for_manifest(Path(manifest_path))
     mcp_servers = _manifest_mcp_servers(manifest_path, loaded, plugin_id=plugin_id) if servers is _UNSET else servers
-    apps = _declared_component_payload(plugin_dir, raw.get("apps"), ".app.json", "apps")
+    app_declarations = _manifest_app_declarations(manifest_path, loaded=loaded)
     hooks = [] if loaded is not None and loaded.format == "agent_plugin" else _declared_component_payload(
         plugin_dir, raw.get("hooks"), "hooks/hooks.json", "hooks",
     )
@@ -569,10 +569,33 @@ def _manifest_component_counts(manifest_path: Path, *, plugin_id: str | None = N
     )
     return {
         "mcp_server_count": len(mcp_servers) if isinstance(mcp_servers, Mapping) else int(bool(mcp_servers)),
-        "app_count": len(apps) if isinstance(apps, Mapping) else int(bool(apps)),
+        "app_count": len(app_declarations),
         "hook_count": _count_hook_declarations(hooks),
         "extension_count": len(extension_paths),
     }
+
+def _manifest_app_declarations(manifest_path: Path, *, loaded: Any = _UNSET) -> list[dict[str, Any]]:
+    if loaded is _UNSET:
+        loaded = _load_plugin_manifest(manifest_path)
+    if loaded is None or loaded.format == "agent_plugin":
+        return []
+    from backend.plugins.app_connectors import load_plugin_app_declarations
+
+    plugin_dir = plugin_directory_for_manifest(Path(manifest_path))
+    declarations = load_plugin_app_declarations(plugin_dir, loaded.payload.get("apps"))
+    return [decl.to_dict() for decl in declarations]
+
+
+def _manifest_app_connector_ids(manifest_path: Path, *, loaded: Any = _UNSET) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for decl in _manifest_app_declarations(manifest_path, loaded=loaded):
+        cid = str(decl.get("connector_id") or "").strip()
+        if cid and cid not in seen:
+            seen.add(cid)
+            ordered.append(cid)
+    return ordered
+
 
 def _manifest_mcp_server_names(manifest_path: Path, *, plugin_id: str | None = None,
                                loaded: Any = _UNSET, servers: Any = _UNSET) -> list[str]:

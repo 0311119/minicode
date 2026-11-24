@@ -622,6 +622,7 @@ class MCPServerManager:
         self._startup_admitted_at: dict[str, float] = {}
         self._reload_lock = asyncio.Lock()
         self._shutting_down = False
+        self._last_config_stack: Any | None = None
         # OAuth tokens for HTTP MCP servers, persisted alongside the MCP config.
         from backend.mcp.oauth import TokenStore
 
@@ -650,6 +651,40 @@ class MCPServerManager:
         return self._is_companion(config) or (
             config.name != "codex_apps" and self._feature_flags.enabled("mcp_tool_list_changed"))
 
+    def _filter_server_tools(self, config: MCPServerConfig, tools: list[MCPToolDef]) -> list[MCPToolDef]:
+        filtered = _filter_mcp_tools(config, tools)
+        if config.name != "codex_apps" or not filtered:
+            return filtered
+        from backend.plugins.app_connectors import (
+            AppToolPolicyEvaluator,
+            connector_tool_is_synthetic,
+        )
+        from backend.services.plugin_settings_service import build_connector_snapshot
+
+        stack = self._last_config_stack
+        connector_snapshot = build_connector_snapshot(config_stack=stack)
+        evaluator = AppToolPolicyEvaluator(stack)
+        selected: list[MCPToolDef] = []
+        for tool in filtered:
+            meta = tool.meta if isinstance(tool.meta, Mapping) else {}
+            if connector_tool_is_synthetic(meta):
+                continue
+            raw_cid = meta.get("connector_id")
+            connector_id = raw_cid.strip() if isinstance(raw_cid, str) else ""
+            if not connector_id or connector_id in connector_snapshot.disabled_connector_ids:
+                continue
+            ann = tool.annotations if isinstance(tool.annotations, Mapping) else {}
+            destructive = ann.get("destructiveHint") if isinstance(ann.get("destructiveHint"), bool) else None
+            open_world = ann.get("openWorldHint") if isinstance(ann.get("openWorldHint"), bool) else None
+            if evaluator.policy(
+                connector_id=connector_id,
+                tool_name=tool.name,
+                destructive_hint=destructive,
+                open_world_hint=open_world,
+            ).enabled:
+                selected.append(tool)
+        return selected
+
     def _tool_catalog(self, name: str) -> MCPToolCatalog | None:
         view = self._connection_view(name)
         return view.connection.tool_catalog if view is not None else self._standalone_tool_catalogs.get(name)
@@ -664,7 +699,7 @@ class MCPServerManager:
             if self._published_tool_catalogs.get(name) == publication:
                 continue
             state.raw_tools = list(catalog.current_result.tools)
-            state.tools = _filter_mcp_tools(state.config, state.raw_tools)
+            state.tools = self._filter_server_tools(state.config, state.raw_tools)
             self._published_tool_catalogs[name] = publication
             self._registry_version += 1
 
@@ -763,6 +798,7 @@ class MCPServerManager:
                 requirements_path=self._requirements_path,
                 managed_settings_dir=self._managed_settings_dir,
             )
+        self._last_config_stack = config_stack
         policy = load_mcp_policy(
             managed_settings_dir=self._managed_settings_dir,
             config_stack=config_stack,
@@ -822,6 +858,17 @@ class MCPServerManager:
         merged.update(manual)
         for name, config in inactive_project_configs.items():
             merged.setdefault(name, config)
+        from backend.plugins.app_connectors import CODEX_APPS_MCP_SERVER_NAME, resolve_codex_apps_gateway
+
+        apps_route_ok, codex_apps_mapping = resolve_codex_apps_gateway(config_stack)
+        if apps_route_ok and codex_apps_mapping and CODEX_APPS_MCP_SERVER_NAME not in merged:
+            merged[CODEX_APPS_MCP_SERVER_NAME] = self._config_from_mapping(
+                CODEX_APPS_MCP_SERVER_NAME,
+                codex_apps_mapping,
+                source="apps",
+                priority=-100,
+                base_dir=self.workspace_root or self._config_path.parent,
+            )
 
         return self._apply_mcp_policies(
             sorted(merged.values(), key=_mcp_catalog_sort_key),
@@ -981,6 +1028,28 @@ class MCPServerManager:
                                 f"Plugin MCP config {config_path} must contain an object field named servers"
                             )
                         server_maps.append(servers)
+
+                if not agent_plugin and server_maps:
+                    from backend.plugins.app_connectors import (
+                        apply_app_mcp_routing_policy,
+                        load_plugin_app_declarations,
+                        resolve_codex_apps_gateway,
+                    )
+
+                    apps_route_ok, _ = resolve_codex_apps_gateway(config_stack)
+                    app_decls = load_plugin_app_declarations(plugin_root, manifest.get("apps"))
+                    if app_decls:
+                        routed_maps: list[Mapping[str, Any]] = []
+                        for raw_map in server_maps:
+                            copied = dict(raw_map)
+                            apply_app_mcp_routing_policy(
+                                list(app_decls),
+                                copied,
+                                apps_route_available=apps_route_ok,
+                                plugin_active=True,
+                            )
+                            routed_maps.append(copied)
+                        server_maps = routed_maps
 
                 for servers in server_maps:
                     for server_index, (name, raw_config) in enumerate(servers.items()):
@@ -1587,7 +1656,7 @@ class MCPServerManager:
         if cached is None or not cached.tools:
             return None
         if config.startup_readiness == "catalog":
-            visible = _filter_mcp_tools(config, cached.tools)
+            visible = self._filter_server_tools(config, cached.tools)
             if config.name in self._dormant_servers:
                 return cached if visible else None
             if not any(not isinstance(tool.meta.get("ui"), dict)
@@ -1599,7 +1668,7 @@ class MCPServerManager:
     def _project_cached_startup(self, state, cached) -> None:
         raw = cached.copy_tools()
         state.raw_tools = raw
-        state.tools = _filter_mcp_tools(state.config, raw)
+        state.tools = self._filter_server_tools(state.config, raw)
         self._lazy_servers.add(state.config.name)
         self._catalog_snapshots[state.config.name] = cached
 
@@ -1806,7 +1875,7 @@ class MCPServerManager:
                 async with self._connection_locks[name]:
                     current.config = config
                     if current.status == ServerStatus.CONNECTED:
-                        current.tools = _filter_mcp_tools(config, current.raw_tools)
+                        current.tools = self._filter_server_tools(config, current.raw_tools)
                     await self._notify_status(name, current.status)
                 continue
             if changed:
@@ -2510,7 +2579,7 @@ class MCPServerManager:
                 except Exception as exc:
                     restore_failures.append((uri, exc))
             state.raw_tools = raw_tools
-            state.tools = _filter_mcp_tools(state.config, state.raw_tools)
+            state.tools = self._filter_server_tools(state.config, state.raw_tools)
             stored_auth_status = self._stored_auth_status(state.config)
             state.auth_status = (
                 MCPAuthStatus.OAUTH
@@ -2665,7 +2734,7 @@ class MCPServerManager:
             self._resource_subscriptions.pop(config.name, None)
         state.config = config
         if config_changed and not connection_changed and state.status == ServerStatus.CONNECTED:
-            state.tools = _filter_mcp_tools(config, state.raw_tools)
+            state.tools = self._filter_server_tools(config, state.raw_tools)
             await self._notify_status(config.name, state.status)
         stored_auth_status = self._stored_auth_status(config)
         if (

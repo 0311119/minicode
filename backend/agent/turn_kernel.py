@@ -894,10 +894,14 @@ class TurnKernel:
             self.state.prompt_context.pop("selected_skills", None)
         self.state.prompt_context.pop("skill_injections", None)
         if item.selected_plugins:
-            from backend.services.plugin_settings_service import resolve_enabled_plugin_mentions
+            from backend.services.plugin_settings_service import (
+                connected_app_connectors_from_mcp_manager,
+                resolve_enabled_plugin_mentions,
+            )
 
             resolved = resolve_enabled_plugin_mentions(
                 item.selected_plugins,
+                connected_app_connectors=connected_app_connectors_from_mcp_manager(self.run_context.mcp_manager),
                 connected_mcp_servers=self.run_context.connected_mcp_servers,
                 workspace_root=self.state.workspace_root,
             )

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from backend.mcp.manager import _MCP_SERVER_FIELDS, _PLUGIN_MCP_DISPLAY_FIELDS
-from backend.plugins.manifest import _manifest_mcp_server_names, plugin_skill_sources
+from backend.plugins.manifest import _manifest_app_connector_ids, _manifest_mcp_server_names, plugin_skill_sources
 from backend.skills.loader import SkillLoader
 
 REPOSITORY = "https://github.com/openai/plugins.git"
@@ -109,8 +109,9 @@ def capture_catalog(root: Path, revision: str, icon_dir: Path, *, manifest_name:
             item["skill_summaries"] = [{"name": skill.name, "displayName": skill.display_name,
                 "description": skill.short_description or skill.description}
                 for skill in skills if skill is not None and (not skill.products or "codex" in skill.products)]
-            if manifest.get("apps") and not item["skill_summaries"] and not item.get("mcp_server_names"):
-                item["runtime_blocker"] = "This plugin only declares a ChatGPT app, which MiniCode does not provide"
+            app_connector_ids = _manifest_app_connector_ids(manifest_path)
+            if app_connector_ids:
+                item["app_connector_ids"] = app_connector_ids
         result.append(item)
     return {"name": catalog["name"], "directory": "public", "isBuiltIn": True,
         "source": {"source": "git", "url": REPOSITORY}, "revision": revision,

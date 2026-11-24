@@ -169,6 +169,14 @@ class MCPToolProxy(BaseTool):
         from backend.mcp.app_ui import registered_app_declaration
 
         self.app_declaration = registered_app_declaration(meta)
+        raw_connector_id = meta.get("connector_id")
+        raw_connector_name = meta.get("connector_name")
+        self._connector_id: str | None = (
+            raw_connector_id.strip() if isinstance(raw_connector_id, str) and raw_connector_id.strip() else None
+        )
+        self._connector_name: str | None = (
+            raw_connector_name.strip() if isinstance(raw_connector_name, str) and raw_connector_name.strip() else None
+        )
         self._destructive_hint = ann.get("destructiveHint")
         self._open_world_hint = ann.get("openWorldHint")
         self._read_only_hint = ann.get("readOnlyHint")
@@ -195,6 +203,19 @@ class MCPToolProxy(BaseTool):
             "default_tools_approval_mode",
             None,
         ) or "auto"
+        if server_name == "codex_apps" and self._connector_id and manager is not None:
+            stack = getattr(manager, "_last_config_stack", None)
+            if stack is not None:
+                from backend.plugins.app_connectors import AppToolPolicyEvaluator
+
+                app_policy = AppToolPolicyEvaluator(stack).policy(
+                    connector_id=self._connector_id,
+                    tool_name=tool_def.name,
+                    destructive_hint=self._destructive_hint if isinstance(self._destructive_hint, bool) else None,
+                    open_world_hint=self._open_world_hint if isinstance(self._open_world_hint, bool) else None,
+                )
+                if approval_mode == "auto":
+                    approval_mode = app_policy.approval
         self._approval_mode = approval_mode
         self._approval_config = copy.deepcopy(server_config)
         runtime = getattr(manager, "environment_runtime", None)
@@ -231,6 +252,10 @@ class MCPToolProxy(BaseTool):
         }
         if self._plugin_id is not None:
             source["plugin_id"] = self._plugin_id
+        if self._connector_id is not None:
+            source["connector_id"] = self._connector_id
+        if self._connector_name is not None:
+            source["connector_name"] = self._connector_name
         return source
 
     @property
