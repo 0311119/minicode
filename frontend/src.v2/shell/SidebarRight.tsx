@@ -32,6 +32,7 @@ import { fileIcon } from "../lib/file-icons";
 import { workspaceFileTabMenuItems } from "./WorkspaceFileTabs";
 import { ContextMenu } from "../components/ContextMenu";
 import { PanelTabStrip } from "./PanelTabStrip";
+import { NewTabPage, type NewTabAction } from "./NewTabPage";
 import { BrowserTab } from "../panels/BrowserTab";
 import { TerminalTab } from "../panels/TerminalTab";
 import type { BrowserPanelHandle, BrowserTabSummary } from "../panels/BrowserPanel";
@@ -260,6 +261,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     { id: "sidechat", label: tr("侧边聊天"), icon: <MessageCirclePlus {...sidebarIconProps} /> },
     { id: "artifacts", label: tr("产物"), badge: activePreviewArtifact ? "1" : undefined, icon: <Layers {...sidebarIconProps} /> },
     { id: "subagents", label: tr("子智能体"), badge: runningSubagents ? String(runningSubagents) : undefined, icon: <SubagentRobot size={16} aria-hidden="true" /> },
+    { id: "newtab", label: tr("新标签页"), icon: <Plus {...sidebarIconProps} /> },
     ...(debugAllowed || focusedRecordAvailable ? [{ id: "inspector" as const, label: tr(debugAllowed ? "运行详情" : "详情"), icon: <FileSearch {...sidebarIconProps} /> }] : []),
     ...(debugAllowed ? [{ id: "diagnostics" as const, label: tr("运行状态"), badge: mcpErrors ? String(mcpErrors) : undefined, icon: <HeartPulse {...sidebarIconProps} /> }] : []),
   ];
@@ -573,6 +575,22 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
 
     setOpenedPanelPosition(null);
   };
+  // Codex new tab page: the chosen destination replaces the new tab in place.
+  const newTabActions: NewTabAction[] = [
+    { id: "sidechat", title: tr("聊天"), icon: <MessageCirclePlus {...sidebarIconProps} /> },
+    { id: "diff", title: tr("变更"), isDefaultShortcut: Boolean(diffReview || gitChangeCount), icon: <FileDiff {...sidebarIconProps} /> },
+    { id: "terminal", title: tr("终端"), icon: <TerminalSquare {...sidebarIconProps} /> },
+    { id: "files", title: tr("文件"), icon: <OpenFile {...sidebarIconProps} /> },
+    { id: "browser", title: tr("浏览器"), icon: <Globe2 {...sidebarIconProps} /> },
+  ];
+  const chooseNewTabAction = (id: string) => {
+    const tab = id as StackTab;
+    setOpenTabIds(current => current.includes(tab) ? current.filter(value => value !== "newtab")
+      : current.map(value => value === "newtab" ? tab : value));
+    if (tab === "sidechat") useAppStore.getState().setRightStackTab("sidechat");
+    setActiveTab(tab);
+    if (tab === "browser") openNewBrowserTab();
+  };
 
   const closeRightPanel = () => {
     // The close control lives inside the panel. Blur it before the next render
@@ -744,7 +762,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
             ><ChevronDown size={15} /></button>}
             <button
               type="button"
-              onClick={() => { setOpenedPanelPosition(null); if (activeTab === "terminal") void terminalPanelRef.current!.create(); else openNewBrowserTab(); }}
+              onClick={() => { setOpenedPanelPosition(null); if (activeTab === "terminal") void terminalPanelRef.current!.create(); else activateTab("newtab"); }}
               disabled={activeTab === "terminal" && !terminalPanelRef.current}
               title={tr(activeTab === "terminal" ? "新建终端" : "新建标签页")}
               aria-label={tr(activeTab === "terminal" ? "新建终端" : "新建标签页")}
@@ -914,6 +932,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
               onTabClosed={(id, active) => nativeTabClosed("terminal", id, active)} onLastTabClosed={() => closeOpenTab("terminal")} />
           </Suspense>}
           {panelTab === "files" && <Suspense fallback={<PanelSkeleton kind="inspector" />}><LazyFilesPanel active={ownerVisible && activeTab === "files"} /></Suspense>}
+          {panelTab === "newtab" && <NewTabPage actions={newTabActions} onSelect={chooseNewTabAction} />}
           {panelTab === "goal" && goalsEnabled && <Suspense fallback={<PanelSkeleton kind="inspector" />}><LazyGoalPanel key={conversationId || ""}
             active={ownerVisible && activeTab === "goal"} onClose={closeGoalEditor} /></Suspense>}
           {panelTab === "tasks" && <ScrollablePanel><ActivityTab /></ScrollablePanel>}

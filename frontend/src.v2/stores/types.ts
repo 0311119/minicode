@@ -34,7 +34,7 @@ export type ViewMode = "normal" | "verbose" | "summary";
 export type AppMode = "chat" | "code" | "cowork";
 export type SessionFilter = "all" | "running" | "waiting" | "idle" | "archived";
 export type SessionGroupBy = "none" | "project" | "branch";
-export type RightStackTab = "preview" | "browser" | "files" | "terminal" | "sidechat" | "tasks" | "diff" | "plan" | "goal" | "subagents" | "artifacts" | "inspector" | "diagnostics" | `sources:${string}` | `mcp-app:${string}` | `automation:${string}` | `file:${string}`;
+export type RightStackTab = "preview" | "browser" | "files" | "terminal" | "sidechat" | "tasks" | "diff" | "plan" | "goal" | "subagents" | "artifacts" | "inspector" | "diagnostics" | "newtab" | `sources:${string}` | `mcp-app:${string}` | `automation:${string}` | `file:${string}`;
 export type EffortLevel =
   | "off"
   | "minimal"

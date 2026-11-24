@@ -1874,12 +1874,15 @@ describe("SidebarRight activity", () => {
     expect(useAppStore.getState().rightStackTab).toBe("diff");
   });
 
-  it("opens a browser new tab directly and keeps the previous panel mounted", () => {
+  it("opens a browser from the Codex new tab page and keeps the previous panel mounted", () => {
     useAppStore.setState({ rightStackTab: "diff", rightStackTabLocked: true });
     render(<SidebarRight />);
     fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
     expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.getByRole("heading", { name: "打开" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "浏览器" }));
     expect(useAppStore.getState().rightStackTab).toBe("browser");
+    expect(screen.queryByRole("heading", { name: "打开" })).toBeNull();
     expect(screen.getByText("Diff panel")).toBeTruthy();
   });
 
@@ -1977,7 +1980,7 @@ describe("SidebarRight activity", () => {
     render(<SidebarRight />);
 
     fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
-
+    fireEvent.click(screen.getByRole("button", { name: "浏览器" }));
 
     expect(useAppStore.getState().rightStackTab).toBe("browser");
     expect(await screen.findByText("Browser Control panel")).toBeTruthy();
