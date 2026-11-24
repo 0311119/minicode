@@ -176,6 +176,23 @@ describe("SidebarLeft session status", () => {
     } finally { cleanup(); vi.unstubAllGlobals(); }
   });
 
+  it("marks the Codex activity toggle when another chat needs attention", () => {
+    localStorage.removeItem("minicode.sidebar.activityView");
+    useAppStore.setState({ conversationId: "open", conversations: [
+      { id: "open", title: "Open chat", updatedAt: new Date().toISOString(), hasUnreadTurn: true },
+      { id: "other", title: "Unread chat", updatedAt: new Date().toISOString(), hasUnreadTurn: true },
+    ] });
+
+    render(<SidebarLeft />);
+
+    const toggle = screen.getByRole("button", { name: "查看活动，有聊天需要关注" });
+    expect(toggle.querySelector('[data-source-icon="bell-badge-light-16"]')).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: "关闭活动视图" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "关闭活动视图" }).querySelector('[data-source-icon="bell-light-16"]')).toBeTruthy();
+    localStorage.removeItem("minicode.sidebar.activityView");
+  });
+
   it("hides empty recent-session chrome", () => {
     useAppStore.setState({ conversations: [], conversationId: null });
 

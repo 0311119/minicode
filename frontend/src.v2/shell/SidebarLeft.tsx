@@ -2,6 +2,7 @@ import { useI18n } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createPortal, flushSync } from "react-dom";
+import { BellBadge } from "../lib/codex-source-icons";
 import { Bell, Check, ChevronDown, Clock3, Plugin, Puzzle, Search, SquarePen, X } from "../lib/icons";
 import { CustomizeSkillsIcon } from "../lib/customize-source-icons";
 import { useAppStore } from "../stores";
@@ -54,6 +55,8 @@ export const SidebarLeft = ({
   const [modeMenu, setModeMenu] = useState<{ x: number; y: number } | null>(null);
   const [activityView, setActivityView] = useState(() => readLS(ACTIVITY_VIEW_KEY) === "true");
   const toggleActivityView = () => setActivityView(active => { writeLS(ACTIVITY_VIEW_KEY, String(!active)); return !active; });
+  const [needsAttention, setNeedsAttention] = useState(false);
+  const activityLabel = activityView ? tr("关闭活动视图") : needsAttention ? tr("查看活动，有聊天需要关注") : tr("查看活动");
   const modeTrigger = useRef<HTMLButtonElement>(null);
   const { sidebarRef, isOpen, contentTotalWidth, resizeHandleProps } = useLeftSidebarResize({ embedded, withGlobalRail });
   useEffect(() => {
@@ -114,8 +117,8 @@ export const SidebarLeft = ({
         setModeMenu(modeMenu ? null : { x: bounds.left, y: bounds.bottom + 5 });
       }}>MiniCode<ChevronDown size={13} /></button>}</span>
       <div className="mc-sidebar-heading-actions">
-        {!skillsMarketplaceOpen && <button type="button" className="btn-ghost mc-icon-button" aria-label={activityView ? tr("关闭活动视图") : tr("查看活动")}
-          title={activityView ? tr("关闭活动视图") : tr("查看活动")} aria-pressed={activityView} onClick={toggleActivityView}><Bell size={16} /></button>}
+        {!skillsMarketplaceOpen && <button type="button" className="btn-ghost mc-icon-button" aria-label={activityLabel}
+          title={activityLabel} aria-pressed={activityView} onClick={toggleActivityView}>{!activityView && needsAttention ? <BellBadge size={16} /> : <Bell size={16} />}</button>}
         {(skillsMarketplaceOpen || globalSearchEnabled) && <button ref={catalogSearchTrigger} type="button" className="btn-ghost mc-icon-button" aria-label={skillsMarketplaceOpen ? tr("搜索已安装插件") : tr("搜索")} title={skillsMarketplaceOpen ? tr("搜索已安装插件") : tr("搜索任务与命令")}
           aria-haspopup={skillsMarketplaceOpen ? undefined : "dialog"}
           aria-expanded={skillsMarketplaceOpen ? catalogQuery !== null : undefined} aria-controls={skillsMarketplaceOpen ? "customize-installed-search" : undefined}
@@ -152,6 +155,7 @@ export const SidebarLeft = ({
             onSetConfirmDialog={setConfirmDialog}
             showRecent
             activityView={activityView}
+            onAttentionChange={setNeedsAttention}
           />
       </div>
 

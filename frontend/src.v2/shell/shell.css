@@ -1693,3 +1693,5 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
 #root .mc-sidebar-left .session-row-hover .mc-sidebar-marquee { color: var(--mc-sidebar-nav-text) !important; }
 /* Codex running indicator: default loading icon in the secondary foreground. */
 #root .mc-sidebar-left .session-status-spinner { color: var(--text-secondary); }
+/* Codex bell badge reads the accent icon colour. */
+.mc-sidebar-left { --accent-icon: var(--accent-primary); }

@@ -217,12 +217,14 @@ export const ConversationsTab = memo(function ConversationsTab({
   onSetConfirmDialog,
   showRecent = true,
   activityView = false,
+  onAttentionChange,
 }: {
   conversationId: string;
   onNavigate?: () => void;
   onSetConfirmDialog: (dialog: { title: string; message: string; confirmLabel: string; danger?: boolean; onConfirm: () => void }) => void;
   showRecent?: boolean;
   activityView?: boolean;
+  onAttentionChange?: (needsAttention: boolean) => void;
 }) {
   const { t: tr, locale } = useI18n();
   const conversations = useAppStore((s) => s.conversations);
@@ -376,6 +378,10 @@ export const ConversationsTab = memo(function ConversationsTab({
     });
   }, [conversations, conversationId, isStreaming, conversationStreaming, waitingLabelsByConversation, runtimeWaitingLabels]);
 
+  // Codex marks the activity toggle when another chat is unread or waiting for a reply.
+  const needsAttention = enrichedConversations.some(conversation => !conversation.archived && conversation.id !== conversationId
+    && (conversation.hasUnreadTurn || conversation.sessionStatus === "waiting"));
+  useEffect(() => { onAttentionChange?.(needsAttention); }, [needsAttention, onAttentionChange]);
   const filtered = useMemo(() => enrichedConversations.filter((conversation) => !conversation.archived && !conversation.attachedToThreadId), [enrichedConversations]);
   const sidebarProjects = useMemo(() => recentWorkspaces.filter(project => project.pinned !== false
     || sectionProjectKeys.has(workspaceGroupIdentity(project.path))), [recentWorkspaces, sectionProjectKeys]);

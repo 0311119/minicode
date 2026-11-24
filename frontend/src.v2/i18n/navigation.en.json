@@ -141,5 +141,6 @@
   "查看活动": "View activity",
   "关闭活动视图": "Turn off activity view",
   "优先事项": "Priority",
-  "暂无需要关注的聊天": "Nothing needs attention"
+  "暂无需要关注的聊天": "Nothing needs attention",
+  "查看活动，有聊天需要关注": "View activity, needs attention"
 }
