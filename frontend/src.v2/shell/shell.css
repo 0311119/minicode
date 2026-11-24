@@ -1701,3 +1701,5 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
 .mc-sidebar-activity-heading > .mc-sidebar-activity-options { --mc-icon-button-size: 24px; flex: none; }
 .mc-activity-options-section { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; padding: 0 2px 0 8px; color: var(--text-muted); font-size: var(--mc-font-caption, 12px); }
 .mc-activity-options-section > .mc-icon-button { --mc-icon-button-size: 24px; }
+/* Codex tab close sits at `end-1.75`: its centre is 15px from the tab's trailing edge. */
+#root .mc-sidebar-right-tab-frame:has(.mc-sidebar-right-tab-close) { padding-inline-end: 2px; }
