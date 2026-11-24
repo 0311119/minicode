@@ -775,8 +775,9 @@ class MCPServerManager:
             )
 
         plugin_configs = self._load_plugin_configs(config_stack=config_stack)
-        user_configs = self._load_local_configs()
-        project_configs = self._load_project_configs()
+        stack_user_configs, stack_project_configs = self._load_config_stack_mcp_configs(config_stack)
+        user_configs = [*stack_user_configs, *self._load_local_configs()]
+        project_configs = [*stack_project_configs, *self._load_project_configs()]
 
         if policy.strict_plugin_only:
             user_configs = []
@@ -1039,6 +1040,88 @@ class MCPServerManager:
                 if not (value.startswith("${") and value.endswith("}")
                     and names_match(key) == names_match(value[2:-1]) and names_match(key) in selected)}
             server["env_vars"] = variables
+
+    def _load_config_stack_mcp_configs(
+        self,
+        config_stack: Any,
+    ) -> tuple[list[MCPServerConfig], list[MCPServerConfig]]:
+        """Load `[mcp_servers.*]` tables from active config layers."""
+        if config_stack is None:
+            return [], []
+        get_layers = getattr(config_stack, "get_layers", None)
+        layers = get_layers() if callable(get_layers) else getattr(config_stack, "layers", ())
+        user_merged: dict[str, MCPServerConfig] = {}
+        project_merged: dict[str, MCPServerConfig] = {}
+        priority_base = 500
+        for layer_index, layer in enumerate(layers or ()):
+            if getattr(layer, "is_disabled", False):
+                continue
+            source_obj = getattr(layer, "source", None)
+            kind = str(getattr(source_obj, "kind", "") or "")
+            if kind not in {"system", "user", "project", "session_flags"}:
+                continue
+            layer_config = getattr(layer, "config", None)
+            if not isinstance(layer_config, Mapping):
+                continue
+            servers_data = layer_config.get("mcp_servers")
+            if not isinstance(servers_data, Mapping):
+                continue
+            for server_index, (raw_name, raw_conf) in enumerate(servers_data.items()):
+                name = str(raw_name)
+                if name == "codex_apps" or not isinstance(raw_conf, Mapping):
+                    continue
+                if "identity" in raw_conf and not any(
+                    key in raw_conf for key in ("command", "url", "transport")
+                ):
+                    continue
+                normalized_conf = dict(raw_conf)
+                if "transport" not in normalized_conf:
+                    has_url = _has_nonempty_config_value(normalized_conf.get("url"))
+                    has_cmd = _has_nonempty_config_value(normalized_conf.get("command"))
+                    raw_type = normalized_conf.get("type")
+                    if isinstance(raw_type, str) and raw_type.strip():
+                        mapped = raw_type.strip().lower()
+                        normalized_conf["transport"] = (
+                            "http" if mapped in {"streamable_http", "streamable-http"} else mapped
+                        )
+                        normalized_conf.pop("type", None)
+                    elif has_url and not has_cmd:
+                        normalized_conf["transport"] = "http"
+                    elif has_cmd and not has_url:
+                        normalized_conf["transport"] = "stdio"
+                priority = priority_base + layer_index * 100 + server_index
+                if kind == "project":
+                    folder_raw = str(getattr(source_obj, "project_config_folder", "") or "")
+                    folder = Path(folder_raw) if folder_raw else (self.workspace_root or self._config_path.parent)
+                    config = self._config_from_mapping(
+                        name,
+                        normalized_conf,
+                        source="project",
+                        priority=priority,
+                        base_dir=folder,
+                        approval_status=PROJECT_MCP_APPROVED,
+                        config_path=folder / "config.toml",
+                        project_workspace=self.workspace_root or folder.parent,
+                    )
+                    project_merged[config.name] = config
+                else:
+                    file_raw = str(getattr(source_obj, "file", "") or "")
+                    file_path = Path(file_raw) if file_raw else None
+                    base_dir = (
+                        file_path.parent
+                        if file_path is not None
+                        else (self.workspace_root or self._config_path.parent)
+                    )
+                    config = self._config_from_mapping(
+                        name,
+                        normalized_conf,
+                        source="user",
+                        priority=priority,
+                        base_dir=base_dir,
+                        config_path=file_path,
+                    )
+                    user_merged[config.name] = config
+        return list(user_merged.values()), list(project_merged.values())
 
     def _load_local_configs(self) -> list[MCPServerConfig]:
         if not self._config_path.exists():

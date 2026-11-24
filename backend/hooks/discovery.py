@@ -23,6 +23,7 @@ from backend.hooks.value_utils import coerce_bool as _coerce_bool
 logger = logging.getLogger(__name__)
 
 _EVENT_KEYS = frozenset(event.value for event in HookEvent)
+_PASCAL_EVENT_KEYS = {"".join(part.title() for part in event.value.split("_")): event.value for event in HookEvent}
 _CODEX_EVENT_KEYS = {"".join(part.title() for part in event.value.split("_")): event.value for event in CODEX_HOOK_EVENTS}
 _CODEX_EVENT_VALUES = frozenset(_CODEX_EVENT_KEYS.values())
 
@@ -258,7 +259,7 @@ def _append_source(
     env: Mapping[str, str] | None = None,
 ) -> int:
     for raw_event_name, raw_groups in hook_map.items():
-        event = _CODEX_EVENT_KEYS.get(str(raw_event_name), str(raw_event_name))
+        event = _PASCAL_EVENT_KEYS.get(str(raw_event_name), str(raw_event_name))
         if event not in _EVENT_KEYS or not isinstance(raw_groups, list):
             continue
         for group_index, raw_group in enumerate(raw_groups):
@@ -500,9 +501,16 @@ def _layer_hook_folder(source: Any) -> Path | None:
     project_folder = str(getattr(source, "project_config_folder", "") or "")
     if project_folder:
         return Path(project_folder)
+    kind = str(getattr(source, "kind", "") or "")
     file_path = str(getattr(source, "file", "") or "")
-    if file_path and Path(file_path).name.casefold() == "config.toml":
-        return Path(file_path).parent
+    if not file_path or "; " in file_path:
+        return None
+    candidate = Path(file_path)
+    name = candidate.name.casefold()
+    if name == "config.toml" or (
+        kind == "user" and (name == "settings.json" or name.endswith(".config.toml"))
+    ):
+        return candidate.parent
     return None
 
 

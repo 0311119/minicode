@@ -43,6 +43,7 @@ from backend.agent.tool_execution import (
     _record_hook_additional_contexts,
     _tool_for_call,
     _tool_hook_manager,
+    _tool_hook_request,
     _tool_output_was_streamed,
     _tool_streams_output,
     _tool_supports_diff,
@@ -1609,9 +1610,10 @@ async def execute_serial(
         )
         if hook_mgr and not permission_allowed_by_hook and tc.name != "exit_plan_mode":
             try:
+                hook_tool_name, hook_tool_input = _tool_hook_request(tc)
                 permission_hook = await await_preflight(hook_mgr.run_permission_request(
-                    tc.name,
-                    approval_args,
+                    hook_tool_name,
+                    hook_tool_input,
                     reason="tool requires user approval",
                     permission_level=perm.value,
                     tool_call_id=tc.id,
@@ -1669,7 +1671,14 @@ async def execute_serial(
                     # request, not a cosmetic edit. Re-run every guard and
                     # replace the old decision/digest before considering the
                     # hook's allow/ask response.
-                    tc.arguments = dict(permission_hook.updated_input)
+                    if tc.name == "run_command":
+                        if "command" in permission_hook.updated_input:
+                            tc.arguments = {
+                                **tc.arguments,
+                                "command": permission_hook.updated_input["command"],
+                            }
+                    else:
+                        tc.arguments = dict(permission_hook.updated_input)
                     authorization = await _authorize_final_tool_request(
                         tc,
                         tool_registry=tool_registry,

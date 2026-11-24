@@ -16,7 +16,7 @@ from backend.feature_flags import normalize_feature_config
 logger = logging.getLogger(__name__)
 
 _CUSTOMIZATION_SURFACES = frozenset({"agents", "hooks", "mcp", "skills"})
-_HOOK_TYPES = frozenset({"command", "prompt", "agent", "http"})
+_HOOK_TYPES = frozenset({"command", "prompt", "agent", "http", "mcp_tool"})
 
 
 @dataclass(frozen=True)
@@ -638,6 +638,25 @@ def _hooks_validation_error(hooks: Any) -> str:
                         f"hooks.{event_name}[{group_index}].hooks[{hook_index}].type "
                         f"must be one of {sorted(_HOOK_TYPES)}"
                     )
+                if hook_type == "mcp_tool":
+                    for mcp_field in ("server", "tool"):
+                        if not isinstance(hook.get(mcp_field), str) or not str(
+                            hook.get(mcp_field)
+                        ).strip():
+                            return (
+                                f"hooks.{event_name}[{group_index}].hooks[{hook_index}]."
+                                f"{mcp_field} must be a non-empty string"
+                            )
+                    if (
+                        "input" in hook
+                        and hook.get("input") is not None
+                        and not isinstance(hook.get("input"), Mapping)
+                    ):
+                        return (
+                            f"hooks.{event_name}[{group_index}].hooks[{hook_index}]."
+                            "input must be an object"
+                        )
+                    continue
                 required_field = {
                     "command": "command",
                     "prompt": "prompt",
