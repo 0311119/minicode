@@ -1683,3 +1683,8 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
   scrollbar-color: color-mix(in srgb, var(--text-primary) 30%, transparent) transparent;
   scrollbar-width: thin;
 }
+/* Selected panel toggle uses the full foreground, as in Codex light and dark titlebars. */
+.mc-header-end > .mc-header-right-toggle[data-active="true"] { color: var(--text-primary); }
+/* Codex titlebar tab: 16px icon and 4px before the label. */
+#root .mc-sidebar-right-tab { gap: 4px; }
+#root .mc-sidebar-right-tab > .mc-sidebar-tab-icon { width: 16px !important; height: 16px !important; }
