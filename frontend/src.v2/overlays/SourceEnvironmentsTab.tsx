@@ -28,7 +28,7 @@ const platforms = ["default", "darwin", "linux", "win32"] as const;
 const actionIcons = { tool: Settings2, run: Play, debug: Bug, test: FlaskConical };
 const blankEnvironment = (name: string): LocalEnvironment => ({ version: 1, name, setup: { script: "" }, cleanup: { script: "" }, actions: [] });
 
-export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
+export function SourceEnvironmentsTab({ active = true, hideIntroDescription = false }: { active?: boolean; hideIntroDescription?: boolean }) {
   const { t } = useI18n();
   const currentRoot = useAppStore(state => state.workingDirectory);
   const recent = useAppStore(state => state.recentWorkspaces);
@@ -123,7 +123,7 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
     {project && <nav className="source-environment-breadcrumb" aria-label={t("设置导航")}><button type="button" disabled={busy} onClick={() => { setEditPath(null); setProject(null); setInfo(null); }}>{t("环境")}</button><ChevronRight size={14} /><button type="button" disabled={busy} onClick={() => setEditPath(null)}>{project.name}</button>{draft && <><ChevronRight size={14} /><span>{t("编辑")}</span></>}</nav>}
     {error && <p className="source-environment-error" role="alert">{error}</p>}
     {!project ? <>
-      <p className="settings-section-description">{t("本地环境用于配置项目工作树的设置脚本和操作。")} <button type="button" className="source-environment-learn" onClick={() => void openPreferredWebLink("https://developers.openai.com/codex/app/local-environments")}>{t("了解更多")}</button></p>
+      {!hideIntroDescription && <p className="settings-section-description">{t("本地环境用于配置项目工作树的设置脚本和操作。")} <button type="button" className="source-environment-learn" onClick={() => void openPreferredWebLink("https://developers.openai.com/codex/app/local-environments")}>{t("了解更多")}</button></p>}
       <div className="source-environment-section-heading"><h3>{t("选择项目")}</h3><button type="button" className="settings-action-button" onClick={() => useAppStore.setState({ projectEditTarget: "create" })}>{t("添加项目")}</button></div>
       {projectsStatus === "loading" && projects.length === 0 ? <p className="source-environment-project-loading" role="status"><SettingsSourceIcon icon="spinner" />{t("正在加载项目…")}</p>
         : projectsStatus === "error" ? <div className="settings-card source-environment-project-state"><div role="alert"><span>{t("无法加载项目")}</span><p>{projectsError}</p></div><button type="button" className="settings-action-button" onClick={() => setProjectsRevision(value => value + 1)}>{t("重试")}</button></div>

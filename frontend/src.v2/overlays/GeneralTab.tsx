@@ -310,7 +310,7 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
           aria-checked={preferences.macMenuBarEnabled} data-active={preferences.macMenuBarEnabled}
           onClick={() => void update({ macMenuBarEnabled: !preferences.macMenuBarEnabled })}><span /></button>
       </SettingsRow>}
-      <SettingsRow title={t("关闭窗口前确认")} description={preferences.confirmBeforeClose === "keyboardOnly" ? t("当关闭标签页快捷键将关闭窗口时提醒。") : t("选择何时在关闭窗口前提醒；Alt+F4 和关闭按钮仅在始终确认时提醒。")}>
+      <SettingsRow title={t("关闭窗口前确认")} description={preferences.confirmBeforeClose === "keyboardOnly" ? t("当关闭标签页快捷键将关闭窗口时提醒。") : desktop()?.platformInfo.platform === "darwin" ? t("选择何时在关闭窗口前提醒；关闭按钮仅在始终确认时提醒。") : t("选择何时在关闭窗口前提醒；Alt+F4 和关闭按钮仅在始终确认时提醒。")}>
         <SelectMenu ariaLabel={t("关闭窗口前确认")} className="settings-select settings-select-regular" align="end" disabled={!active} value={preferences.confirmBeforeClose} onValueChange={(value) => void update({ confirmBeforeClose: value as typeof preferences.confirmBeforeClose })}>
           <option value="never">{t("从不")}</option><option value="keyboardOnly">{t("仅关闭快捷键")}</option><option value="always">{t("始终")}</option>
         </SelectMenu>

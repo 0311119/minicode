@@ -1,6 +1,5 @@
 .settings-hooks-sources { display: flex; flex-direction: column; gap: 40px; }
 .settings-hooks-source { width: 100%; border: 0; background: transparent; color: var(--text-primary); text-align: left; font: inherit; cursor: pointer; }
-.settings-hooks-source + .settings-hooks-source { border-top: 1px solid var(--border-subtle); }
 .settings-hooks-source:hover { background: var(--surface-hover); }
 .settings-hooks-source > svg { flex-shrink: 0; color: var(--text-secondary); }
 .settings-hooks-source-trailing, .settings-hooks-review-count { display: flex; align-items: center; gap: 12px; }

@@ -86,10 +86,10 @@ export const ConnectionsTab = ({ active }: { active: boolean }) => {
     finally { setSavingAliases(false); }
   };
   return <>
-    <nav className="settings-integration-tabs" aria-label={tr("连接类型")}>
+    {desktop()?.platformInfo.platform === "win32" && <nav className="settings-integration-tabs" aria-label={tr("连接类型")}>
       <button type="button" aria-pressed={kind === "ssh"} onClick={() => setKind("ssh")}>SSH</button>
-      {desktop()?.platformInfo.platform === "win32" && <button type="button" aria-pressed={kind === "wsl"} onClick={() => setKind("wsl")}>WSL</button>}
-    </nav>
+      <button type="button" aria-pressed={kind === "wsl"} onClick={() => setKind("wsl")}>WSL</button>
+    </nav>}
     <section className="settings-group remote-connections">
       <header className="remote-connections-heading"><h3 className="settings-group-title">{kind === "ssh" ? tr("此电脑的 SSH 连接") : tr("WSL 连接")}</h3>
         {kind === "ssh" && visible.length > 0 && <button type="button" className="settings-action-button" disabled={adding} aria-busy={discovering} onClick={add}><Plus size={14} />{tr("添加")}</button>}</header>

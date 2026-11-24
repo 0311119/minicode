@@ -39,7 +39,8 @@
   width: 14px;
   height: 14px;
   padding: 0;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid color-mix(in oklab, var(--text-primary) 24%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--surface-page) 16%, transparent);
   border-radius: 50%;
   cursor: pointer;
 }

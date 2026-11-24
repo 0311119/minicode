@@ -973,14 +973,11 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   .settings-card,
   .settings-section,
   .settings-source-list,
-  .settings-skill-list,
-  .settings-mcp-list,
   .settings-mcp-editor,
   .settings-env-card,
   .provider-card,
   .provider-card-list,
   .plugin-summary,
-  .plugin-local-list,
   .plugin-dev-card,
   .skills-installed-summary,
   .skills-catalog-row,
@@ -999,9 +996,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
 
 .settings-center-main :where(
   .settings-source-row,
-  .settings-skill-row,
   .provider-card,
-  .plugin-local-row,
   .skills-catalog-row
 ):hover {
   background: var(--surface-hover) !important;
@@ -1051,12 +1046,22 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   font-family: var(--font-mono) !important;
 }
 
-.settings-center-main :where(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+.settings-center-main :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]), select, textarea) {
+  box-sizing: border-box;
   min-height: 36px;
+  padding-inline: 10px;
+  border: 1px solid var(--border-soft);
   border-radius: var(--mc-control-radius);
-  border-color: var(--border-soft);
   background: var(--surface-base);
+  color: var(--text-primary);
   font-size: var(--mc-font-body);
+}
+
+.settings-center-main :where(.settings-search, .settings-shortcut-search, .settings-mcp-search, .skills-search, .appearance-color-control) > input {
+  min-height: 0;
+  padding-inline: 0;
+  border: 0;
+  background: transparent;
 }
 
 #root select {

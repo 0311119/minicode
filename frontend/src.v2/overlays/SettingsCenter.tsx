@@ -196,13 +196,14 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   }, [settingsOpen, activeTab, conversationId, workingDirectory]);
 
   useEffect(() => {
-    if (!settingsOpen || !window.matchMedia("(max-width: 760px)").matches) return;
+    if (!settingsOpen) return;
     const activeButton = activeTabButtonRef.current;
     if (!activeButton || typeof activeButton.scrollIntoView !== "function") return;
+    const horizontalBar = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 760px)").matches;
     activeButton.scrollIntoView({
       behavior: reducedMotion ? "auto" : "smooth",
       block: "nearest",
-      inline: "center",
+      ...(horizontalBar ? { inline: "center" as const } : {}),
     });
   }, [activeTab, settingsOpen, reducedMotion]);
 
@@ -261,7 +262,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const navigationTab = settingsPanelTab(activeTab);
   const activeTabMeta = tabs.find((tab) => tab.id === navigationTab)!;
   const documentationHref = activeTab === "config" ? "https://developers.openai.com/codex/config-basic"
-    : activeTab === "hooks" ? "https://developers.openai.com/codex/hooks" : null;
+    : activeTab === "hooks" ? "https://developers.openai.com/codex/hooks"
+    : activeTab === "advanced" ? "https://developers.openai.com/codex/app/local-environments" : null;
   const normalizedSettingsQuery = settingsQuery.trim().toLowerCase();
   const availableTabs = tabs.filter(tab => (tab.id !== "computerUse" || computerUse.data?.navigation_visible)
     && (tab.id !== "appshots" || appshotsVisible));
@@ -421,6 +423,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
               >{tr("了解更多")}</a></p>}
               {integrationOpen && <p>{tr("管理插件、技能和 MCP")}</p>}
               {activeTab === "computerUse" && <p>{tr("管理 MiniCode 如何使用电脑上的其他应用。")}</p>}
+              {activeTab === "pets" && <p>{tr("Mini 管理聊天并显示需要关注的事项")}</p>}
               {activeTab === "browser" && browserSettingsSection === "general" && <p>{tr("管理你的 Browser Use 偏好设置和网站访问权限。")}</p>}
               </div>
               <div ref={setToolbarHost} className="settings-page-heading-actions">
@@ -485,8 +488,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
                 onPluginsChange={setPluginCount} onMarketplacesChange={setMarketplaceCount} managedView={activeTab === "marketplace" ? "marketplaces" : "plugins"}
                 loadInventory={settingsOpen && integrationOpen} active={settingsOpen && (tab === activeTab || activeTab === "marketplace")}
                 searchTarget={searchTarget?.tab === "plugins" ? searchTarget.title : undefined} />}
-              {tab === "advanced" && <SourceEnvironmentsTab active={settingsOpen && tab === activeTab} />}
-              {tab === "pets" && <SourcePetsTab active={settingsOpen && tab === activeTab} onCreatePet={createPetChat} />}
+              {tab === "advanced" && <SourceEnvironmentsTab active={settingsOpen && tab === activeTab} hideIntroDescription />}
+              {tab === "pets" && <SourcePetsTab active={settingsOpen && tab === activeTab} onCreatePet={createPetChat} toolbarHost={toolbarHost} />}
               {tab === "archived" && <ArchivedTab toolbarHost={toolbarHost} active={settingsOpen && tab === activeTab} />}
               </Suspense>
               </div>)}

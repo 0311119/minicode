@@ -1,4 +1,4 @@
-import { useI18n } from "../i18n";
+import { translateApp, useI18n } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -140,7 +140,7 @@ type MarketplaceRemoval = { source: PluginMarketplace; api: string; headers: Hea
 const runtimeErrors = (payload: PluginSettingsPayload): string[] => {
   if (payload.runtime_refresh?.ok !== false) return [];
   const errors = [...(payload.runtime_refresh.errors || []), ...(payload.runtime_refresh.warnings || [])];
-  return errors.length ? errors : ["运行时能力刷新未完成。"];
+  return errors.length ? errors : [translateApp("运行时能力刷新未完成。")];
 };
 
 const normalizePlugins = (plugins: PluginEntry[] | undefined, pluginsEnabled = true): PluginEntry[] => (
@@ -160,17 +160,17 @@ const reportRuntimeRefresh = (payload: PluginSettingsPayload): boolean => {
   const errors = runtimeErrors(payload);
   const detail = errors.length > 0
     ? errors.join("；")
-    : "运行时能力刷新失败，请重试或重启 MiniCode";
-  pushToast(`插件配置已保存，但尚未完全加载：${detail}`, "warning");
+    : translateApp("运行时能力刷新失败，请重试或重启 MiniCode");
+  pushToast(translateApp("插件配置已保存，但尚未完全加载：{detail}", { detail }), "warning");
   return false;
 };
 
 const operationError = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error || "未知错误");
+  error instanceof Error ? error.message : String(error || translateApp("未知错误"));
 
 const pluginErrorText = (plugin: PluginEntry): string => (plugin.load_errors ?? []).map((error) =>
   error === "dependency-unsatisfied"
-    ? `插件依赖尚未满足${plugin.dependencies?.length ? `，请检查：${plugin.dependencies.join("、")}` : ""}`
+    ? (plugin.dependencies?.length ? translateApp("插件依赖尚未满足，请检查：{deps}", { deps: plugin.dependencies.join("、") }) : translateApp("插件依赖尚未满足"))
     : error,
 ).join("；");
 
@@ -313,7 +313,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       const workspaceRoot = useAppStore.getState().workingDirectory;
       const query = new URLSearchParams({ workspace_root: workspaceRoot });
       const response = await fetchWithTimeout(`${apiBase()}/api/plugins/marketplaces?${query}`, { cache: "no-store", headers: authHeaders(), signal: controller.signal });
-      await requireSuccessfulResponse(response, "插件来源加载失败");
+      await requireSuccessfulResponse(response, t("插件来源加载失败"));
       const payload = await response.json() as { marketplaces: PluginMarketplace[] };
       if (!controller.signal.aborted && workspaceRootsEqual(workspaceRoot, useAppStore.getState().workingDirectory)) {
         setMarketplaces(payload.marketplaces);
@@ -363,7 +363,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     const seq = ++loadSeqRef.current;
     setLoading(true);
     setLoadError("");
-    setRuntimeWarnings(payload.runtime_refresh?.ok === false ? payload.runtime_refresh.warnings || ["运行时尚未完成插件加载，请刷新后查看组件状态。"] : []);
+    setRuntimeWarnings(payload.runtime_refresh?.ok === false ? payload.runtime_refresh.warnings || [t("运行时尚未完成插件加载，请刷新后查看组件状态。")] : []);
     try {
       const scopedPayload = await readPluginSettings(workspaceRoot);
       const updatedPlugins = normalizePlugins(scopedPayload.plugins, scopedPayload.plugins_enabled);
@@ -392,13 +392,13 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       const inventory = normalizePlugins(payload.plugins, payload.plugins_enabled);
       setPlugins(inventory);
       onPluginsChange?.(inventory.length);
-      setRuntimeWarnings(payload.runtime_refresh?.ok === false ? payload.runtime_refresh.warnings || ["运行时尚未完成插件加载，请刷新后查看组件状态。"] : []);
-      if (options.showToast) pushToast("插件列表已刷新", "success");
+      setRuntimeWarnings(payload.runtime_refresh?.ok === false ? payload.runtime_refresh.warnings || [t("运行时尚未完成插件加载，请刷新后查看组件状态。")] : []);
+      if (options.showToast) pushToast(t("插件列表已刷新"), "success");
     } catch (error) {
       if (loadSeqRef.current !== seq || !workspaceRootsEqual(workspaceRoot, useAppStore.getState().workingDirectory)) return;
       const message = formatSettingsLoadError(error);
       setLoadError(message);
-      if (options.showToast) pushToast(`插件设置加载失败：${message}`, "error");
+      if (options.showToast) pushToast(t("插件设置加载失败：{message}", { message }), "error");
     } finally {
       if (loadSeqRef.current === seq) setLoading(false);
     }
@@ -439,10 +439,10 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
         },
         {
           timeoutMs: LONG_HTTP_TIMEOUT_MS,
-          timeoutMessage: `${enabled ? "启用" : "停用"}插件超时，请重试。`,
+          timeoutMessage: t(enabled ? "启用插件超时，请重试。" : "停用插件超时，请重试。"),
         },
       );
-      await requireSuccessfulResponse(response, `${enabled ? "启用" : "停用"}插件失败`);
+      await requireSuccessfulResponse(response, t(enabled ? "启用插件失败" : "停用插件失败"));
       committed = true;
       const payload = await response.json() as PluginSettingsPayload;
       const runtimeReady = reportRuntimeRefresh(payload);
@@ -454,10 +454,11 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       if (runtimeReady && !workspaceRootsEqual(inventory.workspaceRoot, workingDirectory)) {
         pushToast(`${t("已保存")} · ${plugin.name}`, "success");
       } else if (runtimeReady && updated.enabled !== enabled) {
-        pushToast(`插件设置已保存，但${enabled ? "尚未启用" : "尚未停用"}：${pluginErrorText(updated) || "请检查插件依赖与策略"}`, "warning");
-      } else if (runtimeReady) pushToast(`${enabled ? "已启用" : "已停用"}插件：${plugin.name}`, "success");
+        const detail = pluginErrorText(updated) || t("请检查插件依赖与策略");
+        pushToast(t(enabled ? "插件设置已保存，但尚未启用：{detail}" : "插件设置已保存，但尚未停用：{detail}", { detail }), "warning");
+      } else if (runtimeReady) pushToast(t(enabled ? "已启用插件：{name}" : "已停用插件：{name}", { name: plugin.name }), "success");
     } catch (error) {
-      pushToast(`${committed ? "插件设置已保存，但状态刷新失败" : "插件更新失败"}：${operationError(error)}`, committed ? "warning" : "error");
+      pushToast(t(committed ? "插件设置已保存，但状态刷新失败：{message}" : "插件更新失败：{message}", { message: operationError(error) }), committed ? "warning" : "error");
     } finally {
       setSavingName("");
       endOperation("state");
@@ -468,9 +469,9 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     if (!plugin.managed || plugin.policy_managed) return;
     if (!beginOperation("remove")) return;
     const confirmed = await showConfirm({
-      title: "卸载插件",
-      message: `确定卸载插件“${plugin.displayName || plugin.name}”？插件文件及其托管能力会被移除。`,
-      confirmLabel: "卸载",
+      title: t("卸载插件"),
+      message: t("确定卸载插件“{name}”？插件文件及其托管能力会被移除。", { name: plugin.displayName || plugin.name }),
+      confirmLabel: t("卸载"),
       danger: true,
     });
     if (!confirmed) {
@@ -490,19 +491,19 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
         },
         {
           timeoutMs: LONG_HTTP_TIMEOUT_MS,
-          timeoutMessage: "卸载插件超时，请重试。",
+          timeoutMessage: t("卸载插件超时，请重试。"),
         },
       );
-      await requireSuccessfulResponse(response, "卸载插件失败");
+      await requireSuccessfulResponse(response, t("卸载插件失败"));
       committed = true;
       const payload = await response.json() as PluginSettingsPayload;
       const runtimeReady = reportRuntimeRefresh(payload);
       sendClientCommand({ type: "skills.list" }, { silent: true });
       sendClientCommand({ type: "mcp.list" }, { silent: true });
       await applyMutationPayload(payload, owner);
-      if (runtimeReady) pushToast(`已卸载插件：${plugin.name}`, "success");
+      if (runtimeReady) pushToast(t("已卸载插件：{name}", { name: plugin.name }), "success");
     } catch (error) {
-      pushToast(`${committed ? "插件已卸载，但状态刷新失败" : "插件卸载失败"}：${operationError(error)}`, committed ? "warning" : "error");
+      pushToast(t(committed ? "插件已卸载，但状态刷新失败：{message}" : "插件卸载失败：{message}", { message: operationError(error) }), committed ? "warning" : "error");
     } finally {
       setSavingName("");
       endOperation("remove");
@@ -570,8 +571,8 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       const response = await fetchWithTimeout(`${apiBase()}/api/plugins/install`, {
         method: "POST", headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ plugin_name: plugin.name, marketplace, refresh_marketplace: false, workspace_root: workingDirectory }),
-      }, { timeoutMs: LONG_HTTP_TIMEOUT_MS, timeoutMessage: "插件安装超时，请刷新查看安装状态。" });
-      await requireSuccessfulResponse(response, "安装插件失败");
+      }, { timeoutMs: LONG_HTTP_TIMEOUT_MS, timeoutMessage: t("插件安装超时，请刷新查看安装状态。") });
+      await requireSuccessfulResponse(response, t("安装插件失败"));
       committed = true;
       const payload = await response.json() as PluginSettingsPayload;
       const ready = reportRuntimeRefresh(payload);
@@ -579,7 +580,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       sendClientCommand({ type: "mcp.list" }, { silent: true });
       sendClientCommand({ type: "runtime.capabilities.inspect", source: "plugins.install" }, { silent: true });
       const inventory = await applyMutationPayload(payload, owner);
-      if (ready) pushToast(`已安装插件：${plugin.name}`, "success");
+      if (ready) pushToast(t("已安装插件：{name}", { name: plugin.name }), "success");
       const current = useAppStore.getState();
       const installed = inventory.plugins.find(item => (item.id || item.name) === plugin.id);
       if (ready && prompt && installed?.enabled && extensionSettingsOwnerMatches(owner)
@@ -588,7 +589,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
         tryPlugin(installed, installed.displayName || plugin.interface?.displayName || plugin.name, prompt);
       }
     } catch (error) {
-      pushToast(`${committed ? "插件已安装，但状态刷新失败" : "插件安装失败"}：${operationError(error)}`, committed ? "warning" : "error");
+      pushToast(t(committed ? "插件已安装，但状态刷新失败：{message}" : "插件安装失败：{message}", { message: operationError(error) }), committed ? "warning" : "error");
     } finally {
       setSavingName(""); endOperation("install");
     }
@@ -599,7 +600,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     const title = plugin.interface?.displayName || plugin.name;
     const installing = activeOperation === "install" && savingName === plugin.id;
     return <article className="plugin-discover-row" key={`${source.name}:${plugin.id}`} aria-busy={installing}>
-      <button type="button" className="plugin-catalog-open" aria-label={`查看插件详情 ${plugin.id}`} onClick={() => openDetail({ id: plugin.id, catalog: plugin, source })}>
+      <button type="button" className="plugin-catalog-open" aria-label={t("查看插件详情 {pluginName}", { pluginName: plugin.id })} onClick={() => openDetail({ id: plugin.id, catalog: plugin, source })}>
         <span className="plugin-catalog-logo">{catalogLogo(plugin, 34)}</span>
         <span className="plugin-catalog-copy"><span className="plugin-catalog-title"><span>{title}</span>{catalogOrigin(source)}</span>
           <span className="plugin-catalog-description" title={plugin.load_error || plugin.installation?.reason || plugin.description}>{plugin.load_error || plugin.interface?.shortDescription || plugin.description}</span>
@@ -607,7 +608,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       </button>
       <button type="button" className="plugin-catalog-install skills-icon-button" disabled={busy || installed || Boolean(plugin.load_error) || plugin.installation?.available === false}
         title={plugin.installation?.reason || plugin.load_error || (installed ? t("已安装") : t("安装插件"))}
-        onClick={() => void installPlugin(plugin, source.name)} aria-label={`安装插件 ${plugin.id}`}>{installing ? <LoaderCircle className="settings-spin" /> : installed ? <Check /> : <Plus />}</button>
+        onClick={() => void installPlugin(plugin, source.name)} aria-label={t("安装插件 {pluginName}", { pluginName: plugin.id })}>{installing ? <LoaderCircle className="settings-spin" /> : installed ? <Check /> : <Plus />}</button>
     </article>;
   };
 
@@ -619,11 +620,11 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       const query = new URLSearchParams({ workspace_root: workingDirectory });
       const response = await fetchWithTimeout(`${apiBase()}/api/plugins/marketplaces/${encodeURIComponent(name)}/refresh?${query}`, {
         method: "POST", headers: authHeaders({ "content-type": "application/json" }),
-      }, { timeoutMs: LONG_HTTP_TIMEOUT_MS, timeoutMessage: "插件来源操作超时，请刷新查看状态。" });
-      await requireSuccessfulResponse(response, "插件来源更新失败");
+      }, { timeoutMs: LONG_HTTP_TIMEOUT_MS, timeoutMessage: t("插件来源操作超时，请刷新查看状态。") });
+      await requireSuccessfulResponse(response, t("插件来源更新失败"));
       publishExtensionSettingsChange("marketplaces", owner, marketplaceRequestRef);
       const reloaded = await loadMarketplaces();
-      if (reloaded) pushToast("插件目录已同步", "success");
+      if (reloaded) pushToast(t("插件目录已同步"), "success");
       else pushToast(t("插件市场已更新，但目录刷新失败。"), "warning");
     } catch (error) {
       pushToast(operationError(error), "error");
@@ -637,12 +638,12 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     const owner = captureExtensionSettingsOwner();
     const response = await fetchWithTimeout(`${apiBase()}/api/plugins/marketplaces`, {
       method: "POST", headers: authHeaders({ "content-type": "application/json" }), body: JSON.stringify({ ...params, workspace_root: workingDirectory }),
-    }, { timeoutMs: LONG_HTTP_TIMEOUT_MS, timeoutMessage: "添加插件市场超时，请刷新查看状态。" });
-    await requireSuccessfulResponse(response, "添加插件市场失败");
+    }, { timeoutMs: LONG_HTTP_TIMEOUT_MS, timeoutMessage: t("添加插件市场超时，请刷新查看状态。") });
+    await requireSuccessfulResponse(response, t("添加插件市场失败"));
     const payload = await response.json() as { marketplace: PluginMarketplace; already_added: boolean };
     publishExtensionSettingsChange("marketplaces", owner, marketplaceRequestRef);
     const reloaded = await loadMarketplaces();
-    if (reloaded) pushToast(payload.already_added ? `已添加过插件市场：${payload.marketplace.name}` : `已添加插件市场：${payload.marketplace.name}`, "success");
+    if (reloaded) pushToast(t(payload.already_added ? "已添加过插件市场：{name}" : "已添加插件市场：{name}", { name: payload.marketplace.name }), "success");
     else pushToast(t("插件市场已添加，但目录刷新失败。"), "warning");
     if (!extensionSettingsOwnerMatches(owner) || !workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)) return;
     setQuery("");
@@ -657,7 +658,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     const target = removingMarketplace!;
     const query = new URLSearchParams({ workspace_root: target.workspaceRoot });
     const response = await fetchWithTimeout(`${target.api}/api/plugins?${query}`, { cache: "no-store", headers: target.headers, signal });
-    await requireSuccessfulResponse(response, "无法加载已安装插件");
+    await requireSuccessfulResponse(response, t("无法加载已安装插件"));
     const payload = await response.json() as PluginSettingsPayload;
     return normalizePlugins(payload.plugins, payload.plugins_enabled).filter(plugin => plugin.marketplace?.toLocaleLowerCase() === name.toLocaleLowerCase());
   }, [removingMarketplace]);
@@ -666,13 +667,13 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     const target = removingMarketplace!;
     const response = await fetchWithTimeout(`${target.api}/api/plugins/${encodeURIComponent(plugin.id || plugin.name)}?${new URLSearchParams({ workspace_root: target.workspaceRoot })}`, {
       method: "DELETE", headers: target.headers,
-    }, { timeoutMs: LONG_HTTP_TIMEOUT_MS, timeoutMessage: "卸载插件超时，请重试。" });
-    await requireSuccessfulResponse(response, "卸载插件失败");
+    }, { timeoutMs: LONG_HTTP_TIMEOUT_MS, timeoutMessage: t("卸载插件超时，请重试。") });
+    await requireSuccessfulResponse(response, t("卸载插件失败"));
     const payload = await response.json() as PluginSettingsPayload;
     if (removalOwnerActive(target)) {
       const owner = { base: target.api, token: new Headers(target.headers).get("X-MiniCode-Token") || "" };
       void applyMutationPayload(payload, owner).catch(error => {
-        pushToast(`插件已卸载，但状态刷新失败：${operationError(error)}`, "warning");
+        pushToast(t("插件已卸载，但状态刷新失败：{message}", { message: operationError(error) }), "warning");
       });
       sendClientCommand({ type: "skills.list" }, { silent: true });
       sendClientCommand({ type: "mcp.list" }, { silent: true });
@@ -683,7 +684,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
   const refreshMarketplaceRuntime = async () => {
     const target = removingMarketplace!;
     const response = await fetchWithTimeout(`${target.api}/api/plugins/runtime/refresh`, { method: "POST", headers: target.headers }, { timeoutMs: LONG_HTTP_TIMEOUT_MS });
-    await requireSuccessfulResponse(response, "运行时能力刷新失败");
+    await requireSuccessfulResponse(response, t("运行时能力刷新失败"));
     const payload = await response.json() as PluginSettingsPayload;
     const errors = runtimeErrors(payload);
     if (errors.length) throw new Error(errors.join("\n"));
@@ -693,7 +694,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     const target = removingMarketplace!;
     const query = new URLSearchParams({ workspace_root: target.workspaceRoot });
     const response = await fetchWithTimeout(`${target.api}/api/plugins/marketplaces/${encodeURIComponent(source.name)}?${query}`, { method: "DELETE", headers: target.headers });
-    await requireSuccessfulResponse(response, "移除插件市场失败");
+    await requireSuccessfulResponse(response, t("移除插件市场失败"));
     const payload = await response.json() as { marketplaces: PluginMarketplace[] };
     if (removalOwnerActive(target)) {
       if (workspaceRootsEqual(target.workspaceRoot, useAppStore.getState().workingDirectory)) {
@@ -754,8 +755,8 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
         const needsLogin = componentMcp.some(server => server.phase === "auth_required" || server.phase === "expired");
         const connectionFailed = componentMcp.some(server => server.phase === "failed" || (server.status === "error" && !needsLogin));
         const disconnected = componentMcp.some(server => server.status === "disconnected" || server.status === "offline");
-        const status = failures.length ? "加载失败" : !installed ? "尚未安装" : !installed.enabled ? "已安装 · 已停用" : needsLogin ? "需要连接或登录"
-          : connectionFailed ? "组件连接出错" : missingMcp.length ? "组件状态待同步" : disconnected ? "尚未连接" : "已启用";
+        const status = failures.length ? t("加载失败") : !installed ? t("尚未安装") : !installed.enabled ? t("已安装 · 已停用") : needsLogin ? t("需要连接或登录")
+          : connectionFailed ? t("组件连接出错") : missingMcp.length ? t("组件状态待同步") : disconnected ? t("尚未连接") : t("已启用");
         const mcpStatus = (server: typeof mcpServers[number]) => server.phase === "auth_required" || server.phase === "expired" ? t("需要登录")
           : server.enabled === false || server.phase === "stopped" ? t("已停用")
           : server.phase === "failed" || server.status === "error" ? t("连接出错")
@@ -768,11 +769,11 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
         }}>
           <nav className="plugin-detail-breadcrumb" aria-label={t("插件位置")}><button type="button" className="plugin-detail-back" aria-label={t("返回插件列表")} onClick={catalog ? returnToDirectory : closeDetail}>{t("插件")}<ChevronRight size={14} /></button>
             {catalog && categoryTitle && <button type="button" className="plugin-detail-back" onClick={closeDetail}>{categoryTitle}<ChevronRight size={14} /></button>}<span>{name}</span></nav>
-          <div className="plugin-detail-heading"><div className="plugin-detail-identity">{installed ? pluginLogo(installed, 48) : entry ? catalogLogo(entry, 48) : null}<div><h2>{name}</h2>{shortDescription && <span>{shortDescription}</span>}{installed && <span>{t(status)}{installed.version ? ` · ${installed.version}` : ""}</span>}</div></div>
+          <div className="plugin-detail-heading"><div className="plugin-detail-identity">{installed ? pluginLogo(installed, 48) : entry ? catalogLogo(entry, 48) : null}<div><h2>{name}</h2>{shortDescription && <span>{shortDescription}</span>}{installed && <span>{status}{installed.version ? ` · ${installed.version}` : ""}</span>}</div></div>
             {installed ? <button type="button" className="plugin-primary-button plugin-detail-try" disabled={busy || installed.feature_disabled || Boolean((installed.policy_managed || installed.user_config_writable === false) && !installed.enabled)} onClick={() => installed.enabled ? tryPlugin(installed, name) : void setPluginEnabled(installed, true)}>{installed.enabled ? t("立即试用") : t("启用插件")}</button>
               : entry && detail.source && <button type="button" className="plugin-primary-button plugin-detail-try" disabled={busy || Boolean(entry.load_error) || entry.installation?.available === false}
                 title={entry.installation?.reason || entry.load_error} onClick={() => void installPlugin(entry, detail.source!.name)}>{savingName === entry.id ? <LoaderCircle size={16} className="settings-spin" /> : <Plus size={16} />}{savingName === entry.id ? t("安装中…") : t("安装插件")}</button>}</div>
-          {starterPrompts.length ? <div className="plugin-starter-prompts" aria-label="插件起始提示">
+          {starterPrompts.length ? <div className="plugin-starter-prompts" aria-label={t("插件起始提示")}>
             <div className="plugin-starter-prompt-list">
             {starterPrompts.map(prompt => <button key={prompt} type="button" aria-label={prompt} disabled={busy || (installed ? !installed.enabled : Boolean(entry?.load_error) || entry?.installation?.available === false)}
               onClick={() => installed ? tryPlugin(installed, name, prompt) : void installPlugin(entry!, detail.source!.name, prompt)}><span className="plugin-starter-prompt-text"><span className="plugin-starter-prompt-identity">{installed ? pluginLogo(installed, 18) : entry ? catalogLogo(entry, 18) : null}<strong>{name}</strong></span>{" "}{prompt}</span><span className="plugin-starter-arrow" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 20 20" fill="none"><path d="M8.8011 3.611C9.05912 3.44087 9.40989 3.46898 9.63703 3.69596C9.89673 3.95566 9.89673 4.37767 9.63703 4.63737L4.93977 9.33463H16.6663L16.8011 9.34831C17.1038 9.41043 17.3312 9.67859 17.3314 9.99967C17.3314 10.3209 17.1039 10.5888 16.8011 10.651L16.6663 10.6647H4.93879L9.63703 15.363L9.722 15.4674C9.89241 15.7255 9.86413 16.0761 9.63703 16.3034C9.40981 16.5306 9.05921 16.5587 8.8011 16.3883L8.69661 16.3034L2.86262 10.4704C2.60319 10.2108 2.6033 9.78962 2.86262 9.52995L8.69661 3.69596L8.8011 3.611Z" fill="currentColor" /></svg></span></button>)}
@@ -781,15 +782,15 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
           {longDescription && longDescription !== shortDescription && <p className="plugin-detail-description">{longDescription}</p>}
 
           {(failures.length > 0 || runtimeWarnings.length > 0) && <div className="plugin-detail-issues" role="status"><strong>{t("需要处理")}</strong>
-            {failures.map((failure) => <p key={failure}>{failure === "dependency-unsatisfied" ? `插件依赖尚未满足：${installed?.dependencies?.join("、") || "查看插件清单中的依赖"}` : failure}</p>)}
+            {failures.map((failure) => <p key={failure}>{failure === "dependency-unsatisfied" ? t("插件依赖尚未满足：{deps}", { deps: installed?.dependencies?.join("、") || t("查看插件清单中的依赖") }) : failure}</p>)}
             {runtimeWarnings.map((warning) => <p key={warning}>{warning}</p>)}
-            <button type="button" className="skills-text-button" onClick={() => { void refresh({ showToast: true }); void reloadSkills(); }} disabled={busy}>刷新加载状态</button>
+            <button type="button" className="skills-text-button" onClick={() => { void refresh({ showToast: true }); void reloadSkills(); }} disabled={busy}>{t("刷新加载状态")}</button>
           </div>}
-          <section className="plugin-detail-components" aria-label="插件组件">
+          <section className="plugin-detail-components" aria-label={t("插件组件")}>
             {installed ? <>
-              {Boolean(installed.mcp_server_count) && <div><span>MCP 服务器 · {installed.mcp_server_count}</span><button type="button" className="skills-text-button" onClick={() => openConfiguration("connectors")}>配置 MCP 服务</button></div>}
+              {Boolean(installed.mcp_server_count) && <div><span>{t("MCP 服务器 · {count}", { count: installed.mcp_server_count ?? 0 })}</span><button type="button" className="skills-text-button" onClick={() => openConfiguration("connectors")}>{t("配置 MCP 服务")}</button></div>}
               {componentMcp.map((server) => <p className="plugin-component-status" key={server.name}>{componentName(server)} · {mcpStatus(server)}{server.lastError ? ` · ${server.lastError}` : ""}</p>)}
-              {missingMcp.map((name) => <p className="plugin-component-status" key={name}>{name} · {installed.enabled ? "状态未知（待同步）" : t("已停用")}</p>)}
+              {missingMcp.map((name) => <p className="plugin-component-status" key={name}>{name} · {installed.enabled ? t("状态未知（待同步）") : t("已停用")}</p>)}
               {(componentSkills.length > 0 || skillsLoading || skillsError) && <section className="plugin-detail-skills" aria-label={t("技能")}><h3>{t("技能")}{!skillsLoading && ` · ${componentSkills.length}`}</h3>
                 {skillsLoading && <p aria-live="polite">{t("正在读取技能…")}</p>}
                 {skillsError && <p role="alert">{skillsError}</p>}
@@ -800,10 +801,10 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
                     aria-label={`${skill.enabled ? t("停用") : t("启用")} ${skill.display_name || skill.name}`} onClick={() => void toggleSkill(skill)}><span /></button>}
                 </div>)}
               </section>}
-              {Boolean(installed.app_count) && <div><span>App · {installed.app_count}{installed.runtime_support?.apps === false ? "（仅清单，当前未执行）" : ""}</span></div>}
-              {Boolean(installed.hook_count) && <div><span>Hook · {installed.hook_count}{installed.runtime_support?.hooks === false ? "（当前未执行）" : ""}</span></div>}
+              {Boolean(installed.app_count) && <div><span>App · {installed.app_count}{installed.runtime_support?.apps === false ? t("（仅清单，当前未执行）") : ""}</span></div>}
+              {Boolean(installed.hook_count) && <div><span>Hook · {installed.hook_count}{installed.runtime_support?.hooks === false ? t("（当前未执行）") : ""}</span></div>}
             </> : <>
-              {entry?.mcp_server_names?.length ? <section className="plugin-detail-skills"><h3>MCP 服务器 · {entry.mcp_server_names.length}</h3>{entry.mcp_server_names.map(name => <p key={name}>{name}</p>)}</section> : entry?.mcpServers && <div><span>MCP 服务器</span></div>}
+              {entry?.mcp_server_names?.length ? <section className="plugin-detail-skills"><h3>{t("MCP 服务器 · {count}", { count: entry.mcp_server_names.length })}</h3>{entry.mcp_server_names.map(name => <p key={name}>{name}</p>)}</section> : entry?.mcpServers && <div><span>{t("MCP 服务器")}</span></div>}
               {entry?.skill_summaries?.length ? <section className="plugin-detail-skills"><h3>{t("技能")} · {entry.skill_summaries.length}</h3>{entry.skill_summaries.map(skill => <div className="plugin-detail-skill" key={skill.name}><div className="plugin-detail-skill-copy"><strong>{skill.displayName || skill.name}</strong><span>{skill.description}</span></div></div>)}</section> : entry?.skills && <div><span>{t("技能")}</span></div>}
               {entry?.apps && Object.keys(entry.apps).length > 0 && <div><span>App</span></div>}
               {entry?.hooks && Object.keys(entry.hooks).length > 0 && <div><span>Hook</span></div>}
@@ -881,7 +882,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       {!catalog && <section className="settings-group plugin-settings-group">
         {loadError && (
           <div className="plugin-load-error" role="alert">
-            <div><strong>插件设置加载失败。</strong><code>{loadError}</code></div>
+            <div><strong>{t("插件设置加载失败。")}</strong><code>{loadError}</code></div>
             <button type="button" onClick={() => void refresh({ showToast: true })} disabled={busy}>{t("重试")}</button>
           </div>
         )}
@@ -891,7 +892,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
             const pluginKey = plugin.id || plugin.name;
             const saving = savingName === pluginKey;
             const displayName = plugin.displayName || plugin.name;
-            const description = plugin.shortDescription || plugin.description || "本地 MiniCode 插件";
+            const description = plugin.shortDescription || plugin.description || t("本地 MiniCode 插件");
             return (
               <article
                 key={`${pluginKey}:${plugin.path}`}
@@ -904,9 +905,9 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
                 </span>
                 <div className="plugin-local-copy">
                   <div className="plugin-local-title">
-                    <button type="button" className="plugin-detail-link" aria-label={`查看插件详情 ${pluginKey}`} onClick={() => openDetail({ id: pluginKey, installed: plugin })}>{displayName}</button>
+                    <button type="button" className="plugin-detail-link" aria-label={t("查看插件详情 {pluginName}", { pluginName: pluginKey })} onClick={() => openDetail({ id: pluginKey, installed: plugin })}>{displayName}</button>
                     {plugin.policy_managed && (
-                      <span className="plugin-policy-lock" title="此插件状态由组织策略管理" aria-label="组织策略锁定">
+                      <span className="plugin-policy-lock" title={t("此插件状态由组织策略管理")} aria-label={t("组织策略锁定")}>
                         <LockKeyhole aria-hidden="true" />
                       </span>
                     )}
@@ -919,7 +920,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
                     type="checkbox"
                     role="switch"
                     aria-checked={plugin.enabled}
-                    aria-label={`${plugin.enabled ? t("停用") : t("启用")}插件 ${pluginKey}`}
+                    aria-label={t(plugin.enabled ? "停用插件 {pluginName}" : "启用插件 {pluginName}", { pluginName: pluginKey })}
                     title={plugin.user_config_writable === false ? t("此插件由当前工作区配置控制") : undefined}
                     checked={plugin.enabled}
                     disabled={busy || plugin.policy_managed || plugin.user_config_writable === false || plugin.feature_disabled}
@@ -931,7 +932,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
               </article>
             );
           })}
-          {loading && plugins.length === 0 && <div className="plugin-empty">正在加载插件…</div>}
+          {loading && plugins.length === 0 && <div className="plugin-empty">{t("正在加载插件…")}</div>}
           {!loading && plugins.length === 0 && !loadError && (
             <div className="plugin-empty">
               <span className="plugin-empty-icon"><Blocks aria-hidden="true" /></span>
@@ -946,8 +947,8 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       {catalog && <div className="plugin-catalog-body"><section className="plugin-marketplace-catalog" id="plugin-directory-results"
         role={q || selectedCategoryId !== null ? "region" : "tabpanel"} aria-labelledby={!q && selectedCategoryId === null ? `plugin-directory-${directory}` : undefined}
         aria-label={q || selectedCategoryId !== null ? categoryTitle || t("插件目录") : undefined}>
-        {loadError && <div className="plugin-load-error" role="alert"><div><strong>插件设置加载失败。</strong><code>{loadError}</code></div><button type="button" onClick={() => void refresh({ showToast: true })} disabled={busy}>{t("重试")}</button></div>}
-        {marketplaceError && <div className="plugin-load-error" role="alert" aria-label="插件来源加载失败"><span>{marketplaceError}</span><button type="button" onClick={() => void loadMarketplaces()}>重试来源</button></div>}
+        {loadError && <div className="plugin-load-error" role="alert"><div><strong>{t("插件设置加载失败。")}</strong><code>{loadError}</code></div><button type="button" onClick={() => void refresh({ showToast: true })} disabled={busy}>{t("重试")}</button></div>}
+        {marketplaceError && <div className="plugin-load-error" role="alert" aria-label={t("插件来源加载失败")}><span>{marketplaceError}</span><button type="button" onClick={() => void loadMarketplaces()}>{t("重试来源")}</button></div>}
         {directorySources.filter(source => source.error).map(source => <div className="plugin-load-error" role="alert" key={source.name}><span>{marketplaceName(source)}：{source.error}</span><button type="button" disabled={busy} onClick={() => void upgradeMarketplace(source.name)}>{t("重试")}</button></div>)}
         {marketplacesLoading && marketplaces.length === 0 && <div className="plugin-empty" role="status">{t("正在加载插件…")}</div>}
         {q || selectedCategoryId !== null ? <div className="plugin-discover-grid">{catalogItems.map(renderCatalogPlugin)}</div> : catalogSections.map(section => {

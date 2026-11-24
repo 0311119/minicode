@@ -79,5 +79,15 @@
   "全部恢复默认": "Reset all to defaults",
   "重置所有键盘快捷键？": "Reset all keyboard shortcuts?",
   "这将丢弃所有自定义快捷键并恢复默认设置。": "This will discard all custom shortcuts and restore the defaults",
-  "重置全部": "Reset all"
+  "重置全部": "Reset all",
+  "选择何时在关闭窗口前提醒；关闭按钮仅在始终确认时提醒。": "Choose when to warn before closing. The close button warns only with Always.",
+  "没有已归档聊天": "No archived chats",
+  "从会话菜单归档的聊天会显示在这里。": "Chats archived from the conversation menu appear here.",
+  "MiniCode 存储空间": "MiniCode storage",
+  "已释放聊天存储空间：{size}": "Chat storage freed: {size}",
+  "工作空间文件夹": "Workspace folder",
+  "根据聊天创建记忆，并使用这些记忆为今后的聊天提供个性化体验。": "Create memories from chats and use them to personalize future chats.",
+  "删除所选主机上的全部 MiniCode 记忆": "Delete all MiniCode memories on the selected host",
+  "编辑所选电脑上的 AGENTS.md 文件。项目指令也可能适用。": "Edit AGENTS.md on the selected computer. Project instructions may also apply.",
+  "选择代理可在何处读取或编辑文件。": "Choose where the agent can read or edit files."
 }

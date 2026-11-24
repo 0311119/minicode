@@ -8,8 +8,8 @@ import { useI18n } from "../i18n";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import "./SourcePetsTab.css";
 
-export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = false }: {
-  active?: boolean; onCreatePet: () => void | Promise<void>; isCreatingPet?: boolean;
+export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = false, toolbarHost }: {
+  active?: boolean; onCreatePet: () => void | Promise<void>; isCreatingPet?: boolean; toolbarHost?: HTMLElement | null;
 }) {
   const { t } = useI18n();
   const api = desktop()?.pets;
@@ -48,9 +48,9 @@ export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = fals
   </button>;
   if (!api) return <p className="settings-page-note">{t("Mini 仅可在桌面端使用。")}</p>;
   const selected = state?.pets.find(pet => pet.id === state.selectedPetId);
+  const showMiniButton = <button type="button" className="settings-action-button" disabled={busy || loading || !state} onClick={() => void run(() => api.update({ petVisible: true }))}>{t("显示 Mini")}</button>;
   return <>
-    <div className="settings-pets-intro"><p className="settings-page-note">{t("Mini 管理聊天并显示需要关注的事项")}</p>
-      <button type="button" className="settings-action-button" disabled={busy || loading || !state} onClick={() => void run(() => api.update({ petVisible: true }))}>{t("显示 Mini")}</button></div>
+    {toolbarHost ? (active && createPortal(showMiniButton, toolbarHost)) : <div className="settings-pets-intro"><p className="settings-page-note">{t("Mini 管理聊天并显示需要关注的事项")}</p>{showMiniButton}</div>}
     {state && <div className="settings-card settings-pet-preview">
       <div className="settings-pet-preview-scene" aria-hidden="true" style={{ height: selected ? Math.ceil(state.size * 208 / 192) + 56 : 96 }}>
         {selected && <PetSprite pet={selected} size={state.size} active={active} reducedMotion={state.reducedMotion} />}

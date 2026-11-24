@@ -16,7 +16,6 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
     ["在菜单栏中显示", "主窗口关闭后，仍在 macOS 菜单栏中保留 MiniCode。", "macOS tray menu bar 菜单栏 常驻"],
     ["运行时防止系统休眠", "MiniCode 执行任务时保持电脑唤醒。", "prevent sleep awake power 任务运行时防止睡眠 保持唤醒 电源 睡眠 休眠 运行"],
     ["默认使用完整视图", "在新聊天中以完整视图打开内容标签页。", "full view content tabs 完整视图 内容 标签页"],
-    ["自动下载更新", "发现新版本时自动下载；安装前仍会确认并检查未保存的工作。关闭后可在“帮助”菜单手动下载。", "update auto download 更新 版本 下载 安装 手动 检查更新"],
   ]),
   ...options("appearance", [
     ["编辑器", "配置缩进、保存时格式化、标签及代码模板。", "大纲 符号 缩略图 自动换行 模板 代码补全"],
@@ -46,10 +45,10 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
     ["始终允许的应用", "管理 MiniCode 如何使用电脑上的其他应用。", "computer use apps approvals always allow 电脑 应用 授权 始终允许"],
   ]),
   ...options("personalization", [
-    ["自定义指令", "编辑所有任务共用的 INSTRUCTIONS.md。", "用户 偏好 prompt 规则"],
-    ["长期记忆生成", "控制当前任务是否生成长期记忆。", "记忆 摘要"],
-    ["清除长期记忆", "清除生成的记忆和派生摘要。", "记忆 重置"],
-    ["当前指令来源", "查看项目、用户和规则的加载来源。", "AGENTS.md INSTRUCTIONS.md"],
+    ["启用 MiniCode 记忆功能", "根据聊天创建记忆，并使用这些记忆为今后的聊天提供个性化体验。", "记忆 长期记忆 个性化 长期记忆生成"],
+    ["允许从使用工具的聊天中生成记忆", "从使用过 MCP 工具或网页搜索的聊天生成记忆", "记忆 工具 MCP 搜索 长期记忆生成"],
+    ["删除 MiniCode 记忆", "删除所选主机上的全部 MiniCode 记忆", "清除 重置 记忆 清除长期记忆"],
+    ["MiniCode 指令", "编辑所选电脑上的 AGENTS.md 文件。项目指令也可能适用。", "自定义指令 AGENTS.md INSTRUCTIONS.md 当前指令来源 用户 偏好 prompt 规则"],
   ]),
   ...options("provider", [
     ["听写模型", "配置服务商提供的音频转录模型。", "语音 转录 transcription dictation provider"],
@@ -105,6 +104,7 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
   ]),
   ...options("config", [
     ["审批策略", "选择 MiniCode 何时请求批准。", "approval policy 权限"],
+    ["沙箱模式", "选择代理可在何处读取或编辑文件。", "sandbox mode 沙箱设置 权限 只读"],
     ["允许网络访问", "允许工作区写入沙箱访问网络。", "network sandbox 网络"],
     ["回复详细程度", "选择 MiniCode 在回复中包含多少细节。", "verbosity low medium high"],
     ["推理摘要", "选择 MiniCode 如何概述推理过程。", "reasoning summary"],

@@ -217,6 +217,7 @@
 .plugins-settings .plugin-local-list { border-radius: var(--radius-lg); padding-inline: 16px; }
 .plugins-settings .plugin-local-row { position: relative; grid-template-columns: 36px minmax(0, 1fr) auto 14px; gap: 12px; min-height: 60px; padding: 12px 0; box-sizing: border-box; }
 .plugins-settings .plugin-local-row:last-child { border-bottom: 0; }
+.settings-center-main[data-settings-panel] .plugins-settings .plugin-local-list { border: 0; border-radius: 0; padding-inline: 0; background: transparent; }
 .plugins-settings .plugin-local-icon { width: 36px; height: 36px; border-radius: 8px; color: var(--text-primary); background: var(--surface-base); }
 .plugins-settings .plugin-local-icon > .brand-icon { width: 32px; height: 32px; }
 .plugins-settings .plugin-local-copy { gap: 2px; }

@@ -169,7 +169,7 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
       {(bodySearch.loading || directory.loading) && <p role="status">{t("正在搜索…")}</p>}
       {(bodySearch.error || directory.error) && <p role="alert">{bodySearch.error || directory.error}</p>}
     </div>
-    {matching.length === 0 && !bodySearch.loading && !bodySearch.error && !directory.loading && !directory.error && <div className="settings-archive-empty"><Archive aria-hidden="true" /><strong>{archived.length ? t("没有匹配的任务") : t("没有已归档任务")}</strong><span>{archived.length ? t("试试其他标题或项目。") : t("从会话菜单归档的任务会显示在这里。")}</span></div>}
+    {matching.length === 0 && !bodySearch.loading && !bodySearch.error && !directory.loading && !directory.error && <div className="settings-archive-empty"><Archive aria-hidden="true" /><strong>{archived.length ? t("没有匹配的任务") : t("没有已归档聊天")}</strong><span>{archived.length ? t("试试其他标题或项目。") : t("从会话菜单归档的聊天会显示在这里。")}</span></div>}
     {active && menu && <ContextMenu position={{ x: menu.anchor.getBoundingClientRect().right - 220, y: menu.anchor.getBoundingClientRect().bottom + 6 }} anchor={menu.anchor} onClose={() => setMenu(null)} items={menuItems} />}
     {active && projectMenu && <ContextMenu position={{ x: projectMenu.getBoundingClientRect().right - 240, y: projectMenu.getBoundingClientRect().bottom + 6 }} anchor={projectMenu} onClose={() => setProjectMenu(null)} items={[
       { label: t("所有项目"), checked: project === null, onClick: () => setProject(null) },

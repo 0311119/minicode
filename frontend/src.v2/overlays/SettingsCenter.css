@@ -2,7 +2,8 @@
 .settings-font-preview p { margin: 0 0 10px; font-family: var(--font-prose); font-size: var(--prose-font-size); }
 .settings-font-preview code { font-family: var(--editor-font-family); font-size: var(--editor-font-size); }
 .settings-snippet-form { display: grid; gap: 8px; padding-block: 12px; }
-.settings-snippet-form textarea { font-family: var(--editor-font-family); resize: vertical; }
+.settings-snippet-form textarea { font-family: var(--editor-font-family); min-height: 84px; padding-block: 8px; resize: vertical; }
+.settings-snippet-form > button[type="submit"] { justify-self: start; width: fit-content; }
 .settings-hook-details { display: grid; grid-template-columns: minmax(90px, auto) minmax(0, 1fr); gap: 10px 20px; }
 .settings-hook-details dt { color: var(--text-muted); }
 .settings-hook-details dd { margin: 0; overflow-wrap: anywhere; }
@@ -2362,6 +2363,22 @@
 .settings-center-main[data-settings-panel] .settings-group > .settings-group-title {
   min-height: 0;
   padding-bottom: 16px;
+}
+.settings-center-main[data-settings-panel] .settings-skill-list > .settings-skill-row {
+  padding: 12px 0;
+}
+.settings-center-main[data-settings-panel] .settings-card > .settings-row-description {
+  padding: 8px 0 4px;
+}
+.settings-center-main[data-settings-panel="worktrees"] .settings-worktrees-repository-rules:not(:last-child) {
+  border-bottom: 1px solid var(--border-subtle);
+}
+.settings-center-main[data-settings-panel="worktrees"] .settings-worktrees-repository-rules .settings-row {
+  padding-inline: 0;
+  padding-block: 12px;
+}
+.settings-center-main[data-settings-panel="worktrees"] .settings-worktrees-repository-rules .settings-row:not(:last-child)::after {
+  inset-inline: 0;
 }
 .settings-center-main[data-settings-panel] .settings-section-description {
   font-weight: var(--fw-regular);

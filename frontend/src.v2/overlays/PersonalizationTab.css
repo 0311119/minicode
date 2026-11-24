@@ -109,11 +109,25 @@
 .personalization-editor-error { display: flex; align-items: center; justify-content: space-between; gap: 16px; color: var(--state-danger); overflow-wrap: anywhere; }
 .personalization-inline-error { margin: 12px 0 0; color: var(--state-danger); line-height: var(--leading-normal); overflow-wrap: anywhere; }
 
+.settings-center-main[data-settings-panel="personalization"] .personalization-memory-card,
+.settings-center-main[data-settings-panel="personalization"] .personalization-instructions-entry {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.settings-center-main[data-settings-panel="personalization"] .personalization-memory-row {
+  margin: 0;
+  padding: 12px 0;
+}
+
+.settings-center-main[data-settings-panel="personalization"] .personalization-instructions-entry {
+  padding: 12px 0;
+}
+
 @media (max-width: 760px) {
   .personalization-tab { gap: 28px; }
   .personalization-memory-row { gap: 12px; margin: 0 12px; }
   .personalization-instructions-entry { gap: 12px; padding: 12px; }
-  .personalization-memory-isolation { grid-template-columns: 20px minmax(0, 1fr); }
-  .personalization-memory-isolation > button { grid-column: 2; justify-self: start; }
   .personalization-editor-error { align-items: start; }
 }

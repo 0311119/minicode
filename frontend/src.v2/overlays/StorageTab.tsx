@@ -134,9 +134,7 @@ export function StorageTab({ active = true }: { active?: boolean }) {
           setUsage(updated); setMeasuring(false); setError("");
           measuredAfterDelete = true;
           const freed = Math.max(0, beforeTotal - updated.total_bytes);
-          freedMessage = locale === "en-US"
-            ? `Chat storage freed: ${bytes(freed, locale)}`
-            : `已释放聊天存储空间：${bytes(freed, locale)}`;
+          freedMessage = t("已释放聊天存储空间：{size}", { size: bytes(freed, locale) });
         }
       } catch { /* fallback to counts toast below */ }
     }
@@ -153,7 +151,7 @@ export function StorageTab({ active = true }: { active?: boolean }) {
     <div className="settings-storage-page">
     <section className="settings-group settings-storage-overview"><div className="settings-section-heading"><h3 className="settings-group-title">{t("这台电脑")}</h3><p className="settings-section-description">{t("管理保存在这台电脑上的聊天和工作树。")}</p></div>
       <div className="settings-storage-breakdown">
-        <div className="settings-storage-summary"><p id={totalLabelId} className="settings-storage-total">{usage ? t("MiniCode 占用 {label}", { label: bytes(usage.total_bytes, locale) }) : t("应用数据文件夹")}</p><button type="button" className="settings-action-button" disabled={measuring} aria-busy={measuring} onClick={() => setRevision(value => value + 1)}>{measuring ? t("正在计算存储空间…") : t("刷新")}</button></div>
+        <div className="settings-storage-summary"><p id={totalLabelId} className="settings-storage-total">{usage ? t("MiniCode 占用 {label}", { label: bytes(usage.total_bytes, locale) }) : t("MiniCode 存储空间")}</p><button type="button" className="settings-action-button" disabled={measuring} aria-busy={measuring} onClick={() => setRevision(value => value + 1)}>{measuring ? t("正在计算存储空间…") : t("刷新")}</button></div>
         {!usage && measuring && <div className="settings-storage-chart settings-storage-chart-loading" role="progressbar" aria-label={t("正在计算存储空间…")} />}
         {error && <p className="settings-storage-error" role="alert">{error}</p>}
         {usage && categories && chatCategories && <>
@@ -162,7 +160,7 @@ export function StorageTab({ active = true }: { active?: boolean }) {
           <details className="settings-storage-details"><summary>{t("聊天存储占用明细")}</summary><dl>{chatCategories.filter(category => category.name !== "unclassified" || category.bytes > 0).map(category => <div key={category.name}><dt>{categoryLabels[category.name]}</dt><dd>{bytes(category.bytes, locale)}</dd></div>)}</dl></details>
           <section className="settings-storage-folders"><h3 className="settings-storage-folder-heading">{t("各文件夹的存储用量")}</h3><div className="settings-card">
             {usage.workspace_root && (
-              <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{locale === "en-US" ? "Workspace folder" : "工作空间文件夹"}</div><div className="settings-row-description settings-storage-path">{usage.workspace_root}</div></div>
+              <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("工作空间文件夹")}</div><div className="settings-row-description settings-storage-path">{usage.workspace_root}</div></div>
                 <div className="settings-storage-folder-control"><span className="settings-storage-folder-size">{bytes(typeof usage.workspace_bytes === "number" ? usage.workspace_bytes : Math.max(0, usage.total_bytes - usage.root_bytes), locale)}</span></div></div>
             )}
             <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("应用数据文件夹")}</div><div className="settings-row-description settings-storage-path">{usage.path}</div></div>
