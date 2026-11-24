@@ -23,6 +23,7 @@ import {
   stringArg,
 } from "../../chat/cells/activityCellHelpers";
 import { isProviderReasoningSummary } from "../../lib/provider-reasoning";
+import { isProviderStreamError } from "../../lib/provider-progress";
 import { latestReasoningSummary } from "../../lib/reasoning-summary";
 import { useTranscriptSearch } from "../../chat/TranscriptSearchContext";
 import { ProcessDetailReadingContext, useTranscriptReadingPreference } from "../../chat/transcriptReadingState";
@@ -42,6 +43,20 @@ type TimelineGroup = {
 export const isProcessNarration = (cell: AgentLoopProcessCell): boolean => cell.kind === "thinking"
   && !cell.collapsible && !["provider", "reasoning"].includes(cell.source);
 
+export const isStreamErrorActivityCell = (cell: AgentLoopProcessCell): boolean => {
+  if (cell.kind !== "activity" || !cell.progress) return false;
+  return isProviderStreamError({
+    id: cell.id,
+    status: cell.status === "running" ? "running" : cell.status === "failed" ? "failed" : cell.status === "partial" ? "partial" : "completed",
+    retryAttempt: cell.progress.retryAttempt,
+    maxRetries: cell.progress.maxRetries,
+    message: cell.progress.text || "",
+    providerState: cell.progress.providerState,
+    phase: cell.progress.phase,
+    errorMessage: cell.progress.errorMessage,
+  });
+};
+
 const timelineGroupKind = (cell: AgentLoopProcessCell): TimelineGroupKind => {
   if (cell.kind === "thinking") {
     return isProcessNarration(cell) ? "narration" : "thinking";
@@ -49,6 +64,7 @@ const timelineGroupKind = (cell: AgentLoopProcessCell): TimelineGroupKind => {
   if (cell.kind === "collaboration") {
     return cell.action === "completed" && cell.entries.length > 0 ? "subagent_completion" : "collaboration";
   }
+  if (cell.kind === "error" || isStreamErrorActivityCell(cell)) return "notice";
   if (cell.kind === "guardian_review" && cell.review.status !== "in_progress" || cell.kind === "guardian_warning") return "notice";
   if (cell.kind === "context_compaction") return "context";
   if (cell.kind === "status_notice" && /压缩|compac/i.test(`${cell.title} ${cell.message || ""}`)) return "context";

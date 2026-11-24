@@ -1248,13 +1248,28 @@ class SessionLifecycle:
             from backend.commands.catalog import get_enabled_composer_command_catalog
 
             config = load_config(cwd=workspace, resolve_credentials=False)
-            skills = manager.snapshot(workspace, config_stack=config.config_layer_stack).list_all() if manager is not None else None
+            skills_snapshot = manager.snapshot(workspace, config_stack=config.config_layer_stack) if manager is not None else None
             commands = get_enabled_composer_command_catalog(workspace, resolve_active_workspace=False)
-            return config, skills, commands
+            return config, skills_snapshot, commands
 
-        config, skills, commands = await to_thread_cancel_safe(capture_catalogs)
+        config, skills_snapshot, commands = await to_thread_cancel_safe(capture_catalogs)
         if not scope_is_current() or self._session.config is not selection_config:
             return
+        if (
+            skills_snapshot is not None
+            and manager is not None
+            and getattr(manager, "_is_snapshot", False)
+            and workspace == self.workspace_root_for_conversation()
+        ):
+            from backend.skills.loader import SkillLoader
+
+            if (
+                isinstance(manager._loader, SkillLoader)
+                and isinstance(skills_snapshot._loader, SkillLoader)
+                and manager._loader._project_root != skills_snapshot._loader._project_root
+            ):
+                manager.adopt_project_snapshot(skills_snapshot)
+        skills = skills_snapshot.list_all() if skills_snapshot is not None else None
         await self._session.send_payload(
             self._session.runtime_capabilities_payload(source=source, skill_catalog=skills,
                 config_snapshot=config, composer_catalog=commands),

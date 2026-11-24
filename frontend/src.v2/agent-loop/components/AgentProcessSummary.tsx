@@ -1,4 +1,3 @@
-import { CircleAlert } from "../../lib/icons";
 import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
 import type { AgentTurnStatus } from "../projection/project-turn";
 import { useSharedSecondTick } from "../../lib/shared-tick";
@@ -21,48 +20,41 @@ export function AgentProcessSummary({
   hasTimelineItems,
   durationMs,
   startedAt,
-  failureMessage,
   position = "top",
   onToggle,
 }: AgentProcessSummaryProps) {
   const { t } = useI18n();
   const running = status === "running";
   const now = useSharedSecondTick(running && startedAt !== undefined);
-  const statusLabel = t(running ? "处理中" : status === "stopped" ? "已停止" : "已处理");
-  const durationLabel = formatElapsedSeconds(running && startedAt !== undefined ? Math.max(0, now - startedAt) : durationMs, t);
-  const displayLabel = durationLabel
-    ? status !== "stopped" ? t("已处理 {duration}", { duration: durationLabel }) : `${statusLabel} · ${durationLabel}`
-    : statusLabel;
-  const normalizedFailure = status === "failed" ? failureMessage?.trim() : "";
-  const summaryFailure = normalizedFailure && !processExpanded ? normalizedFailure : "";
-  const accessibleStatusLabel = summaryFailure
-    ? `${displayLabel} · ${summaryFailure}`
-    : displayLabel || t("处理完成");
+  const durationLabel = formatElapsedSeconds(
+    running && startedAt !== undefined ? Math.max(0, now - startedAt) : durationMs,
+    t,
+  );
+  const displayLabel = running
+    ? durationLabel
+      ? t("已处理 {duration}", { duration: durationLabel })
+      : t("处理中")
+    : status === "stopped"
+      ? durationLabel
+        ? t("你在 {duration} 后停止了", { duration: durationLabel })
+        : t("你已停止")
+      : durationLabel
+        ? t("用时 {duration}", { duration: durationLabel })
+        : t("本轮已完成");
+  const accessibleStatusLabel = displayLabel || t("处理完成");
   const content = (
-    <>
-      {status === "stopped" && (
-        <span className="agent-loop-process-summary-icon" aria-hidden="true">
-          <CircleAlert size={14} />
-        </span>
-      )}
-      <span className="agent-loop-process-summary-body">
-        <span className="chat-turn-process-summary-text">
-          <span
-            className="agent-loop-process-summary-status"
-            data-running={running && !durationLabel ? "true" : undefined}
-          >
-            <span className="agent-loop-process-summary-status-label">
-              {displayLabel}
-            </span>
-            {summaryFailure && (
-              <span className="agent-loop-process-summary-failure">
-                {summaryFailure}
-              </span>
-            )}
+    <span className="agent-loop-process-summary-body">
+      <span className="chat-turn-process-summary-text">
+        <span
+          className="agent-loop-process-summary-status"
+          data-running={running && !durationLabel ? "true" : undefined}
+        >
+          <span className="agent-loop-process-summary-status-label">
+            {displayLabel}
           </span>
         </span>
       </span>
-    </>
+    </span>
   );
 
   if (!hasTimelineItems) {

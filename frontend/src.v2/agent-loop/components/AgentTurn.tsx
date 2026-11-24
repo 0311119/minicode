@@ -1,15 +1,18 @@
 import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 import type React from "react";
-import type { HistoryCellState } from "../../chat/cells/cellTypes";
-import type { AgentLoopTurnProjection } from "../projection/project-turn";
+import type { ErrorCellState, HistoryCellState } from "../../chat/cells/cellTypes";
+import type { AgentLoopProcessCell, AgentLoopTurnProjection } from "../projection/project-turn";
 import { ProcessShimmer } from "../../components/ProcessShimmer";
 import { AgentProcessSummary } from "./AgentProcessSummary";
-import { AgentTimeline, timelineOwnsLiveStatus } from "./AgentTimeline";
+import { AgentTimeline, isStreamErrorActivityCell, timelineOwnsLiveStatus } from "./AgentTimeline";
 import { FinalAnswer } from "./FinalAnswer";
 import { useI18n } from "../../i18n";
 import { useTranscriptSearch } from "../../chat/TranscriptSearchContext";
 import { latestReasoningSummary } from "../../lib/reasoning-summary";
 import { ProcessDetailReadingContext, useProcessDetailReading, useTranscriptReadingPreference } from "../../chat/transcriptReadingState";
+
+const isStandaloneErrorCell = (cell: AgentLoopProcessCell): boolean =>
+  cell.kind === "error" || isStreamErrorActivityCell(cell);
 
 export type RenderAgentCellArgs = {
   key?: React.Key;
@@ -91,32 +94,71 @@ export const AgentTurn = memo(function AgentTurn({
     setProcessPreference,
   ]);
 
-  // A settled file mutation is an outcome, not another activity row. Keep it
-  // in the authoritative process projection for metrics, but render it after
-  // the reply so the user sees the complete change set at the end of the turn.
-  const timelineCells = useMemo(() => turn.processCells.filter((cell) => cell.kind !== "diff"), [turn.processCells]);
+  // Keep diffs after the reply and lift errors out of collapsible process stacks
+  // so Codex-aligned failures and retries are always visible at top level.
   const diffCells = useMemo(() => turn.processCells.filter((cell) => cell.kind === "diff"), [turn.processCells]);
-  const visibleTimelineCells = useMemo(() => processExpanded
-    ? timelineCells
-    : [], [processExpanded, timelineCells]);
-  const lastWorkItem = workItems?.at(-1);
-  const trailingProcessCells = workItems
-    ? (lastWorkItem?.kind === "process" ? lastWorkItem.cells : [])
+  const flatErrorCells = useMemo(() => turn.processCells.filter(isStandaloneErrorCell), [turn.processCells]);
+  const timelineCells = useMemo(
+    () => turn.processCells.filter((cell) => cell.kind !== "diff" && !isStandaloneErrorCell(cell)),
+    [turn.processCells],
+  );
+  const visibleTimelineCells = useMemo(
+    () => processExpanded ? timelineCells : [],
+    [processExpanded, timelineCells],
+  );
+  const partitionedWorkItems = useMemo(() => {
+    if (!workItems) return undefined;
+    return workItems.map((item) => {
+      if (item.kind !== "process") return { kind: "user" as const, item };
+      const errors = item.cells.filter(isStandaloneErrorCell);
+      const visible = item.cells.filter((cell) => cell.kind !== "diff" && !isStandaloneErrorCell(cell));
+      return { kind: "process" as const, item, visible, errors };
+    });
+  }, [workItems]);
+  const lastWorkItem = partitionedWorkItems?.at(-1);
+  const trailingProcessCells = partitionedWorkItems
+    ? (lastWorkItem?.kind === "process" ? lastWorkItem.visible : [])
     : visibleTimelineCells;
+  const hasVisibleAnswer = Boolean(
+    turn.answerCell
+    && (
+      turn.answerCell.markdownSource.trim()
+      || turn.answerCell.artifacts?.length
+      || turn.answerCell.imageProgress?.length
+    ),
+  );
   const showAwaitingThinking = turn.status === "running"
     && processExpanded
-    && !turn.answerCell
-    && !turn.activeAnswerCell
-    && trailingProcessCells.length > 0
+    && !hasVisibleAnswer
     && !timelineOwnsLiveStatus(trailingProcessCells, true);
   const hasTimelineItems = timelineCells.length > 0 || hasMoreHistory;
-  const failureIsTimelineEvidence = useMemo(() => turn.processCells.some((cell) => cell.kind === "error"), [turn.processCells]);
+  const workItemErrors = useMemo(
+    () => partitionedWorkItems
+      ? partitionedWorkItems.flatMap((entry) => entry.kind === "process" ? entry.errors : [])
+      : flatErrorCells,
+    [partitionedWorkItems, flatErrorCells],
+  );
+  const standaloneErrors = useMemo<AgentLoopProcessCell[]>(() => {
+    if (workItemErrors.length > 0) return workItemErrors;
+    const message = turn.failureMessage?.trim();
+    if (turn.status !== "failed" || !message) return [];
+    const synthetic: ErrorCellState = {
+      kind: "error",
+      id: `${turn.id}-failure`,
+      title: t("处理失败"),
+      message,
+      recoverable: false,
+      createdAt: turn.startedAt ?? 0,
+    };
+    return [synthetic];
+  }, [workItemErrors, turn.status, turn.failureMessage, turn.id, turn.startedAt, t]);
   const showProcessStack =
     turn.hasProcessContent &&
     processExpanded && (visibleTimelineCells.length > 0 || hasMoreHistory);
   const standaloneNotice = !turn.userCell && openingUserItems.length === 0 && turn.status === "completed"
     && turn.processCells.length > 0
     && turn.processCells.every((cell) => cell.kind === "status_notice" || cell.kind === "context_compaction");
+  const firstProcessItemId = partitionedWorkItems?.find((entry) => entry.kind === "process")?.item.id;
   const processSummary = standaloneNotice ? null : (
     <AgentProcessSummary
       status={turn.status}
@@ -124,7 +166,6 @@ export const AgentTurn = memo(function AgentTurn({
       hasTimelineItems={hasTimelineItems}
       durationMs={turn.durationMs}
       startedAt={turn.startedAt}
-      failureMessage={failureIsTimelineEvidence && processExpanded ? undefined : turn.failureMessage}
       position="top"
       onToggle={() => {
         userToggled.current = true;
@@ -153,7 +194,7 @@ export const AgentTurn = memo(function AgentTurn({
         className: "chat-turn-user-cell agent-loop-user-cell",
       }))}
 
-      {(turn.hasProcessContent || Boolean(workItems?.length)) && (
+      {(turn.hasProcessContent || Boolean(workItems?.length) || standaloneErrors.length > 0) && (
         <ProcessDetailReadingContext.Provider value={protectDetailReading}>
         <section
           className="chat-turn-process agent-loop-process agent-loop-work-area"
@@ -162,31 +203,57 @@ export const AgentTurn = memo(function AgentTurn({
           data-collapsed={!processExpanded ? "true" : "false"}
           aria-label="Agent 处理进度"
         >
-          {turn.hasProcessContent && processSummary}
+          {(turn.hasProcessContent || hasTimelineItems) && processSummary}
           {!processExpanded && collapsedContent}
 
-          {workItems ? <div className="agent-loop-work-items">{workItems.map((item) => item.kind === "user"
-            ? renderCell({ key: item.id, cell: item.cell, className: "chat-turn-user-cell agent-loop-user-cell" })
-            : processExpanded && (
-              <AgentTimeline
-                key={item.id}
-                cells={item.cells}
-                renderCell={renderCell}
-                isRunning={turn.status === "running" && item === workItems.at(-1)}
-                expandWorkGroups={false}
-                showAllOpenWork={turn.status !== "running" && !turn.hasCompleteFinalAnswer}
-                onHistoryStartReached={item === workItems.find((entry) => entry.kind === "process") ? onLoadHistory : undefined}
-              />
-            ))}</div> : showProcessStack && (
-            <AgentTimeline
-              cells={visibleTimelineCells}
-              renderCell={renderCell}
-              isRunning={turn.status === "running"}
-              expandWorkGroups={false}
-              showAllOpenWork={turn.status !== "running" && !turn.hasCompleteFinalAnswer}
-              onHistoryStartReached={onLoadHistory}
-            />
-          )}
+          {partitionedWorkItems ? (
+            <>
+              <div className="agent-loop-work-items">{partitionedWorkItems.map((entry) => entry.kind === "user"
+                ? renderCell({ key: entry.item.id, cell: entry.item.cell, className: "chat-turn-user-cell agent-loop-user-cell" })
+                : (
+                  <div key={entry.item.id} className="agent-loop-work-item">
+                    {processExpanded && entry.visible.length > 0 && (
+                      <AgentTimeline
+                        cells={entry.visible}
+                        renderCell={renderCell}
+                        isRunning={turn.status === "running" && entry.item === workItems?.at(-1)}
+                        expandWorkGroups={false}
+                        showAllOpenWork={turn.status !== "running" && !turn.hasCompleteFinalAnswer}
+                        onHistoryStartReached={entry.item.id === firstProcessItemId ? onLoadHistory : undefined}
+                      />
+                    )}
+                    {entry.errors.map((cell) => renderCell({
+                      key: cell.id,
+                      cell,
+                      className: "chat-turn-process-cell agent-loop-process-cell",
+                    }))}
+                  </div>
+                ))}</div>
+              {workItemErrors.length === 0 && standaloneErrors.map((cell) => renderCell({
+                key: cell.id,
+                cell,
+                className: "chat-turn-process-cell agent-loop-process-cell",
+              }))}
+            </>
+          ) : (
+              <>
+                {showProcessStack && (
+                  <AgentTimeline
+                    cells={visibleTimelineCells}
+                    renderCell={renderCell}
+                    isRunning={turn.status === "running"}
+                    expandWorkGroups={false}
+                    showAllOpenWork={turn.status !== "running" && !turn.hasCompleteFinalAnswer}
+                    onHistoryStartReached={onLoadHistory}
+                  />
+                )}
+                {standaloneErrors.map((cell) => renderCell({
+                  key: cell.id,
+                  cell,
+                  className: "chat-turn-process-cell agent-loop-process-cell",
+                }))}
+              </>
+            )}
           {showAwaitingThinking && (
             <div
               className="agent-loop-thinking-status"

@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import threading
 import uuid
 from copy import deepcopy
 from contextlib import nullcontext
@@ -45,6 +46,9 @@ logger = logging.getLogger(__name__)
 _DYNAMIC_WORKSPACE = object()
 
 MCP_CONFIG_FILE = DATA_ROOT / ".mcp.json"
+
+_MISSING_LOCAL_MCP_LOCK = threading.Lock()
+_MISSING_LOCAL_MCP_PARENT_MTIME: dict[str, int] = {}
 
 # Remote reconnect is bounded. The first attempt is immediate; delay is only
 # applied between failed attempts.
@@ -1193,9 +1197,22 @@ class MCPServerManager:
         return list(user_merged.values()), list(project_merged.values())
 
     def _load_local_configs(self) -> list[MCPServerConfig]:
+        config_key = str(self._config_path)
         if not self._config_path.exists():
-            logger.info("No local MCP config found at %s", self._config_path)
+            try:
+                parent_mtime_ns = self._config_path.parent.stat().st_mtime_ns
+            except OSError:
+                parent_mtime_ns = -1
+            with _MISSING_LOCAL_MCP_LOCK:
+                seen_mtime = _MISSING_LOCAL_MCP_PARENT_MTIME.get(config_key)
+                should_log = seen_mtime != parent_mtime_ns
+                if should_log:
+                    _MISSING_LOCAL_MCP_PARENT_MTIME[config_key] = parent_mtime_ns
+            if should_log:
+                logger.info("No local MCP config found at %s", self._config_path)
             return []
+        with _MISSING_LOCAL_MCP_LOCK:
+            _MISSING_LOCAL_MCP_PARENT_MTIME.pop(config_key, None)
 
         try:
             data = json.loads(self._config_path.read_text(encoding="utf-8"))

@@ -685,6 +685,7 @@ const DetailsTab = ({ traceExportEnabled, focusedOnly = false }: { traceExportEn
           {visibleEntries.slice(-10).reverse().map((entry, i) => (
             <button
               key={`${entry.targetId}-${i}`}
+              type="button"
               onClick={() => focusInspectorEntry(entry)}
               style={eventButtonStyle(entry.targetKind === inspectorFocus?.kind && entry.targetId === inspectorFocus.id
                 && (inspectorFocus.conversationId ?? conversationId ?? '') === (entry.conversationId ?? ''))}

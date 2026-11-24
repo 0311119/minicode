@@ -7,7 +7,7 @@ import { AgentProcessSummary } from "./AgentProcessSummary";
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe("AgentProcessSummary", () => {
-  it("updates real elapsed time while running and freezes it at completion", () => {
+  it("updates real elapsed time while running and switches to settled worked copy at completion", () => {
     vi.useFakeTimers();
     vi.setSystemTime(100_000);
     const props = { processExpanded: true, hasTimelineItems: true, startedAt: 53_000, onToggle: () => undefined };
@@ -18,8 +18,9 @@ describe("AgentProcessSummary", () => {
     expect(screen.getByText("已处理 48秒")).toBeTruthy();
     view.rerender(<AgentProcessSummary {...props} status="completed" durationMs={48_000} />);
     act(() => vi.advanceTimersByTime(5000));
-    expect(screen.getByText("已处理 48秒")).toBeTruthy();
+    expect(screen.getByText("用时 48秒")).toBeTruthy();
   });
+
   it("shows only completed state and elapsed seconds in the settled heading", () => {
     render(
       <AgentProcessSummary
@@ -31,7 +32,7 @@ describe("AgentProcessSummary", () => {
       />,
     );
 
-    expect(screen.getByText("已处理 26秒")).toBeTruthy();
+    expect(screen.getByText("用时 26秒")).toBeTruthy();
     expect(screen.queryByText(/个工具|个失败|输入|输出|推理/)).toBeNull();
   });
 
@@ -46,10 +47,34 @@ describe("AgentProcessSummary", () => {
     expect(screen.getByText("已处理 1秒")).toBeTruthy();
     view.rerender(<AgentProcessSummary {...props} status="completed" durationMs={1_950} />);
     act(() => vi.advanceTimersByTime(5000));
-    expect(screen.getByText("已处理 1秒")).toBeTruthy();
+    expect(screen.getByText("用时 1秒")).toBeTruthy();
     view.rerender(<AgentProcessSummary {...props} status="completed" durationMs={950} />);
-    expect(screen.getByText("已处理")).toBeTruthy();
+    expect(screen.getByText("已完成")).toBeTruthy();
     expect(screen.queryByText(/不到|0秒/)).toBeNull();
+  });
+
+  it("shows Codex-aligned plain stopped wording without an alert icon", () => {
+    const { container, rerender } = render(
+      <AgentProcessSummary
+        status="stopped"
+        processExpanded={false}
+        hasTimelineItems={false}
+        durationMs={null}
+        onToggle={() => undefined}
+      />,
+    );
+    expect(screen.getByText("你已停止")).toBeTruthy();
+    expect(container.querySelector(".agent-loop-process-summary-icon")).toBeNull();
+    rerender(
+      <AgentProcessSummary
+        status="stopped"
+        processExpanded={false}
+        hasTimelineItems={false}
+        durationMs={5_000}
+        onToggle={() => undefined}
+      />,
+    );
+    expect(screen.getByText("你在 5秒 后停止了")).toBeTruthy();
   });
 
   it("shows only the animated processing status when no activity has arrived", () => {
@@ -111,7 +136,7 @@ describe("AgentProcessSummary", () => {
     expect(screen.queryByText(/个工具|个失败/)).toBeNull();
   });
 
-  it("keeps non-success terminal states visible", () => {
+  it("keeps non-success terminal states formatted consistently without fabricating failure labels", () => {
     render(
       <AgentProcessSummary
         status="failed"
@@ -122,23 +147,8 @@ describe("AgentProcessSummary", () => {
       />,
     );
 
-    expect(screen.getByRole("status", { name: "已处理 1秒" })).toBeTruthy();
-    expect(screen.getByText("已处理 1秒")).toBeTruthy();
+    expect(screen.getByRole("status", { name: "用时 1秒" })).toBeTruthy();
+    expect(screen.getByText("用时 1秒")).toBeTruthy();
     expect(screen.queryByText("处理失败")).toBeNull();
-  });
-
-  it("keeps the concrete failure visible even when work details are collapsible", () => {
-    render(
-      <AgentProcessSummary
-        status="failed"
-        processExpanded={false}
-        hasTimelineItems
-        durationMs={null}
-        failureMessage="RuntimeError: 子任务未完成"
-        onToggle={() => undefined}
-      />,
-    );
-
-    expect(screen.getByText("RuntimeError: 子任务未完成")).toBeTruthy();
   });
 });

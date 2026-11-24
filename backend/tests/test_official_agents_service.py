@@ -757,3 +757,224 @@ async def test_removing_acp_account_cancels_pending_browser_consent(tmp_path, mo
         await service.respond_login(connection_id, started["connection"]["operation"]["id"], "login-interaction", "accept")
     assert missing.value.status_code == 404
     await service.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_launch_spec_overrides_broken_proxy_and_strips_openai_overrides(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_PROXY_URL", "http://127.0.0.1:7897")
+    monkeypatch.setenv("HTTPS_PROXY", "http://31.59.20.176:6754")
+    monkeypatch.setenv("HTTP_PROXY", "http://31.59.20.176:6754")
+    monkeypatch.setenv("OPENAI_MODEL", "claude-sonnet-4-6")
+    monkeypatch.setenv("OPENAI_WIRE_API", "responses")
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "high")
+    monkeypatch.setenv("NO_PROXY", "10.0.0.0/8")
+
+    service, connection_id = await create_service(tmp_path, monkeypatch, "codex")
+    try:
+        spec = service.connection_launch_spec(connection_id)
+        env = spec["env"]
+        assert env["HTTPS_PROXY"] == "http://127.0.0.1:7897"
+        assert env["HTTP_PROXY"] == "http://127.0.0.1:7897"
+        assert env["ALL_PROXY"] == "http://127.0.0.1:7897"
+        assert "OPENAI_MODEL" not in env
+        assert "OPENAI_WIRE_API" not in env
+        assert "OPENAI_REASONING_EFFORT" not in env
+        no_proxy = set(env["NO_PROXY"].split(","))
+        assert {"10.0.0.0/8", "127.0.0.1", "localhost", "::1"} <= no_proxy
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_installer_manifest_checksum_and_managed_resolution(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import tarfile
+    from contextlib import asynccontextmanager
+    from backend.services.antigravity_installer import (
+        install_managed_antigravity,
+        parse_antigravity_cli_release,
+        resolve_managed_antigravity,
+    )
+
+    valid_sha = "a" * 128
+    valid_url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-123456/darwin-arm/cli_mac_arm64.tar.gz"
+    parsed = parse_antigravity_cli_release(
+        {"version": "1.5.16", "url": valid_url, "sha512": valid_sha},
+        system="Darwin",
+        machine="arm64",
+    )
+    assert parsed is not None
+    assert parsed["executable_name"] == "antigravity"
+    assert parse_antigravity_cli_release(
+        {"version": "1.5.16", "url": "https://evil.example/cli_mac_arm64.tar.gz", "sha512": valid_sha},
+        system="Darwin",
+        machine="arm64",
+    ) is None
+
+    archive_buf = io.BytesIO()
+    with tarfile.open(fileobj=archive_buf, mode="w:gz") as tf:
+        payload = b"#!/bin/sh\necho ok\n"
+        info = tarfile.TarInfo("antigravity")
+        info.size = len(payload)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(payload))
+    archive_bytes = archive_buf.getvalue()
+    real_sha = hashlib.sha512(archive_bytes).hexdigest()
+
+    class FakeResponse:
+        def __init__(self, url: str, content: bytes):
+            self.url = url
+            self.content = content
+            self.headers = {"content-length": str(len(content))}
+
+        def raise_for_status(self):
+            return None
+
+        async def aiter_bytes(self):
+            yield self.content
+
+    class FakeHttp:
+        def __init__(self, manifest_sha: str):
+            self.manifest_sha = manifest_sha
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url: str):
+            body = json.dumps({"version": "1.5.16", "url": valid_url, "sha512": self.manifest_sha}).encode()
+            return FakeResponse(url, body)
+
+        @asynccontextmanager
+        async def stream(self, _method: str, url: str):
+            yield FakeResponse(url, archive_bytes)
+
+    with pytest.raises(OfficialAgentError):
+        await install_managed_antigravity(
+            tmp_path / "bad-state",
+            http_factory=lambda *args, **kwargs: FakeHttp("0" * 128),
+            system="Darwin",
+            machine="arm64",
+        )
+    assert resolve_managed_antigravity(tmp_path / "bad-state") is None
+
+    state_dir = tmp_path / "good-state"
+    installed = await install_managed_antigravity(
+        state_dir,
+        http_factory=lambda *args, **kwargs: FakeHttp(real_sha),
+        system="Darwin",
+        machine="arm64",
+    )
+    resolved = resolve_managed_antigravity(state_dir)
+    assert resolved == installed["path"]
+    service = OfficialAgentsService(state_dir=state_dir)
+    created = (await service.create({"provider": "antigravity"}))["connection"]
+    monkeypatch.setattr("shutil.which", lambda _cmd: None)
+    assert service._resolve_binary({"provider": "antigravity", "binary_path": ""}) == resolved
+    assert created["provider"] == "antigravity"
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_runtime_retry_emits_progress_and_terminal_error_redacts_secrets(monkeypatch):
+    from contextlib import asynccontextmanager
+    from backend.official_agents import codex_runtime
+    from backend.official_agents.transport import AgentProtocolError
+
+    class RetryThenFailClient:
+        def __init__(self, *, will_retry_first=True):
+            self.notifications = asyncio.Queue()
+            self.will_retry_first = will_retry_first
+            self.closed = False
+
+        async def request(self, method, params=None, timeout=30):
+            if method == "thread/start":
+                return {"thread": {"id": "thr-1"}}
+            if method == "turn/start":
+                if self.will_retry_first:
+                    self.notifications.put_nowait({
+                        "method": "error",
+                        "params": {
+                            "turnId": "turn-1",
+                            "willRetry": True,
+                            "error": {
+                                "message": "Reconnecting... 2/5",
+                                "additionalDetails": "upstream 503",
+                                "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 503}},
+                            },
+                        },
+                    })
+                    self.notifications.put_nowait({
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": "turn-1", "status": "completed"}},
+                    })
+                else:
+                    self.notifications.put_nowait({
+                        "method": "error",
+                        "params": {
+                            "turnId": "turn-1",
+                            "willRetry": False,
+                            "error": {
+                                "message": "Proxy CONNECT aborted",
+                                "additionalDetails": "Bearer secret-pass-12345678 proxy.test:8080 407",
+                            },
+                        },
+                    })
+                return {"turn": {"id": "turn-1"}}
+            return {}
+
+        async def respond(self, request_id, result=None, error=None):
+            return None
+
+    def make_acquire(will_retry_first):
+        @asynccontextmanager
+        async def fake_acquire(spec, **kwargs):
+            client = RetryThenFailClient(will_retry_first=will_retry_first)
+            yield type("Lease", (), {"client": client, "notifications": client.notifications, "pooled": False})()
+        return fake_acquire
+
+    emitted = []
+
+    async def emit(event):
+        emitted.append(event)
+
+    async def approve(_tool, _args):
+        return {"approved": True}
+
+    async def save_session(_sid):
+        return None
+
+    monkeypatch.setattr(codex_runtime, "acquire_codex_session", make_acquire(True))
+    result = await codex_runtime.run_codex(
+        {"command": "codex", "args": [], "env": {}, "cwd": "/tmp", "profile_path": "/tmp/p"},
+        prompt="hi",
+        model="gpt-5",
+        session_id=None,
+        emit=emit,
+        approve=approve,
+        save_session=save_session,
+    )
+    assert result["status"] == "completed"
+    progress_events = [e for e in emitted if e.type == "agent.progress"]
+    assert len(progress_events) == 1
+    assert progress_events[0].data["provider_state"] == "reconnecting"
+    assert progress_events[0].data["retry_attempt"] == 2
+    assert progress_events[0].data["max_retries"] == 5
+    assert progress_events[0].data["status_code"] == 503
+
+    monkeypatch.setattr(codex_runtime, "acquire_codex_session", make_acquire(False))
+    with pytest.raises(AgentProtocolError) as err:
+        await codex_runtime.run_codex(
+            {"command": "codex", "args": [], "env": {}, "cwd": "/tmp", "profile_path": "/tmp/p"},
+            prompt="hi",
+            model="gpt-5",
+            session_id=None,
+            emit=emit,
+            approve=approve,
+            save_session=save_session,
+        )
+    assert "Proxy CONNECT aborted" in str(err.value)
+    assert "secret-pass-12345678" not in str(err.value)

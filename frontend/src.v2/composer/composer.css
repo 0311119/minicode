@@ -553,7 +553,7 @@
 }
 
 .composer-model-picker {
-  --composer-menu-width: 254px;
+  --composer-menu-width: 292px;
 }
 
 .composer-effort-control {
@@ -1089,7 +1089,18 @@
   font-weight: var(--fw-medium);
   line-height: 1.3;
 }
-.composer-model-group-label > span:last-child {
+.composer-model-group-label > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-model-group-label > span:not(.composer-model-group-account) {
+  flex-shrink: 0;
+}
+.composer-model-group-account {
+  color: var(--text-muted);
+  font-weight: var(--fw-regular);
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

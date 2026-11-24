@@ -1193,6 +1193,7 @@ const ActiveReviewTab = ({ diffReview, viewMode }: { diffReview: DiffReviewState
               return (
                 <div key={file.path} className="mc-diff-file-row">
                   <button
+                    type="button"
                     onClick={() => {
                       useAppStore.getState().setDiffReviewSelectedPath(file.path);
                       if (!file.patch) {
@@ -1222,6 +1223,7 @@ const ActiveReviewTab = ({ diffReview, viewMode }: { diffReview: DiffReviewState
                   {!isReadOnly && (
                     <>
                       <button
+                        type="button"
                         title={tr("接受文件")}
                         aria-label={tr("接受文件 {v0}", { v0: file.path })}
                         onClick={(e) => { e.stopPropagation(); useAppStore.getState().setDiffFileDecision(file.path, "approved"); }}
@@ -1230,6 +1232,7 @@ const ActiveReviewTab = ({ diffReview, viewMode }: { diffReview: DiffReviewState
                         <CheckCircle size={14} />
                       </button>
                       <button
+                        type="button"
                         title={tr("拒绝文件")}
                         aria-label={tr("拒绝文件 {v0}", { v0: file.path })}
                         onClick={(e) => { e.stopPropagation(); useAppStore.getState().setDiffFileDecision(file.path, "rejected"); }}
@@ -1246,6 +1249,7 @@ const ActiveReviewTab = ({ diffReview, viewMode }: { diffReview: DiffReviewState
           </div>
           {!isReadOnly && decidedFileCount > 0 && (
             <button
+              type="button"
               onClick={() => useAppStore.getState().submitPartialApproval()}
               disabled={!allFilesDecided || isSubmitted}
               className="mt-2.5 w-full px-2.5 py-1.5"
@@ -1273,6 +1277,7 @@ const ActiveReviewTab = ({ diffReview, viewMode }: { diffReview: DiffReviewState
           <span className="flex-1" />
           {selectedFile && diffReview.workspaceRoot !== "" && (
             <button
+              type="button"
               onClick={() => openDiffSourceFile(selectedFile.path, diffReview.workspaceRoot)}
               title={tr("在编辑器中打开文件")} aria-label={tr("在编辑器中打开文件")} className="mc-diff-icon-action" style={iconButtonStyle}
             >
@@ -1285,10 +1290,10 @@ const ActiveReviewTab = ({ diffReview, viewMode }: { diffReview: DiffReviewState
           {!isReadOnly && isSubmitted && <span style={{ color: "var(--text-muted)" }}>{tr("已提交")}</span>}
           {!isReadOnly && (
             <div className="mc-diff-review-actions">
-              <button disabled={isSubmitted} onClick={() => respond(diffReview.requestId, false)} style={{ ...rejectButtonStyle, opacity: isSubmitted ? 0.6 : 1 }}><X size={14} /> {tr("全部拒绝")}</button>
-              <button disabled={isSubmitted} onClick={() => respond(diffReview.requestId, true)} style={{ ...acceptButtonStyle, opacity: isSubmitted ? 0.6 : 1 }}><Check size={14} /> {tr("全部接受")}</button>
+              <button type="button" disabled={isSubmitted} onClick={() => respond(diffReview.requestId, false)} style={{ ...rejectButtonStyle, opacity: isSubmitted ? 0.6 : 1 }}><X size={14} /> {tr("全部拒绝")}</button>
+              <button type="button" disabled={isSubmitted} onClick={() => respond(diffReview.requestId, true)} style={{ ...acceptButtonStyle, opacity: isSubmitted ? 0.6 : 1 }}><Check size={14} /> {tr("全部接受")}</button>
               {comments.length > 0 && (
-                <button disabled={isSubmitted} onClick={() => useAppStore.getState().submitDiffReviewWithComments()} style={{ ...acceptButtonStyle, background: "var(--accent-primary)", borderColor: "var(--accent-primary)", opacity: isSubmitted ? 0.6 : 1 }}>
+                <button type="button" disabled={isSubmitted} onClick={() => useAppStore.getState().submitDiffReviewWithComments()} style={{ ...acceptButtonStyle, background: "var(--accent-primary)", borderColor: "var(--accent-primary)", opacity: isSubmitted ? 0.6 : 1 }}>
                   <MessageCircle size={14} /> {tr("提交意见 (")}{comments.length})
                 </button>
               )}

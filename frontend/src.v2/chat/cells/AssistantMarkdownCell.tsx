@@ -2,7 +2,7 @@ import { LiveWave } from "../../components/Particles";
 import { useI18n } from "../../i18n";
 import { AlertTriangle, ChevronDown, ChevronUp, Copy, Download, Image as ImageIcon, LoaderCircle, Maximize2, Quote, RotateCw } from "../../lib/icons";
 import { fileIcon } from "../../lib/file-icons";
-import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type React from "react";
 import type { AssistantMarkdownCellState, AssistantReplyAttachment } from "./cellTypes";
 import type { ArtifactPreview, ProgressContentBlock } from "../../stores/types";
@@ -49,7 +49,7 @@ import "./OutputFileCards.css";
 import { ProposedPlanAnswer } from "./ProposedPlanAnswer";
 import { useOrdinaryVisualizations } from "../visualizations/useOrdinaryVisualizations";
 
-export function AssistantMarkdownCell({
+export const AssistantMarkdownCell = memo(function AssistantMarkdownCell({
   cell,
   isTranscriptMode = false,
   conversationId: ownerConversationId,
@@ -91,7 +91,7 @@ export function AssistantMarkdownCell({
     const timer = window.setTimeout(() => setCopiedSource(null), isChatMode ? 1200 : 2000);
     return () => window.clearTimeout(timer);
   }, [copiedSource, isChatMode]);
-  const sources = uniqueCitationSources(rawMarkdown, cell.citations);
+  const sources = useMemo(() => uniqueCitationSources(rawMarkdown, cell.citations), [rawMarkdown, cell.citations]);
   const visibleSources = sourcesExpanded ? sources : sources.slice(0, 3);
   const hiddenSourceCount = Math.max(0, sources.length - visibleSources.length);
   // Attribute the reply's origin without diverging visually in this phase.
@@ -502,7 +502,7 @@ export function AssistantMarkdownCell({
       )}
     </div>
   );
-}
+});
 
 function safeInlineImageUrl(artifact: ArtifactPreview): string {
   return inlineImageResourceUrl(artifact.url);

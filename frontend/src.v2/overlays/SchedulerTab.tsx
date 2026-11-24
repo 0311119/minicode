@@ -343,6 +343,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
                 {t.last_run_at && <span>{tr("上次运行：")}{runDate(t.last_run_at, t.timezone || localTimezone)} · {t.timezone || localTimezone}</span>}
               </div>
               <button
+                type="button"
                 onClick={() => void runTaskAction(
                   t.id,
                   { type: "scheduler.toggle", task_id: t.id, task_workspace_root: t.workspace_root, enabled: !t.enabled, ...ownerScope },
@@ -357,6 +358,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
                 {pendingTaskActions[t.id] === "scheduler.toggle" ? tr("处理中…") : t.enabled ? tr("停用") : tr("启用")}
               </button>
               <button
+                type="button"
                 onClick={() => void runTaskAction(
                   t.id,
                   { type: "scheduler.run_now", task_id: t.id, task_workspace_root: t.workspace_root, ...ownerScope },
@@ -372,6 +374,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
                 {pendingTaskActions[t.id] === "scheduler.run_now" ? <RotateCcw size={14} className="settings-spin" /> : <Play size={14} />}
               </button>
               <button
+                type="button"
                 onClick={() => void removeTask(t.id, t.name)}
                 disabled={Boolean(pendingTaskActions[t.id])}
                 className="mc-icon-button mc-icon-button-compact mc-icon-button-danger"
@@ -408,6 +411,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
                 </div>
                 {run.conversation_id && (
                   <button
+                    type="button"
                     onClick={() => requestConversationSwitch(run.conversation_id!)}
                     className="mc-icon-button mc-icon-button-compact"
                     title={tr("打开运行对话")}
@@ -418,6 +422,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
                 )}
                 {running ? (
                   <button
+                    type="button"
                     onClick={() => void runHistoryAction(
                       run.id,
                       { type: "scheduler.cancel", run_id: run.id, task_workspace_root: run.workspace_root, ...ownerScope },
@@ -432,6 +437,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
                   >{pendingRunActions[run.id] ? <RotateCcw size={14} className="settings-spin" /> : <Square size={14} />}</button>
                 ) : (
                   <button
+                    type="button"
                     onClick={() => void runHistoryAction(
                       run.id,
                       { type: "scheduler.retry", run_id: run.id, task_workspace_root: run.workspace_root, ...ownerScope },
@@ -513,6 +519,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
             />
           ) : <span className="flex-1 text-[11px]" style={{ color: "var(--text-muted)", fontSize: "var(--mc-font-caption)" }}>{scheduleLabel(tr, effectiveSchedule)} · {timezone}</span>}
           <button
+            type="button"
             onClick={() => void addTask()}
             disabled={!newTaskName.trim() || !newTaskPrompt.trim() || !effectiveSchedule.trim() || addingTask || !conversationId || !workingDirectory}
             className="settings-inline-action" style={{ ...secondaryActionStyle, display: "inline-flex", alignItems: "center", gap: 7 }}

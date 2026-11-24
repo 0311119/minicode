@@ -11,11 +11,11 @@
 }
 
 .context-menu-surface.mc-account-view-accounts {
-  width: 268px;
+  width: 296px;
 }
 
 .context-menu-surface.mc-account-view-detail {
-  width: 288px;
+  width: 296px;
 }
 
 .context-menu-surface.mc-account-drilldown-menu .mc-account-nav-row {
@@ -29,7 +29,7 @@
   border: 0;
   color: var(--text-primary);
   cursor: pointer;
-  padding: 5px 8px;
+  padding: 6px 8px;
   font-size: var(--text-chrome);
   line-height: calc(1.25 / 0.875);
 }
@@ -113,7 +113,8 @@
   cursor: default;
 }
 
-.mc-account-refresh-btn .is-spinning {
+.mc-account-refresh-btn .is-spinning,
+.mc-account-spin {
   animation: mc-account-spin 0.9s linear infinite;
 }
 
@@ -135,12 +136,28 @@
   line-height: 1.4;
 }
 
+.mc-account-menu-name-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
 .mc-account-menu-name {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mc-account-menu-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--text-muted);
 }
 
 .mc-account-menu-trailing {
@@ -273,14 +290,16 @@
   cursor: pointer;
 }
 
-.mc-account-inline-btn:hover:not(:disabled) {
+.mc-account-inline-btn:not(.is-primary):hover:not(:disabled) {
   background: var(--workbench-hover);
 }
 
-.mc-account-inline-btn.is-primary {
+.mc-account-inline-btn.is-primary,
+.mc-account-inline-btn.is-primary:hover:not(:disabled),
+.mc-account-inline-btn.is-primary:focus-visible {
   border-color: transparent;
   background: var(--text-primary);
-  color: var(--surface-canvas);
+  color: var(--text-on-accent);
 }
 
 .mc-account-inline-btn.is-primary:hover:not(:disabled) {
@@ -309,7 +328,7 @@
   padding: 6px 8px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
-  background: var(--surface-canvas);
+  background: var(--surface-sunken);
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 11px;
@@ -326,7 +345,7 @@
   padding: 5px 8px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
-  background: var(--surface-canvas);
+  background: var(--surface-sunken);
 }
 
 .mc-account-code-label {
@@ -362,7 +381,7 @@
   padding: 0 8px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  background: var(--surface-canvas);
+  background: var(--surface-base);
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 12px;
@@ -371,4 +390,56 @@
 .mc-account-code-input:focus {
   outline: none;
   border-color: var(--text-muted);
+}
+
+.mc-account-channel-badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  margin: 0 6px;
+  padding: 2px 7px;
+  border-radius: var(--radius-full);
+  background: color-mix(in oklab, var(--text-primary) 7%, transparent);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.mc-account-channel-note {
+  margin: 0;
+  padding: 0 6px 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.mc-account-feedback {
+  margin: 2px 6px 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  font-size: 11px;
+  line-height: 1.4;
+  background: color-mix(in oklab, var(--text-primary) 6%, transparent);
+  color: var(--text-secondary);
+}
+
+.mc-account-feedback[data-tone="ok"] {
+  background: color-mix(in oklab, var(--state-success) 11%, transparent);
+  color: var(--state-success);
+}
+
+.mc-account-feedback[data-tone="warn"] {
+  background: color-mix(in oklab, var(--color-text-warning) 11%, transparent);
+  color: var(--color-text-warning);
+}
+
+.mc-account-feedback[data-tone="error"] {
+  background: color-mix(in oklab, var(--state-danger) 10%, transparent);
+  color: var(--state-danger);
+}
+
+.mc-account-primary-action {
+  margin: 2px 6px 4px;
+  justify-content: center;
+  width: calc(100% - 12px);
 }

@@ -7,11 +7,65 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+import re
 from typing import Any
 
 from backend.agent.message import AgentEvent
+from backend.secret_redaction import redact_secrets
 from .codex_pool import acquire_codex_session
 from .transport import AgentProtocolError, await_client_response
+
+
+_RECONNECT_PROGRESS_RE = re.compile(r"^Reconnecting(?:\.\.\.|…)?\s+(\d+)\/(\d+)")
+
+
+def _codex_retry_progress_event(turn_id: str, retry_seq: int, data: dict[str, Any]) -> AgentEvent:
+    err = data.get("error") if isinstance(data.get("error"), dict) else {}
+    raw_message = str(err.get("message") or "").strip()
+    additional = str(err.get("additionalDetails") or "").strip()
+    attempt: int | None = None
+    max_retries: int | None = None
+    match = _RECONNECT_PROGRESS_RE.match(raw_message)
+    if match:
+        attempt = int(match.group(1))
+        max_retries = int(match.group(2))
+    error_info = err.get("codexErrorInfo")
+    status_code: int | None = None
+    provider_error_code = ""
+    if isinstance(error_info, str):
+        if error_info == "serverOverloaded":
+            provider_error_code = "server_is_overloaded"
+        else:
+            provider_error_code = error_info[:128]
+    elif isinstance(error_info, dict):
+        disconnected = error_info.get("responseStreamDisconnected")
+        if isinstance(disconnected, dict) and isinstance(disconnected.get("httpStatusCode"), int):
+            code = disconnected["httpStatusCode"]
+            if 100 <= code <= 599:
+                status_code = code
+    detail_parts = [part for part in (raw_message, additional) if part]
+    detail = redact_secrets("\n".join(detail_parts)) or "正在重新连接 Codex 服务"
+    summary_text = (
+        f"正在重新连接 {attempt}/{max_retries}"
+        if attempt is not None and max_retries is not None
+        else "正在重新连接"
+    )
+    return AgentEvent.progress(
+        summary_text,
+        stage="status",
+        status="info",
+        id=f"provider:codex:{turn_id}:error:{retry_seq}:reconnecting",
+        operation_id=f"provider:codex:{turn_id}",
+        phase="recover",
+        label="provider",
+        provider_state="reconnecting",
+        error_message=detail,
+        retry_attempt=attempt,
+        max_retries=max_retries,
+        status_code=status_code,
+        provider_error_code=provider_error_code,
+        visibility="timeline",
+    )
 
 
 def _build_turn_input(prompt: str, attachments: Any) -> list[dict[str, Any]]:
@@ -119,6 +173,7 @@ async def run_codex(spec, *, prompt, model, session_id, emit, approve, save_sess
         finished_text = set()
         tools = set()
         usage = {}
+        retry_seq = 0
         try:
             while True:
                 message = await lease.notifications.get()
@@ -221,8 +276,17 @@ async def run_codex(spec, *, prompt, model, session_id, emit, approve, save_sess
                     if status not in {"completed", "interrupted"}:
                         raise AgentProtocolError("Codex returned an unrecognized turn outcome")
                     return {"status": "cancelled" if status == "interrupted" else "completed", "usage": usage}
-                elif method == "error" and not data.get("willRetry", False):
-                    raise AgentProtocolError(str((data.get("error") or {}).get("message") or "Codex request failed"))
+                elif method == "error":
+                    if data.get("willRetry", False):
+                        retry_seq += 1
+                        await emit(_codex_retry_progress_event(turn_id, retry_seq, data))
+                        continue
+                    err = data.get("error") or {}
+                    message_text = str(err.get("message") or "Codex request failed").strip()
+                    additional = str(err.get("additionalDetails") or "").strip()
+                    if additional and additional not in message_text:
+                        message_text = f"{message_text} ({additional})"
+                    raise AgentProtocolError(redact_secrets(message_text))
         except asyncio.CancelledError:
             interrupted = False
             try:

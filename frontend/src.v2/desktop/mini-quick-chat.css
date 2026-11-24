@@ -33,7 +33,7 @@ html[data-minicode-window-kind="mini-quick-chat"] #root {
 .mini-quick-chat-attachment > img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .mini-quick-chat-attachment[data-appshot="true"] > img { object-fit: contain; background: var(--surface-soft); border: 1px solid var(--border-strong); border-radius: 8px; }
 .mini-quick-chat-attachment > span { display: block; overflow-wrap: anywhere; font: 430 var(--text-xs)/16px var(--font-ui); }
-.mini-quick-chat-attachment-error { color: var(--text-danger); }
+.mini-quick-chat-attachment-error { color: var(--color-text-danger, var(--state-danger)); }
 .mini-quick-chat-remove {
   position: absolute; top: 4px; right: 4px; width: 24px; height: 24px; display: grid; place-items: center;
   padding: 0; border: 0; border-radius: 999px; background: var(--surface-page); color: var(--text-primary);

@@ -617,8 +617,8 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
             <div style={{ fontSize: "var(--text-xs)", lineHeight: 1.45 }}>
               {tr("大型工作区首次扫描会稍慢。你可以继续等待、重试，或切换到较小的文件夹。")}</div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button onClick={refresh} style={refreshBtn}>{tr("重试")}</button>
-              {isDesktop() && <button onClick={() => void openWorkspaceFolder()} style={refreshBtn}>{tr("切换文件夹")}</button>}
+              <button type="button" onClick={refresh} style={refreshBtn}>{tr("重试")}</button>
+              {isDesktop() && <button type="button" onClick={() => void openWorkspaceFolder()} style={refreshBtn}>{tr("切换文件夹")}</button>}
             </div>
           </>
         )}
@@ -632,8 +632,8 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
       <div style={{ padding: 12, fontSize: "var(--text-sm)" }}>
         <div role="alert" style={{ color: "var(--text-muted)", marginBottom: 8 }}>{error}</div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          {isDesktop() && <button onClick={() => void openWorkspaceFolder()} style={refreshBtn}>{tr("打开文件夹")}</button>}
-          {!isMissingWorkspace && <button onClick={refresh} style={refreshBtn}>{tr("重试")}</button>}
+          {isDesktop() && <button type="button" onClick={() => void openWorkspaceFolder()} style={refreshBtn}>{tr("打开文件夹")}</button>}
+          {!isMissingWorkspace && <button type="button" onClick={refresh} style={refreshBtn}>{tr("重试")}</button>}
         </div>
       </div>
     );

@@ -51,7 +51,7 @@ it("shows the stopped state when a restored interrupted turn has no retained con
     id: "empty-interrupted", userCell: null, committedCells: [], activeCell: null,
     finalAnswerCell: null, status: "interrupted", startedAt: 1, completedAt: 2,
   }} />);
-  expect(screen.getByRole("status").textContent).toContain("已停止");
+  expect(screen.getByRole("status").textContent).toContain("你已停止");
 });
 
 it("keeps async questions visible and retains the chosen answer across process folding and completion", () => {
@@ -599,7 +599,7 @@ describe("ChatTurn", () => {
 
     expect(screen.getByText("Implementation complete.")).toBeTruthy();
     expect(screen.queryByText("运行 explicit tool")).toBeNull();
-    expect(screen.getByText("已处理 2秒")).toBeTruthy();
+    expect(screen.getByText("用时 2秒")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
     expect(screen.getByText("运行 explicit tool", { selector: ".activity-cell-name" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
@@ -633,7 +633,7 @@ describe("ChatTurn", () => {
     render(<ChatTurn turn={turn} />);
 
     expect(screen.getByText(`$ ${command}`, { selector: ".exec-cell-output-command" })).toBeTruthy();
-    expect(screen.getByText("已处理 26秒")).toBeTruthy();
+    expect(screen.getByText("用时 26秒")).toBeTruthy();
     expect(screen.queryByText("1 个工具")).toBeNull();
     expect(screen.queryByText("1 条命令")).toBeNull();
     expect(screen.queryByRole("button", { name: "展开处理步骤" })).toBeNull();
@@ -756,7 +756,7 @@ describe("ChatTurn", () => {
     }} />);
 
     expect(screen.getByRole("button", { name: "展开处理步骤" }).getAttribute("aria-expanded")).toBe("false");
-    expect(screen.getByText("已处理 2秒")).toBeTruthy();
+    expect(screen.getByText("用时 2秒")).toBeTruthy();
     expect(screen.queryByText("Inspecting projection", { selector: ".activity-cell-name" })).toBeNull();
   });
 
@@ -834,5 +834,63 @@ describe("ChatTurn", () => {
     expect(screen.getByText("Inspecting delegated work", { selector: ".activity-cell-name" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
     expect(screen.queryByText("Inspecting delegated work", { selector: ".activity-cell-name" })).toBeNull();
+  });
+
+  it("keeps standalone errors visible even when process steps are collapsed", () => {
+    const turn: ChatTurnState = {
+      id: "turn-collapsed-with-error",
+      userCell: null,
+      committedCells: [
+        {
+          kind: "activity",
+          id: "step-before-error",
+          activityKind: "commandExecution",
+          title: "Run check",
+          status: "done",
+          collapsed: true,
+          startedAt: 1,
+          completedAt: 2,
+        },
+        {
+          kind: "error",
+          id: "err-standalone",
+          title: "调用失败",
+          message: "HTTP 407 Proxy Authentication Required",
+          recoverable: false,
+          createdAt: 3,
+        },
+      ],
+      activeCell: null,
+      finalAnswerCell: null,
+      status: "failed",
+      startedAt: 1,
+      completedAt: 3_001,
+      durationMs: 3_000,
+    };
+
+    render(<ChatTurn turn={turn} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
+    expect(screen.getByRole("button", { name: "展开处理步骤" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("用时 3秒")).toBeTruthy();
+    expect(screen.getByText("HTTP 407 Proxy Authentication Required")).toBeTruthy();
+    expect(screen.queryByText("已运行", { selector: ".activity-cell-name" })).toBeNull();
+  });
+
+  it("renders awaiting thinking indicator while running with zero committed cells", () => {
+    const streamingTurn: ChatTurnState = {
+      id: "turn-empty-running",
+      userCell: null,
+      committedCells: [],
+      activeCell: null,
+      finalAnswerCell: null,
+      status: "streaming",
+      startedAt: 1,
+    };
+
+    const { container } = render(<ChatTurn turn={streamingTurn} />);
+
+    expect(container.querySelector(".agent-loop-thinking-status")).toBeTruthy();
+    expect(screen.getByText("正在思考", { selector: ".process-shimmer" })).toBeTruthy();
   });
 });

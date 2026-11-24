@@ -149,7 +149,7 @@ const WorkspaceGitPanel = ({ workingDirectory, onEditorOpened, active }: { worki
           <span title={branch} className="flex-1 min-w-0 overflow-hidden truncate whitespace-nowrap font-mono" style={{ fontFamily: "var(--font-mono)", color: "var(--text-primary)" }}>
             {branch}
           </span>
-          <button onClick={() => void refresh()} disabled={loading} title={tr("刷新 Git 状态")} aria-label={tr("刷新 Git 状态")} className="w-6 h-6 border rounded inline-flex items-center justify-center p-0 bg-transparent cursor-pointer" style={{ borderColor: "var(--border-subtle)", borderRadius: "var(--radius-sm)", color: "var(--text-muted)" }}>
+          <button type="button" onClick={() => void refresh()} disabled={loading} title={tr("刷新 Git 状态")} aria-label={tr("刷新 Git 状态")} className="w-6 h-6 border rounded inline-flex items-center justify-center p-0 bg-transparent cursor-pointer" style={{ borderColor: "var(--border-subtle)", borderRadius: "var(--radius-sm)", color: "var(--text-muted)" }}>
             <RefreshCw size={14} />
           </button>
         </div>
@@ -170,6 +170,7 @@ const WorkspaceGitPanel = ({ workingDirectory, onEditorOpened, active }: { worki
             {fileRows.map((row) => (
               <button
                 key={`${row.group}:${row.path}`}
+                type="button"
                 onClick={() => openReview(row)}
                 aria-label={`${tr(row.group)} ${row.path}`}
                 title={`${tr(row.group)}: ${row.path}`}
@@ -226,6 +227,7 @@ const WorkspaceGitPanel = ({ workingDirectory, onEditorOpened, active }: { worki
                     {item.is_current ? tr("当前") : item.is_main ? tr("主工作区") : item.is_isolated ? tr("隔离") : tr("已连接")}
                   </span>
                   <button
+                    type="button"
                     onClick={() => void switchWorktree(item.path)}
                     disabled={item.is_current || Boolean(worktreeAction)}
                     title={tr("切换工作区")}
@@ -235,6 +237,7 @@ const WorkspaceGitPanel = ({ workingDirectory, onEditorOpened, active }: { worki
                     {tr("切换")}</button>
                   {item.can_remove && (
                     <button
+                      type="button"
                       onClick={() => void removeWorktree(item.path, item.branch)}
                       disabled={Boolean(worktreeAction)}
                       title={tr("移除隔离工作区")}
@@ -274,6 +277,7 @@ const WorkspaceGitPanel = ({ workingDirectory, onEditorOpened, active }: { worki
           </span>
           {selected && (
             <button
+              type="button"
               onClick={() => {
                 useAppStore.getState().openEditorFile(selected.path, selected.path.split(/[/\\]/).pop(), { exact: true });
                 onEditorOpened?.();
@@ -286,7 +290,7 @@ const WorkspaceGitPanel = ({ workingDirectory, onEditorOpened, active }: { worki
             </button>
           )}
           {selected && (
-            <button onClick={() => openReview(selected)} className="bg-transparent border rounded cursor-pointer" style={{ borderColor: "var(--border-subtle)", borderRadius: "var(--radius-sm)", color: "var(--text-muted)", fontSize: "var(--text-xs)", padding: "2px 8px" }}>
+            <button type="button" onClick={() => openReview(selected)} className="bg-transparent border rounded cursor-pointer" style={{ borderColor: "var(--border-subtle)", borderRadius: "var(--radius-sm)", color: "var(--text-muted)", fontSize: "var(--text-xs)", padding: "2px 8px" }}>
               {tr("返回审阅")}</button>
           )}
         </div>

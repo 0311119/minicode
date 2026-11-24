@@ -99,7 +99,7 @@ const AppContent = () => {
 
   return (
     <>
-      <SafeBoundary fallback={<div style={{padding: 32, textAlign: 'center'}}>{t("发生错误。")} <button onClick={() => window.location.reload()}>{t("重新加载")}</button></div>}>
+      <SafeBoundary fallback={<div style={{padding: 32, textAlign: 'center'}}>{t("发生错误。")} <button type="button" onClick={() => window.location.reload()}>{t("重新加载")}</button></div>}>
         <WorkbenchShell />
         <McpAppSurfaces />
       </SafeBoundary>

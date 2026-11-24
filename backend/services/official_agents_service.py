@@ -28,25 +28,48 @@ from backend.secret_redaction import redact_secrets
 
 
 PROVIDERS = {
-    "codex": {"name": "Codex", "command": "codex", "protocol": "codex", "args": ["app-server"], "login_mode": "browser", "installation_url": "https://developers.openai.com/codex/cli/"},
-    "claude": {"name": "Claude Code", "command": "claude", "protocol": "claude", "args": [], "login_command": "claude auth login", "installation_url": "https://claude.com/product/claude-code"},
-    "cursor": {"name": "Cursor", "command": "node", "protocol": "cursor", "args": [], "login_mode": "browser", "installation_url": "https://cursor.com/docs/api/sdk/typescript"},
-    "grok": {"name": "Grok Build", "command": "grok", "protocol": "acp", "args": ["--permission-mode", "default", "agent", "stdio"], "login_command": "grok login", "installation_url": "https://x.ai/cli"},
-    "kiro": {"name": "Kiro", "command": "kiro-cli", "protocol": "acp", "args": ["acp", "--agent-engine=v3", "--auth-method=cli"], "login_command": "kiro-cli login", "installation_url": "https://kiro.dev/docs/cli/"},
-    "opencode": {"name": "OpenCode", "command": "opencode", "protocol": "opencode", "args": [], "login_command": "opencode auth login", "installation_url": "https://opencode.ai"},
-    "pi": {"name": "Pi", "command": "pi", "protocol": "pi", "args": ["--mode", "rpc", "--no-session"], "login_command": "pi（启动后使用 /login）", "installation_url": "https://pi.dev"},
-    "antigravity": {"name": "Antigravity", "command": "agy", "protocol": "acp", "args": [], "login_mode": "browser", "installation_url": "https://antigravity.google/docs/getting-started"},
-    "muse": {"name": "Muse Code", "command": "muse", "protocol": "muse", "args": [], "login_command": "muse login", "installation_url": "https://dev.meta.ai/docs/muse-code"},
-    "fx": {"name": "fx", "command": "fx", "protocol": "acp", "args": ["acp"], "login_command": "fx login", "installation_url": "https://fx.sh"},
-    "acp": {"name": "ACP 智能体", "command": "", "protocol": "acp", "args": [], "login_mode": "native", "login_command": "按所选 ACP 智能体的官方说明登录", "installation_url": "https://agentclientprotocol.com/"},
+    "codex": {"name": "Codex", "command": "codex", "protocol": "codex", "args": ["app-server"], "login_mode": "browser", "runtime_kind": "cli", "supports_multi_account": True, "channel_label": "codex CLI · 浏览器授权", "installation_url": "https://developers.openai.com/codex/cli/"},
+    "claude": {"name": "Claude Code", "command": "claude", "protocol": "claude", "args": [], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "claude auth login", "installation_url": "https://claude.com/product/claude-code"},
+    "cursor": {"name": "Cursor", "command": "node", "protocol": "cursor", "args": [], "login_mode": "browser", "runtime_kind": "sdk", "supports_multi_account": True, "channel_label": "官方 SDK · 浏览器授权", "installation_url": "https://cursor.com/docs/api/sdk/typescript"},
+    "grok": {"name": "Grok Build", "command": "grok", "protocol": "acp", "args": ["--permission-mode", "default", "agent", "stdio"], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "grok login", "installation_url": "https://x.ai/cli"},
+    "kiro": {"name": "Kiro", "command": "kiro-cli", "protocol": "acp", "args": ["acp", "--agent-engine=v3", "--auth-method=cli"], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "kiro-cli login", "installation_url": "https://kiro.dev/docs/cli/"},
+    "opencode": {"name": "OpenCode", "command": "opencode", "protocol": "opencode", "args": [], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "opencode auth login", "installation_url": "https://opencode.ai"},
+    "pi": {"name": "Pi", "command": "pi", "protocol": "pi", "args": ["--mode", "rpc", "--no-session"], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "pi（启动后使用 /login）", "installation_url": "https://pi.dev"},
+    "antigravity": {"name": "Antigravity", "command": "agy", "protocol": "acp", "args": [], "login_mode": "browser", "runtime_kind": "cli", "supports_multi_account": True, "can_install_managed": True, "channel_label": "官方托管 CLI (ACP) · Google 授权", "installation_url": "https://antigravity.google/docs/getting-started"},
+    "muse": {"name": "Muse Code", "command": "muse", "protocol": "muse", "args": [], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "muse login", "installation_url": "https://dev.meta.ai/docs/muse-code"},
+    "fx": {"name": "fx", "command": "fx", "protocol": "acp", "args": ["acp"], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "fx login", "installation_url": "https://fx.sh"},
+    "acp": {"name": "ACP 智能体", "command": "", "protocol": "acp", "args": [], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "ACP CLI · 原生认证", "login_command": "按所选 ACP 智能体的官方说明登录", "installation_url": "https://agentclientprotocol.com/"},
 }
 _REMOVED_ENV = {
-    "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_HOME", "CODEX_MANAGED_BY_NPM",
+    "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_WIRE_API", "OPENAI_REASONING_EFFORT",
+    "CODEX_API_KEY", "CODEX_HOME", "CODEX_MANAGED_BY_NPM",
     "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI",
     "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "AGY_ACP_CCPA_PROJECT", "AGY_ACP_ENABLE_OAUTH",
     "GEMINI_HOME", "AGY_ACP_FORCE_FILE_STORAGE", "AGY_CLI_DISABLE_AUTO_UPDATE", "BROWSER",
 }
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+_NO_PROXY_LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def _apply_official_agent_proxy_env(environment: dict[str, str]) -> None:
+    """Align external CLI/SDK proxy env with MiniCode's explicit proxy and preserve loopback OAuth."""
+    explicit_proxy = (
+        environment.get("LLM_PROXY_URL", "").strip()
+        or environment.get("MINICODE_LLM_PROXY_URL", "").strip()
+    )
+    if explicit_proxy:
+        for key in _PROXY_ENV_KEYS:
+            environment[key] = explicit_proxy
+    has_proxy = any(environment.get(key, "").strip() for key in _PROXY_ENV_KEYS)
+    if not has_proxy:
+        return
+    for key in ("NO_PROXY", "no_proxy"):
+        existing = [entry.strip() for entry in environment.get(key, "").split(",") if entry.strip()]
+        for host in _NO_PROXY_LOOPBACK:
+            if host not in existing:
+                existing.append(host)
+        environment[key] = ",".join(existing)
 
 
 class OfficialAgentError(ValueError):
@@ -187,6 +210,10 @@ class OfficialAgentsService:
         return {"connections": [self._snapshot(row) for row in self._read()], "providers": [
             {"id": provider, "name": meta["name"], "installation_url": meta["installation_url"],
              "login_mode": meta.get("login_mode", "terminal"),
+             "runtime_kind": meta.get("runtime_kind", "cli"),
+             "supports_multi_account": bool(meta.get("supports_multi_account", False)),
+             "can_install_managed": bool(meta.get("can_install_managed", False)),
+             "channel_label": meta.get("channel_label", "本机 CLI · 终端登录"),
              **({"login_command": meta["login_command"]} if meta.get("login_command") else {})}
             for provider, meta in PROVIDERS.items()]}
 
@@ -409,6 +436,12 @@ class OfficialAgentsService:
             editor_node = os.environ.get("MINICODE_EDITOR_NODE")
             if editor_node and Path(editor_node).is_file() and os.access(editor_node, os.X_OK):
                 return editor_node
+        if row["provider"] == "antigravity":
+            from backend.services.antigravity_installer import resolve_managed_antigravity
+            managed = resolve_managed_antigravity(self.state_dir)
+            if managed:
+                return managed
+            return shutil.which("agy") or shutil.which("antigravity")
         command = PROVIDERS[row["provider"]]["command"]
         return shutil.which(command) if command else None
 
@@ -423,6 +456,7 @@ class OfficialAgentsService:
         profile.mkdir(parents=True, exist_ok=True, mode=0o700)
         removed = _REMOVED_ENV if row["provider"] in {"codex", "antigravity"} else ({"META_API_KEY"} if row["provider"] == "muse" else set())
         environment = {key: value for key, value in os.environ.items() if key.upper() not in removed}
+        _apply_official_agent_proxy_env(environment)
         if row["provider"] == "codex":
             environment["CODEX_HOME"] = str(profile)
             args = ["app-server"]
@@ -525,12 +559,14 @@ class OfficialAgentsService:
         self._operation(connection_id, operation_id, **changes)
 
     async def start(self, connection_id: str, kind: str, method_id: str | None = None) -> dict:
-        if kind not in {"refresh", "login"}:
+        if kind not in {"refresh", "login", "install"}:
             raise OfficialAgentError("不支持的连接操作。")
         async with self._lock(connection_id):
             row = self.get_connection_config(connection_id)
             if self._closed or not row["enabled"]:
                 raise OfficialAgentError("官方智能体连接已停用。", 409)
+            if kind == "install" and not PROVIDERS[row["provider"]].get("can_install_managed"):
+                raise OfficialAgentError("该智能体暂不支持一键安装托管运行时。", 409)
             if kind == "login" and PROVIDERS[row["provider"]].get("login_mode") not in {"browser", "native"}:
                 raise OfficialAgentError("请在本机终端运行 " + PROVIDERS[row["provider"]]["login_command"] + "，完成后刷新连接。", 409)
             if kind == "login" and row["provider"] == "acp":
@@ -547,9 +583,80 @@ class OfficialAgentsService:
                 raise OfficialAgentError("该连接已有正在进行的操作。", 409)
             return self._start_operation(connection_id, kind, method_id)
 
+    async def install_provider(self, provider: str) -> dict:
+        provider = _text(provider, "智能体类型", limit=100)
+        from backend.official_agents.runtime import supports_execution
+        if provider not in PROVIDERS or not supports_execution(provider):
+            raise OfficialAgentError("不支持的官方智能体类型。")
+        if not PROVIDERS[provider].get("can_install_managed"):
+            raise OfficialAgentError("该智能体暂不支持一键安装托管运行时。", 409)
+        async with self._connect_locks.setdefault(provider, asyncio.Lock()):
+            if self._closed:
+                raise OfficialAgentError("官方智能体连接服务已关闭。", 409)
+            rows = [row for row in self._read() if row["provider"] == provider]
+            def priority(row):
+                task = self._tasks.get(row["id"])
+                return (bool(task is not None and not task.done()),
+                    self._snapshot(row)["can_run"], row["enabled"])
+            if rows:
+                connection_id = max(rows, key=priority)["id"]
+            else:
+                connection_id = (await self.create({"provider": provider}))["connection"]["id"]
+            if not self.get_connection_config(connection_id)["enabled"]:
+                await self.update(connection_id, {"enabled": True})
+            async with self._lock(connection_id):
+                connection = self.get_connection(connection_id)["connection"]
+                pending = self._tasks.get(connection_id)
+                if pending is not None and not pending.done():
+                    return {"connection": connection}
+                return self._start_operation(connection_id, "install")
+
     async def _perform(self, connection_id: str, operation_id: str, kind: str, method_id: str | None = None, *, connect=False) -> None:
         try:
             row = self.get_connection_config(connection_id)
+            if kind == "install":
+                if row["provider"] != "antigravity":
+                    raise OfficialAgentError("该智能体暂不支持一键安装托管运行时。", 409)
+                from backend.services.antigravity_installer import install_managed_antigravity
+                async with asyncio.timeout(1800):
+                    installed = await install_managed_antigravity(
+                        self.state_dir,
+                        on_progress=lambda message: self._operation(connection_id, operation_id, message=message),
+                    )
+                self._publish(
+                    connection_id,
+                    runtime={
+                        "available": True,
+                        "version": installed["version"],
+                        "path": installed["path"],
+                        "installation_url": PROVIDERS[row["provider"]]["installation_url"],
+                    },
+                    error=None,
+                )
+                self._operation(
+                    connection_id,
+                    operation_id,
+                    message=f"正在校验 Antigravity {installed['version']} 连接…",
+                )
+                try:
+                    async with asyncio.timeout(12):
+                        async with self._client(connection_id) as client:
+                            self._operation_clients[connection_id] = client
+                            self._capture_version(connection_id, client)
+                            await self._antigravity_refresh(connection_id, client)
+                    self._finish_operation(connection_id, operation_id, connect=False)
+                except Exception:
+                    self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None, probe_succeeded=False)
+                    self._operation(
+                        connection_id,
+                        operation_id,
+                        status="completed",
+                        authorization_url=None,
+                        requires_code=False,
+                        requires_consent=False,
+                        message=f"Antigravity {installed['version']} 已安装，请点击“登录”完成 Google 授权。",
+                    )
+                return
             binary = self._resolve_binary(row)
             self._publish(connection_id, runtime={"available": binary is not None, "version": None, "path": binary,
                 "installation_url": PROVIDERS[row["provider"]]["installation_url"]})
@@ -899,10 +1006,12 @@ class OfficialAgentsService:
         self._code_waiters[connection_id] = waiter
 
         async def output():
+            prefix = "Open the following link to authenticate the ACP server: "
             while line := await child.stdout.readline():
                 value = line.decode("utf-8", errors="replace").strip()
-                if value.startswith("https://accounts.google.com/"):
-                    url = _authorization_url(value, "antigravity")
+                candidate = value[len(prefix):].strip() if value.startswith(prefix) else value
+                if candidate.startswith("https://accounts.google.com/"):
+                    url = _authorization_url(candidate, "antigravity")
                     self._operation(connection_id, operation_id, authorization_url=url, requires_code=True,
                         message="在 Google 登录后，将 Antigravity 页面显示的代码粘贴到此处。")
 

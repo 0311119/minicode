@@ -1,6 +1,13 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useAppStore } from "../../stores";
 
+function parseDurationMs(raw: string): number {
+  const trimmed = raw.trim();
+  const value = Number.parseFloat(trimmed);
+  if (!Number.isFinite(value) || value < 0) return 0;
+  return trimmed.endsWith("ms") || !trimmed.endsWith("s") ? value : value * 1_000;
+}
+
 /** The activity disclosure retains its body through the closing motion. */
 export function useProcessDisclosure(expanded: boolean, retainMounted = false) {
   const [mounted, setMounted] = useState(expanded);
@@ -26,7 +33,9 @@ export function useProcessDisclosure(expanded: boolean, retainMounted = false) {
       body.style.height = "";
       body.style.opacity = "";
     }
-    if (reducedMotion || !changed) {
+    const style = getComputedStyle(body);
+    const duration = parseDurationMs(style.getPropertyValue("--duration-base"));
+    if (reducedMotion || !changed || typeof body.animate !== "function" || duration <= 0) {
       if (!expanded) {
         if (retainMounted) {
           body.style.height = "0px";
@@ -36,7 +45,6 @@ export function useProcessDisclosure(expanded: boolean, retainMounted = false) {
       return;
     }
     const height = body.getBoundingClientRect().height;
-    const style = getComputedStyle(body);
     if (retainMounted && !expanded) {
       body.style.height = "0px";
       body.style.opacity = "0";
@@ -44,8 +52,11 @@ export function useProcessDisclosure(expanded: boolean, retainMounted = false) {
     const motion = body.animate([
       { height: `${currentFrame?.height ?? (expanded ? 0 : height)}px`, opacity: currentFrame?.opacity ?? (expanded ? 0 : 1) },
       { height: expanded ? `${height}px` : "0px", opacity: expanded ? 1 : 0 },
-    ], { duration: Number.parseFloat(style.getPropertyValue("--duration-base")),
-      easing: style.getPropertyValue("--easing-enter").trim(), fill: "both" });
+    ], {
+      duration,
+      easing: style.getPropertyValue("--easing-enter").trim() || "ease",
+      fill: "both",
+    });
     motion.onfinish = () => {
       if (expanded || retainMounted) motion.cancel();
       else setMounted(false);

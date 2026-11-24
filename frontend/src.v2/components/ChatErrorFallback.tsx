@@ -18,6 +18,7 @@ export const ChatErrorFallback = () => {
         <p className="text-sm" style={{ color: "var(--text-muted)" }}>
           {tr("对话界面遇到错误且无法恢复，请重新加载页面。")}</p>
         <button
+          type="button"
           onClick={handleReload}
           className="px-4 py-2 text-sm font-medium"
           style={{ border: 0, borderRadius: "var(--radius-md)", background: "var(--accent-primary)", color: "var(--text-on-accent)" }}

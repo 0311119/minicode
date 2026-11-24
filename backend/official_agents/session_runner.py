@@ -126,11 +126,16 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
             state.append_thinking(event.data.get("content", ""), {"source": "model"})
         elif event.type == "agent.item":
             state.record_process_item(event.data)
+        elif event.type == "agent.progress":
+            state.record_progress(event.data)
         elif event.type == "done":
             state.record_done(event.data)
         elif event.type == "error":
             state.record_error(event.data)
-        if admitted and not terminal_delivery and event.type in {"item.completed", "tool_call", "tool_result", "error", "approval_request", "request_user_input"}:
+        should_persist_immediately = event.type in {
+            "item.completed", "tool_call", "tool_result", "error", "approval_request", "request_user_input",
+        } or (event.type == "agent.progress" and event.data.get("provider_state") == "reconnecting")
+        if admitted and not terminal_delivery and should_persist_immediately:
             await persist()
         elif admitted and not terminal_delivery and time.monotonic() - last_persist > 0.75:
             await persist()

@@ -212,6 +212,7 @@
 .agent-loop-process-summary-status-label {
   display: inline-block;
   font: inherit;
+  font-variant-numeric: tabular-nums;
 }
 
 .agent-loop-process-summary-failure {

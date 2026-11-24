@@ -1,6 +1,6 @@
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
 import { ArrowUp, Check, Folder, Globe, ListChecks, ShieldAlert, SlidersHorizontal, Square, TerminalSquare, X } from "../lib/icons";
-import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { animate, AnimatePresence, motion, useMotionValue, useTransform } from "motion/react";
 import type { SendButtonState } from "../lib/send-state";
 import { useAppStore } from "../stores";
@@ -91,7 +91,10 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
   const workspaceOverlayHidden = useAppStore((s) => !s.modelsOpen && !s.settingsOpen && !s.skillsMarketplaceOpen && !s.projectsOpen);
   const officialAccounts = useOfficialAccounts(Boolean(isConnected && workspaceOverlayHidden));
   const officialSelection = useOfficialAgentSelection(Boolean(isConnected && workspaceOverlayHidden));
-  const readyOfficialAccounts = (officialAccounts.connections ?? []).filter(isOfficialAccountReady);
+  const readyOfficialAccounts = useMemo(
+    () => (officialAccounts.connections ?? []).filter(isOfficialAccountReady),
+    [officialAccounts.connections],
+  );
   const currentModel = useAppStore((s) => s.currentModel);
   const projectedDefaultModel = useAppStore((s) => s.defaultModelSelection);
   const modelSelectionMode = useAppStore((s) => s.modelSelectionMode);
@@ -451,9 +454,17 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
         ...(nextEffort ? { reasoning_effort: nextEffort } : {}),
       }, owner.activeConversationDraftId ?? undefined);
     } else {
-      if (!getWebSocket()?.sessionId) return;
+      if (!getWebSocket()?.sessionId) {
+        pushToast(tr("无法切换订阅账号：当前未连接到会话"), "warning");
+        return;
+      }
       const ok = await officialSelection.rebind(connection.id, modelId, nextEffort ?? null);
-      if (!ok) return;
+      if (!ok) {
+        if (useAppStore.getState().isStreaming) {
+          pushToast(tr("正在生成回复，完成后再切换订阅账号"), "warning");
+        }
+        return;
+      }
     }
     const current = useAppStore.getState();
     if (current.conversationId !== owner.conversationId || current.activeConversationDraftId !== owner.activeConversationDraftId
@@ -1021,11 +1032,13 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
               {officialAccounts.map(conn => {
                 const connModels = conn.models.length > 0 ? conn.models : [{ id: "", name: tr("默认模型"), reasoning_efforts: [] }];
                 const isConnActive = Boolean(activeOfficialBinding && activeOfficialBinding.connection_id === conn.id);
+                const accountIdentity = conn.auth.label && conn.auth.label !== conn.name ? conn.auth.label : "";
                 return <div key={conn.id} className="composer-model-official-group composer-model-group">
                   <div className="composer-model-group-header">
-                    <span className="composer-model-group-label">
+                    <span className="composer-model-group-label" title={accountIdentity ? `${conn.name} · ${accountIdentity}` : conn.name}>
                       <OfficialAccountIcon provider={conn.provider} name={conn.name} size={14} />
                       <span>{conn.name}</span>
+                      {accountIdentity && <span className="composer-model-group-account">· {accountIdentity}</span>}
                     </span>
                     <span className={isConnActive ? "composer-model-group-status is-active" : "composer-model-group-status is-ok"}>
                       <span className="composer-model-group-dot" aria-hidden="true" />
@@ -1426,6 +1439,7 @@ ContextUsageRing.displayName = "ContextUsageRing";
 
 const ToggleChip = ({ label, active, onClick, disabled = false }: { label: string; active: boolean; onClick: () => void; disabled?: boolean }) => (
   <button
+    type="button"
     onClick={onClick}
     disabled={disabled}
     className="px-2 py-0.5 border cursor-pointer"

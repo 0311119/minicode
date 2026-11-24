@@ -52,7 +52,11 @@ export function groupNavigationItems(ids: string[], previous: NavigationGroup[] 
 }
 
 /** Project a preview only when it is opened, using the transcript's existing final-answer owner. */
-export function threadNavigationItems(messages: ChatMessage[], workspaceRoot: string): ThreadNavigationItem[] {
+export function threadNavigationItems(
+  messages: ChatMessage[],
+  workspaceRoot: string,
+  getLatestMessages?: () => ChatMessage[],
+): ThreadNavigationItem[] {
   const users: { message: ChatMessage; index: number }[] = [];
   for (const [index, message] of messages.entries()) {
     // Queue and asynchronous question responses have their own surfaces; they
@@ -66,7 +70,20 @@ export function threadNavigationItems(messages: ChatMessage[], workspaceRoot: st
     isHeartbeat: message.messageSource?.kind === "scheduled_task",
     getLabel: () => message.content.trim(),
     getPreview: () => {
-      const owned = messages.slice(index, users[position + 1]?.index ?? messages.length);
+      const liveMessages = getLatestMessages?.() ?? messages;
+      const anchorIndex = liveMessages === messages
+        ? index
+        : liveMessages.findIndex((item) => item.id === message.id);
+      if (anchorIndex < 0) return { response: "", outputs: [] };
+      let endIndex = liveMessages.length;
+      for (let cursor = anchorIndex + 1; cursor < liveMessages.length; cursor += 1) {
+        const candidate = liveMessages[cursor];
+        if (candidate.role === "user" && !candidate.queueState && !candidate.asyncRequestId) {
+          endIndex = cursor;
+          break;
+        }
+      }
+      const owned = liveMessages.slice(anchorIndex, endIndex);
       const turns = projectMessagesToTurns(owned, false, workspaceRoot);
       const outputs: ThreadNavigationOutput[] = [];
       for (const turn of turns) {

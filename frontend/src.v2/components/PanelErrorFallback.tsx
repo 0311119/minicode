@@ -20,6 +20,7 @@ export const PanelErrorFallback = ({ panelName, error }: { panelName?: string; e
           {error?.message || tr("此面板遇到错误且无法恢复。")}
         </p>
         <button
+          type="button"
           onClick={handleReload}
           className="px-3 py-1.5 text-xs font-medium"
           style={{ border: "1px solid var(--border-subtle)", borderRadius: "var(--radius-md)", background: "var(--surface-soft)", color: "var(--text-primary)" }}

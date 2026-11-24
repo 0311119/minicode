@@ -880,7 +880,7 @@ describe("SubagentsTab", () => {
     const { container } = render(<SubagentsTab />);
     fireEvent.click(screen.getByRole("button", { name: "打开子智能体任务：检查并修复实现" }));
 
-    expect(await screen.findByText("已处理 6秒")).toBeTruthy();
+    expect(await screen.findByText("用时 6秒")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
     container.querySelectorAll<HTMLButtonElement>("button.agent-loop-timeline-group-title[aria-expanded=\"false\"]").forEach((button) => fireEvent.click(button));
 

@@ -71,7 +71,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   const pendingConversationSwitchId = useAppStore((s) => s.pendingConversationSwitchId);
   const workingDirectory = useAppStore((s) => previewConversationId
     ? conversationWorkspacePath(s.conversations.find(item => item.id === previewConversationId)) : s.workingDirectory);
-  const conversations = useAppStore((s) => s.conversations);
+  const hasVisibleActiveConversationFlag = useAppStore((s) => hasVisibleActiveConversation(conversationId, s.conversations));
   const turnDiff = useAppStore((s) => conversationId ? s.turnDiffs[conversationId] : undefined);
   const [sourceMessage, setSourceMessage] = useState<{ id: string; requestId: string } | null>(null);
   const [revealStatus, setRevealStatus] = useState("");
@@ -131,7 +131,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     programmaticScrollRef.current = false;
   }, []);
 
-  const shouldShowMessages = hasVisibleActiveConversation(conversationId, conversations)
+  const shouldShowMessages = hasVisibleActiveConversationFlag
     || retainedDraftInputs.length > 0
     || Boolean(pendingDraftMessage)
     || (isStreaming && messages.length > 0);
@@ -170,7 +170,22 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   const shouldVirtualize = !searchActive && !sourceMessage && turns.length > MAX_TURNS_WITHOUT_VIRTUALIZATION + 1;
   const historicalTurns = shouldVirtualize ? turns.slice(0, -MAX_TURNS_WITHOUT_VIRTUALIZATION) : [];
   const recentTurns = shouldVirtualize ? turns.slice(-MAX_TURNS_WITHOUT_VIRTUALIZATION) : turns;
-  const navigationItems = useMemo(() => shouldShowMessages ? threadNavigationItems(timelineMessages, workingDirectory) : [], [timelineMessages, workingDirectory, shouldShowMessages]);
+  const latestTimelineMessagesRef = useRef(timelineMessages);
+  latestTimelineMessagesRef.current = timelineMessages;
+  let navigationUserSignature = "";
+  if (shouldShowMessages) {
+    for (const message of timelineMessages) {
+      if (message.role === "user" && !message.queueState && !message.asyncRequestId) {
+        navigationUserSignature += `${message.id}\u0001${message.turnId ?? ""}\u0001${message.messageSource?.kind ?? ""}\u0001${message.content}\u0002`;
+      }
+    }
+  }
+  const navigationItems = useMemo(
+    () => shouldShowMessages
+      ? threadNavigationItems(latestTimelineMessagesRef.current, workingDirectory, () => latestTimelineMessagesRef.current)
+      : [],
+    [navigationUserSignature, workingDirectory, shouldShowMessages],
+  );
   useEffect(() => {
     setSourceMessage(null);
     setRevealStatus("");

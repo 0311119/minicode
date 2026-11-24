@@ -18,6 +18,7 @@ export const ComposerErrorFallback = () => {
         <p className="text-xs" style={{ color: "var(--text-muted)" }}>
           {tr("消息输入框遇到错误，请重新加载页面。")}</p>
         <button
+          type="button"
           onClick={handleReload}
           className="px-3 py-1.5 text-xs font-medium"
           style={{ border: 0, borderRadius: "var(--radius-md)", background: "var(--accent-primary)", color: "var(--text-on-accent)" }}

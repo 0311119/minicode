@@ -8,6 +8,10 @@ export type OfficialAgentProvider = {
   installation_url?: string;
   login_mode?: "browser" | "terminal" | "native";
   login_command?: string;
+  runtime_kind?: "cli" | "sdk";
+  supports_multi_account?: boolean;
+  can_install_managed?: boolean;
+  channel_label?: string;
 };
 export type OfficialAgentAuthMethod = {
   id: string;
@@ -25,7 +29,7 @@ export type OfficialAgentModel = { id: string; name: string; description?: strin
 };
 export type OfficialAgentOperation = {
   id: string;
-  type: "login" | "refresh";
+  type: "login" | "refresh" | "install";
   status: "pending" | "requires_action" | "completed" | "cancelled" | "error";
   authorization_url?: string | null;
   user_code?: string;

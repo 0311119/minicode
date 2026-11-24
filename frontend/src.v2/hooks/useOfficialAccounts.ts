@@ -199,16 +199,47 @@ class OfficialAccountsStore {
     if (connection) { void this.openLoginAuthorization(); this.schedulePoll(); return Promise.resolve(connection); }
     return this.mutate(`connect:${provider}`, "/connect", { provider }, "POST", id);
   };
+  loginConnection = (connectionId: string) => {
+    const connection = this.snapshot.connections.find(row => row.id === connectionId);
+    const id = ++this.intentId;
+    if (connection) this.publish({ loginIntent: { id, provider: connection.provider, connectionId, busy: true }, error: "" });
+    return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/login`, undefined, "POST", id);
+  };
+  addAccount = async (provider: string): Promise<OfficialAgentConnection | undefined> => {
+    const created = await this.mutate(`add:${provider}`, "", { provider }, "POST");
+    if (!created || !this.currentOwner()) return created;
+    const meta = this.snapshot.providers.find(row => row.id === provider);
+    if (meta?.login_mode === "browser") {
+      return await this.loginConnection(created.id) ?? created;
+    }
+    if (provider !== "acp") {
+      return await this.verify(created.id) ?? created;
+    }
+    return created;
+  };
   startLogin = this.login;
-  verify = (connectionId: string) => this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/refresh`, undefined, "POST",
-    this.snapshot.loginIntent?.connectionId === connectionId ? this.snapshot.loginIntent.id : undefined);
+  installRuntime = (connectionId: string) => {
+    this.publish({ error: "" });
+    return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/install`, undefined, "POST");
+  };
+  installProviderRuntime = (provider: string) => {
+    this.publish({ error: "" });
+    return this.mutate(`install:${provider}`, `/providers/${encodeURIComponent(provider)}/install`, undefined, "POST");
+  };
+  verify = (connectionId: string) => {
+    this.publish({ error: "" });
+    return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/refresh`, undefined, "POST",
+      this.snapshot.loginIntent?.connectionId === connectionId ? this.snapshot.loginIntent.id : undefined);
+  };
   logout = (connectionId: string) => this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/logout`);
-  remove = async (connectionId: string) => {
-    if (this.writes.has(connectionId)) return;
-    await this.mutate(connectionId, `/${encodeURIComponent(connectionId)}`, undefined, "DELETE");
-    if (!this.currentOwner() || this.snapshot.error) return;
+  remove = async (connectionId: string): Promise<boolean> => {
+    if (this.writes.has(connectionId)) return false;
+    this.publish({ error: "" });
+    const removed = await this.mutate(connectionId, `/${encodeURIComponent(connectionId)}`, undefined, "DELETE");
+    if (!this.currentOwner() || (this.snapshot.error && !removed)) return false;
     this.updateConnections(this.snapshot.connections.filter(row => row.id !== connectionId), true);
     if (this.snapshot.loginIntent?.connectionId === connectionId) this.dismissLogin();
+    return true;
   };
   loginWithMethod = (connectionId: string, methodId: string) => {
     const connection = this.snapshot.connections.find(row => row.id === connectionId);
@@ -252,8 +283,10 @@ export function useOfficialAccounts(active: boolean) {
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   useEffect(() => { if (active) return store.activate(); }, [active, store]);
   return {
-    ...snapshot, refresh: store.refresh, login: store.login, startLogin: store.startLogin, verify: store.verify,
-    logout: store.logout, remove: store.remove, loginWithMethod: store.loginWithMethod, submitCode: store.submitCode,
+    ...snapshot, refresh: store.refresh, login: store.login, loginConnection: store.loginConnection, addAccount: store.addAccount,
+    installRuntime: store.installRuntime, installProviderRuntime: store.installProviderRuntime,
+    startLogin: store.startLogin, verify: store.verify, logout: store.logout, remove: store.remove,
+    loginWithMethod: store.loginWithMethod, submitCode: store.submitCode,
     respondLogin: store.respondLogin, cancelLogin: store.cancelLogin, dismissLogin: store.dismissLogin, retryOpenLogin: store.retryOpenLogin,
   };
 }

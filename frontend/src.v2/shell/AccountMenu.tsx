@@ -1,14 +1,14 @@
 import {
-  useEffect, useLayoutEffect, useRef, useState,
+  useEffect, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { useI18n } from "../i18n";
+import { useI18n, type Translate, type TranslationKey } from "../i18n";
 import type { DesktopPetState } from "../desktop/runtime";
 import { desktop } from "../desktop/runtime";
 import {
-  ChevronLeft, ChevronRight, Copy, ExternalLink, LockKeyhole, LogIn,
-  LogOut, RefreshCw, SlidersHorizontal, Trash2, UserRound, XCircle,
+  ChevronLeft, ChevronRight, Copy, Download, ExternalLink, LockKeyhole, LogIn,
+  LogOut, Plus, RefreshCw, SlidersHorizontal, Trash2, UserRound, XCircle,
 } from "../lib/icons";
 import { MenuSourceIcon } from "../lib/menu-source-icons";
 import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
@@ -25,16 +25,23 @@ import { usePanelVisible } from "./panelVisibility";
 import "./AccountMenu.css";
 
 type AccountEntry = {
-  id: string;
+  key: string;
+  providerId: string;
   name: string;
+  subtitle?: string;
   provider?: OfficialAgentProvider;
   connection?: OfficialAgentConnection;
+};
+
+type VerifyFeedback = {
+  tone: "ok" | "warn" | "error";
+  text: string;
 };
 
 type MenuView =
   | { kind: "root" }
   | { kind: "accounts" }
-  | { kind: "detail"; providerId: string }
+  | { kind: "detail"; providerId: string; connectionId?: string }
   | { kind: "help" };
 
 function useActiveOfficialConnection(trackSelection = false) {
@@ -49,33 +56,102 @@ function useActiveOfficialConnection(trackSelection = false) {
   const currentProvider = useAppStore(state => state.currentProvider);
   const accounts = useOfficialAccounts(isConnected);
   const officialSelection = useOfficialAgentSelection(trackSelection && isConnected && Boolean(conversationId));
-  const ready = accounts.connections.filter(isOfficialAccountReady);
+  const ready = useMemo(() => accounts.connections.filter(isOfficialAccountReady), [accounts.connections]);
   const activeConnectionId = !conversationId
     ? (draftConnectionId ?? null)
     : (officialSelection.selection?.binding?.connection_id ?? null);
-  const activeConnection =
+  const activeConnection = useMemo(() => (
     (activeConnectionId ? ready.find(row => row.id === activeConnectionId) : undefined)
     ?? (draftProvider ? ready.find(row => row.provider === draftProvider) : undefined)
     ?? (currentProvider ? ready.find(row => row.provider === currentProvider) : undefined)
     ?? ready[0]
-    ?? null;
+    ?? null
+  ), [activeConnectionId, currentProvider, draftProvider, ready]);
   return { ...accounts, activeConnection, activeConnectionId, readyConnections: ready };
 }
 
 function buildAccountEntries(providers: OfficialAgentProvider[], connections: OfficialAgentConnection[]): AccountEntry[] {
-  const seen = new Set<string>();
+  const providerById = new Map(providers.map(provider => [provider.id, provider]));
   const entries: AccountEntry[] = [];
+  const usedConnectionIds = new Set<string>();
+
   for (const provider of providers) {
-    seen.add(provider.id);
-    const connection = connections.find(row => row.provider === provider.id);
-    entries.push({ id: provider.id, name: connection?.name || provider.name || provider.id, provider, connection });
+    const matched = connections.filter(row => row.provider === provider.id);
+    if (matched.length === 0) {
+      entries.push({
+        key: `provider:${provider.id}`,
+        providerId: provider.id,
+        name: provider.name || provider.id,
+        subtitle: provider.channel_label,
+        provider,
+      });
+      continue;
+    }
+    for (const connection of matched) {
+      usedConnectionIds.add(connection.id);
+      entries.push({
+        key: `conn:${connection.id}`,
+        providerId: provider.id,
+        name: connection.name || provider.name || provider.id,
+        subtitle: connection.auth.label || provider.channel_label,
+        provider,
+        connection,
+      });
+    }
   }
+
   for (const connection of connections) {
-    if (seen.has(connection.provider)) continue;
-    seen.add(connection.provider);
-    entries.push({ id: connection.provider, name: connection.name || connection.provider, connection });
+    if (usedConnectionIds.has(connection.id)) continue;
+    const provider = providerById.get(connection.provider);
+    entries.push({
+      key: `conn:${connection.id}`,
+      providerId: connection.provider,
+      name: connection.name || connection.provider,
+      subtitle: connection.auth.label || provider?.channel_label,
+      provider,
+      connection,
+    });
   }
   return entries;
+}
+
+function channelNoteFor(providerId: string, provider: OfficialAgentProvider | undefined, t: Translate): string {
+  if (providerId === "antigravity") {
+    return t("Antigravity 使用官方托管 CLI (ACP) 独立 Google 授权，与 Antigravity 桌面端账号隔离，支持添加多个 Google 账号。");
+  }
+  if (provider?.runtime_kind === "sdk") {
+    return t("通过官方 SDK 与独立凭据存储登录，支持多账号隔离。");
+  }
+  if (provider?.supports_multi_account) {
+    return t("通过本机 CLI 以独立配置目录授权登录，支持多账号切换。");
+  }
+  if (providerId === "acp") {
+    return t("通过本机 ACP CLI 原生认证机制连接。");
+  }
+  return t("复用本机 CLI 当前终端登录状态。");
+}
+
+function summarizeConnectionResult(conn: OfficialAgentConnection, t: Translate): VerifyFeedback {
+  if (isOfficialAccountReady(conn)) {
+    const count = conn.models.length;
+    return {
+      tone: "ok",
+      text: count > 0 ? t("连接验证通过（{count} 个可用模型）", { count }) : t("连接验证通过"),
+    };
+  }
+  if (conn.state === "not_installed" || conn.runtime?.available === false) {
+    return { tone: "warn", text: t("未检测到本机 CLI 程序，请先安装或指定路径") };
+  }
+  if (conn.state === "signed_out" || conn.auth.status === "signed_out") {
+    return { tone: "warn", text: t("已检测到本机 CLI，但尚未登录，请先完成登录") };
+  }
+  const reason = conn.operation?.status === "error"
+    ? (conn.operation.message || conn.error || conn.auth.message)
+    : (conn.error || (conn.auth.status === "error" ? conn.auth.message : ""));
+  if (reason) {
+    return { tone: "error", text: t("验证失败：{reason}", { reason }) };
+  }
+  return { tone: "warn", text: t("已完成检测") };
 }
 
 /** Rail/footer account icon: active official provider icon when ready, settings gear otherwise. */
@@ -135,12 +211,17 @@ export function ProfileAccountMenu({
     connections,
     providers,
     loading,
+    error: accountsError,
     busyConnectionIds,
     activeConnection,
     activeConnectionId,
     readyConnections,
     refresh,
     login,
+    loginConnection,
+    addAccount,
+    installRuntime,
+    installProviderRuntime,
     loginWithMethod,
     verify,
     logout,
@@ -153,11 +234,14 @@ export function ProfileAccountMenu({
   const surfaceRef = useRef<HTMLDivElement>(null);
   const closingRef = useRef(false);
   const triggerRef = useRef(returnFocusTo ?? (document.activeElement as HTMLElement | null));
-  const pendingFocusRef = useRef<"first" | "surface" | { providerId: string } | { rootItem: "accounts" | "help" }>("surface");
+  const pendingFocusRef = useRef<"first" | "surface" | { entryKey: string } | { rootItem: "accounts" | "help" }>("surface");
+  const pendingVerifyRef = useRef<Map<string, { baselineOpId?: string; seenPending: boolean }>>(new Map());
 
   const [view, setView] = useState<MenuView>({ kind: "root" });
   const [placed, setPlaced] = useState(position);
   const [codes, setCodes] = useState<Record<string, string>>({});
+  const [verifyingIds, setVerifyingIds] = useState<Record<string, boolean>>({});
+  const [verifyFeedback, setVerifyFeedback] = useState<Record<string, VerifyFeedback>>({});
 
   const closeMenu = (restoreFocus = false) => {
     if (closingRef.current) return;
@@ -195,7 +279,32 @@ export function ProfileAccountMenu({
     };
   }, [anchor, visible]);
 
-  const entries = buildAccountEntries(providers, connections);
+  const entries = useMemo(() => buildAccountEntries(providers, connections), [providers, connections]);
+
+  // Settle tracked connection verifications once polling delivers the final status.
+  useEffect(() => {
+    if (pendingVerifyRef.current.size === 0) return;
+    for (const [connId, tracker] of Array.from(pendingVerifyRef.current.entries())) {
+      const conn = connections.find(item => item.id === connId);
+      if (!conn) {
+        pendingVerifyRef.current.delete(connId);
+        setVerifyingIds(prev => { const next = { ...prev }; delete next[connId]; return next; });
+        continue;
+      }
+      const op = conn.operation;
+      if (op && op.id !== tracker.baselineOpId && op.status === "pending") {
+        tracker.seenPending = true;
+        continue;
+      }
+      if (op && (op.id !== tracker.baselineOpId || tracker.seenPending) && op.status !== "pending") {
+        pendingVerifyRef.current.delete(connId);
+        setVerifyingIds(prev => { const next = { ...prev }; delete next[connId]; return next; });
+        const result = summarizeConnectionResult(conn, t);
+        setVerifyFeedback(prev => ({ ...prev, [connId]: result }));
+        pushToast(result.text, result.tone === "ok" ? "success" : result.tone === "error" ? "error" : "warning");
+      }
+    }
+  }, [connections, t]);
 
   // Keep menu clamped inside the viewport across drill-down height/width changes.
   useLayoutEffect(() => {
@@ -232,7 +341,7 @@ export function ProfileAccountMenu({
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [position, anchor, side, align, alignOffset, view.kind, entries.length]);
+  }, [position, anchor, side, align, alignOffset, view.kind, view.kind === "detail" ? view.connectionId : "", entries.length]);
 
   useLayoutEffect(() => {
     const el = surfaceRef.current;
@@ -243,9 +352,9 @@ export function ProfileAccountMenu({
       (el.querySelector<HTMLElement>('button[role^="menuitem"]:not(:disabled)') ?? el).focus({ preventScroll: true });
     } else if (typeof targetMode === "object" && "rootItem" in targetMode) {
       el.querySelector<HTMLElement>(`[data-root-item="${targetMode.rootItem}"]`)?.focus({ preventScroll: true });
-    } else if (typeof targetMode === "object" && "providerId" in targetMode) {
-      Array.from(el.querySelectorAll<HTMLElement>("[data-provider-row]"))
-        .find(node => node.dataset.providerRow === targetMode.providerId)
+    } else if (typeof targetMode === "object" && "entryKey" in targetMode) {
+      Array.from(el.querySelectorAll<HTMLElement>("[data-entry-key]"))
+        .find(node => node.dataset.entryKey === targetMode.entryKey)
         ?.focus({ preventScroll: true });
     } else if (!el.contains(document.activeElement)) {
       el.focus({ preventScroll: true });
@@ -253,6 +362,11 @@ export function ProfileAccountMenu({
   }, [view]);
 
   if (!visible) return null;
+
+  const findDetailEntry = (providerId: string, connectionId?: string) => (
+    (connectionId ? entries.find(row => row.connection?.id === connectionId) : undefined)
+    ?? entries.find(row => row.providerId === providerId)
+  );
 
   const enterAccounts = (focusFirst = true) => {
     pendingFocusRef.current = focusFirst ? "first" : "surface";
@@ -262,13 +376,14 @@ export function ProfileAccountMenu({
     pendingFocusRef.current = focusFirst ? "first" : "surface";
     setView({ kind: "help" });
   };
-  const enterDetail = (providerId: string, focusFirst = true) => {
+  const enterDetail = (providerId: string, connectionId?: string, focusFirst = true) => {
     pendingFocusRef.current = focusFirst ? "first" : "surface";
-    setView({ kind: "detail", providerId });
+    setView({ kind: "detail", providerId, connectionId });
   };
   const goBack = () => {
     if (view.kind === "detail") {
-      pendingFocusRef.current = { providerId: view.providerId };
+      const matched = findDetailEntry(view.providerId, view.connectionId);
+      pendingFocusRef.current = { entryKey: matched?.key ?? `provider:${view.providerId}` };
       setView({ kind: "accounts" });
       return;
     }
@@ -292,6 +407,41 @@ export function ProfileAccountMenu({
     void navigator.clipboard?.writeText(text).then(() => {
       pushToast(t(messageKey), "success");
     }).catch(() => {});
+  };
+
+  const triggerVerify = async (conn: OfficialAgentConnection) => {
+    setVerifyFeedback(prev => { const next = { ...prev }; delete next[conn.id]; return next; });
+    setVerifyingIds(prev => ({ ...prev, [conn.id]: true }));
+    pendingVerifyRef.current.set(conn.id, { baselineOpId: conn.operation?.id, seenPending: false });
+    const latest = await verify(conn.id);
+    if (!latest) {
+      pendingVerifyRef.current.delete(conn.id);
+      setVerifyingIds(prev => { const next = { ...prev }; delete next[conn.id]; return next; });
+      const fallback = t("验证失败：{reason}", { reason: accountsError || t("连接失败") });
+      setVerifyFeedback(prev => ({ ...prev, [conn.id]: { tone: "error", text: fallback } }));
+      pushToast(fallback, "error");
+    } else if (!latest.operation || latest.operation.status !== "pending") {
+      pendingVerifyRef.current.delete(conn.id);
+      setVerifyingIds(prev => { const next = { ...prev }; delete next[conn.id]; return next; });
+      const result = summarizeConnectionResult(latest, t);
+      setVerifyFeedback(prev => ({ ...prev, [conn.id]: result }));
+      pushToast(result.text, result.tone === "ok" ? "success" : result.tone === "error" ? "error" : "warning");
+    }
+  };
+
+  const handleInstallRuntime = async (providerId: string, connection?: OfficialAgentConnection) => {
+    const updated = connection ? await installRuntime(connection.id) : await installProviderRuntime(providerId);
+    if (updated) {
+      pushToast(t("已启动 Antigravity 托管运行时安装"), "info");
+      enterDetail(providerId, updated.id, true);
+    }
+  };
+
+  const handleAddAnother = async (providerId: string) => {
+    const created = await addAccount(providerId);
+    if (created) {
+      enterDetail(providerId, created.id, true);
+    }
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -447,42 +597,53 @@ export function ProfileAccountMenu({
         </button>
       </div>
       {renderSeparator("sep-accounts-top")}
+      {accountsError && <p className="mc-account-detail-error" role="alert">{accountsError}</p>}
       <div className="mc-account-list">
         {entries.length === 0 ? (
           <div className="mc-account-empty-note">{t(loading ? "正在连接后端…" : "连接后端后可管理各家订阅授权")}</div>
         ) : entries.map((entry) => {
-          const { id, name, provider, connection } = entry;
+          const { key, providerId, name, subtitle, provider, connection } = entry;
           const ready = Boolean(connection && isOfficialAccountReady(connection));
           const isCurrent = Boolean(connection && activeConnectionId && connection.id === activeConnectionId)
             || (!activeConnectionId && ready && activeConnection?.id === connection?.id);
           const op = connection?.operation;
           const isPending = op?.status === "pending" || op?.status === "requires_action";
           const isLoginPending = isPending && op?.type === "login";
+          const isInstallPending = isPending && op?.type === "install";
           const notInstalled = connection?.state === "not_installed" || connection?.runtime?.available === false;
           const hasError = !ready && !notInstalled && !isPending
             && (connection?.state === "error" || connection?.auth.status === "error" || Boolean(connection?.error));
-          const isDirectBrowserOAuth = !ready && !isPending && !notInstalled && !hasError && provider?.login_mode === "browser";
+          const isDirectBrowserOAuth = !ready && !isPending && !notInstalled && !hasError
+            && provider?.login_mode === "browser"
+            && (!provider?.can_install_managed || Boolean(connection));
 
           return (
             <button
-              key={id}
+              key={key}
               type="button"
               tabIndex={-1}
               role="menuitem"
-              data-provider-row={id}
-              title={connection?.error || connection?.auth.label || provider?.description}
+              data-entry-key={key}
+              data-provider-row={providerId}
+              title={connection?.error || connection?.auth.label || provider?.channel_label || provider?.description}
               className="mc-menu-item mc-account-nav-row"
               onClick={() => {
-                if (isDirectBrowserOAuth) void login(id);
-                enterDetail(id, true);
+                if (isDirectBrowserOAuth) {
+                  if (connection) void loginConnection(connection.id);
+                  else void login(providerId);
+                }
+                enterDetail(providerId, connection?.id, true);
               }}
             >
               <span className="mc-menu-content">
                 <span aria-hidden="true" className="mc-menu-leading-icon mc-account-leading-brand shrink-0"
                   style={{ display: "inline-flex", width: 16, alignItems: "center", justifyContent: "center" }}>
-                  <OfficialAccountIcon provider={id} name={name} size={16} />
+                  <OfficialAccountIcon provider={providerId} name={name} size={16} />
                 </span>
-                <span className="mc-account-menu-name">{name}</span>
+                <span className="mc-account-menu-name-wrap">
+                  <span className="mc-account-menu-name">{name}</span>
+                  {subtitle && <span className="mc-account-menu-sub">{subtitle}</span>}
+                </span>
               </span>
               <span className="mc-account-menu-trailing">
                 {ready ? (
@@ -494,7 +655,9 @@ export function ProfileAccountMenu({
                 ) : isPending ? (
                   <>
                     <span className="mc-account-menu-dot is-pending" aria-hidden="true" />
-                    <span className="mc-account-menu-status is-warning">{t(isLoginPending ? "等待授权" : "正在验证")}</span>
+                    <span className="mc-account-menu-status is-warning">
+                      {t(isInstallPending ? "正在安装运行时…" : isLoginPending ? "等待授权" : "正在验证")}
+                    </span>
                     <ChevronRight size={14} className="mc-account-chevron" aria-hidden="true" />
                   </>
                 ) : notInstalled ? (
@@ -533,20 +696,31 @@ export function ProfileAccountMenu({
     </>
   );
 
-  const renderDetail = (providerId: string) => {
-    const entry = entries.find(row => row.id === providerId);
+  const renderDetail = (providerId: string, connectionId?: string) => {
+    const entry = findDetailEntry(providerId, connectionId);
     const name = entry?.name || providerId;
-    const provider = entry?.provider;
+    const provider = entry?.provider ?? providers.find(item => item.id === providerId);
     const connection = entry?.connection;
     const ready = Boolean(connection && isOfficialAccountReady(connection));
     const isCurrent = Boolean(connection && activeConnectionId && connection.id === activeConnectionId)
       || (!activeConnectionId && ready && activeConnection?.id === connection?.id);
-    const busy = Boolean(connection && busyConnectionIds.includes(connection.id));
+    const busy = Boolean(
+      busyConnectionIds.includes(`connect:${providerId}`)
+      || busyConnectionIds.includes(`add:${providerId}`)
+      || busyConnectionIds.includes(`install:${providerId}`)
+      || (connection && busyConnectionIds.includes(connection.id)),
+    );
     const op = connection?.operation;
     const isPending = op?.status === "pending" || op?.status === "requires_action";
     const isLoginPending = isPending && op?.type === "login";
+    const isInstallPending = isPending && op?.type === "install";
+    const isVerifying = Boolean(
+      (connection && verifyingIds[connection.id])
+      || (isPending && op?.type === "refresh"),
+    );
     const requiresConsent = Boolean(isLoginPending && op?.requires_consent && op?.interaction_id);
     const notInstalled = connection?.state === "not_installed" || connection?.runtime?.available === false;
+    const canInstallManaged = Boolean(provider?.can_install_managed);
     const hasError = !ready && !notInstalled && !isPending
       && (connection?.state === "error" || connection?.auth.status === "error" || Boolean(connection?.error));
     const connectionError = op?.status === "error"
@@ -560,6 +734,7 @@ export function ProfileAccountMenu({
     const installUrl = connection?.runtime.installation_url || provider?.installation_url;
     const opKey = connection && op ? `${connection.id}:${op.id}` : providerId;
     const codeValue = codes[opKey] ?? "";
+    const feedback = connection ? verifyFeedback[connection.id] : undefined;
 
     return (
       <>
@@ -574,14 +749,25 @@ export function ProfileAccountMenu({
         </div>
         {renderSeparator("sep-detail-top")}
         <div className="mc-account-detail-body">
+          {provider?.channel_label && (
+            <div className="mc-account-channel-badge">{t(provider.channel_label as TranslationKey)}</div>
+          )}
+          <p className="mc-account-channel-note">{channelNoteFor(providerId, provider, t)}</p>
+          {accountsError && <p className="mc-account-detail-error" role="alert">{accountsError}</p>}
+          {feedback && !isPending && !isVerifying && (
+            <p className="mc-account-feedback" data-tone={feedback.tone} role="status">{feedback.text}</p>
+          )}
+
           {isPending && connection && op ? (
             <>
               <div className="mc-account-detail-status">
                 <span className="mc-account-menu-dot is-pending" aria-hidden="true" />
-                <span className="mc-account-menu-status is-warning">{t(isLoginPending ? "等待授权" : "正在验证")}</span>
+                <span className="mc-account-menu-status is-warning">
+                  {t(isInstallPending ? "正在安装运行时…" : isLoginPending ? "等待授权" : "正在验证")}
+                </span>
               </div>
               <p className="mc-account-detail-note">
-                {op.message || t(isLoginPending ? "正在等待官方账号登录…" : "正在验证连接…")}
+                {op.message || t(isInstallPending ? "正在安装运行时…" : isLoginPending ? "正在等待官方账号登录…" : "正在验证连接…")}
               </p>
               {requiresConsent && op.interaction_id ? (
                 <div className="mc-account-inline-actions">
@@ -634,13 +820,17 @@ export function ProfileAccountMenu({
                   </button>
                 </form>
               )}
-              <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
-                onClick={() => void verify(connection.id)}>
-                <span className="mc-menu-content">
-                  <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><RefreshCw size={15} /></span>
-                  <span className="flex-fill truncate">{t("验证连接")}</span>
-                </span>
-              </button>
+              {!isInstallPending && (
+                <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy || isVerifying}
+                  onClick={() => void triggerVerify(connection)}>
+                  <span className="mc-menu-content">
+                    <span aria-hidden="true" className="mc-menu-leading-icon shrink-0">
+                      <RefreshCw size={15} className={isVerifying ? "mc-account-spin" : undefined} />
+                    </span>
+                    <span className="flex-fill truncate">{t(isVerifying ? "正在验证…" : "验证连接")}</span>
+                  </span>
+                </button>
+              )}
               {isLoginPending && (
                 <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" style={{ color: "var(--state-danger)" }}
                   disabled={busy} onClick={() => void cancelLogin(connection.id, op.id)}>
@@ -662,13 +852,24 @@ export function ProfileAccountMenu({
               </div>
               {connection.auth.label && <p className="mc-account-detail-identity">{connection.auth.label}</p>}
               <p className="mc-account-detail-note">{t("可在输入框模型栏直接切换该账号的模型。")}</p>
-              <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
-                onClick={() => void verify(connection.id)}>
+              <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy || isVerifying}
+                onClick={() => void triggerVerify(connection)}>
                 <span className="mc-menu-content">
-                  <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><RefreshCw size={15} /></span>
-                  <span className="flex-fill truncate">{t("刷新模型")}</span>
+                  <span aria-hidden="true" className="mc-menu-leading-icon shrink-0">
+                    <RefreshCw size={15} className={isVerifying ? "mc-account-spin" : undefined} />
+                  </span>
+                  <span className="flex-fill truncate">{t(isVerifying ? "正在验证…" : "刷新模型")}</span>
                 </span>
               </button>
+              {provider?.supports_multi_account && (
+                <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
+                  onClick={() => void handleAddAnother(providerId)}>
+                  <span className="mc-menu-content">
+                    <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><Plus size={15} /></span>
+                    <span className="flex-fill truncate">{t("添加另一个账号")}</span>
+                  </span>
+                </button>
+              )}
               {connection.auth.supports_logout !== false && (
                 <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
                   onClick={() => void logout(connection.id)}>
@@ -679,7 +880,7 @@ export function ProfileAccountMenu({
                 </button>
               )}
               <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" style={{ color: "var(--state-danger)" }}
-                disabled={busy} onClick={() => void remove(connection.id).then(() => goBack())}>
+                disabled={busy} onClick={() => void remove(connection.id).then(ok => { if (ok) goBack(); })}>
                 <span className="mc-menu-content">
                   <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><Trash2 size={15} /></span>
                   <span className="flex-fill truncate">{t("移除连接")}</span>
@@ -691,7 +892,18 @@ export function ProfileAccountMenu({
               <div className="mc-account-detail-status">
                 <span className="mc-account-menu-status">{t("未安装")}</span>
               </div>
-              <p className="mc-account-detail-note">{t("本机未检测到 CLI，安装后点击重新检测即可。")}</p>
+              <p className="mc-account-detail-note">
+                {t(canInstallManaged
+                  ? "请先点击下方按钮一键安装官方托管 CLI，安装后直接授权登录即可；与桌面端应用账号完全隔离。"
+                  : "本机未检测到 CLI，安装后点击重新检测即可。")}
+              </p>
+              {canInstallManaged && (
+                <button type="button" role="menuitem" className="mc-account-inline-btn is-primary mc-account-primary-action"
+                  disabled={busy} onClick={() => void handleInstallRuntime(providerId, connection)}>
+                  <Download size={13} aria-hidden="true" />
+                  <span>{t("一键安装运行时")}</span>
+                </button>
+              )}
               {installUrl && (
                 <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row"
                   onClick={() => void openPreferredWebLink(installUrl)}>
@@ -701,13 +913,24 @@ export function ProfileAccountMenu({
                   </span>
                 </button>
               )}
-              <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
-                onClick={() => { if (connection) void verify(connection.id); else void refresh(); }}>
+              <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy || isVerifying}
+                onClick={() => { if (connection) void triggerVerify(connection); else void refresh(); }}>
                 <span className="mc-menu-content">
-                  <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><RefreshCw size={15} /></span>
-                  <span className="flex-fill truncate">{t("重新检测")}</span>
+                  <span aria-hidden="true" className="mc-menu-leading-icon shrink-0">
+                    <RefreshCw size={15} className={isVerifying ? "mc-account-spin" : undefined} />
+                  </span>
+                  <span className="flex-fill truncate">{t(isVerifying ? "正在验证…" : "重新检测")}</span>
                 </span>
               </button>
+              {connection && (
+                <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" style={{ color: "var(--state-danger)" }}
+                  disabled={busy} onClick={() => void remove(connection.id).then(ok => { if (ok) goBack(); })}>
+                  <span className="mc-menu-content">
+                    <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><Trash2 size={15} /></span>
+                    <span className="flex-fill truncate">{t("移除连接")}</span>
+                  </span>
+                </button>
+              )}
             </>
           ) : (
             <>
@@ -730,9 +953,16 @@ export function ProfileAccountMenu({
                 </>
               ) : (
                 <>
+                  {canInstallManaged && !connection && (
+                    <button type="button" role="menuitem" className="mc-account-inline-btn is-primary mc-account-primary-action"
+                      disabled={busy} onClick={() => void handleInstallRuntime(providerId)}>
+                      <Download size={13} aria-hidden="true" />
+                      <span>{t("一键安装运行时")}</span>
+                    </button>
+                  )}
                   {provider?.login_mode === "browser" && (
                     <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
-                      onClick={() => void login(providerId)}>
+                      onClick={() => { if (connection) void loginConnection(connection.id); else void login(providerId); }}>
                       <span className="mc-menu-content">
                         <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><LogIn size={15} /></span>
                         <span className="flex-fill truncate">{t("授权登录")}</span>
@@ -758,26 +988,37 @@ export function ProfileAccountMenu({
                           <Copy size={12} aria-hidden="true" />
                           <span>{t("复制命令")}</span>
                         </button>
-                        <button type="button" role="menuitem" className="mc-account-inline-btn is-primary" disabled={busy}
-                          onClick={() => { if (connection) void verify(connection.id); else void login(providerId); }}>
-                          <RefreshCw size={12} aria-hidden="true" />
-                          <span>{t("检测本机登录")}</span>
+                        <button type="button" role="menuitem" className="mc-account-inline-btn is-primary" disabled={busy || isVerifying}
+                          onClick={() => { if (connection) void triggerVerify(connection); else void login(providerId); }}>
+                          <RefreshCw size={12} className={isVerifying ? "mc-account-spin" : undefined} aria-hidden="true" />
+                          <span>{t(isVerifying ? "正在验证…" : "检测本机登录")}</span>
                         </button>
                       </div>
                     </div>
                   )}
                   {!terminalCommand && provider?.login_mode !== "browser" && (
-                    <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
-                      onClick={() => { if (connection) void verify(connection.id); else void login(providerId); }}>
+                    <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy || isVerifying}
+                      onClick={() => { if (connection) void triggerVerify(connection); else void login(providerId); }}>
                       <span className="mc-menu-content">
-                        <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><RefreshCw size={15} /></span>
-                        <span className="flex-fill truncate">{t("验证连接")}</span>
+                        <span aria-hidden="true" className="mc-menu-leading-icon shrink-0">
+                          <RefreshCw size={15} className={isVerifying ? "mc-account-spin" : undefined} />
+                        </span>
+                        <span className="flex-fill truncate">{t(isVerifying ? "正在验证…" : "验证连接")}</span>
+                      </span>
+                    </button>
+                  )}
+                  {connection && provider?.supports_multi_account && (
+                    <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
+                      onClick={() => void handleAddAnother(providerId)}>
+                      <span className="mc-menu-content">
+                        <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><Plus size={15} /></span>
+                        <span className="flex-fill truncate">{t("添加另一个账号")}</span>
                       </span>
                     </button>
                   )}
                   {connection && (
                     <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" style={{ color: "var(--state-danger)" }}
-                      disabled={busy} onClick={() => void remove(connection.id).then(() => goBack())}>
+                      disabled={busy} onClick={() => void remove(connection.id).then(ok => { if (ok) goBack(); })}>
                       <span className="mc-menu-content">
                         <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><Trash2 size={15} /></span>
                         <span className="flex-fill truncate">{t("移除连接")}</span>
@@ -806,7 +1047,7 @@ export function ProfileAccountMenu({
     : view.kind === "help"
       ? t("帮助")
       : view.kind === "detail"
-        ? (entries.find(row => row.id === view.providerId)?.name || view.providerId)
+        ? (findDetailEntry(view.providerId, view.connectionId)?.name || view.providerId)
         : anchor?.textContent ?? t("打开个人资料菜单");
 
   return createPortal(
@@ -826,7 +1067,7 @@ export function ProfileAccountMenu({
     >
       {view.kind === "root" && renderRoot()}
       {view.kind === "accounts" && renderAccounts()}
-      {view.kind === "detail" && renderDetail(view.providerId)}
+      {view.kind === "detail" && renderDetail(view.providerId, view.connectionId)}
       {view.kind === "help" && renderHelp()}
     </div>,
     document.body,

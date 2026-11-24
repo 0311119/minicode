@@ -68,7 +68,10 @@ it("keeps drafts during background login polling and only renders verified model
   current = { ...current, auth: { status: "signed_in", message: "Official account verified" }, models: [{ id: "real-model", name: "Returned model" }], operation: { id: "login-1", type: "login", status: "completed" } };
   await act(async () => view.rerender(<OfficialAgentsSettings active />));
   expect(screen.getByText("已登录")).toBeTruthy();
-  expect(screen.getAllByText("Returned model").length).toBeGreaterThan(0);
+  const summaryRow = screen.getByRole("button", { name: "Work account", exact: true });
+  expect(within(summaryRow).getByText("1 个模型")).toBeTruthy();
+  expect(screen.queryByText("可用模型")).toBeNull();
+  expect(screen.queryByRole("button", { name: "智能体目录" })).toBeNull();
   expect(screen.getByRole("textbox", { name: "账号名称" })).toHaveProperty("value", "Unsaved custom name");
 });
 
@@ -261,4 +264,84 @@ it("shows a server authentication failure even before account details are opened
   const row = await screen.findByRole("button", { name: "Work account", exact: true });
   expect(row.getAttribute("aria-expanded")).toBe("false");
   expect(screen.getByRole("alert").textContent).toBe("Official session expired");
+});
+
+it("renders provider icons in the add-account menu, managed install button, and verify feedback", async () => {
+  const antigravityProvider = {
+    id: "antigravity",
+    name: "Antigravity",
+    login_mode: "browser" as const,
+    can_install_managed: true,
+    channel_label: "官方托管 CLI (ACP) · Google 授权",
+    installation_url: "https://antigravity.google/docs/getting-started",
+  };
+  let current = {
+    ...connection,
+    id: "ag-1",
+    provider: "antigravity",
+    name: "Antigravity",
+    state: "not_installed" as const,
+    runtime: { available: false, installation_url: "https://antigravity.google/docs/getting-started" },
+    auth: { status: "signed_out" as const },
+  };
+  fixture.fetch.mockImplementation(async (url, init) => {
+    if (init?.method === "POST" && url.pathname === "/api/official-agents") {
+      return response({ connection: current });
+    }
+    if (init?.method === "POST" && url.pathname.endsWith("/install")) {
+      current = {
+        ...current,
+        state: "checking",
+        operation: { id: "install-1", type: "install" as const, status: "pending" as const, message: "正在下载 Antigravity…" },
+      };
+      return response({ connection: current });
+    }
+    if (init?.method === "POST" && url.pathname.endsWith("/refresh")) {
+      current = {
+        ...current,
+        state: "signed_out",
+        runtime: { available: true, version: "1.5.16" },
+        operation: { id: "refresh-2", type: "refresh" as const, status: "requires_action" as const, message: "尚未登录" },
+      };
+      return response({ connection: current });
+    }
+    return response({ providers: [antigravityProvider], connections: [current] });
+  });
+  render(<OfficialAgentsSettings active />);
+  await screen.findByRole("button", { name: "Antigravity", exact: true });
+  fireEvent.click(screen.getByRole("button", { name: /^添加官方智能体账号，/ }));
+  const option = await screen.findByRole("option", { name: /Antigravity/ });
+  expect(option.querySelector(".mc-select-option-icon")?.innerHTML).toBeTruthy();
+  fireEvent.click(option);
+  const verifyBtn = await screen.findByRole("button", { name: "验证连接" });
+  fireEvent.click(verifyBtn);
+  await screen.findByText("已检测到本机 CLI，但尚未登录，请先完成登录");
+});
+
+it("triggers managed runtime installation from not_installed state", async () => {
+  const antigravityProvider = {
+    id: "antigravity",
+    name: "Antigravity",
+    login_mode: "browser" as const,
+    can_install_managed: true,
+    channel_label: "官方托管 CLI (ACP) · Google 授权",
+    installation_url: "https://antigravity.google/docs/getting-started",
+  };
+  const uninstalled = {
+    ...connection,
+    id: "ag-2",
+    provider: "antigravity",
+    name: "Antigravity",
+    state: "not_installed" as const,
+    runtime: { available: false, installation_url: "https://antigravity.google/docs/getting-started" },
+    auth: { status: "signed_out" as const },
+  };
+  fixture.fetch.mockImplementation(async (_url, init) => init?.method === "POST"
+    ? response({ connection: { ...uninstalled, state: "checking", operation: { id: "inst-1", type: "install", status: "pending", message: "正在下载…" } } })
+    : response({ providers: [antigravityProvider], connections: [uninstalled] }));
+  render(<OfficialAgentsSettings active />);
+  const row = await screen.findByRole("button", { name: "Antigravity", exact: true });
+  fireEvent.click(row);
+  fireEvent.click(screen.getByRole("button", { name: "一键安装运行时" }));
+  await waitFor(() => expect(writes()[0][0].pathname).toBe("/api/official-agents/ag-2/install"));
 });
