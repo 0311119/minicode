@@ -165,7 +165,7 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
         <div className="official-agent-summary">
           <button type="button" className="official-agent-disclosure" aria-label={connection.name} aria-expanded={isExpanded} aria-controls={panelId} disabled={busy === connection.id}
             onClick={() => setExpanded(rows => ({ ...rows, [connection.id]: !isExpanded }))}>
-            <OfficialAccountIcon provider={providerName} name={connection.name} size={16} />
+            <OfficialAccountIcon provider={connection.provider} name={connection.name} size={16} />
             <span className="official-agent-name">{connection.name}</span>
             {currentConnectionId === connection.id && <span className="official-agent-status">{tr("当前对话")}</span>}
             <span className="official-agent-status">{status}</span>

@@ -186,3 +186,54 @@ it("keeps activeRailDestinationId on settings or settings-entered plugins and on
   expect(within(remountedRail).getByRole("button", { name: "插件" }).getAttribute("aria-current")).toBeNull();
   expect(within(remountedRail).getByRole("button", { name: "首页" }).getAttribute("aria-current")).toBeNull();
 });
+
+it("drills down within one surface, renders all 11 brand icons, and starts browser OAuth inline", async () => {
+  fixture.available = false;
+  const providers = [
+    { id: "codex", name: "Codex", login_mode: "browser" },
+    { id: "claude", name: "Claude Code", login_mode: "terminal", login_command: "claude auth login" },
+    { id: "cursor", name: "Cursor", login_mode: "browser" },
+    { id: "grok", name: "Grok Build", login_mode: "terminal", login_command: "grok login" },
+    { id: "kiro", name: "Kiro", login_mode: "terminal" },
+    { id: "opencode", name: "OpenCode", login_mode: "terminal" },
+    { id: "pi", name: "Pi", login_mode: "terminal" },
+    { id: "antigravity", name: "Antigravity", login_mode: "browser" },
+    { id: "muse", name: "Muse Code", login_mode: "terminal" },
+    { id: "fx", name: "fx", login_mode: "terminal" },
+    { id: "acp", name: "ACP 智能体", login_mode: "native" },
+  ];
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/official-agents/connect") && init?.method === "POST") {
+      return Response.json({
+        connection: {
+          id: "conn-agy", provider: "antigravity", name: "Antigravity", binary_path: "agy",
+          enabled: true, can_run: false, state: "checking", runtime: { available: true },
+          auth: { status: "signed_out" }, models: [],
+          operation: { id: "op-1", type: "login", status: "pending", authorization_url: "https://accounts.google.com/o/oauth2/auth", message: "请在浏览器完成 Google 授权" },
+        },
+      });
+    }
+    return Response.json({
+      providers,
+      connections: [{
+        id: "conn-codex", provider: "codex", name: "Codex", binary_path: "codex",
+        enabled: true, can_run: true, state: "ready", runtime: { available: true },
+        auth: { status: "signed_in", label: "me@example.com" }, models: [{ id: "gpt-5.4", name: "GPT-5.4" }],
+      }],
+    });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  useAppStore.setState({ isConnected: true });
+  render(<NavigationRail />);
+  openProfile();
+  fireEvent.click(screen.getByRole("menuitem", { name: "订阅账号" }));
+  await waitFor(() => expect(document.querySelectorAll(".mc-account-list [data-official-account-brand]")).toHaveLength(11));
+  expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1);
+  fireEvent.click(screen.getByRole("menuitem", { name: /Antigravity/ }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "返回订阅账号" })).toBeTruthy());
+  expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith("/api/official-agents/connect") && init?.method === "POST")).toBe(true);
+  expect(await screen.findByRole("menuitem", { name: "打开授权页面" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "返回订阅账号" }));
+  expect(screen.getByRole("button", { name: "返回上一级" })).toBeTruthy();
+});

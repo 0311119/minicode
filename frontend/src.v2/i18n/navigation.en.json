@@ -187,5 +187,17 @@
   "官方订阅": "Official subscriptions",
   "API 服务模型": "API provider models",
   "正在等待官方账号登录…": "Waiting for official account sign-in…",
-  "正在验证连接…": "Checking connection…"
+  "正在验证连接…": "Checking connection…",
+  "返回上一级": "Back",
+  "返回订阅账号": "Back to subscription accounts",
+  "{count} 已登录": "{count} signed in",
+  "当前生效": "Active",
+  "检测本机登录": "Check local login",
+  "粘贴授权代码": "Paste authorization code",
+  "已复制设备代码": "Device code copied",
+  "在终端执行以下命令登录，完成后点击验证连接：": "Run this command in terminal to sign in, then click Verify:",
+  "本机未检测到 CLI，安装后点击重新检测即可。": "CLI not found locally. Install it and click Re-check.",
+  "可在输入框模型栏直接切换该账号的模型。": "Switch to this account's models directly in the composer model picker.",
+  "需先配置 ACP 智能体的启动命令。": "Configure the ACP agent launch command first.",
+  "前往配置 ACP…": "Configure ACP…"
 }

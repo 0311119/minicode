@@ -1,5 +1,5 @@
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
-import { ArrowUp, Check, Folder, Globe, ListChecks, ShieldAlert, Square, TerminalSquare, X } from "../lib/icons";
+import { ArrowUp, Check, Folder, Globe, ListChecks, ShieldAlert, SlidersHorizontal, Square, TerminalSquare, X } from "../lib/icons";
 import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { animate, AnimatePresence, motion, useMotionValue, useTransform } from "motion/react";
 import type { SendButtonState } from "../lib/send-state";
@@ -89,8 +89,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
   const workingDirectory = useAppStore((s) => s.workingDirectory);
   const isConnected = useAppStore((s) => Boolean(s.isConnected));
   const workspaceOverlayHidden = useAppStore((s) => !s.modelsOpen && !s.settingsOpen && !s.skillsMarketplaceOpen && !s.projectsOpen);
-  const wsSessionId = getWebSocket()?.sessionId;
-  const officialAccounts = useOfficialAccounts(Boolean(isConnected && wsSessionId && workspaceOverlayHidden));
+  const officialAccounts = useOfficialAccounts(Boolean(isConnected && workspaceOverlayHidden));
   const officialSelection = useOfficialAgentSelection(Boolean(isConnected && workspaceOverlayHidden));
   const readyOfficialAccounts = (officialAccounts.connections ?? []).filter(isOfficialAccountReady);
   const currentModel = useAppStore((s) => s.currentModel);
@@ -443,16 +442,16 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
       : undefined;
     const nextEffort = (sameModelExisting && levels.includes(sameModelExisting as EffortLevel) ? sameModelExisting : undefined)
       ?? (preferredEffort && levels.includes(preferredEffort) ? preferredEffort : levels[0]);
-    if (!owner.conversationId && owner.activeConversationDraftId) {
+    if (!owner.conversationId) {
       editConversationDraftOfficialAccount({
         connectionId: connection.id,
         provider: connection.provider,
         label: connection.name || connection.provider,
         model: modelId,
         ...(nextEffort ? { reasoning_effort: nextEffort } : {}),
-      }, owner.activeConversationDraftId);
+      }, owner.activeConversationDraftId ?? undefined);
     } else {
-      if (!owner.conversationId || !getWebSocket()?.sessionId) return;
+      if (!getWebSocket()?.sessionId) return;
       const ok = await officialSelection.rebind(connection.id, modelId, nextEffort ?? null);
       if (!ok) return;
     }
@@ -526,6 +525,10 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
   const modelLabel = activeOfficialBinding
     ? formatModelLabel(activeOfficialModel?.name || activeOfficialBinding.model || activeOfficialBinding.label || tr("默认模型"))
     : formatModelLabel(availableModelLabels[currentModel] || currentModel, tr("选择模型"));
+  const activeOfficialSourceLabel = activeOfficialBinding ? (activeOfficialConnection?.name || activeOfficialBinding.label) : "";
+  const modelBaseTitle = activeOfficialSourceLabel
+    ? `${activeOfficialSourceLabel} · ${activeOfficialModel?.name || activeOfficialBinding?.model || modelLabel}`
+    : (currentModel || tr("选择模型"));
   const selectableModels = selectableModelsForProvider(
     availableModels,
     currentModel,
@@ -713,11 +716,19 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
             aria-expanded={modelOpen}
             disabled={Boolean(pendingConversationSwitchId) || draftControlsBusy}
             aria-haspopup="menu"
-            title={unavailableMessage ? tr(unavailableMessage) : showReasoningEffort ? effortTitle : activeOfficialBinding?.model || currentModel || tr("选择模型")}
+            title={unavailableMessage ? tr(unavailableMessage) : showReasoningEffort ? effortTitle : modelBaseTitle}
           >
             <span className="composer-model-trigger-stack">
               <span className="composer-model-trigger-copy" aria-hidden={modelOpen && activeModelView === "simple" || undefined}
                 data-placeholder={modelOpen && activeModelView === "simple"}>
+                {activeOfficialBinding && (
+                  <OfficialAccountIcon
+                    provider={activeOfficialBinding.provider}
+                    name={activeOfficialSourceLabel}
+                    size={14}
+                    className="composer-model-trigger-icon"
+                  />
+                )}
                 <span className="composer-model-trigger-label">{modelLabel}</span>
                 {showReasoningEffort && <span className="composer-model-trigger-effort" data-effort={displayedEffort}>{effortLabel}</span>}
               </span>
@@ -826,7 +837,7 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
   modelLabel: string;
   currentModel: string;
   selectionMode: "default" | "model" | null;
-  activeOfficialBinding?: { connection_id: string; model: string } | null;
+  activeOfficialBinding?: { connection_id: string; provider: string; label: string; model: string } | null;
   defaultAvailable: boolean;
   models: string[];
   labels: Record<string, string>;
@@ -970,6 +981,14 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
               <button type="button" role="menuitem" aria-label={tr("选择模型")} className="composer-model-view-toggle"
                 onClick={() => onViewChange("advanced")}>
                 <span className="composer-model-view-toggle-content">
+                  {activeOfficialBinding && (
+                    <OfficialAccountIcon
+                      provider={activeOfficialBinding.provider}
+                      name={activeOfficialBinding.label}
+                      size={14}
+                      className="composer-model-trigger-icon"
+                    />
+                  )}
                   <span className="composer-model-view-model">{modelLabel}</span>
                   <span className="composer-effort-value" data-effort={selectedEffort.id}>{selectedEffort.label}</span>
                   <svg className="composer-model-view-chevron" width={12} height={12} viewBox="0 0 12 12" fill="none" aria-hidden="true" data-source-icon="chevron-right-md-light-12">
@@ -1001,16 +1020,22 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
               <div className="composer-model-menu-heading">{tr("选择模型")}</div>
               {officialAccounts.map(conn => {
                 const connModels = conn.models.length > 0 ? conn.models : [{ id: "", name: tr("默认模型"), reasoning_efforts: [] }];
-                return <div key={conn.id} className="composer-model-official-group">
-                  <div className="composer-model-menu-heading" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <OfficialAccountIcon provider={conn.provider} name={conn.name} size={13} />
-                    <span>{conn.name}</span>
+                const isConnActive = Boolean(activeOfficialBinding && activeOfficialBinding.connection_id === conn.id);
+                return <div key={conn.id} className="composer-model-official-group composer-model-group">
+                  <div className="composer-model-group-header">
+                    <span className="composer-model-group-label">
+                      <OfficialAccountIcon provider={conn.provider} name={conn.name} size={14} />
+                      <span>{conn.name}</span>
+                    </span>
+                    <span className={isConnActive ? "composer-model-group-status is-active" : "composer-model-group-status is-ok"}>
+                      <span className="composer-model-group-dot" aria-hidden="true" />
+                      <span>{isConnActive ? tr("当前生效") : "OK"}</span>
+                    </span>
                   </div>
                   {connModels.map(item => {
                     const isOfficialSelected = Boolean(
-                      activeOfficialBinding
-                      && activeOfficialBinding.connection_id === conn.id
-                      && activeOfficialBinding.model === item.id,
+                      isConnActive
+                      && activeOfficialBinding!.model === item.id,
                     );
                     return (
                       <button key={`${conn.id}:${item.id}`} type="button" role="menuitemradio" aria-checked={isOfficialSelected}
@@ -1029,26 +1054,39 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
                   })}
                 </div>;
               })}
-              {officialAccounts.length > 0 && (models.length > 0 || defaultAvailable) && (
-                <div className="composer-model-menu-heading">{tr("API 服务模型")}</div>
+              {(models.length > 0 || defaultAvailable) && (
+                <div className={officialAccounts.length > 0 ? "composer-model-group" : undefined}>
+                  {officialAccounts.length > 0 && (
+                    <div className="composer-model-group-header">
+                      <span className="composer-model-group-label">
+                        <SlidersHorizontal size={13} aria-hidden="true" />
+                        <span>{tr("API 服务模型")}</span>
+                      </span>
+                      <span className={!activeOfficialBinding ? "composer-model-group-status is-active" : "composer-model-group-status is-ok"}>
+                        <span className="composer-model-group-dot" aria-hidden="true" />
+                        <span>{!activeOfficialBinding ? tr("当前生效") : "OK"}</span>
+                      </span>
+                    </div>
+                  )}
+                  {defaultAvailable && <button type="button" role="menuitemradio" aria-checked={!activeOfficialBinding && selectionMode === "default"}
+                    aria-label={tr("默认")} className="composer-model-option" onClick={() => onModelSelect({ mode: "default" })}>
+                    <span className="composer-model-option-copy"><span className="composer-model-option-label">{tr("默认")}</span>
+                      <span className="composer-model-default-description">{tr("推荐模型集")}</span></span>
+                    <CheckmarkLarge size={16} style={{ visibility: !activeOfficialBinding && selectionMode === "default" ? "visible" : "hidden" }} aria-hidden="true" />
+                  </button>}
+                  {models.map(model => {
+                    const isApiSelected = !activeOfficialBinding && model === currentModel && selectionMode !== "default";
+                    return (
+                      <button key={model} type="button" role="menuitemradio"
+                        aria-checked={isApiSelected} className="composer-model-option"
+                        onClick={() => onModelSelect({ mode: "model", model })}>
+                        <span className="composer-model-option-label" title={model}>{formatModelLabel(labels[model] || model)}</span>
+                        <CheckmarkLarge size={16} aria-hidden="true" style={{ visibility: isApiSelected ? "visible" : "hidden" }} />
+                      </button>
+                    );
+                  })}
+                </div>
               )}
-              {defaultAvailable && <button type="button" role="menuitemradio" aria-checked={!activeOfficialBinding && selectionMode === "default"}
-                aria-label={tr("默认")} className="composer-model-option" onClick={() => onModelSelect({ mode: "default" })}>
-                <span className="composer-model-option-copy"><span className="composer-model-option-label">{tr("默认")}</span>
-                  <span className="composer-model-default-description">{tr("推荐模型集")}</span></span>
-                <CheckmarkLarge size={16} style={{ visibility: !activeOfficialBinding && selectionMode === "default" ? "visible" : "hidden" }} aria-hidden="true" />
-              </button>}
-              {models.map(model => {
-                const isApiSelected = !activeOfficialBinding && model === currentModel && selectionMode !== "default";
-                return (
-                  <button key={model} type="button" role="menuitemradio"
-                    aria-checked={isApiSelected} className="composer-model-option"
-                    onClick={() => onModelSelect({ mode: "model", model })}>
-                    <span className="composer-model-option-label" title={model}>{formatModelLabel(labels[model] || model)}</span>
-                    <CheckmarkLarge size={16} aria-hidden="true" style={{ visibility: isApiSelected ? "visible" : "hidden" }} />
-                  </button>
-                );
-              })}
               {models.length === 0 && officialAccounts.length === 0 && <div className="composer-menu-empty">{tr("尚未配置模型")}</div>}
               {models.length === 0 && <div className="composer-model-menu-footer">
                 <button type="button" role="menuitem" className="composer-model-option" onClick={onConfigure}>{tr("配置模型…")}</button>

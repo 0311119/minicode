@@ -6,28 +6,133 @@
   color: var(--text-primary);
 }
 
-.context-menu-surface.mc-account-submenu {
-  width: 248px;
-  max-width: calc(100vw - 24px);
+.context-menu-surface.mc-account-drilldown-menu {
+  max-width: calc(100vw - 16px);
 }
 
-.context-menu-surface.mc-account-action-submenu {
-  width: 212px;
-  max-width: calc(100vw - 24px);
+.context-menu-surface.mc-account-view-accounts {
+  width: 268px;
 }
 
-.context-menu-surface.mc-account-submenu .mc-menu-leading-icon,
+.context-menu-surface.mc-account-view-detail {
+  width: 288px;
+}
+
+.context-menu-surface.mc-account-drilldown-menu .mc-account-nav-row {
+  display: flex;
+  align-items: center;
+  gap: var(--mc-menu-row-gap, 6px);
+  width: 100%;
+  min-height: 0;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: var(--text-primary);
+  cursor: pointer;
+  padding: 5px 8px;
+  font-size: var(--text-chrome);
+  line-height: calc(1.25 / 0.875);
+}
+
+.context-menu-surface.mc-account-drilldown-menu .mc-account-nav-row:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.context-menu-surface.mc-account-drilldown-menu .mc-menu-leading-icon.mc-account-leading-brand,
 .context-menu-surface.mc-profile-menu-rail .mc-menu-leading-icon:has(.mc-account-rail-avatar) {
   opacity: 1;
 }
 
-.mc-account-menu-row {
+.mc-account-separator {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 4px 8px;
+}
+
+.mc-account-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  width: 100%;
+  gap: 6px;
+  padding: 2px 4px;
+}
+
+.mc-account-back-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
   min-width: 0;
-  gap: 8px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--text-chrome);
+  font-weight: var(--fw-medium);
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mc-account-back-btn:hover,
+.mc-account-back-btn:focus-visible,
+.mc-account-refresh-btn:hover:not(:disabled),
+.mc-account-refresh-btn:focus-visible {
+  background: var(--workbench-hover);
+  outline: none;
+}
+
+.mc-account-header-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-account-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.mc-account-refresh-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.mc-account-refresh-btn .is-spinning {
+  animation: mc-account-spin 0.9s linear infinite;
+}
+
+@keyframes mc-account-spin {
+  to { transform: rotate(360deg); }
+}
+
+.mc-account-list {
+  display: flex;
+  flex-direction: column;
+  max-height: min(340px, calc(100dvh - 150px));
+  overflow-y: auto;
+}
+
+.mc-account-empty-note {
+  padding: 10px 8px;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: 1.4;
 }
 
 .mc-account-menu-name {
@@ -41,7 +146,34 @@
 .mc-account-menu-trailing {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+
+.mc-account-count-pill {
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  background: color-mix(in oklab, var(--state-success) 12%, transparent);
+  color: var(--state-success);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.mc-account-login-pill {
+  padding: 2px 7px;
+  border-radius: var(--radius-full);
+  background: color-mix(in oklab, var(--text-primary) 8%, transparent);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: var(--fw-medium);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.mc-account-chevron {
+  color: var(--text-muted);
+  opacity: 0.7;
   flex: 0 0 auto;
 }
 
@@ -52,17 +184,9 @@
   white-space: nowrap;
 }
 
-.mc-account-menu-status.is-ready {
-  color: var(--state-success);
-}
-
-.mc-account-menu-status.is-warning {
-  color: var(--color-text-warning);
-}
-
-.mc-account-menu-status.is-error {
-  color: var(--color-text-danger);
-}
+.mc-account-menu-status.is-ready { color: var(--state-success); }
+.mc-account-menu-status.is-warning { color: var(--color-text-warning); }
+.mc-account-menu-status.is-error { color: var(--color-text-danger); }
 
 .mc-account-menu-dot {
   width: 6px;
@@ -72,14 +196,179 @@
   flex: 0 0 auto;
 }
 
-.mc-account-menu-dot.is-ready {
-  background: var(--state-success);
+.mc-account-menu-dot.is-ready { background: var(--state-success); }
+.mc-account-menu-dot.is-pending { background: var(--color-text-warning); }
+.mc-account-menu-dot.is-error { background: var(--color-text-danger); }
+
+.mc-account-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 2px 2px;
 }
 
-.mc-account-menu-dot.is-pending {
-  background: var(--color-text-warning);
+.mc-account-detail-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 2px;
 }
 
-.mc-account-menu-dot.is-error {
-  background: var(--color-text-danger);
+.mc-account-detail-models {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mc-account-detail-identity {
+  margin: 0;
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: var(--fw-medium);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-account-detail-note {
+  margin: 0;
+  padding: 2px 6px 4px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.mc-account-detail-error {
+  margin: 2px 6px 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  background: color-mix(in oklab, var(--state-danger) 10%, transparent);
+  color: var(--state-danger);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.mc-account-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 4px;
+}
+
+.mc-account-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+}
+
+.mc-account-inline-btn:hover:not(:disabled) {
+  background: var(--workbench-hover);
+}
+
+.mc-account-inline-btn.is-primary {
+  border-color: transparent;
+  background: var(--text-primary);
+  color: var(--surface-canvas);
+}
+
+.mc-account-inline-btn.is-primary:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.mc-account-inline-btn.is-danger {
+  color: var(--state-danger);
+}
+
+.mc-account-inline-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.mc-account-terminal-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 0;
+}
+
+.mc-account-command-code {
+  display: block;
+  margin: 0 6px 2px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  word-break: break-all;
+}
+
+.mc-account-code-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 6px 4px;
+  padding: 5px 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-canvas);
+}
+
+.mc-account-code-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mc-account-code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: var(--fw-semibold);
+  cursor: pointer;
+}
+
+.mc-account-code-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 4px;
+}
+
+.mc-account-code-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.mc-account-code-input:focus {
+  outline: none;
+  border-color: var(--text-muted);
 }

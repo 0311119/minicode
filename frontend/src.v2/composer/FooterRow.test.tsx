@@ -1623,4 +1623,63 @@ describe("FooterRow permission picker", () => {
     await act(async () => {});
     expect(useAppStore.getState().effortLevel).toBe("low");
   });
+
+  it("groups official agent models by connection with OK and Active badges", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/api/official-agents")) {
+        return new Response(JSON.stringify({
+          providers: [
+            { id: "codex", name: "Codex", login_mode: "browser" },
+            { id: "antigravity", name: "Antigravity", login_mode: "browser" },
+          ],
+          connections: [
+            {
+              id: "conn-codex", provider: "codex", name: "Codex", binary_path: "codex",
+              enabled: true, can_run: true, state: "ready", runtime: { available: true },
+              auth: { status: "signed_in" }, models: [{ id: "gpt-5.4", name: "GPT-5.4" }],
+            },
+            {
+              id: "conn-agy", provider: "antigravity", name: "Antigravity", binary_path: "agy",
+              enabled: true, can_run: true, state: "ready", runtime: { available: true },
+              auth: { status: "signed_in" }, models: [{ id: "gemini-3-pro", name: "Gemini 3 Pro" }],
+            },
+          ],
+        }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }));
+    useAppStore.setState({
+      isConnected: true,
+      conversationId: null,
+      activeConversationDraftId: "draft-grouped",
+      composerDraftsReady: true,
+      conversationDrafts: {
+        "draft-grouped": {
+          id: "draft-grouped", workspaceRoot: "", bindWorkspace: false, appMode: "cowork", permissionMode: "confirm",
+          permissionEdited: false, modelSelection: { mode: "default" }, selectionLoading: false, selectionError: null,
+          officialAccount: { connectionId: "conn-codex", provider: "codex", label: "Codex", model: "gpt-5.4" },
+        },
+      },
+      currentModel: "custom-model",
+      availableModels: ["custom-model"],
+      availableModelLabels: { "custom-model": "Custom Model" },
+    });
+    try {
+      render(<FooterRow sendState="idle" onSend={() => {}} />);
+      const trigger = screen.getByRole("button", { name: "5.4" });
+      expect(trigger.querySelector('[data-official-account-brand="codex"]')).toBeTruthy();
+      fireEvent.click(trigger);
+      await waitFor(() => expect(screen.getByText("Antigravity")).toBeTruthy());
+      expect(screen.getByText("当前生效")).toBeTruthy();
+      expect(screen.getAllByText("OK").length).toBeGreaterThanOrEqual(2);
+      fireEvent.click(screen.getByRole("menuitemradio", { name: /Gemini 3 Pro/ }));
+      expect(useAppStore.getState().conversationDrafts["draft-grouped"].officialAccount).toMatchObject({
+        connectionId: "conn-agy",
+        provider: "antigravity",
+        model: "gemini-3-pro",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

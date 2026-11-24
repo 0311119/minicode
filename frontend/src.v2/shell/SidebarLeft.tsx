@@ -11,18 +11,15 @@ import { LeftSidebarResizeHandle, useLeftSidebarResize } from "./useLeftSidebarR
 import { ConfirmDialog, type ConfirmDialogState } from "./sidebarComponents";
 import { ConversationsTab } from "./ConversationsTab";
 import { ContextMenu } from "../components/ContextMenu";
-import { openPreferredWebLink } from "../lib/open-preferred-target";
 import { closeAutomations } from "../lib/automations-navigation";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { useComposerPlugins } from "../composer/useComposerPlugins";
-import { MenuSourceIcon } from "../lib/menu-source-icons";
 import { BrandIcon } from "../components/BrandIcon";
 import { pluginAssetResourceUrlWithToken } from "../protocol/api";
-import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { currentNewConversationOptions } from "../lib/new-conversation";
 import { visitNavigationRoot } from "../lib/page-navigation";
 import { SidebarSearchIcon } from "./SidebarSearchIcon";
-import { AccountRailAvatar, useAccountSubscriptionMenuItems } from "./AccountMenu";
+import { AccountRailAvatar, ProfileAccountMenu } from "./AccountMenu";
 import "./ShellMenus.css";
 
 const ACTIVITY_VIEW_KEY = "minicode.sidebar.activityView";
@@ -45,11 +42,9 @@ export const SidebarLeft = ({
   const skillsMarketplaceOpen = useAppStore((s) => s.skillsMarketplaceOpen);
   const toggleSettings = useAppStore((s) => s.toggleSettings);
   const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities);
-  const settingsShortcut = useAppStore(s => s.shortcutBindings.settings);
   const globalSearchEnabled = capabilityFeatureEnabled(runtimeCapabilities, "global_search", true);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState>(null);
   const [profileMenu, setProfileMenu] = useState<{ x: number; y: number } | null>(null);
-  const accountMenuItems = useAccountSubscriptionMenuItems(() => setProfileMenu(null));
   const [catalogQuery, setCatalogQuery] = useState<string | null>(null);
   const catalogSearchTrigger = useRef<HTMLButtonElement>(null);
   const catalogSearchInput = useRef<HTMLInputElement>(null);
@@ -167,19 +162,16 @@ export const SidebarLeft = ({
           setProfileMenu(profileMenu ? null : { x: bounds.left, y: bounds.top });
         }}><AccountRailAvatar size={18} /><span>MiniCode</span></button>
       </div>}
-      {isOpen && !withGlobalRail && profileMenu && <ContextMenu position={profileMenu} anchor={profileTrigger.current!} returnFocusTo={profileTrigger.current!}
-        side="top" align="start" style={{ width: Math.max(228, sidebarRef.current!.getBoundingClientRect().width - 16) }} onClose={() => setProfileMenu(null)} items={[
-        ...accountMenuItems,
-        { label: "", separator: true },
-        { label: tr("设置"), icon: <MenuSourceIcon kind="settings" />, shortcut: formatShortcutForDisplay(settingsShortcut), onClick: () => navigate(() => { useAppStore.getState().setSettingsTab("general"); toggleSettings(); }) },
-        { label: "", separator: true },
-        { label: tr("帮助"), icon: <MenuSourceIcon kind="help" />, alignToParentBottom: true, submenuClassName: "mc-profile-help-menu", submenu: [
-          { label: tr("新增内容"), icon: <MenuSourceIcon kind="whats-new" />, onClick: () => { void openPreferredWebLink("https://developers.openai.com/codex/changelog"); } },
-          { label: "", separator: true },
-          { label: tr("键盘快捷键"), icon: <MenuSourceIcon kind="shortcuts" />, onClick: () => useAppStore.getState().toggleShortcutsHelp() },
-          { label: tr("使用指南"), icon: <MenuSourceIcon kind="guide" />, onClick: () => { void openPreferredWebLink("https://learn.chatgpt.com/docs/quickstart"); } },
-        ] },
-      ]} />}
+      {isOpen && !withGlobalRail && profileMenu && <ProfileAccountMenu
+        position={profileMenu}
+        anchor={profileTrigger.current!}
+        returnFocusTo={profileTrigger.current!}
+        side="top"
+        align="start"
+        style={{ width: Math.max(248, sidebarRef.current!.getBoundingClientRect().width - 16) }}
+        onOpenSettings={() => navigate(() => { useAppStore.getState().setSettingsTab("general"); toggleSettings(); })}
+        onClose={() => setProfileMenu(null)}
+      />}
       </div>
       {isOpen && !skillsMarketplaceOpen && modeMenu && <SidebarModeMenu position={modeMenu} mode={appMode === "code" ? "code" : "cowork"} onClose={() => setModeMenu(null)} onRestoreFocus={() => modeTrigger.current!.focus()} onSelect={mode => navigate(() => {
         leaveMarketplace(); const state = useAppStore.getState(); state.setAppMode(mode);
