@@ -62,8 +62,9 @@ export const PanelTabStrip = forwardRef<HTMLDivElement, {
   const changingScope = history.scope !== scope;
   if (tabs.length && lock?.pendingClose && !tabs.some(tab => tab.key === lock.pendingClose!.key)) {
     const tail = lock.pendingClose.wasLast && lock.leadingSpace + lock.pendingClose.width >= lock.scrollOffset;
+    const maxTabWidth = tabs.length === 1 ? 168 : 240;
     setLock({ ...lock, pendingClose: null, count: tail ? tabs.length : lock.count,
-      width: tail ? Math.min(240, (tabs.length * lock.width + lock.pendingClose.width + lock.leadingSpace - lock.scrollOffset) / tabs.length) : lock.width,
+      width: tail ? Math.min(maxTabWidth, (tabs.length * lock.width + lock.pendingClose.width + lock.leadingSpace - lock.scrollOffset) / tabs.length) : lock.width,
       leadingSpace: tail ? lock.scrollOffset : lock.leadingSpace + (lock.pendingClose.wasLast ? lock.pendingClose.width : 0) });
   }
   if (history.count !== tabs.length || changingScope) {
@@ -73,7 +74,8 @@ export const PanelTabStrip = forwardRef<HTMLDivElement, {
     if (opening || changingScope) setCompletedCount(tabs.length);
   }
   if (lock && (dragging || tabs.length === 0)) release();
-  const commonWidth = measurement.available === null ? 240 : Math.max(90, Math.min(240, measurement.available / Math.max(1, tabs.length)));
+  const maxTabWidth = tabs.length === 1 ? 168 : 240;
+  const commonWidth = measurement.available === null ? maxTabWidth : Math.max(90, Math.min(maxTabWidth, measurement.available / Math.max(1, tabs.length)));
   const width = Math.max(90, lock?.width ?? commonWidth);
   const scrollerWidth = Math.max(0, width * tabs.length + (lock?.leadingSpace ?? 0) + (lock?.scrollerExtraWidth ?? 0) - (lock?.scrollOffset ?? 0));
   const [layout, setLayout] = useState({ scope, available: measurement.available, width, scrollerWidth, count: tabs.length, animate: false });

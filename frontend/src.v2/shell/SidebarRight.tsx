@@ -38,7 +38,7 @@ import { BrowserTab } from "../panels/BrowserTab";
 import { TerminalTab } from "../panels/TerminalTab";
 import type { BrowserPanelHandle, BrowserTabSummary } from "../panels/BrowserPanel";
 import type { TerminalPanelHandle, TerminalTabSummary } from "../panels/TerminalPanel";
-import { formatShortcut } from "../lib/keyboard-shortcuts";
+import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { allowDebugMenu } from "../lib/desktop-debug";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { closeThreadAutomationEditor, useThreadAutomationEditors } from "../lib/automations-navigation";
@@ -231,7 +231,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const ownerVisible = usePanelVisible() && visible && (embedded || rightPanelOpen);
   tabFocusOwnerVisibleRef.current = ownerVisible;
   const expanded = initialTab === undefined && rightPanelExpanded;
-  const canExpand = initialTab === undefined && (activeTab !== "goal" || goalsEnabled) && (["browser", "preview", "diff", "artifacts", "terminal", "sidechat", "files", "subagents", "goal"].includes(activeTab) || activeTab.startsWith("sources:") || activeTab.startsWith("mcp-app:") || activeTab.startsWith("automation:") || activeTab.startsWith("file:"));
+  const canExpand = initialTab === undefined && (activeTab !== "goal" || goalsEnabled) && (["newtab", "browser", "preview", "diff", "artifacts", "terminal", "sidechat", "files", "subagents", "goal"].includes(activeTab) || activeTab.startsWith("sources:") || activeTab.startsWith("mcp-app:") || activeTab.startsWith("automation:") || activeTab.startsWith("file:"));
   const setActiveTab = initialTab === undefined ? setRightStackTab : setLocalTab;
   useEffect(() => {
     setOpenedPanelPosition(null);
@@ -589,12 +589,12 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   };
   // Codex new tab page: the chosen destination replaces the new tab in place.
   const newTabActions: NewTabAction[] = [
-    { id: "sidechat", title: tr("侧边聊天"), keyboardShortcut: formatShortcut(shortcutBindings.openSideChat), icon: <NewTabSideChatIcon {...sidebarIconProps} /> },
-    { id: "diff", title: tr("变更"), keyboardShortcut: formatShortcut(shortcutBindings.toggleDiff), isDefaultShortcut: Boolean(diffReview || gitChangeCount), icon: <FileDiff {...sidebarIconProps} /> },
-    { id: "terminal", title: tr("终端"), keyboardShortcut: formatShortcut(shortcutBindings.terminal), icon: <TerminalSquare {...sidebarIconProps} /> },
-    { id: "files", title: tr("文件"), keyboardShortcut: formatShortcut(shortcutBindings.globalSearch), icon: <NewTabFilesIcon {...sidebarIconProps} /> },
-    { id: "browser", title: tr("浏览器"), icon: <Globe2 {...sidebarIconProps} /> },
-    { id: "bottom-terminal", title: tr("打开底部终端"), menuOnly: true, keyboardShortcut: formatShortcut(shortcutBindings.bottomPanel), icon: <TerminalSquare {...sidebarIconProps} /> },
+    { id: "sidechat", title: tr("侧边聊天"), keyboardShortcut: formatShortcutForDisplay(shortcutBindings.openSideChat), icon: <NewTabSideChatIcon {...sidebarIconProps} /> },
+    { id: "diff", title: tr("变更"), keyboardShortcut: formatShortcutForDisplay(shortcutBindings.toggleDiff), icon: <FileDiff {...sidebarIconProps} /> },
+    { id: "terminal", title: tr("终端"), keyboardShortcut: formatShortcutForDisplay(shortcutBindings.terminal), icon: <TerminalSquare {...sidebarIconProps} /> },
+    { id: "files", title: tr("文件"), keyboardShortcut: formatShortcutForDisplay(shortcutBindings.globalSearch), icon: <NewTabFilesIcon {...sidebarIconProps} /> },
+    { id: "browser", title: tr("浏览器"), isDefaultShortcut: false, icon: <Globe2 {...sidebarIconProps} /> },
+    { id: "bottom-terminal", title: tr("打开底部终端"), menuOnly: true, keyboardShortcut: formatShortcutForDisplay(shortcutBindings.bottomPanel), icon: <TerminalSquare {...sidebarIconProps} /> },
   ];
   const chatMessages = useAppStore(s => s.messages);
   // Codex "在聊天中创建": files and images produced in this chat, newest first.

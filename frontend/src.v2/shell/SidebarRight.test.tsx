@@ -811,8 +811,8 @@ describe("SidebarRight activity", () => {
     content.style.width = "600.4px";
     actions.style.width = "34.2px";
     act(() => notifyTabResize());
-    expect(track.style.getPropertyValue("--sidebar-tab-width")).toBe("240px");
-    expect(track.style.getPropertyValue("--sidebar-tabs-width")).toBe("240px");
+    expect(track.style.getPropertyValue("--sidebar-tab-width")).toBe("168px");
+    expect(track.style.getPropertyValue("--sidebar-tabs-width")).toBe("168px");
 
     act(() => useAppStore.getState().setRightStackTab("browser"));
     await screen.findByRole("tab", { name: "浏览器" });
@@ -1880,6 +1880,7 @@ describe("SidebarRight activity", () => {
     fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
     expect(screen.queryByRole("menu")).toBeNull();
     expect(screen.getByRole("heading", { name: "Open" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
     fireEvent.click(screen.getByRole("button", { name: "浏览器" }));
     expect(useAppStore.getState().rightStackTab).toBe("browser");
     expect(screen.queryByRole("heading", { name: "Open" })).toBeNull();
@@ -1980,7 +1981,8 @@ describe("SidebarRight activity", () => {
     render(<SidebarRight />);
 
     fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
-    fireEvent.click(screen.getByRole("button", { name: "浏览器" }));
+    fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("button", { name: "浏览器" }));
 
     expect(useAppStore.getState().rightStackTab).toBe("browser");
     expect(await screen.findByText("Browser Control panel")).toBeTruthy();

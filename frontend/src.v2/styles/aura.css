@@ -123,8 +123,8 @@
 
 .context-menu-surface,
 .mc-dropdown-menu.composer-add-menu {
-  background: color-mix(in oklab, var(--menu-surface) 76%, transparent);
-  backdrop-filter: var(--glass-blur);
+  background: color-mix(in oklab, var(--menu-surface) 92%, transparent);
+  backdrop-filter: blur(12px);
   box-shadow:
     inset 0 0 0 0.5px color-mix(in oklab, var(--text-primary) 14%, transparent),
     var(--menu-shadow);

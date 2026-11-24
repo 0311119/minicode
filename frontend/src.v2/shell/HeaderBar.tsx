@@ -1,7 +1,7 @@
 import { useI18n } from "../i18n";
 import {
-  ArrowLeft,
-  ArrowRight,
+  ChevronLeft,
+  ChevronRight,
   Minus,
   LoaderCircle,
   Monitor,
@@ -156,8 +156,6 @@ export const HeaderBar = ({
       "--spacing-token-safe-header-left": `${getMacTitlebarInset(navigator.userAgent, windowState.isFullScreen) / windowState.zoomFactor + 6}px`,
     } as CSSProperties : undefined}>
       <div className="mc-header-start" style={nativeTitlebar ? { minWidth: leadingWidth } : undefined}>
-        <button type="button" className="mc-titlebar-navigation" aria-label={tr("后退")} title={tr("后退")} disabled={!canGoBack} onClick={() => navigatePageHistory(-1)}><ArrowLeft size={16} /></button>
-        <button type="button" className="mc-titlebar-navigation" aria-label={tr("前进")} title={tr("前进")} disabled={!canGoForward} onClick={() => navigatePageHistory(1)}><ArrowRight size={16} /></button>
         {leftPanelAvailable && (
           <IconButton
             label={leftPanelOpen ? tr("收起左侧栏") : tr("打开左侧栏")}
@@ -174,6 +172,10 @@ export const HeaderBar = ({
             <SquarePen />
           </IconButton>
         )}
+        <span className="mc-header-nav-group">
+          <button type="button" className="mc-titlebar-navigation" aria-label={tr("后退")} title={tr("后退")} disabled={!canGoBack} onClick={() => navigatePageHistory(-1)}><ChevronLeft size={16} /></button>
+          <button type="button" className="mc-titlebar-navigation" aria-label={tr("前进")} title={tr("前进")} disabled={!canGoForward} onClick={() => navigatePageHistory(1)}><ChevronRight size={16} /></button>
+        </span>
       </div>
 
       <div className="mc-header-center">

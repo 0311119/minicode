@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { ChatActionsButton } from "./ChatActionsButton";
-import { DEFAULT_SHORTCUT_BINDINGS, formatShortcut } from "../lib/keyboard-shortcuts";
+import { DEFAULT_SHORTCUT_BINDINGS, formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import type { ScheduledTaskEntry } from "../stores/types";
 import { handleSessionEvent } from "../chat/sessionEvents";
 import type { ServerEvent } from "../protocol/events";
@@ -185,13 +185,13 @@ it("shows configured bindings and removes a cleared binding without changing the
   const bindings = { ...structuredClone(DEFAULT_SHORTCUT_BINDINGS), renameThread: ["Mod+Alt+Digit8"], copyDeeplink: [] };
   useAppStore.setState({ shortcutBindings: bindings });
   render(<ChatActionsButton />); open();
-  expect(screen.getByRole("menuitem", { name: "重命名", exact: true }).textContent).toContain(formatShortcut(bindings.renameThread));
-  expect(screen.getByRole("menuitem", { name: "固定", exact: true }).textContent).toContain(formatShortcut(bindings.toggleThreadPin));
-  expect(screen.getByRole("menuitem", { name: "归档", exact: true }).textContent).toContain(formatShortcut(bindings.archiveThread));
-  expect(screen.getByRole("menuitem", { name: "打开侧边聊天", exact: true }).textContent).toContain(formatShortcut(bindings.openSideChat));
+  expect(screen.getByRole("menuitem", { name: "重命名", exact: true }).textContent).toContain(formatShortcutForDisplay(bindings.renameThread));
+  expect(screen.getByRole("menuitem", { name: "固定", exact: true }).textContent).toContain(formatShortcutForDisplay(bindings.toggleThreadPin));
+  expect(screen.getByRole("menuitem", { name: "归档", exact: true }).textContent).toContain(formatShortcutForDisplay(bindings.archiveThread));
+  expect(screen.getByRole("menuitem", { name: "打开侧边聊天", exact: true }).textContent).toContain(formatShortcutForDisplay(bindings.openSideChat));
   openSubmenu(screen.getByRole("menuitem", { name: "复制", exact: true }));
   expect(screen.getByRole("menuitem", { name: "复制深度链接", exact: true }).textContent).toBe("复制深度链接");
-  expect(screen.getByRole("menuitem", { name: "复制工作目录", exact: true }).textContent).toContain(formatShortcut(bindings.copyWorkingDirectory));
+  expect(screen.getByRole("menuitem", { name: "复制工作目录", exact: true }).textContent).toContain(formatShortcutForDisplay(bindings.copyWorkingDirectory));
 });
 
 it("shows the real scheduled-task lookup state and retains the original lookup error", async () => {

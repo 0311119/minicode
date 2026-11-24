@@ -366,7 +366,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
           <OrdinaryVisualizationSurface id={`side-chat:${id}`} threadId={id} active={active}>
           {thread.messages.length === 0 ? (
             <div className="side-chat-empty">
-              <MessageCirclePlus size={32} strokeWidth={1.5} aria-hidden="true" />
+              <MessageCirclePlus size={28} strokeWidth={1.5} aria-hidden="true" />
               <h2>{tr("侧边聊天")}</h2>
               <p>{tr("临时聊天。关闭此标签后会清除，主任务保持不变。")}</p>
             </div>
@@ -432,7 +432,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
               setSelectionRequest({ start: next.length, end: next.length });
             }}><AtSign size={15} /></button>
             <span className="side-chat-send-hint" title={sendShortcut === "enter" ? tr("Enter 发送 · Shift Enter 换行") : sendShortcut === "cmdIfMultiline" ? tr("单行按 Enter 发送，多行按 Ctrl/Cmd + Enter 发送") : tr("Ctrl Enter 发送")}>{!isConnected ? tr("正在连接…") : !serverReady ? tr("正在准备对话…") : thread.model ? formatModelLabel(thread.model) : tr("会话默认模型")}</span>
-            {thread.isStreaming && <button type="button" className="composer-stop-current-btn" aria-label={tr("停止")} onClick={stop}><Square size={12} fill="currentColor" /></button>}
+            {thread.isStreaming && <button type="button" className="composer-stop-current-btn" aria-label={tr("停止")} onClick={stop}><Square size={11} fill="currentColor" /></button>}
             <button
               type="button"
               onClick={submit}
@@ -441,7 +441,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
               title={thread.isStreaming ? tr("将消息加入队列") : tr("发送")}
               className="composer-send-btn"
             >
-              {submitting ? <LoaderCircle size={16} className="animate-spin" /> : <ArrowUp size={18} />}
+              {submitting ? <LoaderCircle size={15} className="animate-spin" /> : <ArrowUp size={16} />}
             </button>
           </div>
         </div>

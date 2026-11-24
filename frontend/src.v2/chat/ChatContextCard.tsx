@@ -1,5 +1,7 @@
 import { useI18n } from "../i18n";
 import {
+  GitBranch,
+  MessageCirclePlus,
   SquarePlus,
   ListChecks,
 } from "../lib/icons";
@@ -21,6 +23,7 @@ import { useTurnChanges } from "./useTurnChanges";
 import { useConversationResources } from "./useConversationResources";
 import { ConversationResourcesSection } from "./ConversationResourcesSection";
 import { threadSummaryDisplayMode, threadSummarySurface } from "./thread-summary-layout";
+import { openNewSideChat } from "./openSideChat";
 import "./ChatContextCard.css";
 
 const SUMMARY_MOTION = {
@@ -76,6 +79,9 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
   const subagents = useAppStore((state) => state.subagents);
   const backgroundTasks = useAppStore((state) => state.backgroundTasks);
   const conversationId = useAppStore((state) => state.conversationId);
+  const workingDirectory = useAppStore((state) => state.workingDirectory);
+  const permissionMode = useAppStore((state) => state.permissionMode);
+  const workspaceGit = useAppStore((state) => state.workspaceGit);
   const { summary: changes, openReview } = useTurnChanges();
   const collapsed = useAppStore((state) => state.contextCardCollapsed);
   const setCollapsed = useAppStore((state) => state.setContextCardCollapsed);
@@ -195,12 +201,19 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
     >
       <div className="mc-chat-context-card-scroll">
       <div className="mc-chat-context-card-body">
-        {changes && <section className="mc-chat-context-card-section" aria-label={tr("环境信息")}>
+        {(changes || workspaceGit?.branch || conversationId) && <section className="mc-chat-context-card-section" aria-label={tr("环境信息")}>
           <div className="mc-chat-context-section-content">
-          {changes && <button type="button" className="mc-chat-context-environment-row" onClick={() => openReview()} title={tr("审阅本轮文件更改")}>
+          {changes ? <button type="button" className="mc-chat-context-environment-row" onClick={() => openReview()} title={tr("审阅本轮文件更改")}>
             <SquarePlus size={16} aria-hidden="true" />
             <span>{tr("变更")}</span>
             <span className="mc-chat-context-change-stats"><RollingNumber className="chat-change-added" prefix="+" value={changes.additions} /><RollingNumber className="chat-change-deleted" prefix="-" value={changes.deletions} /></span>
+          </button> : workspaceGit?.branch ? <button type="button" className="mc-chat-context-environment-row" onClick={() => setRightStackTab("diff")} title={tr("变更")}>
+            <GitBranch size={16} aria-hidden="true" />
+            <span>{workspaceGit.branch}</span>
+          </button> : null}
+          {conversationId && <button type="button" className="mc-chat-context-environment-row" onClick={() => openNewSideChat({ conversationId, workspaceRoot: workingDirectory, permissionMode })} title={tr("侧边聊天")}>
+            <MessageCirclePlus size={16} aria-hidden="true" />
+            <span>{tr("侧边聊天")}</span>
           </button>}
           </div>
         </section>}

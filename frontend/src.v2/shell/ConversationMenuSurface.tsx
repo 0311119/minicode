@@ -7,7 +7,7 @@ import { useWorkspaceOpenMenu } from "./useWorkspaceOpenMenu";
 import { desktop, type DesktopPetState } from "../desktop/runtime";
 import { pushToast } from "../overlays/ToastContainer";
 import { useAppStore } from "../stores";
-import { formatShortcut } from "../lib/keyboard-shortcuts";
+import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { threadMenuIcon } from "./sidebarComponents";
 import type { ConversationMenuProps } from "./ConversationMenu";
 
@@ -42,8 +42,8 @@ export const ConversationMenuSurface = ({
     anchor={position ? undefined : anchor!} returnFocusTo={anchor!}
     position={position ?? { x: bounds.right - 236, y: bounds.bottom + 6 }} onClose={onClose} items={[
       ...(!archived ? [
-        { label: tr("重命名"), icon: threadMenuIcon("rename"), shortcut: formatShortcut(shortcutBindings.renameThread), onClick: onRename },
-        { label: tr(pinned ? "取消固定" : "固定"), icon: threadMenuIcon(pinned ? "unpin" : "pin"), shortcut: formatShortcut(shortcutBindings.toggleThreadPin), onClick: onPin },
+        { label: tr("重命名"), icon: threadMenuIcon("rename"), shortcut: formatShortcutForDisplay(shortcutBindings.renameThread), onClick: onRename },
+        { label: tr(pinned ? "取消固定" : "固定"), icon: threadMenuIcon(pinned ? "unpin" : "pin"), shortcut: formatShortcutForDisplay(shortcutBindings.toggleThreadPin), onClick: onPin },
         ...(onReadState ? [{ label: tr(hasUnreadTurn ? "标记为已读" : "标记为未读"), icon: threadMenuIcon("read"), onClick: onReadState }] : []),
         ...(onNewSection ? [{ label: tr("分组"), icon: threadMenuIcon("section"), submenu: [
           ...sectionOptions.map(section => ({ label: section.name, checked: section.id === currentSection, checkType: "checkbox" as const,
@@ -58,9 +58,9 @@ export const ConversationMenuSurface = ({
         { label: "", separator: true },
       ] : []),
       { label: tr("复制"), icon: threadMenuIcon("copy"), submenu: [
-        { label: tr("复制深度链接"), icon: threadMenuIcon("copy"), shortcut: formatShortcut(shortcutBindings.copyDeeplink), onClick: onCopyLink },
+        { label: tr("复制深度链接"), icon: threadMenuIcon("copy"), shortcut: formatShortcutForDisplay(shortcutBindings.copyDeeplink), onClick: onCopyLink },
         { label: tr("复制为 Markdown"), icon: threadMenuIcon("copy"), onClick: onCopyMarkdown },
-        { label: tr("复制工作目录"), icon: threadMenuIcon("copy"), shortcut: formatShortcut(shortcutBindings.copyWorkingDirectory), disabled: !canCopy, onClick: onCopy },
+        { label: tr("复制工作目录"), icon: threadMenuIcon("copy"), shortcut: formatShortcutForDisplay(shortcutBindings.copyWorkingDirectory), disabled: !canCopy, onClick: onCopy },
       ] },
       ...(windowItems.length || canHandoff ? [{ label: "", separator: true }] : []),
       ...windowItems,
@@ -70,6 +70,6 @@ export const ConversationMenuSurface = ({
         { label: tr("取消静音聊天"), onClick: () => { void desktop()!.pets.setNotificationMuted({ conversationId, muted: false }).catch(error => pushToast(String(error), "error")); } },
       ] : []),
       { label: "", separator: true },
-      { label: archived ? tr("取消归档") : tr("归档"), icon: archived ? <RotateCcw size={14} /> : threadMenuIcon("archive"), shortcut: archived ? undefined : formatShortcut(shortcutBindings.archiveThread), onClick: onArchive },
+      { label: archived ? tr("取消归档") : tr("归档"), icon: archived ? <RotateCcw size={14} /> : threadMenuIcon("archive"), shortcut: archived ? undefined : formatShortcutForDisplay(shortcutBindings.archiveThread), onClick: onArchive },
     ]} />;
 };

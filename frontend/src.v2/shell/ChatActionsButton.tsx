@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Folder, MoreHorizontal } from "../lib/icons";
+import { Folder, MoreHorizontal, Trash2 } from "../lib/icons";
 import { MenuControlSourceIcon } from "../lib/menu-control-source-icons";
 import { Tip } from "../components/Tooltip";
 import { ContextMenu } from "../components/ContextMenu";
@@ -11,7 +11,7 @@ import { pushToast } from "../overlays/ToastContainer";
 import { copyText } from "../lib/clipboard";
 import { canOpenThreadWindow, openThreadWindow } from "./threadWindowActions";
 import { useWorkspaceOpenMenu } from "./useWorkspaceOpenMenu";
-import { formatShortcut } from "../lib/keyboard-shortcuts";
+import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { captureThreadActionOwner, executeThreadAction, type ThreadActionId, type ThreadActionOwner } from "../lib/thread-actions";
 import { loadThreadAutomations, openThreadAutomationEditor } from "../lib/automations-navigation";
 import { heartbeatRendererFactsForConversation, projectHeartbeatRendererEligibility } from "../chat/heartbeatRendererState";
@@ -133,11 +133,11 @@ export function ChatActionsButton({ title, projectName }: { title?: string; proj
     {trigger}
     {menu && owner && owner.id === conversationId && !pendingOwner && <ContextMenu className="mc-chat-actions-menu" position={menu.position} anchor={menu.anchor} returnFocusTo={menu.anchor}
       align={title === undefined ? "end" : "start"} onClose={closeMenu} items={[
-      ...(!owner.archived ? [{ label: tr("重命名"), icon: sourceIcon("rename"), shortcut: formatShortcut(shortcutBindings.renameThread), onClick: () => void runThreadAction("renameThread", owner) },
+      ...(!owner.archived ? [{ label: tr("重命名"), icon: sourceIcon("rename"), shortcut: formatShortcutForDisplay(shortcutBindings.renameThread), onClick: () => void runThreadAction("renameThread", owner) },
         ...(owner.conversationType !== "side_chat"
-          ? [{ label: tr(owner.pinned ? "取消固定" : "固定"), icon: sourceIcon(owner.pinned ? "unpin" : "pin"), shortcut: formatShortcut(shortcutBindings.toggleThreadPin), onClick: () => void runThreadAction("toggleThreadPin", owner) }] : []),
+          ? [{ label: tr(owner.pinned ? "取消固定" : "固定"), icon: sourceIcon(owner.pinned ? "unpin" : "pin"), shortcut: formatShortcutForDisplay(shortcutBindings.toggleThreadPin), onClick: () => void runThreadAction("toggleThreadPin", owner) }] : []),
         { label: "", separator: true },
-        { label: tr("菜单侧边聊天"), icon: sourceIcon("new-chat"), shortcut: formatShortcut(shortcutBindings.openSideChat), onClick: () => void runThreadAction("openSideChat", owner) },
+        { label: tr("菜单侧边聊天"), icon: sourceIcon("new-chat"), shortcut: formatShortcutForDisplay(shortcutBindings.openSideChat), onClick: () => void runThreadAction("openSideChat", owner) },
         ...(owner.messages.length ? [{ label: appMode === "cowork" ? tr("继续") : tr("分叉"), icon: sourceIcon("fork"), submenu: [
           { label: appMode === "cowork" ? (owner.isWorktree ? tr("在同一工作树中继续") : tr("在新聊天中继续")) : (owner.isWorktree ? tr("在同一工作树中创建聊天分支") : tr("创建聊天分支")),
             icon: sourceIcon(owner.isWorktree ? "worktree" : "local"), onClick: () => void fork(owner, false) },
@@ -150,12 +150,16 @@ export function ChatActionsButton({ title, projectName }: { title?: string; proj
       ] : []),
       ...(!owner.archived ? [{ label: "", separator: true }] : []),
       { label: tr("复制"), icon: sourceIcon("copy"), submenu: [
-        { label: tr("复制深度链接"), icon: sourceIcon("copy"), shortcut: formatShortcut(shortcutBindings.copyDeeplink), onClick: () => void runThreadAction("copyDeeplink", owner) },
+        { label: tr("复制深度链接"), icon: sourceIcon("copy"), shortcut: formatShortcutForDisplay(shortcutBindings.copyDeeplink), onClick: () => void runThreadAction("copyDeeplink", owner) },
         { label: tr("复制为 Markdown"), icon: sourceIcon("copy"), onClick: () => void copyMarkdown(owner) },
-        { label: tr("复制工作目录"), icon: sourceIcon("copy"), shortcut: formatShortcut(shortcutBindings.copyWorkingDirectory), disabled: !owner.workspaceRoot, onClick: () => void runThreadAction("copyWorkingDirectory", owner) },
+        { label: tr("复制工作目录"), icon: sourceIcon("copy"), shortcut: formatShortcutForDisplay(shortcutBindings.copyWorkingDirectory), disabled: !owner.workspaceRoot, onClick: () => void runThreadAction("copyWorkingDirectory", owner) },
       ] },
       ...(windowItems.length ? [{ label: "", separator: true }, ...windowItems] : []),
-      ...(!owner.archived ? [{ label: "", separator: true }, { label: tr("归档"), icon: sourceIcon("archive"), shortcut: formatShortcut(shortcutBindings.archiveThread), onClick: () => void runThreadAction("archiveThread", owner) }] : []),
+      ...(!owner.archived ? [
+        { label: "", separator: true },
+        { label: tr("归档"), icon: sourceIcon("archive"), shortcut: formatShortcutForDisplay(shortcutBindings.archiveThread), onClick: () => void runThreadAction("archiveThread", owner) },
+        { label: tr("删除"), icon: <Trash2 size={15} />, danger: true, onClick: () => void runThreadAction("deleteChat", owner) },
+      ] : []),
     ]} />}
   </>;
 }

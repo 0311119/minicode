@@ -247,6 +247,7 @@ html[data-theme="dark"] ::selection {
 .mc-titlebar-menus { display: flex; align-items: center; gap: 2px; padding-inline: 4px 8px; -webkit-app-region: no-drag; }
 .mc-titlebar-menus > button { flex: 0 0 auto; white-space: nowrap; padding: 4px 10px; border: 1px solid transparent; border-radius: 10px; color: var(--text-muted); font-size: var(--text-sm); font-weight: var(--fw-regular); line-height: 1; }
 .mc-titlebar-menus > button:hover, .mc-titlebar-menus > button[aria-expanded="true"] { background: var(--workbench-hover); color: var(--text-primary); }
+.mc-header-nav-group { display: inline-flex; align-items: center; gap: 2px; margin-inline-start: auto; }
 .mc-titlebar-navigation { display: grid; place-items: center; width: 28px; padding: 0; color: var(--text-secondary); }
 .header-bar .mc-titlebar-navigation { height: 28px; min-height: 28px; }
 .mc-titlebar-navigation:disabled { opacity: .32; cursor: default; }
@@ -283,7 +284,7 @@ html[data-theme="dark"] ::selection {
 .mc-header-thread-title[aria-expanded="true"] { background: var(--codex-background-secondary-soft-alpha); }
 .mc-header-thread-title:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 0; }
 .mc-header-thread-title:disabled { opacity: .4; }
-.mc-header-thread-title[data-static="true"] { gap: 16px; padding-inline: 7px 0; -webkit-app-region: drag; }
+.mc-header-thread-title[data-static="true"] { gap: 8px; padding-inline: 7px 0; -webkit-app-region: drag; }
 .mc-header-thread-title[data-static="true"]:hover { background: transparent; }
 .mc-header-thread-title > .mc-tip { flex-shrink: 0; }
 .mc-header-thread-project { display: flex; align-items: center; flex-shrink: 0; }
@@ -344,6 +345,7 @@ html[data-theme="dark"] ::selection {
 .mc-sidebar-activity-task { min-width: 0; }
 .mc-sidebar-activity-summary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; margin: 0 10px 10px; overflow: hidden; color: var(--text-muted); font-size: var(--text-xs); line-height: 1.6; }
 .mc-sidebar-heading-actions > button[aria-pressed="true"] { background: var(--workbench-active); color: var(--text-primary); }
+.mc-sidebar-heading-actions > .mc-sidebar-bell[aria-pressed="true"] { background: color-mix(in oklab, var(--accent-primary) 12%, transparent); color: var(--accent-primary); }
 
 @media (max-width: 1199px) {
   .mc-desktop-body { padding: 0; }
@@ -1237,7 +1239,7 @@ html[data-theme="dark"] .mc-sidebar-right {
 .mc-sidebar-right-tab-face > .mc-sidebar-right-tab-frame {
   flex: 1 1 auto;
   width: 100%;
-  max-width: none;
+  max-width: 168px;
 }
 
 .mc-sidebar-right-tab-slot .mc-sidebar-right-tab {
@@ -1680,12 +1682,6 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
 /* The titlebar tab strip sits on the titlebar; only the tab itself is a surface. */
 [data-theme="light"] #root .mc-header-right-tabs > .mc-sidebar-right-header { background: transparent !important; }
 .mc-header-end > .mc-header-right-toggle[data-active="true"] { background: var(--codex-background-secondary-ghost-hover); }
-/* macOS: Codex's global thin standard scrollbars, which Chromium renders as overlay
-   scrollbars that only appear while scrolling. Zero specificity keeps hidden scrollers. */
-:where(html:has(.mc-desktop-shell[data-native-titlebar="true"])) * {
-  scrollbar-color: color-mix(in srgb, var(--text-primary) 30%, transparent) transparent;
-  scrollbar-width: thin;
-}
 /* Selected panel toggle uses the full foreground, as in Codex light and dark titlebars. */
 .mc-header-end > .mc-header-right-toggle[data-active="true"] { color: var(--text-primary); }
 /* Codex titlebar tab: 16px icon and 4px before the label. */

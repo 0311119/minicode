@@ -141,6 +141,10 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
   border-radius: var(--mc-control-radius);
 }
 
+#root .mc-icon-button {
+  border-radius: var(--radius-sm);
+}
+
 #root :where(
   .mc-icon-button,
   .settings-icon-button:not(.plugin-marketplace-settings .settings-icon-button),
@@ -581,9 +585,9 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
 
 .agent-loop-process-summary-wrap[data-position="top"] {
   width: 100%;
-  padding-bottom: 12px;
-  margin-bottom: 12px;
-  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 0;
+  margin-bottom: 4px;
+  border-bottom: 0;
 }
 
 .agent-loop-process code,

@@ -119,7 +119,7 @@ export const SidebarLeft = ({
         setModeMenu(modeMenu ? null : { x: bounds.left, y: bounds.bottom + 5 });
       }}>MiniCode<ChevronDown size={13} /></button>}</span>
       <div className="mc-sidebar-heading-actions">
-        {!skillsMarketplaceOpen && <button type="button" className="btn-ghost mc-icon-button" aria-label={activityLabel}
+        {!skillsMarketplaceOpen && <button type="button" className="btn-ghost mc-icon-button mc-sidebar-bell" aria-label={activityLabel}
           title={activityLabel} aria-pressed={activityView} onClick={toggleActivityView}>{!activityView && needsAttention ? <BellBadge size={16} /> : <Bell size={16} />}</button>}
         {(skillsMarketplaceOpen || globalSearchEnabled) && <button ref={catalogSearchTrigger} type="button" className="btn-ghost mc-icon-button" aria-label={skillsMarketplaceOpen ? tr("搜索已安装插件") : tr("搜索")} title={skillsMarketplaceOpen ? tr("搜索已安装插件") : tr("搜索任务与命令")}
           aria-haspopup={skillsMarketplaceOpen ? undefined : "dialog"}
