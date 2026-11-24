@@ -19,7 +19,7 @@ DEFAULT_MCP_CONFIG = {"servers": {}}
 _MCP_CONFIG_WRITE_LOCK = threading.RLock()
 _SERVER_FIELDS = frozenset({
     "transport", "command", "args", "env", "env_vars", "cwd", "url",
-    "headers", "headers_helper", "oauth", "auto_start", "startup_timeout_sec",
+    "headers", "headers_helper", "oauth", "oauth_resource", "scopes", "auto_start", "startup_timeout_sec",
     "tool_timeout_sec", "required", "startup_readiness", "supports_parallel_tool_calls",
     "enabled_tools", "disabled_tools", "default_tools_approval_mode", "tools", "omit_tools_from",
     "requires_user_action", "setup_hint", "docs_url",
@@ -150,7 +150,15 @@ def _validate_server(name: str, server: dict[str, Any]) -> dict[str, Any]:
     normalized["transport"] = transport
 
     stdio_only = ("command", "args", "env", "env_vars", "cwd")
-    remote_only = ("url", "headers", "headers_helper", "bearer_token_env_var", "env_http_headers")
+    remote_only = (
+        "url",
+        "headers",
+        "headers_helper",
+        "oauth_resource",
+        "scopes",
+        "bearer_token_env_var",
+        "env_http_headers",
+    )
     if transport == "stdio":
         _reject_nonempty_fields(name, transport, normalized, (*remote_only, "oauth"))
         for field in (*remote_only, "oauth"):
@@ -160,8 +168,9 @@ def _validate_server(name: str, server: dict[str, Any]) -> dict[str, Any]:
         for field in stdio_only:
             normalized.pop(field, None)
         if transport == "ws":
-            _reject_nonempty_fields(name, transport, normalized, ("oauth",))
-            normalized.pop("oauth", None)
+            _reject_nonempty_fields(name, transport, normalized, ("oauth", "oauth_resource", "scopes"))
+            for field in ("oauth", "oauth_resource", "scopes"):
+                normalized.pop(field, None)
 
     command = normalized.get("command")
     if command is not None and not isinstance(command, str):
@@ -243,36 +252,34 @@ def _validate_server(name: str, server: dict[str, Any]) -> dict[str, Any]:
         normalized["headers_helper"] = headers_helper.strip()
     else:
         normalized.pop("headers_helper", None)
-    oauth = normalized.get("oauth", {}) if transport in {"sse", "http"} else {}
-    if oauth is None:
-        oauth = {}
-    if not isinstance(oauth, dict):
-        raise ValueError(f"MCP server '{name}' oauth must be an object.")
-    unknown_oauth_fields = sorted(set(oauth) - {"client_id", "callback_port"})
-    if unknown_oauth_fields:
-        raise ValueError(
-            f"MCP server '{name}' oauth contains unsupported fields: "
-            + ", ".join(unknown_oauth_fields)
-        )
-    oauth_client_id = oauth.get("client_id", "")
-    if not isinstance(oauth_client_id, str):
-        raise ValueError(f"MCP server '{name}' oauth.client_id must be a string.")
-    oauth_callback_port = oauth.get("callback_port")
-    if oauth_callback_port is not None and (
-        not isinstance(oauth_callback_port, int)
-        or isinstance(oauth_callback_port, bool)
-        or not (1 <= oauth_callback_port <= 65535)
-    ):
-        raise ValueError(f"MCP server '{name}' oauth.callback_port must be an integer between 1 and 65535.")
-    normalized_oauth: dict[str, Any] = {}
-    if oauth_client_id.strip():
-        normalized_oauth["client_id"] = oauth_client_id.strip()
-    if oauth_callback_port is not None:
-        normalized_oauth["callback_port"] = oauth_callback_port
+    from backend.mcp.oauth import normalize_oauth_scopes, parse_mcp_oauth_mapping, validate_oauth_resource
+
+    normalized_oauth = (
+        parse_mcp_oauth_mapping(normalized.get("oauth", {}), subject=f"MCP server '{name}'")
+        if transport in {"sse", "http"}
+        else {}
+    )
     if normalized_oauth:
         normalized["oauth"] = normalized_oauth
     else:
         normalized.pop("oauth", None)
+    if transport in {"sse", "http"}:
+        oauth_resource = validate_oauth_resource(
+            normalized.get("oauth_resource"),
+            field_label=f"MCP server '{name}' oauth_resource",
+        )
+        if oauth_resource:
+            normalized["oauth_resource"] = oauth_resource
+        else:
+            normalized.pop("oauth_resource", None)
+        scopes = normalize_oauth_scopes(
+            normalized.get("scopes"),
+            field_label=f"MCP server '{name}' scopes",
+        )
+        if scopes:
+            normalized["scopes"] = list(scopes)
+        else:
+            normalized.pop("scopes", None)
 
     if transport == "stdio":
         cwd = normalized.get("cwd")

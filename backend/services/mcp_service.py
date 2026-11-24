@@ -562,18 +562,24 @@ def _manual_config_from_payload(data: dict[str, Any]) -> MCPServerConfig:
     raw_headers_helper = data.get("headers_helper", "")
     if not isinstance(raw_headers_helper, str):
         raise MCPServiceError("MCP headers_helper must be a string")
-    raw_oauth = data.get("oauth", {})
-    if not isinstance(raw_oauth, dict):
-        raise MCPServiceError("MCP oauth must be an object")
-    oauth_client_id = raw_oauth.get("client_id", "")
-    oauth_callback_port = raw_oauth.get("callback_port")
-    if not isinstance(oauth_client_id, str):
-        raise MCPServiceError("MCP oauth.client_id must be a string")
-    if oauth_callback_port is not None and (
-        not isinstance(oauth_callback_port, int)
-        or isinstance(oauth_callback_port, bool)
-    ):
-        raise MCPServiceError("MCP oauth.callback_port must be an integer")
+    from backend.mcp.oauth import normalize_oauth_scopes, parse_mcp_oauth_mapping, validate_oauth_resource
+
+    try:
+        parsed_oauth = parse_mcp_oauth_mapping(data.get("oauth", {}), subject="MCP")
+        oauth_resource = validate_oauth_resource(
+            data.get("oauth_resource"),
+            field_label="MCP oauth_resource",
+        )
+        oauth_scopes = normalize_oauth_scopes(
+            data.get("scopes"),
+            field_label="MCP scopes",
+        )
+    except ValueError as exc:
+        raise MCPServiceError(str(exc)) from exc
+    oauth_client_id = parsed_oauth.get("client_id", "")
+    oauth_client_secret = parsed_oauth.get("client_secret", "")
+    oauth_callback_port = parsed_oauth.get("callback_port")
+    oauth_callback_url = parsed_oauth.get("callback_url", "")
     raw_cwd = data.get("cwd")
     if raw_cwd is not None and not isinstance(raw_cwd, str):
         raise MCPServiceError("MCP cwd must be a string")
@@ -633,8 +639,12 @@ def _manual_config_from_payload(data: dict[str, Any]) -> MCPServerConfig:
         env=dict(raw_env),
         headers=dict(raw_headers),
         headers_helper=raw_headers_helper.strip(),
-        oauth_client_id=oauth_client_id.strip(),
+        oauth_client_id=oauth_client_id,
+        oauth_client_secret=oauth_client_secret,
         oauth_callback_port=oauth_callback_port,
+        oauth_callback_url=oauth_callback_url,
+        oauth_resource=oauth_resource,
+        oauth_scopes=oauth_scopes,
         cwd=raw_cwd or None if isinstance(raw_cwd, str) else None,
         transport=transport,
         url=raw_url or None if isinstance(raw_url, str) else None,
@@ -691,10 +701,18 @@ def _server_entry_from_config(config: MCPServerConfig) -> dict[str, Any]:
             oauth: dict[str, Any] = {}
             if config.oauth_client_id:
                 oauth["client_id"] = config.oauth_client_id
+            if config.oauth_client_secret:
+                oauth["client_secret"] = config.oauth_client_secret
             if config.oauth_callback_port is not None:
                 oauth["callback_port"] = config.oauth_callback_port
+            if config.oauth_callback_url:
+                oauth["callback_url"] = config.oauth_callback_url
             if oauth:
                 server_entry["oauth"] = oauth
+            if config.oauth_resource:
+                server_entry["oauth_resource"] = config.oauth_resource
+            if config.oauth_scopes:
+                server_entry["scopes"] = list(config.oauth_scopes)
     if config.startup_timeout_sec is not None:
         server_entry["startup_timeout_sec"] = config.startup_timeout_sec
     if config.tool_timeout_sec is not None:

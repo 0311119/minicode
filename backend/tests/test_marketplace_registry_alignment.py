@@ -148,15 +148,21 @@ def test_marketplace_plugin_policy_is_enforced_at_install(
         registry.materialize_plugin("demo-market", "demo-plugin")
 
 
-def test_marketplace_lists_codex_product_but_rejects_install_for_minicode(tmp_path: Path) -> None:
+def test_marketplace_allows_codex_product_and_rejects_unrelated_product_for_minicode(tmp_path: Path) -> None:
     _plugin(tmp_path)
     _write_catalog(tmp_path, policy={"products": ["CODEX"]})
     registry = MarketplaceRegistry(tmp_path / "registry.json")
     registry.add("demo-market", {"source": "directory", "path": str(tmp_path)})
 
     plugin = registry.refresh("demo-market")["plugins"][0]
-    assert plugin["installation"]["available"] is False
-    assert "not available for product MINICODE" in plugin["installation"]["reason"]
+    assert plugin.get("installation", {}).get("available", True) is True
+    _meta, materialized_path = registry.materialize_plugin("demo-market", "demo-plugin")
+    assert materialized_path.is_dir()
+
+    _write_catalog(tmp_path, policy={"products": ["CHATGPT"]})
+    rejected = registry.refresh("demo-market")["plugins"][0]
+    assert rejected["installation"]["available"] is False
+    assert "not available for product MINICODE" in rejected["installation"]["reason"]
     with pytest.raises(MaterializationError, match="not available for product MINICODE"):
         registry.materialize_plugin("demo-market", "demo-plugin")
 

@@ -509,7 +509,11 @@ class MCPClient:
         headers: dict[str, str] | None = None,
         headers_helper: str = "",
         oauth_client_id: str = "",
+        oauth_client_secret: str = "",
         oauth_callback_port: int | None = None,
+        oauth_callback_url: str = "",
+        oauth_resource: str = "",
+        oauth_scopes: tuple[str, ...] = (),
         on_tools_changed: Callable[[str], Awaitable[None]] | None = None,
         startup_timeout: float | None = None,
         request_timeout: float | None = None,
@@ -528,7 +532,11 @@ class MCPClient:
         self._headers = dict(headers or {})
         self._headers_helper = str(headers_helper or "").strip()
         self._oauth_client_id = str(oauth_client_id or "").strip()
+        self._oauth_client_secret = str(oauth_client_secret or "").strip()
         self._oauth_callback_port = oauth_callback_port
+        self._oauth_callback_url = str(oauth_callback_url or "").strip()
+        self._oauth_resource = str(oauth_resource or "").strip()
+        self._oauth_scopes = tuple(str(scope).strip() for scope in oauth_scopes if str(scope).strip())
         self._cwd = cwd
         self._execution_binding = execution_binding
         self._execution_lease_released = False
@@ -823,7 +831,11 @@ class MCPClient:
             self._token_store,
             oauth_login=self._oauth_login,
             client_id=self._oauth_client_id,
+            client_secret=self._oauth_client_secret,
             callback_port=self._oauth_callback_port,
+            callback_url=self._oauth_callback_url,
+            oauth_resource=self._oauth_resource,
+            scopes=self._oauth_scopes,
         )
         self._oauth_callback = callback
         return provider

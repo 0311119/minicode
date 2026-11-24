@@ -66,7 +66,6 @@
         }
       },
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: oauth_resource",
       "mcp_server_names": [
         "linear"
       ],
@@ -181,7 +180,6 @@
       ],
       "iconAsset": "apps/plugin-logos/57529d8fa96aa62e995d.png",
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: scopes, oauth.client_secret",
       "mcpServers": {
         "google-calendar": {
           "type": "http",
@@ -260,7 +258,6 @@
       ],
       "iconAsset": "apps/plugin-logos/94b90b1c5fca7defb965.png",
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: scopes, oauth.client_secret",
       "mcpServers": {
         "gmail": {
           "type": "http",
@@ -706,7 +703,6 @@
       "iconDarkAsset": "apps/plugin-logos/a971e2841f6f8edf8b9c.png",
       "skills": "./skills/",
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: oauth_resource",
       "mcpServers": {
         "figma": {
           "type": "http",
@@ -1501,7 +1497,6 @@
         }
       },
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: oauth.callback_url, oauth.client_secret",
       "mcp_server_names": [
         "github"
       ],
@@ -1633,7 +1628,6 @@
       "iconAsset": "apps/plugin-logos/585b2c8a695f8167559e.png",
       "skills": "./skills/",
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: scopes, oauth.client_secret",
       "mcpServers": {
         "google-drive": {
           "type": "http",
@@ -1741,7 +1735,6 @@
         }
       },
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: oauth_resource",
       "mcp_server_names": [
         "notion"
       ],
@@ -4967,7 +4960,6 @@
       "iconAsset": "apps/plugin-logos/c450cd06ca1b37d51f8f.png",
       "skills": "./skills/",
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: oauth_resource",
       "mcpServers": {
         "shopify": {
           "type": "http",

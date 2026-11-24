@@ -98,7 +98,7 @@ def capture_catalog(root: Path, revision: str, icon_dir: Path, *, manifest_name:
                 unsupported = sorted({key for server in servers.values() if isinstance(server, dict)
                     for key in server if key not in _MCP_SERVER_FIELDS and key not in _PLUGIN_MCP_DISPLAY_FIELDS and key != "type"})
                 unsupported_oauth = sorted({key for server in servers.values() if isinstance(server, dict)
-                    for key in (server.get("oauth") or {}) if key not in {"client_id", "callback_port"}})
+                    for key in (server.get("oauth") or {}) if key not in {"client_id", "client_secret", "callback_port", "callback_url"}})
                 if unsupported or unsupported_oauth:
                     item["runtime_blocker"] = "Unsupported MCP configuration: " + ", ".join([*unsupported, *["oauth." + key for key in unsupported_oauth]])
                 item["mcpServers"] = servers

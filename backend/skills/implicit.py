@@ -39,10 +39,13 @@ def _accesses(command, cwd: ExecutorPath, *, powershell: bool):
             yield "document", cwd.joinpath(action["path"])
 
 
-def detect_implicit_skill_invocation(skill_manager, command: str, cwd_uri: str, *, environment_id: str,
-    platform_os: str | None) -> ImplicitSkillInvocation | None:
-    cwd = ExecutorPath.parse(cwd_uri, platform_os=platform_os)
-    accesses = tuple(_accesses(command, cwd, powershell=platform_os == "windows"))
+def _detect_from_accesses(
+    skill_manager,
+    accesses: tuple[tuple[str, ExecutorPath], ...],
+    *,
+    environment_id: str,
+    platform_os: str | None,
+) -> ImplicitSkillInvocation | None:
     if environment_id == "local":
         metas = skill_manager.list_metas()
         for kind, access in accesses:
@@ -65,15 +68,27 @@ def detect_implicit_skill_invocation(skill_manager, command: str, cwd_uri: str, 
     return None
 
 
+def detect_implicit_skill_invocation(skill_manager, command: str, cwd_uri: str, *, environment_id: str,
+    platform_os: str | None) -> ImplicitSkillInvocation | None:
+    cwd = ExecutorPath.parse(cwd_uri, platform_os=platform_os)
+    accesses = tuple(_accesses(command, cwd, powershell=platform_os == "windows"))
+    return _detect_from_accesses(
+        skill_manager,
+        accesses,
+        environment_id=environment_id,
+        platform_os=platform_os,
+    )
+
+
 def admit_implicit_skill_invocation(*, tool_name: str, args: dict, tool_context, context_builder) -> ImplicitSkillInvocation | None:
-    if tool_name != "run_command" or tool_context.run_context is None or tool_context.run_context.skill_manager is None:
+    if tool_name not in {"run_command", "read_file"} or tool_context.run_context is None or tool_context.run_context.skill_manager is None:
         return None
     environment = tool_context.turn_environment
     if environment is not None:
         environment_id = environment.selection.environment_id
         platform_os = environment.peer_info.get("platformOs")
-        cwd = ExecutorPath.resolve(args.get("cwd") or environment.selection.cwd,
-            cwd_uri=environment.selection.cwd, platform_os=platform_os)
+        cwd_raw = args.get("cwd") if tool_name == "run_command" and args.get("cwd") else environment.selection.cwd
+        cwd = ExecutorPath.resolve(cwd_raw, cwd_uri=environment.selection.cwd, platform_os=platform_os)
     else:
         import os
 
@@ -82,10 +97,23 @@ def admit_implicit_skill_invocation(*, tool_name: str, args: dict, tool_context,
             return None
         platform_os = "windows" if os.name == "nt" else "linux"
         root = tool_context.workspace_root or Path.cwd()
-        cwd = ExecutorPath.resolve(args.get("cwd") or str(root), cwd_uri=Path(root).resolve().as_uri(), platform_os=platform_os)
+        cwd_raw = args.get("cwd") if tool_name == "run_command" else None
+        cwd = ExecutorPath.resolve(cwd_raw or str(root), cwd_uri=Path(root).resolve().as_uri(), platform_os=platform_os)
     manager = tool_context.run_context.skill_manager
-    invocation = detect_implicit_skill_invocation(manager, args["command"], cwd.uri,
-        environment_id=environment_id, platform_os=platform_os)
+    if tool_name == "run_command":
+        invocation = detect_implicit_skill_invocation(manager, args["command"], cwd.uri,
+            environment_id=environment_id, platform_os=platform_os)
+    else:
+        raw_path = args.get("file_path") or args.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return None
+        access = ExecutorPath.resolve(raw_path.strip(), cwd_uri=cwd.uri, platform_os=platform_os)
+        invocation = _detect_from_accesses(
+            manager,
+            (("document", access),),
+            environment_id=environment_id,
+            platform_os=platform_os,
+        )
     if invocation is None or not tool_context.turn_id:
         return invocation
     if manager.record_implicit_invocation(tool_context.turn_id, invocation):

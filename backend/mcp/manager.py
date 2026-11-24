@@ -57,7 +57,7 @@ MCP_DEFAULT_STARTUP_TIMEOUT_SECONDS = 30.0
 MCP_DEFAULT_TOOL_TIMEOUT_SECONDS = 300.0
 _MCP_SERVER_FIELDS = frozenset({
     "transport", "command", "args", "env", "env_vars", "cwd", "url",
-    "headers", "headers_helper", "oauth", "auto_start", "startup_timeout_sec",
+    "headers", "headers_helper", "oauth", "oauth_resource", "scopes", "auto_start", "startup_timeout_sec",
     "tool_timeout_sec", "required", "startup_readiness", "supports_parallel_tool_calls",
     "enabled_tools", "disabled_tools", "default_tools_approval_mode", "tools", "omit_tools_from",
     "requires_user_action", "setup_hint", "docs_url",
@@ -169,7 +169,11 @@ class MCPServerConfig:
     headers: dict[str, str] = field(default_factory=dict)
     headers_helper: str = ""
     oauth_client_id: str = ""
+    oauth_client_secret: str = ""
     oauth_callback_port: int | None = None
+    oauth_callback_url: str = ""
+    oauth_resource: str = ""
+    oauth_scopes: tuple[str, ...] = ()
     cwd: str | None = None
     transport: str = "stdio"
     url: str | None = None
@@ -296,7 +300,15 @@ def validate_mcp_server_config(config: MCPServerConfig) -> None:
                 ("url", config.url),
                 ("headers", config.headers),
                 ("headers_helper", config.headers_helper),
-                ("oauth", config.oauth_client_id or config.oauth_callback_port),
+                (
+                    "oauth",
+                    config.oauth_client_id
+                    or config.oauth_client_secret
+                    or config.oauth_callback_port
+                    or config.oauth_callback_url,
+                ),
+                ("oauth_resource", config.oauth_resource),
+                ("scopes", config.oauth_scopes),
                 ("bearer_token_env_var", config.bearer_token_env_var),
                 ("env_http_headers", config.env_http_headers),
             )
@@ -343,7 +355,11 @@ def validate_mcp_server_config(config: MCPServerConfig) -> None:
         )
     if transport == "ws" and (
         _has_nonempty_config_value(config.oauth_client_id)
+        or _has_nonempty_config_value(config.oauth_client_secret)
         or _has_nonempty_config_value(config.oauth_callback_port)
+        or _has_nonempty_config_value(config.oauth_callback_url)
+        or _has_nonempty_config_value(config.oauth_resource)
+        or _has_nonempty_config_value(config.oauth_scopes)
     ):
         raise ValueError("oauth is not supported for ws transport")
     if not isinstance(config.headers, dict) or any(
@@ -353,8 +369,19 @@ def validate_mcp_server_config(config: MCPServerConfig) -> None:
         raise ValueError("remote MCP headers must be an object of string values")
     if any("\x00" in key or "\x00" in value for key, value in config.headers.items()):
         raise ValueError("remote MCP headers cannot contain NUL")
+    from backend.mcp.oauth import normalize_oauth_scopes, parse_loopback_callback_url, validate_oauth_resource
+
     if config.oauth_callback_port is not None and not (1 <= config.oauth_callback_port <= 65535):
         raise ValueError("MCP OAuth callback_port must be between 1 and 65535")
+    if str(config.oauth_client_secret or "").strip() and not str(config.oauth_client_id or "").strip():
+        raise ValueError("MCP OAuth oauth.client_secret requires oauth.client_id")
+    if str(config.oauth_callback_url or "").strip():
+        parse_loopback_callback_url(str(config.oauth_callback_url), callback_port=config.oauth_callback_port)
+    config.oauth_resource = validate_oauth_resource(config.oauth_resource, field_label="oauth_resource")
+    config.oauth_scopes = normalize_oauth_scopes(
+        list(config.oauth_scopes) if config.oauth_scopes else (),
+        field_label="scopes",
+    )
     config.url = normalize_mcp_remote_url(config.url, transport)
 
 
@@ -1150,7 +1177,16 @@ class MCPServerManager:
                 f"MCP server '{name}' from {source} has an invalid transport: {exc}"
             ) from exc
         incompatible_fields = (
-            ("url", "headers", "headers_helper", "oauth", "bearer_token_env_var", "env_http_headers")
+            (
+                "url",
+                "headers",
+                "headers_helper",
+                "oauth",
+                "oauth_resource",
+                "scopes",
+                "bearer_token_env_var",
+                "env_http_headers",
+            )
             if transport == "stdio"
             else ("command", "args", "env", "env_vars", "cwd")
         )
@@ -1159,8 +1195,10 @@ class MCPServerManager:
             for field_name in incompatible_fields
             if _has_nonempty_config_value(conf.get(field_name))
         ]
-        if transport == "ws" and _has_nonempty_config_value(conf.get("oauth")):
-            incompatible.append("oauth")
+        if transport == "ws":
+            for field_name in ("oauth", "oauth_resource", "scopes"):
+                if _has_nonempty_config_value(conf.get(field_name)):
+                    incompatible.append(field_name)
         if incompatible:
             raise ValueError(
                 f"MCP server '{name}' from {source} has fields unsupported for "
@@ -1212,32 +1250,24 @@ class MCPServerManager:
         for header, variable in env_http_headers.items():
             if environment.get(variable, "").strip():
                 headers[header] = environment[variable]
-        raw_oauth = conf.get("oauth", {})
-        if raw_oauth is None:
-            raw_oauth = {}
-        if not isinstance(raw_oauth, Mapping):
-            raise ValueError(
-                f"MCP server '{name}' from {source} oauth must be an object"
-            )
-        unknown_oauth_fields = sorted(set(raw_oauth) - {"client_id", "callback_port"})
-        if unknown_oauth_fields:
-            raise ValueError(
-                f"MCP server '{name}' from {source} oauth contains unsupported fields: "
-                + ", ".join(str(field) for field in unknown_oauth_fields)
-            )
-        oauth_client_id = raw_oauth.get("client_id", "")
-        if not isinstance(oauth_client_id, str):
-            raise ValueError(
-                f"MCP server '{name}' from {source} oauth.client_id must be a string"
-            )
-        oauth_callback_port = raw_oauth.get("callback_port")
-        if oauth_callback_port is not None and (
-            not isinstance(oauth_callback_port, int)
-            or isinstance(oauth_callback_port, bool)
-        ):
-            raise ValueError(
-                f"MCP server '{name}' from {source} oauth.callback_port must be an integer"
-            )
+        from backend.mcp.oauth import normalize_oauth_scopes, parse_mcp_oauth_mapping, validate_oauth_resource
+
+        parsed_oauth = parse_mcp_oauth_mapping(
+            conf.get("oauth", {}),
+            subject=f"MCP server '{name}' from {source}",
+        )
+        oauth_client_id = parsed_oauth.get("client_id", "")
+        oauth_client_secret = parsed_oauth.get("client_secret", "")
+        oauth_callback_port = parsed_oauth.get("callback_port")
+        oauth_callback_url = parsed_oauth.get("callback_url", "")
+        oauth_resource = validate_oauth_resource(
+            conf.get("oauth_resource"),
+            field_label=f"MCP server '{name}' from {source} oauth_resource",
+        )
+        oauth_scopes = normalize_oauth_scopes(
+            conf.get("scopes"),
+            field_label=f"MCP server '{name}' from {source} scopes",
+        )
         env_vars = conf.get("env_vars")
         named_env_vars = []
         if env_vars is not None:
@@ -1344,8 +1374,12 @@ class MCPServerManager:
             env=env,
             headers=headers,
             headers_helper=raw_headers_helper.strip(),
-            oauth_client_id=oauth_client_id.strip(),
+            oauth_client_id=oauth_client_id,
+            oauth_client_secret=oauth_client_secret,
             oauth_callback_port=oauth_callback_port,
+            oauth_callback_url=oauth_callback_url,
+            oauth_resource=oauth_resource,
+            oauth_scopes=oauth_scopes,
             cwd=cwd,
             transport=transport,
             url=url,
@@ -2633,7 +2667,11 @@ class MCPServerManager:
             headers=config.headers,
             headers_helper=config.headers_helper,
             oauth_client_id=config.oauth_client_id,
+            oauth_client_secret=config.oauth_client_secret,
             oauth_callback_port=config.oauth_callback_port,
+            oauth_callback_url=config.oauth_callback_url,
+            oauth_resource=config.oauth_resource,
+            oauth_scopes=config.oauth_scopes,
             cwd=config.cwd,
             transport=transport,
             url=config.url,
@@ -2968,7 +3006,11 @@ def _same_runtime_config(left: MCPServerConfig, right: MCPServerConfig) -> bool:
         and left.headers == right.headers
         and left.headers_helper == right.headers_helper
         and left.oauth_client_id == right.oauth_client_id
+        and left.oauth_client_secret == right.oauth_client_secret
         and left.oauth_callback_port == right.oauth_callback_port
+        and left.oauth_callback_url == right.oauth_callback_url
+        and left.oauth_resource == right.oauth_resource
+        and left.oauth_scopes == right.oauth_scopes
         and left.cwd == right.cwd
         and left.transport == right.transport
         and left.url == right.url
@@ -3031,7 +3073,8 @@ def _mcp_server_identity(config: MCPServerConfig, *, include_scope: bool = True)
         config.transport, config.command, tuple(config.args), config.cwd,
         tuple(sorted(config.env.items())), config.url,
         tuple(sorted(config.headers.items())), config.headers_helper,
-        config.oauth_client_id, config.oauth_callback_port,
+        config.oauth_client_id, config.oauth_client_secret, config.oauth_callback_port,
+        config.oauth_callback_url, config.oauth_resource, config.oauth_scopes,
         # HTTP OAuth credentials are stored by server name; headers helpers
         # also receive that name and can return different account credentials.
         config.name if config.transport != "stdio" else "",

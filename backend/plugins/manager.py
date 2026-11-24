@@ -552,9 +552,18 @@ def _marketplace_root_for_catalog(root: Path) -> Path:
 
 
 def _current_product() -> str:
-    """Return MiniCode's sole plugin host product identity."""
+    """Return MiniCode's plugin host product identity."""
 
     return "MINICODE"
+
+
+def _accepted_products(product: str) -> frozenset[str]:
+    normalized = product.strip().upper()
+    if normalized == "MINICODE":
+        return frozenset({"MINICODE", "CODEX"})
+    if not normalized:
+        return frozenset()
+    return frozenset({normalized})
 
 
 def _assert_marketplace_plugin_installable(plugin: Mapping[str, Any], *, product: str) -> None:
@@ -567,7 +576,8 @@ def _assert_marketplace_plugin_installable(plugin: Mapping[str, Any], *, product
             f"plugin '{plugin.get('name') or plugin.get('id') or ''}' is not available for install"
         )
     products = normalized["products"]
-    if products is not None and (not products or product.upper() not in products):
+    accepted = _accepted_products(product)
+    if products is not None and (not products or not (set(products) & accepted)):
         raise MaterializationError(
             f"plugin '{plugin.get('name') or plugin.get('id') or ''}' is not available for product {product.upper()}"
         )

@@ -22,7 +22,7 @@ import math
 import os
 import time
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -396,12 +396,43 @@ class SDKTokenStorage:
 class CredentialOAuthProvider(SDKOAuthClientProvider):
     """Keep the SDK flow inside its shared credential's refresh transaction."""
 
-    def __init__(self, *args: Any, configured_client_info: Any = None, oauth_login: MCPOAuthLoginFlow | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        configured_client_info: Any = None,
+        configured_oauth_resource: str = "",
+        oauth_login: MCPOAuthLoginFlow | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._configured_client_info = configured_client_info
+        self._configured_oauth_resource = configured_oauth_resource.strip()
         self._oauth_login = oauth_login
         self._force_authorization = oauth_login is not None
         self.context.storage.context = self.context
+        if self._configured_oauth_resource:
+            self.context.get_resource_url = lambda: self._configured_oauth_resource
+            self.context.should_include_resource_param = lambda _protocol_version=None: True
+
+    async def _validate_resource_match(self, prm: Any) -> None:
+        if not self._configured_oauth_resource:
+            await super()._validate_resource_match(prm)
+            return
+        prm_resource = str(prm.resource) if getattr(prm, "resource", None) else None
+        if not prm_resource:
+            return
+        from mcp.shared.auth_utils import check_resource_allowed, resource_url_from_server_url
+
+        default_resource = resource_url_from_server_url(self.context.server_url)
+        if check_resource_allowed(
+            requested_resource=self._configured_oauth_resource,
+            configured_resource=prm_resource,
+        ) or check_resource_allowed(
+            requested_resource=default_resource,
+            configured_resource=prm_resource,
+        ):
+            return
+        await super()._validate_resource_match(prm)
 
     async def _initialize(self) -> None:
         await super()._initialize()
@@ -455,6 +486,7 @@ class LoopbackOAuthCallback:
         oauth_login: MCPOAuthLoginFlow | None,
         callback_path: str,
         handler_tasks: set[asyncio.Task[None]],
+        redirect_host: str = "127.0.0.1",
     ) -> None:
         self.server = server
         self.future = future
@@ -462,7 +494,8 @@ class LoopbackOAuthCallback:
         self.callback_path = callback_path
         self._handler_tasks = handler_tasks
         socket = server.sockets[0]
-        self.redirect_uri = f"http://127.0.0.1:{socket.getsockname()[1]}{callback_path}"
+        host_authority = f"[{redirect_host}]" if ":" in redirect_host else redirect_host
+        self.redirect_uri = f"http://{host_authority}:{socket.getsockname()[1]}{callback_path}"
 
     async def redirect(self, url: str) -> None:
         # Startup/status discovery may learn that auth is required. Only an
@@ -497,16 +530,157 @@ class LoopbackOAuthCallback:
         return len(self._handler_tasks)
 
 
+_OAUTH_ALLOWED_FIELDS = frozenset({"client_id", "client_secret", "callback_port", "callback_url"})
+
+
+def parse_loopback_callback_url(
+    callback_url: str,
+    *,
+    callback_port: int | None = None,
+) -> tuple[str, str, int | None, str]:
+    """Validate an explicit loopback redirect URI and extract host, port, and path."""
+    cleaned = callback_url.strip()
+    if "\x00" in cleaned:
+        raise ValueError("MCP OAuth oauth.callback_url cannot contain NUL")
+    parsed = urlsplit(cleaned)
+    hostname = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme.lower() != "http"
+        or hostname not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or not parsed.path
+        or not parsed.path.startswith("/")
+    ):
+        raise ValueError(
+            "MCP OAuth oauth.callback_url must be an http://127.0.0.1, http://localhost, or http://[::1] URL with a path and no query or fragment"
+        )
+    try:
+        url_port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid MCP OAuth oauth.callback_url port: {exc}") from exc
+    if url_port is not None and not (1 <= int(url_port) <= 65535):
+        raise ValueError(f"invalid MCP OAuth oauth.callback_url port {url_port!r}: expected 1..65535")
+    if url_port is not None and callback_port is not None and int(url_port) != int(callback_port):
+        raise ValueError(
+            f"MCP OAuth oauth.callback_url port {url_port} does not match oauth.callback_port {callback_port}"
+        )
+    bind_host = "::1" if hostname == "::1" else "127.0.0.1"
+    effective_port = int(url_port) if url_port is not None else callback_port
+    return bind_host, hostname, effective_port, parsed.path
+
+
+def validate_oauth_resource(raw: Any, *, field_label: str = "oauth_resource") -> str:
+    """Validate an optional RFC 8707 OAuth protected resource URI."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_label} must be a string")
+    if "\x00" in raw:
+        raise ValueError(f"{field_label} cannot contain NUL")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname or parsed.fragment:
+        raise ValueError(f"{field_label} must be an http or https URL without a fragment")
+    return cleaned
+
+
+def normalize_oauth_scopes(raw: Any, *, field_label: str = "scopes") -> tuple[str, ...]:
+    """Validate and deduplicate configured OAuth scopes while preserving order."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)) or isinstance(raw, (str, bytes)):
+        raise ValueError(f"{field_label} must be an array of non-empty strings")
+    normalized: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or "\x00" in item:
+            raise ValueError(f"{field_label} must be an array of non-empty strings")
+        token = item.strip()
+        if token not in normalized:
+            normalized.append(token)
+    return tuple(normalized)
+
+
+def parse_mcp_oauth_mapping(
+    raw_oauth: Any,
+    *,
+    subject: str = "MCP server",
+    allow_unknown_fields: bool = False,
+) -> dict[str, Any]:
+    """Validate and normalize an MCP server oauth configuration mapping."""
+    if raw_oauth is None:
+        return {}
+    if not isinstance(raw_oauth, Mapping):
+        raise ValueError(f"{subject} oauth must be an object")
+    unknown_oauth_fields = sorted(set(raw_oauth) - _OAUTH_ALLOWED_FIELDS)
+    if unknown_oauth_fields and not allow_unknown_fields:
+        raise ValueError(
+            f"{subject} oauth contains unsupported fields: "
+            + ", ".join(str(field) for field in unknown_oauth_fields)
+        )
+    client_id = raw_oauth.get("client_id", "")
+    if not isinstance(client_id, str):
+        raise ValueError(f"{subject} oauth.client_id must be a string")
+    if "\x00" in client_id:
+        raise ValueError(f"{subject} oauth.client_id cannot contain NUL")
+    client_secret = raw_oauth.get("client_secret", "")
+    if not isinstance(client_secret, str):
+        raise ValueError(f"{subject} oauth.client_secret must be a string")
+    if "\x00" in client_secret:
+        raise ValueError(f"{subject} oauth.client_secret cannot contain NUL")
+    callback_port = raw_oauth.get("callback_port")
+    if callback_port is not None and (
+        not isinstance(callback_port, int)
+        or isinstance(callback_port, bool)
+        or not (1 <= callback_port <= 65535)
+    ):
+        raise ValueError(f"{subject} oauth.callback_port must be an integer between 1 and 65535")
+    callback_url = raw_oauth.get("callback_url", "")
+    if not isinstance(callback_url, str):
+        raise ValueError(f"{subject} oauth.callback_url must be a string")
+    cleaned_client_id = client_id.strip()
+    cleaned_client_secret = client_secret.strip()
+    cleaned_callback_url = callback_url.strip()
+    if cleaned_client_secret and not cleaned_client_id:
+        raise ValueError(f"{subject} oauth.client_secret requires oauth.client_id")
+    if cleaned_callback_url:
+        parse_loopback_callback_url(cleaned_callback_url, callback_port=callback_port)
+    normalized: dict[str, Any] = {}
+    if cleaned_client_id:
+        normalized["client_id"] = cleaned_client_id
+    if cleaned_client_secret:
+        normalized["client_secret"] = cleaned_client_secret
+    if callback_port is not None:
+        normalized["callback_port"] = callback_port
+    if cleaned_callback_url:
+        normalized["callback_url"] = cleaned_callback_url
+    return normalized
+
+
 async def create_loopback_callback(
     *,
     oauth_login: MCPOAuthLoginFlow | None = None,
     port: int | None = None,
+    callback_url: str = "",
     server_url: str = "",
 ) -> LoopbackOAuthCallback:
     if port is not None and not 1 <= int(port) <= 65535:
         raise ValueError(f"invalid MCP OAuth callback port {port!r}: expected 1..65535")
+    bind_host = "127.0.0.1"
+    redirect_host = "127.0.0.1"
+    effective_port = port
     callback_path = "/callback"
-    if server_url:
+    cleaned_callback_url = str(callback_url or "").strip()
+    if cleaned_callback_url:
+        bind_host, redirect_host, effective_port, callback_path = parse_loopback_callback_url(
+            cleaned_callback_url,
+            callback_port=port,
+        )
+    elif server_url:
         parsed_server_url = urlsplit(server_url)
         if parsed_server_url.scheme not in {"http", "https"} or not parsed_server_url.hostname:
             raise ValueError(f"invalid MCP server URL {server_url!r}")
@@ -578,13 +752,14 @@ async def create_loopback_callback(
         handler_tasks.add(task)
         task.add_done_callback(handler_tasks.discard)
 
-    server = await asyncio.start_server(own_connection, "127.0.0.1", int(port or 0))
+    server = await asyncio.start_server(own_connection, bind_host, int(effective_port or 0))
     return LoopbackOAuthCallback(
         server,
         result,
         oauth_login=oauth_login,
         callback_path=callback_path,
         handler_tasks=handler_tasks,
+        redirect_host=redirect_host,
     )
 
 
@@ -595,26 +770,47 @@ async def create_sdk_oauth_provider(
     *,
     oauth_login: MCPOAuthLoginFlow | None = None,
     client_id: str = "",
+    client_secret: str = "",
     callback_port: int | None = None,
+    callback_url: str = "",
+    oauth_resource: str = "",
+    scopes: tuple[str, ...] | list[str] = (),
 ) -> tuple[Any, LoopbackOAuthCallback]:
     from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
+
+    normalized_client_id = str(client_id or "").strip()
+    normalized_client_secret = str(client_secret or "").strip()
+    if normalized_client_secret and not normalized_client_id:
+        raise ValueError("MCP OAuth oauth.client_secret requires oauth.client_id")
+    normalized_oauth_resource = validate_oauth_resource(oauth_resource, field_label="oauth_resource")
+    normalized_scopes = " ".join(normalize_oauth_scopes(list(scopes) if scopes else (), field_label="scopes"))
 
     callback = await create_loopback_callback(
         oauth_login=oauth_login,
         port=callback_port,
+        callback_url=callback_url,
         server_url=server_url,
     )
     try:
         metadata = OAuthClientMetadata(
             redirect_uris=[callback.redirect_uri],
-            token_endpoint_auth_method="none",
+            token_endpoint_auth_method="client_secret_post" if normalized_client_secret else "none",
             client_name="MiniCode Desktop",
+            scope=normalized_scopes or None,
         )
         # Name-only credentials cannot establish which endpoint owns them.
-        storage = store.for_server(server_url, client_id).sdk_storage(server_name, oauth_login=oauth_login)
+        storage = store.for_server(server_url, normalized_client_id).sdk_storage(
+            server_name,
+            oauth_login=oauth_login,
+        )
         configured_client_info = (
-            OAuthClientInformationFull(**metadata.model_dump(), client_id=client_id)
-            if client_id else None
+            OAuthClientInformationFull(
+                **metadata.model_dump(),
+                client_id=normalized_client_id,
+                client_secret=normalized_client_secret or None,
+            )
+            if normalized_client_id
+            else None
         )
         provider = CredentialOAuthProvider(
             server_url,
@@ -623,6 +819,7 @@ async def create_sdk_oauth_provider(
             redirect_handler=callback.redirect,
             callback_handler=callback.callback,
             configured_client_info=configured_client_info,
+            configured_oauth_resource=normalized_oauth_resource,
             oauth_login=oauth_login,
         )
     except BaseException:

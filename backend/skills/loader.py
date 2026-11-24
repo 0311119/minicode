@@ -550,7 +550,22 @@ class SkillLoader:
     def get_metas(self, skill_name: str) -> list[SkillMeta]:
         if not self._discovered:
             self.discover()
-        return [meta for meta in self._catalog if meta.name.casefold() == skill_name.casefold()]
+        target = skill_name.casefold()
+        exact = [meta for meta in self._catalog if meta.name.casefold() == target]
+        if exact or ":" not in target:
+            return exact
+        prefix, _, rest = target.partition(":")
+        if not prefix or "@" in prefix or not rest:
+            return exact
+        return [
+            meta
+            for meta in self._catalog
+            if (
+                ":" in meta.name
+                and meta.name.casefold().partition(":")[0].partition("@")[0] == prefix
+                and meta.name.casefold().partition(":")[2] == rest
+            )
+        ]
 
     def get_unambiguous_meta(self, skill_name: str) -> SkillMeta | None:
         matches = self.get_metas(skill_name)

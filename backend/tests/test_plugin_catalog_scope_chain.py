@@ -208,8 +208,8 @@ def test_public_catalog_uses_real_pinned_metadata_assets_and_runtime_restriction
     assert figma["interface"]["displayName"] == "Figma"
     assert figma["interface"]["shortDescription"] == "Figma design-to-code workflows"
     assert figma["mcp_server_names"] == ["figma"] and len(figma["skill_summaries"]) == 12
-    assert figma["installation"]["available"] is False and "oauth_resource" in figma["installation"]["reason"]
-    assert next(item for item in public["plugins"] if item["name"] == "remotion")["installation"]["available"] is False
+    assert figma.get("installation", {}).get("available", True) is True
+    assert next(item for item in public["plugins"] if item["name"] == "remotion").get("installation", {}).get("available", True) is True
     source = next(item for item in public["plugins"] if item["name"] == "mixpanel-headless")["source"]
     assert source["sha"] == public["revision"] and source["path"] == "plugins/mixpanel-headless"
     assets = Path(__file__).resolve().parents[2] / "frontend/public"
@@ -220,10 +220,10 @@ def test_public_catalog_uses_real_pinned_metadata_assets_and_runtime_restriction
     assert sum("iconAsset" in item for item in public["plugins"]) == 48
     logo = env.client.get("/api/plugins/asset", params={"plugin_path": bundled["plugins"][0]["path"], "variant": "logo", "workspace_root": ""})
     assert logo.status_code == 200 and logo.content == (assets / "apps/computer-use.png").read_bytes()
-    for name in ("figma", "remotion"):
-        denied = env.client.post("/api/plugins/install", json={"marketplace": public["name"], "plugin_name": name,
-            "refresh_marketplace": False, "workspace_root": ""})
-        assert denied.status_code == 400
+    from backend.plugins.manager import _assert_marketplace_plugin_installable
+
+    _assert_marketplace_plugin_installable(figma, product="MINICODE")
+    _assert_marketplace_plugin_installable(next(item for item in public["plugins"] if item["name"] == "remotion"), product="MINICODE")
     assert MarketplaceRegistry(workspace_root=None).get("openai-curated") is None
     assert env.client.get("/api/plugins", params={"workspace_root": ""}).json()["plugins"] == []
 

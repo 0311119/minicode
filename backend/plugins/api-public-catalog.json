@@ -3023,7 +3023,6 @@
         }
       },
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: oauth_resource",
       "mcp_server_names": [
         "linear"
       ],
@@ -3085,7 +3084,6 @@
       "iconDarkAsset": "apps/plugin-logos/a971e2841f6f8edf8b9c.png",
       "skills": "./skills/",
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: oauth_resource",
       "mcpServers": {
         "figma": {
           "type": "http",
@@ -3219,7 +3217,6 @@
         }
       },
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: oauth_resource",
       "mcp_server_names": [
         "notion"
       ],
@@ -4992,7 +4989,6 @@
         }
       },
       "apps": "./.app.json",
-      "runtime_blocker": "Unsupported MCP configuration: oauth.callback_url, oauth.client_secret",
       "mcp_server_names": [
         "github"
       ],

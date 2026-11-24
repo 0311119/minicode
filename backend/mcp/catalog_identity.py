@@ -43,7 +43,15 @@ def catalog_identity(config, runtime, capabilities, *, has_oauth_credentials: bo
         explicit_auth = bool(config.bearer_token_env_var or any(
             name.lower() == "authorization" and value for name, value in config.headers.items())
             or any(name.lower() == "authorization" for name in config.env_http_headers))
-        if config.headers_helper or config.oauth_client_id or config.oauth_callback_port is not None:
+        if (
+            config.headers_helper
+            or config.oauth_client_id
+            or config.oauth_client_secret
+            or config.oauth_callback_port is not None
+            or config.oauth_callback_url
+            or config.oauth_resource
+            or config.oauth_scopes
+        ):
             return None
         if not explicit_auth and has_oauth_credentials:
             return None
@@ -71,7 +79,9 @@ def connection_identity(config, runtime, capabilities, credential_identity, *, r
             local_variables.add(config.bearer_token_env_var)
     value = (config.name, config.environment_id, config.transport, config.command, config.args, config.env,
         config.env_vars, config.cwd, config.url, config.headers, config.headers_helper, config.oauth_client_id,
-        config.oauth_callback_port, config.bearer_token_env_var, config.env_http_headers, config.credential_policy,
+        config.oauth_client_secret, config.oauth_callback_port, config.oauth_callback_url,
+        config.oauth_resource, config.oauth_scopes,
+        config.bearer_token_env_var, config.env_http_headers, config.credential_policy,
         config.source, config.config_path, config.project_workspace, config.plugin_id, config.plugin_server_name,
         config.selected_root_id, capabilities, credential_identity, requires_read_only_tools,
         scope.identity() if scope is not None else None,
