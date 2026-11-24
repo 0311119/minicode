@@ -1688,3 +1688,5 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
 /* Codex titlebar tab: 16px icon and 4px before the label. */
 #root .mc-sidebar-right-tab { gap: 4px; }
 #root .mc-sidebar-right-tab > .mc-sidebar-tab-icon { width: 16px !important; height: 16px !important; }
+/* Thread titles carry an inline foreground; navigation rows still use the 80% mix. */
+#root .mc-sidebar-left .session-row-hover .mc-sidebar-marquee { color: var(--mc-sidebar-nav-text) !important; }
