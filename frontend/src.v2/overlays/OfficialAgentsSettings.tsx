@@ -173,7 +173,7 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
             <ChevronDown className="official-agent-chevron" size={16} aria-hidden="true" />
           </button>
           <button type="button" role="switch" className="settings-toggle" aria-label={tr("启用 {name}", { name: connection.name })} aria-checked={connection.enabled} data-active={connection.enabled} disabled={locked} onClick={() => void saveConnection(connection.id, endpoint, { enabled: !connection.enabled }, "PUT")}><span /></button>
-          <button type="button" className="settings-icon-button" aria-label={tr("移除 {name}", { name: connection.name })} title={tr("移除官方智能体账号")}
+          <button type="button" className="settings-icon-button official-agent-delete" aria-label={tr("移除 {name}", { name: connection.name })} title={tr("移除官方智能体账号")}
             disabled={Boolean(busy)} onClick={() => void remove(connection)}><Trash2 size={14} /></button>
         </div>
         <div id={panelId} className="official-agent-details" hidden={!isExpanded}>

@@ -1219,6 +1219,8 @@ export const ProviderTab = ({
   addOAuthTarget(oauthFlow?.verificationUri, tr("设备验证页面"));
   for (const link of oauthFlow?.links ?? []) addOAuthTarget(link.url, link.label || tr("相关页面"));
 
+  const inlineExpanded = providerView !== "list" && providerCards.some(card => card.key.replace(/::(?:saved|history-\d+)$/, "") === detailKey.current);
+
   const providerList = () => (
     <div className="provider-settings" onKeyDown={(event) => {
       if (event.key === "Escape" && !event.defaultPrevented && providerView === "detail") {
@@ -1311,14 +1313,16 @@ export const ProviderTab = ({
           <div>{tr("添加提供商，填写接口地址、API 密钥和模型即可开始使用。")}</div>
         </div>
       )}
-      {providerView !== "list" && !providerCards.some(card => card.key.replace(/::(?:saved|history-\d+)$/, "") === detailKey.current) && expandedDetails}
+      {providerView !== "list" && !inlineExpanded && expandedDetails}
     </div>
   );
 
   const providerDetails = (
     <div id={detailId} role="region" aria-label={draftTitle} className="provider-settings-detail">
-      <div className="provider-detail-header">
-        <span className="provider-detail-title">{detailKey.current === "new" ? tr("添加提供商") : draftTitle}</span>
+      <div className="provider-detail-header" data-inline={inlineExpanded ? "true" : undefined}>
+        {(!inlineExpanded || detailKey.current === "new") && (
+          <span className="provider-detail-title">{detailKey.current === "new" ? tr("添加提供商") : draftTitle}</span>
+        )}
         <button type="button" onClick={openProviderList} disabled={busy} className="settings-action-button provider-detail-collapse" aria-label={tr("返回提供商列表")} title={tr("编辑草稿会保留")}>{tr("收起")}<ChevronDown size={16} /></button>
       </div>
 

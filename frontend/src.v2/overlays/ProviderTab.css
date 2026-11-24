@@ -130,6 +130,10 @@
   border: 0;
 }
 
+.provider-settings .provider-detail-header[data-inline="true"] {
+  justify-content: flex-end;
+}
+
 .provider-detail-title { font-size: var(--text-chrome); font-weight: var(--fw-medium); }
 .provider-detail-collapse svg { transform: rotate(180deg); }
 

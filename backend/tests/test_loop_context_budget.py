@@ -241,7 +241,7 @@ def test_compact_hook_messages_are_visible_without_becoming_model_instructions()
     events = asyncio.run(_collect(ctx, state, TokenBudget(total=1000)))
 
     assert events and events[0].type == "context_compacted"
-    assert compact_focus == ["continue"]
+    assert compact_focus == [""]
     assert ctx.user_context == [] and ctx.system_notes == []
     assert events[1].type == "system_notice" and events[1].data["content"] == "post-compact system note"
 

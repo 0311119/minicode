@@ -6,7 +6,7 @@ const { BrowserWindow, Menu, app, ipcMain, screen, shell } = require("electron")
 const { atomicWriteTextSync } = require("./utils");
 
 const BUILTIN_PETS = [
-  ["codex", "Codex", "The original Codex companion."],
+  ["codex", "Mini", "The original Mini companion."],
   ["dewey", "Dewey", "A calm companion for focused workspace days"],
   ["fireball", "Fireball", "Hot path energy for fast iteration."],
   ["hoots", "Hoots", "A sharp-eyed owl for polished work in a blink."],
@@ -16,6 +16,18 @@ const BUILTIN_PETS = [
   ["bsod", "BSOD", "A tiny blue-screen gremlin."],
   ["null-signal", "Null Signal", "Quiet signal from the void."],
 ].map(([id, displayName, description]) => ({ id, displayName, description, assetRef: id, spriteVersionNumber: 2, updatedAt: 0 }));
+
+const BUILTIN_PET_ZH = new Map([
+  ["codex", ["Mini", "经典的 Mini 智能伙伴。"]],
+  ["dewey", ["Dewey", "专注工作时常伴左右的沉稳伙伴。"]],
+  ["fireball", ["Fireball", "热力满满，助你快速迭代推进。"]],
+  ["hoots", ["Hoots", "目光敏锐的猫头鹰，眨眼间打磨细节。"]],
+  ["rocky", ["Rocky", "改动再大也稳如磐石的可靠伙伴。"]],
+  ["seedy", ["Seedy", "为新想法破土而出的翠绿嫩芽。"]],
+  ["stacky", ["Stacky", "沉稳堆叠，陪你投入深度工作。"]],
+  ["bsod", ["BSOD", "一只来自蓝屏角落的小巧精灵。"]],
+  ["null-signal", ["Null Signal", "来自虚空深处的静谧信号。"]],
+]);
 
 const MINI_GET = "minicode:pets:mini-get-state";
 const MINI_SPRITE = "minicode:pets:mini-get-sprite";
@@ -87,7 +99,15 @@ function createPetManager({ configRoot, builtinAssetRoot, getMainWindow, onOpenS
     const width = barOnly ? 408 : activity.tasks.length ? Math.max(330, preferences.size) + 24 : preferences.size + 24;
     return { width, height: petHeight + 24 + noticeHeight, petLeft: barOnly ? 12 : width - preferences.size - 12, petTop: noticeHeight + 12, noticeHeight };
   };
-  const getState = () => ({ pets, selectedPetId: preferences.selectedPetId, size: preferences.size, petVisible: preferences.petVisible,
+  const localizedPets = () => {
+    const chinese = /^zh/i.test(getLocale());
+    if (!chinese) return pets;
+    return pets.map(pet => {
+      const zh = pet.assetRef ? BUILTIN_PET_ZH.get(pet.assetRef) : undefined;
+      return zh ? { ...pet, displayName: zh[0], description: zh[1] } : pet;
+    });
+  };
+  const getState = () => ({ pets: localizedPets(), selectedPetId: preferences.selectedPetId, size: preferences.size, petVisible: preferences.petVisible,
     miniOpen: Boolean(miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible()), petDirectory, activity, reducedMotion, issues, mutedConversationIds: [...preferences.mutedConversationIds] });
   const notify = () => {
     const state = getState();
