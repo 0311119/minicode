@@ -7,16 +7,102 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from typing import Any
 
 from backend.agent.message import AgentEvent
-from .transport import AgentProtocolError, await_client_response, open_official_agent
+from .codex_pool import acquire_codex_session
+from .transport import AgentProtocolError, await_client_response
+
+
+def _build_turn_input(prompt: str, attachments: Any) -> list[dict[str, Any]]:
+    """Build Codex v2 turn/start input items from text prompt and attachments."""
+    items: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    if not isinstance(attachments, (list, tuple)):
+        return items
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            continue
+        kind = str(attachment.get("type") or "")
+        if kind == "localImage" and attachment.get("path"):
+            items.append({"type": "localImage", "path": str(attachment["path"])})
+        elif kind == "image" and (attachment.get("url") or attachment.get("data_url")):
+            items.append({"type": "image", "url": str(attachment.get("url") or attachment.get("data_url"))})
+        elif attachment.get("path"):
+            items.append({"type": "localImage", "path": str(attachment["path"])})
+        elif attachment.get("url") or attachment.get("data_url"):
+            items.append({"type": "image", "url": str(attachment.get("url") or attachment.get("data_url"))})
+    return items
+
+
+def _format_approval_decision(response: dict[str, Any] | None) -> dict[str, Any]:
+    """Map MiniCode or Codex approval decisions to Codex v2 approval response fields."""
+    if not isinstance(response, dict):
+        return {"decision": "decline"}
+    decision = response.get("decision")
+    if isinstance(decision, dict):
+        return {"decision": decision}
+    if isinstance(decision, str) and decision in {
+        "accept",
+        "acceptForSession",
+        "acceptWithExecpolicyAmendment",
+        "decline",
+        "cancel",
+    }:
+        payload: dict[str, Any] = {"decision": decision}
+        if decision == "acceptWithExecpolicyAmendment" and response.get("execpolicy_amendment") is not None:
+            payload["execpolicy_amendment"] = response["execpolicy_amendment"]
+        return payload
+    action = str(response.get("action") or "").strip()
+    if action == "approve":
+        if response.get("execpolicy_amendment") is not None:
+            return {
+                "decision": "acceptWithExecpolicyAmendment",
+                "execpolicy_amendment": response["execpolicy_amendment"],
+            }
+        if response.get("persist") or response.get("scope") == "session" or response.get("for_session"):
+            return {"decision": "acceptForSession"}
+        return {"decision": "accept"}
+    if action == "cancel":
+        return {"decision": "cancel"}
+    return {"decision": "decline"}
+
+
+def _format_permissions_approval(
+    requested: dict[str, Any],
+    response: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Format Codex v2 item/permissions/requestApproval response payload."""
+    if not isinstance(response, dict):
+        return {"permissions": {}, "scope": "turn"}
+    perms = response.get("permissions")
+    action = str(response.get("action") or "").strip()
+    decision = str(response.get("decision") or "").strip()
+    approved = (
+        action == "approve"
+        or decision in {"accept", "acceptForSession"}
+        or (
+            isinstance(perms, dict)
+            and bool(perms)
+            and action != "reject"
+            and decision not in {"decline", "cancel"}
+        )
+    )
+    if not approved:
+        return {"permissions": {}, "scope": "turn"}
+    granted = dict(perms) if isinstance(perms, dict) and perms else dict(requested or {})
+    default_scope = "session" if decision == "acceptForSession" or response.get("persist") else "turn"
+    return {
+        "permissions": granted,
+        "scope": str(response.get("scope") or default_scope),
+    }
 
 
 async def run_codex(spec, *, prompt, model, session_id, emit, approve, save_session):
     full_access = spec.get("permission_mode") in {"bypass", "full_access", "bypassPermissions"}
     mode = {"approvalPolicy": "never" if full_access else "on-request",
             "sandbox": "read-only" if spec.get("permission_mode") == "plan" else "danger-full-access" if full_access else "workspace-write"}
-    async with open_official_agent(spec) as client:
+    async with acquire_codex_session(spec) as lease:
+        client = lease.client
         params = {"cwd": spec["cwd"], **mode, **({"model": model} if model else {})}
         if session_id:
             result = await client.request("thread/resume", {**params, "threadId": session_id})
@@ -24,8 +110,9 @@ async def run_codex(spec, *, prompt, model, session_id, emit, approve, save_sess
             result = await client.request("thread/start", {**params, "ephemeral": False})
         native_id = result["thread"]["id"]
         await save_session(native_id)
+        turn_input = _build_turn_input(prompt, spec.get("attachments"))
         result = await client.request("turn/start", {"threadId": native_id,
-            "input": [{"type": "text", "text": prompt}], **({"model": model} if model else {})})
+            "input": turn_input, **({"model": model} if model else {})})
         turn_id = result["turn"]["id"]
         active_text = {}
         finished_text = set()
@@ -33,24 +120,49 @@ async def run_codex(spec, *, prompt, model, session_id, emit, approve, save_sess
         usage = {}
         try:
             while True:
-                message = await client.notifications.get()
+                message = await lease.notifications.get()
                 method, data = message.get("method", ""), message.get("params") or {}
                 if method == "_transport/closed":
+                    await lease.invalidate()
                     raise AgentProtocolError("Codex exited before the turn completed")
                 if data.get("threadId", native_id) != native_id or data.get("turnId", turn_id) != turn_id:
                     continue
                 if "id" in message:
                     if method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}:
                         tool = "shell" if "commandExecution" in method else "file_change"
-                        response = await await_client_response(client, approve(tool, {k: v for k, v in data.items()
-                            if k in {"command", "cwd", "reason", "itemId", "grantRoot", "changes"}}))
-                        await client.respond(message["id"], {"decision": "accept" if response.get("action") == "approve" else "decline"})
+                        approval_args = {
+                            k: v
+                            for k, v in data.items()
+                            if k in {
+                                "command",
+                                "cwd",
+                                "reason",
+                                "itemId",
+                                "grantRoot",
+                                "changes",
+                                "proposedExecpolicyAmendment",
+                                "availableDecisions",
+                            }
+                        }
+                        response = await await_client_response(client, approve(tool, approval_args))
+                        await client.respond(message["id"], _format_approval_decision(response))
                     elif method == "item/tool/requestUserInput":
                         response = await await_client_response(client, approve("request_user_input", {"questions": data.get("questions", [])}))
                         await client.respond(message["id"], {"answers": response.get("answers", {})})
                     elif method == "item/permissions/requestApproval":
-                        # Empty grants preserve the agent's original sandbox.
-                        await client.respond(message["id"], {"permissions": {}, "scope": "turn"})
+                        requested_perms = data.get("permissions") or {}
+                        response = await await_client_response(
+                            client,
+                            approve(
+                                "permissions",
+                                {
+                                    "reason": data.get("reason", ""),
+                                    "permissions": requested_perms,
+                                    "itemId": data.get("itemId", ""),
+                                },
+                            ),
+                        )
+                        await client.respond(message["id"], _format_permissions_approval(requested_perms, response))
                     else:
                         await client.respond(message["id"], error={"code": -32601, "message": "Unsupported client request"})
                     continue
@@ -111,6 +223,13 @@ async def run_codex(spec, *, prompt, model, session_id, emit, approve, save_sess
                 elif method == "error" and not data.get("willRetry", False):
                     raise AgentProtocolError(str((data.get("error") or {}).get("message") or "Codex request failed"))
         except asyncio.CancelledError:
-            with suppress(Exception):
+            interrupted = False
+            try:
                 await client.request("turn/interrupt", {"threadId": native_id, "turnId": turn_id}, timeout=3)
+                interrupted = True
+            except Exception:
+                interrupted = False
+            if not lease.pooled or not interrupted:
+                with suppress(Exception):
+                    await lease.invalidate()
             raise

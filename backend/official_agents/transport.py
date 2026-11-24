@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 import json
 import os
 import signal
+import subprocess
 from typing import Any
 
 
@@ -45,12 +46,19 @@ class JsonRpcClient:
             return
         if self._closed:
             raise AgentProtocolError("Agent connection is closed")
+        launch_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if creationflags:
+                launch_kwargs["creationflags"] = creationflags
+        else:
+            launch_kwargs["start_new_session"] = True
         self.process = await asyncio.create_subprocess_exec(
             self.spec["command"], *self.spec.get("args", []),
             cwd=self.spec.get("cwd"), env=self.spec.get("env", dict(os.environ)),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024,
-            start_new_session=os.name != "nt",
+            **launch_kwargs,
         )
         self._tasks = [asyncio.create_task(self._read()), asyncio.create_task(self._drain_stderr())]
 
@@ -169,7 +177,10 @@ class JsonRpcClient:
             return
         try:
             if os.name == "nt":
-                self.process.terminate() if sig == signal.SIGTERM else self.process.kill()
+                try:
+                    self.process.terminate() if sig == signal.SIGTERM else self.process.kill()
+                except (ProcessLookupError, OSError):
+                    pass
             else:
                 os.killpg(self.process.pid, sig)
         except ProcessLookupError:
