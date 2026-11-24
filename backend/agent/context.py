@@ -146,6 +146,8 @@ def clone_context_builder(builder: "ContextBuilder", *, copy_history: bool = Tru
         "_reference_context_item",
         "_turn_context_items",
         "_last_prompt_section_summary",
+        "_baseline_conditional_rules",
+        "_pending_turn_conditional_rules",
         "_tool_result_budget_seen_ids",
         "_tool_result_budget_replacements",
         "_invoked_skill_payloads",
@@ -713,6 +715,8 @@ class ContextBuilder:
         self._prepared_prompt_parts: PromptParts | None = None
         self._prepared_prompt_state: AgentState | None = None
         self._last_prompt_section_summary: dict[str, Any] = {}
+        self._baseline_conditional_rules: str | None = None
+        self._pending_turn_conditional_rules: str = ""
         # An extension start hook may replace the assembled system prompt for
         # one turn. The override is ephemeral and is never written to the
         # durable conversation snapshot.
@@ -1124,7 +1128,11 @@ class ContextBuilder:
         """
 
         workspace_root = self._workspace_root_for_state(state)
-        return self._build_prompt_parts(state, workspace_root).render_system()
+        return self._build_prompt_parts(
+            state,
+            workspace_root,
+            freeze_conditional_baseline=False,
+        ).render_system()
 
     async def prepare_system_prompt(self, state: AgentState) -> str:
         await self._ensure_environment_project_instructions()
@@ -1669,12 +1677,6 @@ class ContextBuilder:
                 model_messages=model_messages, options=coordination)
             if multi_agent_mode:
                 messages.append(LLMMessage(role="developer", content=multi_agent_mode))
-        if plugin_instructions.strip():
-            # Model an explicit plugin selection as a turn-scoped
-            # developer fragment, ahead of the user's input and history.
-            messages.append(
-                LLMMessage(role="developer", content=plugin_instructions.strip())
-            )
         if tool_runtime_instructions:
             # Current tool/deferred-tool availability is request-scoped control
             # data. Keep it in leading instructions so every provider request
@@ -1751,6 +1753,15 @@ class ContextBuilder:
                 ] or [unsupported_image_hint("Image")]
                 message = replace(message, images=[], content=message.content + "\n\n" + "\n".join(hints))
             messages.append(message)
+        if plugin_instructions.strip():
+            # Emit turn-scoped plugin selection after history so it enters API
+            # input without mutating leading cached instructions.
+            messages.append(
+                LLMMessage(role="developer", content=plugin_instructions.strip())
+            )
+        pending_rules = self._pending_turn_conditional_rules.strip()
+        if pending_rules:
+            messages.append(LLMMessage(role="user", content=pending_rules))
         if has_native_context:
             self._llm.validate_context(messages)
         return messages
@@ -2135,10 +2146,43 @@ class ContextBuilder:
             return getattr(state.workspace_context, "root_path", None)
         return None
 
+    @staticmethod
+    def _split_conditional_rule_blocks(rules_text: str) -> list[str]:
+        text = str(rules_text or "").strip()
+        if not text:
+            return []
+        marker = "\n\n## Project Guideline ("
+        if text.startswith("## Project Guideline (") or marker in text:
+            parts = text.split(marker)
+            return [
+                (part if index == 0 else "## Project Guideline (" + part).strip()
+                for index, part in enumerate(parts)
+                if part.strip()
+            ]
+        return [part.strip() for part in text.split("\n\n") if part.strip()]
+
+    @classmethod
+    def _conditional_rules_delta(cls, baseline: str, matched: str) -> str:
+        cleaned_matched = str(matched or "").strip()
+        cleaned_baseline = str(baseline or "").strip()
+        if not cleaned_matched or cleaned_matched == cleaned_baseline:
+            return ""
+        if not cleaned_baseline:
+            return cleaned_matched
+        baseline_blocks = set(cls._split_conditional_rule_blocks(cleaned_baseline))
+        delta_blocks = [
+            block
+            for block in cls._split_conditional_rule_blocks(cleaned_matched)
+            if block not in baseline_blocks
+        ]
+        return "\n\n".join(delta_blocks)
+
     def _build_prompt_parts(
         self,
         state: AgentState,
         workspace_root: Path | None,
+        *,
+        freeze_conditional_baseline: bool = True,
     ) -> PromptParts:
         self._workspace_root = workspace_root
         if self._source_agent_role:
@@ -2162,6 +2206,16 @@ class ContextBuilder:
                 project_doc_fallback_filenames=self._project_doc_fallback_filenames,
                 hook_manager=self._hook_manager,
             )
+        if self._baseline_conditional_rules is None and freeze_conditional_baseline:
+            self._baseline_conditional_rules = matched_rules
+        baseline_rules = (
+            matched_rules
+            if self._baseline_conditional_rules is None
+            else self._baseline_conditional_rules
+        )
+        pending_delta = self._conditional_rules_delta(baseline_rules, matched_rules)
+        if freeze_conditional_baseline:
+            self._pending_turn_conditional_rules = pending_delta
         project_guidelines = self._get_project_guidelines(workspace_root)
         builder = PromptBuilderV2()
         model_messages, has_model = self._captured_prompt_model_messages()
@@ -2169,7 +2223,7 @@ class ContextBuilder:
             state=state,
             workspace_root=workspace_root,
             project_guidelines=project_guidelines,
-            conditional_rules=matched_rules,
+            conditional_rules=baseline_rules,
             skill_context=self._build_skill_catalog(),
             memory_context=self._build_memory_context(),
             persistent_context=self._build_persistent_context(),
@@ -4309,7 +4363,7 @@ class ContextBuilder:
         await compact_builder._ensure_environment_project_instructions()
         messages = compact_builder._render_prompt_messages(state, self._workspace_root_for_state(state))
         if focus:
-            messages.insert(0, LLMMessage(role="system", content=f"Compaction focus requested by the user: {focus}"))
+            messages.append(LLMMessage(role="user", content=f"Compaction focus requested by the user: {focus}"))
         if isinstance(self._llm, LLMAdapter) and self._llm.remote_compaction_v2:
             execution = self._tool_execution_context
             registry = execution.tool_registry if execution is not None else None
@@ -4344,6 +4398,8 @@ class ContextBuilder:
         self._guideline_load_reason = "compact"
         self._compaction_count += 1
         self._consecutive_autocompact_failures = 0
+        self._baseline_conditional_rules = None
+        self._pending_turn_conditional_rules = ""
         self._history = history
         # A summary alone cannot establish the initial-context baseline. The
         # next receiving build records it after rendering the full context.
@@ -4564,6 +4620,8 @@ class ContextBuilder:
         self.extension_cursor.clear()
         self._extension_history_floor = 0
         self._last_prompt_section_summary = {}
+        self._baseline_conditional_rules = None
+        self._pending_turn_conditional_rules = ""
         self._project_instruction_directories = ()
         self._git_status_context = None
         self._git_status_workspace = ""
@@ -4790,6 +4848,7 @@ class ContextBuilder:
             "context_window_state": window_state,
             **({"inactive_context_windows": deepcopy(self._inactive_context_windows)} if self._inactive_context_windows else {}),
             **({"history_notes_hint": deepcopy(self._history_notes_hint)} if self._history_notes_hint else {}),
+            **({"baseline_conditional_rules": self._baseline_conditional_rules} if self._baseline_conditional_rules is not None else {}),
         }
 
     def prepare_recovery_snapshot(self) -> None:
@@ -5179,6 +5238,10 @@ class ContextBuilder:
         )
         self._git_status_workspace = str(snapshot.get("git_status_workspace") or "")
         self._history_notes_hint = deepcopy(snapshot.get("history_notes_hint", {}))
+        raw_baseline_rules = snapshot.get("baseline_conditional_rules")
+        self._baseline_conditional_rules = (
+            raw_baseline_rules if isinstance(raw_baseline_rules, str) else None
+        )
         # A durable projection is not proof of its original execution authority.
         self._git_status_authority = None
         self._invoked_skill_payloads = {}
