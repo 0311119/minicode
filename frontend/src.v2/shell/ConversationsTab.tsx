@@ -222,7 +222,7 @@ export const ConversationsTab = memo(function ConversationsTab({
   showRecent?: boolean;
   activityView?: boolean;
 }) {
-  const { t: tr } = useI18n();
+  const { t: tr, locale } = useI18n();
   const conversations = useAppStore((s) => s.conversations);
   const directory = useAppStore(s => s.conversationDirectory);
   const [loadingDirectory, setLoadingDirectory] = useState<string | null>(null);
@@ -440,14 +440,23 @@ export const ConversationsTab = memo(function ConversationsTab({
     const ordered = [...filtered].sort((a, b) =>
       Number(b.sessionStatus !== "idle") - Number(a.sessionStatus !== "idle")
       || new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+    const weekday = new Intl.DateTimeFormat(locale, { weekday: "long" });
+    const weekStart = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6).getTime();
+    const days = new Map<string, { key: string; label: string; items: TreeConversation[] }>();
     for (const conversation of ordered.slice(0, recentLimit)) {
-      const date = new Date(conversation.updatedAt).toDateString();
+      const updated = new Date(conversation.updatedAt);
+      const date = updated.toDateString();
+      if (conversation.sessionStatus === "idle" && date !== today.toDateString() && date !== yesterday.toDateString() && updated.getTime() >= weekStart) {
+        if (!days.has(date)) days.set(date, { key: `day:${date}`, label: weekday.format(updated), items: [] });
+        days.get(date)!.items.push({ ...conversation, treeDepth: 0 });
+        continue;
+      }
       const group = conversation.sessionStatus !== "idle" ? 0
         : date === today.toDateString() ? 1 : date === yesterday.toDateString() ? 2 : 3;
       groups[group].items.push({ ...conversation, treeDepth: 0 });
     }
-    return groups.filter((group) => group.items.length > 0);
-  }, [activityView, filtered, recentLimit, tr]);
+    return [...groups.slice(0, 3), ...days.values(), groups[3]].filter((group) => group.items.length > 0);
+  }, [activityView, filtered, recentLimit, tr, locale]);
   const conversationsById = useMemo(
     () => new Map(conversations.map((conversation) => [conversation.id, conversation])),
     [conversations],

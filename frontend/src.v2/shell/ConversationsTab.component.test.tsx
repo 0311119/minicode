@@ -636,6 +636,7 @@ describe('ConversationsTab project navigation', () => {
       { id: 'today', title: 'Today task', updatedAt: localDate(5), summary: 'Recorded summary only' },
       { id: 'yesterday', title: 'Yesterday task', updatedAt: localDate(4) },
       { id: 'earlier', title: 'Earlier task', updatedAt: localDate(3) },
+      { id: 'older', title: 'Older task', updatedAt: new Date(2026, 8, 20, 10).toISOString() },
       { id: 'archived', title: 'Archived task', updatedAt: localDate(5), archived: true },
     ] })
     const { container } = render(<ConversationsTab conversationId="conv-represented" activityView onSetConfirmDialog={vi.fn()} />)
@@ -646,7 +647,8 @@ describe('ConversationsTab project navigation', () => {
     expect(within(priority).getAllByLabelText('任务运行中')).toHaveLength(1)
     expect(within(screen.getByRole('region', { name: '今天' })).getByText('Today task')).toBeTruthy()
     expect(within(screen.getByRole('region', { name: '昨天' })).getByText('Yesterday task')).toBeTruthy()
-    expect(within(screen.getByRole('region', { name: '更早' })).getByText('Earlier task')).toBeTruthy()
+    expect(within(screen.getByRole('region', { name: new Intl.DateTimeFormat('zh-CN', { weekday: 'long' }).format(new Date(2026, 9, 3, 10)) })).getByText('Earlier task')).toBeTruthy()
+    expect(within(screen.getByRole('region', { name: '更早' })).getByText('Older task')).toBeTruthy()
     expect(screen.queryByText('Archived task')).toBeNull()
     expect(container.querySelectorAll('.mc-sidebar-activity-summary')).toHaveLength(1)
     expect(screen.getByText('Recorded summary only')).toBeTruthy()
