@@ -610,6 +610,11 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   box-shadow: var(--composer-shadow) !important;
 }
 
+#root .chat-pane .composer-container:has(.composer-attachment-strip),
+#root .workbench-home-composer .composer-container:has(.composer-attachment-strip) {
+  padding-top: 8px !important;
+}
+
 .composer-input-region {
   display: contents;
 }
@@ -888,6 +893,10 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
 .composer-picker-menu {
   padding: 5px !important;
   border-radius: var(--radius-lg) !important;
+}
+
+.composer-picker-menu .composer-menu-choice {
+  border-radius: var(--radius-row) !important;
 }
 
 /* Composer popups sit above their trigger (or below it on the home page), so

@@ -5,12 +5,10 @@ import { animate, AnimatePresence, motion, useMotionValue, useTransform } from "
 import type { SendButtonState } from "../lib/send-state";
 import { useAppStore } from "../stores";
 import { RealtimeComposerActions } from "./RealtimeComposerActions";
-import { OfficialAgentModelPicker } from "./OfficialAgentModelPicker";
 import { OfficialAccountIcon } from "../components/OfficialAccountIcon";
 import { useOfficialAccounts } from "../hooks/useOfficialAccounts";
-import { notifyOfficialAgentsChanged } from "../hooks/useOfficialAgentSelection";
+import { officialAgentUnavailableMessage, useOfficialAgentSelection } from "../hooks/useOfficialAgentSelection";
 import { getWebSocket } from "../hooks/useWebSocket";
-import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { isOfficialAccountReady, type OfficialAgentConnection } from "../protocol/official-agents";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { addPickedComposerAttachments, uploadComposerFiles, uploadComposerRemoteFiles } from "./uploads";
@@ -92,7 +90,8 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
   const isConnected = useAppStore((s) => Boolean(s.isConnected));
   const workspaceOverlayHidden = useAppStore((s) => !s.modelsOpen && !s.settingsOpen && !s.skillsMarketplaceOpen && !s.projectsOpen);
   const wsSessionId = getWebSocket()?.sessionId;
-  const officialAccounts = useOfficialAccounts(Boolean(!compact && isConnected && wsSessionId && workspaceOverlayHidden));
+  const officialAccounts = useOfficialAccounts(Boolean(isConnected && wsSessionId && workspaceOverlayHidden));
+  const officialSelection = useOfficialAgentSelection(Boolean(isConnected && workspaceOverlayHidden));
   const readyOfficialAccounts = (officialAccounts.connections ?? []).filter(isOfficialAccountReady);
   const currentModel = useAppStore((s) => s.currentModel);
   const projectedDefaultModel = useAppStore((s) => s.defaultModelSelection);
@@ -140,15 +139,45 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     window.addEventListener("composer:open-add-menu", openAddMenu);
     return () => window.removeEventListener("composer:open-add-menu", openAddMenu);
   }, []);
+  const activeOfficialBinding = !conversationId && draftContext?.officialAccount
+    ? {
+        connection_id: draftContext.officialAccount.connectionId,
+        provider: draftContext.officialAccount.provider,
+        label: draftContext.officialAccount.label,
+        model: draftContext.officialAccount.model,
+        reasoning_effort: draftContext.officialAccount.reasoning_effort,
+      }
+    : officialSelection.selection?.binding ?? null;
+  const officialUnavailableReason = conversationId ? officialSelection.selection?.unavailable_reason : null;
+  const activeOfficialConnection = activeOfficialBinding
+    ? officialAccounts.connections.find(conn => conn.id === activeOfficialBinding.connection_id) ?? null
+    : null;
+  const officialAvailableModels = activeOfficialBinding
+    ? (conversationId ? (officialSelection.selection?.models ?? activeOfficialConnection?.models ?? []) : (activeOfficialConnection?.models ?? []))
+    : [];
+  const activeOfficialModel = activeOfficialBinding
+    ? officialAvailableModels.find(item => item.id === activeOfficialBinding.model) ?? null
+    : null;
+  const officialDeclaredEffortLevels = normalizeCapabilityEffortLevels(activeOfficialModel?.reasoning_efforts);
+  const officialDefaultEffort = normalizeCapabilityEffortLevels(
+    activeOfficialModel?.default_reasoning_effort ? [activeOfficialModel.default_reasoning_effort] : [],
+  )[0];
+  const officialCurrentEffort = (normalizeCapabilityEffortLevels(
+    activeOfficialBinding?.reasoning_effort ? [activeOfficialBinding.reasoning_effort] : [],
+  )[0] || officialDefaultEffort || officialDeclaredEffortLevels[0] || "off") as EffortLevel;
+  const activeModelKey = activeOfficialBinding
+    ? `official:${activeOfficialBinding.connection_id}:${activeOfficialBinding.model}`
+    : currentModel;
+  const authoritativeEffort = activeOfficialBinding ? officialCurrentEffort : effortLevel;
   const [effortDraft, setEffortDraft] = useState<{ level: EffortLevel; model: string; owner: string | null | undefined; accepted: boolean } | null>(null);
   const effortRequest = useRef(0);
   const composerOwnerId = conversationId || activeDraftId;
-  const displayedEffort = effortDraft?.model === currentModel && effortDraft.owner === composerOwnerId
-    ? effortDraft.level : effortLevel;
+  const displayedEffort = effortDraft?.model === activeModelKey && effortDraft.owner === composerOwnerId
+    ? effortDraft.level : authoritativeEffort;
   useEffect(() => {
-    if (effortDraft && (effortDraft.model !== currentModel || effortDraft.owner !== composerOwnerId
-      || (effortDraft.accepted && effortDraft.level === effortLevel))) setEffortDraft(null);
-  }, [currentModel, composerOwnerId, effortLevel, effortDraft]);
+    if (effortDraft && (effortDraft.model !== activeModelKey || effortDraft.owner !== composerOwnerId
+      || (effortDraft.accepted && effortDraft.level === authoritativeEffort))) setEffortDraft(null);
+  }, [activeModelKey, composerOwnerId, authoritativeEffort, effortDraft]);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const permissionRef = useRef<HTMLDivElement>(null);
 
@@ -335,7 +364,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
 
   const switchModel = async (selection: { mode: "model"; model: string } | { mode: "default" }) => {
     const owner = useAppStore.getState();
-    const isCurrentSelection = selection.mode === owner.modelSelectionMode
+    const isCurrentSelection = !activeOfficialBinding && selection.mode === owner.modelSelectionMode
       && (selection.mode === "default" || selection.model === owner.currentModel);
     if (!isCurrentSelection) {
       const option = selection.mode === "model" ? availableModelOptions.find(option => option.model === selection.model) : null;
@@ -344,6 +373,13 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
       if (!await confirmUltraWithFullAccess(nextEffort, owner)) return;
       const admitted = useAppStore.getState();
       if (admitted.conversationId !== owner.conversationId || admitted.activeConversationDraftId !== owner.activeConversationDraftId || !workspaceRootsEqual(admitted.workingDirectory, owner.workingDirectory)) return;
+      if (activeOfficialBinding) {
+        if (!admitted.conversationId && admitted.activeConversationDraftId) {
+          editConversationDraftOfficialAccount(null, admitted.activeConversationDraftId);
+        } else if (admitted.conversationId) {
+          if (!await officialSelection.unbind()) return;
+        }
+      }
       if (!await setModelSelection(selection)) return;
     }
     const current = useAppStore.getState();
@@ -365,8 +401,21 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     if (level === displayedEffort) return;
     const owner = useAppStore.getState();
     const request = ++effortRequest.current;
-    const draft = { level, model: currentModel, owner: composerOwnerId, accepted: false };
+    const draft = { level, model: activeModelKey, owner: composerOwnerId, accepted: false };
     setEffortDraft(draft);
+    if (activeOfficialBinding) {
+      if (!owner.conversationId && owner.activeConversationDraftId && owner.conversationDrafts[owner.activeConversationDraftId]?.officialAccount) {
+        editConversationDraftOfficialAccount(
+          { ...owner.conversationDrafts[owner.activeConversationDraftId]!.officialAccount!, reasoning_effort: level },
+          owner.activeConversationDraftId,
+        );
+        if (request === effortRequest.current) setEffortDraft({ ...draft, accepted: true });
+        return;
+      }
+      await officialSelection.select(activeOfficialBinding.model, level);
+      if (request === effortRequest.current) setEffortDraft({ ...draft, accepted: true });
+      return;
+    }
     if (!await confirmUltraWithFullAccess(level, owner)) {
       if (request === effortRequest.current) setEffortDraft(null);
       return;
@@ -381,32 +430,37 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
   };
 
   const selectOfficialModel = async (connection: OfficialAgentConnection, modelId: string) => {
-    setModelOpen(false);
     const owner = useAppStore.getState();
+    const targetModel = connection.models.find(item => item.id === modelId);
+    const levels = normalizeCapabilityEffortLevels(targetModel?.reasoning_efforts);
+    const visibleLevels = levels.filter(level => preferences?.enabledReasoningEfforts === undefined
+      || preferences.enabledReasoningEfforts.includes(level));
+    const preferredEffort = normalizeCapabilityEffortLevels(
+      targetModel?.default_reasoning_effort ? [targetModel.default_reasoning_effort] : [],
+    )[0];
+    const sameModelExisting = activeOfficialBinding?.connection_id === connection.id && activeOfficialBinding.model === modelId
+      ? activeOfficialBinding.reasoning_effort
+      : undefined;
+    const nextEffort = (sameModelExisting && levels.includes(sameModelExisting as EffortLevel) ? sameModelExisting : undefined)
+      ?? (preferredEffort && levels.includes(preferredEffort) ? preferredEffort : levels[0]);
     if (!owner.conversationId && owner.activeConversationDraftId) {
       editConversationDraftOfficialAccount({
         connectionId: connection.id,
         provider: connection.provider,
         label: connection.name || connection.provider,
         model: modelId,
+        ...(nextEffort ? { reasoning_effort: nextEffort } : {}),
       }, owner.activeConversationDraftId);
-      return;
+    } else {
+      if (!owner.conversationId || !getWebSocket()?.sessionId) return;
+      const ok = await officialSelection.rebind(connection.id, modelId, nextEffort ?? null);
+      if (!ok) return;
     }
-    const sessionId = getWebSocket()?.sessionId;
-    if (!owner.conversationId || !sessionId) return;
-    try {
-      const url = new URL(`/api/official-agents/conversations/${encodeURIComponent(owner.conversationId)}`, apiBase());
-      url.searchParams.set("session_id", sessionId);
-      const response = await fetchWithTimeout(url, {
-        method: "PUT",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ connection_id: connection.id, model: modelId }),
-      });
-      if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
-      notifyOfficialAgentsChanged();
-    } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
-    }
+    const current = useAppStore.getState();
+    if (current.conversationId !== owner.conversationId || current.activeConversationDraftId !== owner.activeConversationDraftId
+      || !workspaceRootsEqual(current.workingDirectory, owner.workingDirectory)) return;
+    if (visibleLevels.length > 1) setModelView("simple");
+    else setModelOpen(false);
   };
 
   const switchPermissionMode = async (mode: PermissionMode) => {
@@ -469,14 +523,17 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     });
   };
 
-  const modelLabel = formatModelLabel(availableModelLabels[currentModel] || currentModel, tr("选择模型"));
+  const modelLabel = activeOfficialBinding
+    ? formatModelLabel(activeOfficialModel?.name || activeOfficialBinding.model || activeOfficialBinding.label || tr("默认模型"))
+    : formatModelLabel(availableModelLabels[currentModel] || currentModel, tr("选择模型"));
   const selectableModels = selectableModelsForProvider(
     availableModels,
     currentModel,
     currentProvider,
     modelsSource,
   );
-  const disabledReason = sendState === "disabled" && !currentModel.trim() ? tr("请先选择模型再发送") : undefined;
+  const unavailableMessage = officialUnavailableReason ? officialAgentUnavailableMessage(officialUnavailableReason) : "";
+  const disabledReason = sendState === "disabled" && !currentModel.trim() && !activeOfficialBinding ? tr("请先选择模型再发送") : undefined;
 
   const permLabel = permissionLabel(permissionMode, tr);
   const permissionIcon = permissionMode === "bypass" ? <ShieldAlert size={16} /> : <PromptSourceIcon icon="hand-light-16" />;
@@ -492,13 +549,17 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
   // model catalog is the authoritative per-model contract; when it declares
   // no effort levels, keep the composer focused on model selection instead of
   // presenting a retained level that this model cannot use.
-  const modelEffortLevels = selectedModelOption
-    ? normalizeCapabilityEffortLevels(selectedModelOption.reasoningEffortLevels)
-    : capabilityEffortLevels;
-  const supportsReasoningEffort = (providerCapabilities?.model === undefined || providerCapabilities.model === currentModel)
-    && capabilityBool(
-    providerCapabilities?.reasoning_effort_supported ?? providerCapabilities?.reasoning_effort,
-  ) && modelEffortLevels.length > 0;
+  const modelEffortLevels = activeOfficialBinding
+    ? officialDeclaredEffortLevels
+    : selectedModelOption
+      ? normalizeCapabilityEffortLevels(selectedModelOption.reasoningEffortLevels)
+      : capabilityEffortLevels;
+  const supportsReasoningEffort = activeOfficialBinding
+    ? officialDeclaredEffortLevels.length > 0
+    : (providerCapabilities?.model === undefined || providerCapabilities.model === currentModel)
+      && capabilityBool(
+      providerCapabilities?.reasoning_effort_supported ?? providerCapabilities?.reasoning_effort,
+    ) && modelEffortLevels.length > 0;
   const visibleReasoningEfforts = preferences?.enabledReasoningEfforts;
   const composerEffortLevels = modelEffortLevels.filter(level => visibleReasoningEfforts === undefined
     || visibleReasoningEfforts.includes(level));
@@ -637,7 +698,6 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
 
         {!minimal && (!isDesktop() || preferences?.showContextWindowUsage) && <ContextUsageRing />}
 
-        <OfficialAgentModelPicker>
         <div ref={dropdownRef} className="composer-model-controls composer-model-picker" role="group" aria-label={tr("模型与推理强度")}>
           <button
             type="button"
@@ -648,11 +708,12 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
             }}
             className="composer-model-select"
             data-reasoning-supported={showReasoningEffort}
+            data-unavailable={unavailableMessage ? "true" : undefined}
             aria-label={showReasoningEffort ? tr("模型与推理强度：{model}，{effort}", { model: modelLabel, effort: effortLabel }) : undefined}
             aria-expanded={modelOpen}
             disabled={Boolean(pendingConversationSwitchId) || draftControlsBusy}
             aria-haspopup="menu"
-            title={showReasoningEffort ? effortTitle : currentModel || tr("选择模型")}
+            title={unavailableMessage ? tr(unavailableMessage) : showReasoningEffort ? effortTitle : activeOfficialBinding?.model || currentModel || tr("选择模型")}
           >
             <span className="composer-model-trigger-stack">
               <span className="composer-model-trigger-copy" aria-hidden={modelOpen && activeModelView === "simple" || undefined}
@@ -670,13 +731,14 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
             modelLabel={modelLabel}
             currentModel={currentModel}
             selectionMode={modelSelectionMode}
+            activeOfficialBinding={activeOfficialBinding}
             defaultAvailable={Boolean(defaultModelSelection)}
             models={selectableModels}
             labels={availableModelLabels}
             effortOptions={effortOptions}
             selectedEffort={selectedEffort}
             canSlide={canShowEffortPanel}
-            effortOwner={`${currentModel}:${composerOwnerId}:${composerEffortLevels.join(",")}`}
+            effortOwner={`${activeModelKey}:${composerOwnerId}:${composerEffortLevels.join(",")}`}
             officialAccounts={readyOfficialAccounts}
             onOfficialModelSelect={(conn, modelId) => void selectOfficialModel(conn, modelId)}
             onModelSelect={switchModel}
@@ -685,7 +747,6 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
             onConfigure={() => { setModelOpen(false); openSettings("provider"); }}
           />}
         </div>
-        </OfficialAgentModelPicker>
 
         {sendState === "queue" && onStop ? (
           <Button
@@ -698,7 +759,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
              aria-label={tr("停止当前回复")}
             className="composer-stop-current-btn w-7 h-7 border-0 inline-flex items-center justify-center"
             style={{ padding: 0 }}
-            icon={<Square size={14} fill="currentColor" className="anim-icon-swap" />}
+            icon={<Square size={11} fill="currentColor" className="anim-icon-swap" />}
           />
         ) : null}
          <RealtimeComposerActions sendButton={<SendIconBtn sendState={sendState} isStopping={isStopping} onSend={onSend} disabledReason={disabledReason} />} />
@@ -758,13 +819,14 @@ const Picker = ({
   </div>
 );
 
-function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selectionMode, defaultAvailable,
+function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selectionMode, activeOfficialBinding = null, defaultAvailable,
   models, labels, effortOptions, selectedEffort, canSlide, effortOwner, officialAccounts = [], onOfficialModelSelect, onModelSelect, onEffortSelect, onClose, onConfigure }: {
   view: ModelPickerView;
   onViewChange: (view: ModelPickerView) => void;
   modelLabel: string;
   currentModel: string;
   selectionMode: "default" | "model" | null;
+  activeOfficialBinding?: { connection_id: string; model: string } | null;
   defaultAvailable: boolean;
   models: string[];
   labels: Record<string, string>;
@@ -813,7 +875,7 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
     observer.observe(simple);
     observer.observe(modelList);
     return () => { window.cancelAnimationFrame(frame); observer.disconnect(); };
-  }, [canSlide, effortOwner, models.length, defaultAvailable]);
+  }, [canSlide, effortOwner, models.length, officialAccounts.length, defaultAvailable]);
   useLayoutEffect(() => {
     if (!heights) return;
     const menu = menuRef.current!;
@@ -904,7 +966,7 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
         {...(advanced ? { inert: "" } : {})}>
         <div ref={simpleRef} className="composer-model-view-panel">
           <div className="composer-model-title-motion" data-active={!advanced}>
-            <div className="composer-effort-heading" data-explicit-model={selectionMode !== "default"}>
+            <div className="composer-effort-heading" data-explicit-model={Boolean(activeOfficialBinding) || selectionMode !== "default"}>
               <button type="button" role="menuitem" aria-label={tr("选择模型")} className="composer-model-view-toggle"
                 onClick={() => onViewChange("advanced")}>
                 <span className="composer-model-view-toggle-content">
@@ -944,36 +1006,49 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
                     <OfficialAccountIcon provider={conn.provider} name={conn.name} size={13} />
                     <span>{conn.name}</span>
                   </div>
-                  {connModels.map(item => (
-                    <button key={`${conn.id}:${item.id}`} type="button" role="menuitemradio" aria-checked={false}
-                      className="composer-model-option" onClick={() => onOfficialModelSelect?.(conn, item.id)}>
-                      <span className="composer-model-option-copy">
-                        <span className="composer-model-option-label" title={item.id || conn.name}>
-                          {item.name || item.id || tr("默认模型")}
+                  {connModels.map(item => {
+                    const isOfficialSelected = Boolean(
+                      activeOfficialBinding
+                      && activeOfficialBinding.connection_id === conn.id
+                      && activeOfficialBinding.model === item.id,
+                    );
+                    return (
+                      <button key={`${conn.id}:${item.id}`} type="button" role="menuitemradio" aria-checked={isOfficialSelected}
+                        className="composer-model-option" onClick={() => onOfficialModelSelect?.(conn, item.id)}>
+                        <span className="composer-model-option-copy">
+                          <span className="composer-model-option-label" title={item.id || conn.name}>
+                            {item.name || item.id || tr("默认模型")}
+                          </span>
+                          {Boolean(item.reasoning_efforts?.length) && (
+                            <span className="composer-model-default-description">{item.reasoning_efforts!.join(" · ")}</span>
+                          )}
                         </span>
-                        {Boolean(item.reasoning_efforts?.length) && (
-                          <span className="composer-model-default-description">{item.reasoning_efforts!.join(" · ")}</span>
-                        )}
-                      </span>
-                    </button>
-                  ))}
+                        <CheckmarkLarge size={16} aria-hidden="true" style={{ visibility: isOfficialSelected ? "visible" : "hidden" }} />
+                      </button>
+                    );
+                  })}
                 </div>;
               })}
               {officialAccounts.length > 0 && (models.length > 0 || defaultAvailable) && (
                 <div className="composer-model-menu-heading">{tr("API 服务模型")}</div>
               )}
-              {defaultAvailable && <button type="button" role="menuitemradio" aria-checked={selectionMode === "default"}
+              {defaultAvailable && <button type="button" role="menuitemradio" aria-checked={!activeOfficialBinding && selectionMode === "default"}
                 aria-label={tr("默认")} className="composer-model-option" onClick={() => onModelSelect({ mode: "default" })}>
                 <span className="composer-model-option-copy"><span className="composer-model-option-label">{tr("默认")}</span>
                   <span className="composer-model-default-description">{tr("推荐模型集")}</span></span>
-                <CheckmarkLarge size={16} style={{ visibility: selectionMode === "default" ? "visible" : "hidden" }} aria-hidden="true" />
+                <CheckmarkLarge size={16} style={{ visibility: !activeOfficialBinding && selectionMode === "default" ? "visible" : "hidden" }} aria-hidden="true" />
               </button>}
-              {models.map(model => <button key={model} type="button" role="menuitemradio"
-                aria-checked={model === currentModel && selectionMode !== "default"} className="composer-model-option"
-                onClick={() => onModelSelect({ mode: "model", model })}>
-                <span className="composer-model-option-label" title={model}>{formatModelLabel(labels[model] || model)}</span>
-                <CheckmarkLarge size={16} aria-hidden="true" style={{ visibility: model === currentModel && selectionMode !== "default" ? "visible" : "hidden" }} />
-              </button>)}
+              {models.map(model => {
+                const isApiSelected = !activeOfficialBinding && model === currentModel && selectionMode !== "default";
+                return (
+                  <button key={model} type="button" role="menuitemradio"
+                    aria-checked={isApiSelected} className="composer-model-option"
+                    onClick={() => onModelSelect({ mode: "model", model })}>
+                    <span className="composer-model-option-label" title={model}>{formatModelLabel(labels[model] || model)}</span>
+                    <CheckmarkLarge size={16} aria-hidden="true" style={{ visibility: isApiSelected ? "visible" : "hidden" }} />
+                  </button>
+                );
+              })}
               {models.length === 0 && officialAccounts.length === 0 && <div className="composer-menu-empty">{tr("尚未配置模型")}</div>}
               {models.length === 0 && <div className="composer-model-menu-footer">
                 <button type="button" role="menuitem" className="composer-model-option" onClick={onConfigure}>{tr("配置模型…")}</button>
@@ -1247,7 +1322,7 @@ const MenuChoice = ({
     data-warning={warning ? "true" : undefined}
     style={{
       ...dropdownItem,
-      color: warning ? "var(--state-warning)" : dropdownItem.color,
+      color: warning ? "var(--color-text-warning)" : dropdownItem.color,
       display: "grid",
       gridTemplateColumns: icon ? "20px minmax(0, 1fr) 16px" : "18px minmax(0, 1fr)",
       columnGap: 8,
@@ -1424,7 +1499,7 @@ const dropdownItem: React.CSSProperties = {
   color: "var(--text-primary)",
   fontSize: "var(--text-sm)",
   fontFamily: "var(--font-ui)",
-  borderRadius: "var(--radius-sm, 6px)",
+  borderRadius: "var(--radius-row, 10px)",
 };
 
 const SendIconBtn = memo(({ sendState, isStopping, onSend, disabledReason }: { sendState: SendButtonState; isStopping: boolean; onSend: () => void; disabledReason?: string }) => {
@@ -1441,7 +1516,7 @@ const SendIconBtn = memo(({ sendState, isStopping, onSend, disabledReason }: { s
   return (
     <Button variant="ghost" onClick={onSend} disabled={disabled} loading={loading} aria-disabled={disabled || loading || undefined}
       title={disabledReason || label} aria-label={label} className="btn-send composer-send-btn w-7 h-7 border-0 inline-flex items-center justify-center" style={sendIconButtonStyle(sendState, disabled)}
-      icon={sendState === "stop" ? <Square size={14} fill="currentColor" className="anim-icon-swap" /> : <ArrowUp size={16} strokeWidth={1.8} className="anim-icon-swap" />} />
+      icon={sendState === "stop" ? <Square size={11} fill="currentColor" className="anim-icon-swap" /> : <ArrowUp size={16} strokeWidth={1.8} className="anim-icon-swap" />} />
   );
 });
 SendIconBtn.displayName = "SendIconBtn";

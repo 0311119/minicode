@@ -1091,6 +1091,7 @@
 #root .composer-permission-btn[data-warning="true"] { color: var(--color-text-warning); }
 .composer-permission-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 8px 9px; color: var(--text-muted); font-size: var(--text-xs); }
 .composer-permission-heading button, .composer-full-access-details button { flex-shrink: 0; padding: 0; background: transparent; border: 0; color: var(--state-info); font: inherit; cursor: pointer; }
+.composer-permission-heading button { color: var(--text-muted); text-decoration: underline; text-underline-offset: 2px; }
 .composer-menu-choice:disabled { cursor: default; opacity: 0.45; }
 .composer-full-access-details { display: grid; gap: 12px; }
 .composer-full-access-details p { margin: 0; }
@@ -1156,7 +1157,7 @@
 
 .composer-menu-choice[data-warning="true"],
 .composer-menu-choice[data-warning="true"] :is(.composer-menu-choice-copy, .composer-menu-choice-icon, small) {
-  color: var(--state-warning);
+  color: var(--color-text-warning);
 }
 
 .composer-picker-menu [role="option"] {
@@ -1198,10 +1199,10 @@
  * style it). */
 .composer-stop-current-btn {
   flex: 0 0 auto;
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
   border-radius: var(--radius-full);
   background: var(--surface-soft);
   color: var(--text-muted);
