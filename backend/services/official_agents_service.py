@@ -278,7 +278,7 @@ class OfficialAgentsService:
                 kind = "login" if PROVIDERS[provider].get("login_mode") in {"browser", "native"} else "refresh"
                 return self._start_operation(connection_id, kind, connect=True)
 
-    async def create_bound_conversation(self, repository, connection_id: str, model: str, **fields):
+    async def create_bound_conversation(self, repository, connection_id: str, model: str, *, reasoning_effort=None, **fields):
         """Materialize an official draft under the account mutation owner."""
         connection_id = _text(connection_id, "官方智能体连接", limit=128)
         model = _text(model, "官方智能体模型", limit=2048)
@@ -294,6 +294,11 @@ class OfficialAgentsService:
                 raise OfficialAgentError("官方智能体账号不可用，请在模型与账号中完成登录。", 409)
             if model and model not in {entry["id"] for entry in connection.get("models", [])}:
                 raise OfficialAgentError("所选模型不再可用，请重新选择官方智能体模型。", 422)
+            from backend.official_agents.reasoning import validate_reasoning_effort
+            try:
+                reasoning_effort = validate_reasoning_effort(connection.get("models", []), model, reasoning_effort)
+            except ValueError as error:
+                raise OfficialAgentError(str(error), 422) from error
             cwd = fields.get("execution_cwd") or fields.get("workspace_root") or ""
             if cwd:
                 if cwd.startswith("file:") or not Path(cwd).is_dir():
@@ -318,12 +323,13 @@ class OfficialAgentsService:
                     if created.id in existing_ids:
                         binding = store.get(created.id)
                         if (binding is None or binding["connection_id"] != connection_id
-                            or binding["provider"] != connection["provider"] or binding["model"] != model):
+                            or binding["provider"] != connection["provider"] or binding["model"] != model
+                            or binding.get("reasoning_effort") != reasoning_effort):
                             raise OfficialAgentError("此创建请求已属于另一个账号或 API 对话，请重新发送。", 409)
                         return created
                     try:
                         store.bind(created.id, connection_id=connection_id, provider=connection["provider"],
-                            label=connection["name"], model=model)
+                            label=connection["name"], model=model, reasoning_effort=reasoning_effort)
                     except BaseException:
                         # Only this newly allocated, empty owner may be rolled
                         # back. A replay must never delete an existing thread.
@@ -344,6 +350,8 @@ class OfficialAgentsService:
             if execution_changed or disabling:
                 await self._cancel_current(connection_id)
                 await self._stop_sessions(connection_id)
+                if current["provider"] == "codex":
+                    await self._invalidate_codex_pool(connection_id)
             with file_mutation_locks([self.config_path]):
                 rows = self._read()
                 if not any(row["id"] == connection_id for row in rows):
@@ -355,9 +363,11 @@ class OfficialAgentsService:
 
     async def remove(self, connection_id: str) -> dict:
         async with self._lock(connection_id):
-            self.get_connection_config(connection_id)
+            row = self.get_connection_config(connection_id)
             await self._cancel_current(connection_id)
             await self._stop_sessions(connection_id)
+            if row["provider"] == "codex":
+                await self._invalidate_codex_pool(connection_id)
             with file_mutation_locks([self.config_path]):
                 self._write([row for row in self._read() if row["id"] != connection_id])
             self._snapshots.pop(connection_id, None)
@@ -375,6 +385,13 @@ class OfficialAgentsService:
         stops = self._sessions.setdefault(connection_id, set())
         stops.add(stop)
         return lambda: stops.discard(stop)
+
+    async def _invalidate_codex_pool(self, connection_id: str) -> None:
+        from backend.official_agents.codex_pool import default_codex_pool
+
+        pool = default_codex_pool()
+        await pool.invalidate(connection_id)
+        await pool.invalidate(str(self.state_dir / "official-agents" / "codex" / connection_id))
 
     async def _stop_sessions(self, connection_id: str) -> None:
         for stop in tuple(self._sessions.get(connection_id, ())):
@@ -762,7 +779,7 @@ class OfficialAgentsService:
                 models.append({"id": model["modelId"], "name": model.get("name") or model["modelId"],
                     "description": model.get("description") or "", "reasoning_efforts": []})
         for option in result.get("configOptions", []):
-            if not isinstance(option, dict) or option.get("id") != "model":
+            if not isinstance(option, dict) or not (option.get("category") == "model" or option.get("id") == "model"):
                 continue
             def append_options(options):
                 for choice in options:
@@ -774,7 +791,17 @@ class OfficialAgentsService:
                         models.append({"id": choice["value"], "name": choice.get("name") or choice["value"],
                             "description": choice.get("description") or "", "reasoning_efforts": []})
             append_options(option.get("options", []))
+        from backend.official_agents.reasoning import config_choices
+        config = result.get("configOptions") or []
+        current = (result.get("models") or {}).get("currentModelId")
+        model_option = next((o for o in config if o.get("category") == "model" or o.get("id") == "model"), None)
+        if model_option:
+            current = model_option.get("currentValue")
+        thought = next((o for o in config if o.get("category") == "thought_level" and o.get("type") == "select"), None)
         unique = {model["id"]: model for model in models}
+        # ACP config is session/model dependent, not a capability for every model.
+        if current in unique and thought:
+            unique[current]["reasoning_efforts"] = [choice["value"] for choice in config_choices(thought.get("options"))]
         return list(unique.values())
 
     async def _other_refresh(self, connection_id: str, client: Any) -> None:
@@ -786,9 +813,14 @@ class OfficialAgentsService:
                 raise OfficialAgentError("官方智能体返回了无效的登录状态。", 502)
             public_auth = {"status": auth["status"], **{key: redact_secrets(str(auth[key]))[:500]
                 for key in ("label", "message", "type") if auth.get(key)}}
+            from backend.official_agents.reasoning import cursor_model_options
+            provider = self.get_connection_config(connection_id)["provider"]
+            native_reasoning_supported = provider in {"claude", "muse"}
             public_models = [{"id": str(model["id"])[:500], "name": str(model.get("name") or model["id"])[:500],
                 "description": str(model.get("description") or "")[:1000],
-                "reasoning_efforts": [str(value)[:100] for value in model.get("reasoning_efforts", []) if isinstance(value, str)]}
+                "reasoning_efforts": [str(value)[:100] for value in model.get("reasoning_efforts", []) if isinstance(value, str)]
+                    if native_reasoning_supported else [],
+                **(cursor_model_options(model) if provider == "cursor" else {})}
                 for model in result.get("models", [])[:2000] if isinstance(model, dict) and model.get("id")]
             self._publish(connection_id, auth=public_auth, models=public_models, error=None)
             return
@@ -942,6 +974,8 @@ class OfficialAgentsService:
                 raise OfficialAgentError("请使用该智能体的官方终端退出登录，再刷新连接状态。", 409)
             await self._cancel_current(connection_id)
             await self._stop_sessions(connection_id)
+            if row["provider"] == "codex":
+                await self._invalidate_codex_pool(connection_id)
             try:
                 if row["provider"] == "cursor":
                     from backend.official_agents.sdk_runtime import logout_cursor

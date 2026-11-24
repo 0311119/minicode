@@ -4,7 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { OfficialAgentModelPicker } from "./OfficialAgentModelPicker";
 import { useAppStore } from "../stores";
 import { notifyOfficialAgentsChanged } from "../hooks/useOfficialAgentSelection";
-const mocks = vi.hoisted(() => ({ fetch: vi.fn(), toast: vi.fn(), sessionId: "session-one" }));
+const mocks = vi.hoisted(() => ({ fetch: vi.fn(), toast: vi.fn(), sessionId: "session-one", accounts: [] as unknown[] }));
+vi.mock("../hooks/useOfficialAccounts", () => ({ useOfficialAccounts: () => ({ connections: mocks.accounts }) }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: mocks.sessionId }) }));
 vi.mock("../protocol/api", async original => ({ ...await original<typeof import("../protocol/api")>(), apiBase: () => "http://fixture.test", fetchWithTimeout: mocks.fetch }));
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: mocks.toast }));
@@ -12,8 +13,41 @@ const selection = (model = "alpha", label = "Codex") => ({ binding: { connection
 const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 const view = () => render(<OfficialAgentModelPicker><button>API model picker</button></OfficialAgentModelPicker>);
 const picker = () => screen.getByRole("button", { name: /^官方智能体模型，/ });
+
+it("sends native reasoning separately and clears it explicitly", async () => {
+  const initial = { ...selection(), models: [{ id: "alpha", name: "Alpha", reasoning_efforts: ["low", "high"] }] };
+  mocks.fetch.mockResolvedValueOnce(response(initial))
+    .mockResolvedValueOnce(response({ ...initial, binding: { ...initial.binding, reasoning_effort: "high" } }))
+    .mockResolvedValueOnce(response(initial));
+  view();
+  fireEvent.click(await screen.findByRole("button", { name: /^推理强度，/ }));
+  fireEvent.click(screen.getByRole("option", { name: "high", exact: true }));
+  await waitFor(() => expect(JSON.parse(mocks.fetch.mock.calls[1][1].body)).toEqual({ model: "alpha", reasoning_effort: "high" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: /^推理强度，/ }).textContent).toContain("high"));
+  fireEvent.click(screen.getByRole("button", { name: /^推理强度，/ }));
+  fireEvent.click(screen.getByRole("option", { name: "默认", exact: true }));
+  await waitFor(() => expect(JSON.parse(mocks.fetch.mock.calls[2][1].body)).toEqual({ model: "alpha", reasoning_effort: null }));
+});
+
+it("edits official draft reasoning locally and drops it on a model change", async () => {
+  const account = { connectionId: "official-one", provider: "codex", label: "Codex", model: "alpha" };
+  mocks.accounts = [{ id: account.connectionId, name: "Codex", provider: "codex", enabled: true, can_run: true, state: "ready", auth: { status: "signed_in" },
+    models: [{ id: "alpha", name: "Alpha", reasoning_efforts: ["high"] }, { id: "beta", name: "Beta" }] }];
+  useAppStore.setState({ conversationId: "", activeConversationDraftId: "draft-native", conversationDrafts: {
+    "draft-native": { id: "draft-native", workspaceRoot: "", bindWorkspace: false, appMode: "cowork", permissionMode: "confirm",
+      permissionEdited: false, modelSelection: { mode: "default" }, selectionLoading: false, selectionError: null, officialAccount: account } } });
+  view();
+  fireEvent.click(screen.getByRole("button", { name: /^推理强度，/ }));
+  fireEvent.click(screen.getByRole("option", { name: "high", exact: true }));
+  expect(useAppStore.getState().conversationDrafts["draft-native"].officialAccount?.reasoning_effort).toBe("high");
+  fireEvent.click(picker()); fireEvent.click(screen.getByRole("option", { name: "Beta", exact: true }));
+  expect(useAppStore.getState().conversationDrafts["draft-native"].officialAccount).toEqual({ ...account, model: "beta" });
+  expect(screen.queryByRole("button", { name: /^推理强度，/ })).toBeNull();
+  expect(mocks.fetch).not.toHaveBeenCalled();
+});
 beforeEach(() => { useAppStore.setState({ conversationId: "thread-one", isConnected: true, pendingConversationSwitchId: null, isStreaming: false,
-  modelsOpen: false, settingsOpen: false, skillsMarketplaceOpen: false, projectsOpen: false }); mocks.sessionId = "session-one"; });
+  modelsOpen: false, settingsOpen: false, skillsMarketplaceOpen: false, projectsOpen: false,
+  activeConversationDraftId: null, composerDraftsReady: true }); mocks.sessionId = "session-one"; mocks.accounts = []; });
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 it("shows the original API picker only after the current session confirms no official binding", async () => {

@@ -115,6 +115,10 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const advancedId = useId();
   const effectiveSchedule = scheduleDirty ? schedule.mode === "custom" && custom && customDirty ? buildCustomSchedule(custom) : buildAutomationSchedule(schedule) : originalSchedule;
+  const modelOptions = model && (!provider || provider === catalog.provider)
+    ? catalog.options.find(option => option.model === model) : undefined;
+  const effortOptions = modelOptions?.reasoningEffortLevels ?? [];
+  const effectiveEffort = effort && effortOptions.includes(effort) ? effort : null;
   const fields = useMemo(() => ({
     name: createDialog && !savedTask ? prompt.trim().split("\n")[0] : name.trim(), prompt: prompt.trim(), schedule: effectiveSchedule ?? "", kind,
     timezone: savedTask?.timezone ?? localTimezone, isolation: savedTask?.isolation ?? "workspace" as const,
@@ -122,8 +126,8 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
     conversation_id: kind === "heartbeat" ? targetId : "",
     execution_workspace_root: kind === "cron" ? executionRoot : null,
     provider: kind === "cron" ? provider : null, model: kind === "cron" ? model : null,
-    reasoning_effort: kind === "cron" ? effort : null,
-  }), [name, prompt, effectiveSchedule, kind, createDialog, savedTask, notificationPolicy, targetId, executionRoot, provider, model, effort]);
+    reasoning_effort: kind === "cron" ? effectiveEffort : null,
+  }), [name, prompt, effectiveSchedule, kind, createDialog, savedTask, notificationPolicy, targetId, executionRoot, provider, model, effectiveEffort]);
   const patch = JSON.stringify(fields);
   const patchRef = useRef(patch);
   patchRef.current = patch;
@@ -136,8 +140,6 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
   const root = executionRoot ?? savedTask?.workspace_root ?? editor.owner.workspaceRoot;
   const selectedProject = projects.find(project => projectOwnsWorkspace(project, root));
   const projectValue = root === "" ? "__none__" : selectedProject?.path ?? "__owner__";
-  const modelOptions = model ? catalog.options.find(option => option.model === model) : undefined;
-  const effortOptions = modelOptions?.reasoningEffortLevels ?? [];
   const selectableModels = provider && provider !== catalog.provider ? [] : catalog.models;
   const savedTaskRef = useRef(savedTask);
   const externalTaskRef = useRef(editor.task);
@@ -262,9 +264,8 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
       {model && !selectableModels.includes(model) && <option value={model} disabled>{model}</option>}
       {selectableModels.map(value => <option key={value} value={value}>{catalog.labels[value] || value}</option>)}
     </SelectMenu></DetailRow>
-    <DetailRow label={tr("思考强度")}><SelectMenu className="automation-select" value={effort ?? ""} disabled={!model || !effortOptions.length} ariaLabel={tr("定时任务思考强度")} align="end" onValueChange={value => setEffort(value || null)}>
+    <DetailRow label={tr("思考强度")}><SelectMenu className="automation-select" value={effectiveEffort ?? ""} disabled={!model || !effortOptions.length} ariaLabel={tr("定时任务思考强度")} align="end" onValueChange={value => setEffort(value || null)}>
       <option value="">{tr("默认")}</option>
-      {effort && !effortOptions.includes(effort) && <option value={effort} disabled>{effort}</option>}
       {effortOptions.map(value => <option key={value} value={value}>{value}</option>)}
     </SelectMenu></DetailRow>
   </>;

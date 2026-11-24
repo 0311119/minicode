@@ -3,12 +3,13 @@ import { useAppStore } from "../stores";
 import { getWebSocket } from "./useWebSocket";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { pushToast } from "../overlays/ToastContainer";
+import { rememberDefaultOfficialAccount } from "../lib/new-conversation";
 import type { TranslationKey } from "../i18n";
 
 export type OfficialAgentConnectionState = "disabled" | "checking" | "not_installed" | "signed_out" | "error" | "ready" | "unverified";
 export type OfficialAgentSelection = {
-  binding: { connection_id: string; provider: string; label: string; model: string } | null;
-  models: { id: string; name: string }[];
+  binding: { connection_id: string; provider: string; label: string; model: string; reasoning_effort?: string } | null;
+  models: import("../protocol/official-agents").OfficialAgentModel[];
   connection?: { id: string; name: string; enabled: boolean; can_run: boolean; state: OfficialAgentConnectionState } | null;
   unavailable_reason?: OfficialAgentConnectionState | "removed" | null;
 };
@@ -75,22 +76,53 @@ export function useOfficialAgentSelection(visible: boolean) {
     };
   }, [active, owner, read]);
 
-  const select = async (model: string) => {
-    if (!active || blocked || mutation.current || !current?.selection?.binding || current.selection.unavailable_reason
-      || model === current.selection.binding.model) return;
+  const mutate = useCallback(async (method: "PATCH" | "PUT" | "DELETE", body?: Record<string, unknown>, onSuccess?: () => void) => {
+    if (!active || blocked || mutation.current || !owner) return false;
     const operation = mutation.current = Symbol(); setBusy(true);
     epoch.current += 1; request.current?.abort();
     const controller = request.current = new AbortController();
     const owned = () => currentOwner.current === owner && mutation.current === operation;
     try {
-      const response = await fetchWithTimeout(route(), { method: "PATCH", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ model }), signal: controller.signal });
+      const response = await fetchWithTimeout(route(), {
+        method,
+        headers: authHeaders({ ...(body ? { "Content-Type": "application/json" } : {}) }),
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        signal: controller.signal,
+      });
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
       const selection = await response.json() as OfficialAgentSelection;
-      if (owned()) setSnapshot({ owner, selection });
+      if (owned()) {
+        setSnapshot({ owner, selection });
+        onSuccess?.();
+      }
+      return true;
     } catch (error) {
       if (owned()) pushToast(error instanceof Error ? error.message : String(error), "error");
+      return false;
     } finally { if (owned()) { mutation.current = undefined; setBusy(false); } }
+  }, [active, blocked, owner, route]);
+
+  const select = async (model: string, reasoning_effort?: string | null) => {
+    if (!active || blocked || mutation.current || !current?.selection?.binding || current.selection.unavailable_reason
+      || (model === current.selection.binding.model && (reasoning_effort ?? undefined) === current.selection.binding.reasoning_effort)) return;
+    await mutate("PATCH", { model, ...(reasoning_effort !== undefined ? { reasoning_effort } : {}) });
   };
 
-  return { owner, active, selection: current?.selection, error: current?.error, busy, blocked, read, select };
+  const rebind = useCallback(async (connectionId: string, model: string, reasoning_effort?: string | null) => {
+    return mutate("PUT", {
+      connection_id: connectionId,
+      model,
+      ...(reasoning_effort !== undefined ? { reasoning_effort } : {}),
+    }, notifyOfficialAgentsChanged);
+  }, [mutate]);
+
+  const unbind = useCallback(async () => {
+    if (!current?.selection?.binding) return false;
+    return mutate("DELETE", undefined, () => {
+      rememberDefaultOfficialAccount(null);
+      notifyOfficialAgentsChanged();
+    });
+  }, [current?.selection?.binding, mutate]);
+
+  return { owner, active, selection: current?.selection, error: current?.error, busy, blocked, read, select, rebind, unbind };
 }

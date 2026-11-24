@@ -11,7 +11,8 @@ export const readDefaultOfficialAccount = (): OfficialDraftAccount | null => {
     if (!["connectionId", "provider", "label", "model"].every(key => typeof account[key] === "string")
       || !String(account.connectionId).trim() || !String(account.model).trim()) return null;
     return { connectionId: account.connectionId as string, provider: account.provider as string,
-      label: account.label as string, model: account.model as string };
+      label: account.label as string, model: account.model as string,
+      ...(typeof account.reasoning_effort === "string" && account.reasoning_effort ? { reasoning_effort: account.reasoning_effort } : {}) };
   } catch { return null; }
 };
 

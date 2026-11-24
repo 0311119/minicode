@@ -1,0 +1,31 @@
+.composer-official-picker-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.composer-official-unbind-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.composer-official-unbind-btn:hover:not(:disabled) {
+  background: var(--workbench-hover);
+  color: var(--text-primary);
+}
+
+.composer-official-unbind-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}

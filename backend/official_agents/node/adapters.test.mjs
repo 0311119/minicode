@@ -70,12 +70,12 @@ test("Cursor default model comes from its account catalog and unknown terminal f
   assert.equal(ctx.events.at(-1).status, "failed");
 });
 
-function museSdk() {
+function museSdk(variants) {
   let notify, serverRequest, finish;
   const calls = [], pending = new Promise(() => {});
   const connection = {
     closed: pending, onProtocolError() {}, mintCommandId: () => "turn-id",
-    async request(method) { calls.push([method]); return { providerId: "meta", models: [{ modelId: "model", displayLabel: "Muse model", providerId: "meta" }] }; },
+    async request(method) { calls.push([method]); return { providerId: "meta", models: [{ modelId: "model", displayLabel: "Muse model", providerId: "meta", variants }] }; },
     async command(method, params, options) {
       calls.push([method, params, options]);
       if (method === "session/start" || method === "session/resume") return { session: { sessionId: "native-muse" } };
@@ -109,6 +109,21 @@ test("Muse probe is read-only and cached models leave authentication unknown", a
   assert.equal(result.models[0].id, "model");
   assert.ok(sdk.calls[0][1].args.includes("--no-session-log"));
   assert.ok(!sdk.calls.some(([method]) => method === "turn/start" || method === "session/start"));
+});
+
+test("Muse exposes only known native effort variants and sends per-turn overrides", async () => {
+  for (const variants of [undefined, "unknown", [], ["low", "high", "ultra"]]) {
+    const result = await probeMuse({ ...input("muse"), action: "probe" }, context(), museSdk(variants));
+    assert.deepEqual(result.models[0].reasoning_efforts, Array.isArray(variants) ? variants : []);
+  }
+  for (const effort of [undefined, "high", "ultra"]) {
+    const sdk = museSdk(), data = input("muse");
+    if (effort !== undefined) data.spec.reasoning_effort = effort;
+    await runMuse(data, context(), sdk);
+    const turn = sdk.calls.find(([method]) => method === "turn/start")[1];
+    assert.equal(turn.reasoningEffort, effort);
+    assert.equal(Object.hasOwn(turn, "reasoningEffort"), effort !== undefined);
+  }
 });
 
 test("Muse binds native approval stage and choice, coalesces request notification, resumes and avoids duplicate text", async () => {

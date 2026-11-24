@@ -1,0 +1,325 @@
+.context-menu-surface.mc-profile-menu-rail {
+  width: 276px;
+}
+
+.mc-account-rail-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+}
+
+.mc-account-rail-avatar[data-signed-in="true"] {
+  background: color-mix(in srgb, var(--surface-elevated, var(--workbench-hover)) 72%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-subtle) 85%, transparent);
+}
+
+.mc-account-rail-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--state-success, #22c55e);
+  border: 1.5px solid var(--surface-sidebar, var(--surface-base));
+}
+
+.mc-account-rail-badge {
+  position: absolute;
+  right: -4px;
+  top: -3px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--accent-primary, var(--text-primary));
+  color: var(--surface-base);
+  font-size: 9px;
+  font-weight: var(--fw-semibold, 600);
+  line-height: 13px;
+  text-align: center;
+  border: 1px solid var(--surface-sidebar, var(--surface-base));
+}
+
+.mc-account-menu-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 6px 6px;
+}
+
+.mc-account-menu-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mc-account-menu-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mc-account-menu-title {
+  font-size: var(--mc-font-caption, 12px);
+  font-weight: var(--fw-semibold, 600);
+  color: var(--text-secondary);
+}
+
+.mc-account-menu-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--state-success, #22c55e) 16%, transparent);
+  color: var(--state-success, #16a34a);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: var(--fw-medium, 500);
+}
+
+.mc-account-menu-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.mc-account-menu-icon-btn:hover:not(:disabled) {
+  background: var(--workbench-hover);
+  color: var(--text-primary);
+}
+
+.mc-account-menu-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.mc-account-avatar-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.mc-account-avatar-chip {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 6px 2px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--workbench-hover) 55%, transparent);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), opacity var(--transition-fast);
+}
+
+.mc-account-avatar-chip[data-state="signed_out"],
+.mc-account-avatar-chip[data-state="not_installed"],
+.mc-account-avatar-chip[data-state="disabled"],
+.mc-account-avatar-chip[data-state="unverified"] {
+  opacity: 0.72;
+}
+
+.mc-account-avatar-chip:hover:not(:disabled) {
+  background: var(--workbench-hover);
+  opacity: 1;
+}
+
+.mc-account-avatar-chip[data-selected="true"] {
+  background: var(--workbench-hover);
+  border-color: var(--border-focus, var(--border-subtle));
+  opacity: 1;
+}
+
+.mc-account-avatar-chip[data-active-in-chat="true"] {
+  border-color: var(--state-success, #22c55e);
+  opacity: 1;
+}
+
+.mc-account-avatar-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 12px;
+  color: var(--text-muted);
+}
+
+.mc-account-avatar-status {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+}
+
+.mc-account-avatar-status[data-status="ready"] {
+  background: var(--state-success, #22c55e);
+}
+
+.mc-account-avatar-status[data-status="checking"] {
+  background: var(--state-warning, #f59e0b);
+}
+
+.mc-account-avatar-status[data-status="error"] {
+  background: var(--state-danger, #ef4444);
+}
+
+.mc-account-detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--surface-base) 70%, var(--surface-elevated, var(--surface-base)));
+  font-size: 12px;
+}
+
+.mc-account-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mc-account-detail-identity {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: var(--fw-medium, 500);
+  color: var(--text-primary);
+}
+
+.mc-account-detail-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 15px;
+  overflow-wrap: anywhere;
+}
+
+.mc-account-detail-code {
+  display: block;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: var(--surface-base);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-primary);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.mc-account-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mc-account-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-base);
+  color: var(--text-primary);
+  font-size: 11px;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+.mc-account-btn:hover:not(:disabled) {
+  background: var(--workbench-hover);
+}
+
+.mc-account-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.mc-account-btn[data-primary="true"] {
+  background: var(--text-primary);
+  border-color: var(--text-primary);
+  color: var(--surface-base);
+}
+
+.mc-account-btn[data-danger="true"] {
+  color: var(--state-danger, #ef4444);
+}
+
+.mc-account-code-form {
+  display: flex;
+  gap: 6px;
+}
+
+.mc-account-code-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-base);
+  color: var(--text-primary);
+  font-size: 11px;
+}
+
+.mc-account-menu-error {
+  margin: 0;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--state-danger, #ef4444);
+  overflow-wrap: anywhere;
+}
+
+.mc-account-menu-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--text-muted);
+}
+
+.mc-account-manage-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 16px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.mc-account-manage-link:hover {
+  background: var(--workbench-hover);
+  color: var(--text-primary);
+}

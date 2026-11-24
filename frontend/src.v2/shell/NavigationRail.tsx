@@ -1,6 +1,6 @@
 import { Cpu } from "../lib/icons";
 import { useI18n } from "../i18n";
-import { Clock, ClockFill, Folder, House, HouseOutline, MoreHorizontal, Plugin, PluginFill, Settings } from "../lib/codex-source-icons";
+import { Clock, ClockFill, Folder, House, HouseOutline, MoreHorizontal, Plugin, PluginFill } from "../lib/codex-source-icons";
 import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../stores";
 import { visitNavigationRoot } from "../lib/page-navigation";
@@ -11,6 +11,7 @@ import { SourcePetIcon } from "../pets/SourcePetIcon";
 import { MenuSourceIcon } from "../lib/menu-source-icons";
 import { formatShortcut } from "../lib/keyboard-shortcuts";
 import { pushToast } from "../overlays/ToastContainer";
+import { AccountRailAvatar, AccountSubscriptionPanel } from "./AccountMenu";
 import "./ShellMenus.css";
 
 export function NavigationRail({ onExpandSidebar }: { onExpandSidebar?: () => void }) {
@@ -61,9 +62,11 @@ export function NavigationRail({ onExpandSidebar }: { onExpandSidebar?: () => vo
     <button ref={profileTrigger} type="button" title={tr("打开个人资料菜单")} aria-label={tr("打开个人资料菜单")} className="mc-navigation-rail-settings" aria-haspopup="menu" aria-expanded={Boolean(settingsMenu)} onClick={event => {
       const bounds = event.currentTarget.getBoundingClientRect(); setMoreMenu(null);
       setSettingsMenu(settingsMenu ? null : { x: bounds.right + 4, y: bounds.bottom });
-    }}><Settings size={20} /></button>
+    }}><AccountRailAvatar size={20} /></button>
     {settingsMenu && <ContextMenu className="mc-profile-menu-rail" position={settingsMenu} anchor={profileTrigger.current!} returnFocusTo={profileTrigger.current!}
       side="right" align="end" alignOffset={-4} onClose={()=>setSettingsMenu(null)} items={[
+      {label:tr("订阅账号"),content:<AccountSubscriptionPanel onCloseMenu={()=>setSettingsMenu(null)} />},
+      {label:"",separator:true},
       ...(pets && petState ? [{ label: tr(petState.miniOpen ? "隐藏虚拟宠物" : "显示虚拟宠物"), icon: <SourcePetIcon active={petState.miniOpen} />,
         onClick: () => { void pets.update({ petVisible: !petState.miniOpen }).catch(error => pushToast(String(error), "error")); } }] : []),
       {label:tr("设置"),icon:<MenuSourceIcon kind="settings" />,shortcut:formatShortcut(settingsShortcut),onClick:()=>showSettings("general")},

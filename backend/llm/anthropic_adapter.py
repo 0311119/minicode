@@ -164,8 +164,14 @@ class AnthropicAdapter(LLMAdapter):
         self._thinking_budget = thinking_budget
         self._configured_thinking_budget = thinking_budget
         self._configured_reasoning_effort = reasoning_effort.strip().lower()
-        self._reasoning_effort = self._configured_reasoning_effort
-        self._reasoning_effort_levels = reasoning_effort_levels
+        self._reasoning_effort_levels = tuple(dict.fromkeys(
+            str(level).strip().lower() for level in reasoning_effort_levels if str(level).strip()
+        ))
+        self._reasoning_effort = (
+            self._configured_reasoning_effort
+            if self._configured_reasoning_effort in self.supported_reasoning_efforts()
+            else ""
+        )
         if self._reasoning_effort == "off":
             self.apply_reasoning_policy(ReasoningPolicy(level="off"))
         self._use_auth_token = use_auth_token
@@ -199,8 +205,6 @@ class AnthropicAdapter(LLMAdapter):
     def supported_reasoning_efforts(self) -> tuple[str, ...]:
         if self._reasoning_effort_levels:
             return tuple(dict.fromkeys(("off", *self._reasoning_effort_levels)))
-        if self._configured_reasoning_effort:
-            return tuple(dict.fromkeys(("off", "high", self._configured_reasoning_effort)))
         return ("off", "high")
 
     def apply_reasoning_policy(self, policy: ReasoningPolicy) -> None:
@@ -211,7 +215,13 @@ class AnthropicAdapter(LLMAdapter):
             else None
         )
         if self._configured_reasoning_effort or self._reasoning_effort_levels:
-            self._reasoning_effort = policy.wire_level if policy.level not in {"", "off"} else ""
+            self._reasoning_effort = (
+                policy.wire_level
+                if policy.level not in {"", "off"}
+                and policy.wire_level in self.supported_reasoning_efforts()
+                and policy.wire_level != "off"
+                else ""
+            )
 
     async def aclose(self) -> None:
         self._cache_editing_states.clear()

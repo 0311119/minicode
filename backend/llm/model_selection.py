@@ -64,11 +64,8 @@ def model_thinking_levels(
     supported = getattr(adapter, "supported_reasoning_efforts", None)
     adapter_levels = tuple(dict.fromkeys(supported())) if callable(supported) else ()
     if adapter is None and getattr(model, "api", "") == "anthropic-messages":
-        configured = configured_reasoning_effort.strip().lower()
         declared = tuple(getattr(model, "reasoning_effort_levels", ()) or ())
-        adapter_levels = tuple(dict.fromkeys(("off", *declared))) if declared else (
-            tuple(dict.fromkeys(("off", "high", configured))) if configured else ("off", "high")
-        )
+        adapter_levels = tuple(dict.fromkeys(("off", *declared))) if declared else ("off", "high")
     if adapter_levels == ("off", "high"):
         return adapter_levels
     declared = tuple(

@@ -62,6 +62,7 @@ async function handle(request) {
       persistSession: !probe,
       stderr: () => {},
       ...(params.model ? { model: params.model } : {}),
+      ...(!probe && params.effort !== undefined ? { effort: params.effort } : {}),
       ...(params.session_id ? { resume: params.session_id } : {}),
       ...(probe ? { settings: { disableAllHooks: true }, allowedTools: [], mcpServers: {}, strictMcpConfig: true,
         env: { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: "false", CLAUDE_CODE_AUTO_CONNECT_IDE: "0", CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: "1" } } : {}),

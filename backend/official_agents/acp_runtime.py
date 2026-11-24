@@ -67,12 +67,23 @@ async def run_acp(spec, *, prompt, model, session_id, emit, approve, save_sessio
                              if option.get("category") == "model" or option.get("id") == "model"), None)
         if model and model_option:
             if model_option.get("currentValue") != model:
-                await client.request("session/set_config_option", {"sessionId": session_id,
+                changed = await client.request("session/set_config_option", {"sessionId": session_id,
                     "configId": model_option["id"], "value": model})
+                config_options = changed.get("configOptions") or []
         elif model:
             current = (result.get("models") or {}).get("currentModelId")
             if current != model:
                 await client.request("session/set_model", {"sessionId": session_id, "modelId": model})
+                config_options = []  # Legacy model changes return no refreshed config contract.
+        effort = spec.get("reasoning_effort")
+        if effort is not None:
+            from .reasoning import config_choices
+            thought = next((o for o in config_options if o.get("category") == "thought_level" and o.get("type") == "select"), None)
+            if not thought or effort not in {c["value"] for c in config_choices(thought.get("options"))}:
+                raise AgentProtocolError("Reasoning effort is not available in the current ACP session config")
+            changed = await client.request("session/set_config_option", {"sessionId": session_id,
+                "configId": thought["id"], "value": effort})
+            config_options = changed.get("configOptions") or config_options
         # Apply only an advertised native mode. Never substitute full access
         # when the provider does not expose the requested permission setting.
         modes = (result.get("modes") or {}).get("availableModes", [])

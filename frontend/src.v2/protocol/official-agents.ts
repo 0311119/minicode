@@ -18,7 +18,11 @@ export type OfficialAgentAuthMethod = {
   env_var_names?: string[];
   link?: string;
 };
-export type OfficialAgentModel = { id: string; name: string; description?: string; reasoning_efforts?: string[] };
+export type OfficialAgentModel = { id: string; name: string; description?: string; reasoning_efforts?: string[];
+  /** Opaque native options; not interpreted as reasoning capabilities. */
+  parameters?: { id: string; displayName?: string; values: { value: string; displayName?: string }[] }[];
+  variants?: { displayName: string; params: { id: string; value: string }[]; isDefault?: boolean; isMaxMode?: boolean }[];
+};
 export type OfficialAgentOperation = {
   id: string;
   type: "login" | "refresh";

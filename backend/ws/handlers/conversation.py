@@ -749,6 +749,7 @@ async def handle_conversation_create(
 
             created = await get_official_agents_service().create_bound_conversation(
                 session.conversation_repo, data.get("official_connection_id", ""), data.get("official_model", ""),
+                reasoning_effort=data.get("official_reasoning_effort"),
                 **creation_fields,
             )
         else:

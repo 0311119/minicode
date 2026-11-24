@@ -1,11 +1,19 @@
 """Reasoning-effort capability resolution and validation."""
 from __future__ import annotations
 
-from backend.llm.model_catalog import responses_model_catalog_entry
+from backend.llm.model_catalog import (
+    responses_model_catalog_entry,
+    responses_model_catalog_exact,
+)
+
+
+def _exact_reasoning_entry(model: str):
+    """Reasoning capabilities never inherit the context-window prefix fallback."""
+    return responses_model_catalog_entry(model) if responses_model_catalog_exact(model) else None
 
 
 def reasoning_effort_wire_map(model: str) -> dict[str, str]:
-    entry = responses_model_catalog_entry(model)
+    entry = _exact_reasoning_entry(model)
     return entry.reasoning_effort_wire_map if entry is not None else {}
 
 
@@ -16,7 +24,7 @@ def reasoning_effort_wire_value(model: str, effort: str) -> str:
 def _known_reasoning_effort_levels(model: str, wire_api: str) -> tuple[str, ...]:
     if str(wire_api or "").strip().lower() != "responses":
         return ()
-    entry = responses_model_catalog_entry(model)
+    entry = _exact_reasoning_entry(model)
     return entry.reasoning_effort_levels if entry is not None else ()
 
 
@@ -24,16 +32,19 @@ def default_reasoning_effort(
     model: str,
     wire_api: str,
     declared_default: object = None,
+    declared_levels: object = None,
 ) -> str:
-    """Resolve provider metadata first, then the exact Codex model default."""
+    """Validate a declared default before applying the protocol fallback."""
 
+    declared = str(declared_default or "").strip().lower()
+    levels = reasoning_effort_levels(model, wire_api, declared_levels)
+    if declared in levels:
+        return declared
     if str(wire_api or "").strip().lower() != "responses":
         return ""
-    declared = str(declared_default or "").strip().lower()
-    if declared:
-        return declared
-    entry = responses_model_catalog_entry(model)
-    return entry.default_reasoning_effort if entry is not None else ""
+    entry = _exact_reasoning_entry(model)
+    default = entry.default_reasoning_effort if entry is not None else ""
+    return default if default in levels else ""
 
 
 def reasoning_effort_levels(
@@ -69,6 +80,6 @@ def normalize_reasoning_effort(
     if not levels:
         return ""
     if not normalized:
-        default = default_reasoning_effort(model, wire_api, declared_default)
+        default = default_reasoning_effort(model, wire_api, declared_default, levels)
         return default if default in levels else ""
     return normalized if normalized in levels else ""

@@ -40,6 +40,11 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
         raise ValueError("Official agent connection is disabled")
     spec = service.connection_launch_spec(binding["connection_id"], cwd)
     spec["permission_mode"] = conversation.permission_mode
+    if binding.get("reasoning_effort") is not None:
+        from .reasoning import validate_reasoning_effort
+        connection = service.get_connection(binding["connection_id"])["connection"]
+        spec["reasoning_effort"] = validate_reasoning_effort(connection.get("models", []),
+            binding.get("model", ""), binding["reasoning_effort"])
     # Generic ACP agents without loadSession can receive an explicit context
     # handoff when reconnected. No hidden LLM adapter is involved.
     rewind = metadata.get("_retry_projection")

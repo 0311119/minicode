@@ -38,7 +38,8 @@ export async function probeMuse(input, context, sdk) {
     for (const model of result.models ?? []) {
       if ((model.providerId ?? result.providerId) !== "meta") continue;
       if (typeof model.modelId !== "string" || !model.modelId) continue;
-      models.set(model.modelId, { id: model.modelId, name: model.displayLabel || model.modelId, description: model.description });
+      models.set(model.modelId, { id: model.modelId, name: model.displayLabel || model.modelId, description: model.description,
+        reasoning_efforts: Array.isArray(model.variants) ? model.variants.filter(value => typeof value === "string") : [] });
     }
     return {
       // MSP can return cached models without an authenticated account.
@@ -171,6 +172,7 @@ export async function runMuse(input, context, sdk) {
     const admission = await host.connection.command("turn/start", {
       sessionId, input: [{ type: "text", text: input.prompt }], displayText: input.prompt,
       workspaceRoots: [input.spec.cwd], ifBusy: "queue",
+      ...(input.spec.reasoning_effort != null ? { reasoningEffort: input.spec.reasoning_effort } : {}),
     }, { commandId: turnId });
     if (admission.turnId !== turnId) throw new BridgeError("Muse changed the admitted turn identity");
     const result = await done;

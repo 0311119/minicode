@@ -75,6 +75,39 @@ def test_conversation_create_rejects_permission_mode_disallowed_by_managed_requi
     assert "Managed requirement" in events[0].data["message"]
 
 
+def test_official_conversation_create_forwards_reasoning_effort(monkeypatch, tmp_path) -> None:
+    from unittest.mock import AsyncMock, Mock
+    from backend.config import AppConfig, LLMSettings
+
+    create = AsyncMock(side_effect=ValueError("unsupported reasoning effort"))
+    monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda _: True)
+    monkeypatch.setattr(
+        "backend.services.official_agents_service.get_official_agents_service",
+        lambda: SimpleNamespace(create_bound_conversation=create),
+    )
+    session = SimpleNamespace(
+        config=AppConfig(llm=LLMSettings(api_key="")),
+        active_conversation_id="existing",
+        conversation_repo=Mock(),
+        event_outbox=SimpleNamespace(client_command_id=""),
+        git_branch_for=Mock(return_value=""),
+        send_event=AsyncMock(),
+    )
+    for effort in ("high", None):
+        payload = {
+            "workspace_root": str(tmp_path),
+            "official_connection_id": "account",
+            "official_model": "native-model",
+        }
+        if effort is not None:
+            payload["official_reasoning_effort"] = effort
+        assert asyncio.run(handle_conversation_create(session, payload)) is True
+        assert create.await_args.kwargs["reasoning_effort"] == effort
+        assert create.await_args.args[1:] == ("account", "native-model")
+        assert session.send_event.await_args.args[0].data["level"] == "error"
+    session.conversation_repo.create_conversation.assert_not_called()
+
+
 def test_isolated_worktree_failure_does_not_leave_a_shared_success_record(
     monkeypatch,
     tmp_path: Path,

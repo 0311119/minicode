@@ -24,7 +24,9 @@ export async function probeCursor(input, sdk = loadSdk()) {
     const [user, models] = await Promise.all([sdk.Cursor.me(options), sdk.Cursor.models.list(options)]);
     return {
       auth: { status: "signed_in", label: user.userEmail || status.email || "Cursor" },
-      models: models.map((model) => ({ id: model.id, name: model.displayName || model.id, description: model.description })),
+      models: models.map((model) => ({ id: model.id, name: model.displayName || model.id, description: model.description,
+        // These opaque catalog parameters have no standard reasoning semantic.
+        parameters: model.parameters, variants: model.variants })),
       version: "1.4.2",
     };
   } catch (error) {

@@ -151,7 +151,13 @@ class DesktopRun {
   }
   async power() {
     const slider = this.page.getByRole("menuitem", { name: "推理强度", exact: true });
-    if (!await slider.isVisible()) await this.page.getByRole("button", { name: /^模型与推理强度：/ }).click();
+    if (!await slider.isVisible()) {
+      // Closing the advanced view preserves it. Reopen that view and reselect
+      // its current option to return to effort without changing configuration.
+      const menu = this.page.getByRole("menu", { name: "模型与推理强度", exact: true });
+      if (!await menu.isVisible()) await this.page.getByRole("button", { name: /^模型与推理强度：/ }).click();
+      if (!await slider.isVisible()) await menu.locator('[role="menuitemradio"][aria-checked="true"]').click();
+    }
     await expect(slider).toBeVisible(); return slider;
   }
   async models() {
@@ -372,6 +378,47 @@ test("Model defaults, supported effort and Full access through the actual offscr
     });
     expect(run.pageErrors).toEqual([]); run.passed = true;
   } finally { await run.save(scenarios); }
+});
+
+test("Hidden API effort remains reachable with single and provider-defined visible levels", async () => {
+  test.setTimeout(150_000);
+  for (const visible of [["low", "focused"], ["focused"]]) {
+    const fixture = providerConfig();
+    fixture.llm.custom.model_metadata[modelA].reasoning_effort_levels = ["low", "medium", "focused"];
+    const run = await prepare(`hidden-effort-${visible.length}`, fixture);
+    const scenarios = ["hidden effort stays unchanged until explicit selection"];
+    await writeFile(path.join(run.profile, "desktop-preferences.json"), JSON.stringify({
+      localeOverride: "zh-CN", enabledReasoningEfforts: visible, questionNotifications: false, turnCompletionNotifications: "never",
+    }));
+    try {
+      await run.launch(); await run.firstConversation(); await run.selection(modelA, "medium");
+      await run.scenario(scenarios[0], async () => {
+        const mark = run.wire.length;
+        await run.page.locator(".composer-model-select").click();
+        const control = run.page.getByRole("menuitem", { name: "推理强度", exact: true });
+        await expect(control).toBeVisible();
+        await expect(run.page.locator(".composer-effort-dot")).toHaveCount(visible.length);
+        await expect(run.page.locator('.composer-effort-dot[data-selected="true"]')).toHaveCount(0);
+        await expect(run.page.locator(".composer-effort-thumb-rail")).toBeHidden();
+        expect(await run.page.locator(".composer-effort-thumb-input").getAttribute("aria-valuenow")).toBeNull();
+        expect(await run.page.locator(".composer-effort-root").innerHTML()).not.toMatch(/NaN|Infinity/);
+        await run.selection(modelA, "medium");
+        expect(run.wire.slice(mark).filter(frame => frame.outbound && frame.type === "llm.config.set")).toEqual([]);
+        await run.capture("01-hidden-current-effort.png");
+        for (const _level of visible) await control.press("ArrowRight");
+        await run.semantic(mark, "llm.config.set", "effort");
+        await run.selection(modelA, "focused", "model");
+        await expect(run.page.locator(".composer-effort-thumb-input")).toHaveAttribute("aria-valuenow", String(visible.length - 1));
+        expect(await run.page.locator(".composer-effort-root").innerHTML()).not.toMatch(/NaN|Infinity/);
+        await run.capture("02-explicit-focused-effort.png");
+        await control.press("Enter");
+        await run.probe(`focused_${visible.length}`, modelA, "focused");
+        await expect.poll(() => run.page.evaluate(() => (window as any).__zustandStore.getState().composerDraftStoragePending)).toBe(false);
+        expect(JSON.parse(await readFile(path.join(run.profile, "desktop-preferences.json"), "utf8")).enabledReasoningEfforts).toEqual(visible);
+      });
+      expect(run.pageErrors).toEqual([]); run.passed = true;
+    } finally { await run.save(scenarios); }
+  }
 });
 
 test("Ultra and Full access have separate Continue, Full access and close choices in an isolated profile", async () => {

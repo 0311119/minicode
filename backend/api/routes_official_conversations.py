@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.api import _state
 from backend.agent.conversation_query_guard import conversation_query_guards
 from backend.official_agents.session_store import OfficialSessionStore
+from backend.official_agents.reasoning import validate_reasoning_effort
 from backend.services.official_agents_service import OfficialAgentError, get_official_agents_service
 
 router = APIRouter(prefix="/api/official-agents")
@@ -20,11 +21,27 @@ class NewOfficialConversation(BaseModel):
     session_id: str = Field(min_length=1, max_length=256)
     workspace_root: str = Field(default="", max_length=8192)
     model: str = Field(default="", max_length=2048)
+    reasoning_effort: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class OfficialConversationModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
     model: str = Field(max_length=2048)
+    reasoning_effort: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class OfficialConversationBinding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    connection_id: str | None = Field(default=None, max_length=128)
+    model: str = Field(default="", max_length=2048)
+    reasoning_effort: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+def _validated_effort(models, model, effort):
+    try:
+        return validate_reasoning_effort(models, model, effort)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
 
 
 def _session(session_id):
@@ -45,9 +62,9 @@ def _snapshot(session, conversation_id):
     except OfficialAgentError as error:
         if error.status_code != 404:
             raise HTTPException(error.status_code, str(error)) from error
-        return {"binding": {k: binding[k] for k in ("connection_id", "provider", "label", "model")},
+        return {"binding": {k: binding[k] for k in ("connection_id", "provider", "label", "model", "reasoning_effort") if k in binding},
             "models": [], "connection": None, "unavailable_reason": "removed"}
-    return {"binding": {**{k: binding[k] for k in ("connection_id", "provider", "label", "model")}, "label": connection["name"]},
+    return {"binding": {**{k: binding[k] for k in ("connection_id", "provider", "label", "model", "reasoning_effort") if k in binding}, "label": connection["name"]},
         "models": connection.get("models", []),
         "connection": {k: connection[k] for k in ("id", "name", "enabled", "can_run", "state")},
         "unavailable_reason": None if connection["can_run"] else connection["state"]}
@@ -81,8 +98,88 @@ async def set_official_conversation_model(conversation_id: str, request: Officia
                 raise HTTPException(409, "当前聊天的官方智能体账号不可用，请在模型与账号中检查连接。")
             if request.model and request.model not in {m["id"] for m in snapshot["models"]}:
                 raise HTTPException(422, "Model is not available from this official agent; refresh its model list")
-            await asyncio.to_thread(OfficialSessionStore(session.conversation_repo).update, conversation_id, model=request.model)
+            effort = request.reasoning_effort
+            if "reasoning_effort" not in request.model_fields_set and request.model == snapshot["binding"]["model"]:
+                effort = snapshot["binding"].get("reasoning_effort")
+            effort = _validated_effort(snapshot["models"], request.model, effort)
+            await asyncio.to_thread(OfficialSessionStore(session.conversation_repo).update, conversation_id,
+                model=request.model, reasoning_effort=effort)
             return await asyncio.to_thread(_snapshot, session, conversation_id)
+    finally:
+        guard.release_transition(transition)
+
+
+@router.put("/conversations/{conversation_id}")
+async def rebind_official_conversation(
+    conversation_id: str,
+    request: OfficialConversationBinding,
+    session_id: str = Query(..., min_length=1),
+):
+    session = _session(session_id)
+    guard = conversation_query_guards()
+    transition = guard.try_transition(conversation_id, owner_id="official_model_selection")
+    if transition is None:
+        raise HTTPException(409, "Stop the active turn before changing its model")
+    try:
+        snapshot = await asyncio.to_thread(_snapshot, session, conversation_id)
+        connection_id = str(request.connection_id or "").strip()
+        store = OfficialSessionStore(session.conversation_repo)
+        if not connection_id:
+            await asyncio.to_thread(store.delete, conversation_id)
+            return await asyncio.to_thread(_snapshot, session, conversation_id)
+
+        service = get_official_agents_service()
+        async with service._lock(connection_id):
+            try:
+                connection = service.get_connection(connection_id)["connection"]
+            except OfficialAgentError as error:
+                raise HTTPException(error.status_code, str(error)) from error
+            if not connection.get("can_run"):
+                raise HTTPException(409, "Install, sign in and refresh this official agent before starting a conversation")
+            models = connection.get("models", [])
+            if request.model and request.model not in {m["id"] for m in models}:
+                raise HTTPException(422, "Model is not available from this official agent; refresh its model list")
+            existing = snapshot["binding"]
+            effort = request.reasoning_effort
+            if (
+                existing is not None
+                and existing["connection_id"] == connection_id
+                and "reasoning_effort" not in request.model_fields_set
+                and request.model == existing["model"]
+            ):
+                effort = existing.get("reasoning_effort")
+            effort = _validated_effort(models, request.model, effort)
+            if existing is not None and existing["connection_id"] == connection_id:
+                await asyncio.to_thread(store.update, conversation_id, model=request.model, reasoning_effort=effort)
+            else:
+                await asyncio.to_thread(
+                    store.rebind,
+                    conversation_id,
+                    connection_id=connection_id,
+                    provider=connection["provider"],
+                    label=connection.get("name") or connection["provider"],
+                    model=request.model,
+                    reasoning_effort=effort,
+                )
+            return await asyncio.to_thread(_snapshot, session, conversation_id)
+    finally:
+        guard.release_transition(transition)
+
+
+@router.delete("/conversations/{conversation_id}")
+async def unbind_official_conversation(
+    conversation_id: str,
+    session_id: str = Query(..., min_length=1),
+):
+    session = _session(session_id)
+    guard = conversation_query_guards()
+    transition = guard.try_transition(conversation_id, owner_id="official_model_selection")
+    if transition is None:
+        raise HTTPException(409, "Stop the active turn before changing its model")
+    try:
+        await asyncio.to_thread(_snapshot, session, conversation_id)
+        await asyncio.to_thread(OfficialSessionStore(session.conversation_repo).delete, conversation_id)
+        return await asyncio.to_thread(_snapshot, session, conversation_id)
     finally:
         guard.release_transition(transition)
 
@@ -105,6 +202,7 @@ async def new_official_conversation(connection_id: str, request: NewOfficialConv
             raise HTTPException(409, "Install, sign in and refresh this official agent before starting a conversation")
         if request.model and request.model not in {m["id"] for m in connection.get("models", [])}:
             raise HTTPException(422, "Model is not available from this official agent")
+        effort = _validated_effort(connection.get("models", []), request.model, request.reasoning_effort)
         workspace = request.workspace_root.strip()
         if workspace:
             activation = parse_workspace_activation_request(workspace)
@@ -118,7 +216,7 @@ async def new_official_conversation(connection_id: str, request: NewOfficialConv
         try:
             await asyncio.to_thread(OfficialSessionStore(session.conversation_repo).bind, created.id,
                 connection_id=connection_id, provider=connection["provider"],
-                label=connection.get("name") or connection["provider"], model=request.model)
+                label=connection.get("name") or connection["provider"], model=request.model, reasoning_effort=effort)
         except Exception:
             # The new conversation has no user input yet, so a failed binding must
             # not leave an ordinary API conversation behind the official-agent CTA.

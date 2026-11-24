@@ -135,7 +135,7 @@ function setPreferences(patch) {
     if (key === "defaultTaskDirectory" && (value === null || typeof value === "string" && path.isAbsolute(value))) continue;
     if (key === "notificationSound" && isNotificationSound(value)) continue;
     if (key === "enabledReasoningEfforts" && Array.isArray(value)
-      && value.every(level => reasoningEffortOptions.levels.includes(level))) continue;
+      && value.every(level => typeof level === "string" && level.length > 0 && level === level.trim().toLowerCase())) continue;
     if (DICTATION_KEYS.includes(key) && isDictationValue(key, value)) continue;
     if (!OPTIONS[key]?.includes(value)) throw new Error(`Unsupported desktop preference: ${key}`);
   }

@@ -152,6 +152,31 @@ it("keeps one provider card for a configured endpoint already present in saved h
   expect(screen.queryByRole("button", { name: "编辑 Configured gateway" })).toBeNull();
 });
 
+it.each([
+  { levels: ["focused", "high"], defaultEffort: "focused", previous: "max", expected: "focused" },
+  { levels: ["focused", "high"], defaultEffort: "focused", previous: "high", expected: "high" },
+  { levels: [], defaultEffort: "", previous: "max", expected: "" },
+  { levels: ["focused"], defaultEffort: "max", previous: "max", expected: "" },
+])("reconciles configured effort with the selected model capability: $expected", async ({ levels, defaultEffort, previous, expected }) => {
+  const payload: LLMSettingsPayload = { ...disclosurePayload, custom: { ...disclosurePayload.custom,
+    configured_reasoning_effort: previous, available_models: ["local-model", "next-model"],
+    model_metadata: {
+      "local-model": { reasoning_effort_levels: ["high", "max"] },
+      "next-model": { reasoning_effort_levels: levels, default_reasoning_effort: defaultEffort },
+    },
+  } };
+  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(Response.json(payload));
+  render(<ProviderTab selectedProvider="custom" settingsPayload={payload} settingsPayloadRef={{ current: payload }} onProviderChange={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "编辑 Local gateway" }));
+  fireEvent.click(screen.getByRole("button", { name: "默认模型，当前：local-model" }));
+  fireEvent.click(screen.getByRole("option", { name: "next-model" }));
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+  await waitFor(() => expect(fetchWithTimeout).toHaveBeenCalledOnce());
+  expect(JSON.parse(String(vi.mocked(fetchWithTimeout).mock.calls[0][1]?.body)).custom).toMatchObject({
+    model: "next-model", reasoning_effort: expected, reasoning_effort_levels: levels,
+  });
+});
+
 it("edits each model independently and submits native tools and prompt settings in the saved profile", async () => {
   const payload: LLMSettingsPayload = { provider: "openai", openai: {
     base_url: "https://fixture.invalid/v1", api_key: "fixture", model: "alpha", wire_api: "responses",

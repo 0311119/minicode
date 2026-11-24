@@ -92,6 +92,19 @@ const expectWaiterReleased = (stopState: ReturnType<typeof vi.fn>) => {
   expect(stopState).toHaveBeenCalledTimes(1);
 };
 
+it.each([undefined, "high"])("materializes native draft reasoning without API selection (%s)", async effort => {
+  const id = useAppStore.getState().startConversationDraft({ workspaceRoot: root, bindWorkspace: true,
+    officialAccount: { connectionId: "native-account", provider: "codex", label: "Codex", model: "native-model",
+      ...(effort ? { reasoning_effort: effort } : {}) } });
+  await useAppStore.getState().materializeConversationDraft(id);
+  const command = commandOfType("conversation.create");
+  expect(command).toMatchObject({ official_connection_id: "native-account", official_model: "native-model" });
+  if (effort) expect(command).toMatchObject({ official_reasoning_effort: effort });
+  else expect(command).not.toHaveProperty("official_reasoning_effort");
+  expect(command).not.toHaveProperty("reasoning_effort");
+  expect(wire.rpc.mock.calls.some(([value]) => value.type === "model.set")).toBe(false);
+});
+
 beforeEach(async () => {
   await waitComposerDraftRecovery();
   vi.stubGlobal("File", NativeFile);

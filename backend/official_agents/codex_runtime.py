@@ -112,7 +112,8 @@ async def run_codex(spec, *, prompt, model, session_id, emit, approve, save_sess
         await save_session(native_id)
         turn_input = _build_turn_input(prompt, spec.get("attachments"))
         result = await client.request("turn/start", {"threadId": native_id,
-            "input": turn_input, **({"model": model} if model else {})})
+            "input": turn_input, **({"model": model} if model else {}),
+            **({"effort": spec["reasoning_effort"]} if spec.get("reasoning_effort") is not None else {})})
         turn_id = result["turn"]["id"]
         active_text = {}
         finished_text = set()

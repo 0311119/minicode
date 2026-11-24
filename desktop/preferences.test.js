@@ -51,14 +51,16 @@ test("reasoning effort visibility follows Source defaults and persists without c
 
 test("all actual reasoning visibility levels survive restart and none is rejected before durable publication", () => {
   const { file } = fixture();
-  const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+  const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "focused"];
   preferences.setPreferences({ enabledReasoningEfforts: levels, defaultPermissionMode: "confirm", defaultTerminalLocation: "right" });
   preferences.init(file);
   assert.deepEqual(preferences.getPreferences().enabledReasoningEfforts, levels);
   assert.equal(preferences.getPreferences().defaultPermissionMode, "confirm");
   assert.equal(preferences.getPreferences().defaultTerminalLocation, "right");
   const before = fs.readFileSync(file, "utf8");
-  assert.throws(() => preferences.setPreferences({ enabledReasoningEfforts: ["none", "high"], defaultPermissionMode: "bypass" }), /Unsupported desktop preference: enabledReasoningEfforts/);
+  for (const invalid of ["", " high", "HIGH", null, 42, {}]) {
+    assert.throws(() => preferences.setPreferences({ enabledReasoningEfforts: [invalid, "high"], defaultPermissionMode: "bypass" }), /Unsupported desktop preference: enabledReasoningEfforts/);
+  }
   assert.equal(fs.readFileSync(file, "utf8"), before);
   assert.deepEqual(preferences.getPreferences().enabledReasoningEfforts, levels);
   assert.equal(preferences.getPreferences().defaultPermissionMode, "confirm");

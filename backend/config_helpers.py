@@ -687,7 +687,7 @@ def get_provider_model_metadata(
     max_output_tokens = _coerce_int(declared.get("max_output_tokens"), 0)
     default_reasoning_effort = str(
         declared.get("default_reasoning_effort")
-        or (known.default_reasoning_effort if known is not None else "")
+        or (known.default_reasoning_effort if known is not None and responses_model_catalog_exact(model_id) else "")
     ).strip().lower()
     default_reasoning_summary = str(
         declared.get("default_reasoning_summary")

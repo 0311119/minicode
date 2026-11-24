@@ -129,11 +129,20 @@ it("shows the canonical declared order and count with Persistent disabled and De
   fireEvent.click(trigger);
   const menu = screen.getByRole("menu", { name: "可用推理强度" });
   expect(menu.style.width).toBe("240px");
-  expect(screen.getAllByRole("menuitemcheckbox").map(item => item.textContent)).toEqual(["无", "最低", "轻度", "中", "高", "极高", "Max", "Ultra", "持久"]);
+  expect(screen.getAllByRole("menuitemcheckbox").map(item => item.textContent)).toEqual(["无", "最低", "轻度", "中", "高", "极高", "Max", "Ultra", "持久", "focused"]);
   expect(screen.getAllByRole("menuitemcheckbox").filter(item => item.getAttribute("aria-checked") === "true")).toHaveLength(6);
-  expect(screen.queryByRole("menuitemcheckbox", { name: "focused" })).toBeNull();
+  expect(screen.getByRole("menuitemcheckbox", { name: "focused" }).getAttribute("aria-checked")).toBe("false");
   expect(screen.getByRole("menuitemcheckbox", { name: "持久" })).toHaveProperty("disabled", true);
   expect(screen.getByRole("menuitem", { name: "默认" }).hasAttribute("aria-checked")).toBe(false);
+});
+
+it("allows newly declared levels without restoring explicitly hidden levels", async () => {
+  const native = bindEffortBoundary(["high"]);
+  renderGeneral();
+  fireEvent.click(await screen.findByRole("button", { name: "可用推理强度，当前：已选择 1 个" }));
+  fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "focused" }));
+  await waitFor(() => expect(native.set).toHaveBeenCalledExactlyOnceWith({ enabledReasoningEfforts: ["high", "focused"] }));
+  native.assertDraftsRetained();
 });
 
 it("changes the count only after the native preference write acknowledges the checkbox choice", async () => {

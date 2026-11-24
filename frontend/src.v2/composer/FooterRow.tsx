@@ -6,6 +6,12 @@ import type { SendButtonState } from "../lib/send-state";
 import { useAppStore } from "../stores";
 import { RealtimeComposerActions } from "./RealtimeComposerActions";
 import { OfficialAgentModelPicker } from "./OfficialAgentModelPicker";
+import { OfficialAccountIcon } from "../components/OfficialAccountIcon";
+import { useOfficialAccounts } from "../hooks/useOfficialAccounts";
+import { notifyOfficialAgentsChanged } from "../hooks/useOfficialAgentSelection";
+import { getWebSocket } from "../hooks/useWebSocket";
+import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
+import { isOfficialAccountReady, type OfficialAgentConnection } from "../protocol/official-agents";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { addPickedComposerAttachments, uploadComposerFiles, uploadComposerRemoteFiles } from "./uploads";
 import type { EffortLevel, PermissionMode } from "../stores/types";
@@ -24,7 +30,7 @@ import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { Target } from "../lib/icons";
 import { enterComposerGoalMode, updateThreadGoal } from "./goal-state";
-import { isConversationDraftMaterializing } from "../stores/conversation-drafts";
+import { editConversationDraftOfficialAccount, isConversationDraftMaterializing } from "../stores/conversation-drafts";
 import { isConversationMessageAwaitingReceipt } from "../chat/sendChatMessage";
 import { EffortBurst, EffortMaximumFill, EffortTrackParticles } from "./EffortTrackEffects";
 import { CheckmarkLarge } from "../lib/codex-source-icons";
@@ -83,6 +89,11 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
   const awaitingInputReceipt = useAppStore(s => Boolean(s.conversationId && isConversationMessageAwaitingReceipt(s.conversationId)));
   const modeControlsBusy = draftControlsBusy || materializing || submitting || awaitingInputReceipt || Boolean(pendingConversationSwitchId);
   const workingDirectory = useAppStore((s) => s.workingDirectory);
+  const isConnected = useAppStore((s) => Boolean(s.isConnected));
+  const workspaceOverlayHidden = useAppStore((s) => !s.modelsOpen && !s.settingsOpen && !s.skillsMarketplaceOpen && !s.projectsOpen);
+  const wsSessionId = getWebSocket()?.sessionId;
+  const officialAccounts = useOfficialAccounts(Boolean(!compact && isConnected && wsSessionId && workspaceOverlayHidden));
+  const readyOfficialAccounts = (officialAccounts.connections ?? []).filter(isOfficialAccountReady);
   const currentModel = useAppStore((s) => s.currentModel);
   const projectedDefaultModel = useAppStore((s) => s.defaultModelSelection);
   const modelSelectionMode = useAppStore((s) => s.modelSelectionMode);
@@ -369,6 +380,35 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     if (request === effortRequest.current) setEffortDraft(accepted ? { ...draft, accepted: true } : null);
   };
 
+  const selectOfficialModel = async (connection: OfficialAgentConnection, modelId: string) => {
+    setModelOpen(false);
+    const owner = useAppStore.getState();
+    if (!owner.conversationId && owner.activeConversationDraftId) {
+      editConversationDraftOfficialAccount({
+        connectionId: connection.id,
+        provider: connection.provider,
+        label: connection.name || connection.provider,
+        model: modelId,
+      }, owner.activeConversationDraftId);
+      return;
+    }
+    const sessionId = getWebSocket()?.sessionId;
+    if (!owner.conversationId || !sessionId) return;
+    try {
+      const url = new URL(`/api/official-agents/conversations/${encodeURIComponent(owner.conversationId)}`, apiBase());
+      url.searchParams.set("session_id", sessionId);
+      const response = await fetchWithTimeout(url, {
+        method: "PUT",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ connection_id: connection.id, model: modelId }),
+      });
+      if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+      notifyOfficialAgentsChanged();
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : String(error), "error");
+    }
+  };
+
   const switchPermissionMode = async (mode: PermissionMode) => {
     const owner = useAppStore.getState();
     if (mode === "bypass") {
@@ -481,7 +521,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
     ?? effortOption(displayedEffort, tr);
   const effortTitle = tr("选择推理强度");
   const effortLabel = selectedEffort.label;
-  const canShowEffortPanel = showReasoningEffort && effortOptions.some(option => option.id === displayedEffort);
+  const canShowEffortPanel = supportsReasoningEffort && effortIsDeclared && modelEffortLevels.length > 1 && effortOptions.length > 0;
   const activeModelView = canShowEffortPanel ? modelView : "advanced";
   const closeModelMenu = () => {
     setModelOpen(false);
@@ -637,6 +677,8 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
             selectedEffort={selectedEffort}
             canSlide={canShowEffortPanel}
             effortOwner={`${currentModel}:${composerOwnerId}:${composerEffortLevels.join(",")}`}
+            officialAccounts={readyOfficialAccounts}
+            onOfficialModelSelect={(conn, modelId) => void selectOfficialModel(conn, modelId)}
             onModelSelect={switchModel}
             onEffortSelect={switchEffort}
             onClose={closeModelMenu}
@@ -717,7 +759,7 @@ const Picker = ({
 );
 
 function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selectionMode, defaultAvailable,
-  models, labels, effortOptions, selectedEffort, canSlide, effortOwner, onModelSelect, onEffortSelect, onClose, onConfigure }: {
+  models, labels, effortOptions, selectedEffort, canSlide, effortOwner, officialAccounts = [], onOfficialModelSelect, onModelSelect, onEffortSelect, onClose, onConfigure }: {
   view: ModelPickerView;
   onViewChange: (view: ModelPickerView) => void;
   modelLabel: string;
@@ -730,6 +772,8 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
   selectedEffort: EffortOption;
   canSlide: boolean;
   effortOwner: string;
+  officialAccounts?: OfficialAgentConnection[];
+  onOfficialModelSelect?: (connection: OfficialAgentConnection, modelId: string) => void;
   onModelSelect: (selection: { mode: "model"; model: string } | { mode: "default" }) => void;
   onEffortSelect: (level: EffortLevel) => void;
   onClose: () => void;
@@ -893,6 +937,31 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
           <div className="composer-model-list-motion" data-active={advanced}>
             <div className="composer-model-options" role="group" aria-label={tr("选择模型")}>
               <div className="composer-model-menu-heading">{tr("选择模型")}</div>
+              {officialAccounts.map(conn => {
+                const connModels = conn.models.length > 0 ? conn.models : [{ id: "", name: tr("默认模型"), reasoning_efforts: [] }];
+                return <div key={conn.id} className="composer-model-official-group">
+                  <div className="composer-model-menu-heading" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <OfficialAccountIcon provider={conn.provider} name={conn.name} size={13} />
+                    <span>{conn.name}</span>
+                  </div>
+                  {connModels.map(item => (
+                    <button key={`${conn.id}:${item.id}`} type="button" role="menuitemradio" aria-checked={false}
+                      className="composer-model-option" onClick={() => onOfficialModelSelect?.(conn, item.id)}>
+                      <span className="composer-model-option-copy">
+                        <span className="composer-model-option-label" title={item.id || conn.name}>
+                          {item.name || item.id || tr("默认模型")}
+                        </span>
+                        {Boolean(item.reasoning_efforts?.length) && (
+                          <span className="composer-model-default-description">{item.reasoning_efforts!.join(" · ")}</span>
+                        )}
+                      </span>
+                    </button>
+                  ))}
+                </div>;
+              })}
+              {officialAccounts.length > 0 && (models.length > 0 || defaultAvailable) && (
+                <div className="composer-model-menu-heading">{tr("API 服务模型")}</div>
+              )}
               {defaultAvailable && <button type="button" role="menuitemradio" aria-checked={selectionMode === "default"}
                 aria-label={tr("默认")} className="composer-model-option" onClick={() => onModelSelect({ mode: "default" })}>
                 <span className="composer-model-option-copy"><span className="composer-model-option-label">{tr("默认")}</span>
@@ -905,7 +974,7 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
                 <span className="composer-model-option-label" title={model}>{formatModelLabel(labels[model] || model)}</span>
                 <CheckmarkLarge size={16} aria-hidden="true" style={{ visibility: model === currentModel && selectionMode !== "default" ? "visible" : "hidden" }} />
               </button>)}
-              {models.length === 0 && <div className="composer-menu-empty">{tr("尚未配置模型")}</div>}
+              {models.length === 0 && officialAccounts.length === 0 && <div className="composer-menu-empty">{tr("尚未配置模型")}</div>}
               {models.length === 0 && <div className="composer-model-menu-footer">
                 <button type="button" role="menuitem" className="composer-model-option" onClick={onConfigure}>{tr("配置模型…")}</button>
               </div>}
@@ -929,6 +998,8 @@ function EffortControl({ options, selected, active, onSelect, onConfirm, modelLa
   const reducedMotion = useAppStore((state) => state.reducedMotion);
   const selectedIndex = options.findIndex((option) => option.id === selected.id);
   const lastIndex = options.length - 1;
+  const positionDivisor = Math.max(1, lastIndex);
+  const hasSelection = selectedIndex >= 0;
   const selectedRef = useRef(selectedIndex);
   const selectRef = useRef(onSelect);
   selectRef.current = onSelect;
@@ -950,7 +1021,7 @@ function EffortControl({ options, selected, active, onSelect, onConfirm, modelLa
   const instructionsId = useId();
   const thumbActive = pointerDown || thumbHovered;
   const maximum = selected.id === "ultra";
-  const progress = useMotionValue(selectedIndex / lastIndex);
+  const progress = useMotionValue(Math.max(0, selectedIndex) / positionDivisor);
   const percent = useTransform(progress, value => 100 * Math.min(1, Math.max(0, value)));
   const thumbLeft = useTransform(percent, effortPosition);
   const fillTransform = useTransform(percent, value => effortRangeTransform(value));
@@ -960,7 +1031,7 @@ function EffortControl({ options, selected, active, onSelect, onConfirm, modelLa
     if (!maximum) setMaxBurstKey(0);
   }, [selectedIndex, maximum]);
   useLayoutEffect(() => {
-    const target = (dragValue ?? selectedIndex) / lastIndex;
+    const target = Math.max(0, dragValue ?? selectedIndex) / positionDivisor;
     if (!active || reducedMotion) {
       progress.jump(target);
       return;
@@ -971,7 +1042,7 @@ function EffortControl({ options, selected, active, onSelect, onConfirm, modelLa
     }
     const animation = animate(progress, target, { type: "spring", stiffness: 300, damping: 27, restDelta: 0.0001, restSpeed: 0.001 });
     return () => animation.stop();
-  }, [active, reducedMotion, dragValue, selectedIndex, lastIndex, pointerDown, dragging, progress]);
+  }, [active, reducedMotion, dragValue, selectedIndex, positionDivisor, pointerDown, dragging, progress]);
   const clearEndpointTimer = () => {
     if (endpointTimer.current !== null) window.clearTimeout(endpointTimer.current);
     endpointTimer.current = null;
@@ -988,11 +1059,12 @@ function EffortControl({ options, selected, active, onSelect, onConfirm, modelLa
     setEndpointLabelsVisible(false);
   };
   const selectIndex = (value: number, revealMaximum = false) => {
+    if (!Number.isFinite(value) || options.length === 0) return;
     const next = Math.max(0, Math.min(Math.round(value), lastIndex));
     const previous = selectedRef.current;
     if (next === previous) return;
     selectedRef.current = next;
-    if (options[next].id === "ultra" && options[previous].id !== "ultra" && revealMaximum) setMaxBurstKey(key => key + 1);
+    if (options[next].id === "ultra" && options[previous]?.id !== "ultra" && revealMaximum) setMaxBurstKey(key => key + 1);
     selectRef.current(options[next].id);
   };
   useEffect(() => () => {
@@ -1039,7 +1111,7 @@ function EffortControl({ options, selected, active, onSelect, onConfirm, modelLa
   };
   return <div className="composer-effort-control">
     <span className="composer-effort-keyboard-announcement" id={announcementId} aria-live="polite" role="status">
-      {tr("{value}，第 {position} 档，共 {total} 档", { value: `${modelLabel} ${selected.label}`, position: selectedIndex + 1, total: options.length })}
+      {hasSelection ? tr("{value}，第 {position} 档，共 {total} 档", { value: `${modelLabel} ${selected.label}`, position: selectedIndex + 1, total: options.length }) : `${modelLabel} ${selected.label}`}
     </span>
     <span className="composer-effort-keyboard-announcement" id={instructionsId}>{tr("使用左右箭头调整推理强度")}</span>
     <div ref={controlRef} role="menuitem" tabIndex={active ? 0 : -1} aria-label={tr("推理强度")}
@@ -1098,7 +1170,7 @@ function EffortControl({ options, selected, active, onSelect, onConfirm, modelLa
           }}
           onPointerUp={endPointer} onPointerCancel={endPointer} onLostPointerCapture={endPointer}>
           <div className="composer-effort-track" aria-hidden="true">
-            <motion.span className="composer-effort-fill" style={{ transform: fillTransform }}>
+            <motion.span className="composer-effort-fill" style={{ transform: fillTransform, visibility: hasSelection ? undefined : "hidden" }}>
               <AnimatePresence initial={false}>
                 {maximum && <motion.span className="composer-effort-max-effects" key="maximum" style={{ transform: effectsTransform }}
                   initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
@@ -1114,10 +1186,10 @@ function EffortControl({ options, selected, active, onSelect, onConfirm, modelLa
             </motion.span>
             <div className="composer-effort-tick-rail">
               {options.map((option, index) => <span key={option.id} className="composer-effort-dot" data-selected={index <= selectedIndex}
-                style={{ left: effortPosition(index / lastIndex * 100) }} />)}
+                style={{ left: effortPosition(index / positionDivisor * 100) }} />)}
             </div>
           </div>
-          <div className="composer-effort-thumb-rail" aria-hidden="true">
+          <div className="composer-effort-thumb-rail" aria-hidden="true" style={{ visibility: hasSelection ? undefined : "hidden" }}>
             <motion.span className="composer-effort-thumb" style={{ left: thumbLeft }}>
               {maximum && maxBurstKey > 0 && !reducedMotion && <span className="composer-effort-max-burst"><EffortBurst key={maxBurstKey} /></span>}
               <motion.span className="composer-effort-thumb-spring" initial={false}
@@ -1130,7 +1202,7 @@ function EffortControl({ options, selected, active, onSelect, onConfirm, modelLa
             </motion.span>
           </div>
           <motion.span ref={thumbRef} role="slider" aria-hidden="true" tabIndex={-1} className="composer-effort-thumb-input"
-            aria-label={tr("推理强度")} aria-valuemin={0} aria-valuemax={lastIndex} aria-valuenow={selectedIndex}
+            aria-label={tr("推理强度")} aria-valuemin={0} aria-valuemax={lastIndex} aria-valuenow={hasSelection ? selectedIndex : undefined}
             aria-valuetext={selected.label} style={{ left: thumbLeft }} onKeyDown={handleThumbKeyDown}
             onBlur={endPointer} onPointerMove={() => { if (active) setThumbHovered(true); }} onPointerLeave={() => setThumbHovered(false)} />
         </div>

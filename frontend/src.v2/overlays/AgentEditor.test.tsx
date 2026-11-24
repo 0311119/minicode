@@ -356,14 +356,18 @@ describe("AgentEditor MiniCode source contract", () => {
     expect(screen.getByText("目标模型默认：high")).toBeTruthy();
   });
 
-  it("preserves an existing custom model and effort not present in the live catalog", async () => {
+  it.each([
+    { levels: [], expected: "" },
+    { levels: ["high"], expected: "" },
+    { levels: ["legacy-effort"], expected: "legacy-effort" },
+  ])("preserves the model and saves only its declared effort: $expected", async ({ levels, expected }) => {
     agentsPayload = {
       agents: [{
         ...projectAgent,
         model: "legacy-provider/custom-model",
         effort: "legacy-effort",
       }],
-      model_catalog: [],
+      model_catalog: levels.length ? [{ provider: "legacy-provider", model: "custom-model", reasoning_effort_levels: levels }] : [],
     };
     render(<AgentEditor />);
     const description = await screen.findByText("project description");
@@ -372,8 +376,14 @@ describe("AgentEditor MiniCode source contract", () => {
     const model = screen.getByLabelText("模型", { selector: "select" }) as HTMLSelectElement;
     const effort = screen.getByLabelText("推理强度", { selector: "select" }) as HTMLSelectElement;
     expect(model.value).toBe("legacy-provider/custom-model");
-    expect(Array.from(model.options).map((option) => option.text)).toContain("legacy-provider/custom-model（现有定义）");
-    expect(effort.value).toBe("legacy-effort");
-    expect(Array.from(effort.options).map((option) => option.text)).toContain("legacy-effort");
+    if (!levels.length) expect(Array.from(model.options).map((option) => option.text)).toContain("legacy-provider/custom-model（现有定义）");
+    expect(effort.value).toBe(expected);
+    expect(Array.from(effort.options).map((option) => option.value)).toEqual(["", ...levels]);
+    fireEvent.change(screen.getByLabelText("说明"), { target: { value: "Updated description" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => {
+      const saved = fetchMock.mock.calls.find(([, init]) => init?.method === "POST");
+      expect(JSON.parse(String(saved?.[1]?.body))).toMatchObject({ model: "legacy-provider/custom-model", effort: expected });
+    });
   });
 });

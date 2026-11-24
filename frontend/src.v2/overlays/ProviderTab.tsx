@@ -311,6 +311,9 @@ export const ProviderTab = ({
     const declared = modelMetadata[nextModel];
     const levels = normalizeEffortLevels(declared?.reasoning_effort_levels);
     setReasoningEffortLevels(effectiveWireApi === "anthropic" ? [] : levels);
+    setConfiguredReasoningEffort(previous => effectiveWireApi === "anthropic" ? ""
+      : levels.includes(previous) ? previous
+      : levels.includes(declared?.default_reasoning_effort ?? "") ? declared!.default_reasoning_effort! : "");
   };
 
   const applyProviderSection = (nextProvider: ProviderId, section?: ProviderSection) => {

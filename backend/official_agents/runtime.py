@@ -28,5 +28,7 @@ async def run_official_turn(spec: dict, **kwargs) -> dict:
     driver = _DRIVERS.get(provider)
     if driver is None or not supports_execution(provider):
         raise ValueError(f"Official agent runtime is unavailable: {provider}")
+    if spec.get("reasoning_effort") is not None and provider not in {"codex", "claude", "muse", "antigravity", "grok", "kiro", "fx", "acp"}:
+        raise ValueError(f"Reasoning selection is not supported by this official runtime: {provider}")
     module = importlib.import_module(f"backend.official_agents.{driver[0]}")
     return await getattr(module, driver[1])(spec, **kwargs)

@@ -107,6 +107,21 @@ describe("ThreadAutomationPanel", () => {
       owner_conversation_id: owner.id, workspace_root: "C:/A", provider: null, model: null, reasoning_effort: null }), "scheduler.update");
   });
 
+  it.each([
+    { provider: "custom", effort: "obsolete", expected: null },
+    { provider: "other-provider", effort: "high", expected: null },
+    { provider: "custom", effort: "high", expected: "high" },
+  ])("saves only efforts declared by the task model and provider: $provider/$effort", async ({ provider, effort, expected }) => {
+    vi.useFakeTimers();
+    render(<ThreadAutomationPanel editor={editor(makeTask({ kind: "cron", conversation_id: "", provider,
+      model: "model-one", reasoning_effort: effort }))} />);
+    expect(screen.getByLabelText("定时任务思考强度")).toHaveProperty("value", expected ?? "");
+    change("提示词", "Updated scheduled prompt");
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(mocks.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: "scheduler.update", provider,
+      model: "model-one", reasoning_effort: expected }), "scheduler.update");
+  });
+
   it("resolves None through the real desktop output base and keeps an empty execution root on the wire", async () => {
     render(<ThreadAutomationPanel editor={editor()} />);
     const picker = await targetPicker(); fireEvent.click(within(picker).getByRole("button", { name: "每次新建聊天" }));

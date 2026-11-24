@@ -852,7 +852,8 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
           ? toBackendPermissionMode(state.permissionMode) : preferences.defaultPermissionMode),
         agent_mode: options?.agentMode ?? "build",
         ...(options?.officialAccount ? { official_connection_id: options.officialAccount.connectionId,
-          official_model: options.officialAccount.model } : {}),
+          official_model: options.officialAccount.model,
+          ...(options.officialAccount.reasoning_effort ? { official_reasoning_effort: options.officialAccount.reasoning_effort } : {}) } : {}),
         client_command_id: options?.clientCommandId ?? uniqueMessageId("cmd"),
       } as const;
       rememberSentCommandProjection(createCommand, createCommand.client_command_id, state.conversationId);

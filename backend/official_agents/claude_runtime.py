@@ -32,7 +32,8 @@ async def run_claude(spec, *, prompt, model, session_id, emit, approve, save_ses
 
     async with JsonRpcClient(_bridge_spec(spec)) as client:
         task = asyncio.create_task(client.request("run", {"command": spec["command"], "cwd": spec["cwd"],
-            "prompt": prompt, "model": model, "session_id": session_id, "permission_mode": spec.get("permission_mode", "confirm")}, timeout=None))
+            "prompt": prompt, "model": model, "session_id": session_id, "permission_mode": spec.get("permission_mode", "confirm"),
+            **({"effort": spec["reasoning_effort"]} if spec.get("reasoning_effort") is not None else {})}, timeout=None))
         event_task = None
         try:
             while not task.done() or not client.notifications.empty():

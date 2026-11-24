@@ -564,6 +564,7 @@ export interface ConversationCreateCommand {
   initial_prompt?: string;
   official_connection_id?: string;
   official_model?: string;
+  official_reasoning_effort?: string;
   permission_mode?: "plan" | "confirm" | "bypass" | "auto";
   agent_mode?: "build" | "plan" | "review" | "explore";
 }

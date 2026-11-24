@@ -734,6 +734,28 @@ describe("FooterRow permission picker", () => {
     expect(screen.queryByRole("menuitem", { name: "推理强度" })).toBeNull();
   });
 
+  it.each(["ultra", "focused"])("selects the sole visible %s level from a hidden current effort without invalid geometry", async (level) => {
+    reasoningPreference.enabled = [level];
+    useAppStore.setState({ effortLevel: "high", runtimeCapabilities: { provider_capabilities: {
+      reasoning_effort: true, reasoning_effort_levels: ["high", level],
+    } } });
+    render(<FooterRow sendState="idle" onSend={() => {}} />);
+    fireEvent.click(document.querySelector<HTMLButtonElement>(".composer-model-select")!);
+    expect(reasoningControl()).toBeTruthy();
+    expect(reasoningThumb().getAttribute("aria-valuenow")).toBeNull();
+    expect(reasoningThumb().getAttribute("aria-valuemax")).toBe("0");
+    expect(document.querySelectorAll(".composer-effort-dot")).toHaveLength(1);
+    expect(document.querySelector(".composer-effort-root")?.innerHTML).not.toMatch(/NaN|Infinity/);
+    expect(useAppStore.getState().effortLevel).toBe("high");
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+    fireEvent.keyDown(reasoningThumb(), { key: "End" });
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reasoning_effort: level }), "effort"));
+    expect(reasoningThumb().getAttribute("aria-valuenow")).toBe("0");
+    expect(document.querySelector(".composer-effort-root")?.innerHTML).not.toMatch(/NaN|Infinity/);
+    expect(reasoningPreference.enabled).toEqual([level]);
+  });
+
   it("hides reasoning effort until the runtime confirms model support", () => {
     useAppStore.setState({
       currentProvider: "custom",
@@ -840,21 +862,49 @@ describe("FooterRow permission picker", () => {
     expect(reasoningThumb().getAttribute("aria-valuemax")).toBe("5");
   });
 
-  it("opens the model page when the saved effort is hidden without substituting another slider position", () => {
+  it("keeps hidden saved effort reachable without substituting another slider position", () => {
     const capability = { model: "gpt-6.1-sol", reasoning_effort_supported: true, reasoning_effort_levels: ["low", "focused", "high", "max", "ultra"] };
     reasoningPreference.enabled = ["low", "medium", "high", "xhigh"];
     useAppStore.setState({ currentModel: "gpt-6.1-sol", effortLevel: "max", draft: "Keep the current input", runtimeCapabilities: { provider_capabilities: capability } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     const trigger = screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，Max" });
     fireEvent.click(trigger);
-    expect(screen.queryByRole("menuitem", { name: "推理强度" })).toBeNull();
-    expect(document.querySelector(".composer-effort-thumb-input")).toBeNull();
-    expect(screen.getByRole("group", { name: "选择模型" })).toBeTruthy();
-    expect(screen.getByRole("menuitemradio", { name: "6.1 Sol", exact: true })).toBeTruthy();
+    expect(reasoningControl()).toBeTruthy();
+    expect(reasoningThumb().getAttribute("aria-valuenow")).toBeNull();
+    expect(reasoningThumb().getAttribute("aria-valuetext")).toBe("Max");
+    expect(document.querySelectorAll('.composer-effort-dot[data-selected="true"]')).toHaveLength(0);
+    expect((document.querySelector('.composer-effort-thumb-rail') as HTMLElement).style.visibility).toBe("hidden");
     expect(trigger.querySelector(".composer-model-trigger-effort")?.textContent).toBe("Max");
     expect(useAppStore.getState()).toMatchObject({ currentModel: "gpt-6.1-sol", effortLevel: "max", draft: "Keep the current input" });
     expect(useAppStore.getState().runtimeCapabilities?.provider_capabilities).toBe(capability);
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { levels: ["low", "medium", "focused"], visible: ["focused"], current: "medium" },
+    { levels: ["low", "focused"], visible: ["focused"], current: "focused" },
+  ])("keeps a single visible provider-defined level safe and explicitly selectable: $current", async ({ levels, visible, current }) => {
+    reasoningPreference.enabled = visible;
+    useAppStore.setState({ effortLevel: current, runtimeCapabilities: { provider_capabilities: {
+      reasoning_effort_supported: true, reasoning_effort_levels: levels,
+    } } });
+    render(<FooterRow sendState="idle" onSend={() => {}} />);
+    fireEvent.click(document.querySelector<HTMLButtonElement>(".composer-model-select")!);
+    const control = reasoningControl();
+    const thumb = reasoningThumb();
+    expect(thumb.getAttribute("aria-valuemax")).toBe("0");
+    expect(thumb.getAttribute("aria-valuenow")).toBe(current === "focused" ? "0" : null);
+    expect(document.querySelector(".composer-effort-root")?.innerHTML).not.toMatch(/NaN|Infinity/);
+    expect(useAppStore.getState().effortLevel).toBe(current);
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+    fireEvent.keyDown(control, { key: "ArrowRight" });
+    if (current !== "focused") await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(
+      expect.objectContaining({ reasoning_effort: "focused" }), "effort"));
+    else expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+    expect(thumb.getAttribute("aria-valuenow")).toBe("0");
+    expect(thumb.getAttribute("aria-valuetext")).toBe("focused");
+    expect(document.querySelector(".composer-effort-root")?.innerHTML).not.toMatch(/NaN|Infinity/);
+    expect(reasoningPreference.enabled).toEqual(visible);
   });
 
   it("updates the open model control when effort preferences change without sending a model configuration", () => {

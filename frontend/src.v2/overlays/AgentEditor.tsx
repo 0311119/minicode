@@ -261,8 +261,8 @@ export const AgentEditor = () => {
         const metadata = section.model_metadata?.[model] || {};
         const effortLevels = Array.from(new Set(
           (metadata.reasoning_effort_levels
-            || (model === section.model ? section.reasoning_effort_levels : [])
-            || (provider === "anthropic" && Number(section.thinking_budget || 0) > 0 ? ["off", "high"] : []))
+            ?? (model === section.model ? section.reasoning_effort_levels : [])
+            ?? [])
             .map((value) => String(value || "").trim().toLowerCase())
             .filter(Boolean),
         ));
@@ -301,10 +301,8 @@ export const AgentEditor = () => {
 
   const selectedModelOption = modelOptions.find((option) => option.value === draft.model)
     ?? modelOptions.find((option) => !draft.model.includes("/") && option.model === draft.model);
-  const effortOptions = Array.from(new Set([
-    ...(selectedModelOption?.effortLevels || []),
-    ...(draft.effort ? [draft.effort] : []),
-  ]));
+  const effortOptions = selectedModelOption?.effortLevels ?? [];
+  const effectiveEffort = effortOptions.includes(draft.effort) ? draft.effort : "";
 
   useEffect(() => {
     if (open) {
@@ -352,7 +350,7 @@ export const AgentEditor = () => {
           description: draft.description,
           prompt: draft.prompt,
           model: draft.model,
-          effort: draft.effort,
+          effort: effectiveEffort,
           tools: parseList(draft.tools),
           disallowed_tools: parseList(draft.disallowed_tools),
           source: draft.source_path ? draft.source : "",
@@ -741,7 +739,7 @@ export const AgentEditor = () => {
                 <SelectMenu
                   id="agent-editor-effort"
                   ariaLabel="推理强度"
-                  value={draft.effort}
+                  value={effectiveEffort}
                   disabled={readOnlyDraft}
                   onValueChange={(value) => setDraft((current) => ({ ...current, effort: value }))}
                   ariaDescribedBy="agent-effort-help"

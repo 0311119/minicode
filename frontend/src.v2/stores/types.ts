@@ -1595,6 +1595,7 @@ export interface OfficialDraftAccount {
   provider: string;
   label: string;
   model: string;
+  reasoning_effort?: string;
 }
 
 export interface ConversationDraftContext {

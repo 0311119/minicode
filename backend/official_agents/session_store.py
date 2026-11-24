@@ -30,23 +30,52 @@ class OfficialSessionStore:
             raise ValueError("Official agent session binding is corrupt")
         return data
 
-    def bind(self, conversation_id: str, *, connection_id: str, provider: str, label: str, model: str):
+    def bind(self, conversation_id: str, *, connection_id: str, provider: str, label: str, model: str, reasoning_effort: str | None = None):
         path = self._path(conversation_id)
         with file_mutation_locks([path]):
             if self.get(conversation_id) is not None:
                 raise ValueError("Conversation already belongs to an official agent")
             self._save(path, {"conversation_id": conversation_id, "connection_id": connection_id,
-                "provider": provider, "label": label, "model": model, "native_session_id": ""})
+                "provider": provider, "label": label, "model": model, "native_session_id": "",
+                **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {})})
 
     def update(self, conversation_id: str, **changes):
-        if set(changes) - {"model", "native_session_id"}:
+        if set(changes) - {"model", "native_session_id", "reasoning_effort"}:
             raise ValueError("Official agent identity cannot be changed on an existing conversation")
         path = self._path(conversation_id)
         with file_mutation_locks([path]):
             data = self.get(conversation_id)
             if data is None:
                 raise ValueError("Official agent session does not exist")
-            self._save(path, {**data, **changes})
+            updated = {**data, **changes}
+            if updated.get("reasoning_effort") is None:
+                updated.pop("reasoning_effort", None)
+            self._save(path, updated)
+
+    def rebind(
+        self,
+        conversation_id: str,
+        *,
+        connection_id: str,
+        provider: str,
+        label: str,
+        model: str,
+        reasoning_effort: str | None = None,
+    ):
+        """Replace or attach an official account binding, resetting native thread continuity."""
+        path = self._path(conversation_id)
+        with file_mutation_locks([path]):
+            payload = {
+                "conversation_id": conversation_id,
+                "connection_id": connection_id,
+                "provider": provider,
+                "label": label,
+                "model": model,
+                "native_session_id": "",
+                **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
+            }
+            self._save(path, payload)
+            return payload
 
     def clone(self, source_id: str, destination_id: str):
         source, destination = self._path(source_id), self._path(destination_id)
