@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { Bug, CircleAlert, Gauge, GitBranch, Plus, TerminalSquare, X } from "lucide-react";
+import { Bug, CircleAlert, Gauge, GitBranch, Plus, TerminalSquare, X } from "../lib/icons";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useAppStore } from "../stores";
 import { GitPanel } from "../panels/GitPanel";

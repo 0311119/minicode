@@ -45,6 +45,11 @@ const chooseMode = (name: "代码" | "聊天") => {
   return trigger;
 };
 const initialWindowWidth = window.innerWidth;
+const sidebarPointer = (target: Element | Window, type: string, clientX: number, pointerId = 1, button = 0) => {
+  const event = new MouseEvent(type, { bubbles: true, cancelable: true, button, clientX });
+  Object.defineProperty(event, "pointerId", { value: pointerId });
+  fireEvent(target, event);
+};
 
 vi.mock("../protocol/ws-outbox", () => ({
   createClientCommandId: vi.fn(() => "test-client-command-id"),
@@ -181,24 +186,20 @@ describe("SidebarLeft session status", () => {
     expect(screen.queryByText("No sessions yet.")).toBeNull();
   });
 
-  it("resizes the actual sidebar with keys, clamps it, and remembers its open width", () => {
-    useAppStore.setState({ leftSidebarWidth: 320 });
-
+  it("keeps the native sidebar keyboard gate closed and resets only on a second click", () => {
+    useAppStore.getState().setLeftSidebarWidth(320);
     const { container } = render(<SidebarLeft />);
-
-    const handle = screen.getByRole("separator", { name: "调整左侧栏宽度" });
-    const aside = container.querySelector<HTMLElement>(".mc-sidebar-left");
-    expect(aside).not.toBeNull();
-    expect(aside!.style.width).toBe("320px");
-    fireEvent.keyDown(handle, { key: "ArrowRight", shiftKey: true });
-    expect(aside!.style.width).toBe("330px");
-    expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(330);
-    fireEvent.keyDown(handle, { key: "Home" });
-    expect(aside!.style.width).toBe(`${LEFT_SIDEBAR_MIN_WIDTH}px`);
-    fireEvent.keyDown(handle, { key: "ArrowLeft" });
-    expect(useAppStore.getState().leftSidebarWidth).toBe(LEFT_SIDEBAR_MIN_WIDTH);
+    const handle = screen.getByRole("separator");
+    const aside = container.querySelector<HTMLElement>(".mc-sidebar-left")!;
+    expect(handle.getAttribute("aria-orientation")).toBe("vertical");
+    for (const name of ["tabindex", "aria-label", "aria-valuemin", "aria-valuemax", "aria-valuenow"]) expect(handle.hasAttribute(name)).toBe(false);
+    for (const key of ["ArrowLeft", "ArrowRight", "Home", "End"]) fireEvent.keyDown(handle, { key });
+    fireEvent.click(handle, { detail: 1 });
     fireEvent.doubleClick(handle);
+    expect(aside.style.width).toBe("320px");
+    fireEvent.click(handle, { detail: 2 });
     expect(useAppStore.getState().leftSidebarWidth).toBe(LEFT_SIDEBAR_DEFAULT_WIDTH);
+    expect(localStorage.getItem("minicode.layout.left-expanded-width")).toBe("340");
   });
 
   it("drags without transition lag and retains folder content when collapsed", async () => {
@@ -207,7 +208,7 @@ describe("SidebarLeft session status", () => {
     localStorage.setItem("minicode.layout.left-expanded-width", "300");
     const { container } = render(<SidebarLeft />);
     const content = container.querySelector(".mc-sidebar-mode-content");
-    const handle = screen.getByRole("separator", { name: "调整左侧栏宽度" });
+    const handle = screen.getByRole("separator");
     handle.setPointerCapture = vi.fn();
     fireEvent(handle, new MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 300 }));
     fireEvent(handle, new MouseEvent("pointermove", { bubbles: true, clientX: 348 }));
@@ -220,35 +221,101 @@ describe("SidebarLeft session status", () => {
     expect(document.body.classList.contains("layout-dragging")).toBe(false);
     expect(localStorage.getItem("minicode.layout.left-width")).toBe("348");
     expect(localStorage.getItem("minicode.layout.left-expanded-width")).toBe("348");
-    fireEvent.keyDown(handle, { key: "ArrowRight" });
-    expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(358);
-    useAppStore.getState().setLeftSidebarWidth(0);
+    act(() => useAppStore.getState().setLeftSidebarWidth(0));
     expect(content!.isConnected).toBe(true);
-    expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(358);
+    expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(348);
   });
 
-  it("keeps keyboard sizes and persistence in total panel units with an external rail", () => {
+  it("keeps pointer sizes and persistence in total panel units with an external rail", () => {
     useAppStore.getState().setLeftSidebarWidth(340);
     const { container } = render(<SidebarLeft withGlobalRail />);
     const aside = container.querySelector<HTMLElement>(".mc-sidebar-left")!;
-    const handle = screen.getByRole("separator", { name: "调整左侧栏宽度" });
+    const handle = screen.getByRole("separator");
     expect(aside.style.width).toBe("calc(340px - var(--desktop-rail-width))");
-    expect(handle.getAttribute("aria-valuenow")).toBe("340");
-    expect(handle.getAttribute("aria-valuemin")).toBe(String(LEFT_SIDEBAR_RAIL_MIN_WIDTH));
-    fireEvent.keyDown(handle, { key: "ArrowRight", shiftKey: true });
+    sidebarPointer(handle, "pointerdown", 340);
+    sidebarPointer(window, "pointermove", 350);
+    sidebarPointer(window, "pointerup", 350);
     expect(useAppStore.getState().leftSidebarWidth).toBe(350);
     expect(localStorage.getItem("minicode.layout.left-width")).toBe("350");
-    fireEvent.keyDown(handle, { key: "Home" });
-    fireEvent.keyDown(handle, { key: "ArrowLeft" });
-    expect(useAppStore.getState().leftSidebarWidth).toBe(290);
+    sidebarPointer(handle, "pointerdown", 350);
+    sidebarPointer(window, "pointermove", 180);
+    sidebarPointer(window, "pointerup", 180);
+    expect(useAppStore.getState().leftSidebarWidth).toBe(LEFT_SIDEBAR_RAIL_MIN_WIDTH);
     expect(aside.style.width).toBe("calc(290px - var(--desktop-rail-width))");
-    fireEvent.keyDown(handle, { key: "End" });
-    expect(useAppStore.getState().leftSidebarWidth).toBe(520);
-    fireEvent.keyDown(handle, { key: "Enter" });
+    sidebarPointer(handle, "pointerdown", 290);
+    sidebarPointer(window, "pointermove", 700);
+    sidebarPointer(window, "pointerup", 700);
     expect(useAppStore.getState().leftSidebarWidth).toBe(520);
     fireEvent.keyDown(handle, { key: "ArrowRight" });
-    fireEvent.doubleClick(handle);
+    expect(useAppStore.getState().leftSidebarWidth).toBe(520);
+    fireEvent.click(handle, { detail: 2 });
     expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(340);
+  });
+
+  it.each(["pointercancel", "lostpointercapture"])("isolates a drag pointer and saves the last moved width on %s", endType => {
+    useAppStore.getState().setLeftSidebarWidth(290);
+    const { container } = render(<SidebarLeft withGlobalRail />);
+    const handle = screen.getByRole("separator");
+    handle.setPointerCapture = vi.fn();
+    handle.hasPointerCapture = vi.fn(() => true);
+    handle.releasePointerCapture = vi.fn();
+    sidebarPointer(handle, "pointerdown", 290, 11, 1);
+    expect(document.body.classList.contains("layout-dragging")).toBe(false);
+    sidebarPointer(handle, "pointerdown", 290, 11);
+    sidebarPointer(handle, "pointerdown", 700, 12);
+    sidebarPointer(window, "pointermove", 700, 12);
+    sidebarPointer(window, "pointerup", 700, 12);
+    expect(useAppStore.getState().leftSidebarWidth).toBe(290);
+    expect(handle.setPointerCapture).toHaveBeenCalledTimes(1);
+    sidebarPointer(window, "pointermove", 330, 11);
+    expect(container.querySelector<HTMLElement>(".mc-sidebar-left")!.style.width).toBe("calc(330px - var(--desktop-rail-width))");
+    expect(localStorage.getItem("minicode.layout.left-width")).toBe("290");
+    sidebarPointer(handle, endType, 999, 12);
+    expect(document.body.classList.contains("layout-dragging")).toBe(true);
+    if (endType === "lostpointercapture") {
+      sidebarPointer(window, endType, 999, 11);
+      expect(document.body.classList.contains("layout-dragging")).toBe(true);
+    }
+    sidebarPointer(endType === "lostpointercapture" ? handle : window, endType, 999, 11);
+    expect(useAppStore.getState().leftSidebarWidth).toBe(330);
+    expect(localStorage.getItem("minicode.layout.left-width")).toBe("330");
+    expect(handle.releasePointerCapture).toHaveBeenCalledWith(11);
+    expect(document.body.classList.contains("layout-dragging")).toBe(false);
+  });
+
+  it("ends a stationary pointer gesture without a persistence rewrite", () => {
+    useAppStore.getState().setLeftSidebarWidth(290);
+    const write = vi.spyOn(Storage.prototype, "setItem");
+    const view = render(<SidebarLeft withGlobalRail />);
+    const handle = screen.getByRole("separator");
+    sidebarPointer(handle, "pointerdown", 290, 7);
+    write.mockClear();
+    sidebarPointer(window, "pointerup", 0, 7);
+    expect(write).not.toHaveBeenCalled();
+    expect(useAppStore.getState().leftSidebarWidth).toBe(290);
+    expect(document.body.classList.contains("layout-dragging")).toBe(false);
+    view.unmount();
+    write.mockRestore();
+  });
+
+  it("cleans up an unmounted drag without inventing a persistence receipt", () => {
+    useAppStore.getState().setLeftSidebarWidth(290);
+    const view = render(<SidebarLeft withGlobalRail />);
+    const handle = screen.getByRole("separator");
+    handle.setPointerCapture = vi.fn();
+    handle.hasPointerCapture = vi.fn(() => true);
+    handle.releasePointerCapture = vi.fn();
+    sidebarPointer(handle, "pointerdown", 290, 44);
+    sidebarPointer(window, "pointermove", 312, 44);
+    expect(useAppStore.getState().leftSidebarWidth).toBe(312);
+    view.unmount();
+    sidebarPointer(window, "pointermove", 490, 44);
+    sidebarPointer(window, "pointerup", 490, 44);
+    expect(useAppStore.getState().leftSidebarWidth).toBe(312);
+    expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(290);
+    expect(localStorage.getItem("minicode.layout.left-width")).toBe("290");
+    expect(handle.releasePointerCapture).toHaveBeenCalledWith(44);
+    expect(document.body.classList.contains("layout-dragging")).toBe(false);
   });
 
   it("starts a global-rail drag from the total, then collapses and restores without losing its draft", async () => {
@@ -257,7 +324,7 @@ describe("SidebarLeft session status", () => {
     const { container } = render(<SidebarLeft withGlobalRail />);
     const aside = container.querySelector<HTMLElement>(".mc-sidebar-left")!;
     const inner = container.querySelector<HTMLElement>(".mc-sidebar-left-inner")!;
-    const handle = screen.getByRole("separator", { name: "调整左侧栏宽度" });
+    const handle = screen.getByRole("separator");
     handle.setPointerCapture = vi.fn();
     fireEvent(handle, new MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 340 }));
     fireEvent(handle, new MouseEvent("pointermove", { bubbles: true, clientX: 380 }));
@@ -286,7 +353,7 @@ describe("SidebarLeft session status", () => {
     const { container } = render(<SidebarLeft embedded withGlobalRail />);
     expect(container.querySelector<HTMLElement>(".mc-sidebar-left")!.style.width).toBe("100%");
     expect(container.querySelector<HTMLElement>(".mc-sidebar-left-inner")!.style.width).toBe("100%");
-    expect(screen.queryByRole("separator", { name: "调整左侧栏宽度" })).toBeNull();
+    expect(screen.queryByRole("separator")).toBeNull();
     expect(useAppStore.getState().leftSidebarWidth).toBe(340);
   });
 
@@ -295,7 +362,7 @@ describe("SidebarLeft session status", () => {
     useAppStore.setState({ draft: "unfinished resize draft" });
     const { container } = render(<SidebarLeft />);
     const content = container.querySelector(".mc-sidebar-mode-content");
-    const handle = screen.getByRole("separator", { name: "调整左侧栏宽度" });
+    const handle = screen.getByRole("separator");
     handle.setPointerCapture = vi.fn();
     fireEvent(handle, new MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 300 }));
     fireEvent(handle, new MouseEvent("pointermove", { bubbles: true, clientX: 120 }));
@@ -355,7 +422,7 @@ describe("SidebarLeft session status", () => {
     const body = container.querySelector(".mc-desktop-body")!;
     expect(observe).toHaveBeenCalledWith(body);
     act(() => measured([{ target: body, contentRect: { width: 600 } } as ResizeObserverEntry], {} as ResizeObserver));
-    expect(screen.getByRole("separator", { name: "调整左侧栏宽度" }).getAttribute("aria-valuenow")).toBe("360");
+    expect(screen.getByRole("separator").hasAttribute("aria-valuenow")).toBe(false);
     expect(container.querySelector<HTMLElement>(".mc-sidebar-left")!.style.width).toBe("calc(360px - var(--desktop-rail-width))");
     expect(localStorage.getItem("minicode.layout.left-width")).toBe("520");
     expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(520);

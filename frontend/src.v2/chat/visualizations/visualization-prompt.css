@@ -1,0 +1,118 @@
+.mc-visualization-prompt-editor .mc-visualization-prompt-mention {
+  color: var(--link-primary-text-color);
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.mc-visualization-prompt-editor .mc-visualization-prompt-mention[data-font-weight="medium"] {
+  font-weight: var(--font-weight-medium);
+}
+.mc-visualization-prompt-editor .mc-visualization-prompt-mention[data-font-weight="inherit"] { font-weight: inherit; }
+.mc-visualization-prompt-editor .mc-visualization-prompt-mention[data-tone="neutral"],
+.mc-visualization-prompt-editor .mc-visualization-prompt-mention[data-tone="file-reference"] { color: var(--color-text); }
+.mc-visualization-prompt-editor .mc-visualization-prompt-mention[data-interactive] { cursor: var(--cursor-interaction); }
+.mc-visualization-prompt-editor .mc-visualization-prompt-mention:focus-visible { outline: 2px solid var(--color-ring); outline-offset: 0; border-radius: var(--radius-sm); }
+.mc-visualization-prompt-editor .mc-visualization-prompt-hex-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-inline: 4px;
+  border: 1px solid var(--color-border);
+  border-radius: 3px;
+  vertical-align: -.08em;
+}
+.mc-visualization-link-popup {
+  position: fixed;
+  z-index: 100;
+  display: flex;
+  width: fit-content;
+  max-width: calc(100vw - 16px);
+  overflow: hidden;
+  pointer-events: auto;
+  border: 1px solid color-mix(in oklab, var(--color-border) 70%, transparent);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-elevated-secondary);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: var(--font-ui-weight);
+  line-height: var(--text-sm--line-height);
+  box-shadow: var(--shadow-lg);
+  corner-shape: var(--codex-corner-shape);
+}
+.mc-visualization-link-popup[data-mode="text"], .mc-visualization-link-popup[data-mode="url"] {
+  align-items: center;
+  padding: var(--spacing);
+  border: 0;
+  border-radius: var(--radius-xl);
+  box-shadow: 0 0 0 .5px var(--color-border), var(--shadow-2xl);
+}
+.mc-visualization-link-action {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  height: calc(var(--spacing) * 7);
+  padding: 0 var(--spacing-token-button-composer-sm);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: var(--cursor-interaction);
+  white-space: nowrap;
+}
+.mc-visualization-link-action + .mc-visualization-link-action { border-inline-start: 1px solid var(--color-border); }
+.mc-visualization-link-action:hover { background: var(--color-background-secondary-ghost-hover); }
+.mc-visualization-link-action:focus-visible, .mc-visualization-link-submit:focus-visible { outline: 2px solid var(--color-ring); outline-offset: -2px; }
+.mc-visualization-link-form {
+  display: flex;
+  width: calc(var(--spacing) * 75);
+  max-width: 100%;
+  min-width: 0;
+  height: calc(var(--spacing) * 7);
+  align-items: center;
+  gap: calc(var(--spacing) * 2);
+  padding-inline: calc(var(--spacing) * 2.5) calc(var(--spacing) * 1.5);
+}
+.mc-visualization-link-input {
+  width: 100%;
+  min-width: 0;
+  height: calc(var(--spacing) * 7);
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.mc-visualization-link-input::placeholder { color: var(--color-text-tertiary); }
+.mc-visualization-link-submit {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--spacing) * 6);
+  height: calc(var(--spacing) * 6);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-background-primary-solid);
+  color: var(--color-text-primary-solid);
+  cursor: var(--cursor-interaction);
+}
+.mc-visualization-link-submit:hover { background: var(--color-background-primary-solid-hover); }
+.mc-visualization-link-submit:disabled { opacity: .4; }
+.mc-visualization-link-submit svg { width: 12px; height: 12px; }
+.mc-visualization-link-error {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

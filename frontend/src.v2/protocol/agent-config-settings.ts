@@ -1,4 +1,5 @@
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "./api";
+import { settingsRequest } from "./settings-host";
 
 export type AgentConfigFields = {
   approval_policy: string | Record<string, unknown>;
@@ -34,3 +35,10 @@ export async function readAgentConfigSettings(workspaceRoot: string, signal?: Ab
   if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
   return response.json() as Promise<AgentConfigSnapshot>;
 }
+
+export const readSettingsAgentConfig = (hostId: string, workspaceRoot: string | null, signal?: AbortSignal) =>
+  settingsRequest<AgentConfigSnapshot>(hostId, "read-config", { workspace_root: workspaceRoot }, signal);
+
+export const updateSettingsAgentConfig = (hostId: string, request: Partial<{ [K in keyof AgentConfigFields]: AgentConfigFields[K] | null }> & {
+  workspace_root: string | null; scope_id: string; expected_version: string;
+}) => settingsRequest<AgentConfigSnapshot>(hostId, "update-config", request);

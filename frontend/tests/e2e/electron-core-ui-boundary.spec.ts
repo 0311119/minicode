@@ -56,6 +56,7 @@ class Provider {
     const delta = calls.length ? { tool_calls: calls.map((item, index) => ({ index, ...item })) } : { content };
     response.write(`data: ${JSON.stringify({ id: `core-${route}-${index}`, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
     response.write(`data: ${JSON.stringify({ id: `core-${route}-${index}`, choices: [{ index: 0, delta: {}, finish_reason: calls.length ? "tool_calls" : "stop" }] })}\n\n`);
+    if (route === "CORE_UI_AUTO") response.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 18000 + 1000 * index, completion_tokens: 50 } })}\n\n`);
     response.end("data: [DONE]\n\n");
   });
   async start() { await new Promise<void>(resolve => this.server.listen(0, "127.0.0.1", resolve)); return `http://127.0.0.1:${(this.server.address() as { port: number }).port}/v1`; }
@@ -134,8 +135,13 @@ test("core desktop ownership, approvals, disclosure, failure recovery and indepe
   let failure: unknown;
   try {
     await ready(); await reload(); expect(page.url()).toBe(pathToFileURL(frontendFile()).href);
+    await page.evaluate(() => (window as any).__zustandStore.getState().setThemeMode("dark"));
     if (process.env.MINICODE_CORE_UI_TAIL_ONLY !== "1") {
     const approvalOwner = await create("confirm");
+    await page.getByRole("button", { name: "选择项目", exact: true }).click();
+    await expect(page.getByRole("textbox", { name: "搜索项目", exact: true })).toBeFocused();
+    await capture("00-project-picker");
+    await page.keyboard.press("Escape");
     await expect(page.locator(".composer-model-controls .composer-model-select")).toHaveCount(1);
     const menuAt = Date.now(); await page.locator(".composer-model-select").click();
     await expect(page.getByRole("menuitem", { name: "推理强度", exact: true })).toBeVisible(); timings.push({ name: "model-effort-menu", ms: Date.now() - menuAt });
@@ -191,8 +197,20 @@ test("core desktop ownership, approvals, disclosure, failure recovery and indepe
     heldOwner = background; await page.evaluate(owner => (window as any).__zustandStore.getState().requestConversationSwitch(owner), background);
     await expect(page.locator('.chat-pane[data-switching="true"] .chat-pane-switch-status')).toBeVisible(); await expect(page.locator(".session-status-spinner")).toHaveCount(0); await capture("06-real-switch-delivery-pending");
     const switchAt = Date.now(); releaseSwitch!(); await expect(page.locator('.chat-pane[data-switching="true"]')).toHaveCount(0); timings.push({ name: "released-switch-to-message", ms: Date.now() - switchAt }); await idle(background); checks.push("background task spinner tracks real runtime and switch loading stays centered in messages");
-    const auto = await create(); await send("CORE_UI_AUTO"); await expect.poll(() => provider.gates.has("CORE_UI_AUTO:final"), { timeout: 30_000 }).toBe(true); await capture("07-auto-process-running"); provider.release("CORE_UI_AUTO:final");
+    const auto = await create(); await send("CORE_UI_AUTO"); await expect.poll(() => provider.gates.has("CORE_UI_AUTO:final"), { timeout: 30_000 }).toBe(true);
+    const contextUsed = () => page.evaluate(() => (window as any).__zustandStore.getState().contextUsage?.used);
+    await expect.poll(contextUsed).toBe(18050);
+    expect(wire.filter(event => event.type === "context_usage" && event.conversation_id === auto).map(event => event.used)).toContain(18050);
+    await capture("07-auto-process-running"); provider.release("CORE_UI_AUTO:final");
     await expect(page.getByText("CORE_UI_AUTO_DONE", { exact: true })).toBeVisible(); await idle(auto); await expect(page.locator('.chat-turn-process')).toHaveAttribute("data-collapsed", "true"); await capture("08-completed-process-folded");
+    await expect.poll(contextUsed).toBe(19050);
+    await reload();
+    await expect.poll(contextUsed).toBe(19050);
+    checks.push("sampled context usage updates before the second response finishes and survives a cold renderer reload");
+    await page.getByRole("button", { name: "切换摘要", exact: true }).click();
+    await expect(page.locator(".mc-chat-context-card")).toBeVisible();
+    await capture("08a-thread-summary");
+    await page.getByRole("button", { name: "切换摘要", exact: true }).click();
     const keep = await create(); await send("CORE_UI_KEEP"); await expect.poll(() => provider.gates.has("CORE_UI_KEEP:final"), { timeout: 30_000 }).toBe(true);
     await page.getByRole("button", { name: "收起处理步骤", exact: true }).click(); await page.getByRole("button", { name: "展开处理步骤", exact: true }).click(); provider.release("CORE_UI_KEEP:final");
     await expect(page.getByText("CORE_UI_KEEP_DONE", { exact: true })).toBeVisible(); await idle(keep); await expect(page.locator('.chat-turn-process')).toHaveAttribute("data-collapsed", "false"); await capture("09-explicit-reading-retained"); checks.push("complete final answer folds untouched process but preserves the user's explicit expansion");

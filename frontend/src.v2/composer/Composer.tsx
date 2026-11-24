@@ -5,6 +5,7 @@ import { pendingPlanImplementation, PlanImplementationPrompt } from "../chat/Pla
 import { promptDraftKey } from "../stores/prompt-drafts";
 import { deriveSendState } from "../lib/send-state";
 import { sendChatMessage } from "../chat/sendChatMessage";
+import type { LocalUserMessageFormat } from "../chat/localUserMessageFormats";
 import { captureSteerTurnId } from "../lib/steer-command";
 import type { AppStore, ChatMessage, ComposerQuote, FollowUpBehavior, MessageAttachmentRef } from "../stores/types";
 import { ContextChipRegion } from "./ActionChipRegion";
@@ -35,7 +36,7 @@ import {
 } from "../lib/runtime-commands";
 import { buildInterruptCommand, hasInterruptFence } from "../lib/interrupt-command";
 import { workspaceFilePathsEqual, workspaceRootsEqual } from "../lib/workspace-path";
-import { hasLocalPendingPromptForConversation } from "../lib/pending-prompts";
+import { hasBlockingComposerPrompt, hasLocalPendingPromptForConversation } from "../lib/pending-prompts";
 import { uniqueMessageId } from "../stores/shared-helpers";
 import { composerDraftOf, composerWorkspaceKey, isComposerConversationDeleted } from "../stores/composer-drafts";
 import type { CommandResultEvent } from "../protocol/events";
@@ -182,10 +183,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     s.pendingApproval, ...s.approvalQueue, s.pendingAskUser, ...s.askUserQueue,
     s.pendingDiffReview, ...s.diffReviewQueue,
   ], s.conversationId));
-  const hasPendingApproval = useAppStore((s) => !s.pendingConversationSwitchId && hasLocalPendingPromptForConversation([
-    s.pendingApproval, ...s.approvalQueue, s.pendingDiffReview, ...s.diffReviewQueue,
-    ...[s.pendingAskUser, ...s.askUserQueue].filter(request => request?.requestUserInput || request?.elicitation || request?.planReview),
-  ], s.conversationId));
+  const hasPendingApproval = useAppStore(hasBlockingComposerPrompt);
   const skillCatalog = useAppStore((s) => s.availableSkills);
   const activeGoal = useAppStore((s) => capabilityFeatureEnabled(s.runtimeCapabilities, "goals") ? s.activeGoal : null);
   const goalMode = useAppStore((s) => s.goalMode && capabilityFeatureEnabled(s.runtimeCapabilities, "goals"));
@@ -430,6 +428,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
       quotedMessage?: ComposerQuote | null;
       skipLocalAppend?: boolean;
       userMessageId?: string;
+      userMessageFormat?: LocalUserMessageFormat;
       awaitAdmission?: boolean;
       onPreparing?: () => void;
       onPrepared?: (backendContent: string) => void;
@@ -493,6 +492,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
       expectedTurnId,
       skipLocalAppend: options?.skipLocalAppend,
       userMessageId: options?.userMessageId,
+      userMessageFormat: options?.userMessageFormat,
       awaitAdmission: options?.awaitAdmission,
       onAdmission: options?.onAdmission,
       onModelAccepted: options?.onModelAccepted,
@@ -507,7 +507,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     displayContent: string;
     backendContent: string;
     skipLocalAppend: boolean;
-  }, prepared?: { attachments: Record<string, unknown>[]; attachmentRefs: MessageAttachmentRef[]; conversationId?: string; quotedMessage?: ComposerQuote | null },
+  }, prepared?: { attachments: Record<string, unknown>[]; attachmentRefs: MessageAttachmentRef[]; conversationId?: string; quotedMessage?: ComposerQuote | null; userMessageFormat?: LocalUserMessageFormat },
     admission?: { userMessageId: string; onAdmission: (event: CommandResultEvent) => void; onModelAccepted?: () => void; onReceived?: () => void;
       onConversationCreated?: (conversationId: string) => void },
     busyBehavior: FollowUpBehavior = useAppStore.getState().followUpBehavior) => {
@@ -815,6 +815,8 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     const submissionState = useAppStore.getState();
     const composerStateAtSend = composerFingerprint(submissionState);
     const capturedComposer = composerDraftOf(submissionState);
+    const submittedFormat: LocalUserMessageFormat = (capturedComposer.richDraft
+      ? Boolean(capturedComposer.richDraft.plainTextMode) : submissionState.composerPlainTextMode) ? "plain" : "markdown";
     const capturedDraft = { draftId: submissionState.activeConversationDraftId, command: selectedSlashCommandRef.current };
     const submittedComments = cloneDiffComments(readDiffCommentState(getDiffCommentScope(
       submissionState.conversationId || submissionState.activeConversationDraftId, submissionState.workingDirectory)).comments);
@@ -835,7 +837,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
 
     if (slashInput) {
       for (const mention of slashInput.mentions) addSelectedMention(mention);
-      await executeSlashCommand(slashInput.commandLine, { attachments: readyAttachments, attachmentRefs, conversationId: sendConversationId || undefined, quotedMessage }, busyBehavior);
+      await executeSlashCommand(slashInput.commandLine, { attachments: readyAttachments, attachmentRefs, conversationId: sendConversationId || undefined, quotedMessage, userMessageFormat: submittedFormat }, busyBehavior);
       return;
     }
 
@@ -844,6 +846,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
         path: comment.position.path, comment }))];
     const submittedUserMessage: ChatMessage = {
       id: submittedUserMessageId, role: "user" as const, content: displayContent, timestamp: Date.now(), artifacts: [],
+      localComposerFormat: submittedFormat,
       attachmentRefs, quotedMessage, contextRefs: submittedContextRefs, deliveryStatus: "sending" as const,
     };
     if (capturedDraft.draftId) useAppStore.setState(state => ({ conversationDrafts: { ...state.conversationDrafts,
@@ -916,6 +919,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
       busyBehavior,
       awaitAdmission: true,
       userMessageId: submittedUserMessageId,
+      userMessageFormat: submittedFormat,
       onPreparing: capturedComposer.queuedEdit ? undefined : consumeDraft,
       onPrepared: capturedComposer.queuedEdit ? undefined : backendContent => {
         submittedUserMessage.backendContent = backendContent;
@@ -962,7 +966,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     if (!locallySubmitted && !draftClaim) clearSubmittedComposer(composerStateAtSend, conversationAtSend, workspaceAtSend, submittedUserMessageId, admittedConversationId, finalContent, submittedComments, capturedDraft);
   };
 
-  const executeSlashCommand = async (commandLine: string, prepared?: { attachments: Record<string, unknown>[]; attachmentRefs: MessageAttachmentRef[]; conversationId?: string; quotedMessage?: ComposerQuote | null },
+  const executeSlashCommand = async (commandLine: string, prepared?: { attachments: Record<string, unknown>[]; attachmentRefs: MessageAttachmentRef[]; conversationId?: string; quotedMessage?: ComposerQuote | null; userMessageFormat?: LocalUserMessageFormat },
     busyBehavior: FollowUpBehavior = useAppStore.getState().followUpBehavior) => {
     const composerStateAtSend = composerFingerprint();
     const originalState = useAppStore.getState();
@@ -1223,6 +1227,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     <>
       {!minimal && <TurnPlanProgress wide={wideMode} />}
       <QueuedMessageList wide={wideMode} minimal={minimal} />
+      <GoalBar hidden={hasPendingApproval || Boolean(planImplementation)} />
       <div
         ref={containerRef}
         onDragOver={(e) => {
@@ -1261,7 +1266,6 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
       {!hasPendingPrompt && planImplementation && <PlanImplementationPrompt key={`${conversationId}:${planImplementation.messageId}`} owner={conversationId!} plan={planImplementation} />}
       <div className="composer-input-region" hidden={hasPendingApproval || Boolean(planImplementation)}>
       {!minimal && emptyConversation && !isStreaming && <ProjectScopePicker />}
-      {activeGoal && <GoalBar />}
       <ContextChipRegion />
       <AttachmentStrip />
       <DiffCommentAttachments key={commentScope} comments={commentState.comments}

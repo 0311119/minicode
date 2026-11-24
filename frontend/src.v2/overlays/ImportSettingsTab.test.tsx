@@ -488,6 +488,62 @@ it("does not publish an old progress-read error after the import page is hidden"
   expect(reads).toBe(2);
 });
 
+it("collapses detection issues behind a localized summary, nests history by category, and renders sync errors in the sync footer", async () => {
+  const fetcher = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/detect")) {
+      return Response.json({
+        detection_id: "detected-with-issues",
+        items: detectedItems,
+        issues: [{
+          provider_id: "claude",
+          source_path: "/Users/test/.claude/projects/alpha/empty.jsonl",
+          status: "unsupported",
+          message: "No supported user or assistant messages were found in this transcript.",
+        }],
+      });
+    }
+    if (path === "/api/settings/import" && init?.method === "GET") {
+      return Response.json({
+        ...state(),
+        connected_provider_ids: ["claude"],
+        sync: { enabled: false, item_types: ["skills"], last_error: "Sync daemon offline" },
+        history: [{
+          id: "h1",
+          completed_at: "2026-10-22T00:00:00Z",
+          automatic: false,
+          results: [{ ...item("source-skill", "skills"), status: "success", message: "Imported skill" }],
+        }],
+      });
+    }
+    return fetcher(input, init);
+  });
+  render(<ImportSettingsTab />);
+  const syncToggle = await screen.findByRole("switch", { name: "保持导入同步" });
+  const syncCard = syncToggle.closest(".settings-card")!;
+  expect(within(syncCard as HTMLElement).getByRole("alert").textContent).toBe("Sync daemon offline");
+  const summary = await screen.findByText("检测到 1 项无法导入的内容");
+  expect(document.body.textContent).not.toContain("/Users/test/.claude/projects/alpha/empty.jsonl");
+  fireEvent.click(summary.closest("summary")!);
+  expect(screen.getByText("该记录中未包含可导入的对话消息。")).toBeTruthy();
+  expect(screen.getByText("alpha/empty.jsonl")).toBeTruthy();
+  fireEvent.click(screen.getByText(/已导入 1/).closest("summary")!);
+  const categorySummary = screen.getByText("技能 (1)").closest("summary")!;
+  fireEvent.click(categorySummary);
+  expect(screen.getByText("Imported skill")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "自定义" }));
+  const dialog = screen.getByRole("dialog", { name: "要同步的内容" });
+  fireEvent.click(within(dialog).getByRole("switch", { name: "同步全部类别" }));
+  expect(within(dialog).getByRole("button", { name: "保存" })).toHaveProperty("disabled", false);
+  fireEvent.click(within(dialog).getByRole("switch", { name: "同步全部类别" }));
+  expect(within(dialog).getByRole("button", { name: "保存" })).toHaveProperty("disabled", false);
+  for (const checkbox of within(dialog).getAllByRole("checkbox")) fireEvent.click(checkbox);
+  expect(within(dialog).getByRole("alert").textContent).toContain("请至少选择一个类别");
+  expect(within(dialog).getByRole("button", { name: "保存" })).toHaveProperty("disabled", true);
+});
+
+
 it("shows sync-save failure inside the open dialog, clears it on edits, and retries the selected preferences", async () => {
   connected = true;
   const original = vi.mocked(fetch).getMockImplementation()!;

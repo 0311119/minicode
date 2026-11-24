@@ -39,7 +39,7 @@ describe("rendered reply to actual clipboard API chain", () => {
     expect(plain).toContain("Name\tValue\nOne\tTwo");
     expect(plain).not.toMatch(/复制|已复制|插入|typescript|```|\*\*bold\*\*/);
     expect(html).toContain("<strong>bold</strong>");
-    expect(html).toContain('<a href="https://example.test/docs">documentation</a>');
+    expect(html).toContain('<a href="https://example.test/docs"><span>documentation</span></a>');
     expect(html).toContain('<pre dir="ltr"><code>const value = 1;\nconsole.log(value);</code></pre>');
     expect(html).not.toMatch(/class=|style=|<button|aria-hidden|line-number/);
     expect(mocks.writeText).not.toHaveBeenCalled();

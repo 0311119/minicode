@@ -1,0 +1,62 @@
+.user-cell-wrap[data-message-source="codex_delegation"] {
+  gap: 4px;
+}
+
+.user-cell-delegation-source {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: calc(.5rem * var(--corner-radius-scale));
+  corner-shape: var(--codex-corner-shape);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: calc(var(--mc-font-reading) - 1px);
+  font-weight: inherit;
+  line-height: 1.5;
+  text-align: start;
+  user-select: none;
+}
+
+.user-cell-delegation-source:hover {
+  color: var(--text-primary);
+}
+
+.user-cell-delegation-logo {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+}
+
+.user-cell-delegation-content {
+  width: 100%;
+  min-width: 0;
+  white-space: normal;
+}
+
+.user-cell-delegation-content.md-prose,
+.user-cell-delegation-content.md-prose .md-body {
+  font-weight: inherit;
+}
+
+.user-cell-delegation-content .md-body > p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.user-cell-delegation-content .md-body > p + p {
+  margin-top: 20px;
+}
+
+.user-cell-delegation-content .md-body :is(ol, ul) {
+  padding-inline-start: 24px;
+}
+
+#root .user-cell-delegation-source:focus-visible,
+.user-cell-delegation-source:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 0;
+}

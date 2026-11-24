@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import * as fc from "fast-check";
 import {
   aggregateDiffBadge,
+  isImageViewToolRecord,
   normalizeToolDiff,
   reduceToolCallResult,
   reduceToolCallStart,
@@ -536,5 +537,12 @@ describe("toolCallReducer", () => {
 
   it("aggregateDiffBadge returns 0/0 for empty input", () => {
     expect(aggregateDiffBadge([])).toEqual({ plus: 0, minus: 0 });
+  });
+
+  it("recognizes Codex imageView / view_image records across name, activityKind, and resultKind", () => {
+    expect(isImageViewToolRecord({ name: "view_image" })).toBe(true);
+    expect(isImageViewToolRecord({ name: "custom", activityKind: "imageView" })).toBe(true);
+    expect(isImageViewToolRecord({ name: "custom", resultKind: "image_view" })).toBe(true);
+    expect(isImageViewToolRecord({ name: "browser_control", activityKind: "browser" })).toBe(false);
   });
 });

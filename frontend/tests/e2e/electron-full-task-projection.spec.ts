@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { createHash, randomBytes } from "node:crypto";
 import { promisify } from "node:util";
 import path from "node:path";
+import { frontendFile, pythonExecutable } from "./electron-fixtures";
 import { pathToFileURL } from "node:url";
 
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -67,8 +68,10 @@ test("real task projects delegation, file work, navigation and renderer recovery
   await mkdir(configDir, { recursive: true });
   await mkdir(path.join(workspace, "data"), { recursive: true });
   const frontendDist = path.join(out, "frontend-dist");
-  await cp(path.join(root,"frontend","dist"),frontendDist,{recursive:true});
-  await writeFile(path.join(out,"frontend-artifact.json"),JSON.stringify({reportedBaseRevision:process.env.MINICODE_FULL_TASK_BASE_REVISION,source:path.join(root,"frontend","dist"),frozenCopy:frontendDist,indexModifiedAt:(await stat(path.join(root,"frontend","dist","index.html"))).mtime.toISOString(),indexSha256:createHash("sha256").update(await readFile(path.join(frontendDist,"index.html"))).digest("hex"),hmr:false},null,2));
+  const sourceFrontendFile = frontendFile(), frontendSource = path.dirname(sourceFrontendFile);
+  const frozenFrontendFile = path.join(frontendDist, path.basename(sourceFrontendFile));
+  await cp(frontendSource,frontendDist,{recursive:true});
+  await writeFile(path.join(out,"frontend-artifact.json"),JSON.stringify({reportedBaseRevision:process.env.MINICODE_FULL_TASK_BASE_REVISION,source:frontendSource,sourceFile:sourceFrontendFile,frozenCopy:frontendDist,indexModifiedAt:(await stat(sourceFrontendFile)).mtime.toISOString(),indexSha256:createHash("sha256").update(await readFile(frozenFrontendFile)).digest("hex"),hmr:false},null,2));
   const facts = [0, 1].map(index => `CHILD_${index + 1}_${randomBytes(9).toString("hex")}`);
   const finalMarker = `FULL_TASK_OK_${randomBytes(6).toString("hex")}`;
   const draft = `ISOLATED_SIDE_DRAFT_${randomBytes(8).toString("hex")}`;
@@ -101,7 +104,7 @@ test("real task projects delegation, file work, navigation and renderer recovery
   const { ELECTRON_RUN_AS_NODE: _, ...env } = process.env;
   const app = await electron.launch({ executablePath: createRequire(path.join(root, "desktop", "package.json"))("electron") as string,
     args: [shim], cwd: path.join(root, "desktop"), env: { ...env,
-      MINICODE_FRONTEND_URL: pathToFileURL(path.join(frontendDist,"index.html")).href,
+      MINICODE_FRONTEND_URL: pathToFileURL(frozenFrontendFile).href,
       MINICODE_USER_DATA_DIR: state, MINICODE_CONFIG_DIR: configDir, MINICODE_BACKEND_PORT: String(backendPort),
       CUSTOM_API_KEY: apiKey, CUSTOM_BASE_URL: process.env.MINICODE_REAL_E2E_BASE_URL!, CUSTOM_MODEL: model,
       CUSTOM_WIRE_API: process.env.MINICODE_REAL_E2E_WIRE_API!, CUSTOM_REASONING_EFFORT: process.env.MINICODE_REAL_E2E_REASONING_EFFORT ?? "",
@@ -213,7 +216,7 @@ test("real task projects delegation, file work, navigation and renderer recovery
     expect(ledger).not.toBe(initialLedger); expect(reader).not.toBe(initialReader); expect(await readFile(path.join(workspace,"verify.py"),"utf8")).toBe(verifier);
     expect(await readFile(path.join(workspace,"data","child-one.md"),"utf8")).toBe(`${facts[0]}\nThe first occurrence of an event id wins globally across all accounts. Include zero balances and use Decimal.\n`);
     expect(await readFile(path.join(workspace,"data","child-two.md"),"utf8")).toBe(`${facts[1]}\nRead CSV with BOM support and quoted fields. Strip surrounding whitespace in individual values, preserving embedded commas.\n`);
-    const verification = await runFile("python", ["verify.py"], {cwd:workspace, windowsHide:true});
+    const verification = await runFile(pythonExecutable(), ["verify.py"], {cwd:workspace, windowsHide:true});
     await writeFile(path.join(out,"oracle.log"), verification.stdout + verification.stderr);
     expect(JSON.parse(await readFile(path.join(workspace,"oracle-result.json"),"utf8"))).toMatchObject({passed:true,tests:6,failures:0,errors:0});
     record("real-task-final-and-independent-oracle-passed", { rawToolCallFrames:sourceCalls.length, rawToolResultFrames:sourceResults.length,

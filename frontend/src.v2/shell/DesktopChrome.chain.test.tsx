@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { bridge, popup, send, awaitResult, openFolder, windowControls, windowStateListeners } = vi.hoisted(() => {
-  const windowStateListeners = new Set<(state: { isMaximized: boolean }) => void>();
+  const windowStateListeners = new Set<(state: DesktopWindowState) => void>();
   return {
     bridge: { enabled: false, showBottomPanel: true },
     popup: vi.fn(async (_key: string) => undefined),
@@ -15,8 +15,8 @@ const { bridge, popup, send, awaitResult, openFolder, windowControls, windowStat
     openFolder: vi.fn(async () => true),
     windowStateListeners,
     windowControls: {
-      getState: vi.fn(async () => ({ isMaximized: false })),
-      onStateChanged: vi.fn((callback: (state: { isMaximized: boolean }) => void) => {
+      getState: vi.fn(async () => ({ isMaximized: false, isFocused: true, isFullScreen: false, zoomFactor: 1 })),
+      onStateChanged: vi.fn((callback: (state: DesktopWindowState) => void) => {
         windowStateListeners.add(callback);
         return vi.fn(() => windowStateListeners.delete(callback));
       }),
@@ -48,6 +48,7 @@ vi.mock("../composer/useComposerPlugins", () => ({ useComposerPlugins: () => ({ 
 
 import { HeaderBar } from "./HeaderBar";
 import { SidebarLeft } from "./SidebarLeft";
+import type { DesktopWindowState } from "../desktop/runtime";
 import { useAppStore } from "../stores";
 import { closeAutomations, getAutomationsPageState } from "../lib/automations-navigation";
 
@@ -74,7 +75,7 @@ describe("desktop chrome uses the existing workbench command and owner chain", (
   beforeEach(() => {
     closeAutomations();
     vi.clearAllMocks();
-    windowControls.getState.mockResolvedValue({ isMaximized: false });
+    windowControls.getState.mockResolvedValue({ isMaximized: false, isFocused: true, isFullScreen: false, zoomFactor: 1 });
     windowStateListeners.clear();
     bridge.enabled = false;
     bridge.showBottomPanel = true;
@@ -131,7 +132,7 @@ describe("desktop chrome uses the existing workbench command and owner chain", (
 
   it("shows restore for a native window already maximized before the header subscribes", async () => {
     bridge.enabled = true;
-    windowControls.getState.mockResolvedValue({ isMaximized: true });
+    windowControls.getState.mockResolvedValue({ isMaximized: true, isFocused: true, isFullScreen: false, zoomFactor: 1 });
     const view = render(header());
     const restore = await screen.findByRole("button", { name: "还原窗口", exact: true });
     expect(restore.querySelector(".lucide-copy")).toBeTruthy();
@@ -149,17 +150,46 @@ describe("desktop chrome uses the existing workbench command and owner chain", (
     const view = render(header());
     await waitFor(() => expect(windowControls.getState).toHaveBeenCalledOnce());
     expect(screen.getByRole("button", { name: "最大化", exact: true }).querySelector(".lucide-square")).toBeTruthy();
-    act(() => { for (const callback of windowStateListeners) callback({ isMaximized: true }); });
+    act(() => { for (const callback of windowStateListeners) callback({ isMaximized: true, isFocused: true, isFullScreen: false, zoomFactor: 1 }); });
     fireEvent.click(screen.getByRole("button", { name: "还原窗口", exact: true }));
     expect(windowControls.maximize).toHaveBeenCalledOnce();
     expect(screen.getByRole("button", { name: "还原窗口", exact: true })).toBeTruthy();
-    act(() => { for (const callback of windowStateListeners) callback({ isMaximized: false }); });
+    act(() => { for (const callback of windowStateListeners) callback({ isMaximized: false, isFocused: true, isFullScreen: false, zoomFactor: 1 }); });
     expect(screen.getByRole("button", { name: "最大化", exact: true }).querySelector(".lucide-square")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "还原窗口", exact: true })).toBeNull();
     expect(useAppStore.getState().draft).toBe("unfinished");
     expect(send).not.toHaveBeenCalled();
     view.unmount();
     expect(windowStateListeners.size).toBe(0);
+  });
+
+  it.each([
+    ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "88px", "108.5px"],
+    ["Mozilla/5.0 (Macintosh; Intel Mac OS X 15_6)", "98px", "121px"],
+  ])("keeps native controls outside window zoom and follows fullscreen for %s", async (userAgent, initial, zoomed) => {
+    bridge.enabled = true;
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(userAgent);
+    const { container } = render(header({ nativeTitlebar: true }));
+    const element = container.querySelector(".mc-header") as HTMLElement;
+    await waitFor(() => expect(element.style.getPropertyValue("--spacing-token-safe-header-left")).toBe(initial));
+    act(() => { for (const callback of windowStateListeners) callback({ isMaximized: false, isFocused: true, isFullScreen: false, zoomFactor: .8 }); });
+    expect(element.style.getPropertyValue("--spacing-token-safe-header-left")).toBe(zoomed);
+    act(() => { for (const callback of windowStateListeners) callback({ isMaximized: false, isFocused: true, isFullScreen: true, zoomFactor: .8 }); });
+    expect(element.style.getPropertyValue("--spacing-token-safe-header-left")).toBe("6px");
+    act(() => { for (const callback of windowStateListeners) callback({ isMaximized: false, isFocused: true, isFullScreen: false, zoomFactor: .8 }); });
+    expect(element.style.getPropertyValue("--spacing-token-safe-header-left")).toBe(zoomed);
+    expect(useAppStore.getState()).toMatchObject({ draft: "unfinished", conversationId: "A" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("initializes the native fullscreen inset before the first host state arrives", () => {
+    bridge.enabled = true;
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(display-mode: fullscreen)", addEventListener() {}, removeEventListener() {} }));
+    windowControls.getState.mockReturnValue(new Promise(() => {}));
+    const { container } = render(header({ nativeTitlebar: true }));
+    const element = container.querySelector(".mc-header") as HTMLElement;
+    expect(element.style.getPropertyValue("--spacing-token-safe-header-left")).toBe("6px");
+    expect(useAppStore.getState().draft).toBe("unfinished");
   });
 
   it("routes browser menus to the real folder, settings, terminal, and conversation actions", async () => {

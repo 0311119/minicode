@@ -214,7 +214,29 @@ it("deletes the full confirmed project independently of text filtering and stops
   fireEvent.click(screen.getByRole("button", { name: "归档项目操作 alpha" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "删除项目中的全部聊天" }));
   await waitFor(() => expect(deleteCommand).toHaveBeenCalledTimes(1));
-  expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ message: "这会永久删除此项目中的 2 个本地已归档聊天。" }));
+  expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ message: "这会永久删除此项目中的 2 个本地已归档聊天。 同时会永久删除关联的侧边聊天。" }));
   expect(deleteCommand).toHaveBeenCalledWith({ type: "conversation.delete", conversation_id: "archive-A", cleanup_worktree: false });
   expect(useAppStore.getState().conversations).toHaveLength(4);
+});
+
+it("filters out remote and ssh archives when type is set to local and includes side-chat warning", async () => {
+  useAppStore.setState({ conversations: [
+    { id: "local-chat", title: "Local task", archived: true, environment: "local", workspaceRoot: "C:/alpha", updatedAt: "2026-10-05" },
+    { id: "remote-chat", title: "Remote task", archived: true, environment: "remote", workspaceRoot: "C:/alpha", updatedAt: "2026-10-06" },
+    { id: "ssh-chat", title: "SSH task", archived: true, environment: "ssh", workspaceRoot: "C:/alpha", updatedAt: "2026-10-07" },
+  ] });
+  render(<ArchivedTab />);
+  expect(screen.getByRole("button", { name: "归档项目" }).textContent).toBe("所有项目");
+  expect(screen.getByText("Remote task")).toBeTruthy();
+  expect(screen.getByText("SSH task")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "归档类型和排序" }));
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "本地" }));
+  expect(screen.getByText("Local task")).toBeTruthy();
+  expect(screen.queryByText("Remote task")).toBeNull();
+  expect(screen.queryByText("SSH task")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "删除 Local task" }));
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
+    title: "删除已归档聊天？",
+    message: "这会永久删除此已归档聊天。 同时会永久删除关联的侧边聊天。",
+  })));
 });

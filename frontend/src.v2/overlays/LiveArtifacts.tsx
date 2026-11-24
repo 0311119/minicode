@@ -1,4 +1,4 @@
-import { GitCompare, Image as ImageIcon, Layers, Paperclip, RotateCcw, X } from "lucide-react";
+import { GitCompare, Image as ImageIcon, Layers, Paperclip, RotateCcw, X } from "../lib/icons";
 import { useEffect, useMemo, useState } from "react";
 import { fileIcon } from "../lib/file-icons";
 import { useAppStore } from "../stores";

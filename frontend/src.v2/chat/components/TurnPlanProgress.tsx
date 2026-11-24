@@ -1,4 +1,4 @@
-import { Check, Circle, LoaderCircle } from "lucide-react";
+import { Check, Circle, LoaderCircle } from "../../lib/icons";
 import { useEffect, useId, useRef, useState } from "react";
 import { useAppStore } from "../../stores";
 import type { TurnPlanStep } from "../../protocol/events";

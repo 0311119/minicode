@@ -96,34 +96,20 @@
     radial-gradient(46% 62% at 30% 56%, var(--brand-wash), transparent 72%),
     radial-gradient(44% 58% at 72% 40%, color-mix(in oklch, var(--brand-iris) 13%, transparent), transparent 72%);
   filter: blur(72px);
-  animation: aura-breathe 9s ease-in-out infinite;
+  animation: aura-breathe 9s var(--easing-breathe) infinite;
 }
 
 .workbench-empty-mark {
-  opacity: 1;
-  color: var(--brand-ember);
-  filter: drop-shadow(0 8px 22px var(--brand-glow));
-  animation: aura-float 6s ease-in-out infinite;
+  opacity: .3;
+  color: var(--text-primary);
 }
 
 .workbench-empty-title {
   width: fit-content;
   margin-inline: auto;
-  background: linear-gradient(100deg, var(--text-primary) 28%, var(--brand-ember) 66%, var(--brand-coral) 86%, var(--brand-iris));
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  font-weight: var(--fw-medium);
-  letter-spacing: -0.01em;
-}
-
-.workbench-empty-project {
-  -webkit-text-fill-color: var(--brand-ember);
-}
-
-@keyframes aura-float {
-  0%, 100% { transform: translateY(0) rotate(0deg); }
-  50% { transform: translateY(-5px) rotate(-2deg); }
+  color: var(--text-primary);
+  font-weight: var(--fw-regular);
+  letter-spacing: 0;
 }
 
 @keyframes aura-breathe {
@@ -132,18 +118,6 @@
 }
 
 /* ── Composer ──────────────────────────────────────────── */
-
-.composer-container:focus-within {
-  --mc-composer-border: color-mix(in oklch, var(--brand-ember) 58%, var(--border-strong));
-  --shadow-composer:
-    0 0 0 4px var(--brand-wash),
-    0 14px 44px -14px var(--brand-glow),
-    0 2px 6px oklch(0 0 0 / 0.06);
-}
-
-.composer-send-btn:not(:disabled):active {
-  scale: 0.9;
-}
 
 /* ── Glass popups ──────────────────────────────────────── */
 
@@ -156,41 +130,11 @@
     var(--menu-shadow);
 }
 
-.context-menu-surface .mc-menu-item:is(:hover, :focus, [aria-expanded="true"]) .mc-menu-leading-icon {
-  color: var(--brand-ember);
-}
-
 /* ── Navigation ────────────────────────────────────────── */
-
-.mc-navigation-rail button[aria-current="page"] {
-  color: var(--brand-ember);
-}
-
-.mc-navigation-rail button:not(:disabled):active {
-  scale: 0.92;
-}
 
 .mc-sidebar-action-icon,
 .mc-sidebar-tab-icon {
-  transition: color var(--transition-fast), transform var(--transition-panel-sidebar);
-}
-
-.mc-sidebar-action:hover .mc-sidebar-action-icon {
-  color: var(--brand-ember);
-  transform: scale(1.08);
-}
-
-.mc-sidebar-right-tab-frame[data-active="true"] .mc-sidebar-tab-icon,
-.session-status-spinner {
-  color: var(--brand-ember);
-}
-
-.mc-sidebar-brand,
-.mc-sidebar-mode-toggle {
-  background: var(--brand-gradient);
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
+  transition: color var(--transition-fast), transform var(--transition-fast);
 }
 
 .mc-sidebar-mode-toggle > svg {
@@ -199,8 +143,7 @@
 
 /* ── Live output ───────────────────────────────────────── */
 
-.thinking-mini-dot,
-.thinking-wave > span {
+.thinking-mini-dot {
   background: var(--brand-gradient);
 }
 

@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type React from "react";
 import type { AgentLoopProcessCell } from "../projection/project-turn";
@@ -15,9 +15,15 @@ import type { CommandAction } from "../../protocol/streaming-types";
 import { LanguageProvider } from "../../i18n";
 import { useAppStore } from "../../stores";
 import { projectMessagesToTurns } from "../../chat/chatSurfaceState";
+import { ChatTurn } from "../../chat/components/ChatTurn";
+import { hydrateMessages, type BackendTranscriptMessage } from "../../chat/transcriptHydration";
+import { releaseConversationReadingState } from "../../chat/transcriptReadingState";
 import { TranscriptSearchContext } from "../../chat/TranscriptSearchContext";
 import * as renderKeys from "./renderKeys";
 import type { ChatMessage, ContentBlock } from "../../stores/types";
+import { reduceToolCallResult, type ToolCallRecord } from "../../lib/tool-call-reducer";
+import type { ToolResultEvent } from "../../protocol/events";
+import { agentIdentity } from "../../lib/agent-identity";
 
 const previousReducedMotion = useAppStore.getState().reducedMotion;
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); useAppStore.setState({ reducedMotion: previousReducedMotion }); });
@@ -279,7 +285,7 @@ describe("AgentTimeline", () => {
     const { container } = render(<AgentTimeline cells={[fileChange("edit"), exec("test", "npm test")]} renderCell={renderCell} />);
 
     expect(screen.getByText("编辑了文件运行了命令")).toBeTruthy();
-    expect(screen.getByText("编辑了文件运行了命令").closest("[data-group-kind]")?.getAttribute("data-group-kind")).toBe("work");
+    expect(screen.getByRole("button", { name: "编辑了文件运行了命令" }).getAttribute("data-group-kind")).toBe("work");
     expect(container.querySelector(".agent-loop-timeline-group-icon svg")).toBeTruthy();
     expect(container.querySelector(".agent-loop-timeline-group-chevron svg")).toBeTruthy();
     expect(screen.queryByText("npm test")).toBeNull();
@@ -389,7 +395,9 @@ describe("AgentTimeline", () => {
     );
 
     const latest = container.querySelector(".agent-loop-timeline-group-live-title");
-    expect(latest?.querySelector(".process-shimmer")?.firstChild?.textContent).toBe("正在运行 npm run build");
+    expect(latest?.getAttribute("title")).toBe("正在运行 npm run build");
+    expect(within(screen.getByRole("button", { name: "正在运行 npm run build" })).getByText("正在运行 npm run build", { selector: ".process-shimmer" })).toBeTruthy();
+    expect(latest?.querySelector(".process-shimmer-sweep")?.getAttribute("aria-hidden")).toBe("true");
     expect(screen.getByRole("region", { name: "正在运行 npm run build" })).toBeTruthy();
     expect(screen.queryByText("npm test")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "正在运行 npm run build" }));
@@ -418,7 +426,8 @@ describe("AgentTimeline", () => {
     fireEvent.click(screen.getByRole("button", { name: "正在列出文件" }));
     expect(screen.getByText("read")).toBeTruthy();
     expect(screen.getByText("search")).toBeTruthy();
-    expect(container.querySelector(".agent-loop-timeline-group-live-title .process-shimmer")?.firstChild?.textContent).toBe("正在列出文件");
+    expect(container.querySelector(".agent-loop-timeline-group-live-title")?.getAttribute("title")).toBe("正在列出文件");
+    expect(within(screen.getByRole("button", { name: "正在列出文件" })).getByText("正在列出文件", { selector: ".process-shimmer" })).toBeTruthy();
   });
 
   it("holds the displayed activity and its icon before Thinking, then completes the same open group immediately", () => {
@@ -708,9 +717,9 @@ it("merges consecutive completed subagent collaboration rows into one inline sen
     rightStackTab: "tasks",
     focusedSubagentId: null,
     subagents: [
-      { id: "sub-1", role: "explore", teammateName: "Activity runtime review", status: "done" },
-      { id: "sub-2", role: "explore", teammateName: "Terminal osc52 validation", status: "done" },
-      { id: "sub-3", role: "explore", teammateName: "Surface reference review", status: "done" },
+      { id: "sub-1", role: "explore", sourceSpawnVersion: "v2", agentPath: "/root/activity_runtime_review", displayName: "activity_runtime_review", status: "done" },
+      { id: "sub-2", role: "explore", sourceSpawnVersion: "v2", agentPath: "/root/terminal_osc52_validation", displayName: "terminal_osc52_validation", status: "done" },
+      { id: "sub-3", role: "explore", sourceSpawnVersion: "v2", agentPath: "/root/surface_reference_review", displayName: "surface_reference_review", status: "done" },
     ],
   });
   const cells: AgentLoopProcessCell[] = [
@@ -742,6 +751,52 @@ it("merges consecutive completed subagent collaboration rows into one inline sen
   expect(useAppStore.getState().focusedSubagentId).toBe("sub-3");
 });
 
+it("keeps a restored completion's saved name and actual child ID through the main timeline", () => {
+  const previous = useAppStore.getState();
+  const conversationId = "cold-history-owner";
+  const childId = "subagent-historical";
+  const displayName = "Historical desktop review";
+  const agentPath = "/root/historical_review";
+  const messages = hydrateMessages([{
+    id: "assistant-current", role: "assistant", content: "The historical desktop review is complete.",
+    timestamp: 2, completed_at: 4, terminal_status: "completed", is_streaming: false,
+    blocks: [
+      { type: "progress", id: "historical-completion", phase: "subagent", stage: "status", status: "completed",
+        message: `${displayName}已完成`, subagent_id: childId, subagent_name: displayName,
+        subagent_identity: agentPath, subagent_status: "done", timestamp: 3, visibility: "timeline" },
+      { type: "text", item_id: "historical-answer", content: "The historical desktop review is complete.",
+        source: "model_final", status: "completed", is_streaming: false },
+    ],
+  }]);
+  try {
+    releaseConversationReadingState(conversationId);
+    useAppStore.setState({ conversationId, workingDirectory: "/fixture/workspace", subagents: [],
+      conversationAgentStates: {}, focusedSubagentId: null, focusedSubagentRequest: null,
+      rightStackTab: "tasks", rightPanelOpen: false, viewMode: "normal" });
+    const turn = projectMessagesToTurns(messages, false)[0];
+    const { container } = render(<ChatTurn turn={turn} conversationId={conversationId} />);
+    expect(screen.queryByRole("button", { name: `打开子智能体：${displayName}` })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
+    const group = container.querySelector('[data-testid="subagent-activity-inline-group"]');
+    expect(group?.textContent).toBe(`${displayName}已完成`);
+    expect(group?.querySelectorAll(".mc-agent-avatar")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "打开子智能体：Historical review", exact: true })).toBeNull();
+    const open = screen.getByRole("button", { name: `打开子智能体：${displayName}`, exact: true });
+    expect(open.tagName).toBe("SPAN");
+    expect(useAppStore.getState().subagents).toEqual([]);
+    fireEvent.click(open);
+    expect(useAppStore.getState()).toMatchObject({ focusedSubagentId: childId, rightStackTab: "subagents", rightPanelOpen: true,
+      focusedSubagentRequest: { id: childId, displayName, conversationId, workspaceRoot: "/fixture/workspace" } });
+    expect(useAppStore.getState().subagents).toHaveLength(1);
+    expect(useAppStore.getState().subagents[0]).toMatchObject({ id: childId, role: "subagent", status: "done", displayName, agentPath });
+    expect(group?.textContent).toBe(`${displayName}已完成`);
+  } finally {
+    cleanup();
+    releaseConversationReadingState(conversationId);
+    useAppStore.setState(previous);
+  }
+});
+
 it("shows single-line Thinking below settled subagent completion while awaiting the model response", () => {
   useAppStore.setState({
     conversationId: "awaiting-thinking-owner",
@@ -760,9 +815,11 @@ it("shows single-line Thinking below settled subagent completion while awaiting 
   });
   const { container, rerender } = render(<AgentTurn turn={baseTurn} renderCell={renderCell} />);
   expect(container.querySelector('[data-testid="subagent-activity-inline-group"]')?.textContent).toBe("Surface reference review已完成");
-  const status = container.querySelector(".agent-loop-thinking-status");
-  expect(status?.querySelector(".process-shimmer")?.firstChild?.textContent).toBe("正在思考");
-  expect(status?.getAttribute("data-processing")).toBe("true");
+  const status = screen.getByRole("status");
+  expect(status.classList.contains("agent-loop-thinking-status")).toBe(true);
+  expect(within(status).getByText("正在思考", { selector: ".process-shimmer" })).toBeTruthy();
+  expect(status.querySelector(".process-shimmer-sweep")?.getAttribute("aria-hidden")).toBe("true");
+  expect(status.getAttribute("data-processing")).toBe("true");
 
   const withReply = projectChatTurnToAgentLoop({
     id: "turn-awaiting-thinking",
@@ -775,4 +832,115 @@ it("shows single-line Thinking below settled subagent completion while awaiting 
   });
   rerender(<AgentTurn turn={withReply} renderCell={renderCell} />);
   expect(container.querySelector(".agent-loop-thinking-status")).toBeNull();
+});
+
+// Real-02 identities and lifecycle facts; task bodies are fixed redacted test text.
+const real02CoordinationCalls = [
+  {
+    name: "send_message", id: "code_ae65efac6c374585b992630a3e1156a7", iterationId: "iter:6",
+    parentId: "call_3bb7c61df9dc45a2ae17d0b8b230afd9", cellId: "cell_f5878cbeaabf425ea1388dd9cdf48461",
+    startedAt: 1795170535425, finishedAt: 1795170535451,
+    parentStartedAt: 1795170535405, parentFinishedAt: 1795170535469,
+  },
+  {
+    name: "followup_task", id: "code_17c46e4a92ec4080bdcc3706a208eee4", iterationId: "iter:7",
+    parentId: "call_a74c944a747f4fe0825e7d6032155799", cellId: "cell_1bd2d815dbb3431baf1a04fde6590545",
+    startedAt: 1795170540274, finishedAt: 1795170540331,
+    parentStartedAt: 1795170540250, parentFinishedAt: 1795170541269,
+    delegations: [{ agent_id: "subagent-98e551ca", name: "read_worker", status: "completed",
+      started_at: 1795170540323, agent_path: "run_2a31812d9ca6/read_worker", accepted_at: 1795170540307 }],
+  },
+];
+
+it.each(real02CoordinationCalls)("restores real-02 $name from its receipt without inventing a child start", (facts) => {
+  const conversationId = "conv_mwou6172_r7isoc";
+  const turnId = "run_2a31812d9ca6";
+  const previous = useAppStore.getState();
+  const body = "[已脱敏固定测试文本] 协作正文，仅用于离线保存恢复回归。";
+  const summary = "[已脱敏固定测试文本] 工具执行摘要。";
+  const registry = [
+    { id: "subagent-98e551ca", displayName: "read_worker", agentPath: "run_2a31812d9ca6/read_worker", role: "subagent", status: "done" as const },
+    { id: "subagent-9983e455", displayName: "edit_worker", agentPath: "run_2a31812d9ca6/edit_worker", role: "subagent", status: "done" as const },
+    { id: "subagent-119170f1", displayName: "run_worker", agentPath: "run_2a31812d9ca6/run_worker", role: "subagent", status: "done" as const },
+  ];
+  const record: ToolCallRecord = {
+    id: facts.id, name: facts.name, args: { target: "/root/read_worker", message: body },
+    status: "success", startedAt: facts.startedAt, finishedAt: facts.finishedAt,
+    resultKind: "subagent", activityKind: "genericTool", visibility: "timeline", displayHint: facts.name,
+    groupId: facts.iterationId, iterationId: facts.iterationId, stepId: facts.id, turnId, phase: "tool",
+    callSource: { kind: "code_mode", parent_call_id: facts.parentId, cell_id: facts.cellId, runtime_call_id: "1" },
+    ...("delegations" in facts ? { delegations: facts.delegations } : {}),
+  };
+  const parent: ToolCallRecord = {
+    id: facts.parentId, name: "tool_exec", args: { code: "// [已脱敏固定测试文本] 原父工具脚本已移除。" },
+    status: "success", startedAt: facts.parentStartedAt, finishedAt: facts.parentFinishedAt, summary,
+    resultKind: "generic", activityKind: "genericTool", visibility: "timeline", displayHint: "tool_exec",
+    groupId: facts.iterationId, iterationId: facts.iterationId, stepId: facts.parentId, turnId, phase: "tool",
+  };
+  const finalBlock = { type: "text" as const, content: "[已脱敏固定测试文本] 已完成。", source: "model_final", status: "completed" as const };
+  const stored: BackendTranscriptMessage = {
+    id: "m-0e88d0d03ca3-a", role: "assistant", content: finalBlock.content, turn_id: turnId, terminal_status: "completed",
+    blocks: [{ type: "tool_call", record: parent }, { type: "tool_call", record }, finalBlock],
+    tool_calls: [parent, record],
+  };
+  const missingRecipient = hydrateMessages([stored]);
+  const receipt: ToolResultEvent = {
+    type: "tool_result", id: facts.id, status: "success", summary, recipient_id: registry[0].id,
+    result_kind: "subagent", activity_kind: "genericTool", visibility: "timeline", call_source: record.callSource,
+    group_id: facts.iterationId, iteration_id: facts.iterationId, step_id: facts.id, turn_id: turnId, phase: "tool",
+    completed_at_ms: facts.finishedAt,
+  };
+  // A receipt adds its actual identity while retaining the followup's lifecycle facts.
+  const receivedRecord = reduceToolCallResult(new Map([[record.id, record]]), receipt, facts.finishedAt).get(record.id)!;
+  expect(receivedRecord.recipientId).toBe(registry[0].id);
+  if (record.delegations) expect(receivedRecord.delegations).toEqual(record.delegations);
+  else expect(receivedRecord.delegations).toEqual([]);
+  const liveMessage: ChatMessage = { ...missingRecipient[0], blocks: [
+    { type: "tool_call", record: parent }, { type: "tool_call", record: receivedRecord }, finalBlock,
+  ] };
+  // The two persisted containers represent one call; only the receipt field changes.
+  const savedRecord = { ...record, recipientId: receivedRecord.recipientId };
+  const restored = hydrateMessages([{ ...stored,
+    blocks: [{ type: "tool_call", record: parent }, { type: "tool_call", record: savedRecord }, finalBlock],
+    tool_calls: [parent, savedRecord],
+  }]);
+  const draw = (messages: ChatMessage[]) => {
+    releaseConversationReadingState(conversationId);
+    useAppStore.setState({ conversationId, focusedSubagentId: null, subagents: registry, viewMode: "normal" });
+    const turn = projectMessagesToTurns(messages, false)[0];
+    const view = render(<ChatTurn turn={turn} conversationId={conversationId} />);
+    const disclosure = screen.queryByRole("button", { name: "展开处理步骤" });
+    if (disclosure) fireEvent.click(disclosure);
+    return view;
+  };
+  try {
+    const before = draw(missingRecipient);
+    const missingRows = before.container.querySelectorAll('.collaboration-cell[data-action="sent_message"]');
+    expect(missingRows).toHaveLength(1);
+    expect(missingRows[0].textContent).toBe("");
+    expect(missingRows[0].querySelector(".mc-agent-avatar")).toBeNull();
+    expect(screen.queryByRole("button", { name: "打开子智能体：read_worker" })).toBeNull();
+    before.unmount();
+
+    for (const messages of [[liveMessage], restored]) {
+      const view = draw(messages);
+      const rows = view.container.querySelectorAll('.collaboration-cell[data-action="sent_message"]');
+      expect(rows).toHaveLength(1);
+      const row = rows[0];
+      expect(row.textContent).toBe("read_worker");
+      expect(row.querySelectorAll(".mc-agent-avatar")).toHaveLength(1);
+      expect(row.querySelector(".mc-agent-avatar")?.getAttribute("data-identity-index")).toBe(String(agentIdentity(registry[0].id).index));
+      expect(row.querySelector(".collaboration-delegated-row")?.getAttribute("data-started")).toBe("false");
+      expect(row.querySelector(".collaboration-delegated-start")).toBeNull();
+      expect(view.container.textContent).not.toContain(body);
+      fireEvent.click(screen.getByRole("button", { name: "打开子智能体：read_worker" }));
+      expect(useAppStore.getState().focusedSubagentId).toBe(registry[0].id);
+      expect(useAppStore.getState().subagents).toEqual(registry);
+      view.unmount();
+    }
+  } finally {
+    releaseConversationReadingState(conversationId);
+    useAppStore.setState({ conversationId: previous.conversationId, focusedSubagentId: previous.focusedSubagentId,
+      subagents: previous.subagents, viewMode: previous.viewMode, rightStackTab: previous.rightStackTab });
+  }
 });

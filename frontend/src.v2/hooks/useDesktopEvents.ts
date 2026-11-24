@@ -1,12 +1,13 @@
 import { useEffect, useRef } from "react";
 import { useAppStore } from "../stores";
-import { desktopNotificationConversationVisible, isDesktop, onEmbeddedBrowserEvent } from "../desktop/runtime";
+import { desktopNotificationConversationVisible, isDesktop, onEmbeddedBrowserEvent, openManagedSettingsTarget, runtime } from "../desktop/runtime";
 import { discardClosedBrowserPresentation, discardInactiveBrowserPresentation, focusBrowserAddressBar, openNewBrowserTab, presentExistingBrowserPage } from "../chat/openWebInBrowser";
 import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import { openSettings } from "../lib/settings-navigation";
 import { useDesktopTerminalMirror } from "./useDesktopTerminalMirror";
 import { sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
-import { nativeMenuAccelerators, nativeMenuBindings, nativeShortcutOverrides } from "../lib/keyboard-shortcuts";
+import { nativeMenuAccelerators, nativeMenuBindings } from "../lib/keyboard-shortcuts";
+import { shortcutKeymapActions } from "../lib/shortcut-keymap";
 import { toggleChangesPanel } from "../lib/changes-panel";
 import { consumeDictationProviderSettings } from "../lib/dictation-preferences";
 import { pushToast } from "../overlays/ToastContainer";
@@ -65,6 +66,7 @@ const markViewedConversationRead = (isWindowFocused: () => boolean, pendingReads
 export const useDesktopEvents = () => {
   const pendingReads = useRef(new Set<string>());
   const nativeFocused = useRef(false);
+  const initialSettingsTargetOpened = useRef(false);
   useDesktopTerminalMirror();
   useEffect(() => {
     const resumeReading = (event: Event) => {
@@ -80,14 +82,29 @@ export const useDesktopEvents = () => {
   }, []);
   useEffect(() => {
     const restore = (state: ReturnType<typeof useAppStore.getState>) => {
-      if (state.conversationId || !state.activeConversationDraftId) return;
-      const layout = readBrowserWorkbench(browserOwnerId(state))?.layout;
+      const owner = browserOwnerId(state);
+      if (!owner) return;
+      const layout = readBrowserWorkbench(owner)?.layout;
       if (layout) useAppStore.setState(layout);
     };
-    restore(useAppStore.getState());
+    const isInitialWorkbenchInit = (
+      state: ReturnType<typeof useAppStore.getState>,
+      previous: ReturnType<typeof useAppStore.getState>,
+    ) => Boolean(
+      state.conversationId
+      && state.conversationId === previous.conversationId
+      && !previous.conversationWorkbenchStates[state.conversationId]
+      && state.conversationWorkbenchStates[state.conversationId],
+    );
+    const initialState = useAppStore.getState();
+    if (!initialState.conversationId || !initialState.conversationWorkbenchStates[initialState.conversationId]) {
+      restore(initialState);
+    }
     return useAppStore.subscribe((state, previous) => {
       if (browserOwnerId(state) !== browserOwnerId(previous)) {
         saveBrowserWorkbenchLayout(previous);
+        if (!state.conversationId || !state.conversationWorkbenchStates[state.conversationId]) restore(state);
+      } else if (isInitialWorkbenchInit(state, previous)) {
         restore(state);
       } else if (state.rightPanelOpen !== previous.rightPanelOpen || state.rightPanelExpanded !== previous.rightPanelExpanded
         || state.rightStackTab !== previous.rightStackTab || state.rightStackTabLocked !== previous.rightStackTabLocked) {
@@ -103,6 +120,19 @@ export const useDesktopEvents = () => {
     return useAppStore.subscribe((state, previous) => {
       if (state.isConnected && !previous.isConnected && !state.conversationId) state.setWorkingDirectory(navigation.workspaceRoot!);
     });
+  }, []);
+  useEffect(() => {
+    const target = window.__MINICODE_RUNTIME__?.initialNavigation?.settingsTarget;
+    if (!target) return;
+    const openTarget = () => {
+      const state = useAppStore.getState();
+      if (!state.isConnected || !state.workingDirectory || initialSettingsTargetOpened.current) return;
+      initialSettingsTargetOpened.current = true;
+      void openManagedSettingsTarget({ kind: "config", hostId: runtime()?.remoteHost?.id ?? "local", workspaceRoot: null,
+        scopeId: target.scopeId })?.catch(error => pushToast(error instanceof Error ? error.message : String(error), "error"));
+    };
+    openTarget();
+    return useAppStore.subscribe(openTarget);
   }, []);
   useEffect(() => installDesktopVoiceControl(), []);
   useEffect(() => {
@@ -262,7 +292,7 @@ export const useDesktopEvents = () => {
         imagePreviewOpen: imagePreviewIsOpen(),
         accelerators: nativeMenuAccelerators(state.shortcutBindings),
         acceleratorBindings: nativeMenuBindings(state.shortcutBindings),
-        shortcutOverrides: nativeShortcutOverrides(state.shortcutBindings),
+        shortcutOverrides: shortcutKeymapActions(state.shortcutKeymap),
         shortcutRecording: Boolean(document.querySelector('[data-shortcut-recording="true"]')),
         workspaceRoot: state.workingDirectory,
       };
@@ -281,7 +311,8 @@ export const useDesktopEvents = () => {
         || state.conversationId !== previous.conversationId || state.pendingConversationSwitchId !== previous.pendingConversationSwitchId
         || state.workingDirectory !== previous.workingDirectory
         || state.settingsOpen !== previous.settingsOpen || state.modelsOpen !== previous.modelsOpen || state.skillsMarketplaceOpen !== previous.skillsMarketplaceOpen
-        || state.projectsOpen !== previous.projectsOpen || state.shortcutBindings !== previous.shortcutBindings) updateMenuState();
+        || state.projectsOpen !== previous.projectsOpen || state.shortcutBindings !== previous.shortcutBindings
+        || state.shortcutKeymap !== previous.shortcutKeymap) updateMenuState();
     });
     const observeShortcutRecording = new MutationObserver(updateMenuState);
     observeShortcutRecording.observe(document.body, { subtree: true, attributes: true, attributeFilter: ["data-shortcut-recording"], childList: true });
@@ -340,7 +371,7 @@ export const useDesktopEvents = () => {
       if (desktopRuntime) {
         const state = useAppStore.getState();
         void desktopRuntime.menu.setState({ terminalEnabled: false, bottomPanelToggleEnabled: false, newProjectEnabled: false, editorFocused: false, imagePreviewOpen: false,
-          accelerators: nativeMenuAccelerators(state.shortcutBindings), acceleratorBindings: nativeMenuBindings(state.shortcutBindings), shortcutOverrides: nativeShortcutOverrides(state.shortcutBindings), shortcutRecording: false, workspaceRoot: state.workingDirectory });
+          accelerators: nativeMenuAccelerators(state.shortcutBindings), acceleratorBindings: nativeMenuBindings(state.shortcutBindings), shortcutOverrides: shortcutKeymapActions(state.shortcutKeymap), shortcutRecording: false, workspaceRoot: state.workingDirectory });
       }
       document.removeEventListener("focusin", updateMenuState);
       document.removeEventListener("focusout", updateMenuAfterBlur);

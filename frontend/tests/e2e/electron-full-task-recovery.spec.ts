@@ -3,6 +3,7 @@ import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import path from "node:path";
+import { frontendFile } from "./electron-fixtures";
 import { pathToFileURL } from "node:url";
 
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -17,7 +18,9 @@ test("restores the retained completed real task in an inactive QA window without
   const sideBefore = JSON.parse(await readFile(path.join(out, "02-side-while-main-runs.json"), "utf8"));
   const recovery = path.join(out, process.env.MINICODE_FULL_TASK_RECOVERY_DIR ?? "recovery");
   await mkdir(recovery);
-  await cp(path.join(root, "frontend", "dist"), path.join(recovery, "frontend-dist"), { recursive: true });
+  const sourceFrontendFile = frontendFile();
+  const frozenFrontendFile = path.join(recovery, "frontend-dist", path.basename(sourceFrontendFile));
+  await cp(path.dirname(sourceFrontendFile), path.join(recovery, "frontend-dist"), { recursive: true });
   const shim = path.join(recovery, "inactive-entry.cjs");
   await writeFile(shim, `const {app,BrowserWindow}=require('electron');\napp.commandLine.appendSwitch('disable-renderer-backgrounding');\nBrowserWindow.prototype.show=function(){this.showInactive()};\nBrowserWindow.prototype.focus=function(){};\nrequire(${JSON.stringify(path.join(root,"desktop","main.js"))});\n`);
   const portServer = createServer();
@@ -26,7 +29,7 @@ test("restores the retained completed real task in an inactive QA window without
   await new Promise<void>(resolve => portServer.close(() => resolve()));
   const { ELECTRON_RUN_AS_NODE: _, ...env } = process.env;
   const app = await electron.launch({ executablePath: createRequire(path.join(root,"desktop","package.json"))("electron") as string,
-    args:[shim],cwd:path.join(root,"desktop"),env:{...env,MINICODE_FRONTEND_URL:pathToFileURL(path.join(recovery,"frontend-dist","index.html")).href,
+    args:[shim],cwd:path.join(root,"desktop"),env:{...env,MINICODE_FRONTEND_URL:pathToFileURL(frozenFrontendFile).href,
       MINICODE_USER_DATA_DIR:path.join(out,"state"),MINICODE_CONFIG_DIR:path.join(out,"config"),MINICODE_BACKEND_PORT:String(backendPort),
       CUSTOM_API_KEY:"",OPENAI_API_KEY:"",ANTHROPIC_API_KEY:"",PYTHONUTF8:"1",PYTHONIOENCODING:"utf-8"} });
   const receipt: any = {originalSpecPassed:original.passed,kind:"retained_completed_profile_visible_recovery",providerTurnsStarted:0,gates:[],pageErrors:[],outgoingCommandTypes:[]};

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Bot, LoaderCircle, Plus, Save, Trash2, X } from "lucide-react";
+import { Bot, LoaderCircle, Plus, Save, Trash2, X } from "../lib/icons";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useAppStore } from "../stores";
 import {

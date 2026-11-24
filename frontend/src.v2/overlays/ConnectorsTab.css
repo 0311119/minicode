@@ -63,21 +63,25 @@
 .mcp-detail-notice { margin: 0 0 12px; color: var(--text-secondary); }
 .mcp-detail-uninstall { position: absolute; top: 0; right: 0; }
 .mcp-detail-heading:has(.mcp-detail-uninstall) h3 { padding-right: 110px; }
-.settings-mcp-list-name { min-width: 0; flex: 1; overflow-wrap: anywhere; color: var(--text-primary); font-size: 13px; font-weight: 500; line-height: 18px; }
+.settings-mcp-row-title { min-width: 0; flex: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.settings-mcp-list-name { min-width: 0; overflow-wrap: anywhere; color: var(--text-primary); font-size: var(--text-chrome); font-weight: 500; line-height: 18px; }
+.settings-mcp-status { font-size: var(--text-xs); font-weight: var(--font-ui-weight); line-height: 16px; color: var(--text-secondary); }
+.settings-mcp-status[data-tone="warning"] { color: var(--state-warning); }
+.settings-mcp-status[data-tone="danger"] { color: var(--state-danger); }
 .settings-group .settings-card.settings-mcp-list { gap: 0; padding: 0; }
 .settings-card.settings-mcp-list > .settings-mcp-server-row { gap: 24px; padding: 12px 16px; }
 .settings-card.settings-mcp-list > .settings-mcp-server-row:not(:last-child)::after { content: ""; position: absolute; inset: auto 16px 0; height: 1px; background: var(--border-subtle); }
 .settings-row-control.settings-mcp-server-actions { align-items: center; gap: 8px; --mc-icon-size: 16px; }
-#root .settings-mcp-server-actions .settings-icon-button { width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: 10px; background: transparent; color: var(--text-tertiary); }
+.settings-card.settings-mcp-list .settings-mcp-server-actions .settings-icon-button { width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: 10px; background: transparent; color: var(--text-tertiary); }
 .settings-mcp-server-actions > .settings-toggle.settings-mcp-toggle { width: 32px; height: 20px; margin: 0; }
 .settings-mcp-server-actions > .settings-toggle.settings-mcp-toggle > span { width: 16px; height: 16px; }
 .settings-mcp-server-actions .settings-mcp-authenticate { background: transparent; color: var(--text-primary); }
-.settings-card.settings-mcp-list > .settings-mcp-empty { padding: 12px 16px; color: var(--text-primary); font-size: 13px; font-weight: 500; line-height: 18px; }
+.settings-card.settings-mcp-list > .settings-mcp-empty { padding: 12px 16px; color: var(--text-primary); font-size: var(--text-chrome); font-weight: 500; line-height: 18px; }
 .settings-mcp-services-heading h3,
-.settings-mcp-apps > .settings-group-title { font-size: 14px; font-weight: 500; }
-.settings-mcp-apps .settings-row-title { font-size: 13px; font-weight: 500; line-height: 18px; }
-.settings-mcp-apps .settings-row-description { color: var(--text-secondary); font-size: 12px; line-height: 16px; }
-.settings-mcp-apps .settings-action-button { border-color: transparent; background: color-mix(in srgb, var(--text-primary) 5%, transparent); color: var(--text-primary); font-size: 13px; font-weight: var(--font-ui-weight); line-height: 18px; }
+.settings-mcp-apps > .settings-group-title { font-size: var(--text-base); font-weight: 500; }
+.settings-mcp-apps .settings-row-title { font-size: var(--text-chrome); font-weight: 500; line-height: 18px; }
+.settings-mcp-apps .settings-row-description { color: var(--text-secondary); font-size: var(--text-xs); line-height: 16px; }
+.settings-mcp-apps .settings-action-button { border-color: transparent; background: color-mix(in srgb, var(--text-primary) 5%, transparent); color: var(--text-primary); font-size: var(--text-chrome); font-weight: var(--font-ui-weight); line-height: 18px; }
 .settings-mcp-apps .settings-action-button:hover:not(:disabled) { background: color-mix(in srgb, var(--text-primary) 10%, transparent); }
 
 .mcp-detail-field {
@@ -106,7 +110,7 @@
 
 .mcp-detail-label {
   color: var(--text-primary);
-  font-size: 14px;
+  font-size: var(--text-base);
   font-weight: 500;
   line-height: 20px;
 }
@@ -123,7 +127,7 @@
   background: var(--workbench-tool);
   color: var(--text-primary);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--text-chrome);
   line-height: 20px;
 }
 
@@ -138,7 +142,7 @@
   justify-content: space-between;
   gap: 24px;
   padding: 12px 16px;
-  font-size: 13px;
+  font-size: var(--text-chrome);
   font-weight: 500;
 }
 
@@ -199,13 +203,13 @@
   color: color-mix(in srgb, var(--text-secondary) 90%, transparent);
   cursor: pointer;
   font: inherit;
-  font-size: 13px;
+  font-size: var(--text-chrome);
   line-height: 18px;
 }
 
 .mcp-detail-add-entry:hover { background: color-mix(in srgb, var(--text-primary) 10%, transparent); }
-.mcp-detail-key-error { grid-column: 1 / -1; margin: 0; color: var(--state-danger); font-size: 13px; line-height: 18px; }
-.mcp-detail-error { margin: 0; padding: 8px 12px; border-radius: 8px; background: color-mix(in srgb, var(--state-danger-soft) 20%, transparent); color: var(--state-danger); font-size: 13px; line-height: 18px; }
+.mcp-detail-key-error { grid-column: 1 / -1; margin: 0; color: var(--state-danger); font-size: var(--text-chrome); line-height: 18px; }
+.mcp-detail-error { margin: 0; padding: 8px 12px; border-radius: 8px; background: color-mix(in srgb, var(--state-danger-soft) 20%, transparent); color: var(--state-danger); font-size: var(--text-chrome); line-height: 18px; }
 .mcp-detail-footer { display: flex; justify-content: flex-end; margin-top: 10px; }
 
 .mcp-detail-save {
@@ -218,14 +222,14 @@
   color: var(--surface-base);
   cursor: pointer;
   font: inherit;
-  font-size: 13px;
+  font-size: var(--text-chrome);
   line-height: 18px;
 }
 
 .mcp-detail-save:disabled { opacity: .4; cursor: default; }
 
 @supports (corner-shape: superellipse(1.5)) {
-  #root .settings-mcp-server-actions .settings-icon-button,
+  .settings-card.settings-mcp-list .settings-mcp-server-actions .settings-icon-button,
   .mcp-detail-back,
   .mcp-detail-field,
   .mcp-detail-transport button,

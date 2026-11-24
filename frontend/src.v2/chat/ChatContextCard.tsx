@@ -221,7 +221,7 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
                 title={`${agent.teammateName ? `${agent.teammateName} · ` : ""}${agent.title}\n${agent.statusLabel}${agent.summary && agent.summary !== agent.title ? ` · ${agent.summary}` : ""}`}
                 onClick={() => openAgent(agent.id)}
               >
-                <AgentAvatar identityKey={agent.identityKey} status={agent.status} showStatus={false} size="small" />
+                <AgentAvatar identityKey={agent.avatarSeed} status={agent.status} showStatus={false} size="small" />
               </button>
             ))}
             <button type="button" className="mc-chat-context-agent-summary" aria-label={agentSummary} title={agentSummary} onClick={() => openAgent()}>

@@ -1,17 +1,32 @@
 import { useI18n } from "../i18n";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { Search, X } from "lucide-react";
-import { SettingsSourceIcon } from "./SettingsSourceIcon";
+import { Search, X } from "../lib/icons";
 import { SettingsHotkeySourceIcon } from "./SettingsHotkeySourceIcon";
 import "./ShortcutsTab.css";
-import { findShortcutConflict, formatShortcutForDisplay, hasNumberShortcutConflicts, isCodeShortcut, nativeShortcutOverrides, shortcutFromEvent, shortcutsEqual, SETTINGS_SHORTCUT_DEFINITIONS, type ShortcutActionId } from "../lib/keyboard-shortcuts";
+import { DEFAULT_SHORTCUT_BINDINGS, SETTINGS_SHORTCUT_DEFINITIONS, allowsShortcutSequences, findShortcutConflicts, formatShortcutForDisplay, hasNumberShortcutConflicts, isCodeShortcut, shortcutFromEvent, shortcutsEqual, type ShortcutActionId } from "../lib/keyboard-shortcuts";
 import { useAppStore } from "../stores";
+import { shortcutKeymapActions, type ShortcutBindingUpdate } from "../lib/shortcut-keymap";
 import { showConfirm } from "./DialogService";
 import { SelectMenu } from "../components/SelectMenu";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { isDesktop } from "../desktop/runtime";
 import type { ExternalBrowserLinkShortcut, PrimaryNumberShortcutTarget } from "../lib/shortcut-navigation";
+
+type ShortcutCapture = { action: ShortcutActionId; mode: "set" | "replace" | "append"; previousBinding: string | null };
+
+function ShortcutPencil({ binding, label, disabled, buttonRef, onStart }: {
+  binding: string; label: string; disabled: boolean; buttonRef: (button: HTMLButtonElement | null) => void;
+  onStart: (mode: ShortcutCapture["mode"]) => void;
+}) {
+  const { t: tr } = useI18n();
+  const [append, setAppend] = useState(false);
+  const actionLabel = tr(append ? "为 {v0} 创建快捷键" : binding ? "编辑 {v0}" : "设置 {v0} 快捷键", { v0: label });
+  return <button ref={buttonRef} type="button" className="settings-shortcut-binding" aria-label={actionLabel} title={actionLabel} disabled={disabled}
+    onMouseEnter={event => setAppend(Boolean(binding) && event.shiftKey)}
+    onMouseMove={event => setAppend(Boolean(binding) && event.shiftKey)} onMouseLeave={() => setAppend(false)}
+    onClick={event => onStart(binding ? event.shiftKey ? "append" : "replace" : "set")}><SettingsHotkeySourceIcon icon="pencil" /></button>;
+}
 
 export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { searchTarget?: string; active?: boolean; toolbarHost?: HTMLElement | null }) => {
   const { t: tr, locale } = useI18n();
@@ -42,60 +57,121 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
   };
   const [query, setQuery] = useState("");
   const [byKeystrokes, setByKeystrokes] = useState(false);
-  const [searchFocused, setSearchFocused] = useState(false);
-  const [recording, setRecording] = useState<{ action: ShortcutActionId; index: number } | null>(null);
-  const [error, setError] = useState("");
+  const [recording, setRecording] = useState<ShortcutCapture | null>(null);
+  const [captureConflict, setCaptureConflict] = useState<string | null>(null);
+  const [rowError, setRowError] = useState<{ action: ShortcutActionId; message: string } | null>(null);
+  const [pendingLabel, setPendingLabel] = useState("");
+  const pendingChord = useRef<string | null>(null);
+  const captureTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [focusRequest, setFocusRequest] = useState(0);
+  const focusRestore = useRef<{ action: ShortcutActionId; binding: string | null } | null>(null);
+  const pencilRefs = useRef(new Map<string, HTMLButtonElement>());
   const searchRef = useRef<HTMLInputElement>(null);
   const bindings = useAppStore(state => state.shortcutBindings);
+  const keymap = useAppStore(state => state.shortcutKeymap);
   const appMode = useAppStore(state => state.appMode);
-  const setShortcutBinding = useAppStore(state => state.setShortcutBinding);
+  const updateShortcutBinding = useAppStore(state => state.updateShortcutBinding);
   const resetShortcutBindings = useAppStore(state => state.resetShortcutBindings);
+  const customized = shortcutKeymapActions(keymap);
+  const clearPendingChord = () => {
+    if (captureTimer.current !== null) clearTimeout(captureTimer.current);
+    captureTimer.current = null; pendingChord.current = null; setPendingLabel("");
+  };
+  const cancelCapture = (restoreFocus = false) => {
+    if (restoreFocus && recording) focusRestore.current = { action: recording.action, binding: recording.previousBinding };
+    clearPendingChord(); setRecording(null); setCaptureConflict(null);
+  };
   useEffect(() => { if (searchTarget) { setQuery(searchTarget); setByKeystrokes(false); } }, [searchTarget]);
-  useEffect(() => { if (!active) { setRecording(null); setError(""); setSearchFocused(false); } }, [active]);
+  useEffect(() => {
+    if (!active) { cancelCapture(); setRowError(null); }
+  }, [active]);
+  useEffect(() => () => {
+    if (captureTimer.current !== null) clearTimeout(captureTimer.current);
+    captureTimer.current = null; pendingChord.current = null;
+  }, [recording]);
+  useLayoutEffect(() => {
+    if (!active) { focusRestore.current = null; return; }
+    if (recording || !focusRestore.current) return;
+    const { action, binding } = focusRestore.current;
+    focusRestore.current = null;
+    const button = pencilRefs.current.get(`${action}:${binding ?? ""}`)
+      ?? [...pencilRefs.current].find(([key]) => key.startsWith(`${action}:`))?.[1];
+    button?.focus();
+  }, [recording, bindings, focusRequest, active]);
   const normalizedQuery = query.trim().toLowerCase();
   const showPreference = (text: string) => isDesktop() && preferences !== null && !byKeystrokes
     && (!normalizedQuery || text.toLowerCase().includes(normalizedQuery));
   const showNumberPreference = showPreference(`${copy.number} ${copy.numberDescription} ${copy.tabs} ${copy.chats}`);
   const showExternalPreference = showPreference(`${copy.external} ${copy.externalDescription} ${externalLabels[preferences?.externalBrowserLinkShortcut ?? "primary"]}`);
-  const customized = nativeShortcutOverrides(bindings);
   const showReset = customized.length > 0 || isDesktop() && preferences !== null
     && (preferences.primaryNumberShortcutTarget !== "tabs" || preferences.externalBrowserLinkShortcut !== "primary");
-  const shortcuts = useMemo(() => SETTINGS_SHORTCUT_DEFINITIONS
+  const availableShortcuts = useMemo(() => SETTINGS_SHORTCUT_DEFINITIONS
     .filter(shortcut => appMode === "code" || !isCodeShortcut(shortcut.id))
-    .map(shortcut => ({ ...shortcut, label: tr(shortcut.label), description: tr(shortcut.description) }))
-    .filter(shortcut => !normalizedQuery || (byKeystrokes
-      ? bindings[shortcut.id].some(binding => shortcutsEqual(binding, query))
-      : `${shortcut.id} ${"nativeId" in shortcut ? shortcut.nativeId : ""} ${shortcut.label} ${shortcut.description} ${shortcut.action} ${formatShortcutForDisplay(bindings[shortcut.id])}`.toLowerCase().includes(normalizedQuery))),
-  [appMode, bindings, byKeystrokes, normalizedQuery, query, tr]);
+    .map(shortcut => ({ ...shortcut, label: tr(shortcut.label), description: tr(shortcut.description) })), [appMode, tr]);
+  const matchesLabel = (label: string, search: string) => label === search || label.startsWith(`${search} `);
+  const shortcuts = availableShortcuts.filter(shortcut => !normalizedQuery || (byKeystrokes
+    ? bindings[shortcut.id].some(binding => matchesLabel(formatShortcutForDisplay(binding), query.trim()))
+    : `${shortcut.id} ${"nativeId" in shortcut ? shortcut.nativeId : ""} ${shortcut.label} ${shortcut.description} ${shortcut.action} ${formatShortcutForDisplay(bindings[shortcut.id])}`.toLowerCase().includes(normalizedQuery)));
 
-  const cancel = () => { setRecording(null); setError(""); };
-  useEffect(() => {
-    if (!recording || !active) return;
-    const capture = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229 || event.repeat) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.key === "Escape") { cancel(); return; }
-      if ((event.key === "Backspace" || event.key === "Delete") && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
-        setShortcutBinding(recording.action, "", recording.index); cancel(); return;
-      }
-      const binding = shortcutFromEvent(event);
-      if (!binding) return;
-      if (!binding.split("+").some(token => ["Mod", "Ctrl", "Command", "Alt"].includes(token)) && !/^F\d+$/.test(event.key)) {
-        setError(tr("快捷键需要 Ctrl/Cmd、Alt 或功能键。")); return;
-      }
-      const conflict = findShortcutConflict(bindings, recording.action, binding);
-      if (conflict) { setError(tr("已用于“{v0}”。", { v0: tr(conflict.label) })); return; }
-      setShortcutBinding(recording.action, binding, recording.index);
-      cancel();
-    };
-    window.addEventListener("keydown", capture, true);
-    return () => window.removeEventListener("keydown", capture, true);
-  }, [active, bindings, recording, setShortcutBinding, tr]);
+  const commitCapture = (binding: string, capture: ShortcutCapture) => {
+    clearPendingChord(); setCaptureConflict(null);
+    if (capture.previousBinding && capture.mode !== "append" && shortcutsEqual(capture.previousBinding, binding)) {
+      cancelCapture(); return;
+    }
+    const conflicts = findShortcutConflicts(useAppStore.getState().shortcutBindings, capture.action, binding,
+      capture.mode === "replace" ? capture.previousBinding! : undefined);
+    if (conflicts.length > 0 && (conflicts.length !== 1 || !conflicts[0].reassignable)) {
+      setCaptureConflict(tr(conflicts[0].definition.label)); return;
+    }
+    const makeUpdate = (accelerator: string): ShortcutBindingUpdate => capture.mode === "replace"
+      ? { type: "replace", previousAccelerator: capture.previousBinding!, accelerator }
+      : { type: capture.mode, accelerator };
+    if (conflicts.length === 1) {
+      const conflict = conflicts[0];
+      const destination = availableShortcuts.find(shortcut => shortcut.id === capture.action)!.label;
+      setRecording(null);
+      const shortcutLabel = formatShortcutForDisplay(conflict.binding);
+      const titleTemplate = tr("重新分配 {v0}", { v0: "{shortcut}" }).split("{shortcut}");
+      void showConfirm({ title: tr("重新分配 {v0}", { v0: shortcutLabel }),
+        titleContent: <span className="settings-shortcut-reassignment-title">{titleTemplate[0]}<kbd>{shortcutLabel}</kbd>{titleTemplate[1]}</span>,
+        initialFocus: "cancel", message: <dl className="settings-shortcut-reassignment"><dt>{tr("快捷键来源")}</dt><dd>{tr(conflict.definition.label)}</dd><dt>{tr("快捷键目标")}</dt><dd>{destination}</dd></dl>,
+        confirmLabel: tr("重新分配"), cancelLabel: tr("取消") }).then(confirmed => {
+        if (confirmed) updateShortcutBinding(capture.action, makeUpdate(conflict.binding));
+        setCaptureConflict(null);
+        focusRestore.current = { action: capture.action, binding: confirmed ? conflict.binding : capture.previousBinding };
+        setFocusRequest(request => request + 1);
+      });
+      return;
+    }
+    updateShortcutBinding(capture.action, makeUpdate(binding));
+    cancelCapture();
+  };
+  const captureKey = (event: ReactKeyboardEvent<HTMLInputElement>, capture: ShortcutCapture) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) return;
+    event.preventDefault(); event.stopPropagation();
+    if (event.key === "Escape" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) { cancelCapture(true); return; }
+    const binding = shortcutFromEvent(event.nativeEvent);
+    if (!binding) return;
+    if (pendingChord.current !== null) { commitCapture(`${pendingChord.current} ${binding}`, capture); return; }
+    if (!allowsShortcutSequences(capture.action) || binding.includes("+")) { commitCapture(binding, capture); return; }
+    pendingChord.current = binding;
+    setPendingLabel(`${formatShortcutForDisplay(binding)} …`);
+    captureTimer.current = setTimeout(() => commitCapture(binding, capture), 1000);
+  };
+  const resetActionBinding = (action: ShortcutActionId) => {
+    const current = useAppStore.getState();
+    const custom = Object.fromEntries(SETTINGS_SHORTCUT_DEFINITIONS.map(shortcut => [shortcut.id,
+      current.shortcutKeymap.some(entry => entry.command === shortcut.id) ? current.shortcutBindings[shortcut.id] : []])) as typeof bindings;
+    for (const binding of DEFAULT_SHORTCUT_BINDINGS[action]) {
+      const conflict = findShortcutConflicts(custom, action, binding).find(conflict => conflict.definition.id !== action);
+      if (conflict) { setRowError({ action, message: tr("已用于“{v0}”。", { v0: tr(conflict.definition.label) }) }); return; }
+    }
+    setRowError(null); updateShortcutBinding(action, { type: "reset" });
+  };
 
   const reset = async () => {
     if (!await showConfirm({ title: tr("重置所有键盘快捷键？"), message: tr("这将丢弃所有自定义快捷键并恢复默认设置。"), confirmLabel: tr("重置全部"), danger: true })) return;
-    setSavingPreferences(true); cancel();
+    setSavingPreferences(true); cancelCapture();
     try {
       if (isDesktop() && preferences?.primaryNumberShortcutTarget !== "tabs") await update({ primaryNumberShortcutTarget: "tabs" });
       resetShortcutBindings();
@@ -117,53 +193,71 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
     {toolbarHost && active && showReset && createPortal(resetAction, toolbarHost)}
     <section className="settings-group settings-shortcuts">
       <div className="settings-section-heading settings-section-heading-row">
-        <label className="settings-shortcut-search">
+        <label className="settings-shortcut-search" data-shortcut-recording={active && byKeystrokes ? "true" : undefined}>
           <Search aria-hidden="true" />
-          <input ref={searchRef} value={byKeystrokes ? formatShortcutForDisplay(query) : query} readOnly={byKeystrokes}
-            onFocus={() => setSearchFocused(true)} onBlur={() => setSearchFocused(false)}
-            data-shortcut-recording={active && byKeystrokes && searchFocused ? "true" : undefined}
+          <input ref={searchRef} value={query} readOnly={byKeystrokes}
             onChange={event => setQuery(event.currentTarget.value)} placeholder={tr(byKeystrokes ? "请按快捷键搜索" : "搜索快捷键")}
             aria-label={tr(byKeystrokes ? "请按快捷键搜索" : "搜索快捷键")}
             onKeyDown={event => {
-              if (!byKeystrokes || event.nativeEvent.isComposing || event.repeat) return;
+              if (!byKeystrokes) {
+                if (event.key === "Escape" && query) { event.preventDefault(); event.stopPropagation(); setQuery(""); }
+                return;
+              }
+              if (event.nativeEvent.isComposing || event.repeat) return;
               event.preventDefault(); event.stopPropagation();
-              if (event.key === "Escape") { setQuery(""); setByKeystrokes(false); return; }
-              const chord = shortcutFromEvent(event.nativeEvent); if (chord) setQuery(chord);
+              if (event.key === "Escape" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) { setQuery(""); setByKeystrokes(false); return; }
+              const chord = shortcutFromEvent(event.nativeEvent);
+              if (!chord) return;
+              const label = formatShortcutForDisplay(chord), candidate = query ? `${query} ${label}` : label;
+              setQuery(query && availableShortcuts.some(shortcut => bindings[shortcut.id].some(binding => matchesLabel(formatShortcutForDisplay(binding), candidate))) ? candidate : label);
             }} />
-          {query && <button type="button" className="settings-shortcut-search-action" aria-label={tr("清除搜索")} onClick={() => { setQuery(""); searchRef.current!.focus(); }}><X size={14} /></button>}
+          {query && !byKeystrokes && <button type="button" className="settings-shortcut-search-action" aria-label={tr("清除搜索")} onClick={() => { setQuery(""); searchRef.current!.focus(); }}><X size={14} /></button>}
           <button type="button" className="settings-shortcut-search-action" aria-label={tr("按键搜索")} title={tr("按键搜索")}
             aria-pressed={byKeystrokes} onMouseDown={event => event.preventDefault()}
-            onClick={() => { cancel(); setQuery(""); setByKeystrokes(!byKeystrokes); searchRef.current!.focus(); }}><SettingsSourceIcon icon="shortcuts" size={16} /></button>
+            onClick={() => { cancelCapture(); setQuery(""); setByKeystrokes(!byKeystrokes); searchRef.current!.focus(); }}><SettingsHotkeySourceIcon icon="record" size={16} /></button>
         </label>
       </div>
       {showNumberPreference && <div className="settings-card settings-shortcut-preference"><div className="settings-row">
         <div className="settings-row-copy"><div className="settings-row-title">{copy.number}</div><div className="settings-row-description">{copy.numberDescription}</div>
-          {hasNumberShortcutConflicts(bindings, preferences!.primaryNumberShortcutTarget, appMode === "code") && <div className="settings-row-description">{copy.conflicts}</div>}</div>
+          {hasNumberShortcutConflicts(bindings, preferences!.primaryNumberShortcutTarget, appMode === "code", customized) && <div className="settings-row-description">{copy.conflicts}</div>}</div>
         <SelectMenu ariaLabel={copy.number} className="settings-select settings-select-regular" align="end" menuWidth={240} disabled={!active || !preferences || savingPreferences}
           value={preferences!.primaryNumberShortcutTarget} onValueChange={value => void savePreference({ primaryNumberShortcutTarget: value as PrimaryNumberShortcutTarget })}>
           <option value="tabs">{copy.tabs}</option><option value="sidebar">{copy.chats}</option>
         </SelectMenu>
       </div></div>}
-      {error && <div className="settings-shortcut-error" role="alert">{error}</div>}
       {(shortcuts.length > 0 || showExternalPreference) && <div className="settings-card settings-shortcuts-card">
-        {shortcuts.map(shortcut => <Fragment key={shortcut.id}>
-          <div className="settings-shortcut-row" data-shortcut-id={shortcut.id}>
-            <span className="settings-shortcut-copy"><span className="settings-shortcut-action">{shortcut.label}</span>{shortcut.description !== shortcut.label && <span className="settings-shortcut-description">{shortcut.description}</span>}</span>
-            <div className="settings-shortcut-bindings">{(bindings[shortcut.id].length ? bindings[shortcut.id] : [""]).map((binding, index) => {
-              const capturing = recording?.action === shortcut.id && recording.index === index;
-              return <div className="settings-shortcut-slot" key={index}>
-                {capturing ? <><input autoFocus readOnly className="settings-shortcut-capture" aria-label={tr("编辑 {v0}", { v0: shortcut.label })}
-                  data-shortcut-recording={active ? "true" : undefined} placeholder={tr("请按快捷键")} onBlur={cancel} /><button type="button" className="settings-action-button settings-shortcut-cancel" onMouseDown={event => event.preventDefault()} onClick={cancel}>{tr("取消")}</button></>
-                  : <><div className="settings-shortcut-key-value"><kbd data-unassigned={!binding}>{formatShortcutForDisplay(binding) || tr("未分配")}</kbd>
-                    <button type="button" className="settings-shortcut-binding" aria-label={tr("编辑 {v0}", { v0: shortcut.label })} disabled={!active || savingPreferences}
-                      onClick={() => { setRecording({ action: shortcut.id, index }); setError(""); }}><SettingsHotkeySourceIcon icon="pencil" /></button></div>
-                    {binding && <button type="button" className="settings-shortcut-delete" title={tr("删除绑定")} aria-label={tr("删除 {v0} 快捷键", { v0: shortcut.label })} disabled={!active || savingPreferences}
-                      onClick={() => setShortcutBinding(shortcut.id, "", index)}><SettingsHotkeySourceIcon icon="trash" /></button>}</>}
-              </div>;
-            })}</div>
-          </div>
-          {shortcut.id === "browserTab" && externalPreference}
-        </Fragment>)}
+        {shortcuts.map(shortcut => {
+          const actionBindings = bindings[shortcut.id];
+          const slots = recording?.action === shortcut.id && recording.mode === "append" ? [...actionBindings, ""] : actionBindings.length ? actionBindings : [""];
+          const firstDifference = actionBindings.findIndex((binding, index) => binding !== DEFAULT_SHORTCUT_BINDINGS[shortcut.id][index]);
+          const resetIndex = firstDifference === -1 ? 0 : firstDifference;
+          return <Fragment key={shortcut.id}>
+            <div className="settings-shortcut-row" data-shortcut-id={shortcut.id}>
+              <span className="settings-shortcut-copy"><span className="settings-shortcut-action">{shortcut.label}</span>{shortcut.description !== shortcut.label && <span className="settings-shortcut-description">{shortcut.description}</span>}
+                {rowError?.action === shortcut.id && <span className="settings-shortcut-row-error" role="alert">{rowError.message}</span>}</span>
+              <div className="settings-shortcut-bindings">{slots.map((binding, index) => {
+                const capturing = recording?.action === shortcut.id && (recording.mode === "append" ? index === actionBindings.length : recording.previousBinding === (binding || null));
+                const pencilKey = `${shortcut.id}:${binding}`;
+                return <div className="settings-shortcut-slot" key={binding || "unassigned"} data-capturing={capturing || undefined}>
+                  {capturing ? <><div className="settings-shortcut-capture-controls"><input autoFocus readOnly className="settings-shortcut-capture" aria-label={tr("编辑 {v0}", { v0: shortcut.label })}
+                    data-shortcut-recording={active ? "true" : undefined} value={pendingLabel || tr("请按快捷键")} aria-invalid={captureConflict !== null || undefined}
+                    aria-describedby={captureConflict ? `${shortcut.id}-capture-conflict` : undefined} onKeyDown={event => captureKey(event, recording!)} onBlur={() => cancelCapture()} />
+                    <button type="button" className="settings-action-button settings-shortcut-cancel" onMouseDown={event => event.preventDefault()} onClick={() => cancelCapture(true)}>{tr("取消")}</button></div>
+                    {captureConflict && <span className="settings-shortcut-capture-conflict" id={`${shortcut.id}-capture-conflict`}>{tr("已用于“{v0}”。", { v0: captureConflict })}</span>}</>
+                    : <><div className="settings-shortcut-key-value"><kbd data-unassigned={!binding}>{formatShortcutForDisplay(binding) || tr("未分配")}</kbd>
+                      <ShortcutPencil binding={binding} label={shortcut.label} disabled={!active || savingPreferences}
+                        buttonRef={button => { if (button) pencilRefs.current.set(pencilKey, button); else pencilRefs.current.delete(pencilKey); }}
+                        onStart={mode => { clearPendingChord(); setRecording({ action: shortcut.id, mode, previousBinding: binding || null }); setCaptureConflict(null); setRowError(null); }} /></div>
+                      <div className="settings-shortcut-slot-actions">{binding && <button type="button" className="settings-shortcut-delete" title={tr("删除绑定")} aria-label={tr("删除 {v0} 快捷键", { v0: shortcut.label })} disabled={!active || savingPreferences}
+                        onClick={() => updateShortcutBinding(shortcut.id, { type: "remove", accelerator: binding })}><SettingsHotkeySourceIcon icon="trash" /></button>}
+                        {customized.includes(shortcut.id) && index === resetIndex && <button type="button" className="settings-shortcut-binding" title={tr("恢复默认快捷键")} aria-label={tr("恢复 {v0} 默认快捷键", { v0: shortcut.label })} disabled={!active || savingPreferences}
+                          onClick={() => resetActionBinding(shortcut.id)}><SettingsHotkeySourceIcon icon="reset" /></button>}</div></>}
+                </div>;
+              })}</div>
+            </div>
+            {shortcut.id === "browserTab" && externalPreference}
+          </Fragment>;
+        })}
         {!shortcuts.some(shortcut => shortcut.id === "browserTab") && externalPreference}
       </div>}
       {shortcuts.length === 0 && !showExternalPreference && !showNumberPreference && <div className="settings-card"><div className="settings-empty-inline">{tr("没有匹配的快捷键。")}</div></div>}

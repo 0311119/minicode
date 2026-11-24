@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import { useState } from "react";
-import { Check, FoldVertical, ListOrdered, MoreHorizontal, SaveAll, Search, UnfoldVertical, WrapText } from "lucide-react";
+import { Check, FoldVertical, ListOrdered, MoreHorizontal, SaveAll, Search, UnfoldVertical, WrapText } from "../lib/icons";
 import { ContextMenu } from "../components/ContextMenu";
 import "./EditorActions.css";
 

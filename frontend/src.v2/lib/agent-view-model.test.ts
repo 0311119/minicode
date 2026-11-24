@@ -14,6 +14,33 @@ const summaryTurn = (content: string, isStreaming = true): ChatMessage => ({
   blocks: [{ type: "thinking", content, source: "provider", providerReasoningType: "reasoning_summary_text" }],
 });
 
+describe("V2 task names", () => {
+  it("uses the source path for row and relationship names while opening the unchanged identity after recovery", () => {
+    const agents: SubagentState[] = [
+      { id: "parent", agentPath: "/root/ui_commit_integration", sourceSpawnVersion: "v2", role: "subagent", status: "done",
+        displayName: "ui_commit_integration", teammateName: "Earlier label" },
+      { id: "child", agentPath: "/root/ui_commit_integration/terminal_osc52_validation", sourceSpawnVersion: "v2",
+        role: "subagent", status: "done", parentRunId: "parent", displayName: "terminal_osc52_validation" },
+      { id: "v1", agentPath: "run-incarnation/subagent-identity", sourceSpawnVersion: "v1", role: "subagent", status: "done",
+        displayName: "Ada" },
+    ];
+    const saved = JSON.stringify(agents);
+    for (const source of [agents, JSON.parse(saved) as SubagentState[]]) {
+      const views = projectAgentViews(source);
+      const parent = views.find((view) => view.id === "parent")!;
+      const child = views.find((view) => view.id === "child")!;
+      expect(parent.title).toBe("Ui commit integration");
+      expect(child.title).toBe("Terminal osc52 validation");
+      expect(child.identityKey).toBe("/root/ui_commit_integration/terminal_osc52_validation");
+      expect(child.parent).toMatchObject({ id: "parent", title: parent.title });
+      expect(parent.children).toEqual([{ id: "child", title: child.title, identityKey: child.identityKey }]);
+      expect(agentsForReferences(source, [child.identityKey]).map((agent) => agent.id)).toEqual(["child"]);
+      expect(views.find((view) => view.id === "v1")?.title).toBe("Ada");
+      expect(JSON.stringify(source)).toBe(saved);
+    }
+  });
+});
+
 describe("V2 row previews", () => {
   const child: SubagentState = { id: "child", role: "explore", status: "running", sourceSpawnVersion: "v2",
     displayName: "layout_review", objective: "layout_review", currentActivity: "layout_review" };

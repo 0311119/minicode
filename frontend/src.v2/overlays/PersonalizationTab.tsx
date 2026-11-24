@@ -1,12 +1,15 @@
 import { useI18n } from "../i18n";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, LoaderCircle, Monitor, Server } from "lucide-react";
-import { ContextMenu } from "../components/ContextMenu";
+import { ArrowLeft, LoaderCircle } from "../lib/icons";
+import { MenuControlSourceIcon } from "../lib/menu-control-source-icons";
+import { SelectMenu } from "../components/SelectMenu";
+import { SettingsHostIcon } from "./SettingsHostIcon";
 import { pushToast } from "./ToastContainer";
 import { Section } from "./settingsShared";
 import { showConfirm } from "./DialogService";
-import { currentPersonalizationHost, listPersonalizationHosts, personalizationRequest, type MemorySettingsPayload, type MemorySettingsUpdate, type PersonalizationPayload } from "../protocol/memory-settings";
-import type { PersonalizationHost } from "../desktop/runtime";
+import { type MemorySettingsPayload, type MemorySettingsUpdate, type PersonalizationPayload } from "../protocol/memory-settings";
+import { settingsRequest } from "../protocol/settings-host";
+import { useSettingsHost } from "../hooks/useSettingsHost";
 import "./PersonalizationTab.css";
 
 type InstructionsState = { payload?: PersonalizationPayload; draft?: string; loading?: boolean; saving?: boolean; loadError?: string; saveError?: string };
@@ -15,15 +18,9 @@ const errorMessage = (error: unknown): string => error instanceof Error ? error.
 
 export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
   const { t: tr, locale } = useI18n();
-  const [selectedHost, setSelectedHost] = useState<PersonalizationHost>(currentPersonalizationHost);
-  const hostId = selectedHost.id;
+  const { selectedHost, hostId, hosts, error: hostError, selectHost, loadHosts } = useSettingsHost(active);
   const currentHost = useRef(hostId);
   currentHost.current = hostId;
-  const [hosts, setHosts] = useState<PersonalizationHost[]>([selectedHost]);
-  const [hostError, setHostError] = useState("");
-  const [hostMenu, setHostMenu] = useState(false);
-  useEffect(() => { if (!active) setHostMenu(false); }, [active]);
-  const hostButton = useRef<HTMLButtonElement>(null);
   const [memories, setMemories] = useState<Record<string, MemoryState>>({});
   const memoryEpoch = useRef<Record<string, number>>({});
   const [instructions, setInstructions] = useState<Record<string, InstructionsState>>({});
@@ -33,20 +30,15 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
   const editor = instructions[hostId] ?? {};
   const contents = editor.draft ?? editor.payload?.instructions ?? "";
   const dirty = editor.payload !== undefined && editor.draft !== undefined && editor.draft !== editor.payload.instructions;
-  const tooLarge = editor.payload !== undefined && new TextEncoder().encode(contents).length > editor.payload.max_bytes;
   const patchMemory = (id: string, patch: Partial<MemoryState>) => setMemories(current => ({ ...current, [id]: { ...current[id], ...patch } }));
   const patchInstructions = (id: string, patch: Partial<InstructionsState>) => setInstructions(current => ({ ...current, [id]: { ...current[id], ...patch } }));
 
-  const loadHosts = useCallback(async () => {
-    try { setHosts(await listPersonalizationHosts()); setHostError(""); }
-    catch (error) { setHostError(errorMessage(error)); }
-  }, []);
   const loadMemory = useCallback(async (id: string) => {
     const epoch = (memoryEpoch.current[id] ?? 0) + 1;
     memoryEpoch.current[id] = epoch;
     patchMemory(id, { loading: true, loadError: "", error: "" });
     try {
-      const payload = await personalizationRequest<MemorySettingsPayload>(id, "read-memory");
+      const payload = await settingsRequest<MemorySettingsPayload>(id, "read-memory");
       if (memoryEpoch.current[id] === epoch) patchMemory(id, { payload });
     } catch (error) {
       if (memoryEpoch.current[id] === epoch) patchMemory(id, { loadError: errorMessage(error) });
@@ -54,22 +46,22 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
       if (memoryEpoch.current[id] === epoch) patchMemory(id, { loading: false });
     }
   }, []);
-  useEffect(() => { if (active) void loadHosts(); }, [active, loadHosts]);
   useEffect(() => { if (active) void loadMemory(hostId); }, [active, hostId, loadMemory]);
 
-  const loadInstructions = async (id: string) => {
+  const loadInstructions = useCallback(async (id: string) => {
     const epoch = (instructionEpoch.current[id] ?? 0) + 1;
     instructionEpoch.current[id] = epoch;
     patchInstructions(id, { loading: true, loadError: "" });
     try {
-      const payload = await personalizationRequest<PersonalizationPayload>(id, "read-instructions");
+      const payload = await settingsRequest<PersonalizationPayload>(id, "read-instructions");
       if (instructionEpoch.current[id] === epoch) patchInstructions(id, { payload });
     } catch (error) {
       if (instructionEpoch.current[id] === epoch) patchInstructions(id, { loadError: errorMessage(error) });
     } finally {
       if (instructionEpoch.current[id] === epoch) patchInstructions(id, { loading: false });
     }
-  };
+  }, []);
+  useEffect(() => { if (active && editingInstructions && !editor.saving) void loadInstructions(hostId); }, [active, editingInstructions, hostId, editor.saving, loadInstructions]);
   const closeInstructions = () => {
     patchInstructions(hostId, { draft: undefined, saveError: "" });
     setEditingInstructions(false);
@@ -80,12 +72,12 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
     closeInstructions();
   };
   const save = async () => {
-    if (!dirty || tooLarge || editor.saving) return;
+    if (!dirty || editor.saving) return;
     const owner = hostId, submitted = contents;
     instructionEpoch.current[owner] = (instructionEpoch.current[owner] ?? 0) + 1;
     patchInstructions(owner, { loading: false, saving: true, saveError: "" });
     try {
-      const payload = await personalizationRequest<PersonalizationPayload>(owner, "update-instructions", { instructions: submitted });
+      const payload = await settingsRequest<PersonalizationPayload>(owner, "update-instructions", { instructions: submitted });
       patchInstructions(owner, { payload, draft: undefined });
       if (currentHost.current === owner) { setEditingInstructions(false); pushToast(tr("自定义指令已保存"), "success"); }
     } catch (error) {
@@ -103,7 +95,7 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
     memoryEpoch.current[owner] = (memoryEpoch.current[owner] ?? 0) + 1;
     patchMemory(owner, { pending: true, loading: false, error: "" });
     try {
-      const payload = await personalizationRequest<MemorySettingsPayload>(owner, "update-memory", updates);
+      const payload = await settingsRequest<MemorySettingsPayload>(owner, "update-memory", updates);
       // Revisiting this host may have started another read while the write
       // was pending. Its older snapshot must not replace the saved value.
       memoryEpoch.current[owner] = (memoryEpoch.current[owner] ?? 0) + 1;
@@ -117,7 +109,7 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
     if (!await showConfirm({ title: tr("删除全部 MiniCode 记忆？"), message: tr("这会删除 {v0} 上的全部 MiniCode 记忆。", { v0: selectedHost.displayName }), confirmLabel: tr("删除"), cancelLabel: tr("取消"), danger: true })) return;
     patchMemory(owner, { resetting: true, error: "" });
     try {
-      await personalizationRequest(owner, "reset-memory", { confirmed: true });
+      await settingsRequest(owner, "reset-memory", { confirmed: true });
       if (currentHost.current === owner) pushToast(tr("MiniCode 记忆已删除"), "success");
     } catch (error) { patchMemory(owner, { error: errorMessage(error) }); }
     finally { patchMemory(owner, { resetting: false }); }
@@ -127,8 +119,8 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
     <header className="settings-page-heading personalization-editor-heading">
       <button type="button" className="personalization-back" onClick={() => void backToPersonalization()} disabled={editor.saving}><ArrowLeft aria-hidden="true" />{tr("返回")}</button>
       <div className="personalization-editor-actions">
-        <button type="button" className="settings-action-button" onClick={closeInstructions} disabled={editor.saving}>{tr("取消")}</button>
-        <button type="button" className="settings-action-button" data-primary="true" onClick={() => void save()} disabled={!dirty || tooLarge || editor.saving}>{editor.saving && <LoaderCircle className="settings-spin" aria-hidden="true" />}{editor.saving ? tr("保存中") : tr("保存")}</button>
+        <button type="button" className="settings-action-button" onClick={() => void backToPersonalization()} disabled={editor.saving}>{tr("取消")}</button>
+        <button type="button" className="settings-action-button" data-primary="true" onClick={() => void save()} disabled={!dirty || editor.saving}>{editor.saving && <LoaderCircle className="settings-spin" aria-hidden="true" />}{editor.saving ? tr("保存中") : tr("保存")}</button>
       </div>
       <h2 id="personalization-instructions-title">{tr("自定义指令")}</h2>
       <p>{editor.payload ? tr("编辑 {v0} 上的 {v1}。项目指令也可能适用。", { v0: selectedHost.displayName, v1: editor.payload.path.split(/[\\/]/).pop()! }) : tr("编辑所选电脑上的自定义指令，项目指令也可能适用。")}</p>
@@ -136,7 +128,6 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
     {editor.loadError && <div className="personalization-editor-error" role="alert"><span>{tr("自定义指令暂时不可用")}：{editor.loadError}</span><button type="button" className="settings-action-button" onClick={() => void loadInstructions(hostId)} disabled={editor.loading || editor.saving}>{tr("重试")}</button></div>}
     {editor.loading && !editor.payload ? <div className="personalization-loading" role="status"><LoaderCircle className="settings-spin" aria-hidden="true" />{tr("正在读取指令…")}</div>
       : editor.payload && <textarea className="personalization-instructions-input" aria-label={tr("自定义指令")} value={contents} onChange={event => patchInstructions(hostId, { draft: event.target.value, saveError: "" })} rows={13} spellCheck={false} disabled={editor.saving} placeholder={tr("添加自定义指令…")} autoFocus />}
-    {tooLarge && editor.payload && <p className="personalization-inline-error" role="alert">{tr("自定义指令不能超过 {v0} KiB", { v0: editor.payload.max_bytes / 1024 })}</p>}
     {editor.saveError && <p className="personalization-inline-error" role="alert">{tr("自定义指令保存失败：{v0}", { v0: editor.saveError })}</p>}
   </section>;
 
@@ -150,11 +141,13 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
           <div className="settings-section-title">{tr("MiniCode 记忆")}</div>
           <p className="settings-section-description">{tr("配置 MiniCode 在 {v0} 上管理记忆的方式。", { v0: selectedHost.displayName })}{" "}<a className="personalization-memory-learn-more" href="https://developers.openai.com/codex/memories" target="_blank" rel="noreferrer">{tr("了解更多")}</a></p>
         </div>
-        <button ref={hostButton} type="button" className="settings-action-button personalization-host-selector" aria-label={tr("选择记忆主机")} aria-haspopup="menu" aria-expanded={hostMenu} onClick={() => { void loadHosts(); setHostMenu(value => !value); }}>
-          {selectedHost.kind === "local" ? <Monitor size={15} /> : <Server size={15} />}{selectedHost.kind === "local" ? tr("本地主机") : selectedHost.displayName}<ChevronDown size={14} />
-        </button>
+        <SelectMenu className="settings-select personalization-host-selector" ariaLabel={tr("选择记忆主机")}
+          value={hostId} align="end" menuWidth={240} sideOffset={6} menuTitle={tr("主机")} optionListMaxHeight={160}
+          disabled={!active} onOpen={() => { void loadHosts(); }} onValueChange={selectHost}
+          renderOptionIcon={value => <SettingsHostIcon host={hosts.find(host => host.id === value)!} />}>
+          {hosts.map(host => <option key={host.id} value={host.id}>{host.kind === "local" ? tr("本地主机") : host.displayName}</option>)}
+        </SelectMenu>
       </header>
-      {active && hostMenu && <ContextMenu anchor={hostButton.current!} position={{ x: 0, y: 0 }} onClose={() => setHostMenu(false)} items={hosts.map(host => ({ label: host.kind === "local" ? tr("本地主机") : host.displayName, checked: host.id === hostId, checkType: "radio", onClick: () => setSelectedHost(host) }))} />}
       {hostError && <p role="alert" className="personalization-inline-error">{hostError}</p>}
       {!payload && memory.loading && <div className="personalization-loading" role="status"><LoaderCircle className="settings-spin" aria-hidden="true" />{tr("正在读取记忆设置…")}</div>}
       {memory.loadError && <div className="personalization-editor-error" role="alert"><span>{memory.loadError}</span><button type="button" className="settings-action-button" onClick={() => void loadMemory(hostId)} disabled={busy}>{tr("重试")}</button></div>}
@@ -167,6 +160,12 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
         <div className="personalization-memory-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("删除 MiniCode 记忆")}</div><div className="settings-row-description">{tr("删除 {v0} 上的全部 MiniCode 记忆", { v0: selectedHost.displayName })}</div></div><button type="button" className="settings-action-button" data-danger="true" disabled={busy} onClick={() => void resetMemory()}>{memory.resetting && <LoaderCircle className="settings-spin" aria-hidden="true" />}{tr("删除")}</button></div>
       </div>}
     </section>
-    <Section title={tr("自定义指令")}><button type="button" className="personalization-instructions-entry" aria-label={tr("编辑所选主机指令")} onClick={() => { setEditingInstructions(true); patchInstructions(hostId, { saveError: "" }); void loadInstructions(hostId); }}><span className="settings-row-copy"><span className="settings-row-title">{tr("MiniCode 指令")}</span><span className="settings-row-description">{locale === "en-US" ? "Edit AGENTS.md on the selected computer. Project instructions may also apply." : "编辑所选电脑上的 AGENTS.md 文件。项目指令也可能适用。"}</span></span><ChevronRight aria-hidden="true" /></button></Section>
+    <Section title={tr("自定义指令")}><div className="personalization-instructions-entry">
+      <span className="settings-row-copy"><span className="settings-row-title">{tr("MiniCode 指令")}</span><span className="settings-row-description">
+        {(locale === "en-US" ? "Edit AGENTS.md on the selected computer. Project instructions may also apply." : "编辑所选电脑上的 AGENTS.md 文件。项目指令也可能适用。")}{" "}<a className="personalization-learn-more" href="https://developers.openai.com/codex/guides/agents-md" target="_blank" rel="noreferrer">{tr("了解更多")}</a>
+      </span></span>
+      <button type="button" className="personalization-instructions-open" aria-label={tr("编辑所选主机指令")} onClick={() => { setEditingInstructions(true); patchInstructions(hostId, { saveError: "" }); }} />
+      <MenuControlSourceIcon icon="chevronRight" />
+    </div></Section>
   </div>;
 };

@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({ fetch: vi.fn(), openTarget: vi.fn() }));
 vi.mock("../protocol/api", async original => ({ ...await original<typeof import("../protocol/api")>(),
   apiBase: () => "http://hooks.test", authHeaders: () => ({}), fetchWithTimeout: mocks.fetch }));
 
-vi.mock("../desktop/runtime", () => ({ desktop: () => null, openManagedSettingsTarget: mocks.openTarget }));
+vi.mock("../desktop/runtime", async original => ({ ...await original<typeof import("../desktop/runtime")>(), openManagedSettingsTarget: mocks.openTarget }));
 
 const hook = { key: "user:pre_tool_use:0", event: "pre_tool_use", handler_type: "command", matcher: "*", command: "node hook.js",
   prompt: null, url: null, source_path: "C:/settings.json", source: "user", plugin_id: null, enabled: true, is_managed: false,

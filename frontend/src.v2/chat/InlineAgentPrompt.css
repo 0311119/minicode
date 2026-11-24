@@ -26,7 +26,7 @@
 .inline-request-navigation button:disabled { opacity: .35; cursor: default; }
 .inline-request-previous-glyph { transform: rotate(90deg); }
 .inline-request-next-glyph { transform: rotate(-90deg); }
-.inline-request-body { padding: 4px 8px 10px; animation: request-question-enter 300ms var(--easing-standard); }
+.inline-request-body { padding: 4px 8px 10px; animation: request-question-enter var(--transition-fast); }
 .inline-request-options { display: grid; gap: 4px; }
 .inline-request-option { display: grid; grid-template-columns: 22px minmax(0, 1fr) 16px; gap: 8px; align-items: start; min-height: 40px; width: 100%; padding: 8px; border: 0; border-radius: 12px; background: transparent; color: var(--text-primary); text-align: left; cursor: pointer; }
 .inline-request-option[data-highlighted="true"] { background: var(--workbench-hover); }
@@ -52,8 +52,11 @@
 .inline-mcp-url { display: flex; gap: 8px; margin-top: 6px; font-size: var(--text-sm); line-height: 1.5; }
 .inline-mcp-url > span:first-child { flex-shrink: 0; color: var(--text-muted); }
 .inline-mcp-url > span:last-child { min-width: 0; overflow-wrap: anywhere; }
-@keyframes request-question-enter { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
-@media (prefers-reduced-motion: reduce) { html:not([data-reduced-motion="false"]) .inline-request-body { animation: none; } }
+@keyframes request-question-enter { 0% { opacity: 0; transform: translateY(6px); } 55% { opacity: 1; } 100% { opacity: 1; transform: none; } }
+/* The request takes the composer's place by rising into it. */
+.inline-agent-prompt, .inline-approval-bar { animation: request-question-enter var(--transition-fast); }
+.inline-agent-prompt .inline-approval-bar { animation: none; }
+@media (prefers-reduced-motion: reduce) { html:not([data-reduced-motion="false"]) :is(.inline-request-body, .inline-agent-prompt, .inline-approval-bar) { animation: none; } }
 
 .inline-prompt-card,
 .inline-approval-bar {

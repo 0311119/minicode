@@ -1,16 +1,21 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { BrowserIntegrationTab } from "./BrowserIntegrationTab";
 import { BrowserPageActions } from "../panels/BrowserPageActions";
 import type { EmbeddedBrowserSettingsSnapshot } from "../desktop/runtime";
+import { embeddedBrowserSettings, embeddedBrowserSettingsSnapshot } from "../../test/browser-settings";
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: preferenceState.current, error: "", update: vi.fn() }) }));
 
-vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) }));
+vi.hoisted(() => {
+  Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+  Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: class { observe() {} disconnect() {} } });
+});
 const { list, settings, update, historySearch, historyRemove, preferenceState, settingsListeners, clearData, downloadList, downloadAction, downloadListeners, importProfiles, importBrowserProfile } = vi.hoisted(() => ({ clearData: vi.fn(async () => true), list: vi.fn(), settings: vi.fn(), update: vi.fn(), historySearch: vi.fn(), historyRemove: vi.fn(), preferenceState: { current: null as Record<string, unknown> | null }, settingsListeners: new Set<(settings: EmbeddedBrowserSettingsSnapshot) => void>(), downloadList: vi.fn(), downloadAction: vi.fn(), downloadListeners: new Set<(records: unknown[]) => void>(), importProfiles: vi.fn(), importBrowserProfile: vi.fn() }));
 const personalData = vi.hoisted(() => ({ listPasswords: vi.fn(async () => ({ available: true, passwordAutofillEnabled: true, contactAutofillEnabled: true, items: [] })), listContacts: vi.fn(async () => []) }));
-vi.mock("../desktop/runtime", () => ({ desktop: () => ({ browserPersonalData: personalData, browserProfileImport: { listImportableBrowserProfiles: importProfiles, importBrowserProfile }, embeddedBrowser: { pageCommand: vi.fn(async () => ({ zoomFactor: 1 })), downloads: downloadList, downloadAction, onDownloadsChanged: (listener: (records: unknown[]) => void) => { downloadListeners.add(listener); return () => downloadListeners.delete(listener); } } }), isDesktop: () => true,
+vi.mock("../desktop/runtime", () => ({ desktop: () => ({ preferences: sidebarWidthHost, browserPersonalData: personalData, browserProfileImport: { listImportableBrowserProfiles: importProfiles, importBrowserProfile }, embeddedBrowser: { pageCommand: vi.fn(async () => ({ zoomFactor: 1 })), downloads: downloadList, downloadAction, onDownloadsChanged: (listener: (records: unknown[]) => void) => { downloadListeners.add(listener); return () => downloadListeners.delete(listener); } } }), isDesktop: () => true,
   embeddedBrowserList: list, embeddedBrowserGetSettings: settings, embeddedBrowserSetSettings: update, browserHistorySearch: historySearch, browserHistoryRemove: historyRemove,
   onEmbeddedBrowserEvent: () => () => {},
   onEmbeddedBrowserSettingsChanged: (listener: (settings: EmbeddedBrowserSettingsSnapshot) => void) => { settingsListeners.add(listener); return () => { settingsListeners.delete(listener); }; } }));
@@ -27,8 +32,8 @@ beforeEach(() => {
   historySearch.mockResolvedValue([]);
   historyRemove.mockResolvedValue(true);
   list.mockImplementation(async (owner: string) => [{ id: `tab-${owner}`, title: `${owner} 页面`, active: true }]);
-  settings.mockResolvedValue({ browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, downloadPolicy: "allow", origin: "", permissions: [] });
-  update.mockResolvedValue({ browserEnabled: false, deviceToolbarAlwaysOnNewTabs: false, downloadPolicy: "allow", origin: "", permissions: [] });
+  settings.mockResolvedValue(embeddedBrowserSettings());
+  update.mockResolvedValue(embeddedBrowserSettings({ browserEnabled: false }));
   useAppStore.setState({ conversationId: "A", pendingConversationSwitchId: null, browserSettingsSection: "general" });
 });
 afterEach(cleanup);
@@ -72,16 +77,16 @@ it("does not invent an importable profile and retains real import errors", async
 });
 
 it("renders the committed download directory and saves the native download prompt choice", async () => {
-  settings.mockResolvedValue({ browserEnabled: true, downloadDirectory: "C:\\Downloads\\Work", downloadPolicy: "allow", origin: "", permissions: [] });
-  update.mockResolvedValue({ browserEnabled: true, downloadDirectory: "C:\\Downloads\\Work", downloadPolicy: "ask", origin: "", permissions: [] });
+  settings.mockResolvedValue(embeddedBrowserSettings({ downloadDirectory: "C:\\Downloads\\Work" }));
+  update.mockResolvedValue(embeddedBrowserSettings({ downloadDirectory: "C:\\Downloads\\Work", promptForDownloadLocation: true }));
   render(<BrowserIntegrationTab />);
   await screen.findByText("C:\\Downloads\\Work");
-  fireEvent.click(screen.getByRole("switch", { name: "询问下载文件的保存位置" }));
-  await waitFor(() => expect(update).toHaveBeenCalledWith({ downloadPolicy: "ask" }));
-  await waitFor(() => expect(screen.getByRole("switch", { name: "询问下载文件的保存位置" }).getAttribute("aria-checked")).toBe("true"));
-  act(() => { for (const listener of settingsListeners) listener({ browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, downloadDirectory: "D:\\Files", downloadPolicy: "allow", sitePermissions: {} }); });
+  fireEvent.click(screen.getByRole("switch", { name: "下载前询问保存位置" }));
+  await waitFor(() => expect(update).toHaveBeenCalledWith({ promptForDownloadLocation: true }));
+  await waitFor(() => expect(screen.getByRole("switch", { name: "下载前询问保存位置" }).getAttribute("aria-checked")).toBe("true"));
+  act(() => { for (const listener of settingsListeners) listener(embeddedBrowserSettingsSnapshot({ downloadDirectory: "D:\\Files" })); });
   expect(screen.getByText("D:\\Files")).toBeTruthy();
-  expect(screen.getByRole("switch", { name: "询问下载文件的保存位置" }).getAttribute("aria-checked")).toBe("false");
+  expect(screen.getByRole("switch", { name: "下载前询问保存位置" }).getAttribute("aria-checked")).toBe("false");
 });
 
 it("uses browser control and the observed settings rows without the old download-policy panel", async () => {
@@ -98,9 +103,9 @@ it("reflects a committed setting from another window without losing it to an old
   let finishSettings!: (settings: unknown) => void;
   settings.mockReturnValueOnce(new Promise(resolve => { finishSettings = resolve; }));
   render(<BrowserIntegrationTab />);
-  act(() => { for (const listener of settingsListeners) listener({ browserEnabled: false, deviceToolbarAlwaysOnNewTabs: true, downloadPolicy: "allow", sitePermissions: {} }); });
+  act(() => { for (const listener of settingsListeners) listener(embeddedBrowserSettingsSnapshot({ browserEnabled: false, deviceToolbarAlwaysOnNewTabs: true })); });
   expect(screen.getByRole("switch", { name: "让 MiniCode 控制内置浏览器" }).getAttribute("aria-checked")).toBe("false");
-  await act(async () => finishSettings({ browserEnabled: true, downloadPolicy: "block", origin: "", permissions: [] }));
+  await act(async () => finishSettings(embeddedBrowserSettings()));
   expect(screen.getByRole("switch", { name: "让 MiniCode 控制内置浏览器" }).getAttribute("aria-checked")).toBe("false");
 });
 
@@ -109,8 +114,8 @@ it("keeps a newer committed window setting when its own delayed write settles", 
   update.mockReturnValueOnce(new Promise(resolve => { settle = resolve; }));
   render(<BrowserIntegrationTab />);
   fireEvent.click(await screen.findByRole("switch", { name: "让 MiniCode 控制内置浏览器" }));
-  act(() => { for (const listener of settingsListeners) listener({ browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, downloadPolicy: "allow", sitePermissions: {} }); });
-  await act(async () => settle({ browserEnabled: false, downloadPolicy: "allow", origin: "", permissions: [] }));
+  act(() => { for (const listener of settingsListeners) listener(embeddedBrowserSettingsSnapshot()); });
+  await act(async () => settle(embeddedBrowserSettings({ browserEnabled: false })));
   expect(screen.getByRole("switch", { name: "让 MiniCode 控制内置浏览器" }).getAttribute("aria-checked")).toBe("true");
 });
 
@@ -287,4 +292,13 @@ it("shows actual missing completed files as deleted and does not open a nonexist
   expect(screen.getByRole("button", { name: /^deleted\.txt/ })).toHaveProperty("disabled", true);
   expect(screen.queryByRole("button", { name: "显示下载文件 deleted.txt" })).toBeNull();
   expect(downloadAction).not.toHaveBeenCalled();
+});
+
+it("hides the extensions entry when extensions.enabled=false and redirects legacy extensions route back to general settings", async () => {
+  useAppStore.setState({ browserSettingsSection: "extensions" });
+  render(<BrowserIntegrationTab />);
+  await waitFor(() => expect(useAppStore.getState().browserSettingsSection).toBe("general"));
+  expect(await screen.findByRole("switch", { name: "让 MiniCode 控制内置浏览器" })).toBeTruthy();
+  expect(screen.queryByText("扩展程序")).toBeNull();
+  expect(screen.queryByRole("button", { name: "管理扩展程序" })).toBeNull();
 });

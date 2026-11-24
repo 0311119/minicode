@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GeneralTab } from "./GeneralTab";
@@ -12,7 +13,7 @@ vi.mock("../hooks/usePluginsFeature", () => ({ usePluginsFeature: () => pluginsF
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ ...native, error: "" }) }));
 vi.mock("../hooks/useDesktopPreferenceTargets", () => ({ useDesktopPreferenceTargets: () => ({ targets: native.targets, error: "" }) }));
 vi.mock("../desktop/runtime", () => ({ isDesktop: () => true, desktop: () => ({ platformInfo: { platform: "win32" },
-  preferences: { initializeSidebarWidth: () => undefined, pickNotificationSound: native.pickNotificationSound, importNotificationSound: native.importNotificationSound, previewNotificationSound: native.previewNotificationSound,
+  preferences: { ...sidebarWidthHost, pickNotificationSound: native.pickNotificationSound, importNotificationSound: native.importNotificationSound, previewNotificationSound: native.previewNotificationSound,
     getStartupStatus: native.getStartupStatus, openStartupSettings: native.openStartupSettings },
   openExternal: native.openExternal, updates: {
   getStatus: () => Promise.resolve({ status: "unavailable" }), onStatus: () => () => {},

@@ -474,6 +474,44 @@ describe("SidebarRight activity", () => {
     expect(useAppStore.getState()).toMatchObject({ rightStackTab: "files", rightPanelOpen: true, draft: "Keep mixed close draft" });
   });
 
+  it.each(["conversation", "visibility", "settings"] as const)("retires deferred adjacent-tab focus when its %s owner changes", async (source) => {
+    const previousVisibility = { settingsOpen: useAppStore.getState().settingsOpen,
+      skillsMarketplaceOpen: useAppStore.getState().skillsMarketplaceOpen, projectsOpen: useAppStore.getState().projectsOpen };
+    useAppStore.setState({ conversationId: "deferred-owner-a", rightStackTab: "files", appMode: "cowork", settingsOpen: false,
+      skillsMarketplaceOpen: false, projectsOpen: false, draft: "Keep current owner draft" });
+    const { rerender } = render(<SidebarRight />);
+    const files = await screen.findByRole("tab", { name: "打开文件", exact: true });
+    act(() => useAppStore.getState().setRightStackTab("preview"));
+    await screen.findByRole("tab", { name: "打开预览", exact: true });
+    fireEvent.click(files);
+    let nextFrame = 0;
+    const frames = new Map<number, FrameRequestCallback>();
+    const request = vi.spyOn(window, "requestAnimationFrame").mockImplementation(callback => {
+      const id = ++nextFrame; frames.set(id, callback); return id;
+    });
+    const cancel = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(id => { frames.delete(id); });
+    const currentInput = document.createElement("textarea");
+    currentInput.value = "Keep current owner draft";
+    document.body.append(currentInput);
+    try {
+      fireEvent(window, new Event("close-tab"));
+      await waitFor(() => expect(screen.queryByRole("tab", { name: "打开文件", exact: true })).toBeNull());
+      expect(frames.size).toBeGreaterThan(0);
+      const [id, callback] = [...frames.entries()].at(-1)!;
+      if (source === "conversation") act(() => useAppStore.setState({ conversationId: "deferred-owner-b", rightStackTab: "tasks" }));
+      else if (source === "visibility") rerender(<SidebarRight visible={false} />);
+      else act(() => useAppStore.setState({ settingsOpen: true }));
+      currentInput.focus();
+      expect(() => act(() => callback(16))).not.toThrow();
+      expect(document.activeElement).toBe(currentInput);
+      expect(useAppStore.getState().draft).toBe("Keep current owner draft");
+      if (source !== "settings") expect(cancel).toHaveBeenCalledWith(id);
+    } finally {
+      currentInput.remove(); request.mockRestore(); cancel.mockRestore();
+      act(() => useAppStore.setState(previousVisibility));
+    }
+  });
+
   it("stops a pending close-other-tabs batch when its conversation changes", async () => {
     browserFixtureCount = 2;
     let finish!: (closed: boolean) => void;
@@ -1743,9 +1781,8 @@ describe("SidebarRight activity", () => {
 
     fireEvent.doubleClick(handle);
 
-    // The default width is capped at 640 (matching the reference panel); the
-    // old expectation encoded the uncapped height term of the previous formula.
-    expect(useAppStore.getState().rightSidebarWidth).toBe(640);
+    // With a 1260px workspace, the native default restores 760px.
+    expect(useAppStore.getState().rightSidebarWidth).toBe(760);
   });
 
   it("supports keyboard resizing from the right sidebar separator", () => {
@@ -1766,7 +1803,7 @@ describe("SidebarRight activity", () => {
     fireEvent.keyDown(handle, { key: "Enter" });
     expect(useAppStore.getState().rightSidebarWidth).toBe(908);
     fireEvent.doubleClick(handle);
-    expect(useAppStore.getState().rightSidebarWidth).toBe(640);
+    expect(useAppStore.getState().rightSidebarWidth).toBe(760);
   });
 
   it("keeps rendered width and separator bounds equal after the viewport shrinks", () => {

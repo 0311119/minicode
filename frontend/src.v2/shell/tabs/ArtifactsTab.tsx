@@ -174,14 +174,16 @@ function artifactIcon(item: ArtifactItem) {
 const panelStyle: React.CSSProperties = {
   display: 'grid',
   gap: 8,
+  fontFamily: 'var(--font-ui)',
+  fontWeight: 'var(--font-ui-weight, 430)',
 }
 
 const labelStyle: React.CSSProperties = {
   display: 'block',
   color: 'var(--text-primary)',
-  fontSize: 'var(--text-xs)',
-  lineHeight: 1.3,
-  fontWeight: "var(--fw-semibold)",
+  fontSize: 'var(--text-sm)',
+  lineHeight: 1.4,
+  fontWeight: 'var(--font-ui-weight, 430)',
   overflow: 'hidden',
   textOverflow: 'ellipsis',
   whiteSpace: 'nowrap',
@@ -191,8 +193,8 @@ const metaStyle: React.CSSProperties = {
   display: 'block',
   marginTop: 2,
   color: 'var(--text-muted)',
-  fontSize: "var(--text-3xs)",
-  lineHeight: 1.2,
+  fontSize: 'var(--text-xs)',
+  lineHeight: 1.35,
   overflow: 'hidden',
   textOverflow: 'ellipsis',
   whiteSpace: 'nowrap',

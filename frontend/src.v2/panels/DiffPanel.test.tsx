@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useAppStore } from "../stores";
+import { useAppStore, waitEditorDraftRecovery } from "../stores";
 import { sendClientCommand, sendClientCommandAwaitResult, sendPromptResponseCommand } from "../protocol/ws-outbox";
 import { showConfirm } from "../overlays/DialogService";
 import { DiffPanel } from "./DiffPanel";
@@ -21,6 +21,9 @@ import { toggleChangesPanel } from "../lib/changes-panel";
 import * as reviewHistory from "../lib/review-history";
 import * as codeReview from "../chat/codeReview";
 import { PanelVisibilityContext } from "../shell/panelVisibility";
+import { FileContentSearch } from "./FileContentSearch";
+import { searchFileContent } from "../protocol/file-content-search";
+import { useFileContentSearchHistory } from "./file-content-search-state";
 
 const commandIds = vi.hoisted(() => ({ next: 0 }));
 
@@ -53,6 +56,8 @@ vi.mock("../protocol/ws-outbox", () => ({
 vi.mock("../chat/diff/git-review-options", () => ({ readGitReviewOptions: vi.fn() }));
 vi.mock("../protocol/file-workspace", async importOriginal => ({ ...await importOriginal<typeof import("../protocol/file-workspace")>(),
   readFileWorkspaceApplyPatch: vi.fn(), readFileWorkspaceBranches: vi.fn(), readFileWorkspaceChanges: vi.fn() }));
+vi.mock("../protocol/file-content-search", async importOriginal => ({ ...await importOriginal<typeof import("../protocol/file-content-search")>(),
+  searchFileContent: vi.fn() }));
 
 vi.mock("../overlays/DialogService", () => ({
   showConfirm: vi.fn(),
@@ -416,6 +421,48 @@ describe("project drafts use the standalone Changes producer", () => {
 });
 
 describe("Files All changes repository ownership", () => {
+  it("uses the outside Source comparison actually loaded by Changes for search, without another Git read", async () => {
+    const executionCwd = "file:///source/original", selectedRoot = "file:///outside%20%E7%94%A8%E6%88%B7%20%23%25";
+    const owner = { scopeId: "conversation:conv-diff", conversationId: "conv-diff", executionCwd, browserRoot: selectedRoot, environmentId: "real-source" };
+    useFileContentSearchHistory.setState({ groups: [] });
+    vi.mocked(searchFileContent).mockReset().mockImplementation(async function* () { yield { type: "done", limited: false }; });
+    vi.mocked(readFileWorkspaceBranches).mockReset().mockResolvedValue(defaultOptions);
+    vi.mocked(readFileWorkspaceChanges).mockReset().mockImplementation(async (_owner, selection) => {
+      const path = selection.source === "staged" ? "docs/current.md" : "src/current.ts";
+      const content = `outside ${selection.source} content`;
+      const patch = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+${content}\n`;
+      return { ...selection, isGitRepo: true, loading: false, status: "success", diff: patch,
+        files: [{ path, patch, additions: 1, deletions: 1 }] };
+    });
+    useAppStore.setState({ conversationId: "conv-diff", workingDirectory: executionCwd, isConnected: true,
+      conversations: [{ id: "conv-diff", title: "Source", updatedAt: "", executionCwd }],
+      draft: "authored Source draft", attachments: [{ id: "keep", name: "keep.txt", type: "text/plain", size: 1, status: "ready" }],
+      editorTabs: [{ id: "dirty-source", path: "src/current.ts", content: "unsaved", original: "saved", loading: false }],
+      gitReviewRequest: { id: "source-priority-producer", path: "", section: "working", workspaceRoot: selectedRoot,
+        conversationId: "conv-diff", source: "unstaged", fileOwner: owner } });
+    await waitEditorDraftRecovery();
+    const before = useAppStore.getState();
+    const panel = render(<DiffPanel />);
+    await screen.findByText("outside unstaged content");
+    render(<FileContentSearch target={{ owner, root: selectedRoot, initialQuery: "needle" }} />);
+    await waitFor(() => expect(searchFileContent).toHaveBeenLastCalledWith(owner,
+      expect.objectContaining({ hostId: "real-source", roots: [selectedRoot], priorityFolders: ["/outside 用户 #%/src"] }), expect.any(AbortSignal)));
+    expect(readFileWorkspaceChanges).toHaveBeenCalledOnce();
+    chooseDiffSource("已暂存");
+    await waitFor(() => expect(searchFileContent).toHaveBeenLastCalledWith(owner,
+      expect.objectContaining({ priorityFolders: ["/outside 用户 #%/docs"] }), expect.any(AbortSignal)));
+    expect(readFileWorkspaceChanges).toHaveBeenCalledTimes(2);
+    panel.unmount();
+    fireEvent.change(screen.getByRole("combobox", { name: "在文件中查找" }), { target: { value: "next" } });
+    await waitFor(() => expect(searchFileContent).toHaveBeenLastCalledWith(owner,
+      expect.objectContaining({ query: "next", priorityFolders: ["/outside 用户 #%/docs"] }), expect.any(AbortSignal)));
+    expect(readFileWorkspaceChanges).toHaveBeenCalledTimes(2);
+    const state = useAppStore.getState();
+    expect(state.gitChanges).toBe(before.gitChanges); expect(state.editorTabs).toBe(before.editorTabs);
+    expect(state.attachments).toBe(before.attachments); expect(state.conversationWorkbenchStates).toBe(before.conversationWorkbenchStates);
+    expect(state).toMatchObject({ conversationId: "conv-diff", workingDirectory: executionCwd, draft: "authored Source draft" });
+  });
+
   it.each([null, "conv-diff"])("keeps an independent repository away from the active chat state (%s)", async conversationId => {
     const owner = { scopeId: conversationId ? `conversation:${conversationId}` : "home:C:/B", conversationId: null, executionCwd: "C:/B", browserRoot: "C:/B" };
     const patch = "diff --git a/foreign.ts b/foreign.ts\n--- a/foreign.ts\n+++ b/foreign.ts\n@@ -1 +1 @@\n-old\n+foreign content\n";

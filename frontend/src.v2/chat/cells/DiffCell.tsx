@@ -1,9 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
-import { ChevronDown } from "../../lib/icons";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { DiffFileChevron, DiffResourceIcon, DiffUndoIcon } from "../../lib/output-file-source-icons";
 import { DiffHoverPreview } from "./DiffHoverPreview";
 import type { DiffCellState, DiffFileChange } from "./cellTypes";
-import { diffCellTitle, diffFileChangeType } from "./diffCellLabels";
+import { diffCellTitle } from "./diffCellLabels";
 import { useAppStore } from "../../stores";
 import { useI18n } from "../../i18n";
 import { basename } from "../../lib/workspace-display";
@@ -18,7 +17,6 @@ import "./DiffCell.css";
 import { useTranscriptReadingPreference } from "../transcriptReadingState";
 import { loadMessageTurnDiff } from "../loadMessageTurnDiff";
 import { summarizeTurnDiff } from "../../lib/turn-diff";
-import { InlineDiff } from "../diff/InlineDiff";
 import { openWorkspaceFilePreview } from "../openAttachmentPreview";
 
 export function DiffCell({ cell, showActions = true, allowRevert = true, conversationId, workspaceRoot }: { cell: DiffCellState; showActions?: boolean; allowRevert?: boolean; conversationId?: string; workspaceRoot?: string }) {
@@ -179,7 +177,7 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
     }
   };
 
-  return (
+  const card = (
     <div className="diff-cell">
       <div className="diff-cell-header-row">
         {showActions && <button type="button" className="diff-cell-header-review-hit" aria-label="查看这一轮的变更"
@@ -222,12 +220,11 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
       </div>
       {cell.truncated && <span className="diff-cell-history-note">不完整历史Diff：保存的差异已截断，无法撤销。</span>}
       {diffError && <span className="diff-cell-history-error" role="alert">{diffError}</span>}
-      <div className="diff-cell-files">
+      {files.length > 1 && <div className="diff-cell-files">
         {visibleFiles.map((file, index) => <DiffFileSection key={`${ownerConversationId}:${cell.id}:${file.path || index}`} file={file} disabled={loadingDiff}
           readingKey={`diff-file:${cell.id}:${file.path || index}`}
-          onLoad={cell.deferredDiff ? () => void loadDiffFiles() : undefined}
           onOpen={showActions && (file.patch || cell.deferredDiff) ? event => openDiffFile(file.path, event) : undefined} />)}
-      </div>
+      </div>}
       {files.length > 3 && (
         <button
           type="button"
@@ -241,44 +238,30 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
       )}
     </div>
   );
+
+  return files.length === 1
+    ? <DiffHoverPreview file={files[0]} displayPath={files[0].path} disabled={loadingDiff}
+        onOpen={showActions ? event => openDiffFile(files[0].path, event) : undefined}
+        readingKey={`diff-file:${cell.id}:${files[0].path}`}>
+        {card}
+      </DiffHoverPreview>
+    : card;
 }
 
-function DiffFileSection({ file, onOpen, onLoad, disabled, readingKey }: {
-  file: DiffFileChange; onOpen?: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => void; onLoad?: () => void; disabled?: boolean; readingKey: string;
+function DiffFileSection({ file, onOpen, disabled, readingKey }: {
+  file: DiffFileChange; onOpen?: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => void; disabled?: boolean; readingKey: string;
 }) {
   const { locale } = useI18n();
-  const bodyId = useId();
-  const [expanded, setExpanded, userChanged] = useTranscriptReadingPreference(readingKey, false);
-  const changeType = diffFileChangeType(file);
-  const displayPath = changeType === "renamed" && file.oldPath
-    ? `${file.oldPath.split(/[\\/]/).pop()} → ${file.path.split(/[\\/]/).pop()}`
-    : file.path;
+  const contents = <>
+    <span className="diff-cell-file-path" title={file.path}><DiffFilePath path={file.path} /></span>
+    <span className="diff-cell-stats"><span className="diff-cell-added">+{file.additions.toLocaleString(locale)}</span><span className="diff-cell-removed">-{file.deletions.toLocaleString(locale)}</span></span>
+  </>;
   return <section className="diff-file-section">
-    <DiffHoverPreview file={file} displayPath={displayPath} disabled={disabled} onOpen={onOpen} readingKey={readingKey}>
-    <div className="diff-file-section-header" onClick={event => {
-      if (!(event.target as Element).closest("button")) onOpen?.(event);
-    }}>
-      <span className="diff-file-path-controls">
+    <DiffHoverPreview file={file} displayPath={file.path} disabled={disabled} onOpen={onOpen} readingKey={readingKey}>
       {onOpen
-        ? <button type="button" className="diff-cell-file-path" title={file.path} aria-label={displayPath} onClick={onOpen} disabled={disabled}><DiffFilePath path={displayPath} /></button>
-        : <span className="diff-cell-file-path" title={file.path}><DiffFilePath path={displayPath} /></span>}
-      {(file.patch || onLoad) && <button type="button" className="diff-file-toggle"
-        aria-label={`${expanded ? "收起" : "展开"} ${displayPath} 的差异`} aria-expanded={expanded} aria-controls={bodyId}
-        disabled={disabled && !expanded}
-        onClick={() => {
-          userChanged.current = true;
-          setExpanded(value => !value);
-          if (!expanded && !file.patch) onLoad?.();
-        }}>
-        <ChevronDown size={14} className="diff-file-disclosure" data-expanded={expanded} aria-hidden="true" />
-      </button>}
-      </span>
-      <span className="diff-cell-stats"><span className="diff-cell-added">+{file.additions.toLocaleString(locale)}</span><span className="diff-cell-removed">-{file.deletions.toLocaleString(locale)}</span></span>
-    </div>
+        ? <button type="button" className="diff-file-section-header" aria-label={file.path} onClick={onOpen} disabled={disabled}>{contents}</button>
+        : <div className="diff-file-section-header">{contents}</div>}
     </DiffHoverPreview>
-    {expanded && <div className="diff-file-section-body" id={bodyId} aria-busy={disabled && !file.patch}>
-      {file.patch && <InlineDiff patch={file.patch} filePath={file.path} readingKey={`${readingKey}:patch`} />}
-    </div>}
   </section>;
 }
 

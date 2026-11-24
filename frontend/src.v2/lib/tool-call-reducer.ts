@@ -210,18 +210,6 @@ export const mergeToolCallResultRecord = (
 
 const normalizedProjectionValue = (value: string | undefined): string => String(value || "").trim().toLowerCase();
 
-export const isImageViewToolRecord = (
-  record: Pick<ToolCallRecord, "name" | "activityKind" | "resultKind">,
-): boolean => {
-  const name = normalizedProjectionValue(record.name);
-  const activityKind = normalizedProjectionValue(record.activityKind);
-  const resultKind = normalizedProjectionValue(record.resultKind);
-  return name === "view_image"
-    || activityKind === "imageview"
-    || resultKind === "imageview"
-    || resultKind === "image_view";
-};
-
 export const isCommandToolRecord = (record: ToolCallRecord): boolean =>
   normalizedProjectionValue(record.activityKind) === "commandexecution"
   || normalizedProjectionValue(record.resultKind) === "command"
@@ -264,6 +252,18 @@ export const isWebSearchToolRecord = (record: ToolCallRecord): boolean =>
 export const isBrowserToolRecord = (record: ToolCallRecord): boolean => {
   const resultKind = normalizedProjectionValue(record.resultKind);
   return resultKind === "browser" || resultKind === "preview";
+};
+
+export const isImageViewToolRecord = (
+  record: Pick<ToolCallRecord, "name" | "activityKind" | "resultKind">,
+): boolean => {
+  const name = normalizedProjectionValue(record.name);
+  const activityKind = normalizedProjectionValue(record.activityKind);
+  const resultKind = normalizedProjectionValue(record.resultKind);
+  return name === "view_image"
+    || activityKind === "imageview"
+    || resultKind === "imageview"
+    || resultKind === "image_view";
 };
 
 const toFiniteNumber = (value: unknown): number => {

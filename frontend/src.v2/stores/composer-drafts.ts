@@ -1,6 +1,7 @@
 import type { AgentMode, AppStore, ChatMessage, ComposerAttachment, ComposerQuote, ComposerSlice, ConversationDraftContext, SkillContextRef } from "./types";
 import { normalizeWorkspaceRoot } from "../lib/workspace-path";
 import { draftWindowOwnerId } from "./draft-window-owner";
+import { committed, result } from "./indexedDB";
 import type { RichComposerDocument } from "../composer/rich-composer-document";
 
 export interface ComposerDraft {
@@ -156,20 +157,6 @@ function openDatabase(): Promise<IDBDatabase> {
       resolve(opened);
     };
     request.onerror = () => { database = undefined; reject(request.error); };
-  });
-}
-
-function committed(transaction: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    transaction.oncomplete = () => resolve();
-    transaction.onabort = () => reject(transaction.error);
-  });
-}
-
-function result<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
   });
 }
 

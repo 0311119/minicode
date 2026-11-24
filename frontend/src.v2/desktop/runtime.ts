@@ -187,7 +187,7 @@ export interface EmbeddedBrowserState {
   id: string;
   conversationId: string;
   conversation_id?: string;
-  type: "page" | "loading" | "updated" | "error" | "new-tab-request" | "closed" | "presentation-requested" | "find-result" | "find-request" | "print-request" | "numbered-shortcut" | "external-link-request";
+  type: "page" | "loading" | "updated" | "error" | "new-tab-request" | "closed" | "presentation-requested" | "find-result" | "find-request" | "print-request" | "numbered-shortcut" | "external-link-request" | "pointer-down";
   url: string;
   title: string;
   faviconUrl?: string;
@@ -251,11 +251,38 @@ export interface BrowserProfileImportResult {
   history: { status: "completed"; discovered: number; imported: number; skippedExisting: number; skippedInvalid: number; failed: number };
 }
 
-export interface EmbeddedBrowserSettings {
+export type BrowserUseResource = "origin" | "download" | "upload" | "webMcp" | "fullCdp";
+export type BrowserUsePermissionValue = "ask" | "allow" | "block";
+export type BrowserUseSitePermissionValue = BrowserUsePermissionValue | "default";
+export interface BrowserUseSettings {
+  iabHistoryApprovalMode: "alwaysAsk" | "neverAsk" | "disabled";
+  fullCdpAccessEnabled: boolean;
+  webMcpEnabled: boolean;
+  defaults: Record<BrowserUseResource, BrowserUsePermissionValue>;
+  sites: Array<{ origin: string; values: Record<BrowserUseResource, BrowserUseSitePermissionValue> }>;
+}
+export type BrowserUseSettingsMutation =
+  | { operation: "preferences"; iabHistoryApprovalMode?: BrowserUseSettings["iabHistoryApprovalMode"]; fullCdpAccessEnabled?: boolean; webMcpEnabled?: boolean }
+  | { operation: "default"; resource: BrowserUseResource; value: BrowserUsePermissionValue }
+  | { operation: "site"; origin: string; values: Partial<Record<BrowserUseResource, BrowserUseSitePermissionValue>> }
+  | { operation: "remove"; origin: string };
+export interface EmbeddedBrowserSettingsPatch {
   downloadDirectory?: string | null;
   browserEnabled?: boolean;
   deviceToolbarAlwaysOnNewTabs?: boolean;
-  downloadPolicy: "block" | "ask" | "allow";
+  promptForDownloadLocation?: boolean;
+  browserUse?: BrowserUseSettingsMutation;
+  origin?: string;
+  permission?: string;
+  allowed?: boolean;
+}
+export interface EmbeddedBrowserSettings {
+  downloadDirectory: string | null;
+  browserEnabled: boolean;
+  deviceToolbarAlwaysOnNewTabs: boolean;
+  promptForDownloadLocation: boolean;
+  browserUse: BrowserUseSettings;
+  extensions: { enabled: boolean };
   origin: string;
   permissions: string[];
 }
@@ -284,11 +311,7 @@ export interface BrowserContact {
 export interface BrowserSitePermissions { origin: string; permissions: string[] }
 export type NotificationSound = "default" | "classic" | "none" | { fileName: string; name: string };
 
-export interface EmbeddedBrowserSettingsSnapshot {
-  downloadDirectory?: string | null;
-  browserEnabled: boolean;
-  deviceToolbarAlwaysOnNewTabs: boolean;
-  downloadPolicy: EmbeddedBrowserSettings["downloadPolicy"];
+export interface EmbeddedBrowserSettingsSnapshot extends Omit<EmbeddedBrowserSettings, "origin" | "permissions"> {
   sitePermissions: Record<string, string[]>;
 }
 
@@ -349,7 +372,8 @@ export interface OpenPreferredPathOptions {
   persistPreferredTargetPath?: string;
   column?: number;
 }
-export type ManagedSettingsTarget = { kind: "config"; workspaceRoot?: string; scopeId?: string; sessionId?: string; conversationId?: string }
+export type ManagedSettingsTarget = { kind: "config"; hostId?: string; workspaceRoot?: string | null; scopeId?: string;
+    editorWorkspaceRoot?: string; sessionId?: string; conversationId?: string }
   | { kind: "import-item"; importId: string; itemId: string; workspaceRoot?: string; sessionId?: string; conversationId?: string }
   | { kind: "data"; workspaceRoot?: string }
   | { kind: "hook"; hookKey: string; workspaceRoot?: string };
@@ -457,8 +481,13 @@ export interface WindowAppearanceState {
   theme: "light" | "dark";
 }
 
-export interface DictationHotkeyState { available: boolean; holdHotkey: string; toggleHotkey: string; error: string }
-export interface NativeDictationEvent { action: "start" | "stop" | "cancel"; token: string; targetKind: "composer" | "external" }
+export interface DictationHotkeyState { available: boolean; holdHotkey: string; toggleHotkey: string; listenerStatus?: "disabled" | "starting" | "ready" | "permission-denied" | "stopped"; error: string }
+export type DictationPermission = "microphone" | "inputMonitoring" | "accessibility";
+export interface DictationSetupState {
+  supported: boolean; holdHotkey: string; microphone: string; inputMonitoring: "granted" | "denied" | "unavailable"; accessibility: boolean;
+}
+export type DictationEnableResult = { success: true } | { success: false; reason: "permissions-required" | "shortcut-conflict" | "shortcut-not-ready"; error?: string };
+export interface NativeDictationEvent { action: "start" | "confirm" | "stop" | "cancel"; token: string; targetKind: "composer" | "external" | "trial"; pendingConfirmation?: boolean }
 
 export type AppshotHotkey = "DoubleCommand" | "DoubleOption" | "DoubleShift";
 export interface AppshotTarget {
@@ -514,8 +543,9 @@ export type AppshotCaptureEvent = { id: string } & (
   | { phase: "failed"; error: string }
 );
 export type DesktopVoiceClaim = { claimId: string; hostId: string; captureScreenContext: boolean; transferVoiceCall: boolean };
-export interface PersonalizationHost { id: string; displayName: string; kind: "local" | "ssh" | "wsl" }
-export type PersonalizationAction = "read-memory" | "update-memory" | "read-instructions" | "update-instructions" | "reset-memory";
+export interface SettingsHost { id: string; displayName: string; kind: "local" | "ssh" | "wsl"; color?: RemoteConnectionColor | null }
+export type SettingsAction = "read-memory" | "update-memory" | "read-instructions" | "update-instructions" | "reset-memory"
+  | "read-config" | "update-config";
 export type DesktopVoiceRequest = { type: "cancel"; requestId: string } | {
   type: "capture" | "prepare" | "stop" | "start"; requestId: string; claimId: string; callId: string;
   threadId?: string; transferId?: string; context?: string; capability?: import("../protocol/realtime-types").RealtimeCapability;
@@ -531,10 +561,6 @@ export interface MiniCodeDesktop {
     update(snapshot: DesktopTaskPresence): Promise<void>;
     clear(): Promise<void>;
   };
-  personalizations?: {
-    listHosts(): Promise<PersonalizationHost[]>;
-    request(hostId: string, action: PersonalizationAction, payload?: unknown): Promise<unknown>;
-  };
   realtimeVoice?: {
     claim(payload: { threadId: string; transferId?: string }): Promise<DesktopVoiceClaim>;
     update(payload: { claimId: string; phase: "active" | "stopping" }): Promise<void>;
@@ -545,21 +571,37 @@ export interface MiniCodeDesktop {
   };
   dictation?: {
     getLocalRuntime(): Promise<{ apiBaseUrl: string; runtimeToken: string; revision: number }>;
+    getPreferences(): Promise<DictationPreferences>;
     openProviderSettings(): Promise<true>;
     consumeProviderSettings(): Promise<boolean>;
     migratePreferences(legacy: DictationPreferences): Promise<DesktopPreferences>;
     get(): Promise<DictationHotkeyState>;
+    getSetup(): Promise<DictationSetupState>;
+    openSetup(): Promise<void>;
+    requestPermission(permission: DictationPermission): Promise<DictationSetupState>;
+    enable(): Promise<DictationEnableResult>;
     configure(patch: Partial<Pick<DictationHotkeyState, "holdHotkey" | "toggleHotkey">>): Promise<DictationHotkeyState>;
     suspend(value: boolean): Promise<void>;
+    captureShortcut(value: boolean): Promise<void>;
+    started(token: string): Promise<boolean>;
     insert(token: string, text: string): Promise<boolean>;
     complete(token: string): Promise<void>;
     onEvent(callback: (event: NativeDictationEvent) => void): () => void;
     onState(callback: (state: DictationHotkeyState) => void): () => void;
+    onCapture(callback: (result: { value?: string | null; error?: string }) => void): () => void;
   };
   mcpAppSandbox: {
     prepare(frameUrl: string): Promise<{ id: string; src: string; partition: string }>;
     release(id: string): Promise<void>;
     clearData(): Promise<void>;
+  };
+  visualizationSandbox?: {
+    registration(): Promise<{ messagePorts: boolean; ordinaryVisualization: boolean }>;
+    prepare(request: { sandboxId: string; initId: string; scopeId: string; locale: string }): Promise<{
+      id: string; sandboxId: string; initId: string; src: string; origin: string; partition: string;
+    }>;
+    release(id: string): Promise<void>;
+    consumeUserGesture(request: { sandboxId: string; initId: string }): Promise<boolean>;
   };
   browserPersonalData: {
     listPasswords(): Promise<BrowserPersonalDataState>;
@@ -669,7 +711,11 @@ export interface MiniCodeDesktop {
   openExternal(target: string): Promise<boolean>;
   openPath(target: string): Promise<boolean>;
   revealPath(target: string): Promise<boolean>;
-  settings: { openTarget(request: ManagedSettingsTarget): Promise<ManagedSettingsOpenResult> };
+  settings: {
+    listHosts(): Promise<SettingsHost[]>;
+    request(hostId: string, action: SettingsAction, payload?: unknown): Promise<unknown>;
+    openTarget(request: ManagedSettingsTarget): Promise<ManagedSettingsOpenResult>;
+  };
   skills: {
     reveal(request: { path: string; workspaceRoot: string }): Promise<boolean>;
   };
@@ -748,7 +794,8 @@ export interface MiniCodeDesktop {
     runAction(payload: { id: string; conversationId: string; action: "back" | "forward" | "reload" | "stop" | "focus" }): Promise<boolean>;
     inspect(payload: { id: string; conversationId: string; kind: "console" | "network" | "element" | "region" }): Promise<EmbeddedBrowserInspectionResult>;
     getSettings(payload: { url: string }): Promise<EmbeddedBrowserSettings>;
-    setSettings(payload: { browserEnabled?: boolean; deviceToolbarAlwaysOnNewTabs?: boolean; downloadDirectory?: string | null; downloadPolicy?: "block" | "ask" | "allow"; origin?: string; permission?: string; allowed?: boolean }): Promise<EmbeddedBrowserSettings>;
+    setSettings(payload: EmbeddedBrowserSettingsPatch): Promise<EmbeddedBrowserSettings>;
+    validateBrowserUseOrigin(origin: string): Promise<string | null>;
     onSettingsChanged(callback: (settings: EmbeddedBrowserSettingsSnapshot) => void): () => void;
     clearSiteData(payload: { id: string; conversationId: string }): Promise<boolean>;
     close(payload: { id: string; conversationId: string }): Promise<boolean>;
@@ -758,6 +805,9 @@ export interface MiniCodeDesktop {
 }
 
 export type DesktopWindowCloseSource = "button" | "keyboard";
+export interface DesktopCloseTabDetail {
+  source?: DesktopWindowCloseSource;
+}
 
 export type DesktopPickedAttachment = { kind: "folder"; name: string; path: string }
   | { kind: "file"; name: string; path: string; bytes: Uint8Array; lastModified: number };
@@ -776,13 +826,17 @@ export interface MiniQuickChatDesktop {
 }
 
 declare global {
+  interface WindowEventMap {
+    "close-tab": CustomEvent<DesktopCloseTabDetail | undefined>;
+  }
   interface Window {
     __MINICODE_RUNTIME__?: {
       windowKind?: "mini-quick-chat";
       windowOwnerId?: string;
       windowInstanceId?: string;
       windowBindingToken?: string;
-      initialNavigation?: { conversationId: string | null; popout?: boolean; workspaceRoot?: string; restoreLastConversation?: boolean } | null;
+      initialNavigation?: { conversationId: string | null; popout?: boolean; workspaceRoot?: string; restoreLastConversation?: boolean;
+        settingsTarget?: { scopeId: string } } | null;
       apiBaseUrl?: string;
       wsBaseUrl?: string;
       runtimeToken?: string;
@@ -1136,13 +1190,16 @@ export const revealRegisteredSkill = (request: { path: string; workspaceRoot: st
 };
 export const openManagedSettingsTarget = (request: ManagedSettingsTarget) => {
   if (!requireDesktopShell("打开配置和应用数据")) return undefined;
-  const owner = request.workspaceRoot ?? workspaceViewRoot();
+  const owner = request.kind === "config" ? workspaceViewRoot() : request.workspaceRoot ?? workspaceViewRoot();
+  const sameHost = request.kind !== "config" || (request.hostId ?? runtime()?.remoteHost?.id ?? "local") === (runtime()?.remoteHost?.id ?? "local");
   return (async () => {
     const { useAppStore } = await import("../stores");
     const { getWebSocket } = await import("../hooks/useWebSocket");
     const sessionId = getWebSocket()?.sessionId;
-    const capturedRequest = request.kind === "config" || request.kind === "import-item"
-      ? { ...request, sessionId, conversationId: useAppStore.getState().conversationId ?? "" } : request;
+    const capturedRequest = request.kind === "config"
+      ? sameHost ? { ...request, editorWorkspaceRoot: owner, sessionId, conversationId: useAppStore.getState().conversationId ?? "" }
+        : { kind: "config" as const, hostId: request.hostId, workspaceRoot: null, scopeId: request.scopeId }
+      : request.kind === "import-item" ? { ...request, sessionId, conversationId: useAppStore.getState().conversationId ?? "" } : request;
     const result = await desktop()!.settings.openTarget(capturedRequest);
     if (result === true) return true as const;
     const state = useAppStore.getState();
@@ -1232,15 +1289,8 @@ export const embeddedBrowserGetSettings = (url: string) => desktop()?.embeddedBr
 export const embeddedBrowserFileUrl = (path: string) => desktop()!.embeddedBrowser.fileUrl(path);
 export const onEmbeddedBrowserSettingsChanged = (callback: (settings: EmbeddedBrowserSettingsSnapshot) => void) =>
   desktop()?.embeddedBrowser.onSettingsChanged(callback);
-export const embeddedBrowserSetSettings = (payload: {
-  downloadDirectory?: string | null;
-  browserEnabled?: boolean;
-  deviceToolbarAlwaysOnNewTabs?: boolean;
-  downloadPolicy?: "block" | "ask" | "allow";
-  origin?: string;
-  permission?: string;
-  allowed?: boolean;
-}) => desktop()?.embeddedBrowser.setSettings(payload);
+export const embeddedBrowserSetSettings = (payload: EmbeddedBrowserSettingsPatch) => desktop()?.embeddedBrowser.setSettings(payload);
+export const embeddedBrowserValidateUseOrigin = (origin: string) => desktop()?.embeddedBrowser.validateBrowserUseOrigin(origin);
 export const embeddedBrowserClearSiteData = (conversationId: string, id: string) =>
   desktop()?.embeddedBrowser.clearSiteData({ id, conversationId });
 export const embeddedBrowserClose = (conversationId: string, id: string) =>

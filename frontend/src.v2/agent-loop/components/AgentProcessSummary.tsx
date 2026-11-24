@@ -1,4 +1,4 @@
-import { CircleAlert } from "lucide-react";
+import { CircleAlert } from "../../lib/icons";
 import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
 import type { AgentTurnStatus } from "../projection/project-turn";
 import { useSharedSecondTick } from "../../lib/shared-tick";

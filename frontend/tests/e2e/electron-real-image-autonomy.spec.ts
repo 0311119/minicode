@@ -6,6 +6,8 @@ import { createRequire } from "node:module";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { electronFrontendEnv, frontendFile } from "./electron-fixtures";
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const enabled = process.env.MINICODE_REAL_IMAGE_AUTONOMY === "1";
@@ -36,7 +38,7 @@ test("configured real model chooses the documented external image API and projec
   const shim = path.join(profile, "inactive-entry.cjs"); await writeFile(shim, `const {app,BrowserWindow}=require('electron'); app.commandLine.appendSwitch('disable-renderer-backgrounding'); BrowserWindow.prototype.show=function(){this.showInactive()}; BrowserWindow.prototype.focus=function(){}; require(${JSON.stringify(path.join(root, "desktop/main.js"))});`);
   const { ELECTRON_RUN_AS_NODE: _node, ...environment } = process.env;
   const app = await electron.launch({ executablePath: createRequire(path.join(root, "desktop/package.json"))("electron"), args: [shim], cwd: path.join(root, "desktop"), env: {
-    ...environment, MINICODE_USER_DATA_DIR: profile, MINICODE_STATE_ROOT: profile, MINICODE_CONFIG_DIR: path.join(profile, "config"), MINICODE_BACKEND_PORT: String(await freePort()), MINICODE_FRONTEND_URL: "", MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",
+    ...environment, MINICODE_USER_DATA_DIR: profile, MINICODE_STATE_ROOT: profile, MINICODE_CONFIG_DIR: path.join(profile, "config"), MINICODE_BACKEND_PORT: String(await freePort()), ...electronFrontendEnv(), MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",
     MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "absent-system.toml"), MINICODE_REQUIREMENTS_FILE: path.join(profile, "absent-requirements.toml"), MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"),
     LLM_PROVIDER: provider, OPENAI_API_KEY: provider === "openai" ? process.env.MINICODE_REAL_IMAGE_KEY || "" : "", OPENAI_BASE_URL: provider === "openai" ? configuration.base_url : "", OPENAI_MODEL: provider === "openai" ? configuration.model : "",
     CUSTOM_API_KEY: provider === "custom" ? process.env.MINICODE_REAL_IMAGE_KEY || "" : "", CUSTOM_BASE_URL: provider === "custom" ? configuration.base_url : "", CUSTOM_MODEL: provider === "custom" ? configuration.model : "", CUSTOM_WIRE_API: provider === "custom" ? configuration.wire_api : "",
@@ -50,7 +52,7 @@ test("configured real model chooses the documented external image API and projec
   let failure: unknown, owner = "", passed = false; const started = Date.now();
   try {
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
-    expect(page.url()).toContain("/dist/index.html");
+    expect(page.url()).toBe(pathToFileURL(frontendFile()).href);
     png = await page.evaluate(() => { const canvas = document.createElement("canvas"); canvas.width = 480; canvas.height = 300; const context = canvas.getContext("2d")!; context.fillStyle = "#6d5efc"; context.fillRect(0, 0, 480, 300); context.fillStyle = "#2cccb9"; context.fillRect(150, 75, 180, 150); return canvas.toDataURL("image/png").split(",")[1]; });
     await page.evaluate(workspace => (window as any).__zustandStore.getState().createConversation({ bindWorkspace: true, workspaceRoot: workspace, appMode: "cowork" }), workspace);
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId)).toBeTruthy(); owner = await page.evaluate(() => (window as any).__zustandStore.getState().conversationId);

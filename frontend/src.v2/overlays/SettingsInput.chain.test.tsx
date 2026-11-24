@@ -7,6 +7,7 @@ vi.mock("./ToastContainer", () => ({ pushToast: vi.fn() }));
 import { useAppStore } from "../stores";
 import { LS } from "../stores/shared-helpers";
 import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
+import { resolveShortcutKeymap } from "../lib/shortcut-keymap";
 import { defaultWorkbenchPreferences } from "../lib/workbench-preferences";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { AppearanceTab } from "./AppearanceTab";
@@ -23,7 +24,7 @@ beforeEach(() => {
   useAppStore.setState({ themeMode: "dark", resolvedTheme: "dark", textScale: 1, codeTextScale: 1, codeFontBase: 12, reducedMotion: false,
     reducedMotionPreference: "system", pointerCursors: false, diffMarkerStyle: "color",
     workbenchPreferences: { ...defaultWorkbenchPreferences },
-    shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS }, settingsOpen: true, settingsTab: "shortcuts",
+    shortcutKeymap: [], shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS }, settingsOpen: true, settingsTab: "shortcuts",
     shortcutsHelpOpen: false, commandPaletteOpen: false, quickOpenVisible: false, skillsMarketplaceOpen: false,
     liveArtifactsOpen: false, agentEditorOpen: false, sendShortcut: "enter" });
   useAppStore.getState().setThemeMode("dark");
@@ -144,8 +145,9 @@ it("keeps recording through IME events and distinguishes letters, function keys 
   expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(["Mod+K"]);
   expect(recorder.getAttribute("data-shortcut-recording")).toBe("true");
   fireEvent.keyDown(recorder, { key: "F", code: "KeyF" });
-  expect(screen.getByRole("alert").textContent).toContain("功能键");
-  fireEvent.keyDown(recorder, { key: "F8", code: "F8", shiftKey: true });
+  expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(["F"]);
+  fireEvent.click(screen.getByRole("button", { name: "编辑 命令面板" }));
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "编辑 命令面板" }), { key: "F8", code: "F8", shiftKey: true });
   expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(["Shift+F8"]);
   fireEvent.click(screen.getByRole("button", { name: "编辑 命令面板" }));
   fireEvent.keyDown(screen.getByRole("textbox", { name: "编辑 命令面板" }), { key: "Delete", code: "Delete", ctrlKey: true });
@@ -172,16 +174,22 @@ it("captures a search chord without starting a chat, and edits or cancels each b
   expect(useAppStore.getState().shortcutBindings.newConversation).toEqual(["Mod+N", "Mod+Shift+Y"]);
   fireEvent.click(screen.getAllByRole("button", { name: "删除 新聊天 快捷键" })[0]);
   expect(useAppStore.getState().shortcutBindings.newConversation).toEqual(["Mod+Shift+Y"]);
-  expect(JSON.parse(localStorage.getItem(LS.shortcutBindings)!)).toMatchObject({ newConversation: ["Mod+Shift+Y"] });
+  const savedKeymap = JSON.parse(localStorage.getItem(LS.shortcutBindings)!);
+  expect(Array.isArray(savedKeymap) && savedKeymap.length > 0).toBe(true);
+  expect(resolveShortcutKeymap(savedKeymap).newConversation).toEqual(["Mod+Shift+Y"]);
 });
 
 it("shows current bindings and send behavior in the actual help dialog", () => {
   useAppStore.setState({ shortcutsHelpOpen: true, sendShortcut: "mod-enter", shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS, commandPalette: ["Mod+Shift+K"], settings: [] } });
   render(<KeyboardShortcutsHelp />);
   const dialog = screen.getByRole("dialog", { name: "快捷键" });
+  expect(dialog.classList.contains("mc-shortcuts-help-dialog")).toBe(true);
+  const helpSearch = within(dialog).getByRole("textbox", { name: "搜索快捷键" });
+  expect(helpSearch.closest(".mc-shortcuts-help-search")).toBeTruthy();
   expect(within(dialog).getByText("Ctrl + Shift + K")).toBeTruthy();
   expect(within(dialog).queryByText("设置")).toBeNull();
   expect(within(dialog).getByText("发送消息").nextElementSibling?.textContent).toBe("Ctrl/Cmd + Enter");
+  expect(within(dialog).getByText("Ctrl/Cmd + Enter").classList.contains("mc-kbd")).toBe(true);
   fireEvent.keyDown(dialog, { key: "Escape" });
   expect(useAppStore.getState().shortcutsHelpOpen).toBe(false);
 });

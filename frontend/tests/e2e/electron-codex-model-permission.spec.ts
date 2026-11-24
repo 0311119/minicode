@@ -6,6 +6,8 @@ import { createServer as portServer } from "node:net";
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { electronFrontendEnv, pythonExecutable, frontendFile } from "./electron-fixtures";
 
 type Fact = Record<string, any>;
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -80,8 +82,8 @@ class DesktopRun {
     this.provider.phase = this.phase;
     this.app = await _electron.launch({ executablePath: createRequire(path.join(root, "desktop/package.json"))("electron"),
       args: [path.join(import.meta.dirname, "fixtures/offscreen-desktop.cjs")], cwd: path.join(root, "desktop"),
-      env: { ...environment, MINICODE_USER_DATA_DIR: this.profile, MINICODE_BACKEND_PORT: String(await freePort()), MINICODE_FRONTEND_URL: "",
-        MINICODE_PYTHON: path.join(root, process.platform === "win32" ? ".venv/Scripts/python.exe" : ".venv/bin/python"),
+      env: { ...environment, MINICODE_USER_DATA_DIR: this.profile, MINICODE_BACKEND_PORT: String(await freePort()), ...electronFrontendEnv(),
+        MINICODE_PYTHON: pythonExecutable(),
         MINICODE_DISABLE_HARDWARE_ACCELERATION: "1", MINICODE_SYSTEM_CONFIG_FILE: path.join(this.profile, "absent-system.toml"),
         MINICODE_REQUIREMENTS_FILE: path.join(this.profile, "absent-requirements.toml"), MINICODE_MANAGED_SETTINGS_DIR: path.join(this.profile, "managed"),
         LLM_PROVIDER: "custom", CUSTOM_API_KEY: "fixture-model-control", CUSTOM_BASE_URL: "", CUSTOM_MODEL: "", CUSTOM_WIRE_API: "chat", CUSTOM_REASONING_EFFORT: "", CUSTOM_SMALL_FAST_MODEL: "",
@@ -96,8 +98,9 @@ class DesktopRun {
     const cdp = await this.page.context().newCDPSession(this.page); await cdp.send("Network.enable");
     cdp.on("Network.webSocketFrameReceived", ({ response }) => { if (response.opcode === 1) this.wire.push({ phase, at: new Date().toISOString(), ...JSON.parse(response.payloadData) }); });
     cdp.on("Network.webSocketFrameSent", ({ response }) => { if (response.opcode === 1) this.wire.push({ phase, at: new Date().toISOString(), outbound: true, ...JSON.parse(response.payloadData) }); });
+    await this.page.waitForLoadState("load");
     await expect.poll(() => this.page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
-    expect(this.page.url()).toContain("/dist/index.html");
+    expect(this.page.url()).toBe(pathToFileURL(frontendFile()).href);
     await this.checkHidden();
   }
   async state(): Promise<Fact> {
@@ -125,10 +128,13 @@ class DesktopRun {
     const mark = this.wire.length;
     // Fixture setup uses the existing production action: it issues conversation.create through the real outbox/WS/repository.
     // Model/effort/permission changes and later conversation navigation use visible UI controls only. No setState or fake events.
-    await this.page.evaluate(workspace => (window as any).__zustandStore.getState().createConversation({ bindWorkspace: true, workspaceRoot: workspace, appMode: "cowork" }), this.workspace);
-    await this.semantic(mark, "conversation.create", "conversation.create");
-    await expect.poll(() => this.state().then(state => Boolean(state.owner) && path.resolve(state.workspace).toLowerCase() === path.resolve(this.workspace).toLowerCase())).toBe(true);
-    return (await this.state()).owner as string;
+    await this.page.evaluate(workspace => {
+      void (window as any).__zustandStore.getState().createConversation({ bindWorkspace: true, workspaceRoot: workspace, appMode: "cowork" });
+    }, this.workspace);
+    const created = await this.semantic(mark, "conversation.create", "conversation.create");
+    await expect.poll(() => this.state().then(state => ({ owner: state.owner, workspace: path.resolve(state.workspace).toLowerCase() })))
+      .toEqual({ owner: created.conversation_id, workspace: path.resolve(this.workspace).toLowerCase() });
+    return created.conversation_id as string;
   }
   async rename(title: string) {
     const mark = this.wire.length;

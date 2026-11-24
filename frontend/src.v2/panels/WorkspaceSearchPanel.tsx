@@ -2,7 +2,7 @@ import { useI18n } from "../i18n";
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type * as Monaco from "monaco-editor";
 import { createPortal } from "react-dom";
-import { ArrowLeft, Search, X } from "lucide-react";
+import { ArrowLeft, Search, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { editorWorkspaceKey, normalizeEditorPath } from "../stores/shared-helpers";
 import { normalizeWorkspacePath, workspacePathWithin, workspaceRootsEqual } from "../lib/workspace-path";
@@ -14,9 +14,8 @@ import { loadMiniCodeEditorFeatures } from "./monacoEditorFeatures";
 import { defineMiniCodeMonacoTheme, miniCodeMonacoThemeName } from "./monacoTheme";
 import { guessLanguageFromPath } from "../lib/monaco-colorize";
 import { useOwnedDiffModelCleanup } from "../components/useOwnedDiffModelCleanup";
-import { workspaceFileAbsolutePath } from "../protocol/file-workspace";
-import { fileIcon } from "../lib/file-icons";
 import type { WorkspaceFileSearchTarget } from "../stores/types";
+import { FileContentSearch } from "./FileContentSearch";
 import "./WorkspaceSearchPanel.css";
 
 const NativeDiff = lazy(async () => {
@@ -52,23 +51,19 @@ function ReplacementDiff({ file, theme, scale }: { file: { path: string; before:
 
 export function WorkspaceSearchPanel({ onNavigate, target }: { onNavigate?: () => void; target?: WorkspaceFileSearchTarget }) {
   const directory = useAppStore((state) => state.workingDirectory);
-  const workspace = target?.root ?? directory;
-  const key = target ? JSON.stringify([target.owner, workspace]) : editorWorkspaceKey(workspace);
-  return <SearchWorkspace key={key} sessionKey={key} workspace={workspace} target={target} onNavigate={onNavigate} />;
+  if (target) return <FileContentSearch target={target} onNavigate={onNavigate} />;
+  const key = editorWorkspaceKey(directory);
+  return <SearchWorkspace key={key} sessionKey={key} workspace={directory} onNavigate={onNavigate} />;
 }
 
-function SearchWorkspace({ workspace, sessionKey: key, target, onNavigate }: { workspace: string; sessionKey: string; target?: WorkspaceFileSearchTarget; onNavigate?: () => void }) {
+function SearchWorkspace({ workspace, sessionKey: key, onNavigate }: { workspace: string; sessionKey: string; onNavigate?: () => void }) {
   const { t: tr } = useI18n();
-  const [session, setSession] = useState(() => {
-    const value = sessions.get(key) ?? initialSession();
-    return target?.initialQuery === undefined ? value : { ...value, options: { ...value.options, query: target.initialQuery } };
-  });
+  const [session, setSession] = useState(() => sessions.get(key) ?? initialSession());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [preview, setPreview] = useState(false);
   const [previewPath, setPreviewPath] = useState("");
   const [applied, setApplied] = useState(false);
-  const [activeMatch, setActiveMatch] = useState(0);
   const queryInput = useRef<HTMLInputElement>(null);
   const request = useRef<AbortController | null>(null);
   const dialog = useFocusTrap(preview);
@@ -79,7 +74,6 @@ function SearchWorkspace({ workspace, sessionKey: key, target, onNavigate }: { w
   const option = (changes: Partial<WorkspaceSearchOptions>) => {
     request.current?.abort(); request.current = null;
     update({ options: { ...session.options, ...changes }, result: null, selected: new Set() });
-    setActiveMatch(0);
     setBusy(false); setPreview(false); setApplied(false); setError("");
   };
   const files = session.result?.files ?? [];
@@ -91,19 +85,18 @@ function SearchWorkspace({ workspace, sessionKey: key, target, onNavigate }: { w
     const controller = new AbortController(); request.current = controller;
     setBusy(true); setError(""); setApplied(false);
     const state = useAppStore.getState();
-    const buffers = target ? [] : state.editorTabs.filter((tab) => !tab.loading && !tab.error && !tab.largeFile).filter((tab) => {
+    const buffers = state.editorTabs.filter((tab) => !tab.loading && !tab.error && !tab.largeFile).filter((tab) => {
       const path = normalizeWorkspacePath(tab.path);
       return workspacePathWithin(path.startsWith("/") || /^[A-Za-z]:\//.test(path) ? path : `${workspace}/${path}`, workspace);
     }).map((tab) => ({ path: normalizeEditorPath(tab.path, workspace), content: tab.content, original: tab.original, content_hash: tab.contentHash ?? "", read_only: Boolean(tab.readOnly) }));
     try {
-      const result = await searchWorkspaceText(workspace, session.options, buffers, controller.signal, target?.owner);
-      if (controller.signal.aborted || !target && !workspaceRootsEqual(workspace, useAppStore.getState().workingDirectory)) return;
+      const result = await searchWorkspaceText(workspace, session.options, buffers, controller.signal);
+      if (controller.signal.aborted || !workspaceRootsEqual(workspace, useAppStore.getState().workingDirectory)) return;
       update({ result, selected: new Set(result.files.filter((file) => !file.read_only).flatMap((file) => file.matches.map((match) => match.id))) });
     } catch (caught) {
       if (!controller.signal.aborted) setError(caught instanceof Error ? caught.message : String(caught));
     } finally { if (request.current === controller) setBusy(false); }
   };
-  useEffect(() => { if (target) void search(); }, [target, session.options]);
   const select = (ids: string[], checked: boolean) => { const selected = new Set(session.selected); for (const id of ids) checked ? selected.add(id) : selected.delete(id); update({ selected }); setApplied(false); };
   const apply = async () => {
     setBusy(true); setError("");
@@ -111,43 +104,6 @@ function SearchWorkspace({ workspace, sessionKey: key, target, onNavigate }: { w
     catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); }
     finally { setBusy(false); }
   };
-  if (target) {
-    const matches = files.flatMap(file => file.matches.map(match => ({ file, match })));
-    const open = (index: number) => {
-      const value = matches[index];
-      if (!value) return;
-      const { file, match } = value;
-      useAppStore.getState().openWorkspaceFileTab(target.owner,
-        workspaceFileAbsolutePath({ ...target.owner, browserRoot: workspace }, file.path), file.path.split("/").at(-1), match.line,
-        { workspaceRoot: workspace, column: match.column, endLine: match.end_line, endColumn: match.end_column, transient: true });
-      onNavigate?.();
-    };
-    return <section className="mc-file-content-search" aria-label={tr("在文件中搜索")}>
-      <label className="mc-file-content-search-input"><Search size={16} /><input ref={queryInput} className="command-palette-input" role="combobox"
-        aria-label={tr("在文件中搜索")} aria-expanded="true" aria-controls="file-content-search-results" aria-autocomplete="list"
-        aria-activedescendant={matches[activeMatch] ? `file-content-match-${activeMatch}` : undefined}
-        placeholder={tr("在文件中搜索")} value={session.options.query} onChange={event => option({ query: event.target.value })}
-        onKeyDown={event => {
-          if (event.nativeEvent.isComposing) return;
-          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-            event.preventDefault(); setActiveMatch(value => matches.length ? (value + (event.key === "ArrowDown" ? 1 : -1) + matches.length) % matches.length : 0);
-          } else if (event.key === "Enter") { event.preventDefault(); open(activeMatch); }
-        }} /></label>
-      <div className="mc-file-content-search-root" title={workspace}>{workspace}</div>
-      <div id="file-content-search-results" className="command-palette-listbox mc-file-content-search-results" role="listbox" aria-label={tr("搜索结果")}>
-        {matches.map(({ file, match }, index) => <button key={match.id} id={`file-content-match-${index}`} className="command-palette-option mc-file-content-search-match"
-          role="option" aria-selected={activeMatch === index} onMouseEnter={() => setActiveMatch(index)} onClick={() => open(index)}>
-          {fileIcon(file.path, { size: 16 })}<span><span className="mc-file-content-search-path">{file.path}<small>{match.line}:{match.column}</small></span>
-            <span className="command-palette-preview mc-file-content-search-snippet">{match.snippet}</span></span>
-        </button>)}
-        {busy && <p className="mc-file-content-search-message" role="status">{tr("正在搜索…")}</p>}
-        {error && <p className="mc-file-content-search-message" role="alert">{error}</p>}
-        {session.result && !matches.length && <p className="mc-file-content-search-message">{tr("没有匹配项。")}</p>}
-        {session.result?.truncated && <p className="mc-file-content-search-message">{tr("搜索结果已截断。")}</p>}
-        {session.result?.issues.map(issue => <p key={issue.path} className="mc-file-content-search-message">{issue.path} · {issue.message}</p>)}
-      </div>
-    </section>;
-  }
   return <section className="workspace-search-panel" aria-label={tr("项目内容搜索")}>
     <header><button type="button" className="mc-icon-button" aria-label={tr("返回项目文件")} onClick={() => useAppStore.getState().closeWorkspaceSearch()}><ArrowLeft size={15} /></button><strong>{tr("项目内容搜索")}</strong></header>
     <form className="workspace-search-form" onSubmit={(event) => { event.preventDefault(); void search(); }}>

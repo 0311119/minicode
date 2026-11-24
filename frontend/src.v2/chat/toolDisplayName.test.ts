@@ -43,4 +43,10 @@ describe("readableToolLabel", () => {
   it("leaves unknown tool identifiers untouched", () => {
     expect(readableToolLabel("todo_write")).toBe("todo_write");
   });
+
+  it("localizes view_image actions cleanly while running and settled", () => {
+    expect(readableToolLabel("view_image")).toBe("查看图像");
+    expect(readableToolLabel("view_image", true)).toBe("正在查看图像");
+    expect(readableToolLabel("View image")).toBe("查看图像");
+  });
 });

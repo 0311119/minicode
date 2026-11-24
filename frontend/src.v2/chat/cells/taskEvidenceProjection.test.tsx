@@ -360,4 +360,17 @@ describe("tool protocol result presentation", () => {
     expect(readableTimelineTitle(grouped, key => key, "zh-CN")).toBe("已查看 2 张图像");
     expect(readableTimelineTitle(grouped, key => key, "en-US")).toBe("Viewed 2 images");
   });
+
+  it("projects Codex imageView and created/deleted fileChange summaries in both locales", () => {
+    const runningImg = record({ name: "view_image", activityKind: "imageView", resultKind: "image_view", status: "running", args: { path: "a.png" } });
+    const doneImgs = record({ name: "view_image", activityKind: "imageView", resultKind: "image_view", status: "success", args: { paths: ["a.png", "b.png"] } });
+    expect(readableRecordLabel(runningImg)).toBe("正在查看图像");
+    expect(readableRecordLabel(doneImgs)).toBe("已查看 2 张图像");
+    expect(readableTimelineTitle({ ...cell(doneImgs), activityKind: "genericTool" }, (k) => k, "en-US")).toBe("Viewed 2 images");
+
+    const added = record({ name: "write_file", activityKind: "fileChange", status: "success", args: { file_path: "new.py" }, diff: { plus: 5, minus: 0, files: [{ path: "new.py", plus: 5, minus: 0, status: "added" }] } });
+    const deleted = record({ name: "apply_patch", activityKind: "fileChange", status: "running", args: {}, diff: { plus: 0, minus: 3, files: [{ path: "old.py", plus: 0, minus: 3, status: "deleted" }] } });
+    expect(readableTimelineTitle({ ...cell(added), activityKind: "fileChange" })).toBe("已创建");
+    expect(readableTimelineTitle({ ...cell(deleted), activityKind: "fileChange" })).toBe("正在删除");
+  });
 });

@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { diffRenderContainer } from "../../../test/diff-shadow-dom";
 import { useAppStore } from "../../stores";
 import { defaultThemePreferences, emptyAppearanceThemes } from "../../lib/appearance-themes";
 import { emptyAppearanceColors } from "../../lib/appearance-colors";
 import { InlineDiff } from "./InlineDiff";
-import { diffRenderContainer } from "../../../test/diff-shadow-dom";
 import { DiffPanel } from "../../panels/DiffPanel";
 
 vi.mock("../../lib/monaco-colorize", () => ({
@@ -58,9 +58,9 @@ it("keeps selected raw foreground and line colors when chrome ink/surface change
     expect(node.style.getPropertyValue("--diff-view-background")).toBe("#102030");
     expect(node.style.getPropertyValue("--diff-added-background")).toBe("#1c3129");
     expect(node.style.getPropertyValue("--diff-view-foreground")).toBe("#e6edf3");
-    const content = node.classList.contains("inline-diff") ? diffRenderContainer(node) : node;
-    expect(content.textContent).toContain("new");
   }
+  expect(diffRenderContainer(roots[0]).textContent).toContain("new");
+  expect(roots[1].textContent).toContain("new");
   expect(document.documentElement.style.getPropertyValue("--font-ui")).toBe("User Font");
   document.documentElement.style.removeProperty("--font-ui");
 });

@@ -1,3 +1,4 @@
+import { ProcessShimmer } from "../../components/ProcessShimmer";
 import { GuardianCommandDenial, GuardianReviewGlyph, GuardianToolReviews } from "./GuardianReviewCell";
 import { GuardianManualApproval } from "./GuardianManualApproval";
 import { Check, Copy } from "../../lib/icons";
@@ -132,9 +133,11 @@ export function ExecCell({
               <span aria-hidden="true"><StatusIcon status={cell.status} size={15} /></span>
             )}
           </span>
+          <ProcessShimmer active={running || guardianReviewing} className="process-line-summary">
           <span className="exec-cell-title">{title}</span>
           {!cell.guardianDeclined && (!expanded || isExploration) && (isExploration || !nativeCommand || !running)
             && <span className="exec-cell-command-preview" title={target}>{target}</span>}
+          </ProcessShimmer>
           {!cell.guardianDeclined && Boolean(cell.automaticApprovalReviews?.length) && <GuardianReviewGlyph />}
           <span className="exec-cell-toggle" aria-hidden="true">
             <ProcessDisclosureChevron expanded={expanded} />
@@ -154,7 +157,7 @@ export function ExecCell({
             </button>
             <button type="button" className="cell-action-btn exec-cell-copy" aria-label={t(copied === "command" ? "已复制命令" : "复制命令")}
               title={t(copied === "command" ? "已复制命令" : "复制命令")} onClick={() => void copy("command")}>
-              {copied === "command" ? <Check size={14} /> : <Copy size={14} />}
+              {copied === "command" ? <Check size={14} className="anim-icon-swap" /> : <Copy size={14} />}
             </button>
           </div>
           <div className="exec-cell-output-body">
@@ -168,7 +171,7 @@ export function ExecCell({
             </div>
             <button type="button" className="cell-action-btn exec-cell-copy" aria-label={t(copied === "output" ? "已复制命令输出" : "复制命令输出")}
               title={t(copied === "output" ? "已复制" : "复制命令输出")} onClick={() => void copy("output")}>
-              {copied === "output" ? <Check size={14} /> : <Copy size={14} />}
+              {copied === "output" ? <Check size={14} className="anim-icon-swap" /> : <Copy size={14} />}
             </button>
           </div>
           {!cell.guardianDeclined && cell.diagnostic && <pre className="exec-cell-output-pre">{cell.diagnostic}</pre>}

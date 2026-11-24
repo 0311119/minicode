@@ -186,9 +186,25 @@ describe("ComposerTextarea paste-to-attachment", () => {
     expect(submit).toHaveBeenCalledOnce();
   });
 
-  it("uses one font metric set for Latin placeholder and CJK input", () => {
-    const { textarea } = renderTextarea({ value: "你好 Hello" });
+  it("preserves one textarea and its font declarations from Latin placeholder to CJK input", () => {
+    const onChange = vi.fn(), onSubmit = vi.fn();
+    const composer = (value: string) => <ComposerTextarea value={value} onChange={onChange} onSubmit={onSubmit} placeholder="Ask MiniCode" />;
+    const view = render(composer(""));
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    const metrics = () => {
+      const style = textarea.style;
+      return { family: style.fontFamily, size: style.fontSize, weight: style.fontWeight,
+        lineHeight: style.lineHeight, letterSpacing: style.letterSpacing };
+    };
 
+    expect(textarea.placeholder).toBe("Ask MiniCode");
+    expect(textarea.value).toBe("");
+    const placeholderMetrics = metrics();
+
+    view.rerender(composer("你好 Hello"));
+    expect(screen.getByRole("textbox")).toBe(textarea);
+    expect(textarea.value).toBe("你好 Hello");
+    expect(metrics()).toEqual(placeholderMetrics);
     expect(textarea.style.fontFamily).toBe("var(--font-prose)");
     expect(textarea.style.fontSize).toBe("var(--text-md)");
     expect(textarea.style.lineHeight).toBe("var(--leading-relaxed)");

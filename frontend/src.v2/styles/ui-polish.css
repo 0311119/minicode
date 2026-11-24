@@ -92,10 +92,11 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
     .mc-browser-address input,
     .settings-search input,
     .skills-search input,
-    .mc-sidebar-catalog-search input
+    .mc-sidebar-catalog-search input,
+    .plugin-marketplace-fields input
   ),
   select,
-  textarea:not(.composer-textarea)
+  textarea:not(.composer-textarea, .plugin-marketplace-fields textarea)
 ):focus-visible {
   border-color: var(--border-focus) !important;
   box-shadow: 0 0 0 2px color-mix(in oklab, var(--border-focus) 18%, transparent) !important;
@@ -132,7 +133,7 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
 
 #root :where(
   .mc-icon-button,
-  .settings-icon-button,
+  .settings-icon-button:not(.plugin-marketplace-settings .settings-icon-button),
   .cell-action-btn,
   .mc-pdf-icon-button
 ) {
@@ -141,7 +142,7 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
 
 #root :where(
   .mc-icon-button,
-  .settings-icon-button,
+  .settings-icon-button:not(.plugin-marketplace-settings .settings-icon-button),
   .mc-pdf-icon-button
 ) svg {
   width: var(--mc-icon-size, var(--mc-icon-md));
@@ -294,14 +295,14 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   line-height: 1.35 !important;
 }
 
-:is(.mc-sidebar-left, .mc-sidebar-sort-overlay) :where(.mc-workspace-group-toggle, section[aria-label] > button) {
+:is(.mc-sidebar-left, .mc-sidebar-sort-overlay) :where(section[aria-label] > button) {
   min-height: var(--mc-sidebar-row-height) !important;
   border-radius: 10px !important;
   color: var(--text-secondary) !important;
   font-weight: var(--font-ui-weight) !important;
 }
 
-:is(.mc-sidebar-left, .mc-sidebar-sort-overlay) :where(.mc-workspace-group-toggle, section[aria-label] > button):hover {
+:is(.mc-sidebar-left, .mc-sidebar-sort-overlay) :where(section[aria-label] > button):hover {
   background: var(--surface-hover) !important;
   color: var(--text-primary) !important;
 }
@@ -347,7 +348,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   font-size: var(--mc-font-secondary) !important;
 }
 
-:is(.mc-sidebar-left, .mc-pinned-drag-overlay, .mc-sidebar-sort-overlay) input {
+:is(.mc-sidebar-left, .mc-pinned-drag-overlay, .mc-sidebar-sort-overlay) input:not(.mc-sidebar-catalog-search input) {
   background: var(--surface-base) !important;
   font-size: var(--mc-font-secondary) !important;
 }
@@ -542,21 +543,16 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
 
 .thinking-cell {
   color: var(--text-primary);
-  font-weight: var(--fw-regular);
 }
 
 /* User bubble — neutral, theme-relative surface, visually separate from assistant prose. */
 .user-cell-bubble {
   padding: 10px 16px !important;
   border: 0 !important;
-  border-radius: var(--radius-composer) !important;
+  border-radius: calc(var(--spacing-1) * 5.5) !important;
+  corner-shape: var(--codex-corner-shape);
   background: var(--message-user-bg) !important;
   color: var(--text-primary) !important;
-  box-shadow: none !important;
-  transition: background-color var(--duration-micro) var(--easing-standard) !important;
-}
-
-.user-cell-bubble:hover {
   box-shadow: none !important;
 }
 
@@ -569,7 +565,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
 .chat-turn .agent-loop-process.chat-turn-process {
   width: 100% !important;
   max-width: 100% !important;
-  margin: 16px 0 0 !important;
+  margin: 0 !important;
   padding: 0 !important;
 }
 
@@ -760,7 +756,6 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   background: transparent !important;
 }
 
-.composer-permission-btn,
 .composer-model-select,
 .composer-workspace-pill {
   min-height: 28px !important;
@@ -773,7 +768,6 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
 }
 
 .composer-attach-btn:hover,
-.composer-permission-btn:hover,
 .composer-model-select:hover,
 .composer-workspace-pill:hover {
   border-color: transparent !important;
@@ -801,10 +795,6 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   background: var(--workbench-active) !important;
   color: var(--text-muted) !important;
   opacity: 1 !important;
-}
-
-.composer-footer[data-permission-mode="bypass"] .composer-permission-picker > .composer-permission-btn {
-  color: var(--state-warning) !important;
 }
 
 .composer-menu-item[data-active="true"],
@@ -1131,7 +1121,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   border-radius: var(--radius-lg);
 }
 
-#root :where(.modal-content, [role="dialog"]):not(.mc-chat-context-card) :where(button, input, select, textarea) {
+#root :where(.modal-content, [role="dialog"]):not(.skill-details-dialog, .plugin-marketplace-dialog, .mc-chat-context-card) :where(button, input, select, textarea) {
   font-size: var(--mc-font-body);
 }
 
@@ -1345,7 +1335,7 @@ html[data-reduced-motion="true"] :where(:not(.mc-navigation-rail button))::after
   }
 
   #root :where(.settings-center-main, .mc-sidebar-right, .panel-content-wrapper)
-    :where(button, input, select, textarea) {
+    :where(button, input, select, textarea):not(:where(.plugins-settings *, .plugin-marketplace-settings *, .settings-skills-inventory *, .skills-workspace *, .skill-details-dialog *, .plugin-marketplace-dialog *)) {
     font-size: var(--mc-font-body);
   }
 }

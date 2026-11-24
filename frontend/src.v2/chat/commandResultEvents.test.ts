@@ -323,7 +323,6 @@ describe("handleCommandResultEvent", () => {
 
   it.each([
     ["mcp", "connectors"],
-    ["model", "provider"],
     ["plugins", "plugins"],
     ["keyboard", "shortcuts"],
     ["workspaceGit", "workspaceGit"],
@@ -341,6 +340,19 @@ describe("handleCommandResultEvent", () => {
 
     expect(useAppStore.getState().settingsOpen).toBe(true);
     expect(useAppStore.getState().settingsTab).toBe(expectedTab);
+  });
+
+  it("routes the model settings alias to the Models and Accounts page", () => {
+    expect(handleCommandResultEvent({
+      type: "command.result",
+      command: "settings",
+      level: "info",
+      message: "Opening settings.",
+      data: { ui_action: "open_settings:model" },
+    } as ServerEvent)).toBe(true);
+
+    expect(useAppStore.getState().modelsOpen).toBe(true);
+    expect(useAppStore.getState().settingsOpen).toBe(false);
   });
 
   it("downloads a versioned conversation export from the command result", () => {

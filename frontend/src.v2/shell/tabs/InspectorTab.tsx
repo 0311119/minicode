@@ -35,7 +35,7 @@ const InspectorTabContent = () => {
   const traceExportEnabled = capabilityFeatureEnabled(runtimeCapabilities, 'agent_trace_export_v1', false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   return (
-    <div style={{ display: 'grid', gap: 14 }}>
+    <div style={{ display: 'grid', gap: 14, fontFamily: 'var(--font-ui)', fontWeight: 'var(--font-ui-weight, 430)' }}>
       <ContextTab />
       <ControlPlaneSection />
       <RunOverviewSection />
@@ -46,7 +46,7 @@ const InspectorTabContent = () => {
         style={advancedToggleStyle}
       >
         <span style={{ display: 'grid', gap: 2 }}>
-          <strong style={{ color: 'var(--text-primary)', fontSize: 'var(--text-sm)' }}>高级诊断</strong>
+          <strong style={{ color: 'var(--text-primary)', fontSize: 'var(--text-sm)', fontWeight: 'var(--fw-medium)' }}>高级诊断</strong>
           <small style={{ color: 'var(--text-muted)', fontSize: 'var(--text-xs)' }}>面向开发者的事件、性能和原始请求信息</small>
         </span>
         <ChevronDown size={16} style={{ transform: advancedOpen ? 'rotate(180deg)' : 'none', transition: 'transform var(--transition-fast)' }} />

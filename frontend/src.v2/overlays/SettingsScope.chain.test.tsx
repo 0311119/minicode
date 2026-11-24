@@ -18,6 +18,7 @@ vi.mock("../components/BrandIcon", () => ({ BrandIcon: () => null }));
 import { PersonalizationTab } from "./PersonalizationTab";
 import { FooterRow } from "../composer/FooterRow";
 import { useAppStore } from "../stores";
+import { useSettingsHostStore } from "../hooks/useSettingsHost";
 import { handleCommandCatalogEvent } from "../chat/commandCatalogEvents";
 import { handleRuntimeEvent } from "../chat/runtimeEvents";
 import { handleSessionEvent } from "../chat/sessionEvents";
@@ -32,6 +33,7 @@ const buffers = { textStreamBuffer: { destroy: vi.fn(), flush: vi.fn(), push: vi
 let caseNumber = 0;
 beforeEach(() => {
   vi.resetAllMocks();
+  useSettingsHostStore.setState({ selectedHostId: "local", hosts: [{ id: "local", displayName: "Local", kind: "local" }], error: "" });
   mocks.send.mockReturnValue(true);
   mocks.confirm.mockResolvedValue(true);
   mocks.awaitResult.mockResolvedValue({ type: "command.result", command: "conversation.memory_mode.set", level: "success", message: "" });
@@ -55,7 +57,9 @@ describe("settings and selected catalog ownership", () => {
     act(() => useAppStore.setState({ conversationId: "B" }));
     await act(async () => saved.resolve(Response.json({ ...payload, feature_enabled: false, memories: { ...payload.memories, generate_memories: false, use_memories: false } })));
     expect(mocks.awaitResult).not.toHaveBeenCalled();
-    expect(mocks.fetch).toHaveBeenCalledWith("http://settings.test/api/settings/memory", expect.objectContaining({ method: "PUT", body: JSON.stringify({ enabled: false }) }));
+    const write = mocks.fetch.mock.calls.find(([, init]) => init?.method === "PUT")!;
+    expect(String(write[0])).toBe("http://settings.test/api/settings/memory");
+    expect(write[1]).toMatchObject({ method: "PUT", body: JSON.stringify({ enabled: false }) });
     expect(useAppStore.getState().conversationId).toBe("B");
   });
 
@@ -103,6 +107,6 @@ describe("settings and selected catalog ownership", () => {
     render(<FooterRow sendState="send" onSend={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "model-a" }));
     expect(screen.queryByRole("slider", { name: "推理强度" })).toBeNull();
-    expect(screen.getByRole("listbox", { name: "选择模型" })).toBeTruthy();
+    expect(screen.getByRole("menu", { name: "模型与推理强度" })).toBeTruthy();
   });
 });

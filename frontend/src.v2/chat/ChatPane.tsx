@@ -1,7 +1,8 @@
 import { useI18n } from "../i18n";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { LoaderCircle } from "lucide-react";
+import { LoaderCircle } from "../lib/icons";
 import { MessageList } from "./MessageList";
+import { OrdinaryVisualizationSurface } from "./visualizations/OrdinaryVisualizationSurface";
 import { Composer } from "../composer/Composer";
 import { ChatSearch } from "./ChatSearch";
 import { SafeBoundary } from "../shell/ChunkErrorBoundary";
@@ -36,7 +37,7 @@ const ThreadSummary = ({ pane }: { pane: HTMLDivElement }) => {
   return <ChatContextCard displayMode={displayMode} />;
 };
 
-export const ChatPane = memo(function ChatPane() {
+export const ChatPane = memo(function ChatPane({ active = true }: { active?: boolean }) {
   const { t: tr } = useI18n();
   const [showSearch, setShowSearch] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -154,7 +155,10 @@ export const ChatPane = memo(function ChatPane() {
           <div ref={messageContainerRef} className="chat-pane-message-transition" data-hydrating={isHydrating ? "true" : "false"}>
             <SafeBoundary fallback={<ChatErrorFallback />}>
               <TranscriptSearchContext.Provider value={showSearch}>
-              <MessageList searchActive={showSearch} previewConversationId={previewConversationId} />
+              <OrdinaryVisualizationSurface id="main-chat" threadId={previewConversationId ?? conversationId}
+                active={active && !switching && !floating}>
+                <MessageList searchActive={showSearch} previewConversationId={previewConversationId} />
+              </OrdinaryVisualizationSurface>
               </TranscriptSearchContext.Provider>
             </SafeBoundary>
           </div>

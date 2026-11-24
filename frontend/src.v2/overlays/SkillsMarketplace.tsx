@@ -28,7 +28,6 @@ export const SkillsMarketplace = () => {
   const tab = useAppStore((s) => s.skillsMarketplaceTab);
   const leftSidebarVisible = useAppStore(state => state.leftSidebarWidth > 0);
   const returnTarget = useAppStore((s) => s.skillsMarketplaceReturnTarget);
-  const [toolbarHost, setToolbarHost] = useState<HTMLDivElement | null>(null);
   const pageRef = useRef<HTMLElement>(null);
   const close = useCallback(() => {
     useAppStore.getState().toggleSkillsMarketplace();
@@ -44,14 +43,14 @@ export const SkillsMarketplace = () => {
     };
   }, [open]);
   const selectTab = (next: "plugins" | "skills") => useAppStore.setState({ skillsMarketplaceTab: next });
-  return <main ref={pageRef} className="skills-workspace" aria-label="插件与技能" tabIndex={-1} hidden={!open}
+  return <main ref={pageRef} className="skills-workspace" data-sidebar-visible={leftSidebarVisible} aria-label="插件与技能" tabIndex={-1} hidden={!open}
     onKeyDown={(event) => {
       if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
       event.preventDefault(); event.stopPropagation(); close();
     }}>
-    <header className="skills-workspace-toolbar">
+    <header className="skills-workspace-toolbar" hidden={leftSidebarVisible}>
       <button type="button" className="skills-icon-button" hidden={leftSidebarVisible && returnTarget !== "settings"} onClick={close} aria-label={returnTarget === "settings" ? tab === "plugins" ? "返回插件设置" : "返回技能设置" : "返回应用"}><ArrowLeft /></button>
-      <div data-sidebar-visible={leftSidebarVisible} className="skills-product-tabs" role="tablist" aria-label="扩展" onKeyDown={(event) => {
+      <div className="skills-product-tabs" role="tablist" aria-label="扩展" onKeyDown={(event) => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         event.preventDefault();
         const next = event.key === "Home" ? "plugins" : event.key === "End" ? "skills" : tab === "plugins" ? "skills" : "plugins";
@@ -60,10 +59,9 @@ export const SkillsMarketplace = () => {
       }}>
         {(["plugins", "skills"] as const).map((item) => <button key={item} type="button" role="tab" id={`extensions-tab-${item}`} aria-controls={`extensions-panel-${item}`} aria-selected={tab === item} tabIndex={tab === item ? 0 : -1} onClick={() => selectTab(item)}>{item === "plugins" ? "插件" : "技能"}</button>)}
       </div>
-      <div ref={setToolbarHost} className="skills-toolbar-actions" />
     </header>
-    <div className="skills-workspace-scroll" hidden={tab !== "plugins"} role="tabpanel" id="extensions-panel-plugins" aria-labelledby="extensions-tab-plugins">
-      <div className="skills-workspace-content"><PluginsTab catalog toolbarHost={toolbarHost} active={open && tab === "plugins"} /></div>
+    <div className="skills-workspace-scroll skills-workspace-plugin-panel" hidden={tab !== "plugins"} role="tabpanel" id="extensions-panel-plugins" aria-labelledby="extensions-tab-plugins">
+      <PluginsTab catalog active={open && tab === "plugins"} />
     </div>
     <div className="skills-workspace-scroll" hidden={tab !== "skills"} role="tabpanel" id="extensions-panel-skills" aria-labelledby="extensions-tab-skills">
         <SkillsCatalog active={open && tab === "skills"} />

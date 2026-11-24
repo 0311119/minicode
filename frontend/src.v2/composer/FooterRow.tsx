@@ -521,22 +521,6 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
         </div>
       )}
 
-      {prStatusIssue && <div role="status" style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 8px", fontSize: "var(--text-xs)", color: "var(--text-muted)" }}>
-        <ShieldAlert size={13} aria-hidden="true" />
-        <span style={{ flex: 1 }}>
-          {prStatusIssue.code === "auth_required" ? tr("GitHub 尚未连接。")
-            : prStatusIssue.code === "gh_unavailable" ? tr("GitHub 连接组件未就绪。")
-            : prStatusIssue.code === "permission_denied" ? tr("GitHub 无权访问当前仓库。")
-            : tr("PR 状态读取失败：{message}", { message: prStatusIssue.message })}
-          {prMonitor && " 当前显示上次成功读取的结果。"}
-        </span>
-        <Button variant="ghost" size="sm" onClick={() => openSettings("workspaceGit")}>{prStatusIssue.code === "auth_required" ? tr("连接 GitHub") : tr("查看连接设置")}</Button>
-        <Button variant="ghost" size="sm" onClick={() => {
-          const owner = useAppStore.getState();
-          sendClientCommand({ type: "git.pr_status", conversation_id: owner.conversationId!, workspace_root: owner.workingDirectory });
-        }}>{tr("重试")}</Button>
-      </div>}
-
       <div
         className="composer-footer composer-footer-integrated"
         data-compact={compact ? "true" : "false"}
@@ -723,7 +707,6 @@ const Picker = ({
       aria-expanded={open}
       aria-haspopup={menuRole}
       aria-label={title}
-      style={{ ...pill, color: warning ? "var(--state-warning)" : pill.color, background: open ? "var(--surface-page)" : "var(--surface-soft)", borderColor: open ? "var(--border-subtle)" : "transparent" }}
       title={title}
     >
       {icon}
@@ -1337,17 +1320,6 @@ const iconBtn: React.CSSProperties = {
   alignItems: "center",
   justifyContent: "center",
   borderRadius: "var(--radius-full)",
-};
-
-const pill: React.CSSProperties = {
-  background: "transparent",
-  color: "var(--text-secondary)",
-  border: "1px solid transparent",
-  borderRadius: "var(--radius-full)",
-  padding: "0 8px",
-  cursor: "pointer",
-  fontSize: "var(--text-xs)",
-  lineHeight: 1,
 };
 
 const dropdownStyle = (align: "left" | "right" = "left"): React.CSSProperties => ({

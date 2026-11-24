@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { loadConversationMenu } from "./ConversationMenu";
 
 // These action suites use a ready interaction module; cold ownership is covered separately.
@@ -13,7 +14,7 @@ const native = vi.hoisted(() => ({ preferences: vi.fn(), openPath: vi.fn(), open
 vi.mock("../protocol/workspace", async load => ({ ...await load<typeof import("../protocol/workspace")>(), fetchWorkspaceGitStatus: native.git }));
 vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(),
   isDesktop: () => true, getDesktopPreferenceTargets: native.preferences,
-  desktop: () => ({ openPreferredPath: native.openPath, windowControls: { openConversation: native.openWindow }, platformInfo: { platform: native.platform } }),
+  desktop: () => ({ preferences: sidebarWidthHost, openPreferredPath: native.openPath, windowControls: { openConversation: native.openWindow }, platformInfo: { platform: native.platform } }),
 }));
 const targets = [{ id: "vscode", label: "VS Code", kind: "editor", icon: "data:image/png;base64,native" },
   { id: "terminal", label: "Terminal", kind: "terminal" }, { id: "fileManager", label: "File Explorer", kind: "fileManager" },

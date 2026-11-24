@@ -10,7 +10,7 @@ import { FileOpenTargetIcon } from "../components/FileOpenTargetIcon";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { useDesktopPreferenceTargets } from "../hooks/useDesktopPreferenceTargets";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import { ShieldAlert, X } from "lucide-react";
+import { ShieldAlert, X } from "../lib/icons";
 import { SettingsHotkeySourceIcon } from "./SettingsHotkeySourceIcon";
 import { formatShortcutForDisplay, shortcutFromEvent, toElectronAccelerator } from "../lib/keyboard-shortcuts";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchDraftModelSelection, fetchWithTimeout } from "../protocol/api";
@@ -147,7 +147,7 @@ const PlainTextComposerPreference = () => {
 };
 
 const SettingsRow = ({ title, description, children }: { title: string; description: ReactNode; children: ReactNode }) => (
-  <div className="settings-row">
+  <div className="settings-row settings-row-compact">
     <div className="settings-row-copy">
       <div className="settings-row-title">{title}</div>
       {description && <div className="settings-row-description">{description}</div>}
@@ -194,7 +194,7 @@ const resetHiddenGlobalEffort = async (level: string) => {
   if (global.configured_reasoning_effort !== level) return;
   const defaults = global.default_model_selection;
   const model = global.available_model_options?.find(option => option.model === defaults?.model);
-  if (!defaults || !model || !reasoningEffortOptions.levels.includes(model.default_reasoning_effort)) return;
+  if (!defaults || !model || !model.reasoning_effort_levels?.includes(model.default_reasoning_effort)) return;
   if (defaults.provider !== "openai" && defaults.provider !== "custom") throw new Error("The configured provider cannot save a global reasoning effort through settings.");
   const response = await fetchWithTimeout(new URL("/api/llm/settings", apiBase()), {
     method: "PUT", headers: authHeaders({ "content-type": "application/json" }),
@@ -209,7 +209,8 @@ const ReasoningEffortVisibility = ({ active }: { active: boolean }) => {
   const { preferences, update } = useDesktopPreferences();
   const [saving, setSaving] = useState(false);
   const supported = new Set(models.flatMap(model => model.reasoningEffortLevels));
-  const available = reasoningEffortOptions.levels.filter(level => supported.has(level));
+  const available = [...reasoningEffortOptions.levels.filter(level => supported.has(level)),
+    ...[...supported].filter(level => !reasoningEffortOptions.levels.includes(level))];
   if (!preferences || available.length === 0) return null;
   const enabled = preferences.enabledReasoningEfforts;
   const save = async (next: string[], reset = false) => {
@@ -255,8 +256,8 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
   const [fullAccessConfirmation, setFullAccessConfirmation] = useState(false);
   useEffect(() => { if (!active) setFullAccessConfirmation(false); }, [active]);
   const [changingTaskDirectory, setChangingTaskDirectory] = useState(false);
-  if (error) return <p role="alert">{error}</p>;
-  if (!preferences) return <p role="status">{t("正在读取桌面设置…")}</p>;
+  if (error) return <p className="settings-inline-error" role="alert">{error}</p>;
+  if (!preferences) return <p className="settings-page-note" role="status">{t("正在读取桌面设置…")}</p>;
   return <>
     <SettingsGroup title={t("权限")}>
       <SettingsRow title={t("默认权限")} description={t("默认情况下，MiniCode 可以读取和编辑其工作空间中的文件。需要时，它可以请求额外访问权限。") }>
@@ -289,7 +290,7 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
           value={preferences.fileOpenTarget} onValueChange={(value) => void update({ fileOpenTarget: value as typeof preferences.fileOpenTarget })}>
           {targets?.fileOpenTargets.map((target) => <option key={target.id} value={target.id}>{target.label}</option>)}
         </SelectMenu>
-        {targetsError && <p role="alert">{targetsError}</p>}
+        {targetsError && <p className="settings-inline-error" role="alert">{targetsError}</p>}
       </SettingsRow>
       {desktop()!.platformInfo.platform === "win32" && <SettingsRow title={t("集成终端 Shell")} description={t("选择要在集成终端中打开的 Shell。")}>
         <SelectMenu ariaLabel={t("集成终端 Shell")} className="settings-select settings-select-regular" align="end" disabled={!active || !targets} selectedLabel={!targets ? t("正在读取桌面设置…") : undefined}
@@ -422,7 +423,7 @@ const PluginsFeaturePreference = ({ active }: { active: boolean }) => {
   const feature = usePluginsFeature(active);
   const [saving, setSaving] = useState(false);
   const [changed, setChanged] = useState(false);
-  if (feature.error) return <p role="alert">{feature.error}</p>;
+  if (feature.error) return <p className="settings-inline-error" role="alert">{feature.error}</p>;
   if (feature.enabled === undefined) return null;
   return <SettingsRow title={t("插件")} description={changed ? t("重启 MiniCode 以完整应用此更改。") : t("允许 MiniCode 使用已安装的插件。") }>
     <button type="button" className="settings-toggle" role="switch" aria-label={t("启用插件")}

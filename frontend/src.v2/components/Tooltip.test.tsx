@@ -5,6 +5,26 @@ import { Tip, TipProvider } from "./Tooltip";
 
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
+it("keeps controlled visibility with its owner while preserving the trigger on close", () => {
+  const change = vi.fn();
+  const content = <button>src/changed.ts</button>;
+  const { rerender } = render(<Tip open={false} onOpenChange={change} interactive content={content}><button>Changes</button></Tip>);
+  const trigger = screen.getByRole("button", { name: "Changes" });
+  act(() => trigger.focus());
+  expect(change).toHaveBeenLastCalledWith(true);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  rerender(<Tip open onOpenChange={change} interactive content={content}><button>Changes</button></Tip>);
+  expect(screen.getByRole("tooltip")).toBeTruthy();
+  fireEvent.keyDown(trigger, { key: "Tab" });
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "src/changed.ts" }));
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  expect(change).toHaveBeenLastCalledWith(false);
+  expect(document.activeElement).toBe(trigger);
+  rerender(<Tip open={false} onOpenChange={change} interactive content={content}><button>Changes</button></Tip>);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  expect(screen.getByRole("button", { name: "Changes" })).toBe(trigger);
+});
+
 it("escapes a clipping pane, stays in the viewport and follows its trigger on resize", () => {
   let x = window.innerWidth - 24;
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
@@ -14,6 +34,8 @@ it("escapes a clipping pane, stays in the viewport and follows its trigger on re
   });
   render(<div style={{ overflow: "hidden", width: 24 }}><Tip content="完整提示"><button>主题</button></Tip></div>);
   const trigger = screen.getByRole("button", { name: "主题" });
+  const matches = trigger.matches.bind(trigger);
+  vi.spyOn(trigger, "matches").mockImplementation(selector => selector === ":focus-visible" || matches(selector));
   act(() => trigger.focus());
   const hint = screen.getByText("完整提示");
   expect(hint.parentElement).toBe(document.body);

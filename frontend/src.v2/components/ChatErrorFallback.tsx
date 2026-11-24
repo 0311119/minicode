@@ -27,4 +27,4 @@ export const ChatErrorFallback = () => {
     </div>
   );
 };
-import { TriangleAlert } from "lucide-react";
+import { TriangleAlert } from "../lib/icons";

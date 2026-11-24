@@ -118,7 +118,7 @@ function WindowsSandboxSettings({ active, setup, remote }: {
   return <section className="settings-group" aria-label={tr("Windows 工具沙箱")}>
     <h3 className="settings-group-title">{tr("Windows 工具沙箱")}</h3>
     <div className="settings-card">
-      <div className="settings-row">
+      <div className="settings-row settings-row-compact">
         <div className="settings-row-copy">
           <div className="settings-row-title">{tr("系统隔离")}</div>
           <p className="settings-row-description">{remote ? tr("请在远端 Windows 主机上初始化沙箱。")
@@ -141,12 +141,12 @@ function WindowsSandboxSettings({ active, setup, remote }: {
         </div>
       </div>
     </div>
-    {message && <p className="settings-page-note" role="status">{message}</p>}
-    {setupError && <p className="settings-page-note" role="alert">{setupError}</p>}
-    {loadError && <p className="settings-page-note" role="alert">{tr("检测失败：")}{loadError}</p>}
+    {message && <p className="settings-page-note" role="status" style={{ fontSize: "var(--text-xs)", lineHeight: "16px" }}>{message}</p>}
+    {setupError && <p className="settings-page-note" role="alert" style={{ color: "var(--color-text-danger, var(--state-danger))", fontSize: "var(--text-xs)", lineHeight: "16px" }}>{setupError}</p>}
+    {loadError && <p className="settings-page-note" role="alert" style={{ color: "var(--color-text-danger, var(--state-danger))", fontSize: "var(--text-xs)", lineHeight: "16px" }}>{tr("检测失败：")}{loadError}</p>}
     {status && <details className="settings-detail-block">
       <summary>{tr("检测详情")}</summary>
-      <p className="settings-page-note">{(networkPending ? status.network_provisioning?.reason : status.reason) || tr("默认权限的工具隔离检测通过。")}</p>
+      <p className="settings-page-note" style={{ fontSize: "var(--text-xs)", lineHeight: "16px" }}>{(networkPending ? status.network_provisioning?.reason : status.reason) || tr("默认权限的工具隔离检测通过。")}</p>
       <div className="settings-row-description">{tr("执行方式：")}{status.backend || tr("尚未可用")} · 默认权限：确认</div>
       <div className="settings-row-description">{tr("状态目录：")}<code>{status.state_root}</code></div>
       <div className="settings-row-description">{tr("沙箱目录：")}<code>{status.network_provisioning?.required

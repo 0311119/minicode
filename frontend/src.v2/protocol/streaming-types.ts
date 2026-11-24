@@ -903,6 +903,7 @@ export interface RuntimeQueuedUserMessageSnapshot {
   user_message_id?: string;
   content?: string;
   display_content?: string;
+  metadata?: Record<string, unknown>;
   context_refs?: MessageContextRef[];
   quoted_message?: ComposerQuote | null;
   attachments?: Record<string, unknown>[];
@@ -919,6 +920,7 @@ export interface RuntimePendingTurnInputSnapshot {
   target_message_id?: string;
   content?: string;
   display_content?: string;
+  metadata?: Record<string, unknown>;
   context_refs?: MessageContextRef[];
   quoted_message?: ComposerQuote | null;
   attachments?: Record<string, unknown>[];

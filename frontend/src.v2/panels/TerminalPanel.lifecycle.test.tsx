@@ -1,5 +1,6 @@
 /* @vitest-environment jsdom */
 
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -35,7 +36,7 @@ vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ subscribe: () =
 vi.mock("../desktop/runtime", async (importOriginal) => ({
   ...await importOriginal<typeof import("../desktop/runtime")>(),
   isDesktop: () => mocks.native,
-  desktop: () => ({ platformInfo: { isDesktop: true, platform: mocks.platform, arch: "x64" }, pty: {
+  desktop: () => ({ preferences: sidebarWidthHost, platformInfo: { isDesktop: true, platform: mocks.platform, arch: "x64" }, pty: {
     onData: (callback: typeof mocks.output) => { mocks.output = callback; return () => {}; },
     onExit: () => () => {},
   } }),

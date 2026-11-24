@@ -10,6 +10,10 @@ import { SettingsCenter as SettingsCenterComponent } from "./SettingsCenter";
 import { ModelsAccountsPage } from "./ModelsAccountsPage";
 vi.mock("./OfficialAgentsSettings", () => ({ OfficialAgentsSettings: () => <div>Official agent settings</div> }));
 const SettingsCenter = (props: Parameters<typeof SettingsCenterComponent>[0]) => <><SettingsCenterComponent {...props} /><ModelsAccountsPage /></>;
+import { SidebarLeft } from "../shell/SidebarLeft";
+import { loadInitialLayout } from "../stores/shared-helpers";
+import type { EmbeddedBrowserSettingsPatch } from "../desktop/runtime";
+import { browserUseSettings, embeddedBrowserSettings } from "../../test/browser-settings";
 import { SkillsMarketplace } from "./SkillsMarketplace";
 import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
@@ -19,6 +23,12 @@ import type { ComputerUseSettingsSnapshot } from "../protocol/computer-use-setti
 import { handleCommandCatalogEvent } from "../chat/commandCatalogEvents";
 import type { AppshotState, AppshotsComposerApi } from "../desktop/runtime";
 import { emptyComposerDraft } from "../stores/composer-drafts";
+
+const settingsSidebarPointer = (target: Element | Window, type: string, clientX: number, pointerId = 1) => {
+  const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX });
+  Object.defineProperty(event, "pointerId", { value: pointerId });
+  fireEvent(target, event);
+};
 
 let removeThemeTokens: () => void;
 beforeEach(() => { removeThemeTokens = installAppThemeTokens(); });
@@ -54,7 +64,7 @@ vi.hoisted(() => {
 const fetchLLMSettingsMock = vi.fn();
 const desktopModeMock = vi.hoisted(() => vi.fn(() => false));
 const openExternalMock = vi.fn(async () => true);
-const embeddedBrowserSetSettingsMock = vi.fn(async (payload: { downloadPolicy?: string; browserEnabled?: boolean }) => ({ downloadPolicy: payload.downloadPolicy || "block", browserEnabled: payload.browserEnabled ?? true, origin: "", permissions: [], revision: 1 }));
+const embeddedBrowserSetSettingsMock = vi.fn(async (payload: EmbeddedBrowserSettingsPatch) => embeddedBrowserSettings({ ...payload, browserUse: browserUseSettings() }));
 const awaitCommandResultMock = vi.fn(async (command: { type: string }) => ({ type: "command.result", command: command.type, level: "info", message: "", data: {} }));
 const skillsSettingsRequest = vi.fn();
 const licensesRequest = vi.fn(async () => "MIT license fixture");
@@ -92,12 +102,12 @@ vi.mock("../desktop/runtime", () => ({
   desktop: () => appshotsNative.api
     ? { platformInfo: { platform: "darwin" }, preferences: { getOpenSourceLicenses: licensesRequest }, appshots: appshotsNative.api }
     : desktopModeMock() ? { platformInfo: { platform: "linux" }, preferences: { getOpenSourceLicenses: licensesRequest } } : null,
-  embeddedBrowserGetSettings: vi.fn(async () => ({ browserEnabled: true, downloadPolicy: "block", origin: "", permissions: [], revision: 0 })),
+  embeddedBrowserGetSettings: vi.fn(async () => embeddedBrowserSettings()),
   browserHistorySearch: vi.fn(async () => []),
   browserHistoryRemove: vi.fn(async () => true),
   onEmbeddedBrowserSettingsChanged: vi.fn(() => () => {}),
   embeddedBrowserList: vi.fn(async () => []),
-  embeddedBrowserSetSettings: (payload: { downloadPolicy?: string; browserEnabled?: boolean }) => embeddedBrowserSetSettingsMock(payload),
+  embeddedBrowserSetSettings: (payload: EmbeddedBrowserSettingsPatch) => embeddedBrowserSetSettingsMock(payload),
   envDetect: vi.fn(async () => null),
   isDesktop: () => desktopModeMock(),
   openExternal: (url: string) => openExternalMock(url),
@@ -257,6 +267,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
       pointerCursors: false,
       diffMarkerStyle: "color",
       shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS },
+      shortcutKeymap: [],
       allowedRemoteImageDomains: [],
       availableSkills: [],
       selectedSkills: [],
@@ -332,7 +343,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     fireEvent.click(await screen.findByRole("button", { name: "电脑操控" }));
     expect(await screen.findByRole("heading", { name: "始终允许的应用" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "移除 Actual App" })).toBeTruthy();
-    expect(screen.queryByText("控制")).toBeNull();
+    expect(screen.getByRole("heading", { name: "控制" })).toBeTruthy();
     expect(useAppStore.getState().draft).toBe("Keep this draft");
     fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "始终允许" } });
     expect(screen.getByRole("button", { name: /^始终允许.*电脑操控$/ })).toBeTruthy();
@@ -470,6 +481,70 @@ describe("SettingsCenter reasoning effort visibility", () => {
     expect(screen.getByPlaceholderText("搜索快捷键")).toHaveProperty("value", "终端");
   });
 
+  it.each([false, true])("shares settings drag totals and keeps the main collapsed state=%s and drafts", async collapsed => {
+    useAppStore.getState().setLeftSidebarWidth(290);
+    if (collapsed) useAppStore.getState().setLeftSidebarWidth(0);
+    useAppStore.setState({ settingsTab: "shortcuts", conversationId: "conv-shared-resize", draft: "未保存的共享拖动草稿" });
+    const { container } = render(<><div className="mc-desktop-body"><div className="mc-desktop-workspace" hidden><SidebarLeft withGlobalRail /></div></div><SettingsCenter withGlobalRail /></>);
+    const page = container.querySelector<HTMLElement>(".settings-workspace")!;
+    const settingsAside = container.querySelector<HTMLElement>(".settings-workspace-sidebar")!;
+    const mainAside = container.querySelector<HTMLElement>(".mc-sidebar-left")!;
+    const handle = within(settingsAside).getByRole("separator");
+    const shortcutSearch = await screen.findByPlaceholderText("搜索快捷键");
+    fireEvent.change(shortcutSearch, { target: { value: "终端" } });
+    const search = screen.getByRole("searchbox", { name: "搜索设置" });
+    fireEvent.change(search, { target: { value: "字号" } });
+    for (const name of ["tabindex", "aria-label", "aria-valuemin", "aria-valuemax", "aria-valuenow"]) expect(handle.hasAttribute(name)).toBe(false);
+    settingsSidebarPointer(handle, "pointerdown", 290, 21);
+    settingsSidebarPointer(window, "pointermove", 330, 21);
+    expect(page.style.getPropertyValue("--settings-sidebar-width")).toBe("calc(330px - var(--desktop-rail-width))");
+    expect(mainAside.style.width).toBe(collapsed ? "0px" : "calc(330px - var(--desktop-rail-width))");
+    expect(localStorage.getItem("minicode.layout.left-width")).toBe(collapsed ? "0" : "290");
+    settingsSidebarPointer(window, "pointerup", 345, 21);
+    expect(localStorage.getItem("minicode.layout.left-width")).toBe(collapsed ? "0" : "345");
+    expect(localStorage.getItem("minicode.layout.left-expanded-width")).toBe("345");
+    expect(loadInitialLayout()).toMatchObject({ leftSidebarWidth: collapsed ? 0 : 345, leftSidebarExpandedWidth: 345 });
+    expect(page.style.getPropertyValue("--settings-sidebar-width")).toBe("calc(345px - var(--desktop-rail-width))");
+    fireEvent.keyDown(handle, { key: "Home" });
+    expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(345);
+    act(() => useAppStore.setState({ settingsOpen: false }));
+    act(() => useAppStore.setState({ settingsOpen: true }));
+    expect(page.style.getPropertyValue("--settings-sidebar-width")).toBe("calc(345px - var(--desktop-rail-width))");
+    expect(search).toHaveProperty("value", "字号");
+    expect(shortcutSearch).toHaveProperty("value", "终端");
+    expect(useAppStore.getState()).toMatchObject({ leftSidebarWidth: collapsed ? 0 : 345, conversationId: "conv-shared-resize", draft: "未保存的共享拖动草稿" });
+    fireEvent.click(handle, { detail: 2 });
+    expect(useAppStore.getState()).toMatchObject({ leftSidebarWidth: collapsed ? 0 : 340, leftSidebarExpandedWidth: 340 });
+    expect(document.body.classList.contains("layout-dragging")).toBe(false);
+  });
+
+  it("clamps the noncollapsible settings drag and preserves its saved width during viewport changes", () => {
+    const originalWidth = window.innerWidth;
+    useAppStore.getState().setLeftSidebarWidth(290);
+    const { container } = render(<SettingsCenter withGlobalRail />);
+    const page = container.querySelector<HTMLElement>(".settings-workspace")!;
+    const aside = container.querySelector<HTMLElement>(".settings-workspace-sidebar")!;
+    const handle = within(aside).getByRole("separator");
+    try {
+      settingsSidebarPointer(handle, "pointerdown", 290);
+      settingsSidebarPointer(window, "pointermove", 0);
+      expect(useAppStore.getState().leftSidebarWidth).toBe(290);
+      expect(aside.hidden).toBe(false);
+      settingsSidebarPointer(window, "pointermove", 900);
+      expect(useAppStore.getState().leftSidebarWidth).toBe(520);
+      expect(localStorage.getItem("minicode.layout.left-width")).toBe("290");
+      settingsSidebarPointer(window, "pointerup", 900);
+      Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 600 });
+      fireEvent(window, new Event("resize"));
+      expect(page.style.getPropertyValue("--settings-sidebar-width")).toBe("calc(360px - var(--desktop-rail-width))");
+      expect(localStorage.getItem("minicode.layout.left-width")).toBe("520");
+      expect(useAppStore.getState().leftSidebarExpandedWidth).toBe(520);
+      window.innerWidth = 1280;
+      fireEvent(window, new Event("resize"));
+      expect(page.style.getPropertyValue("--settings-sidebar-width")).toBe("calc(520px - var(--desktop-rail-width))");
+    } finally { window.innerWidth = originalWidth; }
+  });
+
   it("allows nonmodal settings focus to reach the rail and preserves explicit navigation", async () => {
     useAppStore.setState({ settingsOpen: false, draft: "Retained workspace draft" });
     render(<><button onClick={() => useAppStore.getState().toggleSettings()}>Open settings</button>
@@ -596,7 +671,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     const navigation = screen.getByRole("navigation", { name: "设置分类" });
     const labels = within(navigation).getAllByRole("button").map(button => button.textContent);
     expect(labels.slice(0, 3)).toEqual(["常规", "导入", "外观"]);
-    expect(labels).toEqual(expect.arrayContaining(["已归档的聊天", "Mini 与虚拟宠物", "键盘快捷键", "Worktrees"]));
+    expect(labels).toEqual(expect.arrayContaining(["已归档的聊天", "迷你界面和智能伙伴", "键盘快捷键", "Worktrees"]));
     expect(labels).not.toContain("已归档聊天");
     expect(labels).not.toContain("Mini 与宠物");
     expect(labels).not.toContain("快捷键");
@@ -689,7 +764,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     expect(useAppStore.getState().followUpBehavior).toBe("steer");
   });
 
-  it("records shortcut edits, rejects conflicts, deletes bindings, and restores the actual defaults", async () => {
+  it("records shortcut edits, cancels a reassignment, deletes bindings, and restores the actual defaults", async () => {
     render(<SettingsCenter />);
     fireEvent.click(screen.getByRole("button", { name: "键盘快捷键" }));
     expect(screen.queryByRole("button", { name: "全部恢复默认" })).toBeNull();
@@ -702,11 +777,20 @@ describe("SettingsCenter reasoning effort visibility", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "编辑 设置" }));
     fireEvent.keyDown(screen.getByRole("textbox", { name: "编辑 设置" }), { key: "K", code: "KeyK", ctrlKey: true, shiftKey: true });
-    expect(screen.getByRole("alert").textContent).toContain("命令面板");
+    const reassignment = await screen.findByRole("dialog", { name: "重新分配 Ctrl+Shift+K" });
+    expect(reassignment.querySelector("kbd")?.textContent).toBe("Ctrl+Shift+K");
+    expect(within(reassignment).getByText("来源", { exact: true }).nextElementSibling?.textContent).toBe("命令面板");
+    expect(within(reassignment).getByText("目标", { exact: true }).nextElementSibling?.textContent).toBe("设置");
+    expect(document.activeElement).toBe(within(reassignment).getByRole("button", { name: "取消", exact: true }));
+    expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(["Mod+Shift+K"]);
     expect(useAppStore.getState().shortcutBindings.settings).toEqual(["Mod+Comma"]);
 
-    fireEvent.click(screen.getByRole("button", { name: "取消", exact: true }));
+    fireEvent.click(within(reassignment).getByRole("button", { name: "取消", exact: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "重新分配 Ctrl+Shift+K" })).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "编辑 设置" })));
     expect(screen.queryByRole("textbox", { name: "编辑 设置" })).toBeNull();
+    expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(["Mod+Shift+K"]);
+    expect(useAppStore.getState().shortcutBindings.settings).toEqual(["Mod+Comma"]);
     fireEvent.click(screen.getByRole("button", { name: "删除 命令面板 快捷键" }));
     expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual([]);
     expect(screen.queryByRole("button", { name: "删除 命令面板 快捷键" })).toBeNull();
@@ -917,7 +1001,11 @@ describe("SettingsCenter reasoning effort visibility", () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("spinbutton", { name: "代码字体大小" })));
     expect(search).toHaveProperty("value", "字号");
     expect(useAppStore.getState().draft).toBe("Keep this unsent settings draft");
-    fireEvent.click(screen.getByRole("button", { name: "清除搜索" }));
+    const clear = screen.getByRole("button", { name: "清除搜索" });
+    expect(clear.querySelector("svg")?.getAttribute("data-source-icon")).toBe("xmark-circle-fill-regular-16");
+    expect(clear.querySelector("svg")?.getAttribute("viewBox")).toBe("0 0 16 16");
+    fireEvent.click(clear);
+    expect(document.activeElement).toBe(search);
     expect(document.querySelectorAll(".settings-search-result")).toHaveLength(0);
     expect(within(navigation).getByRole("button", { name: "常规", exact: true })).toBeTruthy();
     expect(within(navigation).getByRole("button", { name: "外观", exact: true })).toBeTruthy();
@@ -1074,7 +1162,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ plugins: [], marketplaces: [] }), { status: 200 })));
     useAppStore.setState({ settingsTab: "plugins" });
     render(<SettingsCenter />);
-    const controls = screen.getByRole("navigation", { name: "能力" });
+    const controls = screen.getByRole("group", { name: "能力" });
     await waitFor(() => expect(within(controls).getByRole("button", { name: "已安装技能" })).toBeTruthy());
     expect(within(controls).queryByRole("button", { name: "已安装插件" })).toBeNull();
     expect(within(controls).getByRole("button", { name: "MCP 服务" })).toBeTruthy();
@@ -1109,7 +1197,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     useAppStore.setState({ settingsTab: "marketplace" });
     render(<SettingsCenter />);
     await waitFor(() => expect(useAppStore.getState().settingsTab).toBe("connectors"));
-    const controls = screen.getByRole("navigation", { name: "能力" });
+    const controls = screen.getByRole("group", { name: "能力" });
     expect(within(controls).getByRole("button", { name: "MCP 服务" })).toBeTruthy();
     expect(within(controls).queryByRole("button", { name: "插件市场" })).toBeNull();
     expect(within(controls).queryByRole("button", { name: "已安装技能" })).toBeNull();
@@ -1395,7 +1483,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     fetchLLMSettingsMock.mockClear();
     useAppStore.setState({ settingsTab: "config", availableModelOptions: [], draft: "Retained current conversation input" });
     render(<SettingsCenter />);
-    await screen.findByRole("button", { name: "配置作用域，当前：用户" });
+    await screen.findByRole("button", { name: "配置作用域，当前：用户配置" });
     expect(fetchLLMSettingsMock).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/settings/feature-flags"))).toBe(false);
     expect(screen.queryByRole("button", { name: "编辑 DeepSeek" })).toBeNull();
@@ -1554,7 +1642,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     render(<SettingsCenter />);
 
     act(() => useAppStore.getState().setSettingsTab("provider"));
-    expect(await screen.findByRole("button", { name: "api.bbe.to 已启用" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "api.bbe.to · API 默认" })).toBeTruthy();
     expect(fetchLLMSettingsMock).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "编辑 api.bbe.to" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "编辑 自定义" })).toBeNull();
@@ -1619,12 +1707,12 @@ describe("SettingsCenter reasoning effort visibility", () => {
     render(<SettingsCenter />);
 
     act(() => useAppStore.getState().setSettingsTab("provider"));
-    const activeCard = (await screen.findByRole("button", { name: "api.bbe.to 已启用" })).parentElement?.parentElement as HTMLElement;
+    const activeCard = (await screen.findByRole("button", { name: "api.bbe.to · API 默认" })).parentElement?.parentElement as HTMLElement;
     expect(fetchLLMSettingsMock).toHaveBeenCalledTimes(1);
     expect(activeCard.dataset.active).toBe("true");
     expect(activeCard.classList.contains("provider-card")).toBe(true);
     expect(screen.getAllByRole("button", { name: "编辑 api.bbe.to" })).toHaveLength(1);
-    expect(screen.queryByRole("button", { name: "使用 api.bbe.to" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "将 api.bbe.to 设为 API 默认" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "编辑 api.bbe.to" }));
     expect((screen.getByLabelText("API 格式") as HTMLSelectElement).value).toBe("chat");
@@ -2327,10 +2415,15 @@ describe("SettingsCenter reasoning effort visibility", () => {
   });
 
   it("syncs the active session when using a provider card", async () => {
-    useAppStore.setState({ conversationId: "settings-provider-owner", workingDirectory: "C:/settings-provider",
+    computerUseFixture.sessionId = "settings-provider-session";
+    useAppStore.setState({ isConnected: true, conversationId: "settings-provider-owner", workingDirectory: "C:/settings-provider",
       conversations: [{ id: "settings-provider-owner", title: "Provider owner", updatedAt: "2026-10-28T00:00:00.000Z" }] });
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      // The API default applies to this chat only after it confirms no official account binding.
+      if (url.includes("/api/official-agents/conversations/")) {
+        return new Response(JSON.stringify({ binding: null, models: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
       if (url.includes("/api/llm/settings") && init?.method === "PUT") {
         return new Response(JSON.stringify({
           provider: "openai",
@@ -2367,7 +2460,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     render(<SettingsCenter />);
 
     act(() => useAppStore.getState().setSettingsTab("provider"));
-    fireEvent.click(await screen.findByRole("button", { name: "使用 OpenAI" }));
+    fireEvent.click(await screen.findByRole("button", { name: "将 OpenAI 设为 API 默认" }));
     expect(fetchLLMSettingsMock).toHaveBeenCalledTimes(1);
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
@@ -2739,6 +2832,26 @@ describe("SettingsCenter reasoning effort visibility", () => {
 
     expect(webOpen).not.toHaveBeenCalled();
     expect(openExternalMock).not.toHaveBeenCalled();
+  });
+
+  it("aligns settings shell nav search, switch thumb, and scoped dropdown surface with Codex F0xz/bqtn", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const css = readFileSync(resolve(process.cwd(), "src.v2/overlays/SettingsCenter.css"), "utf8");
+
+    expect(css).toMatch(/\.settings-search input\s*\{[^}]*box-shadow:\s*none;[^}]*font-size:\s*var\(--text-base\);[^}]*font-weight:\s*var\(--font-ui-weight\);/s);
+    expect(css).toMatch(/\.settings-search-result\[data-highlighted\]\s*\{\s*background:\s*var\(--codex-background-secondary-soft-alpha\)\s*!important;/);
+    expect(css).toMatch(/\.settings-toggle > span\s*\{[^}]*width:\s*16px;[^}]*height:\s*16px;[^}]*background:\s*white;/s);
+    expect(css).toMatch(/:root:has\(\.settings-workspace \.settings-select\[data-open="true"\]\)\s*\.mc-select-popover\[data-settings-select="true"\]\s*\{[^}]*color-mix\(in oklab,\s*var\(--menu-surface\) 90%,\s*transparent\)[^}]*backdrop-filter:\s*blur\(8px\);/s);
+
+    render(<SettingsCenter />);
+    const trigger = await screen.findByRole("button", { name: /^发送快捷键，当前：/ });
+    const selectRoot = trigger.closest(".settings-select")!;
+    expect(selectRoot.getAttribute("data-open")).toBe("false");
+    fireEvent.click(trigger);
+    expect(selectRoot.getAttribute("data-open")).toBe("true");
+    const popover = document.querySelector<HTMLElement>('.mc-select-popover[data-settings-select="true"]')!;
+    expect(popover).toBeTruthy();
   });
 });
 

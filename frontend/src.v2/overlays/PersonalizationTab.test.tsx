@@ -1,40 +1,116 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ confirm: vi.fn(), request: vi.fn(), toast: vi.fn(), list: vi.fn() }));
+const mocks = vi.hoisted(() => ({ confirm: vi.fn(), request: vi.fn(), toast: vi.fn(), list: vi.fn(), onChanged: vi.fn() }));
 vi.mock("./DialogService", () => ({ showConfirm: mocks.confirm }));
 vi.mock("./ToastContainer", () => ({ pushToast: mocks.toast }));
-vi.mock("../protocol/memory-settings", () => ({ currentPersonalizationHost: () => ({ id: "local", displayName: "Local", kind: "local" }),
-  listPersonalizationHosts: mocks.list, personalizationRequest: mocks.request }));
+vi.mock("../protocol/settings-host", () => ({ currentSettingsHost: () => ({ id: "local", displayName: "Local", kind: "local" }),
+  listSettingsHosts: mocks.list, settingsRequest: mocks.request }));
+vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(),
+  desktop: () => ({ preferences: sidebarWidthHost, connections: { onChanged: mocks.onChanged } }) }));
 import { PersonalizationTab } from "./PersonalizationTab";
 import { useAppStore } from "../stores";
+import { useSettingsHostStore } from "../hooks/useSettingsHost";
+import { useRef } from "react";
+import { useEscapeKey } from "../hooks/useFocusTrap";
 
 const memory = (enabled = true, disable = false) => ({ feature_enabled: enabled, memories: { generate_memories: enabled, use_memories: enabled, disable_on_external_context: disable }, path: "/config/settings.json", feature_locked: false, locked_fields: [] });
-const instructions = (contents: string) => ({ instructions: contents, path: "C:/owned-config/INSTRUCTIONS.md", exists: true, max_bytes: 32768 });
+const instructions = (contents: string) => ({ instructions: contents, path: "C:/owned-config/INSTRUCTIONS.md", exists: true });
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { promise, resolve }; }
-const selectRemote = async () => { fireEvent.click(screen.getByRole("button", { name: "选择记忆主机" })); fireEvent.click(await screen.findByRole("menuitemradio", { name: "Lab host" })); };
+const selectRemote = async () => { fireEvent.click(screen.getByRole("button", { name: /^选择记忆主机/ })); fireEvent.click(await screen.findByRole("option", { name: "Lab host" })); };
 
 beforeEach(() => {
+  useSettingsHostStore.setState({ selectedHostId: "local", hosts: [{ id: "local", displayName: "Local", kind: "local" }], error: "" });
   mocks.confirm.mockReset(); mocks.toast.mockReset();
+  mocks.onChanged.mockReset().mockReturnValue(vi.fn());
   mocks.list.mockReset().mockResolvedValue([{ id: "local", displayName: "Local", kind: "local" }, { id: "ssh-lab", displayName: "Lab host", kind: "ssh" }]);
   mocks.request.mockReset().mockImplementation(async (_host, action, payload) => action === "read-memory" ? memory()
     : action === "update-memory" ? memory(payload.enabled ?? true, payload.disable_on_external_context ?? false)
     : action === "read-instructions" ? instructions("original instruction") : action === "update-instructions" ? instructions(payload.instructions) : {});
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
-  useAppStore.setState({ conversationId: null, conversations: [], workingDirectory: "C:/home", draft: "unsent chat draft" });
+  useAppStore.setState({ conversationId: null, conversations: [], workingDirectory: "C:/home", draft: "unsent chat draft", settingsOpen: true });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+it("keeps host-menu Escape inside settings and restores the actual trigger and chat draft", async () => {
+  const settingsKey = vi.fn();
+  const closeSettings = vi.fn(() => useAppStore.setState({ settingsOpen: false }));
+  function SettingsBoundary() {
+    const page = useRef<HTMLElement>(null);
+    useEscapeKey(closeSettings, true, page);
+    return <section ref={page} aria-label="Settings contents" onKeyDown={settingsKey}><PersonalizationTab /></section>;
+  }
+  render(<SettingsBoundary />);
+  await screen.findByRole("switch", { name: "启用 MiniCode 记忆" });
+  const trigger = screen.getByRole("button", { name: /^选择记忆主机/ });
+  fireEvent.click(trigger);
+  const menu = screen.getByRole("listbox");
+  await waitFor(() => expect(document.activeElement).toBe(menu));
+  fireEvent.keyDown(menu, { key: "Escape" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+  expect(settingsKey).not.toHaveBeenCalled();
+  expect(closeSettings).not.toHaveBeenCalled();
+  expect(screen.getByRole("region", { name: "Settings contents" })).toBeTruthy();
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, draft: "unsent chat draft" });
+  fireEvent.keyDown(trigger, { key: "Escape" });
+  expect(closeSettings).toHaveBeenCalledOnce();
+});
+
+it("refreshes actual connected hosts and releases the subscription while hidden", async () => {
+  const unsubscribe = vi.fn();
+  mocks.onChanged.mockReturnValue(unsubscribe);
+  mocks.request.mockImplementation(async (host, action) => action === "read-memory" ? memory(host === "ssh-lab") : instructions("original instruction"));
+  const view = render(<PersonalizationTab />);
+  await selectRemote();
+  await waitFor(() => expect(mocks.request).toHaveBeenCalledWith("ssh-lab", "read-memory"));
+  mocks.list.mockResolvedValue([{ id: "local", displayName: "Local", kind: "local" }]);
+  act(() => mocks.onChanged.mock.calls[0][0]([]));
+  await screen.findByRole("button", { name: "选择记忆主机，当前：本地主机" });
+  await waitFor(() => expect(screen.getByRole("switch", { name: "启用 MiniCode 记忆" }).getAttribute("aria-checked")).toBe("false"));
+  fireEvent.click(screen.getByRole("button", { name: /^选择记忆主机/ }));
+  expect(screen.queryByRole("option", { name: "Lab host" })).toBeNull();
+  expect(mocks.request.mock.calls.every(([, action]) => action.startsWith("read-"))).toBe(true);
+  expect(useAppStore.getState().draft).toBe("unsent chat draft");
+  view.rerender(<PersonalizationTab active={false} />);
+  expect(unsubscribe).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("listbox")).toBeNull();
+});
+
+it("saves local UTF-8 instructions beyond the cloud limit and retains the captured draft while pending", async () => {
+  const authored = "真实本地指令需要完整保存。\n".repeat(2500) + "末尾继续适用";
+  expect(new TextEncoder().encode(authored).byteLength).toBeGreaterThan(65536);
+  const saved = deferred<ReturnType<typeof instructions>>();
+  mocks.request.mockImplementation(async (_host, action) => action === "read-memory" ? memory() : action === "update-instructions" ? saved.promise : instructions("original instruction"));
+  const view = render(<PersonalizationTab />);
+  fireEvent.click(screen.getByRole("button", { name: "编辑所选主机指令" }));
+  const editor = await screen.findByRole("textbox", { name: "自定义指令" });
+  fireEvent.change(editor, { target: { value: authored } });
+  expect(screen.getByRole("button", { name: "保存", exact: true })).toHaveProperty("disabled", false);
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+  expect(mocks.request).toHaveBeenCalledWith("local", "update-instructions", { instructions: authored });
+  view.rerender(<PersonalizationTab active={false} />);
+  act(() => useAppStore.setState({ conversationId: "other-task", draft: "another chat draft" }));
+  view.rerender(<PersonalizationTab active />);
+  expect(screen.getByRole("textbox", { name: "自定义指令" })).toHaveProperty("value", authored);
+  expect(screen.getByRole("button", { name: "保存中" })).toHaveProperty("disabled", true);
+  await act(async () => saved.resolve(instructions(authored)));
+  expect(await screen.findByRole("button", { name: "编辑所选主机指令" })).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "other-task", draft: "another chat draft" });
+});
 
 it("closes the selected-host menu with its page without resetting the host or authored instructions", async () => {
   const view = render(<PersonalizationTab />);
   await selectRemote();
-  fireEvent.click(screen.getByRole("button", { name: "选择记忆主机" }));
-  expect(screen.getByRole("menu")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /^选择记忆主机/ }));
+  expect(screen.getByRole("listbox")).toBeTruthy();
   view.rerender(<PersonalizationTab active={false} />);
-  expect(screen.queryByRole("menu")).toBeNull();
+  expect(screen.queryByRole("listbox")).toBeNull();
   view.rerender(<PersonalizationTab active />);
-  expect(screen.queryByRole("menu")).toBeNull();
-  expect(screen.getByRole("button", { name: "选择记忆主机" }).textContent).toContain("Lab host");
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(screen.getByRole("button", { name: /^选择记忆主机/ }).textContent).toContain("Lab host");
   fireEvent.click(screen.getByRole("button", { name: "编辑所选主机指令" }));
   const editor = await screen.findByRole("textbox", { name: "自定义指令" });
   fireEvent.change(editor, { target: { value: "keep this host's unsaved instructions" } });
@@ -79,6 +155,24 @@ it("binds pending writes to the selected host across host and conversation chang
   expect(useAppStore.getState()).toMatchObject({ conversationId: "other-task", workingDirectory: "C:/other", draft: "other authored draft" });
 });
 
+it("keeps the saved memory value when a read started during the write returns after revisiting settings", async () => {
+  const saved = deferred<ReturnType<typeof memory>>();
+  const stale = deferred<ReturnType<typeof memory>>();
+  let reads = 0;
+  mocks.request.mockImplementation(async (_host, action) => action === "update-memory" ? saved.promise
+    : action === "read-memory" && ++reads > 1 ? stale.promise : memory());
+  const view = render(<PersonalizationTab />);
+  fireEvent.click(await screen.findByRole("switch", { name: "启用 MiniCode 记忆" }));
+  view.rerender(<PersonalizationTab active={false} />);
+  view.rerender(<PersonalizationTab active />);
+  await waitFor(() => expect(reads).toBe(2));
+  await act(async () => saved.resolve(memory(false)));
+  await act(async () => stale.resolve(memory(true)));
+  expect(screen.getByRole("switch", { name: "启用 MiniCode 记忆" }).getAttribute("aria-checked")).toBe("false");
+  expect(screen.getByRole("switch", { name: "启用 MiniCode 记忆" })).toHaveProperty("disabled", false);
+  expect(mocks.request.mock.calls.filter(([, action]) => action === "update-memory")).toEqual([["local", "update-memory", { enabled: false }]]);
+});
+
 it("keeps feature and generate/use values separate in the displayed master switch", async () => {
   const payload = memory(false); payload.memories.generate_memories = true; payload.memories.use_memories = true;
   mocks.request.mockResolvedValue(payload);
@@ -110,8 +204,14 @@ it("keeps a failed instruction draft across hidden settings and task changes unt
   expect(await screen.findByRole("alert")).toHaveProperty("textContent", expect.stringContaining("read-only"));
   view.rerender(<PersonalizationTab active={false} />); act(() => useAppStore.setState({ conversationId: "another-task" })); view.rerender(<PersonalizationTab active />);
   expect(screen.getByRole("textbox", { name: "自定义指令" })).toHaveProperty("value", "keep unsaved instruction");
+  mocks.confirm.mockResolvedValueOnce(false);
   fireEvent.click(screen.getByRole("button", { name: "取消" }));
-  expect(mocks.confirm).not.toHaveBeenCalled();
+  await waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1));
+  expect(screen.getByRole("textbox", { name: "自定义指令" })).toHaveProperty("value", "keep unsaved instruction");
+  mocks.confirm.mockResolvedValueOnce(true);
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  expect(await screen.findByRole("button", { name: "编辑所选主机指令" })).toBeTruthy();
+  expect(mocks.confirm).toHaveBeenCalledTimes(2);
 });
 
 it("confirms deletion for the captured host without sending conversation memory-mode commands", async () => {
@@ -135,20 +235,27 @@ it("replaces stale controls with the actual host read error and retries the same
   expect(mocks.request.mock.calls.at(-1)).toEqual(["local", "read-memory"]);
 });
 
-it("keeps the saved memory value when a read started during the write returns after revisiting settings", async () => {
-  const saved = deferred<ReturnType<typeof memory>>();
-  const stale = deferred<ReturnType<typeof memory>>();
-  let reads = 0;
-  mocks.request.mockImplementation(async (_host, action) => action === "update-memory" ? saved.promise
-    : action === "read-memory" && ++reads > 1 ? stale.promise : memory());
+it("loads a new shared host while the instruction page was hidden and keeps each host's authored draft", async () => {
+  mocks.request.mockImplementation(async (host, action) => action === "read-memory" ? memory() : instructions(`${host} original instructions`));
   const view = render(<PersonalizationTab />);
-  fireEvent.click(await screen.findByRole("switch", { name: "启用 MiniCode 记忆" }));
+  fireEvent.click(screen.getByRole("button", { name: "编辑所选主机指令" }));
+  const localEditor = await screen.findByRole("textbox", { name: "自定义指令" });
+  await waitFor(() => expect(localEditor).toHaveProperty("value", "local original instructions"));
+  fireEvent.change(localEditor, { target: { value: "local authored draft" } });
   view.rerender(<PersonalizationTab active={false} />);
+  act(() => useSettingsHostStore.getState().selectHost("ssh-lab"));
   view.rerender(<PersonalizationTab active />);
-  await waitFor(() => expect(reads).toBe(2));
-  await act(async () => saved.resolve(memory(false)));
-  await act(async () => stale.resolve(memory(true)));
-  expect(screen.getByRole("switch", { name: "启用 MiniCode 记忆" }).getAttribute("aria-checked")).toBe("false");
-  expect(screen.getByRole("switch", { name: "启用 MiniCode 记忆" })).toHaveProperty("disabled", false);
-  expect(mocks.request.mock.calls.filter(([, action]) => action === "update-memory")).toEqual([["local", "update-memory", { enabled: false }]]);
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "自定义指令" })).toHaveProperty("value", "ssh-lab original instructions"));
+  expect(mocks.request).toHaveBeenCalledWith("ssh-lab", "read-instructions");
+  fireEvent.change(screen.getByRole("textbox", { name: "自定义指令" }), { target: { value: "remote authored draft" } });
+  view.rerender(<PersonalizationTab active={false} />);
+  act(() => useSettingsHostStore.getState().selectHost("local"));
+  view.rerender(<PersonalizationTab active />);
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "自定义指令" })).toHaveProperty("value", "local authored draft"));
+  view.rerender(<PersonalizationTab active={false} />);
+  act(() => useSettingsHostStore.getState().selectHost("ssh-lab"));
+  view.rerender(<PersonalizationTab active />);
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "自定义指令" })).toHaveProperty("value", "remote authored draft"));
+  expect(mocks.request.mock.calls.filter(([, action]) => action === "update-instructions")).toEqual([]);
+  expect(useAppStore.getState().draft).toBe("unsent chat draft");
 });

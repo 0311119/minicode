@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { MessageSquareText, X } from "lucide-react";
+import { MessageSquareText, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { openContextReference } from "../chat/contextReferenceActions";
 

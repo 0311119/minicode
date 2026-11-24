@@ -77,15 +77,36 @@ const presentedTimelineMessage = (message: ChatMessage): ChatMessage => {
   return presented;
 };
 
+const isImageViewTool = (tc: ToolCallRecord): boolean =>
+  tc.name === "view_image" || tc.activityKind === "imageView" || tc.resultKind === "imageView";
+
+const timelineToolLabel = (tc: ToolCallRecord): string => {
+  if (isImageViewTool(tc)) {
+    const paths = Array.isArray(tc.args?.paths)
+      ? tc.args.paths
+      : Array.isArray(tc.args?.image_paths)
+        ? tc.args.image_paths
+        : tc.args?.path ?? tc.args?.file_path ?? tc.args?.image_path
+          ? [tc.args?.path ?? tc.args?.file_path ?? tc.args?.image_path]
+          : [];
+    const count = Math.max(paths.filter((item) => typeof item === "string" && item.trim()).length, tc.artifactId ? 1 : 0, 1);
+    if (tc.status === "running" || tc.status === "pending") {
+      return count > 1 ? `正在查看 ${count} 张图像` : "正在查看图像";
+    }
+    return `已查看 ${count} 张图像`;
+  }
+  return readableToolLabel(tc.status === "running" || tc.status === "pending"
+    ? tc.displayHint || tc.name || "工具"
+    : tc.displaySummary || tc.displayHint || tc.name || "工具");
+};
+
 const toolTimelineItemsForMessage = (message: ChatMessage): TimelineItem[] => {
   const cached = toolTimelineItemsCache.get(message);
   if (cached) return cached;
   const items = getToolCallsFromMessage(message).map((tc) => ({
     id: `tool:${message.id}:${tc.id}`,
     phase: phaseForTool(tc.phase),
-    label: readableToolLabel(tc.status === "running" || tc.status === "pending"
-      ? tc.displayHint || tc.name || "工具"
-      : tc.displaySummary || tc.displayHint || tc.name || "工具"),
+    label: timelineToolLabel(tc),
     summary: tc.inputSummary || tc.userSummary || tc.sourceUrl || "",
     status: normalizeToolStatus(tc),
     startedAt: tc.startedAt || message.timestamp || Date.now(),

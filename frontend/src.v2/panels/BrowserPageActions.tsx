@@ -1,16 +1,15 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { ArrowDown, ArrowLeft, ArrowUp, ChevronRight, Cookie, File, FolderOpen, LockKeyhole, MoreHorizontal, Minus, Plus, RotateCcw, Settings2, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, ChevronRight, Cookie, LockKeyhole, Minus, Plus, RotateCcw, Settings2, X } from "../lib/icons";
 import { ContextMenu } from "../components/ContextMenu";
-import { desktop, embeddedBrowserClearSiteData, embeddedBrowserGetSettings, embeddedBrowserSetSettings, onEmbeddedBrowserEvent, onEmbeddedBrowserSettingsChanged, type BrowserDownload, type BrowserSiteCategory, type BrowserSiteDecision, type BrowserSitePolicy } from "../desktop/runtime";
+import { desktop, embeddedBrowserClearSiteData, embeddedBrowserGetSettings, embeddedBrowserSetSettings, onEmbeddedBrowserEvent, onEmbeddedBrowserSettingsChanged, type BrowserSiteCategory, type BrowserSiteDecision, type BrowserSitePolicy } from "../desktop/runtime";
 import { openSettings } from "../lib/settings-navigation";
 import { useAppStore } from "../stores";
 import type { UISlice } from "../stores/types";
 import { useI18n } from "../i18n";
 import { pushToast } from "../overlays/ToastContainer";
-import { copyText } from "../lib/clipboard";
 import { clearBrowserData } from "../lib/browser-data";
-import { NumberInput } from "../components/NumberInput";
 import { SelectMenu } from "../components/SelectMenu";
+import { BrowserDeviceRotateIcon } from "./browser-device-icons";
 
 export type BrowserDeviceViewport = { width: number; height: number; mobile: boolean; presetId?: string };
 export const DEFAULT_DEVICE_VIEWPORT: BrowserDeviceViewport = { width: 390, height: 844, mobile: false, presetId: "responsive" };
@@ -102,10 +101,16 @@ const DEVICE_PRESETS = [
   ["iphone-15-pro", "iPhone 15 Pro", 393, 852], ["samsung-galaxy-s24-ultra", "Samsung Galaxy S24 Ultra", 384, 824], ["iphone-se", "iPhone SE", 375, 667],
 ] as const;
 
-export function BrowserDeviceToolbar({ conversationId, tabId, viewport, onChange }: {
-  conversationId: string; tabId: string; viewport: BrowserDeviceViewport; onChange: (viewport: BrowserDeviceViewport | null) => void;
+export function BrowserDeviceToolbar({ conversationId, tabId, viewport, onChange, dimensionsRevision = 0 }: {
+  conversationId: string; tabId: string; viewport: BrowserDeviceViewport; onChange: (viewport: BrowserDeviceViewport | null) => void; dimensionsRevision?: number;
 }) {
   const { t } = useI18n();
+  const [widthDraft, setWidthDraft] = useState<string | null>(null);
+  const [heightDraft, setHeightDraft] = useState<string | null>(null);
+  const clearDimensions = () => { setWidthDraft(null); setHeightDraft(null); };
+  useEffect(clearDimensions, [dimensionsRevision]);
+  const commitWidth = (width: number) => onChange({ ...viewport, presetId: "responsive", width: Math.min(4096, Math.max(240, Math.round(width))) });
+  const commitHeight = (height: number) => onChange({ ...viewport, presetId: "responsive", height: Math.min(4096, Math.max(160, Math.round(height))) });
   const [zoom, setZoom] = useState(100);
   useEffect(() => { void desktop()!.embeddedBrowser.pageCommand({ id: tabId, conversationId, action: "zoom" }).then(result => setZoom(Math.round(result.zoomFactor! * 100))).catch(error => pushToast(String(error), "error")); }, [conversationId, tabId]);
   useEffect(() => onEmbeddedBrowserEvent(event => {
@@ -118,19 +123,28 @@ export function BrowserDeviceToolbar({ conversationId, tabId, viewport, onChange
     <label className="mc-browser-device-dimensions-label" htmlFor={`mc-browser-device-preset-${tabId}`}>{t("尺寸：")}</label>
     <select id={`mc-browser-device-preset-${tabId}`} className="mc-browser-device-preset" aria-label={t("设备视口")} value={viewport.presetId || "responsive"} onChange={event => {
       const id = event.currentTarget.value, preset = DEVICE_PRESETS.find(item => item[0] === id)!;
+      clearDimensions();
       onChange({ ...viewport, presetId: id, ...(id === "responsive" ? {} : { width: preset[2], height: preset[3] }) });
       applyZoom(100);
       event.currentTarget.blur();
     }}>{DEVICE_PRESETS.map(([id, label]) => <option key={id} value={id}>{id === "responsive" ? t("自适应") : label}</option>)}</select>
     <div className="mc-browser-device-dimensions">
-      <NumberInput aria-label={t("视口宽度")} min={240} max={4096} value={viewport.width} onCommit={width => onChange({ ...viewport, presetId: "responsive", width })}
-        onBlur={event => { const width = event.currentTarget.valueAsNumber; if (!Number.isNaN(width)) onChange({ ...viewport, presetId: "responsive", width: Math.min(4096, Math.max(240, Math.round(width))) }); }}
-        onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} /><span>×</span>
-      <NumberInput aria-label={t("视口高度")} min={160} max={4096} value={viewport.height} onCommit={height => onChange({ ...viewport, presetId: "responsive", height })}
-        onBlur={event => { const height = event.currentTarget.valueAsNumber; if (!Number.isNaN(height)) onChange({ ...viewport, presetId: "responsive", height: Math.min(4096, Math.max(160, Math.round(height))) }); }}
-        onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+      <input type="number" aria-label={t("视口宽度")} min={240} max={4096} value={widthDraft ?? String(viewport.width)} onFocus={() => setWidthDraft(String(viewport.width))}
+        onChange={event => { setWidthDraft(event.currentTarget.value); const width = event.currentTarget.valueAsNumber; if (!Number.isNaN(width) && width >= 240 && width <= 4096) commitWidth(width); }}
+        onBlur={event => { setWidthDraft(null); const width = event.currentTarget.valueAsNumber; if (!Number.isNaN(width)) commitWidth(width); }}
+        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing && event.keyCode !== 229) event.currentTarget.blur(); }} /><span>×</span>
+      <input type="number" aria-label={t("视口高度")} min={160} max={4096} value={heightDraft ?? String(viewport.height)} onFocus={() => setHeightDraft(String(viewport.height))}
+        onChange={event => { setHeightDraft(event.currentTarget.value); const height = event.currentTarget.valueAsNumber; if (!Number.isNaN(height) && height >= 160 && height <= 4096) commitHeight(height); }}
+        onBlur={event => { setHeightDraft(null); const height = event.currentTarget.valueAsNumber; if (!Number.isNaN(height)) commitHeight(height); }}
+        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing && event.keyCode !== 229) event.currentTarget.blur(); }} />
     </div>
-    <button type="button" aria-label={t("旋转视口")} onClick={() => onChange({ ...viewport, width: viewport.height, height: viewport.width })}><RotateCcw size={16} /></button>
+    <button type="button" aria-label={t("旋转视口")} onClick={event => {
+      const preset = DEVICE_PRESETS.find(item => item[0] === viewport.presetId);
+      const matchesPreset = preset !== undefined && ((preset[2] === viewport.width && preset[3] === viewport.height) || (preset[2] === viewport.height && preset[3] === viewport.width));
+      clearDimensions();
+      onChange({ ...viewport, presetId: matchesPreset ? viewport.presetId : "responsive", width: Math.min(4096, Math.max(240, Math.round(viewport.height))), height: Math.min(4096, Math.max(160, Math.round(viewport.width))) });
+      event.currentTarget.blur();
+    }}><BrowserDeviceRotateIcon size={16} /></button>
     <select className="mc-browser-device-zoom" aria-label={t("浏览器缩放")} value={String(zoom)} onChange={event => { applyZoom(Number(event.currentTarget.value)); event.currentTarget.blur(); }}>{zoomLevels.sort((a, b) => a - b).map(value => <option key={value} value={value}>{value}%</option>)}</select>
     <button type="button" className="mc-browser-device-exit" aria-label={t("退出设备工具栏模式")} onClick={() => onChange(null)}><X size={16} /></button>
   </div>;
@@ -315,47 +329,4 @@ export function BrowserFindBar({ conversationId, tabId }: { conversationId: stri
     <span>{result.activeMatchOrdinal}/{result.matches}</span><button type="button" aria-label={t("上一个匹配项")} onClick={() => find(text, true, false)}><ArrowUp size={14} /></button>
     <button type="submit" aria-label={t("下一个匹配项")}><ArrowDown size={14} /></button><button type="button" aria-label={t("关闭")} onClick={close}><X size={14} /></button>
   </form>;
-}
-
-export function BrowserDownloads({ onClose }: { onClose: () => void }) {
-  const { t } = useI18n();
-  const [records, setRecords] = useState<BrowserDownload[]>([]);
-  const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null);
-  const menuRecord = menu ? records.find(record => record.id === menu.id) : undefined;
-  const root = useRef<HTMLElement>(null);
-  useEffect(() => {
-    let active = true;
-    let revision = 0;
-    const unsubscribe = desktop()!.embeddedBrowser.onDownloadsChanged(records => { ++revision; setRecords(records); });
-    const initialRevision = revision;
-    void desktop()!.embeddedBrowser.downloads().then(records => { if (active && revision === initialRevision) setRecords(records); }).catch(error => pushToast(String(error), "error"));
-    const outside = (event: PointerEvent) => { if (!root.current!.contains(event.target as Node) && !(event.target as Element).closest('[role="menu"]')) onClose(); };
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("keydown", escape);
-    return () => { active = false; unsubscribe(); document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", escape); };
-  }, []);
-  const act = (action: "open-folder" | "open" | "reveal" | "remove", record?: BrowserDownload) => {
-    void desktop()!.embeddedBrowser.downloadAction({ action, id: record?.id }).then(error => {
-      if (error) pushToast(error, "error");
-      else if (action === "remove") setRecords(current => current.filter(item => item.id !== record!.id));
-    }).catch(error => pushToast(String(error), "error"));
-  };
-  return <section ref={root} role="dialog" className="mc-browser-downloads" aria-label={t("下载")}>
-    <div><strong>{t("下载")}</strong><button type="button" aria-label={t("打开文件夹")} onClick={() => act("open-folder")}><FolderOpen size={16} /></button></div>
-    {records.length ? records.map(record => <div key={record.id} className="mc-browser-download-row">
-      <File size={20} /><button className="mc-browser-download-file" type="button" onClick={() => act("open", record)} disabled={record.state !== "completed" || !record.fileExists}>
-        {record.filename}<small>{record.state === "completed" ? t("已下载") : record.state} · {record.receivedBytes} {t("字节")} · {new Date(record.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small>
-      </button><button type="button" aria-label={t("在文件资源管理器中显示")} disabled={!record.fileExists} onClick={() => act("reveal", record)}><FolderOpen size={16} /></button>
-      <button type="button" aria-label={`${record.filename} ${t("下载操作")}`} onClick={event => { const bounds = event.currentTarget.getBoundingClientRect(); setMenu({ x: bounds.right - 210, y: bounds.bottom + 4, id: record.id }); }}><MoreHorizontal size={16} /></button>
-    </div>) : <p>{t("没有下载内容")}</p>}
-    {menu && menuRecord && <ContextMenu position={menu} onClose={() => setMenu(null)} ariaLabel={t("下载操作")} items={[
-      { label: t("打开"), disabled: menuRecord.state !== "completed" || !menuRecord.fileExists, onClick: () => act("open", menuRecord) },
-      { label: t("在文件资源管理器中显示"), disabled: !menuRecord.fileExists, onClick: () => act("reveal", menuRecord) },
-      { label: t("复制地址"), onClick: () => { void copyText(menuRecord.url, t("地址")); } },
-      { label: t("复制路径"), onClick: () => { void copyText(menuRecord.path, t("路径")); } },
-      { label: "", separator: true },
-      { label: t("从列表中移除"), disabled: menuRecord.canCancel, onClick: () => act("remove", menuRecord) },
-    ]} />}
-  </section>;
 }

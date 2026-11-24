@@ -5,16 +5,20 @@ import { VoiceSettings } from "./VoiceSettings";
 import { pushToast } from "./ToastContainer";
 import { useAppStore } from "../stores";
 import { defaultWorkbenchPreferences } from "../lib/workbench-preferences";
-import type { DictationHotkeyState } from "../desktop/runtime";
+import type { DictationHotkeyState, DictationSetupState } from "../desktop/runtime";
 import type { VoiceServiceStatus } from "../protocol/voice";
 const supported: VoiceServiceStatus = { provider: "custom", label: "自定义服务", endpoint: "https://speech.example/v1", compatible: true, configured: true, can_attempt: true, reason: "配置未验证", last_check: null };
 const recording = { id: "original-audio-id", created_at: 1792430000, mime_type: "audio/webm", language: "zh", duration_ms: 1250, status: "failed", conversation_id: "original-owner", workspace_root: "C:/original", text: "saved transcript", error: "actual earlier provider error" };
 let recordings = [recording];
 let service: VoiceServiceStatus = supported;
-function nativeBridge() {
-  let state: DictationHotkeyState = { available: true, holdHotkey: "Ctrl+Shift+Space", toggleHotkey: "", error: "" };
+let nativeCapture: ((result: { value?: string | null; error?: string }) => void) | undefined;
+function nativeBridge(holdHotkey = "Ctrl+Shift+Space") {
+  let state: DictationHotkeyState = { available: true, holdHotkey, toggleHotkey: "", error: "" };
+  const setup: DictationSetupState = { supported: true, holdHotkey, microphone: "granted", inputMonitoring: "granted", accessibility: true };
   return { getLocalRuntime: vi.fn(async () => ({ apiBaseUrl: "http://127.0.0.1:8000", runtimeToken: "local", revision: 1 })), get: vi.fn(async () => state), onState: vi.fn(() => () => {}), suspend: vi.fn(async () => {}),
-    configure: vi.fn(async (patch: Partial<DictationHotkeyState>) => { state = { ...state, ...patch }; return state; }) };
+    configure: vi.fn(async (patch: Partial<DictationHotkeyState>) => { state = { ...state, ...patch }; return state; }),
+    getSetup: vi.fn(async () => setup), openSetup: vi.fn(async () => {}), captureShortcut: vi.fn(async (_value: boolean) => {}),
+    onCapture: vi.fn((listener: NonNullable<typeof nativeCapture>) => { nativeCapture = listener; return () => { nativeCapture = undefined; }; }) };
 }
 var bridge: ReturnType<typeof nativeBridge> | undefined;
 vi.mock("../desktop/runtime", async original => ({ ...await original<typeof import("../desktop/runtime")>(), desktop: () => bridge ? { dictation: bridge } : undefined }));
@@ -22,7 +26,8 @@ vi.mock("./ToastContainer", () => ({ pushToast: vi.fn() }));
 let mediaDevices: EventTarget & { enumerateDevices: ReturnType<typeof vi.fn>; getUserMedia: ReturnType<typeof vi.fn> };
 let stopMicrophone: ReturnType<typeof vi.fn>;
 beforeEach(() => {
-  bridge = undefined;
+  bridge = undefined; nativeCapture = undefined;
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
   recordings = [recording];
   service = supported;
   stopMicrophone = vi.fn();
@@ -32,7 +37,7 @@ beforeEach(() => {
   useAppStore.setState({ workbenchPreferences: { ...defaultWorkbenchPreferences, speechEnabled: true, speechModel: "asr-current", dictationDictionary: ["MiniCode", "术语,保留"] }, currentProvider: "custom", currentProviderBaseUrl: "", draft: "keep current draft" });
   vi.stubGlobal("fetch", vi.fn(async url => new Response(JSON.stringify(String(url).includes("/status") ? service : String(url).includes("/transcribe") ? { text: "retried original recording" } : { recordings }))));
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); delete window.__MINICODE_RUNTIME__; vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it("uses Source voice controls without custom service diagnostics or unavailable global shortcuts", async () => {
   render(<VoiceSettings />); await screen.findByText("saved transcript");
@@ -145,7 +150,7 @@ it("requests microphone access only on a real open, keeps loading through the de
     { deviceId: "usb", label: "USB microphone", kind: "audioinput" },
     { deviceId: "camera", label: "Camera", kind: "videoinput" },
   ]));
-  expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["系统默认", "USB microphone"]);
+  expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["Default alias（默认）", "USB microphone"]);
   expect(screen.getByRole("separator")).toBeTruthy();
   expect(screen.queryByRole("status")).toBeNull();
   expect(stopMicrophone).toHaveBeenCalledTimes(1);
@@ -217,7 +222,7 @@ it("captures native hold and optional single-tap settings only when the actual b
   await waitFor(() => expect(bridge!.configure).toHaveBeenCalledWith({ toggleHotkey: "Alt+F12" }));
   expect(bridge.suspend).toHaveBeenCalledWith(true);
   await waitFor(() => expect(bridge!.suspend).toHaveBeenCalledWith(false));
-  expect(screen.getByRole("button", { name: "单击听写快捷键" }).textContent).toBe("Alt+F12");
+  expect(screen.getByRole("button", { name: "单击听写快捷键" }).closest(".voice-shortcut-control")!.querySelector(".voice-shortcut-value")!.textContent).toBe("Alt+F12");
 });
 
 it("keeps the successful native binding when registration fails and releases capture when hidden", async () => {
@@ -225,7 +230,7 @@ it("keeps the successful native binding when registration fails and releases cap
   const { rerender } = render(<VoiceSettings />); await screen.findByRole("button", { name: "听写快捷键" });
   fireEvent.click(screen.getByRole("button", { name: "听写快捷键" })); fireEvent.keyDown(window, { key: "F11", code: "F11", altKey: true });
   expect((await screen.findByRole("alert")).textContent).toContain("fixture native shortcut conflict");
-  expect(screen.getByRole("button", { name: "听写快捷键" }).textContent).toBe("Ctrl+Shift+Space");
+  expect(screen.getByRole("button", { name: "听写快捷键" }).closest(".voice-shortcut-control")!.querySelector(".voice-shortcut-value")!.textContent).toBe("Ctrl+Shift+Space");
   fireEvent.click(screen.getByRole("button", { name: "听写快捷键" })); rerender(<VoiceSettings active={false} />);
   fireEvent.keyDown(window, { key: "F10", code: "F10", altKey: true });
   expect(bridge.configure).toHaveBeenCalledTimes(1);
@@ -271,6 +276,69 @@ it("refreshes service capability and the local recording list on focus only whil
   expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/recordings"))).toHaveLength(2);
   expect(useAppStore.getState().draft).toBe("keep current draft");
 });
+
+
+it("uses the real default microphone display name and persists the default alias without a hardware ID", async () => {
+  mediaDevices.enumerateDevices.mockResolvedValue([
+    { deviceId: "default", label: "Default - USB 麦克风", kind: "audioinput" },
+    { deviceId: "hardware-usb", label: "USB 麦克风", kind: "audioinput" },
+  ]);
+  useAppStore.setState({ workbenchPreferences: { ...useAppStore.getState().workbenchPreferences, microphoneId: "hardware-usb" } });
+  render(<VoiceSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "麦克风设备，当前：USB 麦克风" }));
+  fireEvent.click(await screen.findByRole("option", { name: "USB 麦克风（默认）" }));
+  await waitFor(() => expect(useAppStore.getState().workbenchPreferences.microphoneId).toBe(""));
+  expect(screen.getByRole("button", { name: "麦克风设备，当前：USB 麦克风（默认）" })).toBeTruthy();
+  expect(useAppStore.getState().draft).toBe("keep current draft");
+});
+
+it.each([{ microphone: "denied" }, { inputMonitoring: "denied" }, { accessibility: false }])(
+  "opens the actual Mac setup before recording a shortcut when permission is missing: %j", async missing => {
+    Object.defineProperty(window, "__MINICODE_RUNTIME__", { configurable: true, value: { desktop: { platformInfo: { platform: "darwin" } } } });
+    bridge = nativeBridge("Fn"); bridge.getSetup.mockResolvedValue({ supported: true, holdHotkey: "Fn", microphone: "granted", inputMonitoring: "granted", accessibility: true, ...missing } as DictationSetupState);
+    render(<VoiceSettings />); fireEvent.click(await screen.findByRole("button", { name: "听写快捷键" }));
+    await waitFor(() => expect(bridge!.openSetup).toHaveBeenCalledTimes(1));
+    expect(bridge.captureShortcut).not.toHaveBeenCalled(); expect(bridge.suspend).not.toHaveBeenCalled(); expect(bridge.configure).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "设置" })).toBeTruthy();
+  },
+);
+
+it("uses physical Mac Fn capture and releases its owner on save and while the voice page is hidden", async () => {
+  Object.defineProperty(window, "__MINICODE_RUNTIME__", { configurable: true, value: { desktop: { platformInfo: { platform: "darwin" } } } });
+  bridge = nativeBridge("Fn");
+  const view = render(<VoiceSettings />); const trigger = await screen.findByRole("button", { name: "听写快捷键" });
+  fireEvent.click(trigger); await waitFor(() => expect(bridge!.captureShortcut).toHaveBeenCalledWith(true));
+  fireEvent.keyDown(window, { key: "F11", code: "F11", altKey: true }); expect(bridge.configure).not.toHaveBeenCalled();
+  act(() => nativeCapture!({ value: "Fn+Space" }));
+  await waitFor(() => expect(bridge!.configure).toHaveBeenCalledWith({ holdHotkey: "Fn+Space" }));
+  expect(bridge.captureShortcut).toHaveBeenLastCalledWith(false); expect(bridge.suspend).toHaveBeenLastCalledWith(false);
+  expect(trigger.closest(".voice-shortcut-control")!.querySelector(".voice-shortcut-value")!.textContent).toBe("Fn+Space");
+  fireEvent.click(trigger); await waitFor(() => expect(bridge!.captureShortcut).toHaveBeenLastCalledWith(true));
+  view.rerender(<VoiceSettings active={false} />);
+  await waitFor(() => expect(bridge!.captureShortcut).toHaveBeenLastCalledWith(false));
+  expect(nativeCapture).toBeUndefined(); expect(bridge.suspend).toHaveBeenLastCalledWith(false); expect(bridge.configure).toHaveBeenCalledTimes(1);
+});
+
+it("renders the Voice chat unavailable fallback and real capability status plus dictionary entry dividers", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const cssText = readFileSync(resolve(process.cwd(), "src.v2/overlays/VoiceSettings.css"), "utf8");
+  expect(cssText).toContain(".voice-dictionary-entry:not(:last-child)::after");
+  useAppStore.setState({ runtimeCapabilities: null });
+  const view = render(<VoiceSettings />);
+  expect(await screen.findByText("语音聊天不可用")).toBeTruthy();
+  expect(screen.getByText("当前账户或工作区无法使用语音聊天。")).toBeTruthy();
+  act(() => {
+    useAppStore.setState({
+      runtimeCapabilities: {
+        realtime: { enabled: true, configured: true, transports: ["websocket"], version: "v2", model: "gpt-realtime", inputSampleRate: 24000, inputChannels: 1 },
+      } as never,
+    });
+  });
+  expect(view.getByText("实时语音会话")).toBeTruthy();
+  expect(view.getByText(/gpt-realtime/)).toBeTruthy();
+});
+
 
 it("plays the selected local recording and releases its audio when stopped or the page is hidden", async () => {
   const player = { play: vi.fn(async () => {}), pause: vi.fn(), removeAttribute: vi.fn(), onended: null as null | (() => void), onerror: null as null | (() => void) };

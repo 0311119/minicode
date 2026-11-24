@@ -99,16 +99,17 @@ describe("transport receipt and authoritative projection order", () => {
   });
 
   it("does not let a foreign or unowned command result open the active UI", () => {
-    useAppStore.setState({ conversationId: "B", workingDirectory: "C:/B", settingsOpen: false, agentProgress: [] });
+    useAppStore.setState({ conversationId: "B", workingDirectory: "C:/B", settingsOpen: false, modelsOpen: false, agentProgress: [] });
     for (const owner of [{ conversation_id: "A", workspace_root: "C:/A" }, {}]) {
       handleCommandResultEvent({ type: "command.result", command: "settings", level: "info", message: "Opening settings",
         ...owner, data: { ui_action: "open_settings:provider" } } as ServerEvent);
     }
-    expect(useAppStore.getState().settingsOpen).toBe(false);
+    expect(useAppStore.getState().modelsOpen).toBe(false);
     expect(useAppStore.getState().agentProgress).toEqual([]);
     handleCommandResultEvent({ type: "command.result", command: "settings", level: "info", message: "Opening settings",
       conversation_id: "B", workspace_root: "C:/B", data: { ui_action: "open_settings:provider" } } as ServerEvent);
-    expect(useAppStore.getState().settingsOpen).toBe(true);
+    // The provider alias opens the Models and Accounts page, not a settings tab.
+    expect(useAppStore.getState().modelsOpen).toBe(true);
   });
 
   it("settles the original awaited receipt before rejecting foreign UI projection", async () => {

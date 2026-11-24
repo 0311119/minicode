@@ -147,7 +147,7 @@ test.describe("Model settings diagnostics", () => {
   test("shows provider settings without a generation check", async ({ page }) => {
     const checks: string[] = [];
     page.on("request", (request) => { if (request.url().includes("/api/llm/check")) checks.push(request.url()); });
-    await page.keyboard.press("Control+,");
+    await page.keyboard.press("ControlOrMeta+,");
     await expect(page.getByRole("heading", { name: "常规" })).toBeVisible();
     await page.evaluate(() => (window as any).__zustandStore.getState().setSettingsTab("provider"));
     await page.getByRole("button", { name: "编辑 DeepSeek" }).click();

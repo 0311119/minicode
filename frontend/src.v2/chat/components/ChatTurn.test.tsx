@@ -288,7 +288,7 @@ describe("ChatTurn live answer", () => {
 });
 
 describe("ChatTurn reasoning summary", () => {
-  it("renders a completed provider summary in the expanded work trace", () => {
+  it("retains a completed provider summary record without rendering it as expanded work prose", () => {
     const turn: ChatTurnState = {
       id: "turn-summary",
       userCell: null,
@@ -334,7 +334,7 @@ describe("ChatTurn reasoning summary", () => {
 });
 
 describe("ChatTurn message interactions", () => {
-  it("does not open a duplicate message context menu on right click", () => {
+  it("does not open a duplicate message context menu on right click", async () => {
     const turn: ChatTurnState = {
       id: "turn-no-context-menu",
       userCell: {
@@ -352,7 +352,7 @@ describe("ChatTurn message interactions", () => {
     };
 
     render(<ChatTurn turn={turn} />);
-    fireEvent.contextMenu(screen.getByText("请生成一张图片"));
+    fireEvent.contextMenu(await screen.findByText("请生成一张图片"));
 
     expect(screen.queryByText("复制消息")).toBeNull();
     expect(screen.queryByText("复制为 Markdown")).toBeNull();
@@ -361,7 +361,7 @@ describe("ChatTurn message interactions", () => {
 });
 
 describe("ChatTurn", () => {
-  it("keeps a completed open tool group settled while waiting for the model", () => {
+  it("keeps completed exploration evidence under its live status while waiting for the model", () => {
     const cells: ChatTurnState["committedCells"] = ["list", "search"].map((id) => ({
       kind: "activity", id, activityKind: id === "list" ? "workspaceList" : "workspaceSearch",
       title: id, status: "done", collapsed: true, startedAt: 1,
@@ -373,6 +373,9 @@ describe("ChatTurn", () => {
     };
     const { container, rerender } = render(<ChatTurn turn={turn} />);
     expect(container.querySelectorAll(".activity-cell-running")).toHaveLength(0);
+    const exploration = screen.getByRole("button", { name: "正在搜索文件" });
+    expect(exploration.parentElement?.getAttribute("data-processing")).toBe("true");
+    expect(cells.map(cell => "status" in cell ? cell.status : undefined)).toEqual(["done", "done"]);
     expect(screen.getByRole("button", { name: "收起处理步骤" }).textContent).toMatch(/^已处理 /);
     rerender(<ChatTurn turn={{ ...turn, committedCells: [cells[0], { ...cells[1], kind: "activity", status: "running" }] }} />);
     const searching = screen.getByRole("button", { name: "正在搜索文件" });
@@ -490,9 +493,16 @@ describe("ChatTurn", () => {
       startedAt: 1,
     };
 
-    render(<ChatTurn turn={turn} defaultProcessExpanded />);
+    const { container } = render(<ChatTurn turn={turn} defaultProcessExpanded />);
 
-    expect(screen.getByText("已编辑 app.ts")).toBeTruthy();
+    expect(screen.getByText("已编辑 app.ts", { selector: ".diff-cell-title" })).toBeTruthy();
+    expect(container.querySelector(".diff-file-section")).toBeNull();
+    expect(screen.getByRole("button", { name: "查看这一轮的变更" })).toHaveProperty("disabled", true);
+    expect(screen.getByText("+2", { selector: ".diff-cell-header-stats > .diff-cell-added" })).toBeTruthy();
+    expect(screen.getByText("-1", { selector: ".diff-cell-header-stats > .diff-cell-removed" })).toBeTruthy();
+    expect(container.querySelector('[data-zone="diff"] .diff-cell')).toBeTruthy();
+    expect(container.querySelector('[data-zone="work"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /处理步骤/ })).toBeNull();
   });
 
   it("projects parent messages and closed agents as actual glyph and name rows without worker instructions", () => {
@@ -715,7 +725,7 @@ describe("ChatTurn", () => {
 
     expect(screen.getByRole("button", { name: "收起处理步骤" })).toBeTruthy();
     expect(screen.queryByRole("status", { name: "处理中" })).toBeNull();
-    expect(screen.getByText("Inspecting projection", { selector: ".activity-cell-name:not(.process-shimmer-sweep .activity-cell-name)" })).toBeTruthy();
+    expect(screen.getByText("Inspecting projection", { selector: ".process-line-summary > .activity-cell-name" })).toBeTruthy();
     const workArea = screen.getByLabelText("Agent 处理进度");
     const summary = workArea.querySelector('[data-position="top"]');
     const timeline = workArea.querySelector(".agent-loop-timeline");
@@ -747,7 +757,7 @@ describe("ChatTurn", () => {
 
     expect(screen.getByRole("button", { name: "展开处理步骤" }).getAttribute("aria-expanded")).toBe("false");
     expect(screen.getByText("已处理 2秒")).toBeTruthy();
-    expect(screen.queryByText("Inspecting projection", { selector: ".activity-cell-name:not(.process-shimmer-sweep .activity-cell-name)" })).toBeNull();
+    expect(screen.queryByText("Inspecting projection", { selector: ".activity-cell-name" })).toBeNull();
   });
 
   it("keeps elapsed processing above settled tools while awaiting the next output", () => {

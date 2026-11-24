@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { ChevronLeft, ChevronRight, Minus, Plus, RotateCw, ScanLine, TriangleAlert } from "lucide-react";
+import { ChevronLeft, ChevronRight, Minus, Plus, RotateCw, ScanLine, TriangleAlert } from "../lib/icons";
 import { useEffect, useRef, useState } from "react";
 import * as pdfjs from "pdfjs-dist";
 import { EventBus, LinkTarget, PDFLinkService, PDFViewer } from "pdfjs-dist/web/pdf_viewer.mjs";

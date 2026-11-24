@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -14,7 +15,7 @@ vi.mock("../../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () 
   fileOpenTargetPerPath: mocks.perPath } }) }));
 vi.mock("../../hooks/useDesktopPreferenceTargets", () => ({ useDesktopPreferenceTargets: () => ({ targets: { fileOpenTargets: [
   { id: "minicode", label: "MiniCode", kind: "editor", hidden: true }, { id: "system", label: "默认应用", kind: "systemDefault", hidden: true }, ...mocks.targets], terminalShellTargets: [] } }) }));
-vi.mock("../../desktop/runtime", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../desktop/runtime")>()), desktop: () => ({ openPreferredPath: mocks.openPreferred }) }));
+vi.mock("../../desktop/runtime", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../desktop/runtime")>()), desktop: () => ({ preferences: sidebarWidthHost, openPreferredPath: mocks.openPreferred }) }));
 vi.mock("../../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: "session-a" }) }));
 vi.mock("../../protocol/api", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../protocol/api")>()), uploadAttachment: mocks.upload }));
 vi.mock("../../protocol/ws-outbox", () => ({ sendClientCommand: vi.fn() }));
@@ -149,10 +150,11 @@ describe("read-only conversation Files tree", () => {
     expect(row.closest('[role="treeitem"]')?.getAttribute("title")).toBe(`${cwd}/outputs/alignment-check.md`);
     fireEvent.click(row);
     expect(mocks.preview).toHaveBeenCalledWith(taskOwner, file, "alignment-check.md", undefined, { transient: true, workspaceRoot: cwd });
-    await waitFor(() => expect(mocks.branches).toHaveBeenCalledWith(taskOwner, expect.any(AbortSignal), undefined, cwd));
+    await waitFor(() => expect(mocks.branches).toHaveBeenCalledWith({ ...taskOwner, browserRoot: cwd }, expect.any(AbortSignal), undefined, cwd));
     mocks.search.mockResolvedValue({ results: [{ path: file }] });
     fireEvent.change(screen.getByRole("textbox", { name: "筛选文件" }), { target: { value: "alignment" } });
-    const match = await screen.findByText(file);
+    expect(await screen.findByText("outputs")).toBeTruthy();
+    const match = screen.getByText("alignment-check.md");
     expect(match.closest('[role="treeitem"]')?.getAttribute("title")).toBe(`${cwd}/outputs/alignment-check.md`);
     fireEvent.click(match);
     expect(mocks.preview).toHaveBeenLastCalledWith(taskOwner, file, "alignment-check.md", undefined, { transient: true, workspaceRoot: cwd });
@@ -164,7 +166,7 @@ describe("read-only conversation Files tree", () => {
     const regular = { scopeId: "conversation:regular", conversationId: "regular", executionCwd: cwd, browserRoot: "C:/tasks" };
     useAppStore.setState({ conversationId: "regular", conversations: [{ id: "regular", title: "Regular", updatedAt: "", executionCwd: cwd }] });
     render(<ConversationFilesTree owner={regular} browserRoot="C:/tasks" connected version={1} />);
-    await waitFor(() => expect(mocks.branches).toHaveBeenCalledWith({ ...regular, conversationId: null, executionCwd: "C:/tasks" }, expect.any(AbortSignal), undefined, "C:/tasks"));
+    await waitFor(() => expect(mocks.branches).toHaveBeenCalledWith(regular, expect.any(AbortSignal), undefined, "C:/tasks"));
   });
 
   it("passes the selected repository and comparison to the all-changes entry and filters unloaded paths", async () => {
@@ -173,9 +175,13 @@ describe("read-only conversation Files tree", () => {
     show();
     fireEvent.click(await screen.findByRole("button", { name: "所有更改" }));
     expect(useAppStore.getState().gitReviewRequest).toMatchObject({ path: "", workspaceRoot: browserRoot,
-      source: "branch", baseBranch: "origin/main", fileOwner: { ...owner, conversationId: null, executionCwd: browserRoot }, conversationId: "owner-a" });
+      source: "branch", baseBranch: "origin/main", fileOwner: owner, conversationId: "owner-a" });
     fireEvent.change(screen.getByRole("textbox", { name: "筛选文件" }), { target: { value: "deep" } });
-    await screen.findByText("unloaded/deep.ts");
+    expect(await screen.findByText("unloaded")).toBeTruthy();
+    const deepMatch = await screen.findByText("deep.ts");
+    expect(deepMatch.closest('[role="treeitem"]')?.getAttribute("title")).toBe(`${browserRoot}/unloaded/deep.ts`);
+    fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    expect((screen.getByRole("textbox", { name: "筛选文件" }) as HTMLInputElement).value).toBe("");
     expect(mocks.search).toHaveBeenCalledWith(owner, "deep", expect.any(AbortSignal));
     expect(useAppStore.getState()).toMatchObject({ workingDirectory: owner.executionCwd, draft: "authored draft" });
   });
@@ -187,6 +193,8 @@ describe("read-only conversation Files tree", () => {
     mocks.changes.mockResolvedValue({ isGitRepo: true, source: "unstaged", files: [{ path: "note.txt", status: "M", patch: "selected patch" }], diff: "selected patch", status: "success" });
     render(<ConversationFilesTree owner={executionOwner} browserRoot={executionOwner.browserRoot} comparison={comparison} connected version={1} />);
     await waitFor(() => expect(screen.getAllByText("note.txt")).toHaveLength(2));
+    expect(document.querySelector(".mc-file-tree")?.getAttribute("data-sectioned")).toBe("true");
+    expect(screen.getAllByText("note.txt")[0].closest('[role="treeitem"]')?.getAttribute("data-change-status")).toBe("modified");
     expect(mocks.changes).toHaveBeenCalledWith(executionOwner, { source: "unstaged" }, false, expect.any(AbortSignal), executionOwner.browserRoot);
     fireEvent.click(screen.getAllByText("note.txt")[0]);
     expect(mocks.preview).toHaveBeenLastCalledWith(executionOwner, "note.txt", "note.txt", undefined, { transient: true,
@@ -241,6 +249,8 @@ describe("read-only conversation Files tree", () => {
     render(<ConversationFilesTree owner={owner} browserRoot={browserRoot} comparisonTarget={selection}
       comparison={{ is_git_repo: true, current_branch: "main", default_base_branch: null, branches: [], commits: [] }} connected version={1} />);
     await waitFor(() => expect(screen.getAllByText("note.txt")).toHaveLength(2));
+    expect(document.querySelector(".mc-file-tree")?.getAttribute("data-sectioned")).toBe("true");
+    expect(screen.getAllByText("note.txt")[0].closest('[role="treeitem"]')?.getAttribute("data-change-status")).toBe("modified");
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     fireEvent.contextMenu(screen.getAllByText("note.txt")[0]); fireEvent.click(screen.getByRole("menuitem", { name: "另存为…" }));
     await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
@@ -393,5 +403,54 @@ describe("read-only conversation Files tree", () => {
     expect(screen.getByRole("alert").textContent).toContain("Browser directory was removed.");
     mocks.tree.mockResolvedValue(page([entry("current.txt")])); fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await screen.findByText("current.txt"); expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("builds a hierarchical tree for unloaded filter matches and restores browsed entries when cleared", async () => {
+    mocks.search.mockResolvedValue({ results: [{ path: "unloaded/deep.ts" }] });
+    show();
+    await screen.findByText("note.txt");
+    fireEvent.change(screen.getByRole("textbox", { name: "筛选文件" }), { target: { value: "deep" } });
+    expect(await screen.findByText("unloaded")).toBeTruthy();
+    const deep = await screen.findByText("deep.ts");
+    expect(deep.closest('[role="treeitem"]')?.getAttribute("title")).toBe(`${browserRoot}/unloaded/deep.ts`);
+    expect(deep.closest('[role="treeitem"]')?.getAttribute("aria-level")).toBe("2");
+    fireEvent.click(deep);
+    expect(mocks.preview).toHaveBeenLastCalledWith(owner, "unloaded/deep.ts", "deep.ts", undefined, { transient: true, workspaceRoot: browserRoot });
+    fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    expect((screen.getByRole("textbox", { name: "筛选文件" }) as HTMLInputElement).value).toBe("");
+    await screen.findByText("note.txt");
+  });
+
+  it("renders Codex SVG change badges and aligned section/folder change dots instead of bare M/A/D letters", async () => {
+    mocks.changes.mockResolvedValue({
+      isGitRepo: true,
+      source: "unstaged",
+      files: [
+        { path: "nested/added.ts", status: "A" },
+        { path: "nested/removed.md", status: "D" },
+        { path: "nested/edited.ts", status: "M" },
+      ],
+      status: "success",
+    });
+    render(<ConversationFilesTree owner={owner} browserRoot={browserRoot} comparison={{ is_git_repo: true, current_branch: "main", default_base_branch: null, branches: [], commits: [] }} connected version={1} />);
+    await screen.findByText("added.ts");
+    const sectionHeader = screen.getByRole("treeitem", { name: /已更改的文件/ });
+    expect(sectionHeader.querySelector(".mc-file-tree-change-dot")).toBeTruthy();
+
+    const nestedRow = screen.getByRole("treeitem", { name: /^nested$/ });
+    expect(nestedRow.getAttribute("data-contains-change")).toBe("true");
+    expect(nestedRow.querySelector(".mc-file-tree-change-dot")).toBeTruthy();
+    fireEvent.click(nestedRow);
+    expect(nestedRow.getAttribute("aria-expanded")).toBe("false");
+    expect(nestedRow.querySelector(".mc-file-tree-change-dot")).toBeTruthy();
+    fireEvent.click(nestedRow);
+    expect(nestedRow.getAttribute("aria-expanded")).toBe("true");
+
+    for (const [label, status] of [["已添加", "added"], ["已删除", "deleted"], ["已修改", "modified"]] as const) {
+      const badge = screen.getByLabelText(label);
+      expect(badge.textContent?.trim()).toBe("");
+      expect(badge.querySelector("svg")?.getAttribute("width")).toBe("20");
+      expect(badge.closest('[role="treeitem"]')?.getAttribute("data-change-status")).toBe(status);
+    }
   });
 });

@@ -7,11 +7,11 @@ test.describe("Modal routing and layering", () => {
   });
 
   test("opening Settings closes the Command palette", async ({ page }) => {
-    await page.keyboard.press("Control+K");
+    await page.keyboard.press("ControlOrMeta+K");
     const commandPalette = page.getByRole("dialog", { name: "命令面板" });
     await expect(commandPalette).toBeVisible();
 
-    await page.keyboard.press("Control+,");
+    await page.keyboard.press("ControlOrMeta+,");
 
     await expect(page.getByRole("main", { name: "设置" })).toBeVisible();
     await expect(commandPalette).toHaveCount(0);
@@ -21,14 +21,14 @@ test.describe("Modal routing and layering", () => {
   });
 
   test("only one modal overlay is mounted", async ({ page }) => {
-    await page.keyboard.press("Control+K");
+    await page.keyboard.press("ControlOrMeta+K");
 
     await expect(page.locator(".overlay-backdrop")).toHaveCount(1);
     await expect(page.getByRole("dialog", { name: "命令面板" })).toBeVisible();
   });
 
   test("Escape closes the current modal", async ({ page }) => {
-    await page.keyboard.press("Control+K");
+    await page.keyboard.press("ControlOrMeta+K");
     const commandPalette = page.getByRole("dialog", { name: "命令面板" });
     await expect(commandPalette).toBeVisible();
 
@@ -38,7 +38,7 @@ test.describe("Modal routing and layering", () => {
   });
 
   test("the command palette layer sits above app chrome", async ({ page }) => {
-    await page.keyboard.press("Control+K");
+    await page.keyboard.press("ControlOrMeta+K");
 
     const overlay = page.locator(".overlay-backdrop");
     const header = page.locator(".header-bar");

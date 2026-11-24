@@ -9,7 +9,7 @@
 .guardian-review-details { padding-top: 4px; color: var(--text-secondary); }
 .guardian-review-details[data-high-risk="true"] .guardian-review-detail-button,
 .guardian-review-glyph-warning { color: var(--state-warning); }
-.guardian-review-chevron { flex-shrink: 0; opacity: 0; transition: opacity var(--duration-reveal) var(--easing-css-default), transform var(--duration-reveal) var(--easing-css-default); }
+.guardian-review-chevron { flex-shrink: 0; opacity: 0; transition: opacity var(--transition-fast), transform var(--transition-fast); }
 .guardian-review-action:hover .guardian-review-chevron, .guardian-review-detail-button:hover .guardian-review-chevron,
 .guardian-review-chevron[data-expanded="true"] { opacity: 1; }
 .guardian-review-rationale { max-width: 80ch; margin: 0; padding-top: 4px; color: var(--text-secondary); line-height: 1.6; white-space: pre-wrap; }

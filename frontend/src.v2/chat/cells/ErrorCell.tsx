@@ -1,4 +1,4 @@
-import { CircleAlert, Lightbulb, ShieldAlert } from "lucide-react";
+import { CircleAlert, Lightbulb, ShieldAlert } from "../../lib/icons";
 import { Lexer } from "marked";
 import type { ErrorCellState } from "./cellTypes";
 import { purifyToolErrorText } from "../errorMessages";

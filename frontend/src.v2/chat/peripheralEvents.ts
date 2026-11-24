@@ -115,7 +115,6 @@ export const handlePeripheralEvent = (e: ServerEvent): boolean => {
 
       if (!isReplayedEvent(e)) {
         s.requestGitChanges();
-        sendClientCommand({ type: "git.pr_status", conversation_id: owner, workspace_root: rootPath });
         sendClientCommand({ type: "scheduler.list", conversation_id: owner, workspace_root: rootPath });
       }
       return true;

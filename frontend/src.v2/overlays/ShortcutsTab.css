@@ -10,7 +10,8 @@
   display: flex;
   align-items: center;
   gap: 24px;
-  padding: 16px;
+  min-height: 0;
+  padding: 12px 16px;
   border-bottom: 0;
 }
 .settings-shortcuts .settings-shortcut-row:not(:last-child)::after {
@@ -21,19 +22,30 @@
   background: var(--border-subtle);
   pointer-events: none;
 }
-.settings-shortcuts .settings-shortcut-copy { flex: 1; }
-.settings-shortcuts .settings-shortcut-bindings { width: 384px; max-width: 100%; flex: 0 0 auto; }
+.settings-shortcuts .settings-shortcut-copy { flex: 1; gap: 2px; }
+.settings-shortcuts .settings-shortcut-action { font-size: var(--text-chrome); font-weight: var(--fw-medium); line-height: 1.428571429; }
+.settings-shortcuts .settings-shortcut-description { color: var(--text-secondary); font-size: var(--text-2xs); font-weight: var(--font-ui-weight); line-height: 16px; }
+.settings-shortcuts .settings-shortcut-bindings { display: flex; flex-direction: column; gap: 0; width: 384px; max-width: 100%; flex: 0 0 auto; }
 .settings-shortcuts .settings-shortcut-slot { min-height: 32px; }
 .settings-shortcuts .settings-shortcut-key-value { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; }
-.settings-shortcuts .settings-shortcut-slot kbd { font-family: var(--font-ui); line-height: 20px; padding: 4px 8px; }
-.settings-shortcuts .settings-shortcut-slot kbd[data-unassigned="true"] { padding-inline: 0; }
+.settings-shortcuts .settings-shortcut-slot kbd { font-family: var(--font-ui) !important; font-size: var(--text-chrome); font-weight: var(--font-ui-weight); line-height: 1; min-height: 0; padding: 4px 8px; border: 0; border-radius: 6px; box-shadow: none; background: color-mix(in oklab, currentColor 10%, transparent); color: var(--text-secondary); }
+.settings-shortcuts .settings-shortcut-slot kbd[data-unassigned="true"] { padding: 0; line-height: 1.428571429; background: transparent; }
 .settings-shortcuts .settings-shortcut-binding { width: 26px; min-width: 26px; height: 26px; min-height: 26px; padding: 0; display: grid; place-items: center; border-radius: var(--radius-sm); }
 .settings-shortcuts .settings-shortcut-binding:hover { background: var(--surface-hover); }
 .settings-shortcuts .settings-shortcut-binding > svg { width: 16px; height: 16px; opacity: 1; }
 .settings-shortcuts .settings-shortcut-delete { width: 26px; height: 26px; }
 .settings-shortcuts .settings-shortcut-delete > svg { width: 16px; height: 16px; }
-.settings-shortcuts .settings-shortcut-capture { width: 144px; }
+.settings-shortcuts .settings-shortcut-delete:hover:not(:disabled) { color: var(--text-secondary); }
+.settings-shortcuts .settings-shortcut-slot-actions { display: flex; flex: 0 0 auto; justify-content: flex-end; align-items: center; gap: 4px; margin-inline-start: 8px; }
+.settings-shortcuts .settings-shortcut-slot[data-capturing="true"] { flex-direction: column; align-items: stretch; gap: 4px; }
+.settings-shortcuts .settings-shortcut-capture-controls { display: flex; align-items: center; gap: 8px; }
+.settings-shortcuts .settings-shortcut-capture { box-sizing: border-box; width: 144px; max-width: 100%; height: 28px; padding: 0 8px; font-family: var(--font-ui); font-size: var(--text-chrome); font-weight: var(--font-ui-weight); line-height: 1.428571429; }
+.settings-shortcuts .settings-shortcut-capture-conflict { font-size: var(--text-2xs); line-height: 16px; color: var(--state-warning); }
+.settings-shortcuts .settings-shortcut-row-error { font-size: var(--text-2xs); line-height: 16px; color: var(--state-danger); }
 .settings-shortcuts .settings-shortcut-cancel { border-color: transparent; background: transparent; }
+.settings-shortcut-reassignment { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 16px; row-gap: 4px; margin: 8px 0 0; }
+.settings-shortcut-reassignment dd { margin: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+.settings-shortcut-reassignment-title kbd { font-family: var(--font-ui) !important; font-size: inherit; font-weight: inherit; line-height: 1; padding: 4px 8px; border: 0; border-radius: 6px; box-shadow: none; background: color-mix(in oklab, currentColor 10%, transparent); }
 .settings-shortcuts .settings-shortcut-external-select { width: fit-content; max-width: 100%; }
 .settings-shortcuts .settings-shortcut-external-select .mc-select-trigger { margin-inline-start: -9px; padding-inline: 8px; border-color: transparent; background: transparent; color: var(--text-muted); }
 .settings-shortcuts .settings-shortcut-external-select .mc-select-trigger:hover:not(:disabled),

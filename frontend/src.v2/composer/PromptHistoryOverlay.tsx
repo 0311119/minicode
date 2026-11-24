@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Clock3, Search, Trash2 } from "lucide-react";
+import { Clock3, Search, Trash2 } from "../lib/icons";
 import { fuzzyFilter } from "../lib/fuzzy-match";
 
 interface Props {

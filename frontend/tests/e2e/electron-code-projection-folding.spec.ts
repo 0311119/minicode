@@ -109,7 +109,7 @@ class ProjectionProvider {
         commandCode("Get-Content -LiteralPath fact-parent.txt -Raw", "cat fact-parent.txt"),
         commandCode(...parentStdoutCommand),
         commandCode(...parentNonzeroCommand),
-        'text(await tools.edit_file({file_path:"fact-parent.txt",old_string:"PROJECTION_FILE_PARENT=actual file bytes",new_string:"PROJECTION_FILE_PARENT=edited file bytes"}));',
+        'text(await tools.edit_file({file_path:"fact-parent.txt",old_string:"PROJECTION_FILE_PARENT=actual file bytes",new_string:"PROJECTION_FILE_PARENT=edited file bytes",replace_all:true}));',
         'await new Promise(resolve => setTimeout(resolve, 300)); text("computed 42");',
       ].join("\n") });
     } else if (route === "parent" && stage === 1) {
@@ -286,7 +286,7 @@ async function attachWireEvidence(page: Page, incoming: Fact[]) {
   cdp.on("Network.webSocketFrameReceived", ({ response }) => {
     if (response.opcode !== 1) return;
     const event = JSON.parse(response.payloadData);
-    if (/^(subagent\.|tool_call$|tool_result$|done$|error$|agent\.run\.|command\.result$)/.test(event.type)) incoming.push(event);
+    if (/^(subagent\.|turn\.diff\.updated$|tool_call$|tool_result$|done$|error$|agent\.run\.|command\.result$)/.test(event.type)) incoming.push(event);
   });
 }
 
@@ -386,6 +386,169 @@ async function expandOperationEvidence(region: Locator) {
   }
 }
 
+async function expectSimpleRealFilePatch(surface: Locator, patch: string) {
+  // The same production edit_file replaces line 1 and line 302. Both the
+  // process card and the final hover must render its two genuine hunks.
+  expect(patch.match(/^@@ /gm)).toHaveLength(2);
+  const diff = surface.locator('.inline-diff-file[data-file-path="fact-parent.txt"]');
+  await expect(diff).toHaveCount(1);
+  await expect(diff).toHaveAttribute("data-hunk-separators", "simple");
+  await expect(diff.locator(".inline-diff-hunk-separator")).toHaveCount(1);
+  await expect(diff.locator(".inline-diff-context-toggle, .inline-diff-context-gap")).toHaveCount(0);
+  await expect(diff).not.toContainText(/行未修改|unmodified lines?/);
+  const added = diff.locator(".inline-diff-line-added").filter({
+    has: surface.page().locator(".inline-diff-text").filter({ hasText: /^PROJECTION_FILE_PARENT=edited file bytes$/ }),
+  });
+  const removed = diff.locator(".inline-diff-line-removed").filter({
+    has: surface.page().locator(".inline-diff-text").filter({ hasText: /^PROJECTION_FILE_PARENT=actual file bytes$/ }),
+  });
+  await expect(added).toHaveCount(2);
+  await expect(removed).toHaveCount(2);
+  await expect(added.locator(".inline-diff-number")).toHaveText(["1", "302"]);
+  await expect(removed.locator(".inline-diff-number")).toHaveText(["1", "302"]);
+  const separator = await diff.locator(".inline-diff-hunk-separator").evaluate(element => {
+    const style = getComputedStyle(element), rule = getComputedStyle(element, "::after");
+    return { text: element.textContent, ariaHidden: element.getAttribute("aria-hidden"),
+      minHeight: style.minHeight, borderTopWidth: rule.borderTopWidth, borderTopStyle: rule.borderTopStyle,
+      borderTopColor: rule.borderTopColor };
+  });
+  expect(separator.text).toBe("");
+  expect(separator.ariaHidden).toBe("true");
+  expect(parseFloat(separator.minHeight)).toBeGreaterThan(0);
+  expect(separator.borderTopWidth).toBe("1px");
+  expect(separator.borderTopStyle).toBe("solid");
+  return { patch, lineNumbers: [1, 302], separator };
+}
+
+async function expectRealProcessFileChange(app: ElectronApplication, region: Locator, patch: string, phase: string) {
+  const card = region.locator('.activity-cell[data-activity-kind="fileChange"] .activity-cell-change-card[data-file-path="fact-parent.txt"]');
+  await expect(card).toHaveCount(1);
+  await expect(card.locator(".activity-cell-change-card-title .activity-cell-file-change-stats")).toHaveText("+2-2");
+  const evidence = await expectSimpleRealFilePatch(card, patch);
+  const rail = await card.evaluate(element => {
+    const steps = element.closest(".agent-loop-process-steps");
+    if (!steps) return null;
+    const body = getComputedStyle(steps), line = getComputedStyle(steps, "::before");
+    return { paddingInlineStart: body.paddingInlineStart, gap: body.gap,
+      content: line.content, position: line.position, top: line.top, bottom: line.bottom,
+      left: line.left, borderInlineStartWidth: line.borderInlineStartWidth,
+      borderInlineStartStyle: line.borderInlineStartStyle, borderInlineStartColor: line.borderInlineStartColor,
+      pointerEvents: line.pointerEvents };
+  });
+  expect(rail).toMatchObject({ paddingInlineStart: "24px", gap: "12px", content: '""', position: "absolute",
+    top: "12px", bottom: "0px", left: "8px", borderInlineStartWidth: "1px", borderInlineStartStyle: "solid", pointerEvents: "none" });
+  expect(rail?.borderInlineStartColor).not.toBe("rgba(0, 0, 0, 0)");
+  await card.scrollIntoViewIfNeeded();
+  await capture(app, region.page(), `${phase}-real-process-file-change-simple-separator-and-rail`);
+  return { ...evidence, rail };
+}
+
+type FinalTurnOwner = { conversationId: string; messageId: string; turnId: string };
+
+async function readRealFinalTurnDiff(page: Page, owner: FinalTurnOwner) {
+  const read = () => page.evaluate(owner => {
+    const state = (window as any).__zustandStore.getState();
+    const message = state.messages.find((item: any) => item.role === "assistant" && item.id === owner.messageId);
+    if (!message?.turnDiff) return null;
+    const fields = (diff: any) => ({ threadId: diff.threadId, turnId: diff.turnId, messageId: diff.messageId,
+      diff: diff.diff, revision: diff.revision ?? null, toolCallId: diff.toolCallId ?? null,
+      source: diff.source ?? null, deferred: diff.deferred === true, truncated: diff.truncated === true });
+    const cached = state.turnDiffs[owner.conversationId];
+    return { origin: "messages[done.message_id].turnDiff", conversationId: state.conversationId,
+      message: { id: message.id, turnId: message.turnId, terminalStatus: message.terminalStatus,
+        isStreaming: message.isStreaming === true }, turnDiff: fields(message.turnDiff),
+      cachedTurnDiff: cached ? fields(cached) : null };
+  }, owner);
+  await expect.poll(async () => (await read())?.turnDiff.diff, { timeout: 30_000 })
+    .toMatch(/^diff --git a\/fact-parent\.txt b\/fact-parent\.txt\n/);
+  const actual = (await read())!;
+  expect(actual.conversationId).toBe(owner.conversationId);
+  expect(actual.message).toMatchObject({ id: owner.messageId, turnId: owner.turnId, terminalStatus: "completed", isStreaming: false });
+  expect(actual.turnDiff).toMatchObject({ threadId: owner.conversationId, turnId: owner.turnId,
+    messageId: owner.messageId, source: null, deferred: false, truncated: false });
+  if (actual.cachedTurnDiff) expect(actual.cachedTurnDiff).toEqual(actual.turnDiff);
+  return actual;
+}
+
+function realFilePatchHunks(patch: string) {
+  const hunks: Array<{ oldStart: number; oldCount: number; newStart: number; newCount: number; lines: string[] }> = [];
+  for (const line of patch.split(/\r?\n/)) {
+    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (header) hunks.push({ oldStart: Number(header[1]), oldCount: Number(header[2] ?? 1),
+      newStart: Number(header[3]), newCount: Number(header[4] ?? 1), lines: [] });
+    else if (hunks.length && /^[ +\-]/.test(line)) hunks.at(-1)!.lines.push(line);
+  }
+  return hunks;
+}
+
+function expectSameRealFileHunks(processPatch: string, finalTurnPatch: string) {
+  const processHunks = realFilePatchHunks(processPatch), finalHunks = realFilePatchHunks(finalTurnPatch);
+  expect(processHunks).toHaveLength(2);
+  expect(finalHunks).toEqual(processHunks);
+  expect(finalHunks.map(hunk => [hunk.oldStart, hunk.newStart])).toEqual([[1, 1], [299, 299]]);
+  expect(finalHunks.map(hunk => hunk.lines.filter(line => /^[+\-]/.test(line)))).toEqual([
+    ["-PROJECTION_FILE_PARENT=actual file bytes", "+PROJECTION_FILE_PARENT=edited file bytes"],
+    ["-PROJECTION_FILE_PARENT=actual file bytes", "+PROJECTION_FILE_PARENT=edited file bytes"],
+  ]);
+  return finalHunks;
+}
+
+async function expectRealFinalFileHover(app: ElectronApplication, page: Page, patch: string, phase: string) {
+  const summary = page.locator('.diff-cell').filter({ has: page.locator('.diff-cell-title').filter({ hasText: "fact-parent.txt" }) });
+  await expect(summary).toHaveCount(1);
+  await expect(summary.locator(".diff-cell-header-stats")).toHaveText("+2-2");
+  await expect(summary.locator(".diff-file-section, .diff-file-toggle, .diff-file-section-body")).toHaveCount(0);
+  const header = summary.locator(".diff-cell-header-row");
+  const preview = page.locator('.diff-cell-hover-preview[aria-label="fact-parent.txt"]');
+  await header.scrollIntoViewIfNeeded();
+  await page.mouse.move(0, 0);
+  await header.hover();
+  await expect(preview).toBeVisible({ timeout: 5000 });
+  const hoverStats = preview.locator(".diff-cell-hover-header .diff-cell-stats");
+  await expect(hoverStats.locator(".rolling-number.diff-cell-added")).toHaveAttribute("aria-label", "+2");
+  await expect(hoverStats.locator(".rolling-number.diff-cell-removed")).toHaveAttribute("aria-label", "-2");
+  const readRollingStats = () => hoverStats.locator(".rolling-number").evaluateAll(elements => elements.map(element => {
+    const column = element.querySelector<HTMLElement>(".rolling-number-column")!;
+    const window = column.querySelector<HTMLElement>(".rolling-number-window")!;
+    const stack = window.querySelector<HTMLElement>(".rolling-number-stack")!;
+    const clip = getComputedStyle(window), stackStyle = getComputedStyle(stack);
+    return { label: element.getAttribute("aria-label"), columnCount: element.querySelectorAll(".rolling-number-column").length,
+      variant: column.dataset.variant, overflowX: clip.overflowX, overflowY: clip.overflowY,
+      columnHeight: column.getBoundingClientRect().height, windowHeight: window.getBoundingClientRect().height,
+      lineHeight: parseFloat(stackStyle.lineHeight), transform: stack.style.transform,
+      translateY: new DOMMatrixReadOnly(stackStyle.transform).m42 };
+  }));
+  // RollingNumber retains all ten glyphs in the DOM; the one-line clipped
+  // window and translated stack, together with aria-label, define the visible value.
+  await expect.poll(async () => (await readRollingStats()).map(stat =>
+    Math.abs(stat.translateY + 2 * stat.lineHeight) < 0.5)).toEqual([true, true]);
+  const rollingStats = await readRollingStats();
+  expect(rollingStats.map(stat => stat.label)).toEqual(["+2", "-2"]);
+  for (const stat of rollingStats) {
+    expect(stat).toMatchObject({ columnCount: 1, variant: "diff-stat", overflowX: "hidden", overflowY: "hidden", transform: "translateY(-2lh)" });
+    expect(stat.lineHeight).toBeGreaterThan(0);
+    expect(stat.columnHeight).toBeCloseTo(stat.lineHeight, 1);
+    expect(stat.windowHeight).toBeCloseTo(stat.lineHeight, 1);
+    expect(stat.translateY).toBeCloseTo(-2 * stat.lineHeight, 1);
+  }
+  const evidence = await expectSimpleRealFilePatch(preview, patch);
+  const geometry = await preview.evaluate(element => ({ width: element.getBoundingClientRect().width,
+    headerHeight: element.querySelector('.diff-cell-hover-header')!.getBoundingClientRect().height,
+    bodyMaxHeight: getComputedStyle(element.querySelector('.diff-cell-hover-scroll')!).maxHeight }));
+  const anchorWidth = await summary.evaluate(element => element.closest(".diff-cell-hover-anchor")!.getBoundingClientRect().width);
+  expect(geometry.width).toBeCloseTo(anchorWidth - 64, 0);
+  expect(geometry.headerHeight).toBe(36);
+  expect(geometry.bodyMaxHeight).toBe("384px");
+  await capture(app, page, `${phase}-real-final-single-file-hover-simple-separator`);
+  await preview.locator(".diff-cell-hover-header").click();
+  await expect(preview).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().diffReview)).toMatchObject({
+    selectedPath: "fact-parent.txt", diff: patch, mode: "view",
+    files: [{ path: "fact-parent.txt", patch, additions: 2, deletions: 2 }],
+  });
+  return { ...evidence, rollingStats, geometry, anchorWidth };
+}
+
 test("CODE PROJECTION: real code VM results and child process disclosures in the production desktop", async () => {
   test.setTimeout(240_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-code-projection-"));
@@ -395,7 +558,11 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
   await mkdir(data, { recursive: true });
   await mkdir(evidenceRoot, { recursive: true });
   await writeFile(path.join(profile, "desktop-preferences.json"), JSON.stringify({ localeOverride: "zh-CN", questionNotifications: false, turnCompletionNotifications: "never" }));
-  for (const name of ["parent", "child-a", "child-b"]) await writeFile(path.join(workspace, `fact-${name}.txt`), `PROJECTION_FILE_${name.toUpperCase()}=actual file bytes\n${name === "parent" ? "REAL_FILE_PAYLOAD\n".repeat(300) : ""}`);
+  for (const name of ["parent", "child-a", "child-b"]) {
+    const marker = `PROJECTION_FILE_${name.toUpperCase()}=actual file bytes\n`;
+    await writeFile(path.join(workspace, `fact-${name}.txt`), name === "parent"
+      ? `${marker}${Array.from({ length: 300 }, (_, index) => `REAL_FILE_PAYLOAD ${index + 1}\n`).join("")}${marker}` : marker);
+  }
   await writeFile(path.join(data, "active_workspace.json"), JSON.stringify({ root: workspace }));
   await writeFile(path.join(data, "trusted_workspaces.json"), JSON.stringify({ version: 1, roots: [workspace] }));
   await writeFile(path.join(profile, "settings.json"), JSON.stringify({ agent: { code_mode_only: true, max_iterations: 30 }, memory: { enabled: false } }));
@@ -462,8 +629,10 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     await expect.poll(async () => (await readAgents(page)).length, { timeout: 30_000 }).toBe(2);
     expect(incoming.some((event) => event.type === "tool_call" && event.name === "read_file" && event.call_source?.kind === "code_mode")).toBe(true);
     expect(incoming.some((event) => event.type === "tool_call" && event.name === "list_files" && event.call_source?.kind === "code_mode")).toBe(true);
-    expect(incoming.some((event) => event.type === "tool_call" && event.name === "edit_file" && event.call_source?.kind === "code_mode")).toBe(true);
-    expect(await readFile(path.join(workspace, "fact-parent.txt"), "utf8")).toContain("PROJECTION_FILE_PARENT=edited file bytes");
+    const editCalls = incoming.filter((event) => event.type === "tool_call" && event.name === "edit_file" && event.call_source?.kind === "code_mode");
+    expect(editCalls).toHaveLength(1);
+    expect(editCalls[0].args.replace_all).toBe(true);
+    expect((await readFile(path.join(workspace, "fact-parent.txt"), "utf8")).match(/PROJECTION_FILE_PARENT=edited file bytes/g)).toHaveLength(2);
     expect(provider.requests.some((request) => request.report?.status === "running")).toBe(true);
     expect(provider.requests.some((request) => request.report?.status === "failed" && request.report.error.includes("PROJECTION_SCRIPT_FAILURE"))).toBe(true);
     expect(provider.requests.some((request) => request.report?.output?.includes("computed 42"))).toBe(true);
@@ -503,6 +672,20 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
       && artifact.report.output.join("\n").includes("REAL_FILE_PAYLOAD"))).toBe(true);
     const toolHistory = await page.evaluate(() => (window as any).__zustandStore.getState().messages.flatMap((message: any) => (message.blocks || [])
       .filter((block: any) => block.type === "tool_call").map((block: any) => block.record)));
+    const editHistory = toolHistory.filter((record: Fact) => record.name === "edit_file");
+    expect(editHistory).toHaveLength(1);
+    expect(editHistory[0]).toMatchObject({ id: editCalls[0].id, activityKind: "fileChange", status: "success", diff: { plus: 2, minus: 2 } });
+    const editReceipts = incoming.filter(event => event.type === "tool_result" && event.id === editCalls[0].id);
+    expect(editReceipts).toHaveLength(1);
+    // Per-file bytes survive unchanged; record.diff.patch is only a merged display string.
+    const productionEditPatch = editReceipts[0].diff?.files?.find((file: Fact) => file.path === "fact-parent.txt")?.patch;
+    const recordedProcessPatch = editHistory[0].diff?.files?.find((file: Fact) => file.path === "fact-parent.txt")?.patch;
+    expect(typeof productionEditPatch).toBe("string");
+    expect(recordedProcessPatch).toBe(productionEditPatch);
+    expect(productionEditPatch).toMatch(/^--- a\/fact-parent\.txt\n\+\+\+ b\/fact-parent\.txt\n/);
+    expect(productionEditPatch.endsWith("\n")).toBe(true);
+    expect(productionEditPatch.match(/^@@ /gm)).toHaveLength(2);
+    await writeFile(path.join(evidenceRoot, "production-edit-file-patch.local.diff"), productionEditPatch);
     for (const artifact of rawArtifacts) expect(toolHistory.some((record: Fact) => record.artifactId === artifact.artifactId)).toBe(true);
     expect(toolHistory.find((record: Fact) => record.id === parseCalls[0].id)).toMatchObject({
       name: "tool_exec", status: "failed", args: { code: parseFailureCode }, summary: parseResults[0].summary,
@@ -514,6 +697,8 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     await expectNoCodeModeFailures(mainProcess, codeWrapperErrors);
     await expandOperationEvidence(mainProcess);
     await expectNoCodeModeFailures(mainProcess, codeWrapperErrors);
+    verdicts.push({ scenario: "one real edit_file supplies a two-hunk process patch with a simple separator and native step rail", passed: true,
+      callId: editCalls[0].id, evidence: await expectRealProcessFileChange(app, mainProcess, productionEditPatch, "00e") });
     await expect(page.locator(".diff-cell-file-path").filter({ hasText: parseFailureFile })).toHaveCount(0);
     await mainProcess.locator('.exec-cell[data-activity-kind=fileRead] .exec-cell-header-button').first().scrollIntoViewIfNeeded();
     await capture(app, page, "00d-real-code-mode-failures-without-ui-rows");
@@ -590,10 +775,35 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     provider.release("child-b");
     await expect.poll(() => page.evaluate((marker) => (window as any).__zustandStore.getState().messages.some((message: any) => message.role === "assistant" && message.content.includes(marker)), mainFinal), { timeout: 60_000 }).toBe(true);
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().isStreaming), { timeout: 30_000 }).toBe(false);
-    const changedFile = page.locator(".diff-cell-file-path").filter({ hasText: "fact-parent.txt" }).first();
-    await expect(changedFile).toBeVisible();
-    await changedFile.click();
-    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().diffReview?.diff), { timeout: 30_000 }).toContain("+PROJECTION_FILE_PARENT=edited file bytes");
+    const finalDoneEvents = incoming.filter(event => event.type === "done" && event.conversation_id === conversationId);
+    expect(finalDoneEvents).toHaveLength(1);
+    const finalOwner = { conversationId, messageId: finalDoneEvents[0].message_id, turnId: finalDoneEvents[0].turn_id };
+    // done seals the owner. The separately emitted turn.diff.updated is retained
+    // on the real message, then restored from metadata.turn_diff after restart.
+    const finalTurnSnapshot = await readRealFinalTurnDiff(page, finalOwner);
+    const finalTurnEvents = incoming.filter(event => event.type === "turn.diff.updated"
+      && event.conversation_id === conversationId && event.message_id === finalOwner.messageId && event.turn_id === finalOwner.turnId);
+    expect(finalTurnEvents.length).toBeGreaterThan(0);
+    const finalTurnEvent = finalTurnEvents.at(-1)!;
+    const productionFinalTurnPatch = finalTurnSnapshot.turnDiff.diff;
+    expect(productionFinalTurnPatch).toBe(finalTurnEvent.diff);
+    expect(finalTurnSnapshot.turnDiff.revision).toBe(finalTurnEvent.revision);
+    expect(finalTurnSnapshot.turnDiff.toolCallId).toBe(editCalls[0].id);
+    expect(finalTurnSnapshot.turnDiff.source).toBe(finalTurnEvent.source ?? null);
+    expect(productionFinalTurnPatch).toMatch(/^diff --git a\/fact-parent\.txt b\/fact-parent\.txt\nindex [0-9a-f]{40}\.\.[0-9a-f]{40}\n/);
+    expect(productionFinalTurnPatch.endsWith("\n")).toBe(true);
+    expect(productionFinalTurnPatch).not.toBe(productionEditPatch);
+    const matchingHunks = expectSameRealFileHunks(productionEditPatch, productionFinalTurnPatch);
+    await writeFile(path.join(evidenceRoot, "production-final-turn-patch.local.diff"), productionFinalTurnPatch);
+    await writeFile(path.join(evidenceRoot, "actual-patch-owners.local.json"), JSON.stringify({
+      process: { origin: "tool_result.diff.files[path=fact-parent.txt].patch", callId: editCalls[0].id,
+        patch: productionEditPatch, recordedProcessPatch }, finalOwner, finalTurnSnapshot, finalTurnEvent, matchingHunks,
+    }, null, 2));
+    verdicts.push({ scenario: "the real single-file final summary has no duplicate row and its hover opens the exact canonical turn patch", passed: true,
+      finalOwner, finalTurnSnapshot, matchingHunks, evidence: await expectRealFinalFileHover(app, page, productionFinalTurnPatch, "03a") });
+    const completedSummary = page.locator('.diff-cell').filter({ has: page.locator('.diff-cell-title').filter({ hasText: "fact-parent.txt" }) });
+    await completedSummary.locator(".diff-cell-header-review-hit").click();
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().diffReview?.diff), { timeout: 30_000 }).toBe(productionFinalTurnPatch);
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().rightStackTab), { timeout: 30_000 }).toBe("diff");
     const diffPanel = page.locator(".mc-diff-panel");
     await expect(diffPanel).toBeVisible({ timeout: 30_000 });
@@ -602,14 +812,14 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     const addedLine = renderedFile.locator(".mc-diff-code-row").filter({
       has: page.locator("[data-diff-text]").filter({ hasText: /^PROJECTION_FILE_PARENT=edited file bytes$/ }),
     });
-    await expect(addedLine).toHaveCount(1);
-    await expect(addedLine.locator(".mc-diff-code-sign")).toHaveText("+");
-    await expect(addedLine.locator(".mc-diff-line-gutter")).toHaveText("1");
-    await addedLine.scrollIntoViewIfNeeded();
-    await expect(addedLine).toBeVisible();
+    await expect(addedLine).toHaveCount(2);
+    await expect(addedLine.locator(".mc-diff-code-sign")).toHaveText(["+", "+"]);
+    await expect(addedLine.locator(".mc-diff-line-gutter")).toHaveText(["1", "302"]);
+    await addedLine.first().scrollIntoViewIfNeeded();
+    await expect(addedLine.first()).toBeVisible();
     await expect(page.getByLabel("正在加载Diff面板", { exact: true })).toHaveCount(0);
     await capture(app, page, "03b-real-edit-file-patch-opened");
-    verdicts.push({ scenario: "real edit diff is rendered with added bytes, plus marker and source line 1 before screenshot; no loading skeleton", passed: true });
+    verdicts.push({ scenario: "real edit diff is rendered with both added bytes, plus markers and source lines 1/302 before screenshot; no loading skeleton", passed: true });
     await openSubagentsList(page);
     await openChild(page, workerB);
     const childBProcess = page.locator(".subagents-detail").getByRole("region", { name: "Agent 处理进度", exact: true });
@@ -686,6 +896,24 @@ test("CODE PROJECTION: real code VM results and child process disclosures in the
     expect(await readdir(workspace)).not.toContain(parseFailureFile);
     await expandOperationEvidence(restoredMainProcess);
     await expectNoCodeModeFailures(restoredMainProcess, codeWrapperErrors);
+    expect(restoredToolHistory.find((record: Fact) => record.id === editCalls[0].id)).toMatchObject({
+      name: "edit_file", activityKind: "fileChange", status: "success", diff: editHistory[0].diff,
+    });
+    const restoredProcessPatch = restoredToolHistory.find((record: Fact) => record.id === editCalls[0].id)
+      .diff.files.find((file: Fact) => file.path === "fact-parent.txt").patch;
+    expect(restoredProcessPatch).toBe(productionEditPatch);
+    verdicts.push({ scenario: "production restart restores the exact edit_file per-file patch, process separator and step rail", passed: true,
+      evidence: await expectRealProcessFileChange(app, restoredMainProcess, restoredProcessPatch, "07a") });
+    const restoredFinalTurnSnapshot = await readRealFinalTurnDiff(page, finalOwner);
+    expect(restoredFinalTurnSnapshot.turnDiff).toEqual(finalTurnSnapshot.turnDiff);
+    const restoredFinalTurnPatch = restoredFinalTurnSnapshot.turnDiff.diff;
+    const restoredHunks = expectSameRealFileHunks(restoredProcessPatch, restoredFinalTurnPatch);
+    await writeFile(path.join(evidenceRoot, "restored-patch-owners.local.json"), JSON.stringify({
+      process: { callId: editCalls[0].id, patch: restoredProcessPatch }, finalOwner, restoredFinalTurnSnapshot, restoredHunks,
+    }, null, 2));
+    verdicts.push({ scenario: "production restart restores the independently owned canonical final turn patch and single-file hover review", passed: true,
+      finalOwner, restoredFinalTurnSnapshot, restoredHunks,
+      evidence: await expectRealFinalFileHover(app, page, restoredFinalTurnPatch, "07b") });
     const restoredParentNonzeroCell = commandCellFor(restoredMainProcess, parentNonzeroReceipt.command);
     await expect(restoredParentNonzeroCell).toHaveCount(1);
     await expect(restoredParentNonzeroCell).toHaveAttribute("data-status", "failed");

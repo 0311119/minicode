@@ -18,6 +18,7 @@ let preferences: DesktopPreferences;
 const preferenceListeners = new Set<(value: DesktopPreferences) => void>();
 const bridge = {
   getLocalRuntime: vi.fn(async () => localRuntime),
+  getPreferences: vi.fn(async () => preferences),
   migratePreferences: vi.fn(async () => preferences),
   openProviderSettings: vi.fn(async () => true as const),
   consumeProviderSettings: vi.fn(async () => false),
@@ -50,6 +51,7 @@ beforeEach(() => {
     defaultTerminalLocation: "bottom", composerPlainTextMode: false, primaryNumberShortcutTarget: "tabs" } as DesktopPreferences;
   localRuntime = { apiBaseUrl: "http://127.0.0.1:19200", runtimeToken: "fixture-local-token", revision: 1 };
   nativePreferences.get.mockImplementation(async () => preferences);
+  bridge.getPreferences.mockImplementation(async () => preferences);
   nativePreferences.set.mockImplementation(async patch => { preferences = { ...preferences, ...patch }; preferenceListeners.forEach(listener => listener(preferences)); return preferences; });
   Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia } });
   useAppStore.setState({ conversationId: "remote-chat", workingDirectory: "/remote/workspace", draft: "remote authored draft", settingsOpen: false,
@@ -109,7 +111,7 @@ it("mirrors authoritative device preferences through the existing broadcast inde
 
 it("captures the original owner before asynchronous native preference reads and never starts the microphone after navigation", async () => {
   let resolvePreferences!: (value: DesktopPreferences) => void;
-  nativePreferences.get.mockImplementationOnce(() => new Promise(resolve => { resolvePreferences = resolve; }));
+  bridge.getPreferences.mockImplementationOnce(() => new Promise(resolve => { resolvePreferences = resolve; }));
   const start = dictationController.start();
   await waitFor(() => expect(resolvePreferences).toBeTypeOf("function"));
   act(() => useAppStore.setState({ conversationId: "later-chat", workingDirectory: "/later/root", draft: "later authored draft" }));
@@ -146,7 +148,7 @@ it("consumes a retained local provider intent after readiness exactly once witho
   expect(useAppStore.getState().settingsOpen).toBe(false);
   bridge.consumeProviderSettings.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
   await consumeDictationProviderSettings();
-  expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, settingsTab: "provider", conversationId: "remote-chat", draft: "remote authored draft" });
+  expect(useAppStore.getState()).toMatchObject({ modelsOpen: true, conversationId: "remote-chat", draft: "remote authored draft" });
   useAppStore.getState().setSettingsTab("voice");
   await consumeDictationProviderSettings();
   expect(useAppStore.getState().settingsTab).toBe("voice");

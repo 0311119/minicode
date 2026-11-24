@@ -14,6 +14,7 @@ import { hydrateMessages } from "./transcriptHydration";
 import { projectMessagesToTurns, projectRecentMessagesToTurns } from "./chatSurfaceState";
 import { ChatTurn } from "./components/ChatTurn";
 import { releaseConversationReadingState } from "./transcriptReadingState";
+import { readLocalUserMessageFormat } from "./localUserMessageFormats";
 
 vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { configurable: true,
   value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) }));
@@ -45,7 +46,10 @@ const rows = () => useAppStore.getState().conversationId === owner ? useAppStore
 const liveItem = (type: "item.started" | "item.completed", id = "actual-steer") => ({ type, conversation_id: owner,
   message_id: "physical-answer", turn_id: "physical-turn", item: { id, type: "user_message", message: input(id) } });
 
-beforeEach(() => {
+beforeEach(async () => {
+  // Settle the real message-format reads before execution-clock cases enable
+  // fake timers, so a pending IndexedDB read cannot outlive its test clock.
+  await Promise.all(["original-user", "actual-steer", "second-steer"].map(id => readLocalUserMessageFormat("local", id)));
   vi.clearAllMocks();
   releaseConversationReadingState(owner);
   useAppStore.setState({ conversationId: owner, conversations: [{ id: owner, title: "A", updatedAt: "", workspaceRoot: "C:/a" }],
@@ -171,7 +175,7 @@ describe("Source user items remain in their original physical turn", () => {
     expect(projectMessagesToTurns(rows(), true)).toHaveLength(1);
   });
 
-  it("interleaves two real input boundaries between their exact activities before the same final answer", () => {
+  it("interleaves two real input boundaries between their exact activities before the same final answer", async () => {
     const canonical = hydrateMessages([
       { id: "original-user", role: "user", content: "Original input", timestamp: 1 },
       { id: "physical-answer", role: "assistant", turn_id: "physical-turn", content: "Same turn final", timestamp: 2,
@@ -185,6 +189,9 @@ describe("Source user items remain in their original physical turn", () => {
     expect(turns[0].id).toBe("physical-answer");
     expect(turns[0].workItems?.map((item) => item.kind)).toEqual(["process", "user", "process", "user", "process"]);
     const { container } = render(<ChatTurn turn={turns[0]} conversationId={owner} defaultProcessExpanded />);
+    await screen.findByText("Original input");
+    await screen.findByText("Actual displayed steer");
+    await screen.findByText("Second actual input");
     const ordered = [screen.getByText("Original input"), screen.getByTitle("before-first.ts"), screen.getByText("Actual displayed steer"),
       screen.getByTitle("between-inputs.ts"), screen.getByText("Second actual input"), screen.getByTitle("after-second.ts"), screen.getByText("Same turn final")];
     for (let index = 1; index < ordered.length; index += 1) {
@@ -196,7 +203,7 @@ describe("Source user items remain in their original physical turn", () => {
     expect(projectRecentMessagesToTurns(canonical, false, 1)).toMatchObject({ totalTurnCount: 1, hiddenTurnCount: 0 });
   });
 
-  it("collapses completed work while keeping admitted input, attachment and final visible", () => {
+  it("collapses completed work while keeping admitted input, attachment and final visible", async () => {
     const actualUser = hydrateMessages([input()])[0];
     const live = [user("original-user"), assistant([read("before-collapse"), { type: "user_input", userMessageId: actualUser.id }, read("after-collapse")]), actualUser];
     const view = render(<ChatTurn turn={projectMessagesToTurns(live, true)[0]} conversationId={owner} />);
@@ -207,7 +214,7 @@ describe("Source user items remain in their original physical turn", () => {
     view.rerender(<ChatTurn turn={projectMessagesToTurns(final, false)[0]} conversationId={owner} />);
     expect(screen.queryByTitle("before-collapse.ts")).toBeNull();
     expect(screen.queryByTitle("after-collapse.ts")).toBeNull();
-    expect(screen.getByText("Actual displayed steer")).toBeTruthy();
+    expect(await screen.findByText("Actual displayed steer")).toBeTruthy();
     expect(screen.getByText("actual-steer.txt")).toBeTruthy();
     expect(screen.getByText("Same turn final")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
@@ -217,12 +224,12 @@ describe("Source user items remain in their original physical turn", () => {
     expect(screen.getByTitle("after-collapse.ts")).toBeTruthy();
   });
 
-  it("keeps user-only input visible and hides human bubbles in child work records", () => {
+  it("keeps user-only input visible and hides human bubbles in child work records", async () => {
     const actualUser = hydrateMessages([input()])[0];
     const messages = [assistant([{ type: "user_input", userMessageId: actualUser.id }, answer], { isStreaming: false }), actualUser];
     const turn = projectMessagesToTurns(messages, false)[0];
     const view = render(<ChatTurn turn={turn} conversationId={owner} />);
-    expect(screen.getByText("Actual displayed steer")).toBeTruthy();
+    expect(await screen.findByText("Actual displayed steer")).toBeTruthy();
     expect(view.container.textContent).not.toContain("0");
     view.rerender(<ChatTurn turn={turn} conversationId={owner} isTranscriptMode />);
     expect(screen.queryByText("Actual displayed steer")).toBeNull();

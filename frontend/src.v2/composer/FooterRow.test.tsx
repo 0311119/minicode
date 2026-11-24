@@ -134,27 +134,26 @@ describe("FooterRow permission picker", () => {
       expect(screen.getByRole("button", { name: "模型与推理强度：6.1 Sol，轻度" })).toBeTruthy();
     },
   );
-  it("shows a GitHub connection failure while retaining the last PR and retries in its owner scope", () => {
+  it("retains PR query errors without adding account connection controls to the composer", () => {
     useAppStore.setState({ workingDirectory: "C:/project", prStatusIssue: { message: "gh auth login", code: "auth_required" },
       prMonitor: { prNumber: 7, prUrl: "https://example.invalid/pr/7", ciStatus: "passed", autoFix: false, autoMerge: false, lastCheckedAt: 1 } });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
     expect(screen.getByText("PR #7")).toBeTruthy();
-    expect(screen.getByText(/GitHub 尚未连接/)).toBeTruthy();
-    expect(screen.queryByText(/gh auth login/)).toBeNull();
+    expect(screen.queryByText(/GitHub 尚未连接/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "连接 GitHub" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+    expect(useAppStore.getState().prStatusIssue).toEqual({ message: "gh auth login", code: "auth_required" });
     expect((screen.getByRole("button", { name: "自动合并" }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "连接 GitHub" }));
-    expect(useAppStore.getState().settingsTab).toBe("workspaceGit");
-    expect(useAppStore.getState().settingsOpen).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "重试" }));
-    expect(sendClientCommand).toHaveBeenCalledWith({ type: "git.pr_status", conversation_id: "conv-footer", workspace_root: "C:/project" });
+    expect(sendClientCommand).not.toHaveBeenCalledWith(expect.objectContaining({ type: "git.pr_status" }));
   });
-  it("routes a missing GitHub runtime to connection settings without shell installation instructions", () => {
-    useAppStore.setState({ prStatusIssue: { message: "未找到 GitHub CLI，安装 gh 后重试。", code: "gh_unavailable" } });
+  it("retains missing GitHub runtime details in PR state without adding a composer notice", () => {
+    const issue = { message: "未找到 GitHub CLI，安装 gh 后重试。", code: "gh_unavailable" };
+    useAppStore.setState({ prStatusIssue: issue });
     render(<FooterRow sendState="idle" onSend={() => {}} />);
-    expect(screen.getByText("GitHub 连接组件未就绪。")).toBeTruthy();
+    expect(screen.queryByText("GitHub 连接组件未就绪。")).toBeNull();
     expect(screen.queryByText(/安装 gh/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "查看连接设置" }));
-    expect(useAppStore.getState().settingsTab).toBe("workspaceGit");
+    expect(screen.queryByRole("button", { name: "查看连接设置" })).toBeNull();
+    expect(useAppStore.getState().prStatusIssue).toEqual(issue);
   });
   it("scopes remote auto-merge to the PR and branch shown when the user enabled it", async () => {
     useAppStore.setState({ workingDirectory: "C:/project", workspaceGit: { branch: "feature-a", isWorktree: false },
@@ -408,7 +407,7 @@ describe("FooterRow permission picker", () => {
     expect(screen.queryByText("Auto read, search, and edit workspace files")).toBeNull();
     expect(screen.queryByText("Use files, network, edits, and commands without prompts")).toBeNull();
     expect(screen.queryByText("规划")).toBeNull();
-    expect(screen.getByRole("option", { name: "完全访问" }).querySelector(".lucide-shield-alert")).toBeTruthy();
+    expect(screen.getByRole("option", { name: "完全访问" }).querySelector("svg[data-source-icon^='shield-exclamationmark']")).toBeTruthy();
     expect(screen.getByText("编辑外部文件和使用互联网时始终询问")).toBeTruthy();
     expect(screen.queryByText("Accept")).toBeNull();
     expect(screen.queryByText("Auto-accept file edits, ask for commands")).toBeNull();
@@ -654,11 +653,12 @@ describe("FooterRow permission picker", () => {
     expect(screen.queryByText(/Files:|Network:|Sandbox/)).toBeNull();
   });
 
-  it("keeps permission and effort picker labels neutral across modes", () => {
+  it("keeps permission mode and menu state while omitting an undeclared effort", () => {
     useAppStore.setState({
       permissionMode: "plan",
       effortLevel: "max",
       runtimeCapabilities: {
+        permission: { available_modes: ["confirm", "auto", "plan", "bypass"] },
         provider_capabilities: {
           reasoning_effort: true,
           reasoning_effort_levels: ["low", "medium", "high", "xhigh"],
@@ -667,8 +667,35 @@ describe("FooterRow permission picker", () => {
     });
 
     render(<FooterRow sendState="disabled" onSend={() => {}} />);
+    const permission = screen.getByRole("button", { name: "更改权限" });
+    const permissionLabel = permission.querySelector(".composer-control-label")!;
 
-    expect((screen.getByTitle("更改权限") as HTMLElement).style.color).toBe("var(--text-secondary)");
+    for (const mode of ["plan", "confirm", "auto"] as const) {
+      act(() => useAppStore.setState({ permissionMode: mode }));
+      expect(screen.getByRole("button", { name: "更改权限" })).toBe(permission);
+      expect(permissionLabel.textContent).toBe("请求批准");
+      expect(permission.getAttribute("data-warning")).toBeNull();
+    }
+    expect(permission.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(permission);
+    expect(permission.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("listbox", { name: "更改权限" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "请求批准" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("option", { name: "完全访问" }).getAttribute("aria-selected")).toBe("false");
+    fireEvent.click(permission);
+
+    act(() => useAppStore.setState({ permissionMode: "bypass" }));
+    expect(screen.getByRole("button", { name: "更改权限" })).toBe(permission);
+    expect(permissionLabel.textContent).toBe("完全访问");
+    expect(permission.getAttribute("data-warning")).toBe("true");
+    fireEvent.click(permission);
+    expect(permission.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("option", { name: "请求批准" }).getAttribute("aria-selected")).toBe("false");
+    expect(screen.getByRole("option", { name: "完全访问" }).getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(permission);
+    act(() => useAppStore.setState({ permissionMode: "plan" }));
+    expect(permission.getAttribute("data-warning")).toBeNull();
+
     // `max` is not among the provider's declared levels. Keep the retained
     // value out of the trigger instead of presenting an unsupported control.
     const trigger = screen.getByTitle("gpt-5");

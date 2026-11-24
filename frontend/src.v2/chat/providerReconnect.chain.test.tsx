@@ -100,11 +100,16 @@ it("projects real retry wire fields into one stable Wi-Fi disclosure through liv
   expect(cells[0]).toMatchObject({ kind: "activity", status: "done", progress: { retryAttempt: 2, maxRetries: 5 } });
   const view = render(<LanguageProvider locale="en-US"><HistoryCellRenderer cell={cells[0]} conversationId="A" /></LanguageProvider>);
   expect(view.container.querySelector('[data-source-icon="wifi-light-16"]')).toBeTruthy();
-  expect(view.container.textContent).toContain("Reconnecting 2/5");
+  const summary = screen.getByRole("button", { name: "Reconnecting 2/5" });
+  const counter = summary.querySelector(".stream-error-counter");
+  expect(counter?.querySelector(".rolling-number")?.getAttribute("aria-label")).toBe("2");
+  expect((counter?.querySelector(".rolling-number-stack") as HTMLElement | null)?.style.transform).toBe("translateY(-2lh)");
+  expect(counter?.textContent).toContain("/5");
   expect(view.container.textContent).not.toContain("stream closed");
   fireEvent.click(screen.getByRole("button", { name: "Reconnecting 2/5" }));
-  // One latest reason is projected; every attempt stays in the raw transcript.
-  const details = () => Array.from(view.container.querySelectorAll(".stream-error-details"), node => node.textContent);
+  // Keep the reason the user opened while every attempt stays in the raw transcript.
+  const details = () => Array.from(view.container.querySelectorAll(".stream-error-details"))
+    .flatMap(node => Array.from(node.childNodes, child => child.textContent));
   expect(details()).toEqual(["stream closed 2"]);
   expect(view.container.textContent).not.toContain("秒后重试");
   expect(state.messages[0].blocks?.filter(block => block.type === "progress").map(block => block.errorMessage))
@@ -123,5 +128,5 @@ it("projects real retry wire fields into one stable Wi-Fi disclosure through liv
   const latestCells = projectMessagesToTurns(useAppStore.getState().messages, true)[0].committedCells;
   view.rerender(<LanguageProvider locale="en-US"><HistoryCellRenderer cell={latestCells[0]} conversationId="A" /></LanguageProvider>);
   expect(screen.getByRole("button", { name: "Reconnecting 3/5" }).getAttribute("aria-expanded")).toBe("true");
-  expect(details()).toEqual(["stream closed 3"]);
+  expect(details()).toEqual(["stream closed 2", "stream closed 3"]);
 });

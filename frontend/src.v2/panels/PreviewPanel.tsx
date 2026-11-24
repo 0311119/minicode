@@ -1,5 +1,5 @@
 import { useI18n, type Translate } from "../i18n";
-import { ClipboardCopy, Download, FileText, LoaderCircle, TriangleAlert } from "lucide-react";
+import { ClipboardCopy, Download, FileText, LoaderCircle, TriangleAlert } from "../lib/icons";
 import { lazy, Suspense, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import { MarkdownRenderer } from "../chat/messages/MarkdownRenderer";
 import { safeJsonParse } from "../lib/safe-parse";
@@ -20,6 +20,8 @@ import { kindForMediaType } from "../lib/media-types";
 import { copyText } from "../lib/clipboard";
 import { openWorkspaceSourceFile } from "../workspace/openWorkspaceFolder";
 import { workspaceRootsEqual } from "../lib/workspace-path";
+import { ImagePreviewWorkspace } from "../components/image-preview/ImagePreviewWorkspace";
+import { openImagePreviewOverlay } from "../components/image-preview/image-preview-state";
 
 interface AttachmentDownloadTarget {
   artifactId: string;
@@ -288,13 +290,52 @@ const ArtifactImageView = ({
 
   return (
     <ArtifactFrame name={name} sizeLabel={sizeLabel} downloadTarget={downloadTarget}>
-      <div style={imageContentStyle}>
-        <img
-          key={imageUrl}
-          src={imageUrl}
-          alt={name}
-          style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }}
+      <div style={{ ...imageContentStyle, display: "flex", flexDirection: "column", placeItems: "stretch" }}>
+        <ImagePreviewWorkspace
+          presentation="panel"
+          item={{
+            id: artifactId,
+            src: imageUrl,
+            alt: name,
+            title: name,
+            mediaType: normalizedMediaType || "image/png",
+            artifactId,
+            conversationId,
+            source,
+            onDownload: downloadTarget
+              ? async () => {
+                  const wsSessionId = getWebSocket()?.sessionId?.trim() || "";
+                  if (!wsSessionId) {
+                    pushToast(tr("连接已断开，重连后可下载原文件。"), "error");
+                    return;
+                  }
+                  const blob = await (
+                    downloadTarget.source === "artifact" ? fetchArtifactOriginal : fetchAttachmentOriginal
+                  )(wsSessionId, downloadTarget.conversationId, downloadTarget.artifactId);
+                  await saveBlobFile(blob, downloadTarget.name);
+                }
+              : undefined,
+          }}
           onError={() => setFailed(true)}
+          onOpenOverlay={() =>
+            openImagePreviewOverlay({
+              ownerId: `preview-panel:${artifactId}`,
+              conversationId,
+              initialIndex: 0,
+              items: [
+                {
+                  id: artifactId,
+                  src: imageUrl,
+                  alt: name,
+                  title: name,
+                  mediaType: normalizedMediaType || "image/png",
+                  artifactId,
+                  conversationId,
+                  source,
+                },
+              ],
+            })
+          }
         />
       </div>
     </ArtifactFrame>

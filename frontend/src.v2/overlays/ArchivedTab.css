@@ -2,8 +2,8 @@
 .settings-archive-delete-all { display: flex; justify-content: flex-end; }
 .settings-archive-delete-all:empty, .settings-archive-search-status:empty { display: none; }
 .settings-archive-toolbar { display: flex; align-items: center; gap: 8px; }
-.settings-archive-toolbar > .settings-search { flex: 1; min-width: 0; height: 32px; padding-inline: 10px; border: 1px solid var(--border-subtle); background: var(--surface-base); font-size: var(--mc-font-body); line-height: 18px; }
-.settings-archive-filter { width: 144px; flex-shrink: 0; }
+.settings-archive-toolbar > .settings-search { flex: 1; min-width: 0; height: 36px; display: flex; align-items: center; gap: 8px; padding-inline: 12px; box-sizing: border-box; border: 0; border-radius: var(--radius-full); background: var(--codex-background-secondary-soft-alpha); color: var(--text-secondary); font-size: var(--mc-font-body); line-height: 18px; }
+.settings-archive-filter { width: 144px; min-height: 36px; height: 36px; flex-shrink: 0; }
 .settings-archive-filter:last-child { width: 176px; }
 .settings-archive-filter > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings-archive-filter > svg { flex-shrink: 0; }
@@ -13,9 +13,9 @@
 .settings-archive-project-heading > span { margin-left: auto; flex-shrink: 0; color: var(--text-secondary); font-size: var(--mc-font-secondary); font-weight: var(--fw-regular); }
 .settings-archive-project-heading > svg { color: var(--text-secondary); flex-shrink: 0; }
 .settings-archive-title, .settings-archive-date { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.settings-archive-icon-action { width: 28px; height: 28px; border: 0; background: transparent; }
-.settings-archive-project-chats .settings-archive-icon-action { color: var(--state-danger); }
-.settings-archive-project-chats .settings-archive-icon-action:hover:not(:disabled) { background: var(--state-danger-soft); }
+.settings-archive-icon-action { width: 28px; height: 28px; border: 0; background: transparent; color: var(--text-tertiary); }
+.settings-archive-project-chats .settings-archive-icon-action { color: var(--text-tertiary); }
+.settings-archive-project-chats .settings-archive-icon-action:hover:not(:disabled) { background: var(--color-background-danger-soft-alpha); color: var(--state-danger); }
 .settings-archive-menu-heading { display: block; padding: 6px 10px; color: var(--text-muted); font-size: var(--mc-font-caption); }
 .settings-archive-empty { min-height: 190px; display: grid; place-content: center; justify-items: center; gap: 6px; padding: 24px; color: var(--text-muted); text-align: center; }
 .settings-archive-empty > svg { width: 22px; height: 22px; margin-bottom: 3px; stroke-width: var(--mc-icon-stroke); }

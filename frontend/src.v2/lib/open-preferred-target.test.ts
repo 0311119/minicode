@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { beforeEach, expect, it, vi } from "vitest";
 import { isNativeExternalFile, openPreferredFile, preferredFileTargetForWorkspace } from "./open-preferred-target";
 import type { DesktopPreferences } from "../desktop/runtime";
 const mocks = vi.hoisted(() => ({ open: vi.fn() }));
-vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(), isDesktop: () => true, desktop: () => ({ openPreferredPath: mocks.open }) }));
+vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(), isDesktop: () => true, desktop: () => ({ preferences: sidebarWidthHost, openPreferredPath: mocks.open }) }));
 
 beforeEach(() => { mocks.open.mockReset(); mocks.open.mockResolvedValue({ openInEditor: false }); });
 

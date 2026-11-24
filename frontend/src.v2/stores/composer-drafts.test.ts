@@ -40,6 +40,26 @@ afterEach(async () => {
 });
 
 describe("durable owned composer drafts", () => {
+  it("cold reopens native permission capture as interrupted while keeping completed native bytes retryable", async () => {
+    const first = await renderer("native-window");
+    const file = new File([new Uint8Array([0, 127, 255])], "captured.png", { type: "image/png" });
+    await save(first, state({ conversationId: "capture-owner", draft: "Keep authored text", attachments: [
+      { id: "awaiting-capture", captureId: "awaiting-capture", capturePhase: "permissionRequired", name: "Browser",
+        type: "image/png", size: 0, status: "uploading", uploadPhase: "processing" },
+      { ...attachment("captured-upload", file), captureId: "captured-upload", appshotContext: {
+        processId: 101, windowNumber: 22, appName: "Browser", bundleIdentifier: "fixture.browser", windowTitle: "Original",
+        axTree: "Original accessible text", imageName: "captured.png", imageDataUrl: "data:image/png;base64,AH//" } },
+    ] }));
+    await first.resetComposerDraftStorageForTests(true);
+    const cold = await renderer("native-window");
+    const recovered = (await cold.loadComposerDrafts())[0].draft;
+    expect(recovered.draft).toBe("Keep authored text");
+    expect(recovered.attachments[0]).toMatchObject({ status: "error", error: "应用快照已中断，请重新截取。" });
+    expect(recovered.attachments[0].capturePhase).toBeUndefined(); expect(recovered.attachments[0].localFile).toBeUndefined();
+    expect(recovered.attachments[1]).toMatchObject({ status: "error", error: "上传已中断，可点击重试。", appshotContext: { axTree: "Original accessible text" } });
+    expect(new Uint8Array(await recovered.attachments[1].localFile!.arrayBuffer())).toEqual(new Uint8Array([0, 127, 255]));
+  });
+
   it("writes only the edited owner while retaining dormant rich drafts and original attachment bytes on cold reopen", async () => {
     const storage = await renderer("incremental-window");
     const hiddenFile = new File([new Uint8Array([0, 127, 255])], "hidden.bin", { lastModified: 42 });

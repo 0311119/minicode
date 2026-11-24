@@ -116,7 +116,7 @@ it("uses a real accessible react-colorful popover with immediate keyboard edits 
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
-it("keeps account accent choices unavailable while Custom edits the real local variant", () => {
+it("allows switching between Default and Custom while keeping non-default account accents unavailable", async () => {
   render(<AppearanceColors />);
   const trigger = screen.getByRole("button", { name: "浅色强调色" });
   expect(trigger.textContent).toContain("默认");
@@ -125,16 +125,20 @@ it("keeps account accent choices unavailable while Custom edits the real local v
   const menu = screen.getByRole("menu", { name: "浅色强调色" });
   const accountOptions = [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]')].filter(option => option.textContent !== "自定义");
   expect(accountOptions).toHaveLength(8);
-  expect(accountOptions.every(option => option.disabled)).toBe(true);
+  expect(accountOptions[0].disabled).toBe(false);
+  expect(accountOptions.slice(1).every(option => option.disabled)).toBe(true);
   expect(accountOptions[0].getAttribute("aria-checked")).toBe("true");
   expect(screen.getByRole("menuitemradio", { name: "自定义" }).getAttribute("aria-checked")).toBe("false");
-  fireEvent.click(accountOptions[0]);
-  expect(localStorage.getItem(LS.appearanceLight)).toBeNull();
   fireEvent.click(screen.getByRole("menuitemradio", { name: "自定义" }));
   expect(trigger.textContent).toContain("自定义");
   fireEvent.change(screen.getByRole("textbox", { name: "浅色强调色" }), { target: { value: "#123ABC" } });
   expect(initialAppearanceColors()).toMatchObject({ light: { accent: "#123abc" }, dark: null });
   expect(document.documentElement.style.getPropertyValue("--accent-primary")).toBe("#123abc");
+  fireEvent.click(trigger);
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "默认" }));
+  await vi.waitFor(() => expect(trigger.textContent).toContain("默认"));
+  expect(screen.queryByRole("textbox", { name: "浅色强调色" })).toBeNull();
+  expect(document.documentElement.style.getPropertyValue("--accent-primary")).toBe("#339cff");
 });
 
 it("keeps both variants and follows system changes without leaking the old variant's inline palette", () => {

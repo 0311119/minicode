@@ -6,26 +6,38 @@ import { sendClientCommand } from "../protocol/ws-outbox";
 import { pushToast } from "../overlays/ToastContainer";
 import { openSettings } from "../lib/settings-navigation";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
-import { isCodeShortcut, matchesShortcut, matchesShiftedShortcutVariant, nativeShortcutAction, type ShortcutActionId } from "../lib/keyboard-shortcuts";
+import { NATIVE_MENU_SHORTCUT_ACTIONS, allowsShortcutSequences, isCodeShortcut, isModifierOnlyShortcutEvent, matchesShortcut, matchesShiftedShortcutVariant, shortcutChords, type ShortcutActionId } from "../lib/keyboard-shortcuts";
 import { buildInterruptCommand } from "../lib/interrupt-command";
 import { numberedShortcut } from "../lib/shortcut-navigation";
 import { SHORTCUT_DEFINITIONS } from "../lib/keyboard-shortcuts";
 import { queueHistoryShortcutIsStandard, routeQueuedMessageHistory } from "../composer/queued-message-undo";
-import { captureThreadActionOwner, executeThreadAction, THREAD_ACTION_IDS } from "../lib/thread-actions";
-import { isModalTarget, isTopLevelModalOpen } from "../lib/shortcut-context";
+import { canExecuteThreadAction, captureThreadActionOwner, executeThreadAction, THREAD_ACTION_IDS, type ThreadActionId } from "../lib/thread-actions";
+import { isModalTarget, isTopLevelModalOpen, shortcutBindingAllowedInContext } from "../lib/shortcut-context";
 import { cancelPendingCodeCopy } from "../chat/copyLastCodeBlock";
 import { currentNewConversationOptions } from "../lib/new-conversation";
 
 const announceViewMode = (mode: string) => {
   pushToast(`View mode: ${mode.charAt(0).toUpperCase()}${mode.slice(1)}`, "info", 1200);
 };
+const MODAL_SHORTCUT_ACTIONS = new Set<ShortcutActionId>([
+  "commandPalette", "settings", "shortcutHelp", "globalSearch", "openGeneralSettings",
+]);
 
 export const useKeyboardShortcuts = () => {
   useEffect(() => {
+    let pendingSequences: { action: ShortcutActionId; chords: string[] }[] = [];
+    let sequenceIndex = 0;
+    let sequenceTimer: ReturnType<typeof setTimeout> | null = null;
+    const resetSequence = () => {
+      pendingSequences = []; sequenceIndex = 0;
+      if (sequenceTimer !== null) clearTimeout(sequenceTimer);
+      sequenceTimer = null;
+    };
+    const recordingShortcut = () => document.querySelector('[data-shortcut-recording="true"]') !== null;
     const onFileSearch = (event: KeyboardEvent) => {
       const state = useAppStore.getState();
-      if (state.settingsOpen && state.settingsTab === "shortcuts" && document.querySelector('[data-shortcut-recording="true"]')) return;
-      if (event.isComposing || event.keyCode === 229 || !matchesShortcut(event, state.shortcutBindings.globalSearch)) return;
+      if (event.defaultPrevented || recordingShortcut()) return;
+      if (event.isComposing || event.keyCode === 229 || event.repeat || !matchesShortcut(event, state.shortcutBindings.globalSearch)) return;
       if (window.__MINICODE_RUNTIME__?.desktop?.menu) {
         event.preventDefault(); event.stopPropagation();
         void window.__MINICODE_RUNTIME__.desktop.menu.execute("globalSearch");
@@ -35,11 +47,12 @@ export const useKeyboardShortcuts = () => {
       event.stopPropagation();
       if (capabilityFeatureEnabled(state.runtimeCapabilities, "global_search", true)) state.toggleQuickOpen();
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
-      const mod = e.metaKey || e.ctrlKey;
+    const onKey = (e: KeyboardEvent, completedAction?: ShortcutActionId) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.repeat || recordingShortcut()) return;
       const s = useAppStore.getState();
-      const match = (action: ShortcutActionId) => (s.appMode === "code" || !isCodeShortcut(action)) && matchesShortcut(e, s.shortcutBindings[action]);
+      const match = (action: ShortcutActionId) => (s.appMode === "code" || !isCodeShortcut(action))
+        && (completedAction !== undefined ? completedAction === action
+          : s.shortcutBindings[action].some(binding => matchesShortcut(e, binding) && shortcutBindingAllowedInContext(e, binding)));
       const editorFocused = Boolean(document.activeElement?.closest(".monaco-editor"));
       if (editorFocused && (match("saveFile") || match("saveAllFiles"))) {
         e.preventDefault();
@@ -56,7 +69,7 @@ export const useKeyboardShortcuts = () => {
       // Frameless renderer input uses the same owned command as a native menu click.
       const modalOpen = isTopLevelModalOpen(s);
       const threadAction = THREAD_ACTION_IDS.find(match);
-      const nativeAction = nativeShortcutAction(e, s.shortcutBindings, s.appMode === "code");
+      const nativeAction = NATIVE_MENU_SHORTCUT_ACTIONS.find(match);
       if (window.__MINICODE_RUNTIME__?.desktop?.menu && nativeAction) {
         if (threadAction && (modalOpen || isModalTarget(e.target))) return;
         e.preventDefault();
@@ -84,7 +97,7 @@ export const useKeyboardShortcuts = () => {
       // handle Enter/Escape and navigation locally. Modal-routing shortcuts
       // remain global so users can close or switch top-level surfaces while a
       // search field is focused; workspace mutations stay blocked.
-      if ((modalOpen || isModalTarget(e.target)) && e.key !== "Escape") {
+      if (modalOpen || isModalTarget(e.target)) {
         if (match("commandPalette")) { e.preventDefault(); s.toggleCommandPalette(); return; }
         if (match("settings")) { e.preventDefault(); s.toggleSettings(); return; }
         if (match("shortcutHelp")) { e.preventDefault(); s.toggleShortcutsHelp(); return; }
@@ -97,7 +110,7 @@ export const useKeyboardShortcuts = () => {
         return;
       }
 
-      if (e.key === "Escape") {
+      if (!completedAction && e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
         if (modalOpen || isModalTarget(e.target)) return;
         // Only an actually-running turn can be interrupted. Without this gate a
         // stray Escape while idle ran finishStreaming with no target message,
@@ -109,10 +122,8 @@ export const useKeyboardShortcuts = () => {
         return;
       }
 
-      if (!mod && !e.altKey && !e.key.startsWith("F")) return;
-
       const numbered = numberedShortcut(e, s.primaryNumberShortcutTarget);
-      if (numbered && !SHORTCUT_DEFINITIONS.some(shortcut => match(shortcut.id))) {
+      if (!completedAction && numbered && !SHORTCUT_DEFINITIONS.some(shortcut => match(shortcut.id))) {
         e.preventDefault();
         window.dispatchEvent(new CustomEvent(numbered.target === "tabs" ? "select-numbered-tab" : "select-numbered-chat", {
           detail: { index: numbered.index, conversationId: s.conversationId },
@@ -183,6 +194,7 @@ export const useKeyboardShortcuts = () => {
       }
       if (match("commandPalette")) { e.preventDefault(); s.toggleCommandPalette(); return; }
       if (match("newConversation")) { e.preventDefault(); s.startConversationDraft(currentNewConversationOptions(s)); return; }
+      if (match("newProjectlessTask")) { e.preventDefault(); s.startConversationDraft({ appMode: "cowork", bindWorkspace: false }); return; }
       if (match("settings")) { e.preventDefault(); s.toggleSettings(); return; }
       if (match("shortcutHelp")) { e.preventDefault(); s.toggleShortcutsHelp(); return; }
       if (match("terminal")) {
@@ -205,7 +217,8 @@ export const useKeyboardShortcuts = () => {
       if (match("saveFile")) { e.preventDefault(); window.dispatchEvent(new Event("editor:save")); return; }
       if (match("saveAllFiles")) { e.preventDefault(); window.dispatchEvent(new Event("editor:save-all")); return; }
       if (match("closeEditor")) { e.preventDefault(); window.dispatchEvent(new Event("editor:close-tab")); return; }
-      const reverseConversation = matchesShiftedShortcutVariant(e, s.shortcutBindings.nextConversation);
+      const reverseConversation = !completedAction && s.shortcutBindings.nextConversation.some(binding =>
+        matchesShiftedShortcutVariant(e, binding) && shortcutBindingAllowedInContext(e, binding));
       if (match("nextConversation") || reverseConversation) {
         e.preventDefault();
         const conversations = s.conversations.filter((conversation) => !conversation.archived);
@@ -217,12 +230,56 @@ export const useKeyboardShortcuts = () => {
         if (next) s.requestConversationSwitch(next.id);
       }
     };
+    const onSequences = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || recordingShortcut()) { resetSequence(); return; }
+      if (event.repeat || isModifierOnlyShortcutEvent(event)) return;
+      const state = useAppStore.getState();
+      const owner = captureThreadActionOwner();
+      const modalContext = isTopLevelModalOpen(state) || isModalTarget(event.target);
+      const enabled = (action: ShortcutActionId) => (state.appMode === "code" || !isCodeShortcut(action))
+        && (!modalContext || MODAL_SHORTCUT_ACTIONS.has(action)
+          || Boolean(window.__MINICODE_RUNTIME__?.desktop?.menu) && NATIVE_MENU_SHORTCUT_ACTIONS.includes(action))
+        && (!THREAD_ACTION_IDS.includes(action as ThreadActionId)
+          || owner !== null && !modalContext && canExecuteThreadAction(action as ThreadActionId, owner));
+      const matchesNext = (candidate: { action: ShortcutActionId; chords: string[] }) => enabled(candidate.action)
+        && shortcutBindingAllowedInContext(event, candidate.chords.join(" ")) && matchesShortcut(event, candidate.chords[sequenceIndex]);
+      let candidates = pendingSequences.filter(matchesNext);
+      if (!candidates.length) {
+        resetSequence();
+        candidates = SHORTCUT_DEFINITIONS.flatMap(definition => !enabled(definition.id) || !allowsShortcutSequences(definition.id) ? []
+          : state.shortcutBindings[definition.id].flatMap(binding => {
+            const chords = shortcutChords(binding);
+            const candidate = { action: definition.id, chords };
+            return chords.length > 1 && matchesNext(candidate) ? [candidate] : [];
+          }));
+      }
+      if (!candidates.length) return;
+      sequenceIndex += 1;
+      const complete = candidates.find(candidate => candidate.chords.length === sequenceIndex);
+      if (complete) {
+        resetSequence(); onKey(event, complete.action); event.preventDefault(); return;
+      }
+      event.preventDefault(); pendingSequences = candidates;
+      if (sequenceTimer !== null) clearTimeout(sequenceTimer);
+      sequenceTimer = setTimeout(resetSequence, 1000);
+    };
+    const removeSequenceContext = useAppStore.subscribe((state, previous) => {
+      if (state.shortcutBindings !== previous.shortcutBindings || state.conversationId !== previous.conversationId
+        || state.activeConversationDraftId !== previous.activeConversationDraftId || state.pendingConversationSwitchId !== previous.pendingConversationSwitchId
+        || state.appMode !== previous.appMode || !workspaceRootsEqual(state.workingDirectory, previous.workingDirectory)
+        || state.settingsOpen !== previous.settingsOpen || state.modelsOpen !== previous.modelsOpen || state.skillsMarketplaceOpen !== previous.skillsMarketplaceOpen) resetSequence();
+    });
+    const onKeyDown = (event: KeyboardEvent) => onKey(event);
+    window.addEventListener("keydown", onSequences, true);
     window.addEventListener("keydown", onFileSearch, true);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", resetSequence);
     return () => {
-      cancelPendingCodeCopy();
+      resetSequence(); removeSequenceContext(); cancelPendingCodeCopy();
+      window.removeEventListener("keydown", onSequences, true);
       window.removeEventListener("keydown", onFileSearch, true);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", resetSequence);
     };
   }, []);
 };

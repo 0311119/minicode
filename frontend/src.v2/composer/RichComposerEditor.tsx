@@ -5,7 +5,7 @@ import { EditorView } from "prosemirror-view";
 import { Fragment, Slice } from "prosemirror-model";
 import { baseKeymap, chainCommands, createParagraphNear, exitCode, liftEmptyBlock, newlineInCode, splitBlock, toggleMark } from "prosemirror-commands";
 import { history, redo, undo } from "prosemirror-history";
-import { keymap } from "prosemirror-keymap";
+import { keydownHandler } from "prosemirror-keymap";
 import { InputRule, inputRules, textblockTypeInputRule, undoInputRule, wrappingInputRule } from "prosemirror-inputrules";
 import { liftListItem, sinkListItem, splitListItem } from "prosemirror-schema-list";
 import { goToNextCell, tableEditing } from "prosemirror-tables";
@@ -108,6 +108,24 @@ const openTable = (referenceMentions: boolean): Command => (state, dispatch) => 
 };
 
 function plugins(placeholder: () => string, plainTextMode: boolean, editorHistory: Plugin) {
+  const keyHandlers = [
+    keydownHandler({ "Mod-z": undo, "Mod-Shift-z": redo, "Mod-y": redo }),
+    plainTextMode ? keydownHandler({ Enter: splitBlock, "Shift-Enter": splitBlock, "Alt-Enter": splitBlock }) : keydownHandler({ Backspace: undoInputRule,
+      Enter: lineBreak, "Shift-Enter": lineBreak, "Alt-Enter": lineBreak,
+      ArrowDown: codeArrow(1), ArrowUp: codeArrow(-1),
+      "Mod-a": (state, dispatch) => {
+        const { $from, $to } = state.selection;
+        if ($from.parent.type !== schema.nodes.code_block || !$from.sameParent($to)
+          || state.selection.from === $from.start() && state.selection.to === $from.end()) return false;
+        dispatch?.(state.tr.setSelection(TextSelection.create(state.doc, $from.start(), $from.end()))); return true;
+      },
+      Tab: chainCommands(goToNextCell(1), sinkListItem(schema.nodes.list_item), (state, dispatch) => {
+        if (state.selection.$from.parent.type !== schema.nodes.code_block) return false;
+        dispatch?.(state.tr.insertText("  ")); return true;
+      }), "Shift-Tab": chainCommands(goToNextCell(-1), liftListItem(schema.nodes.list_item)),
+      "Mod-b": toggleMark(schema.marks.strong), "Mod-i": toggleMark(schema.marks.em), "Mod-e": toggleMark(schema.marks.code) }),
+    keydownHandler(baseKeymap),
+  ];
   return [
     ...plainTextMode ? [] : [inputRules({ rules: [
       wrappingInputRule(/^\s*([-+*])\s$/, schema.nodes.bullet_list),
@@ -131,22 +149,10 @@ function plugins(placeholder: () => string, plainTextMode: boolean, editorHistor
       }),
     ] })],
     editorHistory,
-    keymap({ "Mod-z": undo, "Mod-Shift-z": redo, "Mod-y": redo }),
-    ...plainTextMode ? [keymap({ Enter: splitBlock, "Shift-Enter": splitBlock, "Alt-Enter": splitBlock })] : [keymap({ Backspace: undoInputRule,
-      Enter: lineBreak, "Shift-Enter": lineBreak, "Alt-Enter": lineBreak,
-      ArrowDown: codeArrow(1), ArrowUp: codeArrow(-1),
-      "Mod-a": (state, dispatch) => {
-        const { $from, $to } = state.selection;
-        if ($from.parent.type !== schema.nodes.code_block || !$from.sameParent($to)
-          || state.selection.from === $from.start() && state.selection.to === $from.end()) return false;
-        dispatch?.(state.tr.setSelection(TextSelection.create(state.doc, $from.start(), $from.end()))); return true;
-      },
-      Tab: chainCommands(goToNextCell(1), sinkListItem(schema.nodes.list_item), (state, dispatch) => {
-        if (state.selection.$from.parent.type !== schema.nodes.code_block) return false;
-        dispatch?.(state.tr.insertText("  ")); return true;
-      }), "Shift-Tab": chainCommands(goToNextCell(-1), liftListItem(schema.nodes.list_item)),
-      "Mod-b": toggleMark(schema.marks.strong), "Mod-i": toggleMark(schema.marks.em), "Mod-e": toggleMark(schema.marks.code) })],
-    keymap(baseKeymap),
+    new Plugin({ props: { handleKeyDown(view, event) {
+      if (event.isComposing || view.composing || event.keyCode === 229) return false;
+      return keyHandlers.some(handle => handle(view, event));
+    } } }),
     ...plainTextMode ? [] : [tableEditing()],
     new Plugin({ props: { attributes: (state): Record<string, string> => state.doc.textContent.length === 0 && state.doc.childCount === 1
       ? { "data-placeholder": placeholder() } : {} } }),

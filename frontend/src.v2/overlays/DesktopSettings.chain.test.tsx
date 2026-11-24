@@ -57,7 +57,7 @@ it("saves sandbox selection to the real configuration endpoint", async () => {
   await waitFor(() => expect(screen.queryByRole("switch", { name: "允许网络访问" })).toBeNull());
   const request = mocks.fetch.mock.calls.find(([, init]) => init?.method === "PUT")!;
   expect(new URL(request[0]).pathname).toBe("/api/settings/agent-config");
-  expect(JSON.parse(request[1].body)).toEqual({ workspace_root: "", scope_id: "user", expected_version: "user-v1", sandbox_mode: "read-only" });
+  expect(JSON.parse(request[1].body)).toEqual({ workspace_root: null, scope_id: "user", expected_version: "user-v1", sandbox_mode: "read-only" });
 });
 
 it("does not replace another workspace's Config page with an earlier save response", async () => {

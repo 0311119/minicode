@@ -5,11 +5,12 @@ import { ConfigTab } from "./ConfigTab";
 import { HooksTab } from "./HooksTab";
 import { StorageTab } from "./StorageTab";
 import { ImportSettingsTab } from "./ImportSettingsTab";
-import { useAppStore } from "../stores";
+import { useAppStore, waitEditorDraftRecovery } from "../stores";
+import { useSettingsHostStore } from "../hooks/useSettingsHost";
 import { bindWorkspaceOwnerRuntime } from "../protocol/workspace-owner";
-import { fsReadFileInfo, registeredSettingsEditorOwner, type ManagedSettingsOpenResult, type ManagedSettingsTarget } from "../desktop/runtime";
+import { fsReadFileInfo, openManagedSettingsTarget, registeredSettingsEditorOwner, type ManagedSettingsOpenResult, type ManagedSettingsTarget } from "../desktop/runtime";
 
-const mocks = vi.hoisted(() => ({ fetch: vi.fn(), openTarget: vi.fn<(request: ManagedSettingsTarget) => Promise<ManagedSettingsOpenResult>>() }));
+const mocks = vi.hoisted(() => ({ fetch: vi.fn(), listHosts: vi.fn(), settingsRequest: vi.fn(), openTarget: vi.fn<(request: ManagedSettingsTarget) => Promise<ManagedSettingsOpenResult>>() }));
 vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(),
   apiBase: () => "http://registered-settings.test", authHeaders: () => ({}), fetchWithTimeout: mocks.fetch }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: "registered-session" }) }));
@@ -42,23 +43,37 @@ const importState = { providers: [], history: [{ id: "actual-ledger-import", com
   workspace_root: workspaceRoot, results: [importedItem] }], sync: { enabled: false, item_types: ["instructions"] },
   connected_provider_ids: [], item_types: ["instructions"], running_import: null, import_progress: null };
 const pages = [
-  { name: "Config", render: () => <ConfigTab active />, request: { kind: "config", workspaceRoot, scopeId: "user", ...executionOwner } as ManagedSettingsTarget,
-    button: async () => { const button = screen.getByRole("button", { name: "打开配置文件" }); await waitFor(() => expect(button).toHaveProperty("disabled", false)); return button; } },
+  { name: "Config", render: () => <ConfigTab active />, request: { kind: "config", hostId: "local", workspaceRoot, editorWorkspaceRoot: workspaceRoot, scopeId: "user", ...executionOwner } as ManagedSettingsTarget,
+    button: async () => { const button = screen.getByRole("button", { name: "打开 config.toml" }); await waitFor(() => expect(button).toHaveProperty("disabled", false)); return button; } },
   { name: "Hooks", render: () => <HooksTab />, request: { kind: "hook", hookKey: hook.key } as ManagedSettingsTarget,
-    button: async () => { const description = await screen.findByText(hook.command, { selector: ".settings-row-description" }); const details = description.closest("details")!; fireEvent.click(details.querySelector("summary")!); return within(details).getByRole("button", { name: "打开配置文件" }); } },
+    button: async () => {
+      fireEvent.click(await screen.findByRole("button", { name: hook.plugin_id, exact: true }));
+      const dialog = await screen.findByRole("dialog", { name: hook.plugin_id });
+      fireEvent.click(within(dialog).getByRole("button", { name: "钩子 1", exact: true }));
+      expect(within(dialog).getByText(hook.command, { selector: "pre" })).toBeDefined();
+      return within(dialog).getByRole("button", { name: "打开配置文件" });
+    } },
   { name: "Import", render: () => <ImportSettingsTab variant="general-row" />, request: { kind: "import-item", importId: "actual-ledger-import",
     itemId: importedItem.id, workspaceRoot, ...executionOwner } as ManagedSettingsTarget,
     button: async () => { fireEvent.click(await screen.findByRole("button", { name: "查看导入的文件" })); return screen.getByRole("link", { name: importedFile }); } },
 ];
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.resetAllMocks();
   mocks.openTarget.mockResolvedValue(true);
+  const hosts = [{ id: "local", displayName: "Local", kind: "local" as const }];
+  useSettingsHostStore.setState({ selectedHostId: "local", hosts, error: "" });
+  mocks.listHosts.mockResolvedValue(hosts);
+  mocks.settingsRequest.mockImplementation(async (_host: string, _action: string, payload: { workspace_root: string | null }) => {
+    const url = new URL("/api/settings/agent-config", "http://registered-settings.test");
+    if (payload.workspace_root !== null) url.searchParams.set("workspace_root", payload.workspace_root);
+    return (await mocks.fetch(url)).json();
+  });
   mocks.fetch.mockImplementation(async url => Response.json(new URL(url).pathname.endsWith("/hooks") ? { hooks: [hook], warnings: [] }
     : new URL(url).pathname.endsWith("/storage") ? usage : new URL(url).pathname === "/api/settings/import" ? importState
       : new URL(url).pathname.endsWith("/detect") ? { detection_id: "no-new-imports", items: [], issues: [] } : config));
   window.__MINICODE_RUNTIME__ = { desktop: {
-    platformInfo: { isDesktop: true, platform: "win32", arch: "x64" }, settings: { openTarget: mocks.openTarget },
+    platformInfo: { isDesktop: true, platform: "win32", arch: "x64" }, settings: { listHosts: mocks.listHosts, request: mocks.settingsRequest, openTarget: mocks.openTarget },
   } } as never;
   useAppStore.setState({ workingDirectory: workspaceRoot, isConnected: false, draft: "Keep unsent text",
     conversationId: executionOwner.conversationId,
@@ -113,13 +128,13 @@ it("opens an ancestor project's registered config in the captured editor workspa
   useAppStore.getState().updateTabContent(projectFile, 'web_search = "live" # unsaved');
   const before = useAppStore.getState();
   mocks.fetch.mockImplementation(async () => Response.json(projectConfig));
-  mocks.openTarget.mockResolvedValue({ openInEditor: true, path: projectFile, workspaceRoot: projectOwner });
+  mocks.openTarget.mockResolvedValue({ openInEditor: true, path: projectFile, workspaceRoot: owner });
   render(<ConfigTab active />);
   await screen.findByRole("button", { name: "配置作用域，当前：Project" });
-  fireEvent.click(screen.getByRole("button", { name: "打开配置文件" }));
+  fireEvent.click(screen.getByRole("button", { name: "打开 config.toml" }));
   await waitFor(() => expect(useAppStore.getState().editorOpenRequests).toHaveLength(1));
   const after = useAppStore.getState();
-  expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith({ kind: "config", workspaceRoot: owner, scopeId: `project:${projectOwner}`, ...executionOwner });
+  expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith({ kind: "config", hostId: "local", workspaceRoot: owner, editorWorkspaceRoot: owner, scopeId: `project:${projectOwner}`, ...executionOwner });
   expect(mocks.openTarget.mock.calls[0][0]).not.toHaveProperty("path");
   expect(mocks.openTarget.mock.calls[0][0]).not.toHaveProperty("targetId");
   expect(after.workingDirectory).toBe(owner);
@@ -141,12 +156,13 @@ it("keeps a late registered-project open result and error with the original sett
   mocks.openTarget.mockImplementation(() => new Promise<ManagedSettingsOpenResult>(resolve => { finish = resolve; }));
   render(<ConfigTab active />);
   await screen.findByRole("button", { name: "配置作用域，当前：Project" });
-  fireEvent.click(screen.getByRole("button", { name: "打开配置文件" }));
+  fireEvent.click(screen.getByRole("button", { name: "打开 config.toml" }));
   await waitFor(() => expect(mocks.openTarget).toHaveBeenCalledTimes(1));
   act(() => useAppStore.setState({ workingDirectory: "C:/Other", draft: "Other workspace unsent text" }));
-  await screen.findByRole("button", { name: "配置作用域，当前：用户" });
+  await screen.findByRole("button", { name: "配置作用域，当前：用户配置" });
+  await act(async () => { await waitEditorDraftRecovery(); });
   const other = useAppStore.getState();
-  await act(async () => finish({ openInEditor: true, path: projectFile, workspaceRoot: projectOwner }));
+  await act(async () => finish({ openInEditor: true, path: projectFile, workspaceRoot: owner }));
   expect(useAppStore.getState().workingDirectory).toBe("C:/Other");
   expect(useAppStore.getState().editorOpenRequests).toBe(other.editorOpenRequests);
   expect(useAppStore.getState().editorTabs).toBe(other.editorTabs);
@@ -164,12 +180,12 @@ it("routes registered project files through the real session editor context with
   mocks.fetch.mockImplementation(async url => Response.json(new URL(url).pathname === "/api/workspace/file"
     ? { path: projectFile, content: "# registered config", content_hash: "actual-file-hash", session_id: executionOwner.sessionId, conversation_id: "" }
     : projectConfig));
-  mocks.openTarget.mockResolvedValue({ openInEditor: true, path: projectFile, workspaceRoot: projectOwner });
+  mocks.openTarget.mockResolvedValue({ openInEditor: true, path: projectFile, workspaceRoot: owner });
   render(<ConfigTab active />);
   await screen.findByRole("button", { name: "配置作用域，当前：Project" });
-  fireEvent.click(screen.getByRole("button", { name: "打开配置文件" }));
+  fireEvent.click(screen.getByRole("button", { name: "打开 config.toml" }));
   await waitFor(() => expect(useAppStore.getState().editorOpenRequests).toHaveLength(1));
-  expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith({ kind: "config", workspaceRoot: owner,
+  expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith({ kind: "config", hostId: "local", workspaceRoot: owner, editorWorkspaceRoot: owner,
     scopeId: `project:${projectOwner}`, sessionId: executionOwner.sessionId, conversationId: "" });
   expect(useAppStore.getState().conversationId).toBeNull();
   expect(registeredSettingsEditorOwner(projectFile, owner)).toEqual({ session_id: executionOwner.sessionId, conversation_id: "" });
@@ -207,4 +223,51 @@ it("opens a home import's registered file in the current editor context and reta
   expect(after.draft).toBe(before.draft);
   expect(after.attachments).toEqual(before.attachments);
   expect(after.settingsOpen).toBe(false);
+});
+
+it("passes only the selected settings host and scope for a cross-host open while retaining source editor buffers and drafts", async () => {
+  useAppStore.getState().openEditorTab("keep-source-unsaved.ts");
+  useAppStore.getState().markTabLoaded("keep-source-unsaved.ts", "const disk = true;", null);
+  useAppStore.getState().updateTabContent("keep-source-unsaved.ts", "const sourceDraft = true;");
+  const before = useAppStore.getState();
+  await openManagedSettingsTarget({ kind: "config", hostId: "ssh-lab", workspaceRoot,
+    scopeId: "user", sessionId: executionOwner.sessionId, conversationId: executionOwner.conversationId,
+    editorWorkspaceRoot: workspaceRoot });
+  expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith({ kind: "config", hostId: "ssh-lab", workspaceRoot: null, scopeId: "user" });
+  const after = useAppStore.getState();
+  expect(after.conversationId).toBe(before.conversationId);
+  expect(after.workingDirectory).toBe(before.workingDirectory);
+  expect(after.editorTabs).toBe(before.editorTabs);
+  expect(after.editorOpenRequests).toBe(before.editorOpenRequests);
+  expect(after.draft).toBe(before.draft);
+  expect(after.attachments).toBe(before.attachments);
+  expect(after.workspaceComposerDrafts).toBe(before.workspaceComposerDrafts);
+  expect(mocks.settingsRequest).not.toHaveBeenCalled();
+});
+
+it("registers a same-host remote config with that window's own editor session and no config cwd", async () => {
+  const owner = "/home/lab/editor-workspace", remoteFile = "/home/lab/.minicode/audit.config.toml";
+  window.__MINICODE_RUNTIME__!.remoteHost = { id: "ssh-lab", displayName: "Lab", kind: "ssh", platform: "linux", home: "/home/lab", generation: "lab-generation" };
+  const hosts = [{ id: "local", displayName: "Local", kind: "local" as const }, { id: "ssh-lab", displayName: "Lab", kind: "ssh" as const }];
+  mocks.listHosts.mockResolvedValue(hosts);
+  useSettingsHostStore.setState({ selectedHostId: "ssh-lab", hosts });
+  useAppStore.setState({ workingDirectory: owner });
+  const remoteConfig = { ...config, path: remoteFile, scopes: [{ ...config.scopes[0], path: remoteFile }] };
+  mocks.fetch.mockImplementation(async () => Response.json(remoteConfig));
+  mocks.openTarget.mockResolvedValue({ openInEditor: true, path: remoteFile, workspaceRoot: owner });
+  const before = useAppStore.getState();
+  render(<ConfigTab active />);
+  await screen.findByRole("button", { name: "配置作用域，当前：用户配置" });
+  fireEvent.click(screen.getByRole("button", { name: "打开 config.toml" }));
+  await waitFor(() => expect(useAppStore.getState().editorOpenRequests).toHaveLength(1));
+  expect(mocks.settingsRequest).toHaveBeenCalledWith("ssh-lab", "read-config", { workspace_root: null });
+  expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith({ kind: "config", hostId: "ssh-lab", workspaceRoot: null,
+    editorWorkspaceRoot: owner, scopeId: "user", ...executionOwner });
+  expect(registeredSettingsEditorOwner(remoteFile, owner)).toEqual({ session_id: executionOwner.sessionId, conversation_id: "" });
+  const after = useAppStore.getState();
+  expect(after.editorOpenRequests[0]).toMatchObject({ path: remoteFile, exact: true, preview: false });
+  expect(after.editorTabs).toEqual(before.editorTabs);
+  expect(after.workingDirectory).toBe(owner);
+  expect(after.draft).toBe(before.draft);
+  expect(after.attachments).toBe(before.attachments);
 });

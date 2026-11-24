@@ -15,7 +15,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../../desktop/runtime", async load => ({
   ...await load<typeof import("../../desktop/runtime")>(),
   isDesktop: () => true,
-  desktop: () => ({ preferences: { initializeSidebarWidth: () => ({ width: 340 }) }, embeddedBrowser: { fileUrl: mocks.fileUrl }, openPreferredPath: mocks.preferred }),
+  desktop: () => ({ embeddedBrowser: { fileUrl: mocks.fileUrl }, openPreferredPath: mocks.preferred,
+    preferences: { initializeSidebarWidth: () => ({ width: 340 }) } }),
   runtime: () => ({ remoteHost: mocks.remoteHost }),
   embeddedBrowserGetSettings: mocks.settings,
   embeddedBrowserFileUrl: mocks.fileUrl,

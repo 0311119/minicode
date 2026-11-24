@@ -14,8 +14,8 @@ const CONTACT_FIELDS = [
   ["city", "城市"], ["region", "省/州"], ["postalCode", "邮政编码"], ["country", "国家或地区"], ["email", "电子邮箱"], ["phone", "电话号码"],
 ] as const;
 
-export function BrowserPersonalDataSettings(props: { section: ManagementSection; active: boolean; breadcrumb: (current: string) => ReactNode }) {
-  return props.section === "sites" ? <BrowserSiteSettings active={props.active} breadcrumb={props.breadcrumb} /> : <BrowserPersonalDataManagement section={props.section} active={props.active} breadcrumb={props.breadcrumb} />;
+export function BrowserPersonalDataSettings(props: { section: ManagementSection; active: boolean; breadcrumb: (current: string, onCurrentClick?: () => void, trailing?: ReactNode) => ReactNode }) {
+  return props.section === "sites" ? <BrowserSiteSettings active={props.active} breadcrumb={props.breadcrumb} /> : <BrowserPersonalDataManagement section={props.section} active={props.active} breadcrumb={current => props.breadcrumb(current)} />;
 }
 
 function BrowserPersonalDataManagement({ section, active, breadcrumb }: { section: "passwords" | "contacts"; active: boolean; breadcrumb: (current: string) => ReactNode }) {

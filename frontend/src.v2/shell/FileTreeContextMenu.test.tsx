@@ -1,5 +1,6 @@
 /* @vitest-environment jsdom */
 
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -18,6 +19,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../desktop/runtime", () => ({
   isDesktop: mocks.isDesktop,
   desktop: () => ({
+    preferences: sidebarWidthHost,
     fs: {
       deletePath: mocks.deletePath,
     },

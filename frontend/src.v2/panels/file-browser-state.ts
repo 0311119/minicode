@@ -5,6 +5,16 @@ import { readLS, writeLS } from "../stores/shared-helpers";
 import type { WorkspaceFileOwner } from "../stores/types";
 
 const FILE_TREE_OPEN_KEY = "app-shell-file-tree-open";
+const FILE_TREE_WIDTH_KEY = "app-shell-file-tree-width";
+const DEFAULT_FILE_TREE_WIDTH = 250;
+const MIN_FILE_TREE_WIDTH = 200;
+
+function readTreeWidth() {
+  const raw = readLS(FILE_TREE_WIDTH_KEY);
+  if (raw == null) return DEFAULT_FILE_TREE_WIDTH;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= MIN_FILE_TREE_WIDTH ? parsed : DEFAULT_FILE_TREE_WIDTH;
+}
 
 interface FileBrowserShell {
   treeVisible: boolean;
@@ -17,13 +27,17 @@ interface FileBrowserShell {
 // Native gbrq owns this preference at the shell boundary, across file tabs.
 export const useFileBrowserShell = create<FileBrowserShell>((set) => ({
   treeVisible: readLS(FILE_TREE_OPEN_KEY) === "true",
-  treeWidth: 250,
+  treeWidth: readTreeWidth(),
   animateTree: false,
   setTreeVisible: (treeVisible, options = {}) => {
     if (options.persist !== false) writeLS(FILE_TREE_OPEN_KEY, String(treeVisible));
     set({ treeVisible, animateTree: options.animate !== false });
   },
-  setTreeWidth: (treeWidth) => set({ treeWidth }),
+  setTreeWidth: (treeWidth) => {
+    if (!Number.isFinite(treeWidth)) return;
+    writeLS(FILE_TREE_WIDTH_KEY, String(treeWidth));
+    set({ treeWidth });
+  },
 }));
 
 export interface FileBrowserTreeView {

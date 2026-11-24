@@ -6,6 +6,7 @@ import { sendClientCommand } from "../protocol/ws-outbox";
 import { visitNavigationRoot } from "../lib/page-navigation";
 import { ServerOff } from "../lib/icons";
 import { useEscapeKey } from "../hooks/useFocusTrap";
+import { officialAgentUnavailableMessage, useOfficialAgentSelection } from "../hooks/useOfficialAgentSelection";
 import { type LLMSettingsPayload, type ProviderId, toUiProvider } from "./settingsShared";
 import { formatSettingsLoadError } from "./settingsLoad";
 import "./SettingsCenter.css";
@@ -21,6 +22,11 @@ export const ModelsAccountsPage = memo(function ModelsAccountsPage() {
   const searchTarget = useAppStore(state => state.modelsSearchTarget);
   const conversationId = useAppStore(state => state.conversationId);
   const workingDirectory = useAppStore(state => state.workingDirectory);
+  const currentProvider = useAppStore(state => state.currentProvider);
+  const currentModel = useAppStore(state => state.currentModel);
+  const official = useOfficialAgentSelection(active);
+  const binding = official.selection?.binding;
+  const unavailable = officialAgentUnavailableMessage(official.selection?.unavailable_reason);
   const pageRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [provider, setProvider] = useState<ProviderId>("custom");
@@ -93,10 +99,25 @@ export const ModelsAccountsPage = memo(function ModelsAccountsPage() {
         <h1 ref={headingRef} id="models-accounts-title" tabIndex={-1}>{t("模型与账号")}</h1>
       </div></header></div>
       <div className="settings-center-content"><div className="settings-page-body models-accounts-body">
+        {conversationId && <div className="settings-row models-current-conversation" role="status">
+          <div className="settings-row-copy"><div className="settings-row-title">{t("当前对话")}</div>
+            <div className="settings-row-description">{official.error ? t("当前对话账号读取失败") : binding
+              ? `${binding.label} · ${official.selection?.models.find(model => model.id === binding.model)?.name || binding.model || t("默认模型")}`
+              : official.selection ? `${t("API 服务")} · ${currentProvider} · ${currentModel || t("默认模型")}`
+              : t(official.error ? "当前对话账号读取失败" : "正在读取当前对话账号…")}</div>
+            {unavailable && <div className="settings-row-description">{t(unavailable)}</div>}
+          </div>
+          {official.error ? <button type="button" className="settings-action-button" onClick={official.read}>{t("重试")}</button>
+            : <button type="button" className="settings-action-button" onClick={exit}>{t("返回对话")}</button>}
+        </div>}
         <section className="settings-group" aria-label={t("官方智能体")}><h2 className="settings-group-title">{t("官方智能体")}</h2>
-          <Suspense fallback={<div className="settings-load-state" role="status">{t("正在加载页面")}</div>}><OfficialAgentsSettings active={active} /></Suspense>
+          <Suspense fallback={<div className="settings-load-state" role="status">{t("正在加载页面")}</div>}><OfficialAgentsSettings active={active} currentConnectionId={binding?.connection_id} /></Suspense>
         </section>
         <section className="settings-group" aria-label={t("API 服务")}><h2 className="settings-group-title">{t("API 服务")}</h2>
+        <p className="settings-section-description">{t(binding
+          ? "API 默认用于新建 API 对话；当前对话继续使用上方的官方智能体账号。"
+          : conversationId && (!official.selection || official.error) ? "API 默认用于新建 API 对话；当前对话账号尚未确认，保存仅更新 API 配置。"
+          : "设为 API 默认用于新建 API 对话；保存配置也会应用到当前 API 对话。")}</p>
         {loadState === "error" && <div className="settings-load-state" data-tone="danger" role="alert">
           {!payload && <span className="settings-load-state-icon" aria-hidden="true"><ServerOff /></span>}
           <div className="settings-load-state-copy"><strong>{t(payload ? "模型设置刷新失败，编辑草稿已保留" : "模型设置暂时不可用")}</strong>
@@ -108,7 +129,8 @@ export const ModelsAccountsPage = memo(function ModelsAccountsPage() {
         </div>}
         {payload && <Suspense fallback={<div className="settings-load-state" role="status">{t("正在加载模型设置")}</div>}>
           <ProviderTab selectedProvider={provider} settingsPayload={payload} settingsPayloadRef={payloadRef}
-            onProviderChange={setProvider} onSettingsPayloadChange={receiveSaved} searchTarget={searchTarget ?? undefined} isActive={active} />
+            onProviderChange={setProvider} onSettingsPayloadChange={receiveSaved} searchTarget={searchTarget ?? undefined} isActive={active}
+            applyToConversation={!conversationId || Boolean(official.selection && !official.error && !binding)} />
         </Suspense>}
         </section>
       </div></div>

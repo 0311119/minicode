@@ -8,7 +8,11 @@ export const SHORTCUT_DEFINITIONS = [
   { id: "shortcutHelp", nativeId: "showKeyboardShortcuts", label: "快捷键", description: "查看当前快捷键与消息发送方式。", action: "Keyboard Shortcuts", defaultBinding: "Mod+Slash" },
   { id: "promptHistory", label: "提示词历史", description: "在输入框中查找历史提示词。", action: "Prompt history", defaultBinding: "", codeOnly: true },
   { id: "newConversation", group: "thread", nativeId: "newTask", label: "新聊天", description: "开始新聊天", action: "New chat", defaultBinding: "Mod+N" },
+  { id: "newProjectlessTask", group: "thread", label: "新建独立聊天", description: "在项目外开始新聊天", action: "New standalone chat", defaultBinding: "Mod+Alt+O" },
   { id: "copyLastCodeBlock", group: "thread", label: "复制最后一个代码块", description: "复制当前聊天中助手提供的最后一个代码块", action: "Copy last code block", defaultBinding: "Mod+Shift+Semicolon" },
+  { id: "deleteChat", group: "thread", label: "删除聊天", description: "确认是否要删除当前聊天", action: "Delete chat", defaultBinding: "" },
+  { id: "markThreadUnread", group: "thread", label: "标记为未读", description: "将当前聊天标记为未读", action: "Mark as unread", defaultBinding: "Mod+Shift+U" },
+  { id: "openThreadInNewWindow", group: "thread", label: "在新窗口中打开", description: "在新窗口中打开当前聊天", action: "Open in new window", defaultBinding: "" },
   { id: "renameThread", label: "重命名聊天", description: "重命名当前聊天", action: "Rename chat", defaultBinding: "Mod+Alt+R" },
   { id: "toggleThreadPin", group: "thread", label: "切换置顶状态", description: "置顶或取消置顶当前聊天", action: "Toggle pin", defaultBinding: "Mod+Alt+P" },
   { id: "archiveThread", group: "thread", label: "快捷键归档聊天", description: "归档当前聊天", action: "Archive chat", defaultBinding: "Mod+Shift+A" },
@@ -87,11 +91,13 @@ const SECONDARY_SHORTCUTS: Partial<Record<ShortcutActionId, string[]>> = {
   previousTab: ["Mod+PageUp"], nextTab: ["Mod+PageDown"],
   zoomIn: ["Mod+Equal"],
 };
+const defaultFindPreviousBinding = () => typeof navigator !== "undefined" && navigator.platform.startsWith("Mac") ? "Mod+Shift+G" : "Shift+F3";
 
 export const DEFAULT_SHORTCUT_BINDINGS = Object.fromEntries(
   SHORTCUT_DEFINITIONS.map((definition) => [definition.id,
     definition.id === "redoAppAction"
       ? typeof navigator !== "undefined" && navigator.platform.startsWith("Mac") ? ["Mod+Shift+Z"] : ["Mod+Y", "Mod+Shift+Z"]
+      : definition.id === "findPrevious" ? [defaultFindPreviousBinding()]
       : [...(definition.defaultBinding ? [definition.defaultBinding] : []), ...(SECONDARY_SHORTCUTS[definition.id] || [])]]),
 ) as ShortcutBindings;
 
@@ -108,22 +114,33 @@ const ELECTRON_KEYS: Record<string, string> = {
 
 export const shortcutChords = (binding: string): string[] => binding.trim().split(/\s+/).filter(Boolean);
 
-export const toElectronAccelerator = (binding: string): string | null => binding ? binding.split("+").map(token =>
+// Electron-only commands have one chord. Webview commands still route through
+// the native menu when invoked, but their configured sequences belong to the renderer.
+const SINGLE_CHORD_ACTIONS = new Set<ShortcutActionId>([
+  "commandPalette", "globalSearch", "renameThread", "copyDeeplink", "copyWorkingDirectory",
+  "newWindow", "closeTab", "browserReload", "browserHardReload", "quit", "zoomIn", "zoomOut", "zoomReset", "fullScreen",
+]);
+export const allowsShortcutSequences = (action: ShortcutActionId): boolean => !SINGLE_CHORD_ACTIONS.has(action);
+
+export const toElectronAccelerator = (binding: string): string | null => shortcutChords(binding).length === 1 ? binding.split("+").map(token =>
   token === "Mod" ? "CommandOrControl" : ELECTRON_KEYS[token]
     ?? (/^Digit\d$/.test(token) ? token.slice(5) : /^Numpad\d$/.test(token) ? `num${token.slice(6)}` : token),
 ).join("+") : null;
 
 export const nativeMenuAccelerators = (bindings: ShortcutBindings): Record<ShortcutActionId, string | null> =>
-  Object.fromEntries(SHORTCUT_DEFINITIONS.map(definition => [definition.id, toElectronAccelerator(bindings[definition.id][0] || "")])) as Record<ShortcutActionId, string | null>;
+  Object.fromEntries(SHORTCUT_DEFINITIONS.map(definition => [definition.id,
+    bindings[definition.id].map(toElectronAccelerator).find(accelerator => accelerator !== null) ?? null])) as Record<ShortcutActionId, string | null>;
 
 export const nativeMenuBindings = (bindings: ShortcutBindings): Record<ShortcutActionId, string[]> =>
-  Object.fromEntries(SHORTCUT_DEFINITIONS.map(definition => [definition.id, bindings[definition.id].map(binding => toElectronAccelerator(binding)!)])) as Record<ShortcutActionId, string[]>;
+  Object.fromEntries(SHORTCUT_DEFINITIONS.map(definition => [definition.id,
+    bindings[definition.id].map(toElectronAccelerator).filter((accelerator): accelerator is string => accelerator !== null)])) as Record<ShortcutActionId, string[]>;
 
 export const nativeShortcutOverrides = (bindings: ShortcutBindings): ShortcutActionId[] =>
   SHORTCUT_DEFINITIONS.filter(definition => JSON.stringify(bindings[definition.id]) !== JSON.stringify(DEFAULT_SHORTCUT_BINDINGS[definition.id])).map(definition => definition.id);
 
-export const hasNumberShortcutConflicts = (bindings: ShortcutBindings, primaryTarget: PrimaryNumberShortcutTarget, codeMode: boolean): boolean => {
-  const customBindings = nativeShortcutOverrides(bindings)
+export const hasNumberShortcutConflicts = (bindings: ShortcutBindings, primaryTarget: PrimaryNumberShortcutTarget, codeMode: boolean,
+  overrideActions = nativeShortcutOverrides(bindings)): boolean => {
+  const customBindings = overrideActions
     .filter(action => codeMode || !isCodeShortcut(action))
     .flatMap(action => bindings[action]);
   const modifiers = [
@@ -139,8 +156,9 @@ export const hasNumberShortcutConflicts = (bindings: ShortcutBindings, primaryTa
 };
 
 export const NATIVE_MENU_SHORTCUT_ACTIONS: readonly ShortcutActionId[] = [
-  "undoAppAction", "redoAppAction", "copyLastCodeBlock",
+  "undoAppAction", "redoAppAction",
   "commandPalette", "settings", "shortcutHelp", "newConversation", "globalSearch", "terminal", "leftSidebar",
+  "newProjectlessTask", "copyLastCodeBlock", "deleteChat", "markThreadUnread", "openThreadInNewWindow",
   "renameThread", "toggleThreadPin", "archiveThread", "copyDeeplink", "copyWorkingDirectory", "openSideChat",
   "newWindow", "newProject", "openFolder", "closeTab", "quit", "bottomPanel", "pinnedSummary", "fileTree", "sidePanel",
   "browserTab", "browserAddress", "browserReload", "browserHardReload", "browserBack", "browserForward", "find", "findNext", "findPrevious",
@@ -151,6 +169,8 @@ export const nativeShortcutAction = (event: KeyboardEvent, bindings: ShortcutBin
   NATIVE_MENU_SHORTCUT_ACTIONS.find(action => (codeMode || !isCodeShortcut(action)) && matchesShortcut(event, bindings[action]));
 
 const MODIFIER_CODES = new Set(["ControlLeft", "ControlRight", "MetaLeft", "MetaRight", "AltLeft", "AltRight", "ShiftLeft", "ShiftRight"]);
+export const isModifierOnlyShortcutEvent = (event: Pick<KeyboardEvent, "code" | "key">): boolean =>
+  MODIFIER_CODES.has(event.code) || ["Control", "Meta", "Alt", "AltGraph", "Shift"].includes(event.key);
 const KEY_TOKENS: Record<string, string> = {
   "\\": "Backslash",
   ",": "Comma",
@@ -175,7 +195,7 @@ const keyTokenFromEvent = (event: Pick<KeyboardEvent, "code" | "key">): string =
 export const shortcutFromEvent = (
   event: Pick<KeyboardEvent, "code" | "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">,
 ): string | null => {
-  if (MODIFIER_CODES.has(event.code) || ["Control", "Meta", "Alt", "Shift"].includes(event.key)) return null;
+  if (isModifierOnlyShortcutEvent(event)) return null;
   const key = keyTokenFromEvent(event);
   if (!key) return null;
   const includeShift = event.shiftKey && !(key === "Equal" && event.key === "+");
@@ -189,25 +209,27 @@ export const shortcutFromEvent = (
   return [...modifiers, key].join("+");
 };
 
-const resolvedShortcut = (binding: string): string => [...new Set(binding
+const resolvedChord = (binding: string): string => [...new Set(binding
   .split("+")
   .map(token => token === "Mod" ? navigator.platform.startsWith("Mac") ? "Command" : "Ctrl"
     : /^\d$/.test(token) ? `Digit${token}` : token))]
   .sort()
   .join("+");
 
+const resolvedShortcut = (binding: string): string => shortcutChords(binding).map(resolvedChord).join(" ");
+
 export const shortcutsEqual = (left: string, right: string): boolean => resolvedShortcut(left) === resolvedShortcut(right);
 
 export const matchesShortcut = (event: KeyboardEvent, binding: string | readonly string[]): boolean => {
   if (typeof binding !== "string") return binding.some(chord => matchesShortcut(event, chord));
-  if (!binding) return false;
+  if (shortcutChords(binding).length !== 1) return false;
   const chord = shortcutFromEvent(event);
   return chord !== null && shortcutsEqual(chord, binding);
 };
 
 export const matchesShiftedShortcutVariant = (event: KeyboardEvent, binding: string | readonly string[]): boolean => {
   if (typeof binding !== "string") return binding.some(chord => matchesShiftedShortcutVariant(event, chord));
-  if (!binding || !event.shiftKey || binding.split("+").includes("Shift")) return false;
+  if (shortcutChords(binding).length !== 1 || !event.shiftKey || binding.split("+").includes("Shift")) return false;
   const chord = shortcutFromEvent({
     code: event.code,
     key: event.key,
@@ -240,6 +262,7 @@ const KEY_LABELS: Record<string, string> = {
 export const formatShortcut = (binding: string | readonly string[]): string => {
   if (typeof binding !== "string") return binding.map(formatShortcut).join(" / ");
   if (!binding) return "";
+  if (shortcutChords(binding).length > 1) return shortcutChords(binding).map(formatShortcut).join(" ");
   return binding
     .split("+")
     .map((token) => token === "Mod" ? (navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl")
@@ -251,6 +274,7 @@ export const formatShortcut = (binding: string | readonly string[]): string => {
 
 export const formatShortcutForDisplay = (binding: string | readonly string[]): string => {
   if (typeof binding !== "string") return binding.map(formatShortcutForDisplay).join(" / ");
+  if (shortcutChords(binding).length > 1) return shortcutChords(binding).map(formatShortcutForDisplay).join(" ");
   const mac = navigator.platform.startsWith("Mac");
   const command = mac ? "Command" : navigator.platform.startsWith("Linux") ? "Super" : "Win";
   const modifiers = new Set<string>();
@@ -274,14 +298,38 @@ export const formatShortcutForDisplay = (binding: string | readonly string[]): s
   return [...["Ctrl", "Alt", "Shift", "Super", "Win"].filter(token => modifiers.has(token)), ...keys].join("+");
 };
 
+export const shortcutPrefixesConflict = (left: string, right: string): boolean => {
+  const leftChords = shortcutChords(left), rightChords = shortcutChords(right);
+  const length = Math.min(leftChords.length, rightChords.length);
+  return length > 0 && leftChords.slice(0, length).every((chord, index) => shortcutsEqual(chord, rightChords[index]));
+};
+
 export const shortcutActionsShareBinding = (left: ShortcutActionId, right: ShortcutActionId): boolean =>
   left === right || [left, right].includes("leftSidebar") && [left, right].includes("saveAllFiles");
+
+export const FIXED_SHORTCUT_ACTIONS = ["find", "findNext", "findPrevious"] as const;
+const fixedShortcutBindings = (action: typeof FIXED_SHORTCUT_ACTIONS[number]) =>
+  action === "findPrevious" ? [defaultFindPreviousBinding()] : DEFAULT_SHORTCUT_BINDINGS[action];
+export const fixedShortcutConflict = (candidate: string) => FIXED_SHORTCUT_ACTIONS.find(action =>
+  fixedShortcutBindings(action).some(binding => shortcutsEqual(binding, shortcutChords(candidate)[0] ?? "")));
+
+export const findShortcutConflicts = (bindings: ShortcutBindings, actionId: ShortcutActionId, candidate: string,
+  previousBinding?: string): { definition: typeof SHORTCUT_DEFINITIONS[number]; binding: string; reassignable: boolean }[] => {
+  const fixed = fixedShortcutConflict(candidate);
+  if (fixed) return [{ definition: SHORTCUT_DEFINITIONS.find(definition => definition.id === fixed)!,
+    binding: fixedShortcutBindings(fixed)[0], reassignable: false }];
+  return SHORTCUT_DEFINITIONS.flatMap(definition => {
+    if (shortcutActionsShareBinding(actionId, definition.id) && actionId !== definition.id) return [];
+    return bindings[definition.id].flatMap(binding => {
+      if (definition.id === actionId && (binding === previousBinding || shortcutsEqual(binding, candidate))) return [];
+      return shortcutPrefixesConflict(binding, candidate) ? [{ definition, binding,
+        reassignable: definition.id !== actionId && shortcutsEqual(binding, candidate) }] : [];
+    });
+  });
+};
 
 export const findShortcutConflict = (
   bindings: ShortcutBindings,
   actionId: ShortcutActionId,
   candidate: string,
-): typeof SHORTCUT_DEFINITIONS[number] | null => (
-  SHORTCUT_DEFINITIONS.find((definition) => definition.id !== actionId && bindings[definition.id].some(binding => shortcutsEqual(binding, candidate))
-    && !([actionId, definition.id].includes("leftSidebar") && [actionId, definition.id].includes("saveAllFiles"))) ?? null
-);
+): typeof SHORTCUT_DEFINITIONS[number] | null => findShortcutConflicts(bindings, actionId, candidate)[0]?.definition ?? null;

@@ -39,24 +39,16 @@ select {
 
 /* ── Keyframe Animations ─────────────────────────────── */
 
-@keyframes cursorBlink {
-  0%, 100% { opacity: 0.38; }
-  45%, 55% { opacity: 1; }
-}
-
 @keyframes thinking-pulse {
   0%, 100% { opacity: 0.35; transform: scale(0.82); }
   50% { opacity: 1; transform: scale(1); }
 }
 
-@keyframes thinking-wave {
-  0%, 100% { opacity: 0.4; transform: scaleY(0.48); }
-  50% { opacity: 1; transform: scaleY(1); }
-}
-
+/* Opacity and transform only: a blur filter re-rasterises the text on every
+   frame, which is exactly when a streaming turn is already busy. */
 @keyframes message-in {
-  from { opacity: 0; transform: translateY(6px); filter: blur(4px); }
-  to { opacity: 1; transform: none; filter: none; }
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: none; }
 }
 
 @keyframes slide-up {
@@ -64,16 +56,10 @@ select {
   to { opacity: 1; transform: translateY(0); }
 }
 
-@keyframes slide-down {
-  from { opacity: 0; transform: translateY(-8px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
 @keyframes fade-in {
   from { opacity: 0; }
   to { opacity: 1; }
 }
-
 @keyframes toast-in {
   from { opacity: 0; transform: translateY(100%); }
   to { opacity: 1; transform: none; }
@@ -100,16 +86,6 @@ select {
 @keyframes shimmer-slide {
   0% { transform: translate3d(-120%, 0, 0); }
   100% { transform: translate3d(220%, 0, 0); }
-}
-
-@keyframes preview-flash {
-  from { opacity: 1; }
-  to { opacity: 0; }
-}
-
-@keyframes agent-status-pulse {
-  0%, 100% { opacity: 0.35; transform: scale(0.92); }
-  50% { opacity: 0.85; transform: scale(1); }
 }
 
 /* ── Message Animations ──────────────────────────────── */
@@ -164,36 +140,6 @@ select {
   animation: shimmer-slide 1.7s cubic-bezier(0.22, 0.68, 0.26, 1) infinite;
 }
 
-.thinking-wave {
-  display: inline-flex;
-  align-items: flex-end;
-  gap: 2px;
-  width: 15px;
-  height: 12px;
-  flex-shrink: 0;
-}
-
-.thinking-wave > span {
-  width: 3px;
-  height: 10px;
-  border-radius: 3px;
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklch, var(--accent-primary) 72%, white),
-    color-mix(in oklch, var(--accent-primary) 52%, var(--text-muted))
-  );
-  transform-origin: 50% 100%;
-  animation: thinking-wave 2.35s cubic-bezier(0.42, 0, 0.18, 1) infinite;
-}
-
-.thinking-wave > span:nth-child(2) {
-  animation-delay: 220ms;
-}
-
-.thinking-wave > span:nth-child(3) {
-  animation-delay: 440ms;
-}
-
 /* Breathing dot: 1.4s reads as "alive" where 2.4s read as stalled, and the
    sine-like easing keeps the loop seamless at both ends. */
 .thinking-mini-dot {
@@ -203,12 +149,12 @@ select {
   background: var(--accent-primary);
   box-shadow: none;
   will-change: transform, opacity;
-  animation: thinking-pulse 1.4s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  animation: thinking-pulse 1.4s var(--easing-breathe) infinite;
   flex-shrink: 0;
 }
 
 .thinking-pulse-dot {
-  animation: thinking-pulse 1.4s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  animation: thinking-pulse 1.4s var(--easing-breathe) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -222,36 +168,7 @@ select {
   animation: shimmer 1.4s ease-in-out infinite;
 }
 
-.preview-refresh-flash {
-  animation: preview-flash 0.6s ease-out forwards;
-}
-
-.agent-status-pulse-dot {
-  animation: agent-status-pulse 1.15s ease-in-out infinite;
-}
-
-.streaming-caret {
-  animation: cursorBlink 1.15s ease-in-out infinite;
-}
-
 /* ── Hover & Interaction ─────────────────────────────── */
-
-.window-control:hover {
-  background: var(--surface-hover);
-  color: var(--text-primary);
-
-}
-
-.window-control-close:hover {
-  background: var(--state-danger) !important;
-  color: var(--text-on-accent) !important;
-
-}
-
-.window-control:active,
-.window-control-close:active {
-  transform: none;
-}
 
 .editor-tab:hover .editor-tab-close {
   opacity: 1 !important;
@@ -268,23 +185,7 @@ select {
   opacity: 1;
 }
 
-.assistant-msg:hover .msg-actions {
-  opacity: 1 !important;
-}
-
-.assistant-msg:focus-within .msg-actions {
-  opacity: 1 !important;
-}
-
-.user-msg:hover .msg-actions {
-  opacity: 1 !important;
-}
-
-.user-msg:focus-within .msg-actions {
-  opacity: 1 !important;
-}
-
-button {
+:where(a, summary, input, select, textarea, [role="button"], [role="tab"], [role="switch"]) {
   transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast), opacity var(--transition-fast), box-shadow var(--transition-fast);
 }
 

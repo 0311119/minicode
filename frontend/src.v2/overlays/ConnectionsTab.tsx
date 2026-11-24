@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { Info, Laptop, Monitor, MoreHorizontal, Pencil, Plus, RefreshCw, Server, X } from "lucide-react";
+import { Info, Laptop, Monitor, MoreHorizontal, Pencil, Plus, RefreshCw, Server, X } from "../lib/icons";
 import { desktop, type RemoteDesktopConnection, type RemoteConnectionColor } from "../desktop/runtime";
 import { PROJECT_COLORS } from "../lib/project-appearance";
 import { useAppStore } from "../stores";
@@ -91,24 +91,23 @@ export const ConnectionsTab = ({ active }: { active: boolean }) => {
       {desktop()?.platformInfo.platform === "win32" && <button type="button" aria-pressed={kind === "wsl"} onClick={() => setKind("wsl")}>WSL</button>}
     </nav>
     <section className="settings-group remote-connections">
-      <header className="remote-connections-heading"><h3>{kind === "ssh" ? tr("此电脑的 SSH 连接") : tr("WSL 连接")}</h3>
+      <header className="remote-connections-heading"><h3 className="settings-group-title">{kind === "ssh" ? tr("此电脑的 SSH 连接") : tr("WSL 连接")}</h3>
         {kind === "ssh" && visible.length > 0 && <button type="button" className="settings-action-button" disabled={adding} aria-busy={discovering} onClick={add}><Plus size={14} />{tr("添加")}</button>}</header>
-      {loading ? <p className="settings-note">{tr("正在读取连接…")}</p> : visible.length === 0 && availableWsl.length === 0 && <div className="remote-connections-empty">
+      {loading ? <p className="settings-note">{tr("正在读取连接…")}</p> : visible.length === 0 && availableWsl.length === 0 ? <div className="remote-connections-empty">
         <div className="remote-connections-empty-icon" aria-hidden="true"><Laptop size={24} /><MoreHorizontal size={14} /><Server size={24} /></div><p>{kind === "ssh" ? tr("通过 SSH 连接到远程设备") : tr("未发现 WSL 连接")}</p>
-        {kind === "ssh" && <button type="button" className="settings-action-button" data-primary="true" disabled={adding} aria-busy={discovering} onClick={add}>{tr("添加")}</button>}</div>}
-      {[
-      ...visible.map(connection => ({ displayName: connection.displayName, row: <div className="settings-row remote-connection-row" key={`connection:${connection.id}`}>
+        {kind === "ssh" && <button type="button" className="settings-action-button" data-primary="true" disabled={adding} aria-busy={discovering} onClick={add}>{tr("添加")}</button>}</div> : <div className="settings-card">{[
+        ...visible.map(connection => ({ displayName: connection.displayName, row: <div className="settings-row settings-row-compact remote-connection-row" key={`connection:${connection.id}`}>
         <ConnectionMarker color={connection.color} /><div className="settings-row-copy"><div className="settings-row-title">{connection.displayName}</div>
           <div className="settings-row-description" title={connection.sshHost || connection.distribution}>{connection.kind === "ssh" ? `${connection.sshHost}${connection.sshPort ? `:${connection.sshPort}` : ""}` : connection.distribution}</div></div>
         <div className="settings-row-control remote-connection-actions"><span className="remote-connection-status">{connection.status === "connected" ? tr("已连接") : connection.status === "connecting" ? tr("正在连接") : tr("未连接")}</span>
           <button type="button" className="settings-action-button" disabled={busy === connection.id || connection.status === "connecting"} onClick={() => void operate(connection.id, () => api.open(connection.id))}>{busy === connection.id ? tr("正在连接") : connection.status === "connected" ? tr("打开") : tr("连接")}</button>
           <button type="button" className="mc-icon-btn" aria-label={tr("{name}的连接操作", { name: connection.displayName })} aria-haspopup="menu" onClick={event => setMenu({ connection, anchor: event.currentTarget })}><MoreHorizontal size={16} /></button></div>
       </div> })),
-      ...availableWsl.map(name => ({ displayName: name, row: <div className="settings-row remote-connection-row" key={`wsl:${name}`}><Monitor size={20} /><div className="settings-row-copy"><div className="settings-row-title">{name}</div></div>
-        <button type="button" className="settings-action-button" disabled={busy !== null} onClick={() => void operate(name, async () => {
+        ...availableWsl.map(name => ({ displayName: name, row: <div className="settings-row settings-row-compact remote-connection-row" key={`wsl:${name}`}><Monitor size={20} /><div className="settings-row-copy"><div className="settings-row-title">{name}</div></div>
+        <div className="settings-row-control remote-connection-actions"><button type="button" className="settings-action-button" disabled={busy !== null} onClick={() => void operate(name, async () => {
           const connection = await api.save({ id: crypto.randomUUID(), displayName: name, kind: "wsl", distribution: name }); if (connection) await api.open(connection.id);
-        })}>{tr("连接")}</button></div> })),
-      ].sort((left, right) => left.displayName.localeCompare(right.displayName)).map(item => item.row)}
+        })}>{tr("连接")}</button></div></div> })),
+      ].sort((left, right) => left.displayName.localeCompare(right.displayName)).map(item => item.row)}</div>}
       {error && !editor && !discoveryOpen && <p className="settings-note remote-connection-error" role="alert">{error}</p>}
     </section>
     {menu && <ContextMenu anchor={menu.anchor} position={{ x: menu.anchor.getBoundingClientRect().left, y: menu.anchor.getBoundingClientRect().bottom }} onClose={() => setMenu(null)} items={[

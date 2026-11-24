@@ -1,4 +1,5 @@
 import { desktop } from "../desktop/runtime";
+import { dictationHost, dictationSetupRuntime } from "../desktop/dictation-runtime";
 import { useAppStore } from "../stores";
 import { openSettings } from "./settings-navigation";
 import { dictationPreferencesOf, migrateWorkbenchPreferences, persistedWorkbenchPreferences, useDesktopDictationPreferences, usesDesktopDictationPreferences, type DictationPreferences } from "./workbench-preferences";
@@ -30,10 +31,16 @@ export function ensureDesktopDictationPreferences(): Promise<void> {
 }
 
 export async function currentDictationPreferences(): Promise<DictationPreferences> {
+  const setup = dictationSetupRuntime();
+  if (setup) {
+    const preferences = await setup.getPreferences();
+    useDesktopDictationPreferences(); mirrorDictationPreferences(preferences);
+    return preferences;
+  }
   const native = desktop();
   if (!native?.dictation) return dictationPreferencesOf(useAppStore.getState().workbenchPreferences);
   await ensureDesktopDictationPreferences();
-  const preferences = await native.preferences.get();
+  const preferences = await native.dictation.getPreferences();
   mirrorDictationPreferences(preferences);
   return dictationPreferencesOf(preferences);
 }
@@ -46,7 +53,7 @@ export async function saveDictationPreferences(patch: Partial<DictationPreferenc
 }
 
 export async function openDictationProviderSettings(): Promise<void> {
-  const native = desktop()?.dictation;
+  const native = dictationHost();
   if (native) {
     await native.openProviderSettings();
   } else openSettings("provider");

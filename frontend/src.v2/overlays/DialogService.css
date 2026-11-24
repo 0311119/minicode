@@ -1,0 +1,135 @@
+.mc-dialog-backdrop.mc-service-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-dialog);
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: var(--dialog-overlay);
+  font-family: var(--font-ui);
+}
+
+.mc-dialog-panel.mc-service-dialog-panel {
+  box-sizing: border-box;
+  width: min(420px, 92vw);
+  padding: 20px;
+  border-radius: 24px;
+  background: color-mix(in srgb, var(--surface-raised) 90%, transparent);
+  box-shadow: 0 0 0 .5px var(--border-subtle), var(--shadow-strong-overlay);
+  backdrop-filter: blur(24px);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+}
+
+.mc-dialog-panel.mc-service-dialog-panel[data-wide="true"] {
+  width: min(480px, 92vw);
+}
+
+@supports (corner-shape: superellipse(1.5)) {
+  .mc-dialog-panel.mc-service-dialog-panel {
+    border-radius: 25px;
+    corner-shape: superellipse(1.5);
+  }
+}
+
+.mc-service-dialog-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  color: var(--text-primary);
+  font-size: var(--text-heading-md);
+  font-weight: var(--fw-semibold);
+  line-height: 28px;
+}
+
+.mc-service-dialog-message {
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  font-weight: var(--fw-regular);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.mc-service-dialog-input {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-page);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--text-base);
+  outline: none;
+}
+
+.mc-service-dialog-input:focus-visible {
+  border-color: var(--focus-ring);
+}
+
+.mc-service-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.mc-dialog-panel.mc-service-dialog-panel .mc-dialog-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 6px 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-full);
+  corner-shape: round;
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.mc-dialog-panel.mc-service-dialog-panel .mc-dialog-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.mc-dialog-panel.mc-service-dialog-panel .mc-dialog-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 0;
+}
+
+.mc-dialog-panel.mc-service-dialog-panel .mc-dialog-btn[data-variant="ghost"] {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.mc-dialog-panel.mc-service-dialog-panel .mc-dialog-btn[data-variant="ghost"]:hover:not(:disabled) {
+  background: var(--codex-background-secondary-soft-alpha, var(--surface-hover));
+  color: var(--text-primary);
+}
+
+.mc-dialog-panel.mc-service-dialog-panel .mc-dialog-btn[data-variant="danger"] {
+  background: var(--color-background-danger-soft-alpha);
+  color: var(--color-text-danger-soft-alpha);
+}
+
+.mc-dialog-panel.mc-service-dialog-panel .mc-dialog-btn[data-variant="danger"]:hover:not(:disabled) {
+  background: var(--color-background-danger-soft-alpha-hover);
+  color: var(--color-text-danger-soft-alpha);
+}
+
+.mc-dialog-panel.mc-service-dialog-panel .mc-dialog-btn[data-variant="primary"] {
+  background: var(--accent-primary);
+  color: var(--text-on-accent);
+}
+
+.mc-dialog-panel.mc-service-dialog-panel .mc-dialog-btn[data-variant="primary"]:hover:not(:disabled) {
+  filter: brightness(0.95);
+}

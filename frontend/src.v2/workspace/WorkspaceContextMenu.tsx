@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { FolderMinus } from "lucide-react";
+import { FolderMinus } from "../lib/icons";
 import { ContextMenu } from "../components/ContextMenu";
 import { commandResultSucceeded, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { pushToast } from "../overlays/ToastContainer";

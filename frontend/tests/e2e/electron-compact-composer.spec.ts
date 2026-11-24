@@ -246,6 +246,12 @@ test("COMPACT: chat composer acknowledges promptly and preserves draft, quote, a
     expect(await composerContext(page)).toEqual(originalComposer);
     await composer.fill("FIRST_COMPACT_NEW_UNSENT_DRAFT");
     await capture(app, page, "01-real-compacting-receipt-clears-input-preserves-context");
+    // Keep the actual model request blocked through the native ten-second notice.
+    await expect.poll(runningCompactionTitle, { timeout: 15_000 }).toBe("正在优化对话 · 可能需要几分钟");
+    expect(incoming.some(event => event.type === "command.result" && event.client_command_id === firstId && event.data?.native_completion === "completed")).toBe(false);
+    await expect(composer).toHaveText("FIRST_COMPACT_NEW_UNSENT_DRAFT");
+    expect(await composerContext(page)).toEqual(originalComposer);
+    await capture(app, page, "01b-real-compacting-delay-notice-preserves-context");
     provider.release(0);
     await expect(page.locator(".context-compaction-cell").filter({ hasText: /^上下文已压缩$/ })).toBeVisible({ timeout: 30_000 });
     await expect.poll(() => incoming.some(event => event.type === "command.result" && event.client_command_id === firstId && event.data?.native_completion === "completed"), { timeout: 30_000 }).toBe(true);
@@ -335,6 +341,17 @@ test("COMPACT: chat composer acknowledges promptly and preserves draft, quote, a
     expect(historyAfterFailure.transcript).toBe(historyAfterSuccess.transcript);
     expect(historyAfterFailure.snapshot.history).toEqual(historyAfterSuccess.snapshot.history);
     expect(historyAfterFailure.snapshot.compaction_count).toBe(historyAfterSuccess.snapshot.compaction_count);
+    const compactionItems = incoming.filter(event => event.conversation_id === conversationId
+      && ["item.started", "item.completed"].includes(event.type) && event.item?.type === "context_compaction");
+    expect(compactionItems.map(event => ({ event: event.type, source: event.item.source, status: event.item.status }))).toEqual([
+      { event: "item.started", source: "manual", status: "in_progress" },
+      { event: "item.completed", source: "manual", status: "completed" },
+      { event: "item.started", source: "manual", status: "in_progress" },
+      { event: "item.completed", source: "manual", status: "interrupted" },
+    ]);
+    expect(compactionItems[1].item.id).toBe(compactionItems[0].item.id);
+    expect(compactionItems[3].item.id).toBe(compactionItems[2].item.id);
+    expect(compactionItems[2].item.id).not.toBe(compactionItems[0].item.id);
     expect(incoming.filter(event => event.type === "conversation.compaction.updated").map(event => event.state)).toEqual(["compacting", "compacted", "compacting", "failed"]);
     expect(provider.requests.filter(request => request.route === "foreground")).toHaveLength(8);
     expect(provider.failures).toEqual([]);

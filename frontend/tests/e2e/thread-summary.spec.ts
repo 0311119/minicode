@@ -150,7 +150,7 @@ test("summary and right pane coexist across real ResizeObserver thresholds witho
     return { cardWidth: card.width, mainWidth: pane.width, chatWidth: chat.width,
       cardRight: card.right, sidebarLeft: sidebar.left, sidebarWidth: sidebar.width };
   });
-  expect(widths.cardWidth).toBeCloseTo(306, 0);
+  expect(widths.cardWidth).toBeCloseTo(300, 0);
   expect(widths.mainWidth).toBeGreaterThan(350);
   expect(widths.mainWidth).toBeCloseTo(widths.chatWidth, 0);
   expect(widths.cardRight).toBeLessThanOrEqual(widths.sidebarLeft);
@@ -196,7 +196,7 @@ test("manual unpinned summary coexists with an already open right pane and keeps
   await expect.poll(() => page.locator(".chat-pane").evaluate(element => element.clientWidth)).toBeLessThan(1096);
   await toggle.click();
   await expect(summary).toHaveAttribute("data-surface", "popover");
-  await expect(summary).toHaveCSS("width", "306px");
+  await expect(summary).toHaveCSS("width", "300px");
   await summary.getByRole("button", { name: "子智能体", exact: true }).click();
   await expect(summary).toHaveAttribute("data-surface", "popover");
   await page.locator("#workbench-right-sidebar").getByRole("tab").first().click();

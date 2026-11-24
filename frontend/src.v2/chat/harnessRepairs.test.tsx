@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
-import { sidebarWidthHost } from "../../test/sidebar-width-host";
 
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
+import { queryAllDiffElements } from "../../test/diff-shadow-dom";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
@@ -14,7 +15,6 @@ import { ActivityCell } from "./cells/ActivityCell";
 import { DiffCell } from "./cells/DiffCell";
 import { InlineAgentPrompt } from "./InlineAgentPrompt";
 import { InlineDiff } from "./diff/InlineDiff";
-import { queryAllDiffElements } from "../../test/diff-shadow-dom";
 import { MarkdownRenderer } from "./messages/MarkdownRenderer";
 import { hydrateMessages } from "./transcriptHydration";
 import { handleArtifactEvent } from "./artifactEvents";

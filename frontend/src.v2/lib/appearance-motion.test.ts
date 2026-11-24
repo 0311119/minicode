@@ -34,7 +34,7 @@ it("uses actual disclosure and connection spinner rules when explicit motion pre
   expect(rootStyle.getPropertyValue("--easing-in-out").replace(/\s+/g, "")).toBe("cubic-bezier(.4,0,.2,1)");
   expect(rootStyle.getPropertyValue("--duration-spin").trim()).toBe("1s");
   expect(getComputedStyle(disclosure).transition).toBe("transform var(--duration-fast) var(--easing-in-out)");
-  expect(getComputedStyle(spinner).animation).toBe("spin 1s linear infinite");
+  expect(getComputedStyle(spinner).animation).toBe("spin var(--duration-spin) linear infinite");
   useAppStore.getState().setReducedMotionPreference("on");
   expect(document.documentElement.dataset.reducedMotion).toBe("true");
   expect(getComputedStyle(disclosure).transition).toBe("none");

@@ -40,6 +40,7 @@ vi.hoisted(() => {
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: vi.fn() }));
 
 import { useAppStore } from "../stores";
+import { pushToast } from "../overlays/ToastContainer";
 import { initialSessionSyncSnapshot } from "../../test/initial-session-sync";
 import type { ClientCommand } from "../protocol/events";
 import { sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
@@ -186,6 +187,22 @@ describe("session gate replay", () => {
     });
   });
   afterEach(() => { cleanup(); vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it("delivers an automatic capability inspection once the canonical session is recovered", async () => {
+    render(<Harness />);
+    act(() => vi.advanceTimersByTime(0));
+    const socket = MockWebSocket.instances[0];
+    await act(async () => socket.emit("open"));
+    vi.mocked(pushToast).mockClear();
+    expect(sendClientCommand({ type: "runtime.capabilities.inspect", source: "mcp.lifecycle" })).toBe(true);
+    expect(socket.sent.filter(command => command.type === "runtime.capabilities.inspect")).toHaveLength(0);
+    expect(pushToast).not.toHaveBeenCalled();
+    await act(async () => socket.emitMessage(initialSessionSyncSnapshot()));
+    expect(useAppStore.getState().isConnected).toBe(true);
+    expect(socket.sent.filter(command => command.type === "runtime.capabilities.inspect"))
+      .toEqual([expect.objectContaining({ source: "mcp.lifecycle", client_command_id: expect.any(String) })]);
+    expect(pushToast).not.toHaveBeenCalled();
+  });
 
   it("recovers the captured d6 skills gap through completed snapshot 170 and the full replay 172", async () => {
     const fixture = JSON.parse(gunzipSync(fs.readFileSync(path.resolve(__dirname,

@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import { useState, useCallback, useEffect, useRef } from "react";
-import { ChevronDown, ChevronUp, X } from "lucide-react";
+import { ChevronDown, ChevronUp, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { loadEarlierConversationMessages, loadEarlierToolItems } from "./historyPagination";
 

@@ -430,6 +430,7 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
         ref={listRef}
         role="listbox"
         className="composer-menu-list mc-dropdown-menu"
+        data-placement={placement}
         data-kind={kind}
         data-skills-picker={skillsPickerActive || explicitSkillPickerActive ? "true" : "false"}
         style={menuListStyle}

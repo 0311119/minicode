@@ -4,8 +4,8 @@ import { useI18n } from "../i18n";
 import type { AppearanceVariant } from "../lib/appearance-colors";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 
-// Account accent presets stay disabled because there is no account accent
-// source here; Custom edits the local colors.
+// Account accent presets other than Default stay disabled because there is no
+// ChatGPT account accent sync here; Default and Custom edit the local palette.
 const accountAccents = [
   { id: "default", label: "默认", color: "neutral" },
   { id: "blue", label: "蓝色", color: "#3566f0" },
@@ -17,7 +17,13 @@ const accountAccents = [
   { id: "black", label: "黑色", color: "neutral" },
 ] as const;
 
-export function AppearanceAccentPicker({ variant, accentSource, onCustomSelect, active = true }: { variant: AppearanceVariant; accentSource: "chatgpt" | "custom" | undefined; onCustomSelect: () => void; active?: boolean }) {
+export function AppearanceAccentPicker({ variant, accentSource, onDefaultSelect, onCustomSelect, active = true }: {
+  variant: AppearanceVariant;
+  accentSource: "chatgpt" | "custom" | undefined;
+  onDefaultSelect: () => void;
+  onCustomSelect: () => void;
+  active?: boolean;
+}) {
   const { t } = useI18n();
   const trigger = useRef<HTMLButtonElement>(null);
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
@@ -45,7 +51,10 @@ export function AppearanceAccentPicker({ variant, accentSource, onCustomSelect, 
         ...accountAccents.map(accent => ({
           label: t(accent.id === "black" && variant === "dark" ? "白色" : accent.label),
           icon: <span className="appearance-accent-menu-swatch" style={{ background: accent.color === "neutral" ? neutralSwatch : accent.color }} />,
-          disabled: true, checked: selectedId === accent.id, checkType: "radio" as const,
+          disabled: accent.id !== "default",
+          checked: selectedId === accent.id,
+          checkType: "radio" as const,
+          ...(accent.id === "default" ? { onClick: onDefaultSelect } : {}),
         })),
         { label: t("自定义"), checked: selectedId === "custom", checkType: "radio", onClick: onCustomSelect },
       ]} />}

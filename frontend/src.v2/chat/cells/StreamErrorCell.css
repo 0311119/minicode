@@ -13,4 +13,4 @@
   .stream-error-summary:hover .stream-error-chevron { opacity: 1; }
 }
 .stream-error-counter { display: inline-flex; align-items: baseline; font-variant-numeric: tabular-nums; }
-.stream-error-details { margin-top: 4px; margin-left: 22px; color: var(--text-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.stream-error-details { margin-top: 4px; color: var(--text-muted); white-space: pre-wrap; overflow-wrap: anywhere; }

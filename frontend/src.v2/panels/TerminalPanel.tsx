@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { TerminalTab, type TerminalTabSummary } from "./TerminalTab";
 export type { TerminalTabSummary } from "./TerminalTab";
 import { formatHex8 } from "culori";
-import { Plus, RotateCcw } from "lucide-react";
+import { Plus, RotateCcw } from "../lib/icons";
 import "@xterm/xterm/css/xterm.css";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { useAppStore } from "../stores";

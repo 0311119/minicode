@@ -1,9 +1,10 @@
 import { useI18n } from "../i18n";
-import { Search, X } from "lucide-react";
+import { Search, X } from "../lib/icons";
 import { useState } from "react";
 import { useAppStore } from "../stores";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { formatShortcut, isCodeShortcut, SHORTCUT_DEFINITIONS } from "../lib/keyboard-shortcuts";
+import "./KeyboardShortcutsHelp.css";
 
 export const KeyboardShortcutsHelp = () => {
   const { t: tr } = useI18n();
@@ -34,21 +35,12 @@ export const KeyboardShortcutsHelp = () => {
 
   return (
     <div
-      className="overlay-backdrop"
+      className="overlay-backdrop mc-shortcuts-help-backdrop"
       onClick={toggleShortcutsHelp}
-      style={{
-        position: "fixed",
-        inset: 0,
-        background: "var(--backdrop-overlay)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        zIndex: "var(--z-modal)",
-        pointerEvents: "auto",
-      }}
     >
       <div
         ref={dialogRef}
+        className="mc-shortcuts-help-dialog"
         role="dialog"
         aria-modal="true"
         aria-label={tr("快捷键")}
@@ -61,35 +53,24 @@ export const KeyboardShortcutsHelp = () => {
             toggleShortcutsHelp();
           }
         }}
-        style={{
-          width: "min(624px, 90vw)",
-          maxHeight: "70vh",
-          background: "var(--surface-raised)",
-          border: "1px solid var(--border-subtle)",
-          borderRadius: "var(--radius-lg)",
-          boxShadow: "var(--shadow-strong-overlay)",
-          overflow: "auto",
-          padding: 20,
-          pointerEvents: "auto",
-        }}
       >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-          <h2 style={{ margin: 0, fontSize: "var(--text-lg)", color: "var(--text-primary)" }}>{tr("快捷键")}</h2>
+        <div className="mc-shortcuts-help-header">
+          <h2>{tr("快捷键")}</h2>
           <button
+            type="button"
             onClick={toggleShortcutsHelp}
-            className="btn-ghost"
+            className="btn-ghost mc-shortcuts-help-close"
             aria-label={tr("关闭快捷键")}
-            style={{ border: 0, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: 4 }}
           >
             <X size={18} />
           </button>
         </div>
-        <label className="settings-shortcut-search"><Search size={15} aria-hidden="true" /><input value={query} onChange={event => setQuery(event.currentTarget.value)} aria-label={tr("搜索快捷键")} placeholder={tr("搜索快捷键")} /></label>
-        <div style={{ display: "grid", gap: 12, paddingTop: 20 }}>
+        <label className="settings-shortcut-search mc-shortcuts-help-search"><Search size={15} aria-hidden="true" /><input value={query} onChange={event => setQuery(event.currentTarget.value)} aria-label={tr("搜索快捷键")} placeholder={tr("搜索快捷键")} /></label>
+        <div className="mc-shortcuts-help-list">
           {shortcuts.filter(shortcut => `${shortcut.label} ${shortcut.keys}`.toLowerCase().includes(query.trim().toLowerCase())).map(shortcut => (
-            <div key={`${shortcut.keys}:${shortcut.label}`} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16 }}>
-              <span style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)", padding: "3px 0" }}>{shortcut.label}</span>
-              <span style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{(typeof shortcut.keys === "string" ? [shortcut.keys] : shortcut.keys).map(chord => <kbd key={chord} className="mc-kbd">{chord}</kbd>)}</span>
+            <div key={`${shortcut.keys}:${shortcut.label}`} className="mc-shortcuts-help-row">
+              <span className="mc-shortcuts-help-label">{shortcut.label}</span>
+              <span className="mc-shortcuts-help-keys">{(typeof shortcut.keys === "string" ? [shortcut.keys] : shortcut.keys).map(chord => <kbd key={chord} className="mc-kbd">{chord}</kbd>)}</span>
             </div>
           ))}
         </div>

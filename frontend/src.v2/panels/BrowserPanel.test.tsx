@@ -1,13 +1,14 @@
 /* @vitest-environment jsdom */
-import { sidebarWidthHost } from "../../test/sidebar-width-host";
 
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRef } from "react";
 import { useAppStore } from "../stores";
 import { handlePreviewEvent } from "../chat/previewEvents";
 import type { ServerEvent } from "../protocol/events";
-import type { EmbeddedBrowserState, EmbeddedBrowserSettingsSnapshot } from "../desktop/runtime";
+import { embeddedBrowserSettings } from "../../test/browser-settings";
+import type { EmbeddedBrowserState, EmbeddedBrowserSettingsSnapshot, EmbeddedBrowserSettingsPatch } from "../desktop/runtime";
 import { BrowserPanel, normalizeBrowserInput, type BrowserPanelHandle } from "./BrowserPanel";
 import { useDesktopEvents } from "../hooks/useDesktopEvents";
 import { ContextMenu } from "../components/ContextMenu";
@@ -16,10 +17,10 @@ import { hydrateMessages } from "../chat/transcriptHydration";
 import { __resetOpenWebInBrowserForTests, focusBrowserAddressBar, openLocalFileInBrowser, openWebInBrowser, refreshWebInBrowser, returnToBrowserPage } from "../chat/openWebInBrowser";
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: null, error: "", update: vi.fn() }) }));
 vi.mock("./browser-annotation-capture", () => ({ captureBrowserAnnotationAttachments: vi.fn(async () => ({ attachments: [], attachmentRefs: [], composerAttachments: [] })) }));
-const recentOpen = vi.hoisted(() => ({ artifact: vi.fn(), workspace: vi.fn(), resources: vi.fn() }));
+const recentOpen = vi.hoisted(() => ({ artifact: vi.fn(), attachment: vi.fn(), workspace: vi.fn(), resources: vi.fn() }));
 vi.mock("../chat/openAttachmentPreview", async load => {
   const actual = await load<typeof import("../chat/openAttachmentPreview")>();
-  return { ...actual, openArtifactPreview: recentOpen.artifact,
+  return { ...actual, openArtifactPreview: recentOpen.artifact, openAttachmentPreview: recentOpen.attachment,
     openWorkspaceFilePreview: (target: import("../chat/openAttachmentPreview").WorkspaceFilePreviewTarget) => {
       recentOpen.workspace(target); return actual.openWorkspaceFilePreview(target);
     } };
@@ -63,9 +64,9 @@ const runtimeMocks = vi.hoisted(() => ({
   setBounds: vi.fn(async () => true),
   runAction: vi.fn(async () => true),
   inspect: vi.fn(async () => ({ ok: true, value: [] })),
-  getSettings: vi.fn(async () => ({ browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, downloadPolicy: "block" as const, origin: "https://example.com", permissions: [] as string[] })),
-  setSettings: vi.fn(async (payload: { downloadPolicy?: "block" | "ask" | "allow"; origin?: string; permission?: string; allowed?: boolean }) => ({
-    downloadPolicy: payload.downloadPolicy ?? "block" as const,
+  getSettings: vi.fn(async () => embeddedBrowserSettings({ origin: "https://example.com" })),
+  setSettings: vi.fn(async (payload: EmbeddedBrowserSettingsPatch) => embeddedBrowserSettings({
+    promptForDownloadLocation: payload.promptForDownloadLocation ?? false,
     origin: payload.origin ?? "https://example.com",
     permissions: payload.permission && payload.allowed ? [payload.permission] : [],
   })),
@@ -73,6 +74,7 @@ const runtimeMocks = vi.hoisted(() => ({
   close: vi.fn(async () => true),
   onEvent: vi.fn((_callback: (event: EmbeddedBrowserState) => void) => () => {}),
   onSettingsChanged: vi.fn((_callback: (settings: EmbeddedBrowserSettingsSnapshot) => void) => () => {}),
+  history: vi.fn(async () => [] as Array<{ id: string; url: string; title: string; visitTime: number; source: "agent" | "other" }>),
   openExternal: vi.fn(async () => true),
 }));
 const nativeListeners = new Set<(event: EmbeddedBrowserState) => void>();
@@ -84,9 +86,10 @@ vi.mock("../desktop/runtime", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../desktop/runtime")>();
   return {
     ...actual,
-    desktop: () => ({ embeddedBrowser: { pageCommand: runtimeMocks.pageCommand }, preferences: { ...sidebarWidthHost, get: async () => ({
+    desktop: () => ({ embeddedBrowser: { pageCommand: runtimeMocks.pageCommand, getSitePolicy: vi.fn(async () => null) }, browser: { history: runtimeMocks.history }, preferences: { ...sidebarWidthHost, get: async () => ({
       defaultTaskDirectory: "C:/browser-tasks", defaultPermissionMode: "bypass", defaultWorkspaceFullView: false,
     }) } }),
+    browserHistorySearch: runtimeMocks.history,
     isDesktop: () => true,
     embeddedBrowserCreate: runtimeMocks.create,
     embeddedBrowserCapture: runtimeMocks.capture,
@@ -171,8 +174,7 @@ describe("BrowserPanel", () => {
   it("adopts a native child page without replaying its POST navigation and applies the saved new-tab device preference", async () => {
     useAppStore.setState({ rightPanelOpen: true, rightStackTab: "browser", draft: "Keep source draft" });
     runtimeMocks.list.mockResolvedValueOnce([page("original-opener", "Original opener", "https://source.example/", true)]);
-    runtimeMocks.getSettings.mockResolvedValueOnce({ browserEnabled: true, deviceToolbarAlwaysOnNewTabs: true,
-      downloadPolicy: "block", origin: "https://example.com", permissions: [] });
+    runtimeMocks.getSettings.mockResolvedValueOnce(embeddedBrowserSettings({ deviceToolbarAlwaysOnNewTabs: true, origin: "https://example.com" }));
     render(<BrowserPanel />);
     await screen.findByRole("tab", { name: "Original opener" });
     await act(async () => { await Promise.resolve(); });
@@ -657,8 +659,7 @@ describe("BrowserPanel", () => {
       page("collapse-page", "Retained native page", "https://example.com/submitted", true),
       page("background-page", "Retained background page", "https://example.com/background"),
     ]);
-    runtimeMocks.getSettings.mockResolvedValueOnce({ browserEnabled: true, deviceToolbarAlwaysOnNewTabs: true,
-      downloadPolicy: "block", origin: "https://example.com", permissions: [] });
+    runtimeMocks.getSettings.mockResolvedValueOnce(embeddedBrowserSettings({ deviceToolbarAlwaysOnNewTabs: true, origin: "https://example.com" }));
     const view = render(<PanelVisibilityContext.Provider value={true}><BrowserPanel /></PanelVisibilityContext.Provider>);
     const address = await screen.findByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
     fireEvent.change(address, { target: { value: "https://unsent.example/draft" } });
@@ -717,7 +718,7 @@ describe("BrowserPanel", () => {
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
       return this.classList.contains("mc-browser-surface") ? new DOMRect(700, 150, 600, 700) : new DOMRect();
     });
-    runtimeMocks.getSettings.mockResolvedValueOnce({ browserEnabled: true, deviceToolbarAlwaysOnNewTabs: true, downloadPolicy: "block", origin: "https://example.com", permissions: [] });
+    runtimeMocks.getSettings.mockResolvedValueOnce(embeddedBrowserSettings({ deviceToolbarAlwaysOnNewTabs: true, origin: "https://example.com" }));
     runtimeMocks.list.mockResolvedValueOnce([page("device-page", "Device page", "https://example.com/", true)]);
     render(<BrowserPanel />);
     const address = await screen.findByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
@@ -750,14 +751,19 @@ describe("BrowserPanel", () => {
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
       return this.classList.contains("mc-browser-surface") ? new DOMRect(700, 150, 600, 700) : new DOMRect();
     });
-    runtimeMocks.getSettings.mockResolvedValueOnce({ browserEnabled: true, deviceToolbarAlwaysOnNewTabs: true, downloadPolicy: "block", origin: "https://example.com", permissions: [] });
+    runtimeMocks.getSettings.mockResolvedValueOnce(embeddedBrowserSettings({ deviceToolbarAlwaysOnNewTabs: true, origin: "https://example.com" }));
     runtimeMocks.list.mockResolvedValueOnce([page("device-drag", "Drag page", "https://example.com/", true)]);
     render(<BrowserPanel />);
     const right = await screen.findByRole("button", { name: "从右边缘调整设备视口" });
     right.setPointerCapture = vi.fn();
     const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
     fireEvent.change(address, { target: { value: "unsent address" } });
+    const width = screen.getByRole("spinbutton", { name: "视口宽度" }) as HTMLInputElement;
+    act(() => width.focus());
+    fireEvent.change(width, { target: { value: "100" } });
+    expect(width.value).toBe("100");
     fireEvent.pointerDown(right, { clientX: 1157, clientY: 300 });
+    expect(width.value).toBe("390");
     await loadOccludedSnapshot();
     const image = document.querySelector(".mc-browser-occluded-snapshot") as HTMLImageElement;
     expect(image.style.left).toBe("143px");
@@ -778,7 +784,7 @@ describe("BrowserPanel", () => {
     expect(runtimeMocks.create).not.toHaveBeenCalled();
   });
 
-  it("does not hide or replace the live native owner when an overlay closes before capture completes", async () => {
+  it("yields the live native view immediately while occlusion capture is pending and discards stale snapshot if overlay closes", async () => {
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(700, 150, 300, 600));
     runtimeMocks.list.mockResolvedValueOnce([page("capture-owner", "Capture page", "https://example.com/", true)]);
     const frame = pending<Awaited<ReturnType<typeof runtimeMocks.capture>>>();
@@ -787,7 +793,7 @@ describe("BrowserPanel", () => {
     await screen.findByRole("tab", { name: "Capture page" });
     const overlay = render(<div role="dialog" aria-modal="true">Overlay</div>);
     await waitFor(() => expect(runtimeMocks.capture).toHaveBeenCalledOnce());
-    expect(runtimeMocks.setBounds).not.toHaveBeenLastCalledWith(expect.objectContaining({ width: 0, height: 0 }));
+    expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ id: "capture-owner", width: 0, height: 0 }));
     overlay.unmount();
     await act(async () => frame.resolve({ mimeType: "image/png", data: "captured-page", width: 300, height: 600, url: "https://example.com/" }));
     expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
@@ -856,6 +862,30 @@ describe("BrowserPanel", () => {
     text.rerender(<div>streaming more text</div>);
     await act(async () => {});
     expect(runtimeMocks.setBounds).not.toHaveBeenCalled();
+    menu.unmount();
+  });
+
+  it("measures an overlay again when its entrance animation ends and ignores other animations", async () => {
+    let menuBounds = new DOMRect(10, 90, 240, 300);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return this.getAttribute("role") === "menu" ? menuBounds : new DOMRect(700, 150, 300, 600);
+    });
+    render(<BrowserPanel />);
+    const address = await screen.findByRole("textbox", { name: "搜索或输入网址" });
+    fireEvent.change(address, { target: { value: "example.com" } });
+    fireEvent.submit(address.closest("form")!);
+    const menu = render(<div role="menu">Menu<span>item</span></div>);
+    await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ width: 300, height: 600 })));
+    await act(async () => { await new Promise(requestAnimationFrame); });
+    runtimeMocks.setBounds.mockClear();
+    fireEvent.animationEnd(screen.getByText("item"));
+    expect(runtimeMocks.setBounds).not.toHaveBeenCalled();
+    menuBounds = new DOMRect(10, 90, 220, 280);
+    fireEvent.animationEnd(screen.getByRole("menu"));
+    expect(runtimeMocks.setBounds).toHaveBeenCalledTimes(1);
+    expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ width: 300, height: 600 }));
+    fireEvent.animationEnd(address.closest(".mc-browser-panel")!.parentElement!);
+    expect(runtimeMocks.setBounds).toHaveBeenCalledTimes(2);
     menu.unmount();
   });
 
@@ -1598,4 +1628,97 @@ describe("BrowserPanel", () => {
     expect(runtimeMocks.create).not.toHaveBeenCalled();
   });
 
+  it("does not occlude or capture the native view when only a tooltip renders", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(700, 150, 300, 600));
+    runtimeMocks.list.mockResolvedValueOnce([page("tooltip-owner", "Tooltip page", "https://example.com/", true)]);
+    render(<BrowserPanel />);
+    await screen.findByRole("tab", { name: "Tooltip page" });
+    await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ id: "tooltip-owner", width: 300, height: 600 })));
+
+    const tooltip = render(<div role="tooltip">Hint text</div>);
+    await act(async () => {});
+    expect(runtimeMocks.capture).not.toHaveBeenCalled();
+    expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ id: "tooltip-owner", width: 300, height: 600 }));
+    tooltip.unmount();
+  });
+
+  it("opens annotation mode from the toolbar toggle, supports region capture, and previews saved screenshots via openAttachmentPreview", async () => {
+    useAppStore.setState({ isConnected: true });
+    const { captureBrowserAnnotationAttachments } = await import("./browser-annotation-capture");
+    vi.mocked(captureBrowserAnnotationAttachments).mockResolvedValueOnce({
+      attachments: [{ id: "att-1" }],
+      attachmentRefs: [{ id: "att-1", name: "shot.png", kind: "image", mediaType: "image/png", sizeBytes: 12, artifactId: "art-shot" }],
+      composerAttachments: [{ id: "att-1", name: "shot.png", type: "image/png", size: 12, status: "ready", progress: 100, conversationId: "conv-browser", workspaceRoot: "", artifactId: "art-shot" }],
+    });
+    runtimeMocks.list.mockResolvedValueOnce([page("annotate-page", "Annotate", "https://example.com/", true)]);
+    runtimeMocks.inspect.mockResolvedValueOnce({
+      ok: true,
+      value: { selector: "", text: "Hero banner", rect: { x: 10, y: 20, width: 120, height: 40 }, viewport: { width: 800, height: 600 } },
+    });
+    render(<BrowserPanel />);
+    await screen.findByRole("tab", { name: "Annotate" });
+    fireEvent.click(screen.getByRole("button", { name: "批注" }));
+    fireEvent.click(await screen.findByRole("button", { name: "框选区域" }));
+    await waitFor(() => expect(runtimeMocks.inspect).toHaveBeenCalledWith("conv-browser", "annotate-page", "region"));
+    await screen.findByText("已选择 120 × 40 px");
+    fireEvent.change(screen.getByRole("textbox", { name: "批注内容" }), { target: { value: "Fix contrast" } });
+    fireEvent.click(screen.getByRole("button", { name: "加入对话" }));
+    await waitFor(() => expect(useAppStore.getState().attachments.some((item) => item.artifactId === "art-shot")).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "批注" }));
+    const previewButton = await screen.findByRole("button", { name: "预览截图" });
+    fireEvent.click(previewButton);
+    expect(recentOpen.attachment).toHaveBeenCalledWith({
+      artifactId: "art-shot",
+      name: "shot.png",
+      mediaType: "image/png",
+      conversationId: "conv-browser",
+    });
+  });
+
+  it("shows side chat and history-derived recommended sites on a blank tab", async () => {
+    localStorage.removeItem("minicode.browserDismissedSites");
+    runtimeMocks.history.mockResolvedValueOnce([
+      { id: "h1", url: "https://mail.example.com/inbox", title: "Example Mail", visitTime: 200, source: "other" },
+      { id: "h2", url: "https://mail.example.com/sent", title: "Example Mail", visitTime: 100, source: "other" },
+      { id: "h3", url: "https://docs.example.com/", title: "Docs", visitTime: 150, source: "other" },
+    ]);
+    render(<BrowserPanel />);
+    const suggested = await screen.findByRole("region", { name: "推荐" });
+    expect(within(suggested).getByRole("button", { name: "Example Mail" })).toBeTruthy();
+    expect(within(suggested).getByRole("button", { name: "Docs" })).toBeTruthy();
+    fireEvent.click(within(suggested).getByRole("button", { name: "忽略 Docs" }));
+    expect(within(suggested).queryByRole("button", { name: "Docs" })).toBeNull();
+    fireEvent.click(within(suggested).getByRole("button", { name: "Example Mail" }));
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledWith("conv-browser", expect.any(String), "https://mail.example.com/inbox"));
+
+    // Blank tab tools include 侧边聊天 which creates a side chat tab.
+    fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+    fireEvent.click(await screen.findByRole("button", { name: "侧边聊天" }));
+    expect(useAppStore.getState().rightStackTab).toBe("sidechat");
+  });
+
+  it("dismisses open host menus, site settings, and blurs the address bar on native pointer-down", async () => {
+    const listeners = new Set<(event: EmbeddedBrowserState) => void>();
+    runtimeMocks.onEvent.mockImplementation((listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; });
+    runtimeMocks.list.mockResolvedValueOnce([page("pointer-page", "Pointer page", "https://example.com/", true)]);
+    render(<BrowserPanel />);
+    await screen.findByRole("tab", { name: "Pointer page" });
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" });
+    address.focus();
+    expect(document.activeElement).toBe(address);
+    fireEvent.click(screen.getByRole("button", { name: "站点信息" }));
+    expect(await screen.findByRole("dialog", { name: "站点信息" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "更多浏览器操作" }));
+    expect(await screen.findByRole("menu")).toBeTruthy();
+
+    act(() => {
+      for (const listener of listeners) {
+        listener({ ...page("pointer-page", "Pointer page", "https://example.com/", true), type: "pointer-down" });
+      }
+    });
+
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "站点信息" })).toBeNull();
+    expect(document.activeElement).not.toBe(address);
+  });
 });

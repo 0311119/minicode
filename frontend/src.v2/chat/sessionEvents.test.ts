@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { handleSessionEvent } from "./sessionEvents";
+import { applyPendingTurnInputSnapshot, applyQueuedUserMessageSnapshot, handleSessionEvent } from "./sessionEvents";
+import { hydrateMessages } from "./transcriptHydration";
 import { handleRuntimeEvent } from "./runtimeEvents";
 import { useAppStore } from "../stores";
 import type { ServerEvent } from "../protocol/events";
@@ -106,6 +107,87 @@ describe("handleSessionEvent", () => {
     });
     expect(state.draft).toBe("unsent composer draft");
   });
+
+  it.each(["active", "hidden", "side"] as const)("keeps the %s owner's public source through a queue steer", location => {
+    const owner = location === "active" ? "conv-active" : `queue-source-${location}`;
+    const raw = "<codex_delegation><source_thread_id>source-chat</source_thread_id><input>source &amp; input</input></codex_delegation>";
+    const input = { content: raw, display_content: "source & input", attachments: [],
+      metadata: { source: "codex_delegation", source_thread_id: "source-chat" } };
+    const running: ChatMessage = { id: "source-current-answer", role: "assistant", content: "working", artifacts: [], timestamp: 1, isStreaming: true };
+    const attachment = { id: "source-draft-note", name: "notes.txt", type: "text/plain", size: 1, status: "ready" as const };
+    useAppStore.setState({ draft: "main source draft", attachments: [attachment], messages: location === "active" ? [running] : [],
+      conversationMessages: location === "active" ? {} : { [owner]: [running] }, conversationStreaming: { [owner]: true },
+      sideChats: location === "side" ? { [owner]: { id: owner, workspaceRoot: "C:/receiver", draft: "side source draft",
+        attachments: [attachment], messages: [running], isStreaming: true } } : {}, isStreaming: location === "active" });
+    const buffers = { textStreamBuffer: makeBuffer(), thinkingStreamBuffer: makeBuffer() };
+    const queue = { type: "user_message.queue.updated" as const, conversation_id: owner, message_id: "source-queued-answer",
+      user_message_id: "source-queued-user", position: 1 };
+    expect(handleSessionEvent({ ...queue, status: "queued", input }, buffers)).toBe(true);
+    expect(handleSessionEvent({ ...queue, status: "dequeued", turn_mode: "steer",
+      reason: "steered_current_turn", target_message_id: running.id }, buffers)).toBe(true);
+
+    const state = useAppStore.getState();
+    const messages = location === "active" ? state.messages : location === "side" ? state.sideChats[owner].messages : state.conversationMessages[owner];
+    const [hydrated] = hydrateMessages([{ id: "source-queued-user", role: "user", ...input }]);
+    const users = messages.filter(message => message.id === "source-queued-user");
+    expect(users).toHaveLength(1);
+    expect(users[0]).toMatchObject({ content: hydrated.content, backendContent: hydrated.backendContent,
+      messageSource: hydrated.messageSource, steeredIntoMessageId: running.id });
+    expect(users[0].queueState).toBeUndefined();
+    expect(messages.find(message => message.id === "source-queued-answer")).toBeUndefined();
+    expect(messages.find(message => message.id === running.id)?.isStreaming).toBe(true);
+    expect(state).toMatchObject({ conversationId: "conv-active", draft: "main source draft", attachments: [attachment] });
+    if (location !== "active") expect(state.messages).toEqual([]);
+    if (location === "side") expect(state.sideChats[owner]).toMatchObject({ draft: "side source draft", attachments: [attachment] });
+  });
+
+  it.each(["active", "hidden", "side"].flatMap(location => ["queue", "steer"].map(kind => ({ location, kind }))))(
+    "replaces the $location owner's $kind source snapshot with the full ordinary input", ({ location, kind }) => {
+      const owner = location === "active" ? "conv-active" : `snapshot-source-${location}`;
+      const raw = "<codex_delegation><source_thread_id>source-chat</source_thread_id><input>source &amp; input</input></codex_delegation>";
+      const running: ChatMessage = { id: "snapshot-current-answer", role: "assistant", content: "working", artifacts: [], timestamp: 1, isStreaming: true };
+      const attachment = { id: "snapshot-draft-note", name: "notes.txt", type: "text/plain", size: 1, status: "ready" as const };
+      useAppStore.setState({ draft: "main snapshot draft", attachments: [attachment], messages: location === "active" ? [running] : [],
+        conversationMessages: location === "active" ? {} : { [owner]: [running] }, conversationStreaming: { [owner]: true },
+        sideChats: location === "side" ? { [owner]: { id: owner, workspaceRoot: "C:/receiver", draft: "side snapshot draft",
+          attachments: [attachment], messages: [running], isStreaming: true } } : {}, isStreaming: location === "active" });
+      const identity = { conversation_id: owner, message_id: "snapshot-source-answer", user_message_id: "snapshot-source-user", attachments: [], position: 1 };
+      const source = { ...identity, content: raw, display_content: "source & input",
+        metadata: { source: "codex_delegation", source_thread_id: "source-chat" } };
+      const applySnapshot = (input: typeof identity & { content: string; display_content?: string; metadata?: Record<string, unknown> }) => {
+        if (kind === "steer") applyPendingTurnInputSnapshot([{ ...input, mode: "steer", target_message_id: running.id }]);
+        else applyQueuedUserMessageSnapshot([input]);
+      };
+      applyQueuedUserMessageSnapshot([source]);
+      applySnapshot(source);
+      const sourcedState = useAppStore.getState();
+      const sourcedMessages = location === "active" ? sourcedState.messages : location === "side"
+        ? sourcedState.sideChats[owner].messages : sourcedState.conversationMessages[owner];
+      const [hydrated] = hydrateMessages([{ id: identity.user_message_id, role: "user", ...source }]);
+      expect(sourcedMessages.filter(message => message.id === identity.user_message_id)).toEqual([
+        expect.objectContaining({ content: hydrated.content, backendContent: hydrated.backendContent, messageSource: hydrated.messageSource }),
+      ]);
+      const ordinary = { ...identity, content: "ordinary input edited in another window" };
+      expect(ordinary).not.toHaveProperty("display_content");
+      expect(ordinary).not.toHaveProperty("metadata");
+      applySnapshot(ordinary);
+      applySnapshot(ordinary);
+
+      const state = useAppStore.getState();
+      const messages = location === "active" ? state.messages : location === "side" ? state.sideChats[owner].messages : state.conversationMessages[owner];
+      const users = messages.filter(message => message.id === identity.user_message_id);
+      expect(users).toHaveLength(1);
+      expect(users[0]).toMatchObject({ content: ordinary.content, backendContent: ordinary.content });
+      expect(users[0].messageSource).toBeUndefined();
+      if (kind === "steer") {
+        expect(users[0].steeredIntoMessageId).toBe(running.id);
+        expect(messages.find(message => message.id === identity.message_id)).toBeUndefined();
+      } else expect(users[0].queueState).toBe("queued");
+      expect(state).toMatchObject({ conversationId: "conv-active", draft: "main snapshot draft", attachments: [attachment] });
+      if (location !== "active") expect(state.messages).toEqual([]);
+      if (location === "side") expect(state.sideChats[owner]).toMatchObject({ draft: "side snapshot draft", attachments: [attachment] });
+    },
+  );
 
   it.each(["queued", "dequeued", "cancelled"])("ignores %s queue events for confirmed deleted owners without rebuilding even an empty cache", async status => {
     const owner = `deleted-queue-${status}`;

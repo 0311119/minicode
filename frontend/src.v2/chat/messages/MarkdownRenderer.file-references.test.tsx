@@ -45,15 +45,15 @@ describe("Markdown file reference projection", () => {
   const locations = [
     { suffix: ":13", line: 13, column: undefined },
     { suffix: ":13:4", line: 13, column: 4 },
-    { suffix: ":13-14", line: 13, column: undefined },
-    { suffix: ":13–14", line: 13, column: undefined },
+    { suffix: ":13-14", line: 13, column: undefined, endLine: 14 },
+    { suffix: ":13–14", line: 13, column: undefined, endLine: 14 },
     { suffix: ":13—14", line: 13, column: undefined },
-    { suffix: "#L13-L14", line: 13, column: undefined },
+    { suffix: "#L13-L14", line: 13, column: undefined, endLine: 14 },
     { suffix: "#L13-14", line: 13, column: undefined },
   ];
 
   describe.each(["link", "code", "bare"] as const)("%s references", (format) => {
-    it.each(locations)("preserves the reference presentation and opens the start location for $suffix", ({ suffix, line, column }) => {
+    it.each(locations)("preserves the reference presentation and opens the start location for $suffix", ({ suffix, line, column, endLine }) => {
       const label = `${path}${suffix}`;
       const content = format === "link" ? `[${label}](${label})` : format === "code" ? `\`${label}\`` : `检查 ${label}。`;
       const view = render(<MarkdownRenderer content={content} workspaceRoot={root} knownFilePaths={[path]} />);
@@ -68,14 +68,15 @@ describe("Markdown file reference projection", () => {
       if (format !== "code") expect(chip.querySelector(".md-file-chip-label")?.textContent).toBe(label);
       expect(view.container.querySelector('[data-kind="folder"]')).toBeNull();
       fireEvent.click(chip);
-      expect(openFile).toHaveBeenCalledWith(path, undefined, { line, column });
+      // Linked and code references keep the parsed range so the editor can select it.
+      expect(openFile).toHaveBeenCalledWith(path, undefined, { line, column, endLine: format === "bare" ? undefined : endLine });
     });
   });
 
-  it.each(locations)("retains a basename href ending in $suffix when its label is descriptive", ({ suffix, line, column }) => {
+  it.each(locations)("retains a basename href ending in $suffix when its label is descriptive", ({ suffix, line, column, endLine }) => {
     const view = render(<MarkdownRenderer content={`[检查控制条](${path}${suffix})`} workspaceRoot={root} />);
     fireEvent.click(view.getByRole("button", { name: "检查控制条" }));
-    expect(openFile).toHaveBeenCalledWith(path, undefined, { line, column });
+    expect(openFile).toHaveBeenCalledWith(path, undefined, { line, column, endLine });
   });
 
   it("renders every file location in the reported table with the same chip semantics", () => {
@@ -115,7 +116,7 @@ describe("Markdown file reference projection", () => {
     expect(chip.getAttribute("data-ext")).toBe("htm");
     expect(chip.querySelector('svg.md-file-link-icon[data-source-icon="html"]')).not.toBeNull();
     fireEvent.click(chip);
-    expect(openFile).toHaveBeenCalledWith("index.htm", undefined, { line: 9, column: undefined });
+    expect(openFile).toHaveBeenCalledWith("index.htm", undefined, { line: 9, column: undefined, endLine: 10 });
   });
 
   it.each(["`页面`", "**页面**"])("keeps a Windows destination containing spaces behind the formatted label %s", (label) => {
@@ -254,6 +255,6 @@ describe("Markdown file reference projection", () => {
     view.rerender(<MarkdownRenderer content={`${content}已完成。`} isStreaming={false} workspaceRoot={root} knownFilePaths={[path]} />);
     expect(view.getByRole("button", { name: `${path}:13–14` })).toBe(chip);
     fireEvent.click(chip);
-    expect(openFile).toHaveBeenCalledWith(path, undefined, { line: 13, column: undefined });
+    expect(openFile).toHaveBeenCalledWith(path, undefined, { line: 13, column: undefined, endLine: 14 });
   });
 });

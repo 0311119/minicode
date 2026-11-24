@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { ShieldAlert } from "lucide-react";
+import { ShieldAlert } from "../../../lib/icons";
 import type { ToolCallRecord } from "../../../lib/tool-call-reducer";
 import { safeJsonParse } from "../../../lib/safe-parse";
 import { getRecordOutputText } from "../../cells/activityCellHelpers";

@@ -64,6 +64,8 @@ export const retainedInputMessage = (message: ChatMessage, draft: ComposerDraft,
     String(attachment.attachment!.id || attachment.id), attachment,
   ]));
   return { ...message, deliveryStatus: unconfirmed ? "sending" : "failed",
+    localComposerFormat: message.localComposerFormat ?? (draft.richDraft
+      ? draft.richDraft.plainTextMode ? "plain" : "markdown" : undefined),
     attachmentRefs: message.attachmentRefs?.map(reference => ({ ...reference,
       dataUrl: attachmentsById.get(reference.id)?.dataUrl ?? reference.dataUrl,
     })),

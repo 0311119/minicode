@@ -2,12 +2,13 @@ import { useI18n } from "../i18n";
 import { memo, useRef, useState } from "react";
 import type { Ref } from "react";
 import type { DraggableAttributes } from "@dnd-kit/core";
-import { Clock3, GitBranch, MoreHorizontal } from "lucide-react";
+import { Clock3, GitBranch, MoreHorizontal } from "../lib/icons";
 import type { ConversationMeta } from "../stores/types";
 import { LoadingIndicator } from "../lib/codex-source-icons";
 import { ThreadPullRequestBadge, type LinkedPullRequest } from "./ThreadPullRequestBadge";
 import { IconAction, ConversationMenu, threadMenuIcon } from "./sidebarComponents";
 import { canOpenThreadWindow, openThreadWindow, threadWindowModifier } from "./threadWindowActions";
+import { SidebarMarqueeText } from "./SidebarMarqueeText";
 import {
   sessionRowStyle,
   sessionMainButtonStyle,
@@ -91,6 +92,7 @@ const SessionRowComponent = ({
       data-session-row="true"
       data-session-presentation={presentationId}
       data-active={active || undefined}
+      data-unread={c.hasUnreadTurn && !active || undefined}
       data-menu-open={menuOpen || undefined}
       onContextMenu={event => {
         if (renaming || deleting) return;
@@ -110,7 +112,7 @@ const SessionRowComponent = ({
       }}
       style={{
         ...sessionRowStyle,
-        paddingLeft: `calc(var(--conversation-row-indent, 40px) + ${Math.min(treeDepth, 6) * 16}px)`,
+        paddingLeft: `calc(var(--conversation-row-indent, 32px) + ${Math.min(treeDepth, 6) * 16}px)`,
         borderColor: "transparent",
         background: active ? "var(--surface-active)" : "transparent",
         opacity: c.archived || deleting ? 0.6 : 1,
@@ -160,7 +162,7 @@ const SessionRowComponent = ({
           style={sessionMainButtonStyle}
         >
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div
+            <SidebarMarqueeText key={c.title}
               onDoubleClick={(e) => { e.stopPropagation(); onStartRename(c.id, c.title, presentationId); }}
               style={sessionTitleStyle}
             >
@@ -182,7 +184,7 @@ const SessionRowComponent = ({
                 <span title={tr("已合并")} aria-label={tr("已合并")} style={{ marginLeft: 6, color: "var(--state-success)", fontSize: "var(--text-3xs)" }}>
                   {tr("已合并")}</span>
               )}
-            </div>
+            </SidebarMarqueeText>
           </div>
         </button>
       )}

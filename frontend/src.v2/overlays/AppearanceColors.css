@@ -9,7 +9,7 @@
 .context-menu-surface.appearance-accent-menu { width: 220px; }
 .appearance-colors-advanced > summary { display: flex; align-items: center; gap: 8px; padding: 12px 16px; list-style: none; color: var(--text-secondary); cursor: pointer; }
 .appearance-colors-advanced > summary::-webkit-details-marker { display: none; }
-.appearance-colors-advanced > summary > svg { width: 14px; height: 14px; transform: rotate(-90deg); transition: transform var(--duration-base) var(--easing-standard); }
+.appearance-colors-advanced > summary > svg { width: 14px; height: 14px; transform: rotate(-90deg); transition: transform var(--transition-fast); }
 .appearance-colors-advanced[open] > summary > svg { transform: rotate(0); }
 .appearance-contrast-control { display: flex; align-items: center; height: 36px; min-width: 12rem; gap: 10px; }
 .appearance-contrast-value { width: 36px; text-align: end; font-size: var(--text-sm); color: var(--text-primary); font-variant-numeric: tabular-nums; }
@@ -74,8 +74,9 @@
 .appearance-font-picker { width: max-content; max-width: 144px; }
 .appearance-font-style-picker { width: max-content; max-width: 144px; }
 .appearance-segmented { display: inline-flex; align-items: center; gap: 2px; }
-.appearance-segmented button { min-height: 28px; padding: 4px 10px; border: 0; border-radius: 999px; background: transparent; color: var(--text-secondary); font: inherit; cursor: pointer; }
-.appearance-segmented button[aria-checked="true"] { background: var(--surface-hover); color: var(--text-primary); }
+.appearance-segmented button { min-height: 28px; padding: 4px 10px; border: 0; border-radius: 999px; background: transparent; color: var(--text-secondary); font: inherit; font-size: var(--text-chrome); line-height: 18px; cursor: pointer; }
+.appearance-segmented button:hover { color: var(--text-primary); }
+.appearance-segmented button[aria-checked="true"] { background: var(--codex-background-secondary-soft-alpha); color: var(--text-primary); font-weight: var(--fw-medium); }
 .settings-appearance-advanced > .settings-appearance-advanced-trigger { width: 100%; justify-content: space-between; }
 .settings-appearance-advanced-trigger > span { display: inline-flex; align-items: center; gap: 5px; }
 .settings-appearance-advanced-trigger > span > svg { transform: rotate(-90deg); transition: transform var(--transition-fast); }

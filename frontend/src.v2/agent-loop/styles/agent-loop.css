@@ -19,7 +19,21 @@
 /* ── Turn / Process / Work & Reply areas ─────────────────────────────── */
 
 .agent-loop-turn {
+  display: flex;
+  flex-direction: column;
+  gap: var(--conversation-item-gap, 16px);
   color: var(--text-primary);
+}
+
+.agent-loop-work-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--conversation-item-gap, 16px);
+  min-width: 0;
+}
+
+.agent-loop-work-items > .agent-loop-timeline {
+  padding-top: 0;
 }
 
 .assistant-proposed-plan {
@@ -65,16 +79,10 @@
   color: var(--text-secondary);
 }
 
-/* Reply area: 与折叠的进程时间线之间留出顶部间距，让主回答读作一级内容。 */
-.agent-loop-reply-area {
-  margin-top: 4px;
-}
-
 /* The aggregate diff is the durable outcome of file mutations. It lives
    after the reply and remains rendered even when the work timeline collapses. */
 .agent-loop-diff-area {
   width: 100%;
-  margin-top: 4px;
 }
 
 /* 进程容器在 chat-turn 内被拉平（宽高/间距由 ui-polish 接管），这里只去边框与底色。 */
@@ -238,7 +246,8 @@
 .chat-turn-process-stack.agent-loop-timeline {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
+  min-width: 0;
   padding: 8px 0 0;
   border: 0;
   border-radius: 0;
@@ -380,23 +389,20 @@
   color: var(--text-muted);
 }
 
-/* Nested record cards do not add hierarchy once the cell owns the single
-   disclosure frame. Keep separators in the content itself only where a
-   command/output or diff needs them. */
-.agent-loop-process-cell .activity-cell-expanded {
+/* Tool records share their evidence frame; file diffs own their cards. */
+.agent-loop-process-cell .activity-cell-expanded:not(.activity-cell-file-change-expanded) {
   margin: 4px 0 6px;
 }
 
 .agent-loop-process-cell .activity-cell-tool-detail-card,
-.agent-loop-process-cell .activity-cell-change-card,
-.agent-loop-process-cell .activity-cell-artifact-card {
+.agent-loop-process-cell .activity-cell-artifact-card:not(.activity-cell-image-view-card) {
   border: 0;
   border-radius: 0;
   background: transparent;
   box-shadow: none;
 }
 
-.agent-loop-process-cell .activity-cell-artifact-button {
+.agent-loop-process-cell .activity-cell-artifact-button:not(.activity-cell-image-view-button) {
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -404,29 +410,6 @@
 
 .agent-loop-process-cell .activity-cell-error-detail {
   padding-left: 0;
-}
-
-.activity-cell-change-disclosure {
-  display: flex;
-  align-items: center;
-  flex: 1;
-  gap: 6px;
-  min-width: 0;
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.activity-cell-change-disclosure:disabled {
-  cursor: default;
-}
-
-.activity-cell-change-disclosure svg {
-  flex-shrink: 0;
 }
 
 .agent-loop-process-cell :is(.activity-cell-failure-summary, .exec-cell-failure-summary) {
@@ -474,17 +457,13 @@
 .agent-loop-process-cell :is(
   .activity-cell-tool-record-target,
   .activity-cell-change-card-path,
-  .activity-cell-inline-output,
-  .activity-cell-output-pre,
   .activity-cell-detail-row,
   .activity-cell-detail-path,
   .activity-cell-plan-summary,
   .activity-cell-plan-step,
   .activity-cell-error-label,
-  .activity-cell-error-pre,
   .exec-cell-expanded-heading,
-  .exec-cell-shell-label,
-  .exec-cell-output-pre
+  .exec-cell-shell-label
 ) {
   font-size: var(--text-sm);
 }
@@ -504,10 +483,6 @@
 }
 
 .agent-loop-diff-area .diff-cell-title {
-  font-size: var(--text-sm);
-}
-
-.agent-loop-diff-area .diff-cell-file-path {
   font-size: var(--text-sm);
 }
 
@@ -595,36 +570,10 @@
 }
 
 /* 回答正文的字号/行高由 ui-polish 统一为全站正文刻度(--mc-font-reading/1.62),
-   不再单独放大一档——对话区与全局保持一致。仅保留字色与字重。 */
+   不再单独放大一档——对话区与全局保持一致。正文继承界面字重。 */
 .agent-loop-answer-cell .assistant-cell-content,
 .agent-loop-answer-cell .md-prose {
   color: var(--text-primary);
-  font-weight: var(--fw-regular);
-}
-
-/* ── Reduced motion ──────────────────────────────────────────────────── */
-
-@media (prefers-reduced-motion: reduce) {
-  html:not([data-reduced-motion="false"]) .agent-loop-timeline-group-work[data-processing="true"] > .agent-loop-timeline-group-title .agent-loop-timeline-group-live-title,
-  html:not([data-reduced-motion="false"]) .agent-loop-process-cell .activity-cell-main-button[data-processing="true"],
-  html:not([data-reduced-motion="false"]) .agent-loop-process-cell .exec-cell-header-button[data-processing="true"],
-  html:not([data-reduced-motion="false"]) .agent-loop-process-cell .status-notice-cell[data-processing="true"] .status-notice-title,
-  html:not([data-reduced-motion="false"]) .agent-loop-process-cell .context-compaction-cell[data-processing="true"] > span,
-  html:not([data-reduced-motion="false"]) .agent-loop-process-cell .thinking-cell[data-processing="true"]:not(.thinking-cell-live) {
-    color: var(--text-primary);
-    background: none;
-    -webkit-text-fill-color: currentColor;
-    animation: none;
-  }
-
-  html:not([data-reduced-motion="false"]) .agent-loop-process-cell .thinking-cell.thinking-cell-live[data-processing="true"],
-  html:not([data-reduced-motion="false"]) .agent-loop-thinking-status[data-processing="true"] {
-    color: var(--text-muted);
-    background: none;
-    -webkit-text-fill-color: currentColor;
-    animation: none;
-  }
-
 }
 
 .agent-loop-timeline-group {
@@ -827,15 +776,6 @@
 
 .agent-loop-open-work-group .agent-loop-timeline-group-items {
   margin-left: 0;
-}
-
-/* Expanded group records are static; only the live group header owns sheen. */
-.agent-loop-timeline-group-work .agent-loop-process-cell .activity-cell-main-button[data-processing="true"],
-.agent-loop-timeline-group-work .agent-loop-process-cell .exec-cell-header-button[data-processing="true"] {
-  background: none;
-  background-clip: border-box;
-  -webkit-text-fill-color: currentColor;
-  animation: none;
 }
 
 .agent-loop-open-work-group > .agent-loop-timeline-group {

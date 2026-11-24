@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent } from "react";
 import { ChevronRight, LoaderCircle } from "../../lib/icons";
 import { useI18n } from "../../i18n";
@@ -104,7 +104,7 @@ export function ConversationFilesTreeBody({ owner, connected, tree, entries = tr
   const revealedPathRef = useRef<string | null>(null);
   const focused = useRef(false);
   useEffect(() => { revealedPathRef.current = null; }, [tree.activePath]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!connected || !tree.activePath || revealedPathRef.current === tree.activePath) return;
     const row = treeRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
     if (row?.dataset.browserPath !== tree.activePath) return;
@@ -154,15 +154,18 @@ export function ConversationFilesTreeBody({ owner, connected, tree, entries = tr
         }}
         onContextMenu={onContextMenu ? event => { event.preventDefault(); if (connected) onContextMenu(entry, event); } : undefined}
         style={{ paddingLeft: 3 + depth * 11 }}>
+        {depth > 0 && <span className="mc-file-tree-guides" aria-hidden="true">
+          {Array.from({ length: depth }, (_, level) => <span key={level} className="mc-file-tree-guide" style={{ left: 3 + level * 11 + 8 }} />)}
+        </span>}
         {entry.is_dir
           ? <ChevronRight size={16} aria-hidden="true" style={{ transform: open ? "rotate(90deg)" : undefined, transition: "transform var(--transition-fast)" }} />
           : <span className="mc-file-tree-file-icon" aria-hidden="true">{fileIcon(entry.name, { size: 16 })}</span>}
         <span className="mc-file-tree-label">{entry.name}</span>
+        {tree.loading.has(entry.path) && <LoaderCircle size={14} className="animate-spin" aria-label={t("正在加载 {v0}", { v0: entry.name })} />}
         {status && <span className="mc-file-tree-change" aria-label={t(status === "added" ? "已添加" : status === "deleted" ? "已删除" : "已修改")}>
           {status === "added" ? <FileAddedIcon size={20} /> : status === "deleted" ? <FileDeletedIcon size={20} /> : <FileModifiedIcon size={20} />}
         </span>}
         {entry.is_dir && containsChange?.(entry) && <span className="mc-file-tree-change-dot" aria-hidden="true" />}
-        {tree.loading.has(entry.path) && <LoaderCircle size={14} className="animate-spin" aria-label={t("正在加载 {v0}", { v0: entry.name })} />}
       </div>
       {entry.is_dir && open && <div role="group">{renderEntries(tree.directories[entry.path]?.entries ?? NO_ENTRIES, depth + 1)}</div>}
     </div>;

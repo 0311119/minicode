@@ -74,14 +74,16 @@ export function projectChatTurnToAgentLoop(
     answerIsStreaming: Boolean(activeAnswerCell) || Boolean(turn.finalAnswerCell?.isStreaming),
     hasCompleteFinalAnswer,
     hasProcessContent:
-      committedCells.length > 0
+      committedCells.some((cell) => cell.kind !== "diff")
       || Boolean(turn.toolPage?.remaining)
       || turn.status === "interrupted"
       || (turn.status === "streaming" && (!answerCell || activeAnswerCell?.source === "pending")),
     durationMs,
     startedAt: turn.startedAt,
     failureMessage: turn.finalAnswerCell?.failureMessage
-      || turn.committedCells.find((cell) => cell.kind === "error")?.message,
+      || (turn.status === "failed"
+        ? turn.committedCells.find((cell) => cell.kind === "error")?.message
+        : undefined),
     processDetailMode,
     // Detail mode controls the visible trace, not the completion boundary.
     initialProcessExpanded: !hasCompleteFinalAnswer,

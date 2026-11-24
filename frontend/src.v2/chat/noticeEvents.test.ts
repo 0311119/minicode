@@ -353,18 +353,13 @@ describe("handleNoticeEvent", () => {
     expect(state.workingDirectory).toBe("C:\\Desktop\\RAG");
     expect(state.conversations[0].workspaceRoot).toBe("C:\\Desktop\\MiniCode");
     expect(state.conversations[0].worktreePath).toBe("C:\\Desktop\\RAG");
-    expect(sendClientCommand).toHaveBeenCalledTimes(4);
+    expect(sendClientCommand).toHaveBeenCalledTimes(3);
     expect(vi.mocked(sendClientCommand).mock.calls.map(([command]) => command.type)).toEqual([
       "diff.git_working_tree",
       "diff.git_staged",
-      "git.pr_status",
       "scheduler.list",
     ]);
-    expect(sendClientCommand).toHaveBeenCalledWith({
-      type: "git.pr_status",
-      conversation_id: "conv-active",
-      workspace_root: "C:\\Desktop\\RAG",
-    });
+    expect(sendClientCommand).not.toHaveBeenCalledWith(expect.objectContaining({ type: "git.pr_status" }));
     expect(sendClientCommand).toHaveBeenCalledWith({
       type: "scheduler.list",
       conversation_id: "conv-active",

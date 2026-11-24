@@ -3,18 +3,20 @@ import { composerWindowOwnerId } from "../stores/composer-drafts";
 import { workspaceRootsEqual } from "../lib/workspace-path";
 import { currentDictationPreferences, openDictationProviderSettings } from "../lib/dictation-preferences";
 import { dictationPreferencesOf, type DictationPreferences } from "../lib/workbench-preferences";
-import { fetchVoiceService, saveDictationRecording, transcribeDictationRecording, type VoiceServiceStatus } from "../protocol/voice";
+import { fetchVoiceService, saveDictationRecording, transcribeDictationRecording, type DictationRecording, type VoiceServiceStatus } from "../protocol/voice";
 import { pushToast } from "../overlays/ToastContainer";
 
 export type DictationTarget = { kind: "composer"; conversationId: string | null; workspaceRoot: string; windowOwnerId: string }
   | { kind: "side"; id: string; workspaceRoot: string; windowOwnerId: string }
-  | { kind: "external"; token: string; insert: (text: string) => Promise<boolean> };
+  | { kind: "external"; token: string; insert: (text: string) => Promise<boolean> }
+  | { kind: "trial"; token: string; insert: (text: string) => Promise<boolean>; onError: (message: string, retry?: () => Promise<void>) => void };
 export type DictationState = { phase: "idle" | "checking" | "recording" | "transcribing" | "save-error"; seconds: number; level: number };
+export type DictationConfirmation = { confirmed: boolean; result: Promise<boolean> };
 type StopReason = "saved" | "cancelled" | "interrupted";
 type Capture = {
   target: DictationTarget; preferences: DictationPreferences; preferencesReady: boolean; request: AbortController; chunks: Blob[];
   service?: VoiceServiceStatus; recorder?: MediaRecorder; stream?: MediaStream; meter?: AudioContext;
-  timer?: ReturnType<typeof setInterval>; startedAt: number; durationMs?: number; reason?: StopReason;
+  timer?: ReturnType<typeof setInterval>; startedAt: number; durationMs?: number; reason?: StopReason; confirmation?: DictationConfirmation; minimumDurationMs: number; waveform?: Uint8Array;
 };
 const listeners = new Set<() => void>();
 let state: DictationState = { phase: "idle", seconds: 0, level: 0 };
@@ -49,19 +51,36 @@ function releaseAudio(current: Capture) {
   void meter?.close();
 }
 
+async function retryTrialTranscription(current: Capture, target: Extract<DictationTarget, { kind: "trial" }>, record: DictationRecording) {
+  if (capture) return;
+  capture = current; current.request = new AbortController(); current.reason = "saved";
+  publish({ phase: "transcribing", seconds: 0, level: 0 });
+  try {
+    const text = await transcribeDictationRecording(record.id, current.service!, current.preferences.speechModel,
+      current.preferences.dictationDictionary, current.request.signal);
+    if (current.request.signal.aborted) return;
+    if (!await target.insert(text)) throw new Error("原输入目标已变化，转写结果已保存在最近的听写中。");
+  } catch (error) { if (!current.request.signal.aborted) throw error; }
+  finally {
+    historyChanged();
+    if (capture === current) { capture = null; publish({ phase: "idle", seconds: 0, level: 0 }); }
+  }
+}
+
 async function saveAndTranscribe(current: Capture) {
   releaseAudio(current);
   publish({ phase: "transcribing", level: 0 });
   const audio = new Blob(current.chunks, { type: current.recorder!.mimeType });
   if (!audio.size) { capture = null; publish({ phase: "idle" }); return; }
   let saved = false;
+  let record: DictationRecording | undefined;
   persistenceError = undefined;
   try {
     const target = current.target;
-    const record = await saveDictationRecording(audio, { language: current.preferences.speechLanguage,
+    record = await saveDictationRecording(audio, { language: current.preferences.speechLanguage,
       duration_ms: current.durationMs!, status: current.reason ?? "interrupted",
       conversation_id: target.kind === "composer" ? target.conversationId ?? "" : target.kind === "side" ? target.id : "",
-      workspace_root: target.kind !== "external" ? target.workspaceRoot : "" });
+      workspace_root: target.kind === "composer" || target.kind === "side" ? target.workspaceRoot : "" });
     saved = true;
     historyChanged();
     if (current.reason !== "saved" || current.request.signal.aborted) return;
@@ -69,7 +88,9 @@ async function saveAndTranscribe(current: Capture) {
       current.preferences.dictationDictionary, current.request.signal);
     historyChanged();
     if (current.request.signal.aborted) return;
-    if (target.kind === "external") await target.insert(text);
+    if (target.kind === "external" || target.kind === "trial") {
+      if (!await target.insert(text)) throw new Error("原输入目标已变化，转写结果已保存在最近的听写中。");
+    }
     else if (target.kind === "side") {
       const owner = useAppStore.getState();
       const side = owner.sideChats[target.id];
@@ -86,7 +107,11 @@ async function saveAndTranscribe(current: Capture) {
   } catch (error) {
     historyChanged();
     if (!saved) persistenceError = error;
-    if (!saved || !current.request.signal.aborted) pushToast(error instanceof Error ? error.message : String(error), "error");
+    if (current.target.kind === "trial" && (!saved || !current.request.signal.aborted)) {
+      const target = current.target, retained = record;
+      target.onError(error instanceof Error ? error.message : String(error), retained && current.service
+        ? () => retryTrialTranscription(current, target, retained) : () => dictationController.retrySave());
+    } else if (!saved || !current.request.signal.aborted) pushToast(error instanceof Error ? error.message : String(error), "error");
   } finally {
     if (capture === current) {
       if (saved) { capture = null; publish({ phase: "idle", seconds: 0, level: 0 }); }
@@ -99,8 +124,9 @@ export const dictationController = {
   subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
   getSnapshot: () => state,
   getTarget: () => capture?.target,
+  getWaveform: () => capture?.waveform,
   hasPendingAudio: () => capture !== null,
-  retrySave() { if (capture && state.phase === "save-error") void saveAndTranscribe(capture); },
+  retrySave(): Promise<void> { return capture && state.phase === "save-error" ? saveAndTranscribe(capture) : Promise.resolve(); },
   async settle() {
     if (!capture) return;
     this.stop("interrupted");
@@ -114,7 +140,7 @@ export const dictationController = {
       listeners.add(check); check();
     });
   },
-  async start(target: DictationTarget | undefined = composerDictationTarget()) {
+  async start(target: DictationTarget | undefined = composerDictationTarget(), confirmation?: DictationConfirmation) {
     if (!watchingOwner) {
       useAppStore.subscribe(() => this.ownerChanged());
       window.addEventListener("dictation:service-changed", event => {
@@ -126,13 +152,22 @@ export const dictationController = {
     if (capture) return;
     if (!target) { pushToast("无法确认侧聊所属的工作区，请重新选择该侧聊。", "error"); return; }
     const current: Capture = { target, preferences: dictationPreferencesOf(useAppStore.getState().workbenchPreferences), preferencesReady: false,
-      request: new AbortController(), chunks: [], startedAt: 0 };
+      request: new AbortController(), chunks: [], startedAt: 0, confirmation, minimumDurationMs: confirmation === undefined ? 0 : 250 };
     capture = current; publish({ phase: "checking", seconds: 0, level: 0 });
+    if (confirmation) void confirmation.result.then(confirmed => {
+      if (capture !== current || current.reason) return;
+      confirmation.confirmed = confirmed;
+      if (!confirmed) this.stop("cancelled");
+    }).catch(error => {
+      if (capture === current) this.stop("cancelled");
+      pushToast(error instanceof Error ? error.message : String(error), "error");
+    });
     try {
       const preferences = await currentDictationPreferences();
       if (capture !== current || current.request.signal.aborted) return;
       current.preferences = preferences; current.preferencesReady = true;
       if (!preferences.speechEnabled || !preferences.speechModel.trim()) {
+        if (target.kind === "trial") target.onError("在提供商设置中填写音频转录模型以使用听写。");
         capture = null; publish({ phase: "idle" }); await openDictationProviderSettings(); return;
       }
       const service = await fetchVoiceService(preferences.speechProvider, preferences.speechModel, current.request.signal);
@@ -149,6 +184,7 @@ export const dictationController = {
       meter.createMediaStreamSource(stream).connect(analyser); await meter.resume();
       if (capture !== current || current.request.signal.aborted) { releaseAudio(current); return; }
       const samples = new Uint8Array(analyser.fftSize);
+      current.waveform = samples;
       current.startedAt = Date.now();
       current.timer = setInterval(() => {
         analyser.getByteTimeDomainData(samples);
@@ -159,14 +195,24 @@ export const dictationController = {
       recorder.onstop = () => {
         current.durationMs ??= Math.max(0, Date.now() - current.startedAt);
         current.reason ??= "interrupted";
+        if (current.confirmation && !current.confirmation.confirmed || current.reason === "saved" && current.durationMs < current.minimumDurationMs) {
+          releaseAudio(current);
+          if (capture === current) { capture = null; publish({ phase: "idle", seconds: 0, level: 0 }); }
+          return;
+        }
         void saveAndTranscribe(current);
       };
-      recorder.onerror = () => { this.stop("interrupted"); pushToast("录音中断，请检查麦克风后重试。", "error"); };
+      recorder.onerror = () => {
+        this.stop("interrupted");
+        if (target.kind === "trial") target.onError("录音中断，请检查麦克风后重试。");
+        else pushToast("录音中断，请检查麦克风后重试。", "error");
+      };
       recorder.start(); publish({ phase: "recording" });
     } catch (error) {
       releaseAudio(current);
       if (capture === current) { capture = null; publish({ phase: "idle" }); }
-      if (!current.request.signal.aborted) pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (!current.request.signal.aborted && target.kind === "trial") target.onError(error instanceof Error ? error.message : String(error));
+      else if (!current.request.signal.aborted) pushToast(error instanceof Error ? error.message : String(error), "error");
     }
   },
   stop(reason: StopReason = "saved") {

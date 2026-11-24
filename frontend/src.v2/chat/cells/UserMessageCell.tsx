@@ -1,20 +1,14 @@
 import { useI18n } from "../../i18n";
-import { Clock3, Copy, RotateCcw, X } from "lucide-react";
-import { Folder } from "../../lib/icons";
-import { fileIcon } from "../../lib/file-icons";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type React from "react";
+import { Clock3, Folder, X } from "../../lib/icons";
+import { useCallback, useContext, useMemo, useRef, useState } from "react";
 import type { UserMessageCellState } from "./cellTypes";
 import {
   commandResultSucceeded,
-  sendClientCommand,
   sendClientCommandAwaitResult,
 } from "../../protocol/ws-outbox";
 import { useAppStore } from "../../stores";
 import { getWebSocket } from "../../hooks/useWebSocket";
-import { artifactResourceUrl } from "../../lib/artifact-resource";
 import { openAttachmentPreview, openLocalFilePreview } from "../openAttachmentPreview";
-import { buildInterruptCommand } from "../../lib/interrupt-command";
 import { pushToast } from "../../overlays/ToastContainer";
 import { MessageQuote } from "../components/MessageQuote";
 import { contextReferenceLabel, openContextReference } from "../contextReferenceActions";
@@ -23,36 +17,54 @@ import { useTranscriptSearch } from "../TranscriptSearchContext";
 import { DiffCommentAttachments } from "../../composer/DiffCommentAttachments";
 import { restoreRetainedComposerInput } from "../../composer/retainedComposerInputs";
 import { composerReferenceTextParts, type InlineComposerReference } from "../../composer/composer-references";
+import { UserImageAttachments } from "../components/UserImageAttachments";
+import { userAttachmentFileIcon } from "../components/user-attachment-icons";
+import { DelegatedUserMessageContent, DelegatedUserMessageSource } from "./DelegatedUserMessage";
+import { UserMessageText, type UserMessageTextHandle } from "./UserMessageText";
+import { ReplyActionIcon } from "../../components/ReplyActionIcon";
+import { copyContent } from "../../lib/clipboard";
+import { normalizePromptClipboardText } from "../../lib/markdown-clipboard";
+import { editableUserMessage, submitEditedUserMessage } from "../editUserMessage";
+import { TranscriptReadingContext, useTranscriptReadingPreference } from "../transcriptReadingState";
+import { UserMessageEditor, type UserMessageEditDraft } from "./UserMessageEditor";
 import { currentSettingsHost } from "../../protocol/settings-host";
 import { useUserMessageFormat } from "../useUserMessageFormat";
 import { MarkdownRenderer, renderPromptFileReference } from "../messages/MarkdownRenderer";
 import { UserMessagePlainText } from "./UserMessagePlainText";
 
-const COLLAPSE_CHAR_THRESHOLD = 900;
-const COLLAPSE_LINE_THRESHOLD = 14;
-
 export function UserMessageCell({
   cell,
   isTranscriptMode = false,
   conversationId,
+  turnId,
   workspaceRoot,
 }: {
   cell: UserMessageCellState;
   isTranscriptMode?: boolean;
   conversationId?: string;
+  turnId?: string;
   workspaceRoot?: string;
 }) {
   const { t: tr } = useI18n();
   const isConnected = useAppStore((s) => s.isConnected);
   const [copied, setCopied] = useState(false);
-  const [expansionPreference, setExpanded] = useState(false);
-  const expanded = useTranscriptSearch() || expansionPreference;
+  const copyPending = useRef(false);
+  const copyContentRef = useRef<UserMessageTextHandle>(null);
+  const transcriptSearch = useTranscriptSearch();
   const [cancelPending, setCancelPending] = useState(false);
-  const recallMessage = useAppStore((s) => s.recallMessage);
   const ownerConversationId = String(conversationId || "").trim();
   const { format: messageFormat, isPending: formatPending } = useUserMessageFormat(currentSettingsHost().id,
-    cell.messageSource?.kind === "scheduled_task" ? null : cell.id, cell.localComposerFormat);
-  const canRecall = useAppStore((s) => !ownerConversationId || s.conversationId === ownerConversationId);
+    cell.messageSource?.kind === "codex_delegation" || cell.messageSource?.kind === "scheduled_task" ? null : cell.id,
+    cell.localComposerFormat);
+  const canEdit = useAppStore(state => !isTranscriptMode && Boolean(editableUserMessage(state, ownerConversationId, cell.id, turnId)));
+  const canRestoreInput = useAppStore(state => Boolean(state.retainedComposerInputs[cell.id])
+    && (!ownerConversationId || state.conversationId === ownerConversationId));
+  const editDraftKey = `user-message-edit:${cell.id}`;
+  const editPreferences = useContext(TranscriptReadingContext);
+  const [editDraft, setEditDraft, editDraftChanged, clearEditDraft] = useTranscriptReadingPreference<UserMessageEditDraft | null>(editDraftKey, null);
+  const editDraftRef = useRef(editDraft);
+  editDraftRef.current = editDraft;
+  const editing = canEdit && editDraft !== null;
   const retainedFailure = useAppStore(s => isTranscriptMode ? undefined : s.retainedComposerInputs[cell.id]?.message.failureMessage);
   const livePendingInput = useAppStore(s => Boolean(s.retainedComposerInputs[cell.id]?.unconfirmed && !s.retainedComposerInputs[cell.id]?.recovered));
   const recoveredUnconfirmedInput = useAppStore(s => Boolean(s.retainedComposerInputs[cell.id]?.unconfirmed && s.retainedComposerInputs[cell.id]?.recovered));
@@ -80,38 +92,41 @@ export function UserMessageCell({
   }, [cancelPending, cell.id, cell.queueMessageId, ownerConversationId, tr]);
 
   const copy = useCallback(() => {
-    navigator.clipboard.writeText(cell.content).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1200);
+    if (copyPending.current) return;
+    copyPending.current = true;
+    const renderedContent = copyContentRef.current?.readClipboard();
+    const prompt = normalizePromptClipboardText(cell.content.trim());
+    const content = renderedContent ? {
+      "text/plain": prompt,
+      "text/html": cell.messageSource?.kind === "codex_delegation" || messageFormat === "markdown" ? renderedContent["text/html"]
+        : '<div style="white-space: pre-wrap">' + renderedContent["text/html"] + "</div>",
+    } : prompt;
+    copyContent(content, tr("消息")).then(succeeded => {
+      if (succeeded) {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1500);
+      }
+    }).finally(() => {
+      copyPending.current = false;
     });
-  }, [cell.content]);
+  }, [cell.content, cell.messageSource?.kind, messageFormat, tr]);
 
-  const recall = useCallback(async () => {
-    const state = useAppStore.getState();
-    if (state.retainedComposerInputs[cell.id]) { restoreRetainedComposerInput(cell.id); return; }
-    const requestConversationId = ownerConversationId || state.conversationId;
-    if (!requestConversationId || state.conversationId !== requestConversationId) return;
-    const index = state.messages.findIndex((item) => item.id === cell.id);
-    const removeCount = index >= 0 ? state.messages.length - index : 1;
-    const { showConfirm } = await import("../../overlays/DialogService");
-    const ok = await showConfirm({
-      title: tr("撤回消息"),
-      message: tr("将这条输入退回编辑框？当前视图中的 {v0} 条消息将被移除。", { v0: removeCount }),
-      confirmLabel: tr("撤回"),
-      danger: removeCount > 1 || state.isStreaming,
-    });
-    if (!ok) return;
-    const latest = useAppStore.getState();
-    if (latest.conversationId !== requestConversationId) return;
-    if (latest.isStreaming) {
-      const sent = sendClientCommand(buildInterruptCommand(latest));
-      if (!sent) return;
-      pushToast(tr("已请求停止，请在本轮结束后再撤回。"), "info", 3000);
-      return;
-    }
-    const recalled = await recallMessage(cell.id);
-    if (recalled) queueMicrotask(() => window.dispatchEvent(new Event("composer:focus")));
-  }, [cell.id, ownerConversationId, recallMessage, tr, tr]);
+  const changeEditDraft = useCallback((draft: UserMessageEditDraft) => {
+    editDraftChanged.current = true;
+    editDraftRef.current = draft;
+    setEditDraft(draft);
+  }, [editDraftChanged, setEditDraft]);
+  const beginEdit = useCallback(() => {
+    if (!editableUserMessage(useAppStore.getState(), ownerConversationId, cell.id, turnId)) return;
+    if (editDraftRef.current === null) changeEditDraft({ message: cell.content.trim(), format: messageFormat! });
+  }, [cell.content, cell.id, ownerConversationId, turnId, messageFormat, changeEditDraft]);
+  const submitEdit = useCallback(async (draft: UserMessageEditDraft) => {
+    await submitEditedUserMessage({ conversationId: ownerConversationId, messageId: cell.id, turnId: turnId!,
+      message: draft.message.trim(), userMessageFormat: draft.format, onAccepted: () => {
+        const current = (editPreferences ? editPreferences.get(editDraftKey) : editDraftRef.current) as UserMessageEditDraft | null | undefined;
+        if (current?.message === draft.message && current.document === draft.document && current.format === draft.format) clearEditDraft(null);
+      } });
+  }, [cell.id, ownerConversationId, turnId, editPreferences, editDraftKey, clearEditDraft]);
 
   const openFilePreview = useCallback((
     attachment: NonNullable<UserMessageCellState["attachments"]>[number],
@@ -144,20 +159,17 @@ export function UserMessageCell({
   const visibleContent = displayContent.trim();
   const ordinaryRefs = cell.contextRefs?.filter(ref => ref.kind !== "diff_comment") ?? [];
   const diffComments = cell.contextRefs?.flatMap(ref => ref.kind === "diff_comment" ? [ref.comment] : []) ?? [];
-  const collapsible = Boolean(visibleContent) && (
-    displayContent.length > COLLAPSE_CHAR_THRESHOLD
-    || displayContent.split(/\r\n|\r|\n/).length > COLLAPSE_LINE_THRESHOLD
-  );
-
-  useEffect(() => {
-    setExpanded(false);
-  }, [cell.id, cell.content]);
+  const imageAttachments = cell.attachments?.filter(attachment => attachment.type.startsWith("image/") && (attachment.artifactId || attachment.dataUrl)) ?? [];
+  const fileAttachments = cell.attachments?.flatMap((attachment, index) => !attachment.type.startsWith("image/") && (attachment.artifactId || attachment.dataUrl) ? [{ attachment, index }] : []) ?? [];
+  const unavailableAttachments = cell.attachments?.flatMap((attachment, index) => !attachment.artifactId && !attachment.dataUrl ? [{ attachment, index }] : []) ?? [];
 
   if (formatPending) return null;
 
   return (
-    <div className="user-cell-wrap" data-message-id={cell.id} title={recoveredUnconfirmedInput ? tr("未确认发送") : retainedFailure}>
-      {cell.messageSource?.kind === "scheduled_task" ? (
+    <div className="user-cell-wrap" data-message-id={cell.id} data-message-source={cell.messageSource?.kind} title={recoveredUnconfirmedInput ? tr("未确认发送") : retainedFailure}>
+      {cell.messageSource?.kind === "codex_delegation" ? (
+        <DelegatedUserMessageSource sourceThreadId={cell.messageSource.sourceThreadId} />
+      ) : cell.messageSource?.kind === "scheduled_task" ? (
         <div
           className="user-cell-source"
           data-message-source="scheduled_task"
@@ -167,74 +179,76 @@ export function UserMessageCell({
           <span>{tr("定时任务")}</span>
         </div>
       ) : null}
-      {Boolean(ordinaryRefs.length) && (
-        <div className="user-cell-attachments" aria-label={tr("消息上下文")}>
-          {ordinaryRefs.map((ref, index) => (
-            <button type="button" key={ref.kind + ":" + ref.path + ":" + index} className="user-cell-attachment-chip"
-              onClick={() => openContextReference(ref, ownerConversationId)}
-              disabled={!["file", "folder", "url", "browser_annotation"].includes(ref.kind)}
-              aria-label={tr("打开引用 {v0}", { v0: contextReferenceLabel(ref) })}
-              title={ref.kind === "browser_annotation" ? ref.url + "\n" + ref.note : ref.path}>
-              {ref.kind === "folder" ? <Folder size={15} className="user-cell-attachment-file-icon" aria-hidden="true" />
-                : fileIcon(ref.kind === "skill" ? "SKILL.md" : ref.name, { size: 15, className: "user-cell-attachment-file-icon" })}
-              <span>{(ref.kind === "folder" ? "" : ref.kind === "skill" ? "$" : "@") + contextReferenceLabel(ref)}</span>
-            </button>
+      {imageAttachments.length > 0 && (
+        <div className={`user-cell-attachments user-cell-images${visibleContent ? "" : " user-cell-attachments-only"}`}>
+          <div className="user-cell-attachment-track">
+            <UserImageAttachments attachments={imageAttachments} conversationId={ownerConversationId} isConnected={isConnected} sessionId={getWebSocket()?.sessionId} />
+          </div>
+        </div>
+      )}
+      {fileAttachments.length > 0 && (
+        <div className={`user-cell-attachments user-cell-files${visibleContent ? "" : " user-cell-attachments-only"}`}>
+          {fileAttachments.map(({ attachment, index }) => (
+            <span key={attachmentKey(attachment, index)} className="user-cell-attachment-file" data-composer-attachment-pill>
+              <button type="button" className="user-cell-attachment-file-trigger" aria-label={attachment.name}
+                title={tr("预览 {v0}", { v0: attachment.name })} onClick={() => openFilePreview(attachment, index)} />
+              <span className="user-cell-attachment-file-row">
+                <span className="user-cell-attachment-file-leading">{userAttachmentFileIcon(attachment.name, { size: 24, className: "user-cell-attachment-file-icon" }, attachment.type)}</span>
+                <span className="user-cell-attachment-file-copy">
+                  <span className="user-cell-attachment-file-name">{attachment.name}</span>
+                  <span className="user-cell-attachment-file-subtitle">
+                    <span className="user-cell-attachment-file-extension">{fileExtension(attachment.name)}</span>
+                    <span className="user-cell-attachment-file-open">{tr("打开文件")}</span>
+                  </span>
+                </span>
+              </span>
+            </span>
           ))}
         </div>
       )}
-      <DiffCommentAttachments comments={diffComments} />
-      {cell.attachments && cell.attachments.length > 0 && (
-        <div className={`user-cell-attachments${visibleContent ? "" : " user-cell-attachments-only"}`}>
-          {cell.attachments.map((attachment, index) => {
-            const previewable = Boolean(attachment.artifactId || attachment.dataUrl);
-                const isImage = attachment.type.startsWith("image/");
-            return previewable ? (
-              <button
-                key={attachmentKey(attachment, index)}
-                type="button"
-                    className={isImage ? "user-cell-attachment-image" : "user-cell-attachment-chip user-cell-attachment-chip-button"}
-                aria-label={attachment.name}
-                onClick={() => openFilePreview(attachment, index)}
-                title={tr("预览 {v0}", { v0: attachment.name })}
-              >
-                    {isImage ? <UserAttachmentImage artifactId={attachment.artifactId} dataUrl={attachment.dataUrl}
-                      name={attachment.name} conversationId={ownerConversationId} sessionId={getWebSocket()?.sessionId} isConnected={isConnected} />
-                  : <>{fileIcon(attachment.name, { size: 18, className: "user-cell-attachment-file-icon" })}<span>{attachment.name}</span></>}
-              </button>
-            ) : (
-              <span key={attachmentKey(attachment, index)} className="user-cell-attachment-chip">
-                {fileIcon(attachment.name, { size: 15, className: "user-cell-attachment-file-icon" })}
-                <span>{attachment.name}</span>
-              </span>
-            );
-          })}
+      {Boolean(ordinaryRefs.length || unavailableAttachments.length) && (
+        <div className={`user-cell-attachments user-cell-references${visibleContent ? "" : " user-cell-attachments-only"}`} aria-label={tr("消息上下文")}>
+          <div className="user-cell-attachment-track">
+          {ordinaryRefs.map((ref, index) => (
+            <button type="button" key={ref.kind + ":" + ref.path + ":" + index} className="user-cell-attachment-chip" data-composer-attachment-pill
+              onClick={["file", "folder", "url", "browser_annotation"].includes(ref.kind) ? () => openContextReference(ref, ownerConversationId) : undefined}
+              tabIndex={["file", "folder", "url", "browser_annotation"].includes(ref.kind) ? undefined : -1}
+              data-interactive={["file", "folder", "url", "browser_annotation"].includes(ref.kind) || undefined}
+              aria-label={tr("打开引用 {v0}", { v0: contextReferenceLabel(ref) })}
+              title={ref.kind === "browser_annotation" ? ref.url + "\n" + ref.note : ref.path}>
+              {ref.kind === "folder" ? <Folder size={14} className="user-cell-attachment-file-icon" aria-hidden="true" />
+                : userAttachmentFileIcon(ref.kind === "skill" ? "SKILL.md" : ref.name, { size: 14, className: "user-cell-attachment-file-icon" })}
+              <span>{contextReferenceLabel(ref)}</span>
+            </button>
+          ))}
+          {unavailableAttachments.map(({ attachment, index }) => (
+            <button key={attachmentKey(attachment, index)} type="button" tabIndex={-1} className="user-cell-attachment-chip" data-composer-attachment-pill>
+              {userAttachmentFileIcon(attachment.name, { size: 14, className: "user-cell-attachment-file-icon" }, attachment.type)}
+              <span>{attachment.name}</span>
+            </button>
+          ))}
+          </div>
         </div>
       )}
+      <DiffCommentAttachments comments={diffComments} />
       {cell.quotedMessage && <div className="user-cell-quote"><MessageQuote message={cell.quotedMessage} /></div>}
-      {(visibleContent || cell.queueState) && <div className="edit-bubble-wrap">
-        <div className={`user-cell-bubble${messageFormat === "markdown" ? " md-prose" : ""}`}>
-          {visibleContent ? (
-            <>
-              <div
-                className={`user-cell-content${messageFormat === "markdown" ? " user-cell-markdown-content" : ""}${collapsible && !expanded ? " user-cell-content-collapsed" : ""}`}
-                data-collapsed={collapsible && !expanded ? "true" : "false"}
-              >
-                {messageFormat === "markdown" ? <MarkdownRenderer content={displayContent}
-                  conversationId={ownerConversationId || undefined} workspaceRoot={workspaceRoot} />
-                  : <UserMessagePlainText text={displayContent.replaceAll("](codex-text-link://", "](")}
-                    renderLink={link => renderPromptFileReference(link, { conversationId: ownerConversationId || undefined, workspaceRoot })} />}
-              </div>
-              {collapsible ? (
-                <button
-                  type="button"
-                  className="user-cell-expand-button"
-                  aria-expanded={expanded}
-                  onClick={() => setExpanded((value) => !value)}
-                >
-                  {expanded ? tr("收起消息") : tr("展开消息")}
-                </button>
-              ) : null}
-            </>
+      {(visibleContent || cell.queueState || !isTranscriptMode) && <div className="user-cell-text-group">
+      {editing ? <UserMessageEditor draft={editDraft} conversationId={ownerConversationId} workspaceRoot={workspaceRoot}
+        allowEmptyMessage={Boolean(cell.attachments?.length || cell.contextRefs?.length || cell.quotedMessage)}
+        onDraftChange={changeEditDraft} onCancel={() => clearEditDraft(null)} onSubmit={submitEdit} />
+      : (visibleContent || cell.queueState) && <div className="edit-bubble-wrap">
+        <div className="user-cell-bubble" data-user-message-bubble>
+          {visibleContent && cell.messageSource?.kind === "codex_delegation" ? (
+            <DelegatedUserMessageContent ref={copyContentRef} key={cell.id} text={displayContent} forceExpanded={transcriptSearch}
+              conversationId={ownerConversationId || undefined} workspaceRoot={workspaceRoot} />
+          ) : visibleContent ? (
+            <UserMessageText ref={copyContentRef} key={cell.id} text={displayContent} forceExpanded={transcriptSearch}
+              className={messageFormat === "markdown" ? "user-cell-markdown-content md-prose" : undefined}>
+              {messageFormat === "markdown" ? text => <MarkdownRenderer content={text}
+                conversationId={ownerConversationId || undefined} workspaceRoot={workspaceRoot} />
+                : text => <UserMessagePlainText text={text.replaceAll("](codex-text-link://", "](")}
+                  renderLink={link => renderPromptFileReference(link, { conversationId: ownerConversationId || undefined, workspaceRoot })} />}
+            </UserMessageText>
           ) : null}
           {cell.queueState ? (
             <div className="user-cell-queue-status" data-status={cell.queueState}>
@@ -248,33 +262,33 @@ export function UserMessageCell({
           ) : null}
         </div>
       </div>}
-      {!isTranscriptMode && <div className="user-cell-actions">
-        <button type="button" onClick={copy} title={copied ? tr("已复制") : tr("复制消息")} aria-label={copied ? tr("已复制") : tr("复制消息")} className="cell-action-btn">
-          <Copy size={14} />
-        </button>
+      {!isTranscriptMode && !editing && <div className="user-cell-actions">
+        {visibleContent && <button type="button" onClick={copied ? undefined : copy} title={copied ? tr("已复制") : tr("复制消息")} aria-label={copied ? tr("已复制") : tr("复制消息")} className="cell-action-btn">
+          <ReplyActionIcon name={copied ? "copied" : "copy"} size={16} />
+        </button>}
         {cell.queueState === "queued" ? (
           <button type="button" onClick={() => void cancelQueuedMessage()} disabled={cancelPending} aria-busy={cancelPending} title={tr("取消排队消息")} aria-label={tr("取消排队消息")} className="cell-action-btn">
             <X size={14} />
           </button>
-        ) : canRecall ? (
-          <button type="button" onClick={recall} disabled={livePendingInput} title={tr("撤回到输入框编辑")} aria-label={tr("撤回到输入框")} className="cell-action-btn user-cell-edit-action">
-            <RotateCcw size={14} />
-            <span>{tr("编辑")}</span>
+        ) : canRestoreInput ? (
+          <button type="button" onClick={() => restoreRetainedComposerInput(cell.id)} disabled={livePendingInput}
+            title={tr("撤回到输入框编辑")} aria-label={tr("撤回到输入框")} className="cell-action-btn">
+            <ReplyActionIcon name="edit" size={16} />
+          </button>
+        ) : canEdit ? (
+          <button type="button" onClick={beginEdit} title={tr("编辑消息")} aria-label={tr("编辑消息")} className="cell-action-btn">
+            <ReplyActionIcon name="edit" size={16} />
           </button>
         ) : null}
+      </div>}
       </div>}
     </div>
   );
 }
 
-function UserAttachmentImage({ artifactId, dataUrl, name, conversationId, sessionId, isConnected }: {
-  artifactId?: string; dataUrl?: string; name: string; conversationId: string; sessionId?: string; isConnected: boolean;
-}) {
-  const imageUrl = useMemo(() => artifactResourceUrl({ artifactId, conversationId, sessionId,
-    source: "attachment", originalUrl: dataUrl, isConnected,
-  }), [artifactId, dataUrl, conversationId, sessionId, isConnected]);
-  return imageUrl ? <img src={imageUrl} alt={name} loading="lazy" />
-    : <>{fileIcon(name, { size: 18, className: "user-cell-attachment-file-icon" })}<span>{name}</span></>;
+function fileExtension(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot <= 0 || dot === name.length - 1 ? "" : name.slice(dot + 1).toUpperCase();
 }
 
 function attachmentKey(

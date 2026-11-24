@@ -89,7 +89,7 @@ describe("user input, model context and durable display", () => {
     useAppStore.setState({ messages: [restored], conversationMessages: { A: [restored] } });
     render(<UserMessageCell cell={projectMessagesToTurns([restored], false)[0].userCell!} conversationId="A" isTranscriptMode />);
     expect(document.querySelectorAll(".user-cell-content .composer-inline-reference")).toHaveLength(0);
-    expect(document.querySelector(".user-cell-content")!.textContent).toBe("123");
+    await waitFor(() => expect(document.querySelector(".user-cell-content")?.textContent).toBe("123"));
     expect(document.querySelectorAll(".user-cell-attachments .user-cell-attachment-chip")).toHaveLength(3);
     expect(document.querySelector(".user-cell-attachments")!.textContent).toContain("电脑");
     expect(document.querySelector(".user-cell-attachments")!.textContent).toContain("Playwright CLI Skill");
@@ -99,11 +99,11 @@ describe("user input, model context and durable display", () => {
     expect(useAppStore.getState()).toMatchObject({ draft: display, selectedMentions: [references[0], references[2]], selectedSkills: [references[1]] });
   });
 
-  it("keeps a references-only input above the transcript bubble without showing serialized wrappers or an empty bubble", () => {
+  it("keeps a references-only input above the transcript bubble without showing serialized wrappers or an empty bubble", async () => {
     const reference = { kind: "plugin" as const, name: "电脑", configName: "computer-use@runtime", path: "plugin://computer-use@runtime" };
     const [message] = hydrateMessages([{ id: "only-reference", role: "user", content: composerReferenceMarkdown(reference), context_refs: [reference] }]);
     render(<UserMessageCell cell={projectMessagesToTurns([message], false)[0].userCell!} conversationId="unlisted-history-owner" isTranscriptMode />);
-    expect(document.querySelector(".user-cell-attachments")!.textContent).toContain("电脑");
+    await waitFor(() => expect(document.querySelector(".user-cell-attachments")?.textContent).toContain("电脑"));
     expect(document.querySelector(".user-cell-bubble")).toBeNull();
     expect(document.querySelector('img[src*="/api/plugins/asset"]')).toBeNull();
   });
@@ -121,7 +121,7 @@ describe("user input, model context and durable display", () => {
     useAppStore.setState({ messages: [restored], conversationMessages: { A: [restored] } });
     const turn = projectMessagesToTurns([restored], false)[0];
     render(<UserMessageCell cell={turn.userCell!} conversationId="A" isTranscriptMode />);
-    fireEvent.click(screen.getByRole("button", { name: "查看 1 条评论" }));
+    fireEvent.click(await screen.findByRole("button", { name: "查看 1 条评论" }));
     expect(screen.getByRole("region", { name: "Diff 评论预览" }).textContent).toContain("100-103");
     expect(screen.getByText("L")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "移除所有 Diff 评论" })).toBeNull();
@@ -143,7 +143,7 @@ describe("user input, model context and durable display", () => {
     expect(restored.attachmentRefs?.[0]).toMatchObject({ inputSource: "pasted_text", sourceCharCount: 12 });
   });
 
-  it("keeps an explicit empty display for reference-only input", () => {
+  it("keeps an explicit empty display for reference-only input", async () => {
     expect(sendChatMessage({ displayContent: "", backendContent: "File reference: C:/A/main.ts",
       contextRefs: [refs[0]], conversationId: "A" })).toBe(true);
     expect(useAppStore.getState().messages[0].content).toBe("");
@@ -151,7 +151,7 @@ describe("user input, model context and durable display", () => {
     expect(restored.content).toBe("");
     const turn = projectMessagesToTurns([restored], false)[0];
     render(<UserMessageCell cell={turn.userCell!} conversationId="A" isTranscriptMode />);
-    expect(screen.getByLabelText("消息上下文").textContent).toContain("@main.ts");
+    expect((await screen.findByLabelText("消息上下文")).textContent).toContain("main.ts");
     expect(screen.queryByText(modelInput)).toBeNull();
     expect(screen.queryByRole("button", { name: "取消引用" })).toBeNull();
   });

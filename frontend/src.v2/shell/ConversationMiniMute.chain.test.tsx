@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { loadConversationMenu } from "./ConversationMenu";
 
 // These action suites use a ready interaction module; cold ownership is covered separately.
@@ -12,7 +13,7 @@ const native = vi.hoisted(() => ({
   changed: null as ((state: { mutedConversationIds: string[] }) => void) | null,
   unmute: vi.fn(async () => ({ mutedConversationIds: [] })), unsubscribe: vi.fn(),
 }));
-vi.mock("../desktop/runtime", async load => ({ ...await load<Record<string, unknown>>(), desktop: () => ({ pets: {
+vi.mock("../desktop/runtime", async load => ({ ...await load<Record<string, unknown>>(), desktop: () => ({ preferences: sidebarWidthHost, pets: {
   getState: async () => ({ mutedConversationIds: [] }), setNotificationMuted: native.unmute,
   onStateChanged: (callback: typeof native.changed) => { native.changed = callback; return native.unsubscribe; },
 } }) }));

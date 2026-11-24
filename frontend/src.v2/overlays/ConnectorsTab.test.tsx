@@ -777,6 +777,34 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     expect(screen.getAllByRole("textbox", { name: "环境变量名称" })).toHaveLength(1);
     expect(screen.getByRole("button", { name: "删除环境变量" })).toHaveProperty("disabled", true);
   });
+
+  it("surfaces real server phases without raw inline error text and restarts only connectable needing-attention servers", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const cssText = readFileSync(resolve(process.cwd(), "src.v2/overlays/ConnectorsTab.css"), "utf8");
+    expect(cssText).not.toContain("#root");
+    expect(cssText).toContain("var(--text-chrome)");
+    useAppStore.setState({
+      mcpServers: [
+        { name: "down", status: "error", phase: "failed", enabled: true, lastError: "connection refused" },
+        { name: "disabled-down", status: "error", phase: "failed", enabled: false, lastError: "disabled" },
+        { name: "pending-proj", status: "error", phase: "failed", source: "project", approvalStatus: "pending" },
+        { name: "flaky", status: "reconnecting", phase: "reconnecting" },
+      ],
+    });
+    render(<ConnectorsTab />);
+    expect(screen.getAllByText("连接出错").some(node => node.getAttribute("title") === "connection refused")).toBe(true);
+    expect(screen.getByText("等待审批")).toBeTruthy();
+    expect(screen.getByText("正在重新连接")).toBeTruthy();
+    const restart = screen.getByRole("button", { name: "重启" });
+    fireEvent.click(restart);
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1));
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(
+      { type: "mcp.restart", name: "down" },
+      "mcp.restart",
+      { timeoutMs: 300_000 },
+    );
+  });
 });
 
 

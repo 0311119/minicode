@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { OfficialAgentModelPicker } from "./OfficialAgentModelPicker";
 import { useAppStore } from "../stores";
+import { notifyOfficialAgentsChanged } from "../hooks/useOfficialAgentSelection";
 const mocks = vi.hoisted(() => ({ fetch: vi.fn(), toast: vi.fn(), sessionId: "session-one" }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: mocks.sessionId }) }));
 vi.mock("../protocol/api", async original => ({ ...await original<typeof import("../protocol/api")>(), apiBase: () => "http://fixture.test", fetchWithTimeout: mocks.fetch }));
@@ -70,4 +71,24 @@ it("reads only while the conversation is visible and disables changing models du
   act(() => useAppStore.setState({ settingsOpen: true }));
   expect(mocks.fetch.mock.calls[0][1].signal.aborted).toBe(true);
   expect(mocks.fetch).toHaveBeenCalledOnce();
+});
+
+it.each(["disabled", "removed"])("keeps a %s official account attached with an actionable unavailable state", async reason => {
+  mocks.fetch.mockResolvedValueOnce(response({ ...selection(), unavailable_reason: reason })); view();
+  const button = await screen.findByRole("button", { name: /Codex · Alpha · 不可用/ });
+  expect(button).toHaveProperty("disabled", true);
+  expect(button.getAttribute("title")).toContain(reason === "removed" ? "账号已移除" : "账号已停用");
+  expect(screen.queryByRole("button", { name: "API model picker" })).toBeNull();
+  fireEvent.click(button);
+  expect(mocks.fetch).toHaveBeenCalledOnce();
+});
+
+it("refreshes the current binding after an account change and retires the listener when hidden", async () => {
+  mocks.fetch.mockResolvedValueOnce(response(selection())).mockResolvedValueOnce(response({ ...selection("alpha", "Renamed account"), unavailable_reason: "removed" })); view();
+  await screen.findByRole("button", { name: /Codex · Alpha/ });
+  act(notifyOfficialAgentsChanged);
+  await screen.findByRole("button", { name: /Renamed account · Alpha · 不可用/ });
+  act(() => useAppStore.setState({ modelsOpen: true }));
+  act(notifyOfficialAgentsChanged);
+  expect(mocks.fetch).toHaveBeenCalledTimes(2);
 });

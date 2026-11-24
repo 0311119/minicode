@@ -1,12 +1,13 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../stores";
 import { DiffCell } from "./DiffCell";
 import type { DiffCellState } from "./cellTypes";
 import { TranscriptReadingContext } from "../transcriptReadingState";
 import * as attachmentPreview from "../openAttachmentPreview";
+import { LanguageProvider } from "../../i18n";
 
 const cell: DiffCellState = {
   kind: "diff",
@@ -21,91 +22,107 @@ const cell: DiffCellState = {
   createdAt: 1,
 };
 
-function diffText(text: string): HTMLElement[] {
-  return [...document.querySelectorAll(".inline-diff-render-scope")]
-    .flatMap(host => within(host.shadowRoot!.firstElementChild as HTMLElement).queryAllByText(text));
-}
-
 describe("DiffCell", () => {
-  beforeEach(() => useAppStore.setState({ workingDirectory: "", activeEditorPath: null, diffReview: null }));
+  beforeEach(() => useAppStore.setState({ workingDirectory: "", conversationId: null, activeEditorPath: null, diffReview: null, workspaceFileTabs: [] }));
   afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-  it("renders a collapsed final card with review and revert actions", () => {
+  it("renders completed file rows that open review without an inline disclosure", () => {
     const { container } = render(<DiffCell cell={cell} />);
     expect(screen.getByText("已编辑 2 个文件")).toBeTruthy();
     expect(container.querySelectorAll(".diff-file-section")).toHaveLength(2);
-    expect(diffText("oldA")).toHaveLength(0);
-    expect(diffText("newA")).toHaveLength(0);
-    expect(diffText("newB")).toHaveLength(0);
+    expect(container.querySelector(".inline-diff")).toBeNull();
     expect(screen.getByRole("button", { name: "查看变更" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "撤销" })).toBeTruthy();
-    expect(container.querySelectorAll('.diff-file-toggle[aria-expanded="false"]')).toHaveLength(2);
-    expect(container.querySelectorAll(".diff-file-section")).toHaveLength(2);
+    expect(container.querySelector(".diff-file-toggle")).toBeNull();
+    expect(container.querySelector(".diff-file-section-body")).toBeNull();
     expect(container.querySelectorAll(".diff-file-section-header")).toHaveLength(2);
-    expect(container.querySelectorAll(".diff-file-section-header > .diff-file-path-controls > .diff-cell-file-path")).toHaveLength(2);
+    expect(container.querySelectorAll("button.diff-file-section-header > span.diff-cell-file-path")).toHaveLength(2);
   });
 
-  it("updates the same completed file row and static count without replaying animation history", () => {
-    const { container, rerender } = render(<DiffCell cell={cell} />);
+  it("names a single edited file and formats completed totals in the active locale", () => {
+    const single: DiffCellState = {
+      ...cell,
+      files: [{ ...cell.files[0], path: "/review-workspace/src/nested/a.ts", additions: 1234, deletions: 1000 }],
+      summary: { added: 1234, deleted: 1000, modifiedFiles: 1 },
+    };
+    const { container } = render(<LanguageProvider locale="en-US">
+      <DiffCell cell={single} conversationId="owner" workspaceRoot="/review-workspace" />
+    </LanguageProvider>);
+    expect(screen.getByText("Edited a.ts")).toBeTruthy();
+    expect(container.querySelector(".diff-file-section")).toBeNull();
+    expect(container.querySelector(".diff-cell-files")).toBeNull();
+    expect(container.querySelectorAll(".diff-cell-hover-anchor")).toHaveLength(1);
+    expect(container.querySelector(".diff-cell-header-stats .diff-cell-added")?.textContent).toBe("+1,234");
+    expect(container.querySelector(".diff-cell-header-stats .diff-cell-removed")?.textContent).toBe("-1,000");
+    fireEvent.click(screen.getByRole("button", { name: "查看这一轮的变更" }));
+    expect(useAppStore.getState().diffReview).toMatchObject({ conversationId: "owner", workspaceRoot: "/review-workspace",
+      selectedPath: "src/nested/a.ts", diff: single.files[0].patch, mode: "view" });
+  });
+
+  it("updates completed totals while preserving the expanded file list", () => {
+    const files = Array.from({ length: 5 }, (_, index) => ({ ...cell.files[0], path: `src/${index}.ts` }));
+    const summary = { added: 5, deleted: 5, modifiedFiles: 5 };
+    const { container, rerender } = render(<DiffCell cell={{ ...cell, files, summary }} />);
     const firstRow = container.querySelector(".diff-file-section");
     const count = firstRow?.querySelector(".diff-cell-added");
-    expect(count?.textContent).toBe("+1");
+    fireEvent.click(screen.getByRole("button", { name: "再显示 2 个文件" }));
+    expect(container.querySelectorAll(".diff-file-section")).toHaveLength(5);
+    expect(firstRow?.querySelector(".diff-cell-added")?.textContent).toBe("+1");
     expect(count?.hasAttribute("data-animating")).toBe(false);
     rerender(<DiffCell cell={{
       ...cell,
-      files: [{ ...cell.files[0], additions: 3 }, cell.files[1]],
-      summary: { ...cell.summary, added: 4 },
+      files: [{ ...files[0], additions: 3 }, ...files.slice(1)],
+      summary: { ...summary, added: 7 },
     }} />);
     expect(container.querySelector(".diff-file-section")).toBe(firstRow);
     expect(firstRow?.querySelector(".diff-cell-added")).toBe(count);
-    expect(count?.textContent).toBe("+3");
+    expect(screen.getByRole("button", { name: "收起文件列表" }).getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelectorAll(".diff-file-section")).toHaveLength(5);
+    expect(container.querySelector(".inline-diff")).toBeNull();
+    expect(firstRow?.querySelector(".diff-cell-added")?.textContent).toBe("+3");
+    expect(container.querySelector(".diff-cell-header-stats .diff-cell-added")?.textContent).toBe("+7");
+    expect(container.querySelector(".rolling-number-column")).toBeNull();
     expect(count?.querySelector(".rolling-number-old")).toBeNull();
     expect(count?.hasAttribute("data-animating")).toBe(false);
   });
 
-  it("expands each file independently without opening review", () => {
-    render(<DiffCell cell={cell} />);
-    expect(screen.getByText("src/a.ts")).toBeTruthy();
-    expect(diffText("oldA")).toHaveLength(0);
-    expect(diffText("newA")).toHaveLength(0);
-    const disclosure = screen.getByRole("button", { name: "展开 src/a.ts 的差异" });
-    fireEvent.focus(disclosure);
-    expect(document.querySelector(".diff-cell-hover-preview")).toBeNull();
-    fireEvent.click(disclosure);
-    expect(diffText("oldA")).toHaveLength(1);
-    expect(diffText("newA")).toHaveLength(1);
-    expect(diffText("newB")).toHaveLength(0);
-    expect(useAppStore.getState().diffReview).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "展开 src/b.ts 的差异" }));
-    expect(diffText("newB")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "收起 src/a.ts 的差异" }));
-    expect(diffText("oldA")).toHaveLength(0);
-    expect(diffText("newA")).toHaveLength(0);
-    expect(diffText("newB")).toHaveLength(1);
+  it("opens the row's real patch when clicking its statistics", () => {
+    const { container } = render(<DiffCell cell={cell} conversationId="owner" workspaceRoot="/review-workspace" />);
+    fireEvent.click(container.querySelectorAll(".diff-file-section-header .diff-cell-stats")[1]);
+    expect(useAppStore.getState().diffReview).toMatchObject({ conversationId: "owner", workspaceRoot: "/review-workspace",
+      selectedPath: "src/b.ts", diff: cell.files[1].patch, mode: "view" });
+    expect(container.querySelector(".diff-file-section-body")).toBeNull();
+    expect(container.querySelector(".diff-cell-hover-preview")).toBeNull();
   });
 
-  it("retains file disclosure after a virtual row remount without borrowing another transcript's choice", () => {
+  it("retains the expanded file list after a virtual row remount without borrowing another transcript's choice", () => {
     const reading = new Map<string, unknown>();
+    const files = Array.from({ length: 5 }, (_, index) => ({ ...cell.files[0], path: `src/${index}.ts` }));
     const mount = (preferences = reading) => render(<TranscriptReadingContext.Provider value={preferences}>
-      <DiffCell cell={cell} conversationId="A" />
+      <DiffCell cell={{ ...cell, files }} conversationId="A" />
     </TranscriptReadingContext.Provider>);
     let view = mount();
-    fireEvent.click(screen.getByRole("button", { name: "展开 src/b.ts 的差异" }));
+    fireEvent.click(screen.getByRole("button", { name: "再显示 2 个文件" }));
+    expect(view.container.querySelectorAll(".diff-file-section")).toHaveLength(5);
     view.unmount();
     view = mount(new Map());
-    expect(diffText("newB")).toHaveLength(0);
+    expect(view.container.querySelectorAll(".diff-file-section")).toHaveLength(3);
     view.unmount();
-    mount();
-    expect(diffText("newB")).toHaveLength(1);
-    expect(diffText("newA")).toHaveLength(0);
+    view = mount();
+    expect(view.container.querySelectorAll(".diff-file-section")).toHaveLength(5);
+    expect(screen.getByRole("button", { name: "收起文件列表" }).getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("allows disclosure in a read-only transcript without review or revert actions", () => {
-    render(<DiffCell cell={cell} showActions={false} />);
+  it("keeps the file list readable without adding review, revert or inline disclosure actions", () => {
+    const files = Array.from({ length: 5 }, (_, index) => ({ ...cell.files[0], path: `src/${index}.ts` }));
+    const { container } = render(<DiffCell cell={{ ...cell, files }} showActions={false} />);
     expect(screen.queryByRole("button", { name: "查看变更" })).toBeNull();
     expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "展开 src/a.ts 的差异" }));
-    expect(diffText("newA")).toHaveLength(1);
+    expect(container.querySelector(".diff-file-toggle")).toBeNull();
+    expect(container.querySelector("button.diff-file-section-header")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "再显示 2 个文件" }));
+    expect(container.querySelectorAll(".diff-file-section")).toHaveLength(5);
+    expect(useAppStore.getState().diffReview).toBeNull();
   });
 
   it("shows three files by default and can fold the remaining file rows again", () => {
@@ -123,7 +140,8 @@ describe("DiffCell", () => {
     render(<DiffCell cell={cell} conversationId="owner" workspaceRoot="/review-workspace" />);
     fireEvent.click(screen.getByRole("button", { name: "src/b.ts" }));
     expect(useAppStore.getState().diffReview).toMatchObject({ conversationId: "owner", workspaceRoot: "/review-workspace", selectedPath: "src/b.ts", diff: cell.files[1].patch, mode: "view" });
-    expect(screen.getByRole("button", { name: "展开 src/b.ts 的差异" }).getAttribute("aria-expanded")).toBe("false");
+    expect(useAppStore.getState().diffReview?.files).toMatchObject(cell.files.map(file => ({ path: file.path, patch: file.patch })));
+    expect(document.querySelector(".diff-file-toggle")).toBeNull();
   });
 
   it.each(["metaKey", "ctrlKey"] as const)("opens the source file with %s without switching to review", modifier => {
@@ -132,11 +150,11 @@ describe("DiffCell", () => {
     fireEvent.click(screen.getByRole("button", { name: "src/b.ts" }), { [modifier]: true });
     expect(preview).toHaveBeenCalledWith({ path: "src/b.ts", workspaceRoot: "/review-workspace", conversationId: "owner", isPreview: false });
     expect(useAppStore.getState().diffReview).toBeNull();
-    expect(screen.getByRole("button", { name: "展开 src/b.ts 的差异" }).getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector(".diff-file-section-body")).toBeNull();
   });
 
   it("pins modified file opens to the captured review owner while preserving the selected diff", () => {
-    useAppStore.setState({ workingDirectory: "C:/Desktop/MiniCode", conversationId: "diff-owner", workspaceFileTabs: [], diffReview: null });
+    useAppStore.setState({ workingDirectory: "C:/Desktop/MiniCode", conversationId: "diff-owner", workspaceFileTabs: [], diffReview: null, draft: "保留未发送草稿" });
     render(<DiffCell cell={cell} />);
     fireEvent.click(screen.getByRole("button", { name: "src/b.ts" }));
     fireEvent.click(screen.getByRole("button", { name: "src/a.ts" }), { ctrlKey: true });
@@ -145,17 +163,33 @@ describe("DiffCell", () => {
       owner: { conversationId: "diff-owner", executionCwd: "C:/Desktop/MiniCode" } }]);
     expect(state.rightStackTab).toBe(`file:${state.workspaceFileTabs[0].id}`);
     expect(state.diffReview?.selectedPath).toBe("src/b.ts");
+    expect(state.draft).toBe("保留未发送草稿");
     fireEvent.click(screen.getByRole("button", { name: "src/b.ts" }), { metaKey: true });
     state = useAppStore.getState();
     expect(state.workspaceFileTabs).toMatchObject([{ path: "src/a.ts", open: true, isPreview: false },
       { path: "src/b.ts", open: true, isPreview: false, owner: { conversationId: "diff-owner" } }]);
     expect(state.rightStackTab).toBe(`file:${state.workspaceFileTabs[1].id}`);
     expect(state.diffReview?.selectedPath).toBe("src/b.ts");
+    expect(state.draft).toBe("保留未发送草稿");
   });
 
-  it("shows rename evidence as one file section", () => {
-    render(<DiffCell cell={{ ...cell, files: [{ path: "src/new.ts", oldPath: "src/old.ts", additions: 0, deletions: 0, changeType: "renamed" }], summary: { added: 0, deleted: 0, modifiedFiles: 1 } }} />);
-    expect(screen.getByText("old.ts → new.ts")).toBeTruthy();
+  it("shows a renamed file's current path in the final single-file title without a duplicate row", () => {
+    const { container } = render(<DiffCell cell={{ ...cell, files: [{ path: "src/new.ts", oldPath: "src/old.ts", additions: 0, deletions: 0, changeType: "renamed" }], summary: { added: 0, deleted: 0, modifiedFiles: 1 } }} />);
+    expect(screen.getByText("已编辑 new.ts")).toBeTruthy();
+    expect(container.querySelector(".diff-file-section")).toBeNull();
     expect(screen.queryByText("重命名")).toBeNull();
+  });
+
+  it("renders dimmed directory and primary filename parts with rotating overflow chevron", () => {
+    const files = Array.from({ length: 4 }, (_, index) => ({ ...cell.files[0], path: `src/nested/${index}.ts` }));
+    const { container } = render(<DiffCell cell={{ ...cell, files }} />);
+    const firstPath = container.querySelector(".diff-cell-file-path");
+    expect(firstPath?.querySelector(".diff-cell-file-dir")?.textContent).toBe("src/nested/");
+    expect(firstPath?.querySelector(".diff-cell-file-name")?.textContent).toBe("0.ts");
+    const moreBtn = screen.getByRole("button", { name: "再显示 1 个文件" });
+    const moreChevron = moreBtn.querySelector(".diff-cell-more-chevron");
+    expect(moreChevron?.getAttribute("data-expanded")).toBe("false");
+    fireEvent.click(moreBtn);
+    expect(moreChevron?.getAttribute("data-expanded")).toBe("true");
   });
 });

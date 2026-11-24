@@ -141,6 +141,7 @@ export const isQueueableWhenOffline = (cmd: ClientCommand): boolean => {
     || cmd.type === "session.restore"
     || cmd.type === "commands.list"
     || cmd.type === "skills.list"
+    || cmd.type === "runtime.capabilities.inspect"
   );
 };
 

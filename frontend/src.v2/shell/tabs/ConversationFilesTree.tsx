@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, LoaderCircle, Search } from "../../lib/icons";
+import { ChevronDown, ChevronRight, LoaderCircle, Search, X } from "../../lib/icons";
 import { ContextMenu } from "../../components/ContextMenu";
 import { uploadComposerFiles } from "../../composer/uploads";
 import { useDesktopPreferences } from "../../hooks/useDesktopPreferences";
@@ -16,6 +16,7 @@ import { saveBlobFile } from "../../lib/save-blob";
 import { pushToast } from "../../overlays/ToastContainer";
 import {
   type ConversationBrowserEntry,
+  type ConversationBrowserTree,
 } from "../../protocol/conversation-browser";
 import { fileWorkspaceComparisonOwner, readFileWorkspaceBranches, readFileWorkspaceChanges, readFileWorkspaceComparisonOriginal, readFileWorkspaceOriginal, searchFileWorkspace, workspaceFileAbsolutePath, type FileWorkspaceBranches } from "../../protocol/file-workspace";
 import { workspaceRequestPath } from "../../protocol/workspace-request-path";
@@ -29,9 +30,69 @@ import { fileSupportsComparison } from "../../lib/file-comparison";
 import { AllFileChangesIcon } from "../../panels/file-browser-icons";
 import "./ConversationFilesTree.css";
 
+type SearchMatchItem = { path: string; is_dir?: boolean };
+
 const NO_CHANGES: GitChangeFile[] = [];
+const NO_MATCHES: SearchMatchItem[] = [];
 const NO_LOADING = new Set<string>();
 const rootLabel = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+
+function buildFilteredFileTree(results: SearchMatchItem[], owner: WorkspaceFileOwner, basePath: string) {
+  const directories: Record<string, ConversationBrowserTree> = {};
+  const directoryPaths = new Set<string>();
+  const childKeys = new Map<string, Set<string>>();
+  const prefix = basePath === "." ? "" : `${basePath.replace(/\/$/, "")}/`;
+
+  const ensureDirectory = (dirPath: string) => {
+    if (!directories[dirPath]) {
+      directories[dirPath] = { workspace_root: owner.browserRoot, requested_path: dirPath, entries: [] };
+      childKeys.set(dirPath, new Set());
+    }
+  };
+  const pushEntry = (parentPath: string, entry: ConversationBrowserEntry) => {
+    ensureDirectory(parentPath);
+    const seen = childKeys.get(parentPath)!;
+    const key = `${entry.is_dir ? "d" : "f"}:${entry.path}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    directories[parentPath].entries.push(entry);
+  };
+
+  ensureDirectory(basePath);
+  for (const item of results) {
+    const normalized = item.path.replaceAll("\\", "/").replace(/\/+$/, "");
+    if (!normalized || (prefix && !normalized.startsWith(prefix))) continue;
+    const relative = prefix ? normalized.slice(prefix.length) : normalized;
+    if (!relative) continue;
+    const segments = relative.split("/").filter(Boolean);
+    if (segments.length === 0) continue;
+    let parent = basePath;
+    for (let index = 0; index < segments.length; index++) {
+      const isLeaf = index === segments.length - 1;
+      const isDir = !isLeaf || Boolean(item.is_dir);
+      const entryPath = parent === "." ? segments[index] : `${parent}/${segments[index]}`;
+      pushEntry(parent, {
+        name: segments[index],
+        path: entryPath,
+        is_dir: isDir,
+        size_bytes: null,
+        modified_at: "",
+        has_children: isDir,
+      });
+      if (!isLeaf) {
+        directoryPaths.add(entryPath);
+        ensureDirectory(entryPath);
+        parent = entryPath;
+      } else if (isDir) {
+        ensureDirectory(entryPath);
+      }
+    }
+  }
+  for (const directory of Object.values(directories)) {
+    directory.entries.sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name));
+  }
+  return { directories, directoryPaths };
+}
 
 function changedFileTree(files: GitChangeFile[], owner: WorkspaceFileOwner, root: string) {
   const directories: Record<string, { entries: ConversationBrowserEntry[]; workspace_root: string; requested_path: string }> = {};
@@ -75,8 +136,11 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
   const { targets: openTargets } = useDesktopPreferenceTargets(Boolean(menu));
   const filter = view.query;
   const setFilter = view.setQuery;
-  const [matches, setMatches] = useState<ConversationBrowserEntry[]>([]);
+  const isFiltering = filter.trim().length > 0;
+  const filterInputRef = useRef<HTMLInputElement>(null);
+  const [matches, setMatches] = useState<SearchMatchItem[]>(NO_MATCHES);
   const [filtering, setFiltering] = useState(false);
+  const [filterCollapsed, setFilterCollapsed] = useState<Set<string>>(() => new Set());
   const [rootMenu, setRootMenu] = useState<{ x: number; y: number } | null>(null);
   const gitOwnerKey = JSON.stringify([owner.scopeId, owner.conversationId, owner.environmentId, owner.executionCwd, owner.browserRoot, browserRoot]);
   const [ownComparison, setOwnComparison] = useState<{ key: string; value: FileWorkspaceBranches }>();
@@ -92,7 +156,8 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
   const changesKey = JSON.stringify([gitOwnerKey, selection, version, fileRevision, gitRefresh]);
   const changes = changeState?.key === changesKey ? changeState.files : NO_CHANGES;
   const matchFilePath = useMemo(() => createFilePathMatcher(filter), [filter]);
-  const changesTree = useMemo(() => changedFileTree(filter.trim() ? changes.filter(file => matchFilePath(file.path) > 0) : changes, owner, browserRoot), [changes, filter, matchFilePath, owner, browserRoot]);
+  const changesTree = useMemo(() => changedFileTree(isFiltering ? changes.filter(file => matchFilePath(file.path) > 0) : changes, owner, browserRoot), [changes, isFiltering, matchFilePath, owner, browserRoot]);
+  const filteredTree = useMemo(() => buildFilteredFileTree(matches, owner, basePath), [matches, owner, basePath]);
   const treeScroll = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => { treeScroll.current!.scrollTop = view.scrollTop; }, [gitOwnerKey]);
   const projects = useAppStore(state => state.conversations);
@@ -104,22 +169,20 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
   const projectRoots = [...new Set(projects.map(value => value.executionCwd || value.worktreePath || value.workspaceRoot).filter((value): value is string => Boolean(value)))];
 
   useEffect(() => { setMenu(null); }, [connected, gitOwnerKey]);
+  useEffect(() => { setFilterCollapsed(new Set()); }, [filter, gitOwnerKey]);
 
   useEffect(() => {
-    if (!filter.trim() || !connected || !owner.browserRoot) { setMatches([]); setFiltering(false); return; }
+    if (!isFiltering || !connected || !owner.browserRoot) { setMatches(NO_MATCHES); setFiltering(false); return; }
     const operation = new AbortController();
     setFiltering(true);
     setError(null);
     void searchFileWorkspace(owner, filter.trim(), operation.signal).then(page => {
       if (operation.signal.aborted) return;
-      const prefix = basePath === "." ? "" : `${basePath.replace(/\/$/, "")}/`;
-      setMatches(page.results.filter(value => !prefix || value.path.startsWith(prefix)).map(value => ({
-        name: value.path, path: value.path, is_dir: Boolean(value.is_dir), size_bytes: null, modified_at: "", has_children: false,
-      })));
+      setMatches(page.results);
     }).catch(reason => { if (!operation.signal.aborted) setError({ path: basePath, message: reason instanceof Error ? reason.message : String(reason) }); })
       .finally(() => { if (!operation.signal.aborted) setFiltering(false); });
     return () => operation.abort();
-  }, [filter, connected, owner.conversationId, owner.executionCwd, owner.browserRoot, basePath, version, fileRevision]);
+  }, [filter, isFiltering, connected, owner.conversationId, owner.executionCwd, owner.browserRoot, basePath, version, fileRevision]);
   useEffect(() => {
     if (!connected || !owner.browserRoot || comparison !== undefined) return;
     // The shared task browser root is a filesystem namespace, not this
@@ -210,10 +273,32 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
     setSelected: (next: Parameters<typeof tree.setSelected>[0]) => { view.setSelectedSection("changed"); tree.setSelected(next); },
     toggle: (entry: ConversationBrowserEntry) => view.setCollapsedChangedPaths(current => { const next = new Set(current); next.has(entry.path) ? next.delete(entry.path) : next.add(entry.path); return next; }),
   };
-  const allTree = { ...tree, selected: !sectioned || view.selectedSection === "all" || !changesTree.changes.has(tree.selected ?? "") ? tree.selected : null,
-    setSelected: (next: Parameters<typeof tree.setSelected>[0]) => { view.setSelectedSection("all"); tree.setSelected(next); },
-  };
-  const sectionHeader = (label: string, collapsed: boolean, setCollapsed: (value: boolean) => void, changed = false) =>
+  const allTree = isFiltering
+    ? { ...tree, directories: filteredTree.directories, loading: NO_LOADING,
+        expanded: new Set([...filteredTree.directoryPaths].filter(path => !filterCollapsed.has(path))),
+        selected: !sectioned || view.selectedSection === "all" || !changesTree.changes.has(tree.selected ?? "") ? tree.selected : null,
+        setSelected: (next: Parameters<typeof tree.setSelected>[0]) => { view.setSelectedSection("all"); tree.setSelected(next); },
+        toggle: (entry: ConversationBrowserEntry) => setFilterCollapsed(current => { const next = new Set(current); next.has(entry.path) ? next.delete(entry.path) : next.add(entry.path); return next; }),
+      }
+    : { ...tree, selected: !sectioned || view.selectedSection === "all" || !changesTree.changes.has(tree.selected ?? "") ? tree.selected : null,
+        setSelected: (next: Parameters<typeof tree.setSelected>[0]) => { view.setSelectedSection("all"); tree.setSelected(next); },
+      };
+  const allFilesStatus = filtering
+    ? { text: t("搜索中…"), title: t("正在加载文件…") }
+    : error
+      ? { text: t("不可用"), title: error.message }
+      : loading.has(basePath) && !directories[basePath]
+        ? { text: t("正在加载…"), title: t("正在加载文件…") }
+        : loading.size > 0 && directories[basePath]
+          ? { text: `${t("刷新")}…` }
+          : null;
+  const sectionHeader = (
+    label: string,
+    collapsed: boolean,
+    setCollapsed: (value: boolean) => void,
+    changed = false,
+    statusNote: { text: string; title?: string } | null = null,
+  ) =>
     <button type="button" role="treeitem" aria-level={1} aria-expanded={!collapsed} aria-selected={false} className="mc-file-tree-section" onClick={() => setCollapsed(!collapsed)}
       onKeyDown={event => {
         if (["Enter", " ", "ArrowLeft", "ArrowRight"].includes(event.key)) {
@@ -226,6 +311,7 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
           rows[next].focus();
         }
       }}><ChevronRight size={16} aria-hidden="true" style={{ transform: !collapsed ? "rotate(90deg)" : undefined }} /><span>{label}</span>
+      {statusNote && <span className="mc-file-tree-section-status" title={statusNote.title}>{statusNote.text}</span>}
       {changed && <span className="mc-file-tree-change-dot" aria-hidden="true" />}
     </button>;
   const status = (entry: ConversationBrowserEntry) => {
@@ -233,10 +319,15 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
     const value = changesTree.changes.get(entry.path)?.status;
     return value === "D" ? "deleted" : value === "A" || value === "C" || value === "U" ? "added" : value ? "modified" : undefined;
   };
+  const allEntries = isFiltering ? filteredTree.directories[basePath].entries : directories[basePath]?.entries;
   const failure = changeFailure?.key === changesKey ? changeFailure.message : gitFailure?.key === gitOwnerKey ? gitFailure.message : null;
-  const body = <section className="mc-file-tree">
+  const body = <section className="mc-file-tree" data-sectioned={sectioned ? "true" : undefined}>
     {renderFrame && navigationPosition === "tree" && rootOptions.length > 1 && rootNavigation}
-    <label className="mc-file-tree-filter"><Search size={16} /><input aria-label={t("筛选文件")} placeholder={t("筛选文件…")} value={filter} onChange={event => setFilter(event.target.value)} /></label>
+    <div className="mc-file-tree-filter">
+      <Search size={16} aria-hidden="true" />
+      <input ref={filterInputRef} aria-label={t("筛选文件")} placeholder={t("筛选文件…")} value={filter} onChange={event => setFilter(event.target.value)} />
+      {filter.length > 0 && <button type="button" className="mc-file-tree-filter-clear" aria-label={t("清除筛选")} onClick={() => { setFilter(""); filterInputRef.current?.focus(); }}><X size={14} /></button>}
+    </div>
     {git?.is_git_repo && <button type="button" className="mc-file-tree-all-changes" onClick={() => {
       const state = useAppStore.getState();
       state.openGitReview({ path: "", section: "working", workspaceRoot: browserRoot, conversationId: state.conversationId,
@@ -245,21 +336,22 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
     <div ref={treeScroll} className="mc-file-tree-scroll" onScroll={event => view.setScrollTop(event.currentTarget.scrollTop)}>
     {(filtering || loading.has(basePath) && !directories[basePath]) && <div className="mc-file-tree-loading" role="status" aria-label={t("正在加载文件…")}><LoaderCircle size={16} className="animate-spin" /></div>}
     {sectioned && <div role="tree" aria-label={t("文件")}>
-      {sectionHeader(t("已更改的文件"), view.changedCollapsed, view.setChangedCollapsed, changes.some(file => Boolean(file.status)))}
+      {sectionHeader(t("已更改的文件"), view.changedCollapsed, view.setChangedCollapsed, Array.from(changesTree.changes.values()).some(file => Boolean(file.status)))}
       {!view.changedCollapsed && <ConversationFilesTreeBody owner={owner} connected={connected} tree={changedTree} entries={changesTree.directories[basePath].entries}
-        asGroup depthOffset={1} consumeNavigation preserveFolderSelection={false} getChangeStatus={status} containsChange={entry => entry.is_dir && changesTree.directoryPaths.has(entry.path)}
+        asGroup depthOffset={1} consumeNavigation preserveFolderSelection={false}
+        getChangeStatus={status} containsChange={entry => entry.is_dir && changesTree.directoryPaths.has(entry.path)}
         onSelectFile={entry => openChangedFile(entry)} onKeepFile={entry => openChangedFile(entry, true)}
         onContextMenu={(entry, event) => setMenu({ entry, section: "changed", x: event.clientX, y: event.clientY })} />}
-      <div className="mc-file-tree-all-section">{sectionHeader(t("所有文件"), view.allCollapsed, view.setAllCollapsed)}
-        {!view.allCollapsed && <ConversationFilesTreeBody owner={owner} connected={connected} tree={allTree} entries={filter.trim() ? matches : directories[basePath]?.entries}
+      <div className="mc-file-tree-all-section">{sectionHeader(t("所有文件"), view.allCollapsed, view.setAllCollapsed, false, allFilesStatus)}
+        {!view.allCollapsed && <ConversationFilesTreeBody owner={owner} connected={connected} tree={allTree} entries={allEntries}
           asGroup depthOffset={1} consumeNavigation onSelectFile={entry => openFile(entry)} onKeepFile={entry => openFile(entry, true)}
           onContextMenu={(entry, event) => setMenu({ entry, section: "all", x: event.clientX, y: event.clientY })} />}
       </div>
     </div>}
-    {!sectioned && <ConversationFilesTreeBody owner={owner} connected={connected} tree={allTree} entries={filter.trim() ? matches : directories[basePath]?.entries}
+    {!sectioned && <ConversationFilesTreeBody owner={owner} connected={connected} tree={allTree} entries={allEntries}
       consumeNavigation onSelectFile={entry => openFile(entry)} onKeepFile={entry => openFile(entry, true)}
       onContextMenu={(entry, event) => setMenu({ entry, section: "all", x: event.clientX, y: event.clientY })} />}
-    {!filtering && (filter.trim() ? matches.length === 0 : directories[basePath]?.entries.length === 0) && <p style={{ margin: "4px 14px", color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>{t("未找到文件。")}</p>}
+    {!filtering && !error && (isFiltering ? filteredTree.directories[basePath].entries.length === 0 && (!sectioned || changesTree.directories[basePath].entries.length === 0) : directories[basePath]?.entries.length === 0) && <p style={{ margin: "4px 14px", color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>{t("未找到文件。")}</p>}
     {error && <div role="alert" className="mc-file-tree-error">{error.message}
       <button type="button" className="btn-ghost" disabled={!connected} onClick={() => void loadDirectory(error.path, controller.current!.signal)}>{t("重试")}</button></div>}
     {failure && <div role="alert" className="mc-file-tree-error">{failure}
@@ -275,7 +367,7 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
       { label: t("选择文件夹…"), onClick: () => { void pickWorkspaceDirectory().then(path => { if (path) onRootChange?.(path); }); } },
     ]} />}
     {menu && <ContextMenu position={{ x: menu.x, y: menu.y }} onClose={() => setMenu(null)} items={[
-      { label: t("打开"), onClick: () => { menu.entry.is_dir ? menu.section === "changed" ? changedTree.toggle(menu.entry) : toggle(menu.entry)
+      { label: t("打开"), onClick: () => { menu.entry.is_dir ? menu.section === "changed" ? changedTree.toggle(menu.entry) : isFiltering ? allTree.toggle(menu.entry) : toggle(menu.entry)
         : menu.section === "changed" ? openChangedFile(menu.entry) : openFile(menu.entry); } },
       ...(!menu.entry.is_dir ? [{ label: t("在 {v0} 中打开", { v0: fileTarget(menu.entry) === "system" ? t("默认应用") : openTargets?.fileOpenTargets.find(target => target.id === fileTarget(menu.entry))?.label ?? "MiniCode" }), onClick: () => void runFileAction(menu.entry, menu.section, "open-in") },
         ...(openTargets?.fileOpenTargets.some(target => !target.hidden) ? [{ label: t("文件打开方式"), submenu: openTargets.fileOpenTargets.filter(target => isNativeExternalFile(menu.entry.path) ? target.id === "system" || target.kind === "fileManager" : !target.hidden).map(target => ({

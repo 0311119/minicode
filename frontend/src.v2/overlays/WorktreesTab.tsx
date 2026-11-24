@@ -112,44 +112,71 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
     } catch (reason) { if (current()) setError(describeError(reason)); }
     finally { if (current()) { removalOperation.current = undefined; setRemoving(false); } }
   };
+  const commitRoot = () => {
+    if (root === null || !preferences) return;
+    if (root === preferences.worktree_root) {
+      setRoot(null);
+      return;
+    }
+    void save({ worktree_root: root });
+  };
+  const commitKeepCount = () => {
+    if (count === null || !preferences) return;
+    const trimmed = count.trim();
+    if (!trimmed) {
+      setCount(null);
+      return;
+    }
+    const numeric = Number(trimmed);
+    if (!Number.isFinite(numeric)) {
+      setCount(null);
+      return;
+    }
+    const nextCount = Math.max(1, Math.trunc(numeric));
+    if (nextCount === preferences.keep_count) {
+      setCount(null);
+      return;
+    }
+    void save({ keep_count: nextCount });
+  };
   const isEmpty = preferences !== null && trees.length === 0;
   const savedRepositoryCount = repositories.filter(row => row.preference !== null).length;
   const repositoryName = (row: RepositoryPreference) => row.repository.root.split(/[\\/]/).filter(Boolean).pop() || row.repository.root;
   const duplicateNames = new Set(repositories.map(repositoryName).filter((name, index, names) => names.indexOf(name) !== index));
   return <>
-    {error && <p role="alert">{error}</p>}
+    {error && <p className="settings-worktrees-error" role="alert">{error}</p>}
     <div className="settings-worktrees-content">
       <section className="settings-group"><h3 className="settings-group-title">{t("创建与清理")}</h3><div className="settings-card">
-        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("为编辑创建工作树")}</div><div className="settings-row-description">{t("MiniCode 可按需创建工作树，将它的编辑与你的编辑分开。")}</div></div>
+        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("为编辑创建工作树")}</div><div className="settings-row-description">{t("MiniCode 可按需创建工作树，将它的编辑与你的编辑分开。")}</div></div>
           <SelectMenu ariaLabel={t("为编辑创建工作树")} className="settings-select settings-worktrees-creation-select" align="end" disabled={!preferences || busy} value={preferences?.default_creation_preference ?? "ask"} onValueChange={value => { if (value !== preferences?.default_creation_preference) void save({ default_creation_preference: value as CreationPreference }); }}>
             {Object.entries(creationLabels).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
           </SelectMenu></div>
         {repositories.length > 0 && <div className="settings-worktrees-repository-rules">
-          <button type="button" className="settings-row settings-worktrees-repository-toggle" aria-expanded={repositoriesExpanded} aria-controls={repositoryListId} onClick={() => setRepositoriesExpanded(value => !value)}>
+          <button type="button" className="settings-row settings-row-compact settings-worktrees-repository-toggle" aria-expanded={repositoriesExpanded} aria-controls={repositoryListId} onClick={() => setRepositoriesExpanded(value => !value)}>
             <span className="settings-row-title">{savedRepositoryCount ? t("仓库规则 · 已保存 {count} 项", { count: savedRepositoryCount }) : t("仓库规则")}</span>{repositoriesExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
           </button>
           {repositoriesExpanded && <div id={repositoryListId}>{repositories.map(row => {
             const name = repositoryName(row), duplicate = duplicateNames.has(name), label = duplicate ? row.repository.root : name;
-            return <div key={row.repository.common_dir} className="settings-row settings-worktrees-repository-row"><div className="settings-row-copy"><div className="settings-row-title" title={row.repository.root}>{name}</div>{duplicate && <div className="settings-row-description">{row.repository.root}</div>}</div>
+            return <div key={row.repository.common_dir} className="settings-row settings-row-compact settings-worktrees-repository-row"><div className="settings-row-copy"><div className="settings-row-title" title={row.repository.root}>{name}</div>{duplicate && <div className="settings-row-description">{row.repository.root}</div>}</div>
               <div className="settings-worktrees-repository-actions">{row.preference !== null && <button type="button" className="settings-action-button" disabled={busy} aria-label={t("将 {repository} 重置为默认值", { repository: label })} onClick={() => void saveRepository(row, null)}>{t("重置")}</button>}
                 <SelectMenu ariaLabel={t("{repository} 的工作树偏好", { repository: label })} className="settings-select settings-worktrees-creation-select" align="end" disabled={busy} value={row.preference ?? "inherit"} onValueChange={value => { const preference = value === "inherit" ? null : value as CreationPreference; if (preference !== row.preference) void saveRepository(row, preference); }}>
                   <option value="inherit">{t("使用默认值")}</option>{Object.entries(creationLabels).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
                 </SelectMenu></div></div>;
           })}</div>}
         </div>}
-        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("工作树根目录")}</div><div className="settings-row-description">{t("MiniCode 创建托管工作树的目录。留空则使用默认位置。")}</div></div><input className="settings-git-prefix" aria-label={t("工作树根目录")} disabled={!preferences || busy} placeholder={preferences?.default_worktree_root} value={root ?? preferences?.worktree_root ?? ""} onChange={event => setRoot(event.target.value)} onBlur={() => { if (root !== null && root !== preferences!.worktree_root) void save({ worktree_root: root }); }} /></div>
-        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("创建工作树前始终获取上游更新")}</div><div className="settings-row-description">{t("通常会在常规 Git 操作中获取分支更新。开启后还会在每次新建工作树前获取。")}</div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("创建工作树前始终获取上游更新")} disabled={!preferences || busy} aria-checked={preferences?.upstream_refresh_mode === "best-effort"} data-active={preferences?.upstream_refresh_mode === "best-effort"} onClick={() => { void save({ upstream_refresh_mode: preferences!.upstream_refresh_mode === "best-effort" ? "never" : "best-effort" }); }}><span /></button></div>
-        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("自动删除旧工作树")}</div><div className="settings-row-description">{t("建议保持开启，以免旧工作树占用不必要的磁盘空间。")}</div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("自动删除旧工作树")} disabled={!preferences || busy} aria-checked={preferences?.auto_cleanup_enabled ?? true} data-active={preferences?.auto_cleanup_enabled ?? true} onClick={async () => { if (preferences!.auto_cleanup_enabled && !await showConfirm({ title: t("停用工作树自动删除？"), message: t("关闭后，MiniCode 将停止自动清理旧工作树，需要自行管理磁盘空间。"), confirmLabel: t("停用自动删除"), cancelLabel: t("保持自动删除") })) return; void save({ auto_cleanup_enabled: !preferences!.auto_cleanup_enabled }); }}><span /></button></div>
-        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("自动删除数量上限")}</div><div className="settings-row-description">{t("保留的托管工作树数量。删除前会保存快照，以便恢复。")}</div></div><input type="number" min={1} step={1} aria-label={t("自动删除数量上限")} disabled={!preferences || busy || !preferences.auto_cleanup_enabled} value={count ?? preferences?.keep_count ?? ""} onChange={event => setCount(event.target.value)} onBlur={() => { if (count !== null && Number.isInteger(Number(count)) && Number(count) >= 1 && Number(count) !== preferences!.keep_count) void save({ keep_count: Number(count) }); }} /></div>
-        <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("删除工作树前询问")}</div><div className="settings-row-description">{t("适用于你手动删除的工作树。")}</div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("删除工作树前询问")} disabled={!preferences || busy} aria-checked={preferences?.confirm_before_delete ?? true} data-active={preferences?.confirm_before_delete ?? true} onClick={() => void save({ confirm_before_delete: !preferences!.confirm_before_delete })}><span /></button></div>
+        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("工作树根目录")}</div><div className="settings-row-description">{t("MiniCode 创建托管工作树的目录。留空则使用默认位置。")}</div></div><input className="settings-git-prefix" aria-label={t("工作树根目录")} disabled={!preferences || busy} placeholder={preferences?.default_worktree_root} value={root ?? preferences?.worktree_root ?? ""} onChange={event => setRoot(event.target.value)} onBlur={commitRoot} onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); commitRoot(); } }} /></div>
+        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("创建工作树前始终获取上游更新")}</div><div className="settings-row-description">{t("通常会在常规 Git 操作中获取分支更新。开启后还会在每次新建工作树前获取。")}</div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("创建工作树前始终获取上游更新")} disabled={!preferences || busy} aria-checked={preferences?.upstream_refresh_mode === "best-effort"} data-active={preferences?.upstream_refresh_mode === "best-effort"} onClick={() => { void save({ upstream_refresh_mode: preferences!.upstream_refresh_mode === "best-effort" ? "never" : "best-effort" }); }}><span /></button></div>
+        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("自动删除旧工作树")}</div><div className="settings-row-description">{t("建议保持开启，以免旧工作树占用不必要的磁盘空间。")}</div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("自动删除旧工作树")} disabled={!preferences || busy} aria-checked={preferences?.auto_cleanup_enabled ?? true} data-active={preferences?.auto_cleanup_enabled ?? true} onClick={async () => { if (preferences!.auto_cleanup_enabled && !await showConfirm({ title: t("停用工作树自动删除？"), message: t("关闭后，MiniCode 将停止自动清理旧工作树，需要自行管理磁盘空间。"), confirmLabel: t("停用自动删除"), cancelLabel: t("保持自动删除") })) return; void save({ auto_cleanup_enabled: !preferences!.auto_cleanup_enabled }); }}><span /></button></div>
+        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("自动删除数量上限")}</div><div className="settings-row-description">{t("保留的托管工作树数量。删除前会保存快照，以便恢复。")}</div></div><input type="number" min={1} step={1} inputMode="numeric" aria-label={t("自动删除数量上限")} disabled={!preferences || busy || !preferences.auto_cleanup_enabled} value={count ?? preferences?.keep_count ?? ""} onChange={event => setCount(event.target.value)} onBlur={commitKeepCount} onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); commitKeepCount(); } }} /></div>
+        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("删除工作树前询问")}</div><div className="settings-row-description">{t("适用于你手动删除的工作树。")}</div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("删除工作树前询问")} disabled={!preferences || busy} aria-checked={preferences?.confirm_before_delete ?? true} data-active={preferences?.confirm_before_delete ?? true} onClick={() => void save({ confirm_before_delete: !preferences!.confirm_before_delete })}><span /></button></div>
       </div></section>
       <section className="settings-group"><div className="settings-section-heading settings-section-heading-row"><h3 className="settings-group-title">{t(isEmpty ? "暂无工作树" : "工作树")}</h3><button type="button" className="settings-icon-button settings-refresh-button settings-worktrees-refresh" aria-label={t("刷新")} title={t("刷新")} disabled={loading} aria-busy={loading} onClick={() => setRevision(value => value + 1)}>
         {loading ? <span className="settings-refresh-spinner"><SettingsSourceIcon icon="spinner" size={12} /></span> : <SettingsSourceIcon icon="refresh" />}
       </button></div>
-        {!preferences && !error && <p role="status">{t("正在获取工作树详情…")}</p>}
+        {!preferences && !error && <p className="settings-page-note" role="status">{t("正在获取工作树详情…")}</p>}
         <div className={isEmpty ? "settings-card settings-worktrees-empty-card" : "settings-card"}>
           {isEmpty && <p className="settings-worktrees-empty settings-section-description">{t("MiniCode 创建的工作树将显示在这里。")}</p>}
-          {trees.map(tree => <details key={tree.path} className="settings-detail-block"><summary className="settings-row"><span className="settings-row-copy"><span className="settings-row-title">{tree.repo_root.split(/[\\/]/).pop()} · {tree.branch}</span><span className="settings-row-description">{tree.path}</span></span></summary><div className="settings-page-note"><div className="settings-row"><button type="button" className="settings-action-button" onClick={() => { const state = useAppStore.getState(); state.startConversationDraft({ bindWorkspace: true, workspaceRoot: tree.path, appMode: "cowork" }); }}><SquarePen size={15} />{t("在此工作树中新建聊天")}</button><button type="button" className="settings-action-button" disabled={busy || !tree.can_remove} title={tree.protection_reason} onClick={() => { void remove(tree); }}><Trash2 size={15} />{t("删除")}</button></div><h4>{t("已知聊天")}</h4>{tree.conversation_ids.map(id => <button type="button" className="settings-action-button" key={id} onClick={() => { const state = useAppStore.getState(); state.switchConversation(id); state.toggleSettings(); }}>{conversations.find(chat => chat.id === id)?.title || id}</button>)}</div></details>)}</div>
+          {trees.map(tree => <details key={tree.path} className="settings-detail-block"><summary className="settings-row settings-row-compact"><span className="settings-row-copy"><span className="settings-row-title">{tree.repo_root.split(/[\\/]/).pop()} · {tree.branch}</span><span className="settings-row-description">{tree.path}</span></span></summary><div className="settings-worktrees-detail-body"><div className="settings-worktrees-detail-actions"><button type="button" className="settings-action-button" onClick={() => { const state = useAppStore.getState(); state.startConversationDraft({ bindWorkspace: true, workspaceRoot: tree.path, appMode: "cowork" }); }}><SquarePen size={15} />{t("在此工作树中新建聊天")}</button><button type="button" className="settings-action-button" disabled={busy || !tree.can_remove} title={tree.protection_reason} onClick={() => { void remove(tree); }}><Trash2 size={15} />{t("删除")}</button></div><h4 className="settings-worktrees-detail-heading">{t("已知聊天")}</h4><div className="settings-worktrees-known-chats">{tree.conversation_ids.map(id => <button type="button" className="settings-action-button" key={id} onClick={() => { const state = useAppStore.getState(); state.switchConversation(id); state.toggleSettings(); }}>{conversations.find(chat => chat.id === id)?.title || id}</button>)}</div></div></details>)}</div>
       </section>
     </div>
   </>;

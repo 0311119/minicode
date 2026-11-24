@@ -42,7 +42,7 @@ const openPublic = () => {
 describe("Plugins and skills workspace", () => {
   beforeEach(() => {
     useAppStore.setState({ skillsMarketplaceOpen: true, skillsMarketplaceTab: "skills", skillsMarketplaceReturnTarget: "app", settingsOpen: false,
-      workingDirectory: "C:/marketplace", conversationId: "catalog-owner", activeConversationDraftId: null, draft: "Keep draft", availableSkills: [docs, internal],
+      leftSidebarWidth: 0, workingDirectory: "C:/marketplace", conversationId: "catalog-owner", activeConversationDraftId: null, draft: "Keep draft", availableSkills: [docs, internal],
       marketplaceSkills: [], selectedSkills: [], conversationWorkbenchStates: {}, conversationDrafts: {}, homeConversationDraftIds: {}, workspaceComposerDrafts: {} });
     docsEnabled = true; docsInstalled = true;
     vi.mocked(sendClientCommand).mockImplementation(command => {
@@ -209,6 +209,7 @@ describe("Plugins and skills workspace", () => {
   it("supports the add menu and web-host local imports", async () => {
     render(<SkillsMarketplace />);
     fireEvent.click(screen.getByRole("button", { name: "添加", exact: true }));
+    expect(screen.queryByRole("menuitem", { name: "录制技能" })).toBeNull();
     fireEvent.click(screen.getByRole("menuitem", { name: "导入本地技能" }));
     await waitFor(() => expect(fetch).toHaveBeenCalledWith("http://test.local/api/skills/import", expect.objectContaining({ body: JSON.stringify({ source_path: "C:/skills/local" }) })));
   });

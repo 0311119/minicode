@@ -1,10 +1,14 @@
 {
   "智能体默认设置": "Agent defaults",
   "配置作用域": "Configuration scope",
-  "项目配置": "Project",
-  "全局配置": "Global",
+  "项目配置": "Project config",
+  "全局配置": "Global config",
+  "用户配置": "User config",
+  "管理员配置": "Admin config",
+  "打开 config.toml": "Open config.toml",
   "工作区已切换，请返回原工作区后打开配置文件。": "The workspace changed. Return to the original workspace to open the config file.",
-  "模型默认值": "Model default",
+  "模型默认": "Model default",
+  "按请求": "On request",
   "管理员": "Admin",
   "此配置来源无法在此处编辑。": "This config source cannot be edited here.",
   "此值由管理员策略管理。": "This value is managed by admin policy.",
@@ -53,6 +57,5 @@
   "钩子命令": "Command",
   "钩子服务器": "MCP server",
   "钩子工具": "Tool",
-  "钩子提示词": "Prompt",
-  "用户配置": "User config"
+  "钩子提示词": "Prompt"
 }

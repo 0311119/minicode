@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => {
   Object.defineProperty(window, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
   return { preview: vi.fn(), branches: vi.fn(), diff: vi.fn(), original: vi.fn(), comparisonPreview: vi.fn(), comparisonOriginal: vi.fn(), comparisonDiff: vi.fn(), external: vi.fn(), save: vi.fn(), copy: vi.fn(),
-    colorize: vi.fn((_lines: unknown[], _language: string): string[] | null => null), guessLanguage: vi.fn((_path: string) => "plaintext"),
+    colorize: vi.fn((_lines: unknown[], _language: string): string[] | null => null), guessLanguage: vi.fn((_path: string) => "plaintext"), treeOwner: vi.fn(),
     createUrl: vi.fn((_blob: Blob) => ""), revokeUrl: vi.fn((_url: string) => {}),
     monacoGate: null as Promise<void> | null, monacoImport: vi.fn(), themeServiceGet: vi.fn(),
     registerTheme: vi.fn((container: HTMLElement) => { const style = document.createElement("style"); style.className = "monaco-colors";
@@ -21,7 +21,10 @@ vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => 
 vi.mock("../hooks/useDesktopPreferenceTargets", () => ({ useDesktopPreferenceTargets: () => ({ targets: { fileOpenTargets: [
   { id: "cursor", label: "Cursor", kind: "editor" }, { id: "fileManager", label: "Files", kind: "fileManager" }], terminalShellTargets: [] } }) }));
 vi.mock("../desktop/runtime", async importOriginal => ({ ...await importOriginal<typeof import("../desktop/runtime")>(), desktop: () => ({ preferences: sidebarWidthHost, openPreferredPath: mocks.external }), runtime: () => ({}) }));
-vi.mock("../shell/tabs/ConversationFilesTree", () => ({ ConversationFilesTree: ({ renderFrame }: { renderFrame?: (tree: ReactNode, navigation: ReactNode) => ReactNode }) => {
+vi.mock("../shell/tabs/ConversationFilesTree", () => ({ ConversationFilesTree: ({ renderFrame, owner, browserRoot }: {
+  renderFrame?: (tree: ReactNode, navigation: ReactNode) => ReactNode; owner: unknown; browserRoot: string;
+}) => {
+  mocks.treeOwner(owner, browserRoot);
   const tree = <div role="tree" aria-label="captured file tree" />;
   return renderFrame ? renderFrame(tree, null) : tree;
 } }));
@@ -52,6 +55,7 @@ beforeEach(() => {
   mocks.original.mockReset().mockResolvedValue(new Blob(["original bytes"])); mocks.copy.mockReset();
   mocks.comparisonPreview.mockReset(); mocks.comparisonOriginal.mockReset().mockResolvedValue(new Blob(["selected original\r\n"]));
   mocks.comparisonDiff.mockReset().mockResolvedValue("");
+  mocks.treeOwner.mockClear();
   mocks.colorize.mockReset().mockReturnValue(null); mocks.guessLanguage.mockReset().mockReturnValue("plaintext");
   mocks.createUrl.mockReset().mockImplementation(() => `blob:file-viewer-${mocks.createUrl.mock.calls.length}`);
   mocks.revokeUrl.mockClear();
@@ -442,8 +446,31 @@ it("revalidates a retained same-path tab when its selected comparison changes", 
   expect(useAppStore.getState().workspaceFileTabs[0].id).toBe(id);
   expect(mocks.comparisonPreview).toHaveBeenCalledTimes(2);
   act(() => useAppStore.getState().openWorkspaceFileTab(owner, "file.txt", undefined, undefined, { transient: true }));
-  await findFileText("saved file.txt");
-  expect(useAppStore.getState().workspaceFileTabs[0].comparisonTarget).toBeUndefined();
+  await findFileText("commit");
+  expect(mocks.comparisonPreview).toHaveBeenCalledTimes(2);
+  expect(mocks.preview).not.toHaveBeenCalled();
+  expect(useAppStore.getState().workspaceFileTabs[0].comparisonTarget).toEqual({ source: "commit", commitSha: "previous" });
+});
+
+it("keeps the original Source for an outside comparison root and the viewer's directory tree", async () => {
+  const owner = { scopeId: "conversation:source", conversationId: "source", executionCwd: "file:///source/original",
+    browserRoot: "file:///source/original", environmentId: "source-environment" };
+  const root = "file:///outside%20%E7%94%A8%E6%88%B7", path = `${root}/a.ts`;
+  const selection = { source: "commit" as const, commitSha: "outside-history" };
+  useAppStore.setState({ conversationId: "source", conversations: [{ id: "source", title: "Source", updatedAt: "", executionCwd: owner.executionCwd }],
+    workingDirectory: "/controller/editor" });
+  mocks.branches.mockResolvedValue(gitBranches());
+  mocks.comparisonPreview.mockResolvedValue({ path, file_name: "a.ts", content: "outside historical content", media_type: "text/plain", kind: "text", truncated: false });
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, path, undefined, undefined, { workspaceRoot: root, comparisonTarget: selection });
+  render(<FileViewerPanel tabId={id} />);
+  await findFileText("outside historical content");
+  const selected = { ...owner, browserRoot: root };
+  expect(mocks.branches).toHaveBeenCalledWith(selected, expect.any(AbortSignal), undefined, root);
+  expect(mocks.treeOwner).toHaveBeenCalledWith(selected, root);
+  expect(mocks.comparisonPreview).toHaveBeenCalledWith(owner, path, selection, "new", expect.any(AbortSignal), root);
+  await waitFor(() => expect(mocks.comparisonDiff).toHaveBeenCalledWith(owner, path, selection, expect.any(AbortSignal), root));
+  expect(useAppStore.getState().workspaceFileTabs[0].owner).toEqual(owner);
+  expect(useAppStore.getState()).toMatchObject({ workingDirectory: "/controller/editor", draft: "unsent" });
 });
 
 it("keeps non-Markdown file references in the code viewer", async () => {

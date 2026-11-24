@@ -1,15 +1,24 @@
 /* @vitest-environment jsdom */
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ProviderTab } from "./ProviderTab";
 import { fetchWithTimeout } from "../protocol/api";
 import type { LLMSettingsPayload } from "./settingsShared";
+import { useAppStore } from "../stores";
+
+const ws = vi.hoisted(() => ({ apply: vi.fn() }));
+vi.mock("../protocol/ws-outbox", async original => ({ ...await original<typeof import("../protocol/ws-outbox")>(), sendClientCommandAwaitResult: ws.apply }));
 
 vi.mock("../protocol/api", async (importOriginal) => ({
   ...await importOriginal<typeof import("../protocol/api")>(),
   fetchWithTimeout: vi.fn(),
 }));
 vi.mock("./ToastContainer", () => ({ pushToast: vi.fn() }));
+beforeEach(() => {
+  vi.mocked(fetchWithTimeout).mockReset();
+  ws.apply.mockReset().mockImplementation(async command => ({ command: command.type, level: "success", data: {} }));
+  useAppStore.setState({ conversationId: null, workingDirectory: "", currentProvider: "custom", currentModel: "" });
+});
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 const disclosurePayload: LLMSettingsPayload = {
@@ -101,10 +110,35 @@ it("shows and edits the actual configured provider when it has no saved history 
   render(<ProviderTab selectedProvider="custom" settingsPayload={payload} settingsPayloadRef={{ current: payload }} onProviderChange={vi.fn()} />);
 
   expect(screen.queryByText("尚未配置提供商")).toBeNull();
-  expect((screen.getByRole("button", { name: "Local gateway 已启用" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "Local gateway · API 默认" }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "编辑 Local gateway" }));
   expect(screen.getByDisplayValue("http://127.0.0.1:9123/v1")).toBeTruthy();
   expect(screen.getByRole("button", { name: "默认模型，当前：local-model" })).toBeTruthy();
+});
+
+it.each([false, true])("persists an API profile without applying it to an official conversation (activate=%s)", async activate => {
+  useAppStore.setState({ conversationId: "official-chat", currentProvider: "official", currentModel: "official-model", workingDirectory: "/official-workspace" });
+  const payload: LLMSettingsPayload = { ...disclosurePayload, provider: "openai", active_model: "api-model",
+    openai: { base_url: "https://openai.fixture.invalid/v1", model: "api-model", available_models: ["api-model"], wire_api: "responses", auth_header: false },
+    provider_history: [{ ...disclosurePayload.custom, provider: "custom", provider_id: "custom" }],
+  };
+  const saved = { ...payload, provider: activate ? "custom" : "openai" } as LLMSettingsPayload;
+  vi.mocked(fetchWithTimeout).mockResolvedValueOnce(Response.json(saved));
+  const payloadRef = { current: payload };
+  render(<ProviderTab selectedProvider="custom" settingsPayload={payload} settingsPayloadRef={payloadRef} onProviderChange={vi.fn()} applyToConversation={false} />);
+  if (activate) fireEvent.click(screen.getByRole("button", { name: "将 Local gateway 设为 API 默认" }));
+  else {
+    fireEvent.click(screen.getByRole("button", { name: "编辑 Local gateway" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+  }
+  await waitFor(() => expect(payloadRef.current).toEqual(saved));
+  await waitFor(() => expect(screen.getByRole("button", { name: "编辑 Local gateway" })).toHaveProperty("disabled", false));
+  expect(ws.apply.mock.calls.filter(([command]) => command.type === "llm.config.set")).toHaveLength(0);
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "official-chat", currentProvider: "official", currentModel: "official-model", workingDirectory: "/official-workspace" });
+  const [url, init] = vi.mocked(fetchWithTimeout).mock.calls[0];
+  expect(String(url)).toContain("/api/llm/settings");
+  expect(init?.method).toBe("PUT");
+  expect(JSON.parse(String(init?.body)).provider).toBe(activate ? "custom" : undefined);
 });
 
 it("keeps one provider card for a configured endpoint already present in saved history", () => {

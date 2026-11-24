@@ -1,0 +1,390 @@
+import { z } from "zod";
+import { canonicalVisualizationPath, visualizationScopeHash } from "./visualization-identity";
+import { createVisualizationHostHandlers, readInitialVisualizationWidgetState,
+  type VisualizationHostContext, type VisualizationHoverPayload } from "./visualization-host-handlers";
+import { connectVisualizationSandbox, type VisualizationSandboxApi,
+  type VisualizationSandboxIdentity } from "./visualization-message-channel";
+import { ordinaryVisualizationRunPayload, synchronizeVisualizationContext } from "./visualization-run";
+import { visualizationLoadingHeight, visualizationPaintGutter, type VisualizationDisplayMode } from "./visualization-layout";
+import type { VisualizationReadOwner, VisualizationStateIdentity } from "./visualization-service";
+import type { VisualizationStyleVariables, VisualizationTheme } from "./visualization-document";
+import { VisualizationConfirmationController } from "./visualization-confirmation";
+import type { PreparedVisualizationSandbox, VisualizationSandboxPrewarm } from "./visualization-prewarm";
+
+export interface VisualizationDesktopService {
+  prepare(request: { sandboxId: string; initId: string; scopeId: string; locale: string }): Promise<VisualizationSandboxIdentity & { id: string }>;
+  release(id: string): Promise<void>;
+  consumeUserGesture(identity: { sandboxId: string; initId: string }): Promise<boolean>;
+}
+
+export interface VisualizationFrameOptions {
+  owner: VisualizationReadOwner;
+  stateIdentity: VisualizationStateIdentity;
+  retentionKey: string;
+  fragment: string;
+  title: string;
+  variant: "inline" | "live";
+  isWide: boolean;
+  isStreaming: boolean;
+  allowInteractions: boolean;
+  isActive: boolean;
+  locale: string;
+  windowZoom: number;
+  loadingHeight?: number;
+  theme: VisualizationTheme;
+  styleVariables: VisualizationStyleVariables;
+  desktop: VisualizationDesktopService;
+  prewarm?: VisualizationSandboxPrewarm | null;
+  sender: VisualizationHostContext["sendFollowUp"] | null;
+  openExternal: VisualizationHostContext["openExternal"];
+  download: VisualizationHostContext["download"];
+  securityViolation: VisualizationHostContext["securityViolation"];
+  diagnostic: (operation: string, error: unknown) => void;
+  onClick?: VisualizationHostContext["clicked"];
+  onHover?: (payload: VisualizationHoverPayload) => void;
+  onInlineHeightCached?: (height: number, width: number | null) => void;
+}
+
+export interface VisualizationFrameSnapshot {
+  status: "pending" | "ready" | "failed";
+  ready: boolean;
+  error: unknown;
+  height: number;
+  width: number;
+  measuredWidth: number | null;
+  displayMode: VisualizationDisplayMode;
+  hovering: boolean;
+  touch: boolean;
+  fullscreenHeight: number | null;
+}
+
+const environmentReady = z.object({ type: z.literal("environment_status"), status: z.literal(2) }).loose();
+const runComplete = z.object({ type: z.literal("run_complete"), wasFatalError: z.boolean().optional() }).loose();
+const runtimeFailure = z.object({ message: z.string().optional(), name: z.string().optional(),
+  stack: z.string().optional() }).catch({});
+const guestExit = z.object({ reason: z.enum(["clean-exit", "abnormal-exit", "killed", "crashed", "oom",
+  "launch-failed", "integrity-failure", "memory-eviction", "still-running"]), exitCode: z.number().int().optional() });
+
+interface VisualizationGuestRun {
+  lifetime: AbortController;
+  desktop: VisualizationDesktopService;
+  prepared: PreparedVisualizationSandbox | null;
+  api: VisualizationSandboxApi | null;
+  element: (HTMLElement & { destroy?: () => void }) | null;
+  identity: (VisualizationSandboxIdentity & { id: string }) | null;
+  environmentReady: boolean;
+  contentMeasured: boolean;
+  runtimeErrorReported: boolean;
+  failed: boolean;
+}
+
+/** mr0q.K: focused guests report the real input method to the surrounding shell. */
+export class VisualizationInputMethodEvent extends Event {
+  static eventName = "codexinputmethod";
+  constructor(readonly method: "keyboard-navigation" | "keyboard" | "pointer") {
+    super(VisualizationInputMethodEvent.eventName, { bubbles: true });
+  }
+}
+
+/** One guest owns its ports until teardown, independently of event iteration. */
+export class VisualizationFrameController {
+  readonly container = document.createElement("div");
+  readonly confirmation = new VisualizationConfirmationController();
+  readonly lifetime = new AbortController();
+  private listeners = new Set<() => void>();
+  private guest: VisualizationGuestRun | null = null;
+  private measuredHeight: number | null = null;
+  private inlineHeightCache: { fragment: string; height: number; width: number | null } | null = null;
+  private ignoreFullscreenHeight: number | null = null;
+  private observer: ResizeObserver | null = null;
+  private started = false;
+  private documentSandboxId: string | null = null;
+  private documentScopeId: string | null = null;
+  private snapshot: VisualizationFrameSnapshot = { status: "pending", ready: false, error: null,
+    height: visualizationLoadingHeight, width: 0, measuredWidth: null,
+    displayMode: "inline", hovering: false, touch: false, fullscreenHeight: null };
+
+  constructor(private options: VisualizationFrameOptions,
+    readonly sandboxId = `codex-inline-visualization-${visualizationScopeHash(crypto.randomUUID())}`,
+    cachedHeight?: { fragment: string; height: number; width: number | null }) {
+    this.container.className = "mc-visualization-document";
+    this.container.setAttribute("role", "group");
+    this.inlineHeightCache = cachedHeight ?? null;
+    this.snapshot.height = cachedHeight?.fragment === options.fragment ? cachedHeight.height
+      : options.loadingHeight ?? visualizationLoadingHeight;
+  }
+  getSnapshot = () => this.snapshot;
+  subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
+  get isDisposed() { return this.lifetime.signal.aborted; }
+  get canExpand() {
+    return this.options.allowInteractions && !this.options.isStreaming
+      && this.options.variant === "inline" && this.options.isWide;
+  }
+  private active = () => !this.isDisposed && this.options.isActive;
+  private patch(update: Partial<VisualizationFrameSnapshot>) {
+    this.snapshot = { ...this.snapshot, ...update };
+    this.paint();
+    for (const listener of this.listeners) listener();
+  }
+  private paint() {
+    const element = this.guest?.element;
+    if (element == null) return;
+    const height = this.snapshot.displayMode === "fullscreen"
+      ? this.snapshot.fullscreenHeight ?? this.snapshot.height : this.snapshot.height;
+    element.style.height = `${height + visualizationPaintGutter}px`;
+    // Runtime failure retains an already rendered document and its real error.
+    element.style.visibility = this.snapshot.ready ? "visible" : "hidden";
+    element.inert = !this.snapshot.ready || !this.active();
+    if (!this.snapshot.ready) element.setAttribute("aria-hidden", "true");
+    else element.removeAttribute("aria-hidden");
+  }
+  private measure = () => {
+    if (!this.active()) return;
+    const inset = this.options.styleVariables["--page-content-inline-inset"]
+      ?? this.options.styleVariables["--visualize-paint-gutter"];
+    const node = this.guest?.element ?? this.container;
+    const width = Math.max(0, Math.round((node.parentElement?.clientWidth ?? node.clientWidth)
+      - 2 * Number.parseFloat(inset)));
+    if (width === this.snapshot.width) return;
+    this.patch({ width });
+    const guest = this.guest;
+    if (guest?.api != null) void this.sync(guest).catch(error => this.fail(guest, error));
+  };
+  private sync(guest: VisualizationGuestRun) {
+    return synchronizeVisualizationContext(guest.api!, { width: this.snapshot.width, locale: this.options.locale,
+      theme: this.options.theme, styleVariables: this.options.styleVariables,
+      canExpand: this.canExpand, displayMode: this.snapshot.displayMode });
+  }
+  private fail = (guest: VisualizationGuestRun, error: unknown) => {
+    if (this.guest === guest && !guest.lifetime.signal.aborted && !this.isDisposed && !guest.failed) {
+      guest.failed = true;
+      this.options.diagnostic("visualization_sandbox.runtime_failed", error);
+      this.patch({ status: "failed", error });
+    }
+  };
+  private reportRuntimeFailure = (guest: VisualizationGuestRun, payload: unknown) => {
+    if (guest.runtimeErrorReported) return;
+    guest.runtimeErrorReported = true;
+    const data = runtimeFailure.parse(payload);
+    const error = Error(data.message ?? "Inline visualization failed");
+    error.name = data.name ?? "InlineVisualizationError";
+    if (data.stack !== undefined) error.stack = data.stack;
+    this.fail(guest, error);
+  };
+  private measured = (guest: VisualizationGuestRun, height: number, width: number | null) => {
+    if (this.guest !== guest || guest.lifetime.signal.aborted) return;
+    guest.contentMeasured = true;
+    if (this.snapshot.displayMode === "fullscreen" && this.ignoreFullscreenHeight !== null) {
+      const echo = this.ignoreFullscreenHeight;
+      this.ignoreFullscreenHeight = null;
+      if (height === echo) return;
+    }
+    const inline = this.snapshot.displayMode === "inline" || this.measuredHeight === null;
+    if (inline) {
+      this.measuredHeight = height;
+      this.inlineHeightCache = { fragment: this.options.fragment, height, width };
+      this.options.onInlineHeightCached?.(height, width);
+    }
+    const ready = guest.environmentReady && guest.contentMeasured;
+    this.patch({ ...(this.snapshot.displayMode === "fullscreen" ? { fullscreenHeight: height } : {}),
+      ...(inline ? { height, measuredWidth: width } : {}), ready,
+      ...(ready && this.snapshot.status !== "failed" ? { status: "ready" as const } : {}) });
+  };
+  update(options: VisualizationFrameOptions) {
+    const previous = this.options;
+    const newDocument = previous.fragment !== options.fragment || previous.locale !== options.locale
+      || previous.allowInteractions !== options.allowInteractions || previous.variant !== options.variant
+      || previous.owner.sessionId !== options.owner.sessionId
+      || previous.owner.displayThreadId !== options.owner.displayThreadId
+      || previous.owner.displayHostId !== options.owner.displayHostId
+      || previous.owner.sourceThreadId !== options.owner.sourceThreadId
+      || previous.owner.turnId !== options.owner.turnId
+      || previous.owner.environmentId !== options.owner.environmentId
+      || previous.stateIdentity.hostId !== options.stateIdentity.hostId
+      || previous.stateIdentity.threadId !== options.stateIdentity.threadId
+      || previous.stateIdentity.path !== options.stateIdentity.path;
+    this.options = options;
+    if (this.guest?.element != null) this.guest.element.title = options.title;
+    if (!options.isActive) {
+      this.confirmation.cancel(); this.setDisplayMode("inline");
+      this.patch({ hovering: false, touch: false });
+    } else if (!this.canExpand && this.snapshot.displayMode === "fullscreen") this.setDisplayMode("inline");
+    if (newDocument && this.started && !this.isDisposed) { void this.reload(); return; }
+    this.measure();
+    this.paint();
+    const guest = this.guest;
+    if (guest?.api != null && this.active()) void this.sync(guest).catch(error => this.fail(guest, error));
+  }
+  setDisplayMode = (mode: VisualizationDisplayMode): { mode: VisualizationDisplayMode } => {
+    if (mode === "fullscreen" && (!this.active() || !this.canExpand)) return { mode: this.snapshot.displayMode };
+    if (mode !== this.snapshot.displayMode) {
+      this.ignoreFullscreenHeight = mode === "fullscreen" && this.snapshot.fullscreenHeight !== null
+        && this.snapshot.fullscreenHeight !== this.measuredHeight ? this.measuredHeight : null;
+      this.patch({ displayMode: mode });
+      const guest = this.guest;
+      if (guest?.api != null && this.active()) void this.sync(guest).catch(error => this.fail(guest, error));
+    }
+    return { mode: this.snapshot.displayMode };
+  };
+  focus = () => this.guest?.element?.focus();
+  dismissError = () => this.patch({ error: null });
+  dismissErrorIf = (error: unknown) => { if (this.snapshot.error === error) this.dismissError(); };
+  previewKey = (key: "ArrowLeft" | "ArrowRight" | "Escape") => {
+    if (key === "Escape" && this.active() && this.snapshot.displayMode === "fullscreen") this.setDisplayMode("inline");
+  };
+  async start() {
+    if (this.started || this.isDisposed) return;
+    this.started = true;
+    this.measure();
+    if (typeof ResizeObserver !== "undefined") {
+      this.observer = new ResizeObserver(this.measure);
+      this.observer.observe(this.container);
+    }
+    await this.render(this.sandboxId, true, true);
+  }
+  reload = () => {
+    if (this.isDisposed) return Promise.resolve();
+    this.closeGuest();
+    this.measuredHeight = null; this.ignoreFullscreenHeight = null;
+    const cached = this.inlineHeightCache?.fragment === this.options.fragment ? this.inlineHeightCache : null;
+    this.patch({ status: "pending", ready: false, error: null, height: cached?.height ?? this.options.loadingHeight ?? visualizationLoadingHeight,
+      measuredWidth: null, fullscreenHeight: null, hovering: false, touch: false });
+    return this.render(this.documentSandboxId ?? this.sandboxId, true);
+  };
+  private async render(sandboxId: string, canRetry: boolean, claimPrepared = false): Promise<void> {
+    const options = this.options;
+    const prepared = claimPrepared && this.documentSandboxId === null ? options.prewarm?.claim(options.locale) ?? null : null;
+    const runtimeSandboxId = prepared?.sandboxId ?? sandboxId;
+    this.documentSandboxId ??= runtimeSandboxId;
+    this.documentScopeId ??= prepared?.sandboxId ?? options.owner.displayThreadId;
+    const guest: VisualizationGuestRun = { lifetime: new AbortController(), desktop: options.desktop,
+      prepared,
+      api: null, element: null, identity: null, environmentReady: false, contentMeasured: false,
+      runtimeErrorReported: false, failed: false };
+    const signal = guest.lifetime.signal;
+    this.guest = guest;
+    try {
+      const element = prepared?.element ?? document.createElement("webview") as HTMLElement & { destroy?: () => void };
+      element.setAttribute("title", this.options.title);
+      element.className = "mc-visualization-webview";
+      guest.element = element;
+      this.paint();
+      const departed = (event: Event & { details?: unknown }) => {
+        if ((!element.isConnected && prepared === null) || signal.aborted || this.guest !== guest) return;
+        const details = guestExit.safeParse(event.details).data;
+        this.options.diagnostic("visualization_sandbox.guest_exit", { type: event.type, details, identity: guest.identity });
+        if (guest.api === null && !guest.failed) {
+          if (event.type === "render-process-gone" && details?.reason === "clean-exit") return;
+          if (canRetry) { this.closeGuest(guest); void this.render(this.retryId(runtimeSandboxId), false); return; }
+        }
+        const error = Error("The visualization renderer stopped");
+        error.name = "VisualizationRendererStopped";
+        this.options.diagnostic("visualization_sandbox.runtime_failed", error);
+        this.closeGuest(guest);
+        this.patch({ status: "failed", error, ready: false, hovering: false });
+      };
+      element.addEventListener("render-process-gone", departed, { signal });
+      element.addEventListener("destroyed", departed, { signal });
+      const capability = crypto.randomUUID();
+      const handlers = (identity: VisualizationSandboxIdentity & { id: string }) => {
+        guest.identity = identity;
+        return createVisualizationHostHandlers({ identity, owner: options.owner, statePath: options.stateIdentity.path,
+        widgetId: canonicalVisualizationPath(options.stateIdentity.path), downloadCapability: capability,
+        signal, active: () => this.guest === guest && this.active(), allowInteractions: () => this.options.allowInteractions,
+        hasFollowUpTarget: () => this.options.sender !== null,
+        consumeNativeGesture: () => guest.desktop.consumeUserGesture(identity),
+        heightMeasured: (height, width) => this.measured(guest, height, width), documentReady: () => {},
+        reportError: error => this.reportRuntimeFailure(guest, error),
+        requestDisplayMode: this.setDisplayMode, openExternal: href => this.options.openExternal(href),
+        download: (blob, name) => this.options.download(blob, name), confirmFollowUp: this.confirmation.request,
+        sendFollowUp: (request, signal) => options.sender!(request, signal),
+        inputMethod: method => {
+          if (this.container.contains(this.container.ownerDocument.activeElement)) {
+            this.container.dispatchEvent(new VisualizationInputMethodEvent(method));
+          }
+        },
+        clicked: payload => this.options.onClick?.(payload),
+        hover: payload => {
+          this.patch({ hovering: payload.isHovering, touch: payload.pointerType === "touch" });
+          this.options.onHover?.({ ...payload,
+            target: this.options.allowInteractions && payload.isHovering && payload.pointerType !== "touch" ? payload.target : undefined,
+            eventTime: Math.min(payload.eventTime, performance.timeOrigin + performance.now()) });
+        },
+        previewKey: this.previewKey, securityViolation: payload => this.options.securityViolation(payload),
+        });
+      };
+      // tD passes no generic activity assertion: ready, height and state also
+      // belong to retained documents. Each interaction has its native gate.
+      let api: VisualizationSandboxApi;
+      if (prepared !== null) {
+        ({ api } = await prepared.activate({ container: this.container, hostApiHandlers: handlers, signal }));
+      } else {
+        const identity = await options.desktop.prepare({ sandboxId: runtimeSandboxId, initId: crypto.randomUUID(),
+          scopeId: this.documentScopeId, locale: options.locale });
+        if (this.isDisposed || signal.aborted || this.guest !== guest) {
+          await this.releaseIdentity(guest.desktop, identity.id); return;
+        }
+        element.setAttribute("partition", identity.partition);
+        const connecting = connectVisualizationSandbox({ element, identity, handlers: handlers(identity), signal });
+        this.container.appendChild(element);
+        api = await connecting;
+      }
+      if (signal.aborted || this.guest !== guest) return;
+      guest.api = api;
+      const state = await readInitialVisualizationWidgetState(options.owner, options.stateIdentity.path, signal);
+      if (signal.aborted || this.guest !== guest) return;
+      this.measure(); await this.sync(guest);
+      for await (const event of api.runWidgetCode(ordinaryVisualizationRunPayload({ fragment: options.fragment,
+        width: this.snapshot.width, locale: options.locale, theme: this.options.theme,
+        styleVariables: this.options.styleVariables, allowInteractions: options.allowInteractions,
+        canExpand: this.canExpand, variant: this.options.variant,
+        widgetId: canonicalVisualizationPath(options.stateIdentity.path), widgetState: state,
+        downloadCapability: capability }))) {
+        if (signal.aborted || this.guest !== guest) return;
+        if (environmentReady.safeParse(event).success) {
+          guest.environmentReady = true;
+          if (guest.contentMeasured) this.patch({ ready: true,
+            ...(this.snapshot.status !== "failed" ? { status: "ready" as const } : {}) });
+        }
+        const complete = runComplete.safeParse(event);
+        if (complete.success && complete.data.wasFatalError) this.fail(guest, Error("Inline visualization failed while running"));
+      }
+      if (!signal.aborted && !guest.environmentReady) this.fail(guest, Error("Inline visualization failed before rendering"));
+    } catch (error) {
+      if (signal.aborted || this.isDisposed || this.guest !== guest) return;
+      if (guest.api === null && canRetry && error instanceof Error && error.name === "TimeoutError") {
+        this.options.diagnostic("visualization_sandbox.init_retry", error);
+        this.closeGuest(guest); await this.render(this.retryId(runtimeSandboxId), false); return;
+      }
+      this.fail(guest, error);
+    }
+  }
+  private retryId(sandboxId: string) {
+    return `codex-inline-visualization-${visualizationScopeHash(`${sandboxId}:retry`)}`;
+  }
+  private releaseIdentity(desktop: VisualizationDesktopService, id: string) {
+    return desktop.release(id).catch(error => this.options.diagnostic("visualization_sandbox.release_failed", error));
+  }
+  private closeGuest(guest = this.guest) {
+    if (guest === null) return;
+    if (this.guest === guest) this.guest = null;
+    if (guest.prepared !== null) {
+      guest.lifetime.abort(); guest.prepared.dispose(); this.confirmation.cancel();
+      guest.api = null; guest.element = null; guest.identity = null;
+      return;
+    }
+    const api = guest.api; guest.api = null;
+    if (api !== null) void api.requestMcpAppsResourceTeardown({ timeoutMs: 500 })
+      .catch(error => this.options.diagnostic("visualization_sandbox.teardown_failed", error));
+    guest.lifetime.abort();
+    this.confirmation.cancel();
+    guest.element?.removeAttribute("src"); guest.element?.remove(); guest.element?.destroy?.(); guest.element = null;
+    const identity = guest.identity; guest.identity = null;
+    if (identity !== null) void this.releaseIdentity(guest.desktop, identity.id);
+  }
+  dispose() {
+    if (this.isDisposed) return;
+    this.closeGuest(); this.lifetime.abort();
+    this.observer?.disconnect(); this.container.remove();
+  }
+}

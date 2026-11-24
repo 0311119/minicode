@@ -13,6 +13,10 @@
   gap: 40px;
 }
 
+.models-accounts-body > .settings-group > .settings-section-description {
+  margin: 0 0 16px;
+}
+
 .models-accounts-workspace h1:focus {
   outline: none;
 }

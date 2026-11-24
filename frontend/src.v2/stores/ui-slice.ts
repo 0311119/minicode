@@ -35,7 +35,7 @@ import {
   initialViewMode,
   initialSendShortcut,
   initialFollowUpBehavior,
-  initialShortcutBindings,
+  initialShortcutKeymap,
   isCompactWorkbenchViewport,
   applyTheme,
   applyTextScale,
@@ -56,7 +56,7 @@ import { APPEARANCE_STORAGE_KEYS, readAppearanceStorage, readAppearanceVariant, 
 import { loadCodeTheme, type CodeThemeId } from "../lib/code-themes";
 import type { ChromeThemeColors } from "../lib/theme-sharing";
 import { clamp } from "../lib/clamp";
-import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
+import { resolveShortcutKeymap, updateShortcutKeymap } from "../lib/shortcut-keymap";
 import { workspaceRootsEqual } from "../lib/workspace-path";
 import { diffFileDecisionForPath, diffFilePathsEqual } from "../chat/diffReviewState";
 import { openWebInBrowser } from "../chat/openWebInBrowser";
@@ -286,6 +286,7 @@ function panelSlotsEqual(left: AppStore["panelSlots"], right: AppStore["panelSlo
 
 export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get) => {
   const appearance = initialAppearanceState();
+  const shortcutKeymap = initialShortcutKeymap();
   const themeEditRevision = { light: 0, dark: 0 };
   const applySavedAppearance = (appearance: ReturnType<typeof readAppearanceStorage>) => {
     const mode = initialTheme();
@@ -343,7 +344,8 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   viewMode: initialViewMode(),
   sendShortcut: initialSendShortcut(),
   followUpBehavior: initialFollowUpBehavior(),
-  shortcutBindings: initialShortcutBindings(),
+  shortcutKeymap,
+  shortcutBindings: resolveShortcutKeymap(shortcutKeymap),
   appMode: "cowork" as const,
   workbenchLayout: readLS(LS.layout.workbench) === "split" ? "split" : "tabs",
   rightStackTab: "tasks" as const,
@@ -520,17 +522,21 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
     writeLS(LS.followUpBehavior, behavior);
     set({ followUpBehavior: behavior });
   },
-  setShortcutBinding: (action, binding, index = 0) => set((state) => {
-    const actionBindings = [...state.shortcutBindings[action]];
-    actionBindings.splice(index, 1, ...(binding ? [binding] : []));
-    const shortcutBindings = { ...state.shortcutBindings, [action]: actionBindings };
-    writeLS(LS.shortcutBindings, JSON.stringify(shortcutBindings));
-    return { shortcutBindings };
+  setShortcutBinding: (action, binding, index = 0) => {
+    const current = get().shortcutBindings[action];
+    get().updateShortcutBinding(action, binding
+      ? current[index] ? { type: "replace", previousAccelerator: current[index], accelerator: binding }
+        : current.length ? { type: "append", accelerator: binding } : { type: "set", accelerator: binding }
+      : current[index] ? { type: "remove", accelerator: current[index] } : { type: "clear" });
+  },
+  updateShortcutBinding: (action, update) => set(state => {
+    const shortcutKeymap = updateShortcutKeymap(state.shortcutKeymap, action, update);
+    writeLS(LS.shortcutBindings, JSON.stringify(shortcutKeymap));
+    return { shortcutKeymap, shortcutBindings: resolveShortcutKeymap(shortcutKeymap) };
   }),
   resetShortcutBindings: () => {
-    const shortcutBindings = { ...DEFAULT_SHORTCUT_BINDINGS };
-    writeLS(LS.shortcutBindings, JSON.stringify(shortcutBindings));
-    set({ shortcutBindings });
+    writeLS(LS.shortcutBindings, "[]");
+    set({ shortcutKeymap: [], shortcutBindings: resolveShortcutKeymap([]) });
   },
   setAppMode: (m) =>
     set((s) => {

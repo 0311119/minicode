@@ -1,0 +1,149 @@
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useEscapeKey, useFocusTrap } from "../../hooks/useFocusTrap";
+import { imagePreviewAllowsKeyboardNavigation } from "../../lib/image-preview-zoom";
+import { useImagePreviewI18n } from "./image-preview-i18n";
+import { openPreviewItemInSidePanel } from "./image-preview-composer-bridge";
+import { NextImageIcon, PreviousImageIcon } from "./image-preview-icons";
+import {
+  closeImagePreviewOverlay,
+  setImagePreviewActiveIndex,
+  useImagePreviewOverlaySnapshot,
+} from "./image-preview-state";
+import type { ImageEditingMode } from "./ImagePreviewToolbar";
+import { ImagePreviewWorkspace } from "./ImagePreviewWorkspace";
+
+export function ImagePreviewOverlay() {
+  const { t: tr } = useImagePreviewI18n();
+  const snapshot = useImagePreviewOverlaySnapshot();
+  const [editingMode, setEditingMode] = useState<ImageEditingMode>("view");
+  const escapeCancelRef = useRef<(() => boolean) | null>(null);
+
+  const items = snapshot.items;
+  const activeIndex = snapshot.activeIndex;
+  const activeItem = items[activeIndex] ?? null;
+
+  const isVisible = Boolean(snapshot.open && activeItem && activeItem.src);
+  const hasMultiple = items.length > 1;
+  const canGoPrev = hasMultiple && activeIndex > 0;
+  const canGoNext = hasMultiple && activeIndex < items.length - 1;
+  const isEditing = editingMode !== "view";
+
+  const dialogRef = useFocusTrap(isVisible);
+
+  useEscapeKey(
+    () => {
+      if (escapeCancelRef.current?.()) {
+        return;
+      }
+      closeImagePreviewOverlay();
+    },
+    isVisible,
+    dialogRef,
+  );
+
+  useEffect(() => {
+    if (!isVisible || !hasMultiple) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        isEditing
+        || event.defaultPrevented
+        || event.altKey
+        || event.ctrlKey
+        || event.metaKey
+        || event.shiftKey
+        || event.isComposing
+        || !imagePreviewAllowsKeyboardNavigation(event.target)
+      ) {
+        return;
+      }
+      if (event.key === "ArrowLeft" && canGoPrev) {
+        event.preventDefault();
+        setImagePreviewActiveIndex(activeIndex - 1);
+      } else if (event.key === "ArrowRight" && canGoNext) {
+        event.preventDefault();
+        setImagePreviewActiveIndex(activeIndex + 1);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [activeIndex, canGoNext, canGoPrev, hasMultiple, isEditing, isVisible]);
+
+  if (!isVisible || !activeItem) {
+    return null;
+  }
+
+  return createPortal(
+    <div
+      ref={dialogRef}
+      className="mc-image-preview-backdrop"
+      data-theme="dark"
+      role="dialog"
+      aria-modal="true"
+      aria-label={snapshot.ariaLabel || tr("图片预览")}
+      tabIndex={-1}
+      onClick={(event) => {
+        if (!isEditing && event.target === event.currentTarget) {
+          closeImagePreviewOverlay();
+        }
+      }}
+    >
+      <div className="mc-image-preview-overlay-frame">
+        {canGoPrev && (
+          <button
+            type="button"
+            className="mc-image-preview-nav-btn mc-image-preview-nav-prev"
+            disabled={isEditing}
+            aria-label={tr("上一张图片")}
+            title={tr("上一张")}
+            onClick={(event) => {
+              event.stopPropagation();
+              setImagePreviewActiveIndex(activeIndex - 1);
+            }}
+          >
+            <PreviousImageIcon size={20} aria-hidden="true" />
+          </button>
+        )}
+
+        <ImagePreviewWorkspace
+          item={activeItem}
+          presentation="overlay"
+          navigationDisabled={isEditing}
+          onEditingModeChange={setEditingMode}
+          registerEscapeCancel={(handler) => {
+            escapeCancelRef.current = handler;
+          }}
+          onClose={() => closeImagePreviewOverlay()}
+          onOpenInSidePanel={
+            activeItem.canOpenInSidePanel === false
+              ? undefined
+              : () => {
+                  if (openPreviewItemInSidePanel(activeItem)) {
+                    closeImagePreviewOverlay({ restoreFocus: false });
+                  }
+                }
+          }
+        />
+
+        {canGoNext && (
+          <button
+            type="button"
+            className="mc-image-preview-nav-btn mc-image-preview-nav-next"
+            disabled={isEditing}
+            aria-label={tr("下一张图片")}
+            title={tr("下一张")}
+            onClick={(event) => {
+              event.stopPropagation();
+              setImagePreviewActiveIndex(activeIndex + 1);
+            }}
+          >
+            <NextImageIcon size={20} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+export default ImagePreviewOverlay;

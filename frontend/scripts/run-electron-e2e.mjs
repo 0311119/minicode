@@ -28,6 +28,11 @@ const baseUrl = `http://${host}:${port}/`;
 const testFile = process.argv[2] ?? "tests/e2e/electron-multi-agent.spec.ts";
 const playwrightArgs = process.argv.slice(3);
 const viteBin = path.join(frontendRoot, "node_modules", "vite", "bin", "vite.js");
+// Serve the same production entry selected by Electron when the suite owns one.
+const productionFrontendFile = process.env.MINICODE_E2E_FRONTEND_FILE;
+const viteModeArgs = productionFrontendFile
+  ? ["preview", "--outDir", path.dirname(path.resolve(frontendRoot, productionFrontendFile))]
+  : [];
 const playwrightCli = path.join(frontendRoot, "node_modules", "@playwright", "test", "cli.js");
 
 const noProxy = new Set(
@@ -78,7 +83,7 @@ const env = {
   NO_PROXY: Array.from(noProxy).join(","),
   no_proxy: Array.from(noProxy).join(","),
 };
-const vite = spawn(process.execPath, [viteBin, "--host", host, "--port", String(port), "--strictPort"], {
+const vite = spawn(process.execPath, [viteBin, ...viteModeArgs, "--host", host, "--port", String(port), "--strictPort"], {
   cwd: frontendRoot,
   env,
   stdio: ["ignore", "pipe", "pipe"],

@@ -93,12 +93,13 @@ describe("Codex item, output and reading projection", () => {
     expect(screen.getByRole("button", { name: "展开 b.ts 的修改" }).getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("places a quote above the separate text bubble", () => {
+  it("places a quote above the separate text bubble", async () => {
     const view = render(<UserMessageCell conversationId="owner" cell={{ kind: "user_message", id: "user", content: "按这个继续", createdAt: 1,
       quotedMessage: { id: "quoted", role: "assistant", content: "已经确认的结论" } }} />);
+    await screen.findByText("按这个继续");
     const quote = view.container.querySelector(".user-cell-quote")!;
     const bubble = view.container.querySelector(".edit-bubble-wrap")!;
-    expect(quote.nextElementSibling).toBe(bubble);
+    expect(quote.compareDocumentPosition(bubble) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
     expect(bubble.querySelector(".message-quote")).toBeNull();
     expect(screen.getByText("已经确认的结论")).toBeTruthy();
   });

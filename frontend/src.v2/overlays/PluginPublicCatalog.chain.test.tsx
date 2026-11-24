@@ -41,17 +41,13 @@ it("shows actual names and logos in both the installed and public directory", as
     return Response.json(path.endsWith("/marketplaces") ? { marketplaces: [publicCatalog, bundled] } : { plugins: [installed] });
   }));
   render(<PluginsTab catalog />);
-  const installedButton = await screen.findByRole("button", { name: "管理插件 computer-use@minicode-bundled" });
-  expect(installedButton.textContent).toContain("Computer Use");
-  expect(getComputedStyle(within(installedButton).getByText("Computer Use")).display).not.toBe("none");
-  await waitFor(() => expect(installedButton.querySelector("img")?.getAttribute("src")).toBe("https://test.local/bundled-logo.png"));
   const figmaButton = await screen.findByRole("button", { name: "查看插件详情 figma@openai-api-curated" });
   const title = within(figmaButton).getByText("Figma");
   expect(getComputedStyle(title).display).not.toBe("none");
   expect(getComputedStyle(title).color).not.toBe("rgba(0, 0, 0, 0)");
   expect(within(figmaButton).getByText("Figma design-to-code workflows")).toBeTruthy();
   expect(new URL(figmaButton.querySelector("img")!.src).pathname).toBe(`/${figma.iconAsset}`);
-  expect(screen.getAllByRole("button", { name: /^查看插件详情 .*@openai-api-curated$/ })).toHaveLength(51);
+  expect(screen.getAllByRole("button", { name: /^查看插件详情 .*@openai-api-curated$/ })).toHaveLength(28);
   fireEvent.click(figmaButton);
   const detail = screen.getByRole("region", { name: "插件详情" });
   expect(within(detail).getByRole("heading", { name: "Figma" })).toBeTruthy();
@@ -59,4 +55,15 @@ it("shows actual names and logos in both the installed and public directory", as
   expect(within(detail).getByText("技能 · 12")).toBeTruthy();
   expect(within(detail).getByRole("button", { name: "安装插件", exact: true })).toHaveProperty("disabled", true);
   expect(within(detail).getByText(/oauth_resource/)).toBeTruthy();
+
+  fireEvent.click(within(detail).getByRole("button", { name: "返回插件列表" }));
+  fireEvent.click(screen.getByRole("button", { name: "Developer Tools" }));
+  const installedButton = await screen.findByRole("button", { name: "查看插件详情 computer-use@minicode-bundled" });
+  expect(installedButton.textContent).toContain("Computer Use");
+  expect(getComputedStyle(within(installedButton).getByText("Computer Use")).display).not.toBe("none");
+  await waitFor(() => expect(installedButton.querySelector("img")?.getAttribute("src")).toBe("https://test.local/bundled-logo.png"));
+  const installedAction = screen.getByRole("button", { name: "安装插件 computer-use@minicode-bundled" }) as HTMLButtonElement;
+  expect(installedAction.disabled).toBe(true);
+  expect(installedAction.title).toBe("已安装");
+  expect(screen.getAllByRole("button", { name: /^查看插件详情 .*@openai-api-curated$/ })).toHaveLength(27);
 });

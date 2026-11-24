@@ -181,7 +181,8 @@ describe("store writers to history projection", () => {
 
   it("rebuilds user admission and canonical input edits through the real writer", () => {
     const answer = assistant("answer");
-    const queued = { ...user("steer", "First steering input"), queueState: "queued" as const };
+    const queued = { ...user("steer", "First steering input"), queueState: "queued" as const,
+      steeredIntoMessageId: answer.id };
     const base = [user("user"), answer, queued];
     useAppStore.setState({ messages: base, isStreaming: true });
     projectMessagesToTurns(base, true);

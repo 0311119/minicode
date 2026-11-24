@@ -78,7 +78,12 @@ it("exposes Source advanced values and resets them without clearing existing pro
   fireEvent.click(within(screen.getByRole("radiogroup", { name: "差异标记" })).getByRole("radio", { name: "+/-" }));
   expect(document.documentElement.dataset.pointerCursors).toBe("true");
   expect(document.documentElement.dataset.diffMarkerStyle).toBe("symbols");
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重置为默认设置", exact: true })); });
+  const reset = screen.getByRole("button", { name: "重置为默认设置", exact: true });
+  const details = screen.getByText("高级").closest("details")!;
+  expect(reset.closest("summary")).toBeNull();
+  expect(details.open).toBe(true);
+  await act(async () => { fireEvent.click(reset); });
+  expect(details.open).toBe(true);
   expect(useAppStore.getState()).toMatchObject({ reducedMotionPreference: "system", pointerCursors: false, diffMarkerStyle: "color" });
   expect(useAppStore.getState().workbenchPreferences.proseSize).toBe(20);
   expect(document.documentElement.style.getPropertyValue("--font-app")).toBe('"Authored Special Font"');
@@ -138,4 +143,17 @@ it("hides platform controls outside macOS and hides Dock choices when host previ
   render(<AppearanceTab />); fireEvent.click(screen.getByText("高级").closest("summary")!);
   await screen.findByRole("switch", { name: "字体平滑" });
   expect(screen.queryByRole("radiogroup", { name: "Dock 图标" })).toBeNull();
+});
+
+it("rounds UI and code font-size display values and dynamically updates contrast slider track", () => {
+  act(() => {
+    useAppStore.getState().setTextScale(15 / 14);
+    useAppStore.getState().setCodeTextScale(15 / 12);
+  });
+  render(<AppearanceTab />);
+  fireEvent.click(screen.getByText("高级").closest("summary")!);
+  expect(screen.getByRole("spinbutton", { name: "界面字号" })).toHaveProperty("value", "15");
+  expect(screen.getByRole("spinbutton", { name: "代码字体大小" })).toHaveProperty("value", "15");
+  const slider = screen.getByRole("slider", { name: "深色对比度" }) as HTMLInputElement;
+  expect(slider.style.background).toContain("60%");
 });

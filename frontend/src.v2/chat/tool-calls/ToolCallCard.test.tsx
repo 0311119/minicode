@@ -9,10 +9,11 @@ import {
   subscribeBrowserRequests,
 } from "../openWebInBrowser";
 
-const { sendMock, openLivePreviewMock, mockStoreState } = vi.hoisted(() => {
+const { sendMock, openLivePreviewMock, openWorkspaceFileTabMock, setPreviewArtifactMock, setConversationPreviewArtifactMock, mockStoreState } = vi.hoisted(() => {
   const mockStoreState = {
     conversationId: "conv-tool-call",
     workingDirectory: "C:\\Desktop\\MiniCode",
+    conversations: [] as unknown[],
     livePreviewUrl: null as string | null,
     rightStackTab: "tasks",
     rightPanelOpen: false,
@@ -22,6 +23,9 @@ const { sendMock, openLivePreviewMock, mockStoreState } = vi.hoisted(() => {
   };
   return {
     sendMock: vi.fn(),
+    openWorkspaceFileTabMock: vi.fn(),
+    setPreviewArtifactMock: vi.fn(),
+    setConversationPreviewArtifactMock: vi.fn(),
     openLivePreviewMock: vi.fn((url: string) => {
       mockStoreState.livePreviewUrl = url;
       mockStoreState.rightStackTab = "preview";
@@ -41,11 +45,14 @@ vi.mock("../../stores", () => {
       resolvedTheme: "dark",
       isConnected: false,
       openLivePreview: openLivePreviewMock,
+      openWorkspaceFileTab: openWorkspaceFileTabMock,
       setRightStackTab: vi.fn((tab: string) => {
         mockStoreState.rightStackTab = tab;
         mockStoreState.rightPanelOpen = true;
       }),
-      setPreviewArtifact: vi.fn(),
+      setPreviewOwnerConversationId: vi.fn(),
+      setPreviewArtifact: setPreviewArtifactMock,
+      setConversationPreviewArtifact: setConversationPreviewArtifactMock,
       addPanel: vi.fn(),
       setDiffReviewState: vi.fn(),
     });
@@ -87,6 +94,9 @@ describe("ToolCallCard", () => {
     cleanup();
     sendMock.mockClear();
     openLivePreviewMock.mockClear();
+    openWorkspaceFileTabMock.mockClear();
+    setPreviewArtifactMock.mockClear();
+    setConversationPreviewArtifactMock.mockClear();
     mockStoreState.livePreviewUrl = null;
     mockStoreState.rightStackTab = "tasks";
     mockStoreState.rightPanelOpen = false;
@@ -326,6 +336,80 @@ describe("ToolCallCard", () => {
     expect(screen.getAllByText("+2").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("-1").length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/^结果$/)).toBeNull();
+  });
+
+  it("renders view_image calls with image count summary and 80x80 preview thumbnail", () => {
+    render(React.createElement(ToolCallCard, {
+      viewMode: "normal",
+      conversationId: "conv-tool-call",
+      record: {
+        id: "img-view-1",
+        name: "view_image",
+        args: { path: "screenshots/page6.png" },
+        activityKind: "imageView",
+        resultKind: "imageView",
+        status: "success",
+        sourceUrl: "data:image/png;base64,iVBORw0KGgo=",
+        artifactKind: "image",
+        artifactMediaType: "image/png",
+        startedAt: 1000,
+        finishedAt: 1200,
+      },
+    }));
+
+    expect(screen.getByText("已查看 1 张图像")).toBeTruthy();
+    const img = screen.getByAltText("已检查的图像") as HTMLImageElement;
+    expect(img.style.width).toBe("80px");
+    expect(img.style.height).toBe("80px");
+    fireEvent.click(screen.getByRole("button", { name: "打开图片预览" }));
+    expect(setConversationPreviewArtifactMock).toHaveBeenCalledWith(
+      "conv-tool-call",
+      expect.objectContaining({
+        name: "page6.png",
+        kind: "image",
+        mediaType: "image/png",
+      }),
+    );
+  });
+
+  it("renders created file link with +N -M stats and opens file preview on click", () => {
+    const { container } = render(React.createElement(ToolCallCard, {
+      viewMode: "normal",
+      conversationId: "conv-tool-call",
+      workspaceDirectory: "/workspace/demo",
+      record: {
+        id: "create-py",
+        name: "write_file",
+        args: { file_path: "src/filename.py" },
+        activityKind: "fileChange",
+        status: "success",
+        diff: {
+          plus: 32,
+          minus: 0,
+          files: [{ path: "src/filename.py", plus: 32, minus: 0, status: "added" }],
+        },
+        startedAt: 1000,
+        finishedAt: 1300,
+      },
+    }));
+
+    expect(screen.getByText("已创建")).toBeTruthy();
+    const fileLink = container.querySelector('[data-agent-activity-file-link="true"]') as HTMLElement;
+    expect(fileLink).toBeTruthy();
+    expect(fileLink.textContent).toBe("filename.py");
+    expect(fileLink.getAttribute("title")).toBe("src/filename.py");
+    expect(container.querySelector(".activity-cell-added")?.textContent).toBe("+32");
+    expect(container.querySelector(".activity-cell-removed")?.textContent).toBe("-0");
+    expect(container.querySelector(".tool-call-file-created-dot")).toBeTruthy();
+
+    fireEvent.click(fileLink);
+    expect(openWorkspaceFileTabMock).toHaveBeenCalledWith(
+      expect.objectContaining({ executionCwd: "/workspace/demo", conversationId: "conv-tool-call" }),
+      "/workspace/demo/src/filename.py",
+      "filename.py",
+      undefined,
+      expect.objectContaining({ isPreview: true }),
+    );
   });
 
 });

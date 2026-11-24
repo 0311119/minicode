@@ -66,7 +66,7 @@ describe("MainSlots", () => {
     expect(file.getAttribute("data-active")).toBe("true");
     fireEvent.mouseDown(screen.getByLabelText("Chat input"));
     expect(file.getAttribute("data-active")).toBe("true");
-    expect(screen.getByRole("tab", { name: "Home A file" }).getAttribute("aria-selected")).toBe("true");
+    expect((await screen.findByRole("tab", { name: "Home A file" })).getAttribute("aria-selected")).toBe("true");
     expect(useAppStore.getState()).toMatchObject({ workingDirectory: "/home-B", draft: "Retain Home B draft" });
   });
   it("keeps the last selected auxiliary file when chatting, and hides other owners without deleting them", async () => {
@@ -206,7 +206,7 @@ describe("MainSlots", () => {
     expect(screen.getByTestId("chat-owner-fixture")).toBe(chat);
   });
 
-  it("toggles the floating summary and opens actual chat actions without remounting chat", () => {
+  it("toggles the floating summary and opens actual chat actions without remounting chat", async () => {
     useAppStore.setState({ conversationId: "owner-A", commandPaletteOpen: false,
       conversations: [{ id: "owner-A", title: "Chat actions", updatedAt: "2026-10-05" }],
     });
@@ -220,7 +220,7 @@ describe("MainSlots", () => {
     expect(useAppStore.getState()).toMatchObject({ contextCardCollapsed: false, rightStackTab: "preview", rightPanelOpen: false, conversationId: "owner-A" });
     fireEvent.click(summary);
     expect(useAppStore.getState().contextCardCollapsed).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "聊天操作" }));
+    fireEvent.click(await screen.findByRole("button", { name: "聊天操作" }));
     expect(screen.getByRole("menuitem", { name: "重命名" })).toBeTruthy();
     expect(screen.getByRole("menuitem", { name: "复制" })).toBeTruthy();
     expect(screen.queryByRole("menuitem", { name: "导出会话树" })).toBeNull();

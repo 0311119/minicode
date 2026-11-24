@@ -2,6 +2,8 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
 import { ExecCell } from "./ExecCell";
 
 afterEach(cleanup);
@@ -74,9 +76,9 @@ describe("ExecCell", () => {
       />,
     );
 
-    expect(screen.getByText("正在运行")).toBeTruthy();
+    expect(screen.getByText("正在运行", { selector: ".process-line-summary > .exec-cell-title" })).toBeTruthy();
     expect(container.querySelector(".exec-cell-header-button")?.getAttribute("data-processing")).toBe("true");
-    expect(screen.getByText("npm test -- --runInBand")).toBeTruthy();
+    expect(screen.getByText("npm test -- --runInBand", { selector: ".process-line-summary > .exec-cell-command-preview" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "停止命令" })).toBeNull();
     expect(container.querySelector(".exec-cell-expanded")).toBeNull();
     expect(screen.queryByText("running")).toBeNull();
@@ -233,4 +235,44 @@ it.each([
   expect(screen.getByText(title)).toBeTruthy();
   expect(screen.queryByText("已在 1.3s 内运行")).toBeNull();
   expect(screen.queryByText("正在运行")).toBeNull();
+});
+
+it("keeps Codex Hc2f 14x14 disclosure and 10px inset focus/hover trigger rules on exec process rows", () => {
+  const { container } = render(
+    <ExecCell
+      cell={{
+        kind: "exec",
+        id: "exec-trigger-contract",
+        command: "git status",
+        status: "success",
+        exitCode: 0,
+        stdoutPreview: [],
+        stderrPreview: [],
+        collapsed: true,
+        createdAt: 1,
+      }}
+    />,
+  );
+  const trigger = container.querySelector(".exec-cell-header-button") as HTMLButtonElement;
+  expect(trigger.disabled).toBe(false);
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  const chevron = trigger.querySelector('svg[data-source-icon="Hc2f"]');
+  expect(chevron?.getAttribute("viewBox")).toBe("0 0 20 20");
+  expect(chevron?.getAttribute("width")).toBe("14");
+  expect(chevron?.getAttribute("height")).toBe("14");
+
+  const agentLoopCss = fs.readFileSync(path.join(process.cwd(), "src.v2/agent-loop/styles/agent-loop.css"), "utf8");
+  expect(agentLoopCss).toContain("border-radius: calc(.5rem * 1.25)");
+  expect(agentLoopCss).toContain("box-shadow: inset 0 0 0 2px var(--focus-ring)");
+  expect(agentLoopCss).toContain("--agent-activity-summary-color: var(--text-muted)");
+  expect(agentLoopCss).toContain(":enabled:hover:not(:has([data-agent-activity-file-link]:hover))");
+  expect(agentLoopCss).toContain("transition: none");
+
+  const cellsCss = fs.readFileSync(path.join(process.cwd(), "src.v2/chat/cells/cells.css"), "utf8");
+  expect(cellsCss).toContain("--exec-summary-color: var(--text-tertiary)");
+  expect(cellsCss).toContain("border-radius: calc(0.5rem * 1.25)");
+  expect(cellsCss).toContain("box-shadow: inset 0 0 0 2px var(--focus-ring)");
+  expect(cellsCss).toContain(".exec-cell-header-button:enabled:hover");
+  expect(cellsCss).toContain("--exec-summary-color: var(--text-primary)");
+  expect(cellsCss).toContain(".exec-cell-status-badge {");
 });

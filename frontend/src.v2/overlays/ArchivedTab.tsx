@@ -1,7 +1,7 @@
 import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ChevronDown, Folder, ListFilter, MoreHorizontal, Search, Trash2 } from "lucide-react";
+import { Archive, ChevronDown, Folder, ListFilter, MoreHorizontal, Search, Trash2 } from "../lib/icons";
 import { useAppStore } from "../stores";
 import type { ConversationMeta } from "../stores/types";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
@@ -73,7 +73,9 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
   const candidates = [...new Map([...contentMatches.map(searchResultConversation), ...archived].map(c => [c.id, c])).values()];
   const matching = candidates.filter(conversation => {
     const root = projectRoot(conversation);
-    return (bodyIds.has(conversation.id) || `${conversation.title} ${root} ${projectName(root)}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
+    const isLocal = conversation.environment !== "remote" && conversation.environment !== "ssh";
+    return (type === "all" || isLocal)
+      && (bodyIds.has(conversation.id) || `${conversation.title} ${root} ${projectName(root)}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
       && (project === null || canonicalWorkspacePath(root) === canonicalWorkspacePath(project));
   }).sort((a, b) => sort === "alphabetical" ? a.title.localeCompare(b.title, locale)
     : sort === "created" ? (b.createdAt || "").localeCompare(a.createdAt || "") : b.updatedAt.localeCompare(a.updatedAt));
@@ -116,9 +118,17 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
         } while (cursor);
         items = selectedProject === null ? all : all.filter(item => canonicalWorkspacePath(projectRoot(item)) === canonicalWorkspacePath(selectedProject));
       }
+      const baseMessage = kind === "all"
+        ? t("这会永久删除所有本地已归档聊天。")
+        : kind === "project"
+          ? t("这会永久删除此项目中的 {count} 个本地已归档聊天。", { count: items.length })
+          : t("这会永久删除此已归档聊天。");
+      const sideChatNote = locale === "en-US"
+        ? " Any attached side chats will also be permanently deleted."
+        : ` 同时会永久删除关联的${t("侧边聊天")}。`;
       const confirmed = await showConfirm({
         title: kind === "all" ? t("删除所有已归档聊天？") : kind === "project" ? t("删除项目内所有已归档聊天？") : t("删除已归档聊天？"),
-        message: kind === "all" ? t("这会永久删除所有本地已归档聊天。") : kind === "project" ? t("这会永久删除此项目中的 {count} 个本地已归档聊天。", { count: items.length }) : t("这会永久删除此已归档聊天。"),
+        message: `${baseMessage}${sideChatNote}`,
         confirmLabel: t("删除"), danger: true,
       });
       if (!confirmed) return;
@@ -126,6 +136,8 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
         const deleted = await sendConversationDeleteCommand({ type: "conversation.delete", conversation_id: conversation.id, cleanup_worktree: Boolean(conversation.gitIsolated) });
         if (!deleted) return;
       }
+    } catch (reason) {
+      pushToast(reason instanceof Error ? reason.message : t("删除失败"), "error");
     } finally {
       setDeletingIds(current => { const next = { ...current }; for (const id of requestedIds) delete next[id]; return next; });
     }
@@ -144,7 +156,7 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
     <div className="settings-archive-toolbar">
       <label className="settings-search"><Search size={15} /><input aria-label={t("搜索已归档任务")} placeholder={t("搜索已归档聊天")} value={query} onChange={event => setQuery(event.target.value)} /></label>
       <button type="button" className="settings-action-button settings-archive-filter" aria-label={t("归档类型和排序")} aria-haspopup="menu" aria-expanded={menu?.kind === "filter"} onClick={event => setMenu({ kind: "filter", anchor: event.currentTarget })}><ListFilter size={15} /><span>{type === "local" ? t("本地") : t("全部聊天")}</span><ChevronDown size={14} /></button>
-      <button type="button" className="settings-action-button settings-archive-filter" aria-label={t("归档项目")} aria-haspopup="menu" aria-expanded={projectMenu !== null} onClick={event => setProjectMenu(event.currentTarget)}><Folder size={15} /><span>{project === null ? t("全部项目") : projectName(project)}</span><ChevronDown size={14} /></button>
+      <button type="button" className="settings-action-button settings-archive-filter" aria-label={t("归档项目")} aria-haspopup="menu" aria-expanded={projectMenu !== null} onClick={event => setProjectMenu(event.currentTarget)}><Folder size={15} /><span>{project === null ? t("所有项目") : projectName(project)}</span><ChevronDown size={14} /></button>
     </div>
     <div className="settings-archive-groups">{[...groups].map(([root, entries]) => <section className="settings-group" aria-label={projectName(root)} key={root}>
       {project === null && <div className="settings-group-title settings-archive-project-heading"><Folder size={16} aria-hidden="true" /><h3 title={root}>{projectName(root)}</h3><span>{t("{count} 个聊天", { count: entries.length })}</span>{root && <button type="button" className="settings-icon-button settings-archive-icon-action" aria-label={t("归档项目操作 {project}", { project: projectName(root) })} aria-haspopup="menu" aria-expanded={menu?.kind === "project" && menu.project === root} disabled={busy} onClick={event => setMenu({ kind: "project", project: root, anchor: event.currentTarget })}><MoreHorizontal size={16} /></button>}</div>}
@@ -160,7 +172,7 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
     {matching.length === 0 && !bodySearch.loading && !bodySearch.error && !directory.loading && !directory.error && <div className="settings-archive-empty"><Archive aria-hidden="true" /><strong>{archived.length ? t("没有匹配的任务") : t("没有已归档任务")}</strong><span>{archived.length ? t("试试其他标题或项目。") : t("从会话菜单归档的任务会显示在这里。")}</span></div>}
     {active && menu && <ContextMenu position={{ x: menu.anchor.getBoundingClientRect().right - 220, y: menu.anchor.getBoundingClientRect().bottom + 6 }} anchor={menu.anchor} onClose={() => setMenu(null)} items={menuItems} />}
     {active && projectMenu && <ContextMenu position={{ x: projectMenu.getBoundingClientRect().right - 240, y: projectMenu.getBoundingClientRect().bottom + 6 }} anchor={projectMenu} onClose={() => setProjectMenu(null)} items={[
-      { label: t("全部项目"), checked: project === null, onClick: () => setProject(null) },
+      { label: t("所有项目"), checked: project === null, onClick: () => setProject(null) },
       { label: "", separator: true },
       ...projects.map(root => ({ label: projectName(root), tooltip: root, icon: <Folder size={15} />, checked: project === root, onClick: () => setProject(root) })),
     ]} />}

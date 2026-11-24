@@ -38,17 +38,3 @@
 .workspace-replacement-dialog footer span { flex:1; }
 .workspace-replacement-dialog button:disabled, .workspace-search-panel button:disabled { opacity:.5; cursor:default; }
 @media(max-width:700px) { .workspace-replacement-body { flex-direction:column; } .workspace-replacement-body nav { width:auto; max-height:90px; border-right:0; border-bottom:1px solid var(--border-subtle); } }
-.mc-file-content-search { display:flex; flex-direction:column; min-width:0; min-height:0; color:var(--text-primary); font-family:var(--font-ui); font-size:var(--text-sm); }
-.mc-file-content-search-input { display:flex; align-items:center; gap:8px; padding:14px 16px; }
-.mc-file-content-search-input > svg { flex-shrink:0; color:var(--text-secondary); }
-.mc-file-content-search-input input { flex:1; min-width:0; padding:0; border:0; outline:0; background:transparent; color:inherit; font:inherit; }
-.mc-file-content-search-root { padding:0 16px 10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-secondary); font-size:var(--text-xs); }
-.mc-file-content-search-results { border-top:1px solid var(--border-subtle); max-height:360px; overflow:auto; }
-.mc-file-content-search-match { display:flex; align-items:center; gap:10px; width:100%; padding:8px 12px; border:0; background:transparent; text-align:left; color:inherit; font:inherit; }
-.mc-file-content-search-match[aria-selected=true] { background:var(--surface-active); }
-.mc-file-content-search-match > svg { flex-shrink:0; }
-.mc-file-content-search-match > span { display:grid; flex:1; min-width:0; gap:3px; }
-.mc-file-content-search-path { display:flex; gap:8px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.mc-file-content-search-path small { margin-left:auto; color:var(--text-secondary); font-size:var(--text-xs); }
-.mc-file-content-search-snippet { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-secondary); font-size:var(--text-xs); }
-.mc-file-content-search-message { margin:0; padding:8px 12px; color:var(--text-secondary); }

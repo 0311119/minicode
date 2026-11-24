@@ -137,7 +137,7 @@ describe("backend parsed command actions across live, history, resume and child 
       expect(cell).toMatchObject({ kind: "exec", command, commandActions: actions });
       if (cell.kind !== "exec") throw new Error("Shell evidence changed cell identity");
       const view = render(<ExecCell cell={cell} />);
-      expect(screen.getByText("app.ts")).toBeTruthy();
+      expect(screen.getByText("app.ts", { selector: ".process-line-summary > .exec-cell-command-preview" })).toBeTruthy();
       expect(view.container.querySelector(".lucide-book-open-text")).toBeTruthy();
       expect(screen.queryByText(command)).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: /展开命令详情/ }));
@@ -157,7 +157,7 @@ describe("backend parsed command actions across live, history, resume and child 
     const cell = projectMessagesToTurns([{ id: "answer", role: "assistant", content: "", artifacts: [], timestamp: 1000, blocks: [{ type: "tool_call", record }] }], true)[0].committedCells[0];
     if (cell.kind !== "exec") throw new Error("Missing command cell");
     const view = render(<ExecCell cell={cell} />);
-    expect(screen.getByText(target)).toBeTruthy();
+    expect(screen.getByText(target, { selector: ".process-line-summary > .exec-cell-command-preview" })).toBeTruthy();
     expect(view.container.querySelector(".exec-cell")?.getAttribute("data-activity-kind")).toBe(kind);
   });
 

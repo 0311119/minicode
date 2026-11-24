@@ -6,6 +6,13 @@ import { emptyAppearanceThemes } from "../lib/appearance-themes";
 import { APPEARANCE_STORAGE_KEYS as keys, readAppearanceStorage, readAppearanceVariant, writeAppearanceVariant } from "../lib/appearance-storage";
 import { useAppStore } from ".";
 
+const media = vi.hoisted(() => ({ light: true, callbacks: new Set<() => void>() }));
+const mediaQuery = vi.hoisted(() => (query: string) => ({
+  get matches() { return query === "(prefers-color-scheme: light)" && media.light; },
+  addEventListener: (_name: string, callback: () => void) => { if (query === "(prefers-color-scheme: light)") media.callbacks.add(callback); },
+  removeEventListener: (_name: string, callback: () => void) => media.callbacks.delete(callback),
+}));
+vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { writable: true, value: mediaQuery }));
 const highlighting = vi.hoisted(() => ({ prepare: vi.fn(async () => {}) }));
 vi.mock("../lib/code-highlighting", () => ({ prepareCodeHighlighting: highlighting.prepare }));
 const colors = { accent: "#223344", surface: "#fafafa", ink: "#111111" };
@@ -13,12 +20,13 @@ const theme = { codeThemeId: "github" as const, contrast: 75, opaqueWindows: tru
   semanticColors: { diffAdded: "#22aa33", diffRemoved: "#aa3322", skill: "#aabbcc" } };
 let removeTokens: () => void;
 beforeEach(() => {
+  vi.stubGlobal("matchMedia", mediaQuery); media.light = true;
   localStorage.clear(); removeTokens = installAppThemeTokens();
   highlighting.prepare.mockReset().mockResolvedValue(undefined);
   useAppStore.setState({ appearanceColors: emptyAppearanceColors(), appearanceThemes: emptyAppearanceThemes() });
   useAppStore.getState().setThemeMode("light");
 });
-afterEach(() => { localStorage.clear(); removeTokens(); });
+afterEach(() => { localStorage.clear(); removeTokens(); vi.unstubAllGlobals(); });
 const notify = (key: string | null, storageArea = localStorage) =>
   window.dispatchEvent(new StorageEvent("storage", { key, storageArea }));
 
@@ -87,4 +95,63 @@ it("uses the latest storage snapshot on clear and ignores other storage areas an
   notify(null);
   expect(useAppStore.getState().appearanceColors.light).toBeNull();
   expect(document.documentElement.dataset.codeTheme).toBeUndefined();
+});
+
+it("repaints absent defaults from the registered system-color callback and retains explicit modes and authored work", () => {
+  const state = useAppStore.getState();
+  state.setThemeMode("system");
+  expect(useAppStore.getState().resolvedTheme).toBe("light");
+  expect(document.documentElement.style.getPropertyValue("--desktop-shell-background")).toBe("rgb(246, 246, 246)");
+  media.light = false;
+  expect(media.callbacks.size).toBeGreaterThan(0);
+  media.callbacks.forEach(callback => callback());
+  expect(useAppStore.getState()).toMatchObject({ themeMode: "system", resolvedTheme: "dark",
+    appearanceColors: { light: null, dark: null }, appearanceThemes: { light: null, dark: null } });
+  expect(document.documentElement.dataset.theme).toBe("dark");
+  expect(document.documentElement.style.getPropertyValue("--desktop-shell-background")).toBe("rgb(20, 20, 20)");
+  expect(document.documentElement.style.getPropertyValue("--codex-base-ink")).toBe("#ffffff");
+  expect(document.documentElement.style.getPropertyValue("--text-primary")).toBe("#dfdfdf");
+  expect(localStorage.getItem(keys.mode)).toBe("system");
+  expect(readAppearanceVariant("light")).toEqual({ colors: null, theme: null });
+  expect(readAppearanceVariant("dark")).toEqual({ colors: null, theme: null });
+  state.setThemeMode("light");
+  media.callbacks.forEach(callback => callback());
+  expect(useAppStore.getState()).toMatchObject({ themeMode: "light", resolvedTheme: "light" });
+  expect(document.documentElement.style.getPropertyValue("--desktop-shell-background")).toBe("rgb(246, 246, 246)");
+  for (const key of ["draft", "attachments", "workspaceComposerDrafts", "editorTabs", "conversationWorkbenchStates"] as const) {
+    expect(useAppStore.getState()[key]).toBe(state[key]);
+  }
+});
+
+it.each(["light", "dark"] as const)("adopts another window's %s Codex reset without erasing its peer variant, Cursor palette or authored work", variant => {
+  const state = useAppStore.getState();
+  state.setThemeMode(variant);
+  const root = document.documentElement;
+  const editor = Object.fromEntries(["--editor-background", "--editor-foreground", "--editor-selection", "--editor-find-match"]
+    .map(token => [token, getComputedStyle(root).getPropertyValue(token)]));
+  const peer = variant === "light" ? "dark" : "light";
+  writeAppearanceVariant(peer, { colors: { ...colors, surface: "#778899" }, theme });
+  writeAppearanceVariant(variant, { colors, theme }); notify(keys[variant]);
+  expect(root.style.getPropertyValue("--surface-base")).toBe(colors.surface);
+  const savedPeer = localStorage.getItem(keys[peer]);
+  writeAppearanceVariant(variant, { colors: null, theme: null });
+  expect(useAppStore.getState().appearanceThemes[variant]).toEqual(theme);
+  window.dispatchEvent(new StorageEvent("storage", { key: keys[variant], storageArea: localStorage,
+    newValue: JSON.stringify({ colors, theme }) }));
+  expect(useAppStore.getState()).toMatchObject({ themeMode: variant, resolvedTheme: variant,
+    appearanceColors: { [variant]: null }, appearanceThemes: { [variant]: null } });
+  expect(root.dataset.codeTheme).toBeUndefined();
+  expect(root.style.getPropertyValue("--codex-base-accent")).toBe("#339cff");
+  expect(root.style.getPropertyValue("--codex-base-ink")).toBe(variant === "light" ? "#1a1c1f" : "#ffffff");
+  expect(root.style.getPropertyValue("--text-primary")).toBe(variant === "light" ? "#1a1c1f" : "#dfdfdf");
+  expect(root.style.getPropertyValue("--desktop-shell-background")).toBe(variant === "light" ? "rgb(246, 246, 246)" : "rgb(20, 20, 20)");
+  for (const [token, value] of Object.entries(editor)) {
+    expect(root.style.getPropertyValue(token)).toBe("");
+    expect(getComputedStyle(root).getPropertyValue(token)).toBe(value);
+  }
+  expect(localStorage.getItem(keys[peer])).toBe(savedPeer);
+  expect(readAppearanceVariant(variant)).toEqual({ colors: null, theme: null });
+  for (const key of ["draft", "attachments", "workspaceComposerDrafts", "editorTabs", "conversationWorkbenchStates"] as const) {
+    expect(useAppStore.getState()[key]).toBe(state[key]);
+  }
 });

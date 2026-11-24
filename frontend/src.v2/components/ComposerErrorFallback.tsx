@@ -27,4 +27,4 @@ export const ComposerErrorFallback = () => {
     </div>
   );
 };
-import { TriangleAlert } from "lucide-react";
+import { TriangleAlert } from "../lib/icons";

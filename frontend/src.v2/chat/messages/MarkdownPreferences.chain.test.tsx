@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MarkdownRenderer } from "./MarkdownRenderer";
@@ -11,7 +12,7 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../../desktop/runtime", () => ({
   isDesktop: () => true,
-  desktop: () => ({ openPreferredPath: mocks.openPreferredPath }),
+  desktop: () => ({ preferences: sidebarWidthHost, openPreferredPath: mocks.openPreferredPath }),
   getDesktopPreferences: async () => mocks.preferences,
   openExternal: mocks.openExternal, openPath: vi.fn(), revealPath: vi.fn(),
 }));

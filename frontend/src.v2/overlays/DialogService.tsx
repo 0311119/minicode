@@ -1,16 +1,19 @@
 import { AppLanguageBridge, useI18n } from "../i18n";
 import { createRoot } from "react-dom/client";
-import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import "./DialogService.css";
 
 interface ConfirmOptions {
   title?: string;
+  titleContent?: ReactNode;
   message: ReactNode;
   titleIcon?: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
   cancelDisabled?: boolean;
   danger?: boolean;
+  initialFocus?: "cancel" | "confirm";
 }
 
 interface PromptOptions {
@@ -66,14 +69,13 @@ export function showPrompt(options: PromptOptions): Promise<string | null> {
 
 // --- Dialog Components ---
 
-const Backdrop = ({ children, label, onDismiss }: { children: React.ReactNode; label: string; onDismiss: () => void }) => {
+const Backdrop = ({ children, label, wide, onDismiss }: { children: ReactNode; label: string; wide?: boolean; onDismiss: () => void }) => {
   const dialogRef = useFocusTrap(true);
   return (
     <div
       role="presentation"
-      className="mc-dialog-backdrop"
+      className="mc-dialog-backdrop mc-service-dialog-backdrop"
       onClick={onDismiss}
-      style={backdropStyle}
     >
       <div
         ref={dialogRef}
@@ -81,7 +83,8 @@ const Backdrop = ({ children, label, onDismiss }: { children: React.ReactNode; l
         aria-modal="true"
         aria-label={label}
         tabIndex={-1}
-        className="mc-dialog-panel"
+        className="mc-dialog-panel mc-service-dialog-panel"
+        data-wide={wide ? "true" : undefined}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (e.key !== "Escape") return;
@@ -89,7 +92,6 @@ const Backdrop = ({ children, label, onDismiss }: { children: React.ReactNode; l
           e.stopPropagation();
           onDismiss();
         }}
-        style={panelStyle}
       >
         {children}
       </div>
@@ -99,30 +101,39 @@ const Backdrop = ({ children, label, onDismiss }: { children: React.ReactNode; l
 
 const ConfirmDialog = ({
   title,
+  titleContent,
   message,
   titleIcon,
   confirmLabel,
   cancelLabel,
   cancelDisabled,
   danger,
+  initialFocus = danger ? "cancel" : "confirm",
   onResult,
   onDismiss,
 }: ConfirmOptions & { onResult: (ok: boolean) => void; onDismiss?: () => void }) => {
   const { t: tr } = useI18n();
   return (
     <Backdrop label={title || tr("确认操作")} onDismiss={onDismiss ?? (() => onResult(false))}>
-      {title && <div style={{ ...titleStyle, display: "flex", alignItems: "center", gap: 8 }}>{titleIcon}{title}</div>}
-      <div style={messageStyle}>{message}</div>
-      <div style={actionsStyle}>
-        <button type="button" className="mc-dialog-btn" disabled={cancelDisabled} onClick={() => onResult(false)} autoFocus={Boolean(danger) && !cancelDisabled} style={cancelBtnStyle}>
+      {title && <div className="mc-service-dialog-title">{titleIcon}{titleContent ?? title}</div>}
+      <div className="mc-service-dialog-message">{message}</div>
+      <div className="mc-service-dialog-actions">
+        <button
+          type="button"
+          className="mc-dialog-btn"
+          data-variant="ghost"
+          disabled={cancelDisabled}
+          onClick={() => onResult(false)}
+          autoFocus={initialFocus === "cancel" && !cancelDisabled}
+        >
           {cancelLabel ?? tr("取消")}
         </button>
         <button
           type="button"
           className="mc-dialog-btn"
+          data-variant={danger ? "danger" : "primary"}
           onClick={() => onResult(true)}
-          autoFocus={!danger}
-          style={{ ...confirmBtnStyle, background: danger ? "var(--state-danger)" : "var(--accent-primary)" }}
+          autoFocus={initialFocus === "confirm"}
         >
           {confirmLabel ?? tr("确认")}
         </button>
@@ -140,10 +151,10 @@ const AlertDialog = ({
   const { t: tr } = useI18n();
   return (
     <Backdrop label={title || tr("提示")} onDismiss={onClose}>
-      {title && <div style={titleStyle}>{title}</div>}
-      <div style={messageStyle}>{message}</div>
-      <div style={actionsStyle}>
-        <button type="button" className="mc-dialog-btn" onClick={onClose} autoFocus style={confirmBtnStyle}>
+      {title && <div className="mc-service-dialog-title">{title}</div>}
+      <div className="mc-service-dialog-message">{message}</div>
+      <div className="mc-service-dialog-actions">
+        <button type="button" className="mc-dialog-btn" data-variant="primary" onClick={onClose} autoFocus>
           {confirmLabel ?? tr("确定")}
         </button>
       </div>
@@ -173,12 +184,13 @@ const PromptDialog = ({
   const submit = () => onResult(allowEmpty ? value : value || null);
 
   return (
-    <Backdrop label={title || tr("需要输入")} onDismiss={() => onResult(null)}>
-      {title && <div style={titleStyle}>{title}</div>}
-      <div style={messageStyle}>{message}</div>
+    <Backdrop label={title || tr("需要输入")} wide onDismiss={() => onResult(null)}>
+      {title && <div className="mc-service-dialog-title">{title}</div>}
+      <div className="mc-service-dialog-message">{message}</div>
       <input
         ref={inputRef}
         type="text"
+        className="mc-service-dialog-input"
         value={value}
         placeholder={placeholder}
         onChange={(e) => setValue(e.target.value)}
@@ -189,94 +201,15 @@ const PromptDialog = ({
             submit();
           }
         }}
-        style={inputStyle}
       />
-      <div style={actionsStyle}>
-        <button type="button" className="mc-dialog-btn" onClick={() => onResult(null)} style={cancelBtnStyle}>
+      <div className="mc-service-dialog-actions">
+        <button type="button" className="mc-dialog-btn" data-variant="ghost" onClick={() => onResult(null)}>
           {cancelLabel ?? tr("取消")}
         </button>
-        <button type="button" className="mc-dialog-btn" onClick={submit} style={confirmBtnStyle}>
+        <button type="button" className="mc-dialog-btn" data-variant="primary" onClick={submit}>
           {confirmLabel ?? tr("确定")}
         </button>
       </div>
     </Backdrop>
   );
-};
-
-// --- Styles ---
-
-const backdropStyle: CSSProperties = {
-  position: "fixed",
-  inset: 0,
-  zIndex: "var(--z-dialog)",
-  display: "grid",
-  placeItems: "center",
-  background: "var(--dialog-overlay)",
-  padding: 16,
-};
-
-const panelStyle: CSSProperties = {
-  boxSizing: "border-box",
-  width: "min(520px, 92vw)",
-  background: "color-mix(in srgb, var(--surface-raised) 90%, transparent)",
-  boxShadow: "0 0 0 .5px var(--border-subtle), var(--shadow-strong-overlay)",
-  backdropFilter: "blur(24px)",
-  padding: 20,
-};
-
-const titleStyle: CSSProperties = {
-  fontSize: "var(--text-lg)",
-  color: "var(--text-primary)",
-  fontWeight: "var(--fw-medium)",
-  lineHeight: "28px",
-  marginBottom: 12,
-};
-
-const messageStyle: CSSProperties = {
-  color: "var(--text-secondary)",
-  fontSize: "var(--text-sm)",
-  lineHeight: 1.5,
-  whiteSpace: "pre-wrap",
-};
-
-const actionsStyle: CSSProperties = {
-  display: "flex",
-  justifyContent: "flex-end",
-  gap: 12,
-  marginTop: 12,
-};
-
-const cancelBtnStyle: CSSProperties = {
-  border: "1px solid var(--border-subtle)",
-  background: "var(--surface-soft)",
-  color: "var(--text-secondary)",
-  borderRadius: "var(--radius-full)",
-  padding: "2px 8px",
-  cursor: "pointer",
-  fontSize: "var(--text-chrome)",
-  fontWeight: "var(--fw-regular)",
-};
-
-const confirmBtnStyle: CSSProperties = {
-  border: "1px solid transparent",
-  background: "var(--accent-primary)",
-  color: "var(--text-on-accent)",
-  borderRadius: "var(--radius-full)",
-  padding: "2px 8px",
-  cursor: "pointer",
-  fontSize: "var(--text-chrome)",
-  fontWeight: "var(--fw-regular)",
-};
-
-const inputStyle: CSSProperties = {
-  width: "100%",
-  marginTop: 12,
-  padding: "8px 10px",
-  fontSize: "var(--text-sm)",
-  fontFamily: "var(--font-ui)",
-  background: "var(--surface-page)",
-  border: "1px solid var(--border-subtle)",
-  borderRadius: "var(--radius-sm, 4px)",
-  color: "var(--text-primary)",
-  outline: "none",
 };

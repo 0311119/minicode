@@ -10,7 +10,7 @@ import {
   FolderPlus,
   Pencil,
   Trash2,
-} from "lucide-react";
+} from "../lib/icons";
 import type { WorkspaceTreeNode } from "../protocol/workspace";
 import { useAppStore } from "../stores";
 import { reconcileRestoredEditorTabs, restoreWorkspaceEditorDrafts } from "../stores/shared-helpers";

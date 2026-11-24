@@ -3,12 +3,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ConfigTab, type AgentConfigFields, type AgentConfigSnapshot } from "./ConfigTab";
 import { useAppStore } from "../stores";
+import { useSettingsHostStore } from "../hooks/useSettingsHost";
 import { LanguageProvider } from "../i18n";
 
-const mocks = vi.hoisted(() => ({ fetch: vi.fn(), open: vi.fn() }));
+const mocks = vi.hoisted(() => ({ fetch: vi.fn(), open: vi.fn(), native: null as unknown }));
 vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(),
   apiBase: () => "http://config.test", authHeaders: () => ({}), fetchWithTimeout: mocks.fetch }));
-vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(), openManagedSettingsTarget: mocks.open }));
+vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(), openManagedSettingsTarget: mocks.open, desktop: () => mocks.native }));
 
 const path = "C:/Profile/config.toml";
 const defaults: AgentConfigFields = { approval_policy: "on-request", sandbox_mode: "workspace-write", network_access: false,
@@ -35,15 +36,18 @@ const choose = (label: string, option: string) => {
   fireEvent.click(button(label));
   fireEvent.click(screen.getByRole("option", { name: new RegExp(`^${option}`) }));
 };
-const ready = async () => { await screen.findByRole("button", { name: "配置作用域，当前：用户" }); await waitFor(() => expect(button("推理摘要")).toHaveProperty("disabled", false)); };
+const ready = async () => { await screen.findByRole("button", { name: "配置作用域，当前：用户配置" }); await waitFor(() => expect(button("推理摘要")).toHaveProperty("disabled", false)); };
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.native = null;
+  delete window.__MINICODE_RUNTIME__;
+  useSettingsHostStore.setState({ selectedHostId: "local", hosts: [{ id: "local", displayName: "Local", kind: "local" }], error: "" });
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   mocks.open.mockResolvedValue(true);
   useAppStore.setState({ workingDirectory: "C:/A", draft: "Unsent chat", attachments: [], availableModelOptions: [] });
 });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); delete window.__MINICODE_RUNTIME__; });
 
 it("uses raw User/profile values, retains legacy labels and offers only Source approval choices", async () => {
   const config = snapshot({}, { approval_policy: "untrusted", sandbox_mode: "read-only" });
@@ -54,11 +58,11 @@ it("uses raw User/profile values, retains legacy labels and offers only Source a
   expect(button("沙箱设置").textContent).toBe("只读");
   expect(screen.queryByRole("switch", { name: "允许网络访问" })).toBeNull();
   fireEvent.click(button("批准策略"));
-  expect(screen.getAllByRole("option").map(option => option.querySelector(".mc-select-option-label")?.textContent)).toEqual(["按需", "从不"]);
+  expect(screen.getAllByRole("option").map(option => option.querySelector(".mc-select-option-label")?.textContent)).toEqual(["按请求", "从不"]);
   expect(screen.getByRole("listbox").style.width).toBe("360px");
-  fireEvent.keyDown(screen.getByRole("option", { name: /^按需/ }), { key: "Escape" });
+  fireEvent.keyDown(screen.getByRole("option", { name: /^按请求/ }), { key: "Escape" });
   fireEvent.click(button("配置作用域"));
-  expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["用户"]);
+  expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["用户配置"]);
   expect(screen.getByRole("listbox").style.width).toBe("240px");
   expect(mocks.fetch).toHaveBeenCalledTimes(1);
 });
@@ -81,10 +85,10 @@ it("shows only actual Admin layers, makes them readonly and locks only managed U
   expect(screen.getByText("此值由管理员策略管理。")).toBeTruthy();
   choose("批准策略", "从不");
   await waitFor(() => expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
-  choose("配置作用域", "管理员");
+  choose("配置作用域", "管理员配置");
   for (const name of ["批准策略", "沙箱设置", "网页搜索", "输出详细程度", "推理摘要"]) expect(button(name)).toHaveProperty("disabled", true);
   expect(button("网页搜索").textContent).toBe("已禁用");
-  expect(screen.getByRole("button", { name: "打开配置文件" })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "打开 config.toml" })).toHaveProperty("disabled", true);
   expect(mocks.open).not.toHaveBeenCalled();
 });
 
@@ -93,7 +97,7 @@ it("writes Model default as null with the real scope version and waits for the a
   mocks.fetch.mockImplementation(async (_url, init) => init?.method === "PUT"
     ? new Promise<Response>(resolve => { finish = resolve; }) : Response.json(snapshot()));
   render(<ConfigTab active />); await ready();
-  choose("输出详细程度", "模型默认值");
+  choose("输出详细程度", "模型默认");
   expect(button("输出详细程度").textContent).toBe("中");
   expect(button("输出详细程度")).toHaveProperty("disabled", true);
   await waitFor(() => expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
@@ -103,7 +107,7 @@ it("writes Model default as null with the real scope version and waits for the a
   next.scopes[0].version = "user-v2";
   next.write = { status: "applied", path, version: "user-v2", fields: { model_verbosity: { requested_value: null, effective_value: null } } };
   await act(async () => finish(Response.json(next)));
-  expect(button("输出详细程度").textContent).toBe("模型默认值");
+  expect(button("输出详细程度").textContent).toBe("模型默认");
   expect(button("输出详细程度")).toHaveProperty("disabled", false);
   expect(useAppStore.getState().draft).toBe("Unsent chat");
 });
@@ -199,8 +203,8 @@ it("retains a granular approval value as readonly and opens the selected registe
   expect(button("批准策略").textContent).toBe("自定义");
   expect(button("批准策略")).toHaveProperty("disabled", true);
   expect(screen.queryByText("keep-real-policy")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "打开配置文件" }));
-  expect(mocks.open).toHaveBeenCalledExactlyOnceWith({ kind: "config", workspaceRoot: "C:/A", scopeId: "user" });
+  fireEvent.click(screen.getByRole("button", { name: "打开 config.toml" }));
+  expect(mocks.open).toHaveBeenCalledExactlyOnceWith({ kind: "config", hostId: "local", workspaceRoot: "C:/A", scopeId: "user" });
 });
 
 it("localizes the real User/Admin scope and managed origin in English without an account gate", async () => {
@@ -210,8 +214,8 @@ it("localizes the real User/Admin scope and managed origin in English without an
     source: { type: "session_flags", display: "session-flags" }, values: {} });
   mocks.fetch.mockResolvedValue(Response.json(config));
   render(<LanguageProvider locale="en-US"><ConfigTab active /></LanguageProvider>);
-  fireEvent.click(await screen.findByRole("button", { name: "Configuration scope，当前：User" }));
-  fireEvent.click(screen.getByRole("option", { name: "Admin", exact: true }));
+  fireEvent.click(await screen.findByRole("button", { name: "Configuration scope，当前：User config" }));
+  fireEvent.click(screen.getByRole("option", { name: "Admin config", exact: true }));
   expect(screen.getAllByText("This config source cannot be edited here.").length).toBeGreaterThan(0);
   expect(within(button("Approval policy")).getByText("On request")).toBeTruthy();
   expect(mocks.fetch).toHaveBeenCalledTimes(1);
@@ -232,9 +236,10 @@ it("defaults to the actual current project, groups every discovered layer, and u
   expect(screen.queryByRole("switch")).toBeNull();
   fireEvent.click(button("配置作用域"));
   const menu = screen.getByRole("listbox");
-  expect(within(menu).getAllByRole("option").map(option => option.textContent)).toEqual(["Projects", "App", "用户"]);
-  expect(within(menu).getByText("项目")).toBeTruthy();
-  expect(within(menu).getByText("全局")).toBeTruthy();
+  expect(within(menu).getAllByRole("option").map(option => option.textContent)).toEqual(["Projects", "App", "用户配置"]);
+  expect(within(menu).getByText("项目配置")).toBeTruthy();
+  expect(within(menu).getByText("全局配置")).toBeTruthy();
+  expect(within(menu).getAllByRole("separator")).toHaveLength(1);
   expect(within(menu).getByRole("option", { name: "Projects", exact: true }).title).toBe("C:/Projects/.minicode/config.toml");
   fireEvent.click(within(menu).getByRole("option", { name: "Projects", exact: true }));
   expect(button("网页搜索").textContent).toBe("缓存");
@@ -248,7 +253,7 @@ it("retains each workspace's explicit selection across reloads and falls back wh
   mocks.fetch.mockImplementation(async url => Response.json(new URL(url).searchParams.get("workspace_root") === "C:/B" ? projectSnapshot("C:/B") : config));
   const view = render(<ConfigTab active />);
   await screen.findByRole("button", { name: "配置作用域，当前：A" });
-  choose("配置作用域", "用户");
+  choose("配置作用域", "用户配置");
   view.rerender(<ConfigTab active={false} />); view.rerender(<ConfigTab active />);
   await ready();
   act(() => useAppStore.setState({ workingDirectory: "C:/B" }));
@@ -260,7 +265,7 @@ it("retains each workspace's explicit selection across reloads and falls back wh
   view.rerender(<ConfigTab active={false} />); view.rerender(<ConfigTab active />);
   await screen.findByRole("button", { name: "配置作用域，当前：A" });
   fireEvent.click(button("配置作用域"));
-  expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["A", "用户"]);
+  expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["A", "用户配置"]);
 });
 
 it("shows a disabled project's original warning once, disables editing, and still opens its registered file", async () => {
@@ -274,11 +279,11 @@ it("shows a disabled project's original warning once, disables editing, and stil
   for (const label of ["批准策略", "沙箱设置", "网页搜索", "输出详细程度", "推理摘要"]) expect(button(label)).toHaveProperty("disabled", true);
   expect(screen.getByRole("switch", { name: "允许网络访问" })).toHaveProperty("disabled", true);
   expect(button("输出详细程度").textContent).toBe("低");
-  const open = screen.getByRole("button", { name: "打开配置文件" });
+  const open = screen.getByRole("button", { name: "打开 config.toml" });
   expect(open).toHaveProperty("disabled", false); fireEvent.click(open);
-  expect(mocks.open).toHaveBeenCalledExactlyOnceWith({ kind: "config", workspaceRoot: "C:/A", scopeId: "project:C:/A" });
+  expect(mocks.open).toHaveBeenCalledExactlyOnceWith({ kind: "config", hostId: "local", workspaceRoot: "C:/A", scopeId: "project:C:/A" });
   expect(mocks.fetch.mock.calls.every(([, init]) => init?.method !== "PUT")).toBe(true);
-  choose("配置作用域", "用户");
+  choose("配置作用域", "用户配置");
   expect(screen.queryByRole("alert")).toBeNull();
   await waitFor(() => expect(button("输出详细程度")).toHaveProperty("disabled", false));
 });
@@ -290,7 +295,7 @@ it("unsets the selected project's Model default and uses the inherited effective
   render(<ConfigTab active />);
   await screen.findByRole("button", { name: "配置作用域，当前：A" });
   await waitFor(() => expect(button("输出详细程度")).toHaveProperty("disabled", false));
-  choose("输出详细程度", "模型默认值");
+  choose("输出详细程度", "模型默认");
   await waitFor(() => expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
   const request = mocks.fetch.mock.calls.find(([, init]) => init?.method === "PUT")!;
   expect(JSON.parse(request[1].body)).toEqual({ workspace_root: "C:/A", scope_id: "project:C:/A", expected_version: "project-v1:C:/A", model_verbosity: null });
@@ -362,7 +367,7 @@ it("keeps a delayed project write failure on its actual scope after selecting Us
   await waitFor(() => expect(button("网页搜索")).toHaveProperty("disabled", false));
   choose("网页搜索", "实时");
   await waitFor(() => expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
-  choose("配置作用域", "用户");
+  choose("配置作用域", "用户配置");
   await act(async () => finish(new Response("Project TOML changed on disk", { status: 409 })));
   expect(screen.queryByRole("alert")).toBeNull();
   choose("配置作用域", "A");
@@ -403,6 +408,93 @@ it("does not invent workspace-bundle repair controls without an installed runtim
   expect(screen.queryByRole("button", { name: "诊断" })).toBeNull();
   expect(screen.queryByRole("button", { name: "重新安装" })).toBeNull();
   expect(screen.queryByRole("switch", { name: /依赖项/ })).toBeNull();
+});
+
+it("uses the shared remote settings host with null cwd across local workspace changes and opens that host's scope", async () => {
+  const hosts = [{ id: "local", displayName: "Local", kind: "local" as const }, { id: "ssh-lab", displayName: "Lab", kind: "ssh" as const }];
+  let current = snapshot();
+  const request = vi.fn(async (_host: string, action: string, payload: Record<string, unknown>) => {
+    if (action === "update-config") current = snapshot({ model_verbosity: payload.model_verbosity as string });
+    return current;
+  });
+  mocks.native = { settings: { listHosts: vi.fn(async () => hosts), request } };
+  useSettingsHostStore.setState({ selectedHostId: "ssh-lab", hosts });
+  render(<ConfigTab active />); await ready();
+  expect(request.mock.calls).toEqual([["ssh-lab", "read-config", { workspace_root: null }]]);
+  act(() => useAppStore.setState({ workingDirectory: "C:/B" }));
+  expect(request).toHaveBeenCalledOnce();
+  choose("输出详细程度", "高");
+  await waitFor(() => expect(button("输出详细程度").textContent).toBe("高"));
+  expect(request.mock.calls.filter(([, action]) => action === "update-config")).toEqual([
+    ["ssh-lab", "update-config", { workspace_root: null, scope_id: "user", expected_version: "user-v1", model_verbosity: "high" }],
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "打开 config.toml" }));
+  expect(mocks.open).toHaveBeenCalledExactlyOnceWith({ kind: "config", hostId: "ssh-lab", workspaceRoot: null, scopeId: "user" });
+  expect(mocks.fetch).not.toHaveBeenCalled();
+  expect(useAppStore.getState()).toMatchObject({ workingDirectory: "C:/B", draft: "Unsent chat" });
+});
+
+it("keeps local settings projectless when the current window owns a remote workspace", async () => {
+  const hosts = [{ id: "local", displayName: "Local", kind: "local" as const }, { id: "remote-window", displayName: "Remote", kind: "ssh" as const }];
+  window.__MINICODE_RUNTIME__ = { remoteHost: { id: "remote-window", displayName: "Remote", kind: "ssh", platform: "linux", home: "/home/remote", generation: "actual-generation" } };
+  useAppStore.setState({ workingDirectory: "/remote/open-workspace" });
+  const request = vi.fn(async (_host: string, action: string) => snapshot(action === "update-config" ? { web_search: "live" } : {}));
+  mocks.native = { settings: { listHosts: vi.fn(async () => hosts), request } };
+  useSettingsHostStore.setState({ selectedHostId: "local", hosts });
+  render(<ConfigTab active />); await ready();
+  choose("网页搜索", "实时");
+  await waitFor(() => expect(button("网页搜索").textContent).toBe("实时"));
+  expect(request).toHaveBeenCalledWith("local", "read-config", { workspace_root: null });
+  expect(request).toHaveBeenCalledWith("local", "update-config", { workspace_root: null, scope_id: "user", expected_version: "user-v1", web_search: "live" });
+  expect(request.mock.calls.every(([host]) => host === "local")).toBe(true);
+  expect(mocks.fetch).not.toHaveBeenCalled();
+  expect(useAppStore.getState()).toMatchObject({ workingDirectory: "/remote/open-workspace", draft: "Unsent chat" });
+});
+
+it("dispatches independent host queues while keeping queued edits on their captured cwd and refreshed versions", async () => {
+  const hosts = [{ id: "local", displayName: "Local", kind: "local" as const }, { id: "ssh-lab", displayName: "Lab", kind: "ssh" as const }];
+  const current: Record<string, AgentConfigSnapshot> = { local: snapshot(), "ssh-lab": snapshot({ model_verbosity: "low" }) };
+  let finishLocal!: (value: AgentConfigSnapshot) => void;
+  const writes: { host: string; payload: Record<string, unknown> }[] = [];
+  const request = vi.fn(async (host: string, action: string, payload: Record<string, unknown>) => {
+    if (action === "read-config") return current[host];
+    writes.push({ host, payload });
+    if (host === "local" && writes.filter(write => write.host === "local").length === 1) {
+      return new Promise<AgentConfigSnapshot>(resolve => { finishLocal = resolve; });
+    }
+    current[host] = snapshot({ ...current[host].effective, model_reasoning_summary: payload.model_reasoning_summary as string });
+    current[host].scopes[0].version = `${host}-v3`;
+    return current[host];
+  });
+  mocks.native = { settings: { listHosts: vi.fn(async () => hosts), request } };
+  render(<ConfigTab active />); await ready();
+  choose("输出详细程度", "高"); choose("推理摘要", "详细");
+  await waitFor(() => expect(writes).toHaveLength(1));
+  act(() => useSettingsHostStore.getState().selectHost("ssh-lab"));
+  await ready();
+  act(() => useAppStore.setState({ workingDirectory: "C:/B" }));
+  choose("推理摘要", "简洁");
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1]).toEqual({ host: "ssh-lab", payload: { workspace_root: null, scope_id: "user", expected_version: "user-v1", model_reasoning_summary: "concise" } });
+  await waitFor(() => expect(button("推理摘要").textContent).toBe("简洁"));
+  current.local = snapshot({ model_verbosity: "high" }); current.local.scopes[0].version = "local-v2";
+  await act(async () => finishLocal(current.local));
+  await waitFor(() => expect(writes).toHaveLength(3));
+  expect(writes.filter(write => write.host === "local")).toEqual([
+    { host: "local", payload: { workspace_root: "C:/A", scope_id: "user", expected_version: "user-v1", model_verbosity: "high" } },
+    { host: "local", payload: { workspace_root: "C:/A", scope_id: "user", expected_version: "local-v2", model_reasoning_summary: "detailed" } },
+  ]);
+  expect(button("推理摘要").textContent).toBe("简洁");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(useAppStore.getState().draft).toBe("Unsent chat");
+});
+
+it("exposes the actual target file path on the open button tooltip", async () => {
+  const userSettings = snapshot();
+  userSettings.scopes[0] = { ...userSettings.scopes[0], path: "C:/Profile/settings.json" };
+  mocks.fetch.mockImplementation(async () => Response.json(userSettings));
+  render(<ConfigTab active />); await ready();
+  expect(screen.getByRole("button", { name: "打开 config.toml" }).getAttribute("title")).toBe("C:/Profile/settings.json");
 });
 
 it("keeps the saved config when a read started during the write returns after revisiting settings", async () => {

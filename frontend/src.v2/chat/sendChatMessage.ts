@@ -16,6 +16,7 @@ import { adoptGeneratedConversation } from "./conversationAdoption";
 import { captureSteerTurnId } from "../lib/steer-command";
 import { submitQueuedMessageEdit } from "../composer/queued-message-edit";
 import { reconcileRetainedInputOutcome } from "../composer/retainedComposerInputs";
+import { normalizeMessageSource } from "./transcriptHydration";
 import { currentSettingsHost } from "../protocol/settings-host";
 import { readLocalUserMessageFormat, saveLocalUserMessageFormat, type LocalUserMessageFormat } from "./localUserMessageFormats";
 
@@ -28,6 +29,8 @@ export interface SendChatMessageOptions {
   asyncRequestId?: string;
   displayContent?: string;
   backendContent?: string;
+  untrustedAppMessage?: UserMessageCommand["untrusted_app_message"];
+  mcpAppModelContextAttachments?: UserMessageCommand["mcp_app_model_context_attachments"];
   attachments?: Record<string, unknown>[];
   attachmentRefs?: MessageAttachmentRef[];
   conversationId?: string;
@@ -43,6 +46,7 @@ export interface SendChatMessageOptions {
   assistantMessageId?: string;
   userMessageId?: string;
   retryFromMessageId?: string;
+  turnTrigger?: "edit_user_message";
   userMessageFormat?: LocalUserMessageFormat;
   awaitAdmission?: boolean;
   onAdmission?: (event: CommandResultEvent) => void;
@@ -156,6 +160,7 @@ const appendLocalUserTurn = ({
   content,
   backendContent,
   codeReview,
+  messageSource,
   quotedMessage,
   conversationId,
   contextRefs,
@@ -171,6 +176,7 @@ const appendLocalUserTurn = ({
   content: string;
   backendContent: string;
   codeReview?: import("../protocol/code-review-types").CodeReviewScope;
+  messageSource?: ChatMessage["messageSource"];
   quotedMessage?: ComposerQuote | null;
   conversationId?: string;
   contextRefs: MessageContextRef[];
@@ -202,6 +208,7 @@ const appendLocalUserTurn = ({
       content,
       backendContent,
       codeReview,
+      messageSource,
       quotedMessage: quotedMessage ? { ...quotedMessage } : null,
       contextRefs,
       attachmentRefs,
@@ -411,6 +418,8 @@ const dispatchChatMessage = ({
   asyncRequestId,
   displayContent,
   backendContent,
+  untrustedAppMessage,
+  mcpAppModelContextAttachments,
   attachments = [],
   attachmentRefs = [],
   conversationId,
@@ -426,6 +435,7 @@ const dispatchChatMessage = ({
   assistantMessageId: requestedAssistantMessageId,
   userMessageId: requestedUserMessageId,
   retryFromMessageId,
+  turnTrigger,
   awaitAdmission = false,
   onAdmission,
   onModelAccepted,
@@ -521,6 +531,8 @@ const dispatchChatMessage = ({
     ...(codeReview ? { code_review: codeReview } : { agent_mode: targetAgentMode }),
     ...(targetConversationId ? { conversation_id: targetConversationId } : {}),
     ...(transportAttachments.length > 0 ? { attachments: transportAttachments } : {}),
+    ...(untrustedAppMessage !== undefined ? { untrusted_app_message: untrustedAppMessage } : {}),
+    ...(mcpAppModelContextAttachments !== undefined ? { mcp_app_model_context_attachments: mcpAppModelContextAttachments } : {}),
     ...(contextRefs.some((ref) => ref.kind === "skill" && ref.path)
       ? {
           skills: contextRefs
@@ -539,6 +551,7 @@ const dispatchChatMessage = ({
     ...(assistantMessageId ? { assistant_message_id: assistantMessageId } : {}),
     ...(userMessageId ? { user_message_id: userMessageId } : {}),
     ...(retryFromMessageId ? { retry_from_message_id: retryFromMessageId } : {}),
+    ...(turnTrigger ? { turn_trigger: turnTrigger } : {}),
     ...(!isRetry && allowWhileStreaming ? { queue_if_busy: true } : {}),
     ...(queued ? { streaming_behavior: steering ? "steer" : "follow_up" } : {}),
     ...(steering ? { expected_turn_id: expectedTurnId } : {}),
@@ -603,7 +616,6 @@ const dispatchChatMessage = ({
         onSubmitted?.();
       }, onReceived: () => {
         received = true;
-        updateUserDeliveryStatus(targetConversationId || undefined, userMessageId, "sent");
         onReceived?.();
       } });
       return admission.then(event => {
@@ -672,6 +684,13 @@ const dispatchChatMessage = ({
   }
 };
 
+const publicUserInputPresentation = (input: NonNullable<UserMessageQueueUpdatedEvent["input"]>) => ({
+  content: input.display_content ?? input.content,
+  backendContent: input.content,
+  codeReview: input.code_review,
+  messageSource: normalizeMessageSource(input.metadata),
+});
+
 const appendAdmittedInput = (input: Parameters<typeof appendLocalUserTurn>[0] & { workspaceRoot: string }, owner: string, queued: boolean, started = false) => {
   const state = useAppStore.getState();
   const firstForeground = !input.conversationId && !state.conversationId
@@ -728,6 +747,7 @@ export const capturePendingUserMessageQueueUpdate = (event: UserMessageQueueUpda
     if (input.retryFromMessageId || (input.conversationId && input.conversationId !== event.conversation_id)) continue;
     if (input.assistantMessageId !== event.message_id && input.userMessageId !== event.user_message_id) continue;
     input.queueUpdate = event;
+    if (event.input) Object.assign(input, publicUserInputPresentation(event.input));
     if (event.status !== "cancelled") {
       appendAdmittedInput(input, event.conversation_id, true);
       input.onModelAccepted?.();
@@ -786,13 +806,12 @@ export const handleUserMessageAdmission = (event: CommandResultEvent & { client_
   updateUserDeliveryStatus(owner || input.conversationId || undefined, input.userMessageId, "sent");
   input.onAdmission?.(event);
   if (input.queueUpdate) return;
-  const admittedReview = event.data?.input as { code_review: import("../protocol/code-review-types").CodeReviewScope; display_content: string; content: string } | undefined;
-  if (admittedReview) {
-    input.codeReview = admittedReview.code_review;
-    input.content = admittedReview.display_content;
-    input.backendContent = admittedReview.content;
+  const admittedInput = event.data?.input as UserMessageQueueUpdatedEvent["input"];
+  if (admittedInput) {
+    const presentation = publicUserInputPresentation(admittedInput);
+    Object.assign(input, presentation);
     useAppStore.setState(state => updateMessagesForConversation(state, owner || undefined, messages => messages.map(message =>
-      message.id === input.userMessageId ? { ...message, codeReview: input.codeReview, content: input.content, backendContent: input.backendContent } : message)));
+      message.id === input.userMessageId ? { ...message, ...presentation } : message)));
   }
   appendAdmittedInput(input, owner, event.data?.queued === true);
 };

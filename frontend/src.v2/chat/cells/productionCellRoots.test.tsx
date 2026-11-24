@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ToolCallEvent, ToolResultEvent } from "../../protocol/events";
 import type { ArtifactPreview, ChatMessage, ContentBlock, ProgressContentBlock } from "../../stores/types";
 import { useAppStore } from "../../stores";
@@ -287,7 +287,7 @@ describe("generated-image modal borrows the existing focus owner", () => {
     const opener = screen.getByRole("button", { name: "查看图片大图" });
     opener.focus();
     fireEvent.click(opener);
-    const dialog = screen.getByRole("dialog", { name: "图片大图" });
+    const dialog = await screen.findByRole("dialog", { name: "图片预览" });
     await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
     return { opener, dialog };
   }
@@ -295,11 +295,15 @@ describe("generated-image modal borrows the existing focus owner", () => {
   it("enters the concrete dialog and traps Tab in both directions", async () => {
     const { dialog } = await openLightbox();
     expect(dialog.getAttribute("aria-modal")).toBe("true");
+    const controls = within(dialog).getAllByRole("button").filter(control => !control.hasAttribute("disabled"));
+    expect(controls.length).toBeGreaterThan(1);
+    const first = controls[0], last = controls.at(-1)!;
     for (const shiftKey of [false, true]) {
+      (shiftKey ? first : last).focus();
       const event = new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true });
       document.activeElement!.dispatchEvent(event);
       expect(event.defaultPrevented).toBe(true);
-      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).toBe(shiftKey ? last : first);
     }
   });
 
@@ -308,15 +312,15 @@ describe("generated-image modal borrows the existing focus owner", () => {
     const { opener, dialog } = await openLightbox();
     expect(document.body.style.overflow).toBe("hidden");
     fireEvent.keyDown(dialog, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "图片大图" })).toBeNull();
-    expect(document.activeElement).toBe(opener);
+    expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(opener));
     expect(document.body.style.overflow).toBe("auto");
   });
 
   it("restores the opener when the actual backdrop closes", async () => {
     const { opener, dialog } = await openLightbox();
     fireEvent.click(dialog);
-    expect(screen.queryByRole("dialog", { name: "图片大图" })).toBeNull();
-    expect(document.activeElement).toBe(opener);
+    expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(opener));
   });
 });

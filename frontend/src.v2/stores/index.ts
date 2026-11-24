@@ -17,7 +17,8 @@ import { createEditorSlice } from "./editor-slice";
 import { applyWorkbenchPreferences, migrateWorkbenchPreferences, dictationPreferencesOf, usesDesktopDictationPreferences, type WorkbenchPreferences } from "../lib/workbench-preferences";
 import { getDiffCommentScope, transferDiffComments } from "../lib/diff-comment-storage";
 import { applyCodeTextScale, applyReducedMotion, applyPointerCursors, applyDiffMarkerStyle, applyTheme, applyTextScale, initialTheme, readAppearancePreferences, reducedMotionFor, LS, readLS, writeLS, persistEditorTabs, restoreWorkspaceEditorDrafts, reconcileRestoredEditorTabs, editorWorkspaceKey, editorWorkspaceRecoveryLocation } from "./shared-helpers";
-import { initialShortcutBindings } from "./shared-helpers";
+import { initialShortcutKeymap } from "./shared-helpers";
+import { resolveShortcutKeymap } from "../lib/shortcut-keymap";
 import { isAppearanceStorageKey, readAppearanceStorage } from "../lib/appearance-storage";
 import { safeJsonParse } from "../lib/safe-parse";
 import { flushEditorDrafts, hasPendingEditorDrafts, cachedEditorDrafts } from "./editor-drafts";
@@ -328,7 +329,8 @@ if (typeof window !== "undefined") {
   window.addEventListener("storage", event => {
     if (event.storageArea !== localStorage) return;
     if (event.key === null || event.key === LS.shortcutBindings) {
-      useAppStore.setState({ shortcutBindings: initialShortcutBindings() });
+      const shortcutKeymap = initialShortcutKeymap();
+      useAppStore.setState({ shortcutKeymap, shortcutBindings: resolveShortcutKeymap(shortcutKeymap) });
     }
     if (event.key === null || event.key === "minicode.workbench.preferences") {
       const stored = migrateWorkbenchPreferences(safeJsonParse<Partial<WorkbenchPreferences> & { speechVocabulary?: string }>(localStorage.getItem("minicode.workbench.preferences") ?? "{}", {}));

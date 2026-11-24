@@ -64,6 +64,59 @@ export function commandActionTarget(actions: NonNullable<ActivityToolRecord["com
   }).filter(Boolean))].join(", ");
 }
 
+export const isImageViewRecord = isImageViewToolRecord;
+
+export function imageViewTargets(record: ActivityToolRecord): string[] {
+  const args = record.args && typeof record.args === "object"
+    ? record.args as Record<string, unknown>
+    : {};
+  const raw = Array.isArray(args.paths)
+    ? args.paths
+    : Array.isArray(args.image_paths)
+      ? args.image_paths
+      : Array.isArray(args.images)
+        ? args.images
+        : [args.path ?? args.file_path ?? args.image_path ?? args.file];
+  const seen = new Set<string>();
+  const targets: string[] = [];
+  for (const item of raw) {
+    const value = typeof item === "string" ? item.trim() : "";
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    targets.push(value);
+  }
+  for (const file of record.outputFiles ?? []) {
+    if (!file.isImage) continue;
+    const value = String(file.path || "").trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    targets.push(value);
+  }
+  return targets;
+}
+
+export type SingleFileChangeMeta = {
+  changeKind: "added" | "deleted" | "modified";
+  path: string;
+};
+
+export function singleFileChangeMeta(records: readonly ActivityToolRecord[]): SingleFileChangeMeta | null {
+  if (records.length !== 1) return null;
+  const record = records[0];
+  const files = record.diff?.files;
+  if (files && files.length > 1) return null;
+  const singleFile = files?.[0];
+  const status = String(singleFile?.status || "").trim().toLowerCase();
+  const changeKind: SingleFileChangeMeta["changeKind"] = status === "added"
+    ? "added"
+    : status === "deleted"
+      ? "deleted"
+      : "modified";
+  const path = singleFile?.path || recordInputTarget(record);
+  if (!path && !singleFile) return null;
+  return { changeKind, path };
+}
+
 export function isBrowserRecord(record: ActivityToolRecord): boolean {
   if (record.mcpSource) return mcpToolSurface(record.mcpSource)?.kind === "browserUse";
   return ["browser_control", "browser", "computer"].includes(record.name)
@@ -165,37 +218,6 @@ export function readableFallback(value: string | undefined): string {
   return String(value || "").trim();
 }
 
-export const isImageViewRecord = isImageViewToolRecord;
-
-export function imageViewTargets(record: ActivityToolRecord): string[] {
-  const args = record.args && typeof record.args === "object"
-    ? record.args as Record<string, unknown>
-    : {};
-  const raw = Array.isArray(args.paths)
-    ? args.paths
-    : Array.isArray(args.image_paths)
-      ? args.image_paths
-      : Array.isArray(args.images)
-        ? args.images
-        : [args.path ?? args.file_path ?? args.image_path ?? args.file];
-  const seen = new Set<string>();
-  const targets: string[] = [];
-  for (const item of raw) {
-    const value = typeof item === "string" ? item.trim() : "";
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    targets.push(value);
-  }
-  for (const file of record.outputFiles ?? []) {
-    if (!file.isImage) continue;
-    const value = String(file.path || "").trim();
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    targets.push(value);
-  }
-  return targets;
-}
-
 export function readableTimelineTitle(cell: ActivityCellState, t: Translate = key => key, locale: Locale = "zh-CN"): string {
   const records = cell.toolCallRecords ?? [];
   if (records.length > 0 && records.every(record => record.mcpSource && !record.streamingAnnouncement)) {
@@ -226,7 +248,17 @@ export function readableTimelineTitle(cell: ActivityCellState, t: Translate = ke
   if (cell.activityKind === "fileRead") return t(running ? "正在读取" : completed ? "已读取" : "读取文件");
   if (cell.activityKind === "workspaceList") return t(running ? "正在查看目录" : completed ? "已查看目录" : "查看目录");
   if (cell.activityKind === "workspaceSearch") return t(running ? "正在搜索" : completed ? "已搜索" : "搜索");
-  if (cell.activityKind === "fileChange") return t(running ? "正在编辑" : completed ? "已编辑" : "编辑文件");
+  if (cell.activityKind === "fileChange") {
+    const fileMeta = singleFileChangeMeta(records);
+    if (fileMeta?.changeKind === "added") {
+      if (running) return locale === "en-US" ? "Creating" : "正在创建";
+      if (completed) return locale === "en-US" ? "Created" : "已创建";
+    } else if (fileMeta?.changeKind === "deleted") {
+      if (running) return locale === "en-US" ? "Deleting" : "正在删除";
+      if (completed) return locale === "en-US" ? "Deleted" : "已删除";
+    }
+    return t(running ? "正在编辑" : completed ? "已编辑" : "编辑文件");
+  }
   if (cell.activityKind === "commandExecution") return t(running ? "正在运行" : completed ? "已运行" : "运行命令");
   if (cell.activityKind === "planning") return t("更新计划");
   if (cell.activityKind === "skill") return `${t(running ? "正在读取技能" : completed ? "已读取技能" : "读取技能")}${cell.skill?.name ? ` ${cell.skill.name}` : ""}`;
@@ -252,6 +284,18 @@ export function readableRecordLabel(record: ActivityToolRecord, t: Translate = k
       return "查看图像";
     }
     return `已查看 ${count} 张图像`;
+  }
+  const singleChange = singleFileChangeMeta([record]);
+  if (singleChange && (singleChange.changeKind === "added" || singleChange.changeKind === "deleted")) {
+    const running = isToolCallExecuting(record);
+    const completed = recordPresentationStatus(record) === "success";
+    if (singleChange.changeKind === "added") {
+      if (running) return "正在创建";
+      if (completed) return "已创建";
+    } else {
+      if (running) return "正在删除";
+      if (completed) return "已删除";
+    }
   }
   if (isBrowserRecord(record)) {
     const action = stringArg(record.args.action).toLowerCase();

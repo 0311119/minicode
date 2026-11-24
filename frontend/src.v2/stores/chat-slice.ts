@@ -851,6 +851,8 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
         permission_mode: options?.permissionMode ?? (!preferences
           ? toBackendPermissionMode(state.permissionMode) : preferences.defaultPermissionMode),
         agent_mode: options?.agentMode ?? "build",
+        ...(options?.officialAccount ? { official_connection_id: options.officialAccount.connectionId,
+          official_model: options.officialAccount.model } : {}),
         client_command_id: options?.clientCommandId ?? uniqueMessageId("cmd"),
       } as const;
       rememberSentCommandProjection(createCommand, createCommand.client_command_id, state.conversationId);
@@ -898,6 +900,8 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
       const normalizedRevision = Number.isSafeInteger(revision) && Number(revision) >= 0
         ? Number(revision)
         : undefined;
+      const currentRevision = s.conversations.find(conversation => conversation.id === targetId)?.revision;
+      if (currentRevision !== undefined && (normalizedRevision === undefined || normalizedRevision < currentRevision)) return {};
       return {
         ...(isActive ? { activeGoal: goal } : {}),
         conversations: targetId
@@ -921,6 +925,9 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
       const activate = options?.activate ?? id === s.conversationId;
       const guardedMessages = applyRecallTruncation(id, mergeRetainedComposerMessages(s, id, messages), s);
       const restoredDiff = guardedMessages.slice().reverse().find((message) => message.role === "assistant")?.turnDiff;
+      const nextTurnDiffs = { ...s.turnDiffs };
+      if (restoredDiff?.threadId === id) nextTurnDiffs[id] = restoredDiff;
+      else delete nextTurnDiffs[id];
       const nextStreaming = options?.isStreaming ?? guardedMessages.some((message) => message.isStreaming);
       const cachedCurrent = activate
         ? cacheMessagesForConversation(s, s.conversationId)
@@ -932,7 +939,7 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
         ...(activate ? { conversationId: id, messages: guardedMessages, isStreaming: nextStreaming, toolCallCount: computeToolCallCount(guardedMessages),
           usageTotals: usageTotalsFromMessages(guardedMessages) } : {}),
         ...(options?.historyPage ? { conversationHistoryPages: { ...s.conversationHistoryPages, [id]: options.historyPage } } : {}),
-        ...(restoredDiff?.threadId === id ? { turnDiffs: { ...s.turnDiffs, [id]: restoredDiff } } : {}),
+        turnDiffs: nextTurnDiffs,
         conversationMessages: {
           ...cachedCurrent.conversationMessages,
           [id]: guardedMessages,
@@ -975,16 +982,22 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
       if (assistantIndex < 0) return null;
       const next = messages.slice();
       const assistant = messages[assistantIndex];
-      const blocks = getContentBlocks(assistant);
-      if (!blocks.some((block) => block.type === "user_input" && block.userMessageId === message.id)) {
-        next[assistantIndex] = { ...assistant, isThinkingStreaming: false,
-          blocks: [...settleThinkingBlocks(blocks.slice()), { type: "user_input", userMessageId: message.id }] };
-      }
       const userIndex = messages.findIndex((item) => item.role === "user" && item.id === message.id);
       const admitted = { ...(userIndex < 0 ? {} : messages[userIndex]), ...message,
         queueState: undefined, queuePosition: undefined, queuePaused: undefined };
-      if (userIndex < 0) next.push(admitted);
-      else next[userIndex] = admitted;
+      if (message.steeredIntoMessageId !== undefined) {
+        const blocks = getContentBlocks(assistant);
+        if (!blocks.some((block) => block.type === "user_input" && block.userMessageId === message.id)) {
+          next[assistantIndex] = { ...assistant, isThinkingStreaming: false,
+            blocks: [...settleThinkingBlocks(blocks.slice()), { type: "user_input", userMessageId: message.id }] };
+        }
+        if (userIndex < 0) next.push(admitted);
+        else next[userIndex] = admitted;
+      } else {
+        if (userIndex >= 0) next.splice(userIndex, 1);
+        const inputIndex = assistantIndex - (userIndex >= 0 && userIndex < assistantIndex ? 1 : 0);
+        next.splice(inputIndex, 0, admitted);
+      }
       return next;
     }));
   },

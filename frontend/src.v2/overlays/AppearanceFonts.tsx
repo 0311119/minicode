@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, LoaderCircle } from "lucide-react";
+import { ChevronDown, LoaderCircle } from "../lib/icons";
 import { desktop, isDesktop } from "../desktop/runtime";
 import { SelectMenu } from "../components/SelectMenu";
 import { useI18n } from "../i18n";

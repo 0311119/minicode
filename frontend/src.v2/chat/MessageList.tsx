@@ -116,6 +116,20 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   visibleHistoryRef.current = showAllHistory;
   const [isScrollbarActive, setIsScrollbarActive] = useState(false);
   const scrollbarFadeTimerRef = useRef<number | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const bottomAnimationRafRef = useRef<number | null>(null);
+  const programmaticScrollRafRef = useRef<number | null>(null);
+  const programmaticScrollRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
+  const cancelBottomScroll = useCallback(() => {
+    for (const frame of [scrollRafRef, bottomAnimationRafRef, programmaticScrollRafRef]) {
+      if (frame.current !== null) {
+        cancelAnimationFrame(frame.current);
+        frame.current = null;
+      }
+    }
+    programmaticScrollRef.current = false;
+  }, []);
 
   const shouldShowMessages = hasVisibleActiveConversation(conversationId, conversations)
     || retainedDraftInputs.length > 0
@@ -163,6 +177,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   }, [conversationId]);
   useEffect(() => {
     if (!revealTarget || revealTarget.conversationId !== conversationId || pendingConversationSwitchId || hydrating || historyPage?.loading || startedReveal.current === revealTarget.requestId) return;
+    cancelBottomScroll();
     startedReveal.current = revealTarget.requestId;
     const ownerState = useAppStore.getState();
     const chat = ownerState.panelSlots.find((slot) => slot.kind === "chat");
@@ -181,9 +196,10 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         useAppStore.setState({ messageRevealTarget: null });
       }
     });
-  }, [revealTarget, conversationId, pendingConversationSwitchId, hydrating, historyPage?.loading]);
+  }, [cancelBottomScroll, revealTarget, conversationId, pendingConversationSwitchId, hydrating, historyPage?.loading]);
   useLayoutEffect(() => {
     if (!sourceMessage) return;
+    cancelBottomScroll();
     const target = [...(contentRef.current?.querySelectorAll<HTMLElement>("[data-message-id]") ?? [])].find((element) => element.dataset.messageId === sourceMessage.id);
     if (!target) {
       const queued = useAppStore.getState().messages.find((message) => message.id === sourceMessage.id)?.queueState === "queued";
@@ -195,7 +211,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     ref.current?.focus({ preventScroll: true });
     setRevealStatus("");
     if (useAppStore.getState().messageRevealTarget?.requestId === sourceMessage.requestId) useAppStore.setState({ messageRevealTarget: null });
-  }, [sourceMessage, showAllHistory, reducedMotion]);
+  }, [cancelBottomScroll, sourceMessage, showAllHistory, reducedMotion]);
   const firstHistoricalTurnId = historicalTurns[0]?.id;
   const lastHistoricalTurnId = historicalTurns.at(-1)?.id;
   // TanStack includes getItemKey identity in its measurement cache key. Keep
@@ -311,32 +327,48 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     ].join("|");
   }, [conversationId, hiddenTurnCount, shouldShowMessages, timelineMessages, turns.length, tailTurn?.id]);
 
-  const scrollRafRef = useRef<number | null>(null);
-  const programmaticScrollRef = useRef(false);
-  const lastScrollTopRef = useRef(0);
-
-  const setScrollTop = useCallback((el: HTMLDivElement, top: number, behavior: ScrollBehavior = "auto") => {
+  const setScrollTop = useCallback((el: HTMLDivElement, top: number) => {
+    cancelBottomScroll();
     programmaticScrollRef.current = true;
-    if (behavior === "smooth") el.scrollTo({ top, behavior });
-    else el.scrollTop = top;
-    requestAnimationFrame(() => {
+    el.scrollTop = top;
+    lastScrollTopRef.current = el.scrollTop;
+    programmaticScrollRafRef.current = requestAnimationFrame(() => {
+      programmaticScrollRafRef.current = null;
       programmaticScrollRef.current = false;
       lastScrollTopRef.current = el.scrollTop;
     });
-  }, []);
+  }, [cancelBottomScroll]);
+
+  const animateToBottom = useCallback((el: HTMLDivElement) => {
+    cancelBottomScroll();
+    const distance = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+    if (distance <= 24) { setScrollTop(el, el.scrollHeight); return; }
+    const startedAt = performance.now();
+    programmaticScrollRef.current = true;
+    const step = (now: number) => {
+      const progress = Math.min(1, (now - startedAt) / 260);
+      const remaining = distance * (1 - progress) ** 3;
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - remaining);
+      lastScrollTopRef.current = el.scrollTop;
+      if (progress < 1 && el.scrollHeight - el.clientHeight - el.scrollTop > 24) {
+        bottomAnimationRafRef.current = requestAnimationFrame(step);
+        return;
+      }
+      bottomAnimationRafRef.current = null;
+      setScrollTop(el, el.scrollHeight);
+    };
+    bottomAnimationRafRef.current = requestAnimationFrame(step);
+  }, [cancelBottomScroll, setScrollTop]);
 
   const scheduleBottomScroll = useCallback((behavior: ScrollBehavior = "auto", force = false, alignTurnStart = false) => {
-    if (!force && (!isNearBottom.current || followPausedRef.current)) return;
+    if (!force && (bottomAnimationRafRef.current !== null || !isNearBottom.current || followPausedRef.current)) return;
     if (force) {
+      cancelBottomScroll();
       isNearBottom.current = true;
       setIsFollowing(true);
       setShowScrollBtn(false);
     }
-    if (scrollRafRef.current !== null) {
-      if (!force) return;
-      cancelAnimationFrame(scrollRafRef.current);
-      scrollRafRef.current = null;
-    }
+    if (scrollRafRef.current !== null) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null;
       const el = ref.current;
@@ -346,17 +378,16 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         setIsFollowing(true);
         setShowScrollBtn(false);
       }
-      // Mark this as programmatic so the resulting scroll event doesn't
-      // re-engage auto-follow or fight a user reading upstream. One snap per
-      // frame is enough — the old second-rAF re-snap caused a visible jog.
+      if (behavior === "smooth" && !alignTurnStart) { animateToBottom(el); return; }
+      // One owned snap per frame preserves upstream reading and turn alignment.
       const tail = tailRef.current;
       const top = alignTurnStart && tail
         ? el.scrollTop + tail.getBoundingClientRect().top - el.getBoundingClientRect().top
           - Number(getComputedStyle(el).paddingTop.replace("px", ""))
         : el.scrollHeight;
-      setScrollTop(el, top, behavior);
+      setScrollTop(el, top);
     });
-  }, [setScrollTop]);
+  }, [animateToBottom, cancelBottomScroll, setScrollTop]);
   const followBottom = useCallback((behavior: ScrollBehavior = "auto") => {
     scheduleBottomScroll(behavior, false);
   }, [scheduleBottomScroll]);
@@ -385,10 +416,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     if (!viewport || viewport.isFollowing) scheduleBottomScroll("auto", Boolean(previewConversationId));
     return () => {
       if (frame !== null) cancelAnimationFrame(frame);
-      if (scrollRafRef.current !== null) {
-        cancelAnimationFrame(scrollRafRef.current);
-        scrollRafRef.current = null;
-      }
+      cancelBottomScroll();
       if (readingState && !previewConversationId) readingState.viewport = {
         // React has already replaced the content before layout cleanup. A
         // shorter preview may clamp the DOM position; retain this owner's
@@ -399,19 +427,16 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         measurements: renderedMeasurementsRef.current,
       };
     };
-  }, [readingState, scheduleBottomScroll, setScrollTop, previewConversationId]);
+  }, [cancelBottomScroll, readingState, scheduleBottomScroll, setScrollTop, previewConversationId]);
 
   const captureHistoryScroll = useCallback(() => {
     const el = ref.current;
     if (!el || renderedConversationIdRef.current !== conversationId) return;
+    cancelBottomScroll();
     historyScrollRef.current = { conversationId, scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
     isNearBottom.current = false;
     setIsFollowing(false);
-    if (scrollRafRef.current !== null) {
-      cancelAnimationFrame(scrollRafRef.current);
-      scrollRafRef.current = null;
-    }
-  }, [conversationId]);
+  }, [cancelBottomScroll, conversationId]);
 
   const revealEarlierHistory = useCallback(() => {
     if (followPausedRef.current) return;
@@ -479,8 +504,33 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
       setIsFollowing(gap < 80);
       setShowScrollBtn(gap > 200);
     };
-    const onWheel = (event: WheelEvent) => {
+    const nestedScrollConsumesUpwardInput = (event: Event) => {
+      for (const target of event.composedPath()) {
+        if (target === el) break;
+        if (!(target instanceof HTMLElement)) continue;
+        const style = getComputedStyle(target);
+        const scrollable = style.overflowY === "auto" || style.overflowY === "scroll";
+        if ((scrollable || style.overflowY === "hidden")
+          && (style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none")) return true;
+        if (scrollable && target.scrollTop > 0) return true;
+      }
+      return false;
+    };
+    const takeUserScrollControl = () => {
       navigationHoldRef.current = false;
+      const pending = bottomAnimationRafRef.current !== null || scrollRafRef.current !== null;
+      cancelBottomScroll();
+      if (pending) {
+        userScrollIntentRef.current = Date.now();
+        isNearBottom.current = false;
+        setIsFollowing(false);
+        setShowScrollBtn(el.scrollHeight - el.clientHeight - el.scrollTop > 200);
+      }
+    };
+    const onWheel = (event: WheelEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.shiftKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)
+        || event.deltaY < 0 && nestedScrollConsumesUpwardInput(event)) return;
+      takeUserScrollControl();
       showScrollbarBriefly();
       if (event.deltaY < 0) {
         userScrollIntentRef.current = Date.now();
@@ -491,17 +541,32 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     };
     el.addEventListener("scroll", onScroll);
     el.addEventListener("wheel", onWheel, { passive: true });
-    const resumeNavigationReading = () => { navigationHoldRef.current = false; };
-    el.addEventListener("pointerdown", resumeNavigationReading);
-    el.addEventListener("keydown", resumeNavigationReading);
+    const onPointerDown = (event: PointerEvent) => {
+      navigationHoldRef.current = false;
+      if (event.pointerType === "mouse" && event.target === el) takeUserScrollControl();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      navigationHoldRef.current = false;
+      if (event.defaultPrevented || event.repeat) return;
+      const target = event.target;
+      const space = event.key === " " || event.key === "Spacebar";
+      if (target instanceof HTMLElement && target !== el && (target.isContentEditable || target.closest("input, select, textarea")
+        || space && target.closest('button, [role="button"]'))) return;
+      const upward = ["ArrowUp", "Home", "PageUp"].includes(event.key) || space && event.shiftKey;
+      if (!upward && !space && !["ArrowDown", "End", "PageDown"].includes(event.key)) return;
+      if (upward && nestedScrollConsumesUpwardInput(event)) return;
+      takeUserScrollControl();
+    };
+    el.addEventListener("pointerdown", onPointerDown);
+    el.addEventListener("keydown", onKeyDown);
     return () => {
       el.removeEventListener("scroll", onScroll);
       el.removeEventListener("wheel", onWheel);
-      el.removeEventListener("pointerdown", resumeNavigationReading);
-      el.removeEventListener("keydown", resumeNavigationReading);
+      el.removeEventListener("pointerdown", onPointerDown);
+      el.removeEventListener("keydown", onKeyDown);
       if (scrollbarFadeTimerRef.current !== null) window.clearTimeout(scrollbarFadeTimerRef.current);
     };
-  }, [revealEarlierHistory]);
+  }, [cancelBottomScroll, revealEarlierHistory]);
 
   useLayoutEffect(() => {
     followBottom();
@@ -547,11 +612,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     return () => observer.disconnect();
   }, [followBottom]);
 
-  useEffect(() => {
-    return () => {
-      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
-    };
-  }, []);
+  useEffect(() => () => cancelBottomScroll(), [cancelBottomScroll]);
 
   return (
     <div
@@ -671,11 +732,11 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         <Suspense fallback={null}>
           <ThreadNavigation key={conversationId ?? ""} getScrollElement={getScrollElement} items={navigationItems}
             reducedMotion={reducedMotion} onRevealItem={revealNavigationItem} onBeforeScroll={() => {
+              cancelBottomScroll();
               navigationHoldRef.current = true;
               isNearBottom.current = false;
               setIsFollowing(false);
               setShowScrollBtn(true);
-              if (scrollRafRef.current !== null) { cancelAnimationFrame(scrollRafRef.current); scrollRafRef.current = null; }
             }} />
         </Suspense>
       )}

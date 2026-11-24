@@ -1,5 +1,5 @@
 /* @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AgentTurn, type RenderAgentCell } from "./AgentTurn";
 import { projectChatTurnToAgentLoop } from "../projection/project-turn";
@@ -46,8 +46,11 @@ it("uses the latest summary once as a live status and removes it when interrupte
   const running = project({ ...message, terminalStatus: undefined, isStreaming: true,
     blocks: [...message.blocks!, { type: "thinking", content: "**Verifying references**", source: "provider", visibility: "timeline", providerReasoningType: "reasoning_summary_text" }] }, true);
   const { container, rerender } = render(<AgentTurn turn={running} renderCell={renderCell} />);
-  expect(container.querySelector(".agent-loop-thinking-status")?.textContent).toBe("Verifying references");
-  expect(screen.getAllByText("Verifying references")).toHaveLength(1);
+  const status = screen.getByRole("status");
+  expect(status.classList.contains("agent-loop-thinking-status")).toBe(true);
+  expect(within(status).getByText("Verifying references", { selector: ".process-shimmer" })).toBeTruthy();
+  expect(screen.getAllByText("Verifying references", { selector: ".process-shimmer" })).toHaveLength(1);
+  expect(status.querySelector(".process-shimmer-sweep")?.getAttribute("aria-hidden")).toBe("true");
   expect(container.querySelector(".thinking-cell-summary")).toBeNull();
   expect(screen.queryByText("Checking source dates")).toBeNull();
   rerender(<AgentTurn turn={{ ...running, status: "stopped" }} renderCell={renderCell} />);
@@ -62,7 +65,10 @@ it("uses the work group's status owner between tool completion and the next mode
       { kind: "thinking", id: "summary", content: "**Checking dates**", source: "provider", providerReasoningType: "reasoning_summary_text", isStreaming: true, createdAt: 2 },
     ] });
   const { container } = render(<AgentTurn turn={turn} renderCell={renderCell} />);
-  expect(screen.getAllByText("Checking dates")).toHaveLength(1);
+  const group = screen.getByRole("button", { name: "Checking dates" });
+  expect(within(group).getByText("Checking dates", { selector: ".process-shimmer" })).toBeTruthy();
+  expect(screen.getAllByText("Checking dates", { selector: ".process-shimmer" })).toHaveLength(1);
+  expect(group.querySelector(".process-shimmer-sweep")?.getAttribute("aria-hidden")).toBe("true");
   expect(container.querySelector(".agent-loop-thinking-status")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Checking dates" }));
   expect(screen.getByText("cat source.txt")).toBeTruthy();

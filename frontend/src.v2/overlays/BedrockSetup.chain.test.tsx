@@ -212,7 +212,7 @@ it.each([
   expect(requests[0].body).not.toHaveProperty("endpoint");
   act(() => useAppStore.setState({ conversationId: "B", workingDirectory: "C:/B", currentModel: "B-model", currentProvider: "openai" }));
   await act(async () => commit(response(awsPayload)));
-  await screen.findByRole("button", { name: "Amazon Bedrock 已启用" });
+  await screen.findByRole("button", { name: "Amazon Bedrock · API 默认" });
   const apply = fixtures.command.mock.calls.find(([command]) => command.type === "llm.config.set");
   expect(apply?.[0]).toMatchObject({ provider: "custom", model: "gpt-bedrock", conversation_id: "A", workspace_root: "C:/A", source: "settings.provider.bedrock" });
   expect(useAppStore.getState().currentModel).toBe("B-model");
@@ -231,7 +231,7 @@ it("keeps a saved-but-unapplied credential result honest and retains the provide
   fireEvent.change(screen.getByLabelText("AWS 区域"), { target: { value: "us-east-2" } });
   fireEvent.click(screen.getByRole("button", { name: "继续" }));
   expect((await screen.findByRole("alert")).textContent).toContain("提供商已保存，但应用失败");
-  expect(screen.queryByRole("button", { name: "Amazon Bedrock 已启用" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Amazon Bedrock · API 默认" })).toBeNull();
   expect(fixtures.fetch.mock.calls.filter(([url]) => String(url).endsWith("/gov-cloud-check"))).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", { name: "选择其他登录方式" }));
   fireEvent.click(screen.getByRole("button", { name: "返回" }));
@@ -254,7 +254,7 @@ it("rechecks a real GovCloud lookup failure without submitting the credentials a
   fireEvent.change(screen.getByLabelText("AWS 区域"), { target: { value: "us-east-2" } });
   fireEvent.click(screen.getByRole("button", { name: "继续" }));
   fireEvent.click(await screen.findByRole("button", { name: "再次检查" }));
-  await screen.findByRole("button", { name: "Amazon Bedrock 已启用" });
+  await screen.findByRole("button", { name: "Amazon Bedrock · API 默认" });
   expect(checks).toBe(2);
   expect(fixtures.fetch.mock.calls.filter(([url]) => String(url).endsWith("/bedrock/setup"))).toHaveLength(1);
 });

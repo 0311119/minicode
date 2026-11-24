@@ -9,6 +9,7 @@ import type {
 } from "../protocol/streaming-types";
 import type { ToolCallRecord } from "../lib/tool-call-reducer";
 import type { ShortcutActionId, ShortcutBindings } from "../lib/keyboard-shortcuts";
+import type { ShortcutBindingUpdate, ShortcutKeymap } from "../lib/shortcut-keymap";
 import type { AppearanceColorRole, AppearanceColors, AppearanceVariant } from "../lib/appearance-colors";
 import type { AppearanceThemes, AppearanceThemeSelection } from "../lib/appearance-themes";
 import type { CodeThemeId } from "../lib/code-themes";
@@ -483,11 +484,13 @@ export interface UISlice {
   setDefaultTerminalLocation: (location: "bottom" | "right") => Promise<void>;
   setComposerPlainTextMode: (plain: boolean) => Promise<void>;
   shortcutBindings: ShortcutBindings;
+  shortcutKeymap: ShortcutKeymap;
   appMode: AppMode;
   workbenchLayout: "tabs" | "split";
   rightStackTab: RightStackTab;
   rightStackTabLocked: boolean;
   focusedSubagentId: string | null;
+  /** A requested journal keeps its parent owner without inventing runtime state. */
   focusedSubagentRequest: { id: string; displayName?: string; conversationId: string | null; workspaceRoot: string } | null;
   contextUsage: ContextUsage | null;
   remoteImagePolicy: RemoteImagePolicy;
@@ -497,7 +500,7 @@ export interface UISlice {
   settingsTab: SettingsTab;
   modelsOpen: boolean;
   modelsSearchTarget: string | null;
-  browserSettingsSection: "general" | "history" | "downloads" | "passwords" | "contacts" | "sites";
+  browserSettingsSection: "general" | "history" | "downloads" | "passwords" | "contacts" | "sites" | "extensions";
   setBrowserSettingsSection: (section: UISlice["browserSettingsSection"]) => void;
   shortcutsHelpOpen: boolean;
   quickOpenVisible: boolean;
@@ -558,6 +561,7 @@ export interface UISlice {
   setSendShortcut: (shortcut: SendShortcut) => void;
   setFollowUpBehavior: (behavior: FollowUpBehavior) => void;
   setShortcutBinding: (action: ShortcutActionId, binding: string, index?: number) => void;
+  updateShortcutBinding: (action: ShortcutActionId, update: ShortcutBindingUpdate) => void;
   resetShortcutBindings: () => void;
   setAppMode: (m: AppMode) => void;
   setWorkbenchLayout: (layout: "tabs" | "split") => void;
@@ -837,6 +841,7 @@ export interface WorkspaceFileOwner {
 export interface WorkspaceFileSearchTarget {
   owner: WorkspaceFileOwner;
   root: string;
+  projectRoots?: string[];
   initialQuery?: string;
 }
 
@@ -907,7 +912,7 @@ export interface WorkspaceSlice {
   editorOpenRequests: EditorOpenRequest[];
   activeEditorOpenRequestId: string | null;
   activeEditorPath: string | null;
-  setLeftSidebarWidth: (w: number, options?: { persist?: boolean }) => void;
+  setLeftSidebarWidth: (w: number, options?: { persist?: boolean; preserveCollapsed?: boolean }) => void;
   toggleLeftSidebar: () => void;
   setRightSidebarWidth: (w: number, options?: { mainContentWidth?: number; persist?: boolean }) => void;
   toggleRightPanel: () => void;
@@ -1066,11 +1071,14 @@ export interface MessageAttachmentRef {
 }
 
 /** Origin metadata for a transcript message supplied by the backend. */
-export interface ChatMessageSource {
+export type ChatMessageSource = {
   kind: "scheduled_task";
   taskId?: string;
   runId?: string;
-}
+} | {
+  kind: "codex_delegation";
+  sourceThreadId: string;
+};
 
 export interface ThinkingContentBlock {
   type: "thinking";
@@ -1415,9 +1423,12 @@ export interface ChatMessage {
   turnDiff?: TurnDiffState;
   role: MessageRole;
   content: string;
-  localComposerFormat?: import("../chat/localUserMessageFormats").LocalUserMessageFormat;
   /** Exact assembled model input for a user message with separate display text. */
   backendContent?: string;
+  /** Exact composer request before backend template or app input projection. */
+  submittedContent?: string;
+  /** Captured local input format; never part of the server message envelope. */
+  localComposerFormat?: import("../chat/localUserMessageFormats").LocalUserMessageFormat;
   codeReview?: import("../protocol/code-review-types").CodeReviewScope;
   quotedMessage?: ComposerQuote | null;
   messageSource?: ChatMessageSource;
@@ -1579,6 +1590,13 @@ export interface ConversationHistoryPage {
   loading: boolean;
 }
 
+export interface OfficialDraftAccount {
+  connectionId: string;
+  provider: string;
+  label: string;
+  model: string;
+}
+
 export interface ConversationDraftContext {
   id: string;
   quickChatDestinationDraftId?: string;
@@ -1591,6 +1609,7 @@ export interface ConversationDraftContext {
   sidebarSectionId?: string;
   permissionMode: PermissionMode;
   permissionEdited: boolean;
+  officialAccount?: OfficialDraftAccount;
   modelSelection: { mode: "default" | "model"; model?: string; effort?: EffortLevel };
   modelProjection?: import("../protocol/api").DraftModelSelection;
   selectionLoading: boolean;
@@ -1609,6 +1628,7 @@ export interface ConversationDraftOptions {
   appMode?: AppMode;
   sidebarSectionId?: string;
   forceNew?: boolean;
+  officialAccount?: OfficialDraftAccount | null;
 }
 
 export interface ChatSlice {
@@ -1660,7 +1680,7 @@ export interface ChatSlice {
   applyConversationSwitched: (payload: { conversationId: string }) => void;
   switchConversation: (id: string) => void;
   ensureComposerConversation: () => Promise<string | null>;
-  createConversation: (options?: { bindWorkspace?: boolean; workspaceRoot?: string; appMode?: AppMode; sidebarSectionId?: string; activate?: boolean; conversationId?: string; clientCommandId?: string; permissionMode?: PermissionMode; agentMode?: AgentMode; initialPrompt?: string; projectlessBase?: string; preferences?: import("../desktop/runtime").DesktopPreferences | null; onRejected?: (result: import("../protocol/events").CommandResultEvent) => void; onCreated?: (result: import("../protocol/events").CommandResultEvent) => void }) => Promise<boolean>;
+  createConversation: (options?: { bindWorkspace?: boolean; workspaceRoot?: string; appMode?: AppMode; sidebarSectionId?: string; activate?: boolean; conversationId?: string; clientCommandId?: string; permissionMode?: PermissionMode; agentMode?: AgentMode; initialPrompt?: string; officialAccount?: OfficialDraftAccount; projectlessBase?: string; preferences?: import("../desktop/runtime").DesktopPreferences | null; onRejected?: (result: import("../protocol/events").CommandResultEvent) => void; onCreated?: (result: import("../protocol/events").CommandResultEvent) => void }) => Promise<boolean>;
   removeConversation: (id: string) => Promise<boolean>;
   getVisibleMessages: (conversationId?: string | null) => ChatMessage[];
   setActiveGoal: (goal: ConversationGoal | null, conversationId?: string, revision?: number) => void;

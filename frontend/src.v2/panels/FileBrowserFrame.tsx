@@ -11,6 +11,8 @@ import "./FileBrowserFrame.css";
 
 const MIN_TREE_WIDTH = 200;
 const FILE_TREE_TRANSITION = { type: "spring", duration: 0.5, bounce: 0.1 } as const;
+const elementCssZoom = (element: HTMLElement | null) =>
+  ((element as (HTMLElement & { currentCSSZoom?: number }) | null)?.currentCSSZoom || 1);
 
 export function FileBrowserFrame({ navigation, controls, actions, beforeContent, tree, treeAvailable = true, children }: {
   navigation: ReactNode; controls?: ReactNode; actions?: ReactNode; beforeContent?: ReactNode;
@@ -31,7 +33,7 @@ export function FileBrowserFrame({ navigation, controls, actions, beforeContent,
   const animatedWidth = useTransform(progress, value => Math.max(0, Math.min(1, value)) * width);
   const opacity = useTransform(progress, [0, 1], [0, 1]);
   useLayoutEffect(() => {
-    setBodyWidth(body.current!.getBoundingClientRect().width);
+    setBodyWidth(body.current!.getBoundingClientRect().width / elementCssZoom(body.current));
     const observer = new ResizeObserver(([entry]) => setBodyWidth(entry.contentRect.width));
     observer.observe(body.current!);
     return () => observer.disconnect();
@@ -59,7 +61,7 @@ export function FileBrowserFrame({ navigation, controls, actions, beforeContent,
     <div ref={body} className="mc-file-browser-body">
       <div className="mc-file-browser-main">{children}</div>
       <motion.aside ref={treeElement} className="mc-file-browser-tree" data-open={open || undefined} aria-label={t("文件树")} aria-hidden={!open}
-        style={{ width: animatedWidth, opacity }}>
+        style={{ maxWidth: "60%", width: animatedWidth, opacity }}>
         <div className="mc-file-browser-tree-inner" style={{ width }}>{tree}</div>
         <div className="mc-file-browser-tree-resize" role="separator" aria-label={t("调整文件树宽度")} aria-orientation="vertical"
           aria-valuemin={MIN_TREE_WIDTH} aria-valuemax={Math.round(maxWidth)} aria-valuenow={Math.round(width)} tabIndex={open ? 0 : -1}
@@ -69,7 +71,9 @@ export function FileBrowserFrame({ navigation, controls, actions, beforeContent,
             resizing.current = { id: event.pointerId, x: event.clientX, width };
             event.currentTarget.setPointerCapture(event.pointerId);
           }} onPointerMove={event => {
-            if (resizing.current?.id === event.pointerId) resize(resizing.current.width + resizing.current.x - event.clientX);
+            if (resizing.current?.id === event.pointerId) {
+              resize(resizing.current.width + (resizing.current.x - event.clientX) / elementCssZoom(body.current));
+            }
           }} onPointerUp={event => {
             if (resizing.current?.id !== event.pointerId) return;
             resizing.current = null; event.currentTarget.releasePointerCapture(event.pointerId);
@@ -94,13 +98,29 @@ export function OpenFileEmptyState() {
 export function FileBrowserControls({ onSearch }: { onSearch: () => void }) {
   const { t } = useI18n();
   const [menuAnchor, setMenuAnchor] = useState<HTMLButtonElement | null>(null);
+  const inlineSearch = useRef<HTMLButtonElement>(null);
+  const searchLabel = t("files.search.title");
+
+  useLayoutEffect(() => {
+    if (!menuAnchor) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width > 0) return;
+      setMenuAnchor(null);
+      const searchButton = inlineSearch.current;
+      if (searchButton?.getClientRects().length) searchButton.focus({ preventScroll: true });
+    });
+    observer.observe(menuAnchor);
+    return () => observer.disconnect();
+  }, [menuAnchor]);
+
   return <>
-    <Tip content={t("文件控件")}><button type="button" aria-label={t("文件控件")} aria-haspopup="menu" aria-expanded={Boolean(menuAnchor)} onMouseDown={event => event.preventDefault()} onClick={event => {
+    <Tip content={searchLabel}><button ref={inlineSearch} type="button" className="mc-file-browser-control-inline" aria-label={searchLabel} onMouseDown={event => event.preventDefault()} onClick={onSearch}><Search size={16} /></button></Tip>
+    <Tip content={t("文件控件")}><button type="button" className="mc-file-browser-control-overflow" aria-label={t("文件控件")} aria-haspopup="menu" aria-expanded={Boolean(menuAnchor)} onMouseDown={event => event.preventDefault()} onClick={event => {
       if (menuAnchor) event.currentTarget.focus({ preventScroll: true });
       setMenuAnchor(menuAnchor ? null : event.currentTarget);
     }}><MoreHorizontal size={16} /></button></Tip>
     {menuAnchor && <ContextMenu position={{ x: 0, y: 0 }} anchor={menuAnchor} returnFocusTo={menuAnchor} ariaLabel={t("文件控件")} onClose={() => setMenuAnchor(null)} items={[
-      { label: t("在文件中搜索"), icon: <Search size={16} />, onClick: onSearch },
+      { label: searchLabel, icon: <Search size={16} />, onClick: onSearch },
     ]} />}
   </>;
 }

@@ -293,9 +293,8 @@ html[data-theme="dark"] ::selection {
 }
 .mc-header-thread-chevron { display: grid; place-items: center; flex-shrink: 0; width: 14px; height: 14px; }
 .mc-header-center:has(.mc-header-thread-title) .mc-header-drag-region { min-width: 8px; }
-.mc-desktop-shell[data-native-titlebar="true"] .mc-header-end,
-.mc-header-chat-actions { gap: 2px; }
-.mc-header-chat-actions { display: flex; align-items: center; }
+.mc-desktop-shell[data-native-titlebar="true"] .mc-header-end { gap: 2px; }
+.mc-header-chat-actions { display: flex; align-items: center; flex: 0 0 auto; gap: 6px; }
 .mc-header-chat-actions:empty { display: none; }
 .mc-header-right-tabs {
   --titlebar-panel-toggle-space: calc(30px + 8px - var(--shell-page-inset-end));
@@ -1044,7 +1043,7 @@ html[data-theme="light"] .workbench-home {
   align-items: center;
   justify-content: center;
   flex: 0 0 16px;
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 .mc-workspace-folder-icon svg {
@@ -1056,12 +1055,22 @@ html[data-theme="light"] .workbench-home {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 2px;
-  border-radius: var(--mc-control-radius);
+  gap: 0;
+  overflow: hidden;
+  border-radius: calc(.625rem * var(--corner-radius-scale));
+  corner-shape: var(--codex-corner-shape);
 }
 
-.mc-workspace-group-header[data-active="true"] { background: var(--surface-selected); }
-.mc-workspace-group-header:hover { background: var(--workbench-hover); }
+.mc-workspace-group-header[data-active="true"],
+.mc-workspace-group-header:hover,
+.mc-workspace-group-header:has([aria-haspopup="menu"][aria-expanded="true"]) { background: var(--workbench-hover); }
+
+.mc-workspace-group-header:has(.mc-workspace-group-toggle:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+#root .mc-workspace-group-toggle:focus-visible { outline: none; }
 
 .mc-workspace-group-toggle {
   width: auto;
@@ -1070,51 +1079,46 @@ html[data-theme="light"] .workbench-home {
 }
 
 .mc-workspace-actions {
-  position: absolute;
-  inset-inline-end: 0;
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
+  width: 0;
+  max-width: 50%;
+  padding-inline-end: 0;
+  overflow: hidden;
   opacity: 0;
-  pointer-events: none;
 }
 
 .mc-workspace-new-session,
 .mc-workspace-menu {
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   padding: 0;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: var(--mc-control-radius);
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-tertiary);
   cursor: pointer;
+  transition: opacity 150ms ease, color 150ms ease;
 }
 
 .mc-workspace-group-header:hover .mc-workspace-actions,
 .mc-workspace-group-header:focus-within .mc-workspace-actions,
 .mc-sidebar-custom-section .mc-sidebar-project-heading:hover .mc-workspace-actions,
 .mc-sidebar-custom-section .mc-sidebar-project-heading:focus-within .mc-workspace-actions,
-.mc-workspace-actions[data-menu-open="true"] { position: static; opacity: 1; pointer-events: auto; }
+.mc-workspace-actions[data-menu-open="true"] { width: auto; padding-inline-end: 8px; overflow: visible; opacity: 1; }
 
 @media (hover: none) {
-  .mc-workspace-actions { position: static; opacity: 1; pointer-events: auto; }
+  .mc-workspace-actions { width: auto; padding-inline-end: 8px; overflow: visible; opacity: 1; }
 }
 
 .mc-workspace-new-session:hover,
-.mc-workspace-new-session:focus-visible,
-.mc-workspace-menu:hover,
-.mc-workspace-menu:focus-visible {
-  border-color: var(--border-subtle);
-  background: var(--surface-hover);
-  color: var(--text-primary);
-  opacity: 1;
-}
+.mc-workspace-menu:hover { color: var(--text-primary); }
 
 .mc-workspace-new-session:focus-visible,
 .mc-workspace-menu:focus-visible {
@@ -1596,9 +1600,6 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
 .mc-sidebar-right-tab-frame,
 .mc-sidebar-right [role="tab"].mc-sidebar-right-tab,
 .mc-sidebar-right-action,
-.mc-workspace-actions,
-.mc-workspace-menu,
-.mc-workspace-new-session,
 .mc-sidebar-action {
   transition:
     background-color var(--transition-fast),

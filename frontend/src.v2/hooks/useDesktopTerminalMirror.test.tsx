@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
@@ -12,7 +13,7 @@ const native = vi.hoisted(() => ({
 }));
 vi.mock("../desktop/runtime", () => ({
   isDesktop: () => true,
-  desktop: () => ({ pty: {
+  desktop: () => ({ preferences: sidebarWidthHost, pty: {
     onData: (callback: (event: never) => void) => { native.onData.add(callback); return () => native.onData.delete(callback); },
     onExit: (callback: (event: never) => void) => { native.onExit.add(callback); return () => native.onExit.delete(callback); },
   } }),

@@ -52,8 +52,8 @@ beforeEach(() => {
 });
 
 describe("durable retry admission", () => {
-  it("preserves old tail and draft after send and semantic refusal", () => {
-    expect(sendChatMessage({ conversationId: "audit", displayContent: "task", retryFromMessageId: "old-user" })).toBe(true);
+  it("preserves old tail and draft after send and semantic refusal", async () => {
+    expect(await sendChatMessage({ conversationId: "audit", displayContent: "task", retryFromMessageId: "old-user" })).toBe(true);
     expect(useAppStore.getState().messages).toBe(original);
     const command = wire.sent[0];
     handleUserMessageAdmission({ type: "command.result", command: "user_message", level: "error", message: "another run owns it",
@@ -61,8 +61,8 @@ describe("durable retry admission", () => {
     expect(useAppStore.getState().messages).toBe(original);
     expect(useAppStore.getState().draft).toBe("unsent");
   });
-  it("commits exact input once before provider events, even after navigation", () => {
-    sendChatMessage({ conversationId: "audit", displayContent: "task", retryFromMessageId: "old-user" });
+  it("commits exact input once before provider events, even after navigation", async () => {
+    await sendChatMessage({ conversationId: "audit", displayContent: "task", retryFromMessageId: "old-user" });
     const command = wire.sent[0];
     useAppStore.setState({ conversationId: "new", messages: [], draft: "new draft" });
     handleRuntimeEvent({ type: "agent.run.started", role: "main", run_id: "actual-retry-run", conversation_id: "audit",
@@ -75,9 +75,9 @@ describe("durable retry admission", () => {
     expect(state.conversationMessages.audit.map(message => message.id)).toEqual([command.user_message_id, command.assistant_message_id]);
     expect(state.conversationStreaming.audit).toBe(true);
   });
-  it("does not terminate an existing task when the socket rejects retry", () => {
+  it("does not terminate an existing task when the socket rejects retry", async () => {
     wire.accepted = false; useAppStore.setState({ isStreaming: true });
-    expect(sendChatMessage({ conversationId: "audit", displayContent: "task", retryFromMessageId: "old-user" })).toBe(false);
+    expect(await sendChatMessage({ conversationId: "audit", displayContent: "task", retryFromMessageId: "old-user" })).toBe(false);
     expect(useAppStore.getState().isStreaming).toBe(true);
     expect(useAppStore.getState().messages.slice(0, 2)).toEqual(original);
   });

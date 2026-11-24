@@ -2,8 +2,8 @@
  * icons.ts — single entry point for semantic icons.
  *
  * Rules (enforced by scripts/check-ui-debt.mjs):
- *   1. Semantic UI icons come from lucide-react, re-exported here.
- *      New components must import from "../lib/icons" (or "../../lib/icons"),
+ *   1. Semantic UI icons use the desktop reference artwork when available.
+ *      All surfaces import from "../lib/icons" (or "../../lib/icons"),
  *      not directly from "lucide-react".
  *   2. Brand/product logos (model providers, file types, third-party brands)
  *      use @lobehub/icons or @iconify/react — never lucide, never custom SVG.
@@ -14,6 +14,7 @@
  * The list below is exactly the set already in use across src.v2 — add new
  * lucide icons here first, then import from this module.
  */
+/** Semantic controls share the reference artwork across every surface. */
 export {
   AudioLines,
   MicOff,
@@ -46,12 +47,7 @@ export {
   Stethoscope,
   Weight,
   Archive,
-  ArrowDown,
-  ArrowLeft,
-  ArrowRight,
-  ArrowUp,
   AtSign,
-  Bell,
   Blend,
   Blocks,
   BookOpenText,
@@ -63,9 +59,6 @@ export {
   Cable,
   CheckCircle,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
   Circle,
   CircleAlert,
   CircleDashed,
@@ -73,7 +66,6 @@ export {
   CircleX,
   CircleSlash2,
   ClipboardCopy,
-  Clock3,
   Code2,
   Columns2,
   Command,
@@ -88,33 +80,26 @@ export {
   EyeOff,
   File,
   FileCode2,
-  FileDiff,
   FileImage,
   FileSearch,
   FileText,
   FileType,
   FileWarning,
   Files,
-  Folder,
-  FolderOpen,
   FolderTree,
   FlaskConical,
   Gauge,
-  GitBranch,
   GitMerge,
   GitPullRequest,
   GitPullRequestClosed,
   GitPullRequestDraft,
   GitCompare,
-  Globe,
-  Globe2,
   History,
   HeartPulse,
   Image,
   Image as ImageIcon,
   Info,
   Layers,
-  Laptop,
   Keyboard,
   Lightbulb,
   Link,
@@ -135,38 +120,27 @@ export {
   MonitorPlay,
   Moon,
   Mic,
-  MoreHorizontal,
   Paperclip,
   Pause,
-  PanelRightOpen,
-  PanelRightClose,
   Pencil,
   PencilLine,
   Play,
-  Plus,
   Puzzle,
   Quote,
   RefreshCcw,
-  RefreshCw,
   RotateCcw,
   RotateCw,
   Rows3,
   Save,
   Send,
-  Settings,
   ServerOff,
-  ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
   Sparkles,
   Square,
-  SquarePen,
   SquarePlus,
-  SquareTerminal,
   Sun,
   Target,
-  TerminalSquare,
-  Terminal,
   TimerOff,
   Trash2,
   TriangleAlert,
@@ -175,12 +149,10 @@ export {
   UserRoundCog,
   UserRound,
   Wrench,
-  X,
   XCircle,
   ArrowUpRight,
   BookOpen,
   FileCog,
-  FolderClosed,
   FolderGit2,
   Hand,
   HardDrive,
@@ -191,16 +163,16 @@ export {
   Workflow,
 } from "lucide-react";
 
+export { ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Bell, Check, ChevronDown, ChevronUp, ChevronRight, ChevronLeft, Clock, Clock3, FileDiff, Folder, FolderClosed, FolderOpen, GitBranch, Globe, Globe2, House, Laptop, List, MoreHorizontal, PanelLeft, PanelRight, PanelRightOpen, PanelRightClose, Plugin, Plus, RefreshCw, Search, Settings, ShieldAlert, SquarePen, SquareTerminal, TerminalSquare, Terminal, X } from "./codex-source-icons";
+
+export { AlertTriangle, Ban, CheckCheck, Cookie, Crosshair, FileOutput, FilePenLine, FilePlus2, FoldVertical, FolderMinus, FolderPlus, GitCommitHorizontal, Github, ListFilter, ListOrdered, Network, PlugZap, Presentation, SaveAll, Scan, ScanLine, Server, Sheet, SlidersHorizontal, Smartphone, UnfoldVertical, WrapText } from "lucide-react";
+
+export { ImageView } from "./codex-source-icons";
+
+export type { LucideIcon } from "lucide-react";
+
 export { EnableWordWrap } from "./file-viewer-source-icons";
 export { DisableWordWrap } from "./file-viewer-source-icons";
 export { EnableRichView } from "./file-viewer-source-icons";
 export { DisableRichView } from "./file-viewer-source-icons";
 export { OpenFile } from "./file-source-icons";
-
-export { List } from "./codex-source-icons";
-export { SlidersHorizontal } from "lucide-react";
-
-export { AlertTriangle, Crosshair, Network, Scan, Smartphone } from "lucide-react";
-export { ImageView } from "./codex-source-icons";
-
-export { Check, ChevronDown, Search } from "./codex-source-icons";

@@ -54,36 +54,36 @@ export function GitPreferencesSettings({ active = true }: { active?: boolean }) 
   const savePrefix = () => {
     if (prefix !== null && prefix !== preferences?.branch_prefix && !pendingFields.current.has("branch_prefix")) void save({ branch_prefix: prefix });
   };
-  return <><section className="settings-group settings-git-preferences" aria-label={t("Git 偏好")}>
+  return <div className="settings-git-groups"><section className="settings-group settings-git-preferences" aria-label={t("Git 偏好")}>
     <div className="settings-card">
-      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("分支前缀")}</div>
+      <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("分支前缀")}</div>
         <div className="settings-row-description">{t("MiniCode 创建新分支时使用的前缀")}</div></div>
         <div className="settings-row-control"><input className="settings-git-prefix" aria-label={t("分支前缀")} placeholder="codex/" value={prefix ?? preferences?.branch_prefix ?? ""} disabled={!preferences || saving.has("branch_prefix")}
           onChange={(event) => setPrefix(event.target.value)} onBlur={savePrefix} onKeyDown={(event) => {
             if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); savePrefix(); }
           }} /></div></div>
-      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("Pull Request 合并方式")}</div>
+      <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("Pull Request 合并方式")}</div>
         <div className="settings-row-description">{t("选择 MiniCode 合并 Pull Request 的方式")}</div></div>
-        <div role="group" aria-label={t("Pull Request 合并方式")} className="settings-git-segments">
+        <div className="settings-row-control"><div role="group" aria-label={t("Pull Request 合并方式")} className="settings-git-segments">
           {([['merge', t("合并")], ['squash', t("压缩合并")]] as const).map(([method, label]) => <button type="button" key={method}
             aria-pressed={preferences?.pull_request_merge_method === method} disabled={!preferences || saving.has("pull_request_merge_method")}
             onClick={() => void save({ pull_request_merge_method: method })}>{label}</button>)}
-        </div></div>
-      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("始终强制推送")}</div>
+        </div></div></div>
+      <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("始终强制推送")}</div>
         <div className="settings-row-description">{t("从 MiniCode 推送时使用 --force-with-lease")}</div></div>
-        <button type="button" className="settings-toggle" role="switch" aria-label={t("始终强制推送")} aria-checked={preferences?.always_force_push ?? false} data-active={preferences?.always_force_push ?? false} disabled={!preferences || saving.has("always_force_push")}
-          onClick={() => void save({ always_force_push: !preferences!.always_force_push })}><span /></button></div>
-      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("创建草稿 Pull Request")}</div>
+        <div className="settings-row-control"><button type="button" className="settings-toggle" role="switch" aria-label={t("始终强制推送")} aria-checked={preferences?.always_force_push ?? false} data-active={preferences?.always_force_push ?? false} disabled={!preferences || saving.has("always_force_push")}
+          onClick={() => void save({ always_force_push: !preferences!.always_force_push })}><span /></button></div></div>
+      <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("创建草稿 Pull Request")}</div>
         <div className="settings-row-description">{t("从 MiniCode 创建 PR 时默认使用草稿")}</div></div>
-        <button type="button" className="settings-toggle" role="switch" aria-label={t("创建草稿 Pull Request")} aria-checked={preferences?.create_draft_pull_requests ?? true} data-active={preferences?.create_draft_pull_requests ?? true} disabled={!preferences || saving.has("create_draft_pull_requests")}
-          onClick={() => void save({ create_draft_pull_requests: !preferences!.create_draft_pull_requests })}><span /></button></div>
-      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("审查结果呈现方式")}</div>
+        <div className="settings-row-control"><button type="button" className="settings-toggle" role="switch" aria-label={t("创建草稿 Pull Request")} aria-checked={preferences?.create_draft_pull_requests ?? true} data-active={preferences?.create_draft_pull_requests ?? true} disabled={!preferences || saving.has("create_draft_pull_requests")}
+          onClick={() => void save({ create_draft_pull_requests: !preferences!.create_draft_pull_requests })}><span /></button></div></div>
+      <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("审查结果呈现方式")}</div>
         <div className="settings-row-description">{t("尽可能在当前聊天中启动 /review，或启动单独的审查聊天")}</div></div>
-        <div role="group" aria-label={t("审查结果呈现方式")} className="settings-git-segments">
+        <div className="settings-row-control"><div role="group" aria-label={t("审查结果呈现方式")} className="settings-git-segments">
           {([['inline', t("内联")], ['detached', t("单独")]] as const).map(([delivery, label]) => <button type="button" key={delivery}
             aria-pressed={preferences?.review_delivery === delivery} disabled={!preferences || saving.has("review_delivery")}
             onClick={() => void save({ review_delivery: delivery })}>{label}</button>)}
-        </div></div>
+        </div></div></div>
     </div>
     {error && <p className="settings-inline-error" role="alert">{error}</p>}
   </section>
@@ -91,5 +91,5 @@ export function GitPreferencesSettings({ active = true }: { active?: boolean }) 
       <GitInstructionField field="commit_instructions" title={t("提交指令")} subtitle={t("添加到提交说明生成提示词中")} placeholder={t("添加提交说明指引…")} value={preferences.commit_instructions} onSave={save} />
       <GitInstructionField field="pull_request_instructions" title={t("Pull Request 指令")} subtitle={t("添加到 PR 标题和说明生成提示词中")} placeholder={t("添加 Pull Request 指引…")} value={preferences.pull_request_instructions} onSave={save} />
     </>}
-  </>;
+  </div>;
 }

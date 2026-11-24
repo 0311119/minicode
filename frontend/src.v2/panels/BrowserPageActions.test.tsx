@@ -1,21 +1,20 @@
 // @vitest-environment jsdom
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { BrowserDownload } from "../desktop/runtime";
-import { copyText } from "../lib/clipboard";
-vi.mock("../lib/clipboard", () => ({ copyText: vi.fn(async () => true) }));
+
+import { embeddedBrowserSettings } from "../../test/browser-settings";
 
 type MenuPageEvent = { id: string; conversationId: string; type: string; findDirection?: "next" | "previous"; zoomFactor?: number };
 
-const native = vi.hoisted(() => ({ pageCommand: vi.fn(async () => ({ requestId: 1, zoomFactor: 1, hostname: "example.com", origin: "https://example.com", secure: true, cookieCount: 2 })), downloads: vi.fn(async () => []),
-  onDownloadsChanged: vi.fn((listener: (records: BrowserDownload[]) => void) => { native.downloadListeners.add(listener); return () => native.downloadListeners.delete(listener); }), downloadAction: vi.fn(async () => ""),
+const native = vi.hoisted(() => ({ pageCommand: vi.fn(async () => ({ requestId: 1, zoomFactor: 1, hostname: "example.com", origin: "https://example.com", secure: true, cookieCount: 2 })),
   getSitePolicy: vi.fn(async () => ({ categories: [], defaults: {}, sites: [], devices: [] })),
-  setSettings: vi.fn(async () => ({})), getSettings: vi.fn(async () => ({ browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, downloadPolicy: "allow", origin: "https://example.com", permissions: [] })), onSettingsChanged: vi.fn(() => () => {}), clearSiteData: vi.fn(async () => true), pageListeners: new Set<(event: MenuPageEvent) => void>(), downloadListeners: new Set<(records: BrowserDownload[]) => void>() }));
-vi.mock("../desktop/runtime", () => ({ desktop: () => ({ embeddedBrowser: native }), onEmbeddedBrowserEvent: (listener: (event: MenuPageEvent) => void) => { native.pageListeners.add(listener); return () => native.pageListeners.delete(listener); }, isDesktop: () => true,
+  setSettings: vi.fn(async () => ({})), getSettings: vi.fn(async () => embeddedBrowserSettings({ origin: "https://example.com" })), onSettingsChanged: vi.fn(() => () => {}), clearSiteData: vi.fn(async () => true), pageListeners: new Set<(event: MenuPageEvent) => void>() }));
+vi.mock("../desktop/runtime", () => ({ desktop: () => ({ preferences: sidebarWidthHost, embeddedBrowser: native }), onEmbeddedBrowserEvent: (listener: (event: MenuPageEvent) => void) => { native.pageListeners.add(listener); return () => native.pageListeners.delete(listener); }, isDesktop: () => true,
   embeddedBrowserGetSettings: native.getSettings, embeddedBrowserSetSettings: native.setSettings, embeddedBrowserClearSiteData: native.clearSiteData, onEmbeddedBrowserSettingsChanged: native.onSettingsChanged }));
-import { BrowserDeviceToolbar, BrowserDownloads, BrowserFindBar, BrowserPageActions, BrowserSiteInfo, DEFAULT_DEVICE_VIEWPORT } from "./BrowserPageActions";
+import { BrowserDeviceToolbar, BrowserFindBar, BrowserPageActions, BrowserSiteInfo, DEFAULT_DEVICE_VIEWPORT } from "./BrowserPageActions";
 
-afterEach(() => { cleanup(); native.pageListeners.clear(); native.downloadListeners.clear(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); native.pageListeners.clear(); vi.clearAllMocks(); });
 const menu = () => render(<BrowserPageActions conversationId="owner" tabId="native-page" url="https://example.com/" position={{ x: 30, y: 30 }}
   viewportEnabled={false} onViewportChange={vi.fn()} onClose={vi.fn()} />);
 
@@ -115,6 +114,77 @@ describe("observed Codex browser menu", () => {
     fireEvent.blur(height);
     expect(change).toHaveBeenLastCalledWith({ ...DEFAULT_DEVICE_VIEWPORT, height: 4096 });
   });
+  it("updates valid decimal dimensions immediately and preserves the edited string through native echoes", () => {
+    const change = vi.fn();
+    const props = { conversationId: "owner", tabId: "native-page", viewport: DEFAULT_DEVICE_VIEWPORT, onChange: change };
+    const view = render(<BrowserDeviceToolbar {...props} />);
+    const width = screen.getByRole("spinbutton", { name: "视口宽度" }) as HTMLInputElement;
+    act(() => width.focus());
+    fireEvent.change(width, { target: { value: "501.6" } });
+    expect(width.validity.stepMismatch).toBe(true);
+    expect(change).toHaveBeenLastCalledWith({ ...DEFAULT_DEVICE_VIEWPORT, width: 502 });
+    view.rerender(<BrowserDeviceToolbar {...props} viewport={{ ...DEFAULT_DEVICE_VIEWPORT, width: 502 }} />);
+    expect(width.value).toBe("501.6");
+    fireEvent.blur(width);
+    expect(width.value).toBe("502");
+    act(() => width.focus());
+    change.mockClear();
+    fireEvent.change(width, { target: { value: "" } });
+    view.rerender(<BrowserDeviceToolbar {...props} viewport={{ ...DEFAULT_DEVICE_VIEWPORT, width: 620 }} />);
+    expect(width.value).toBe("");
+    fireEvent.blur(width);
+    expect(width.value).toBe("620");
+    expect(change).not.toHaveBeenCalled();
+  });
+
+  it("keeps a composition Enter in the input and clamps only when its final Enter blurs", () => {
+    const change = vi.fn();
+    render(<BrowserDeviceToolbar conversationId="owner" tabId="native-page" viewport={DEFAULT_DEVICE_VIEWPORT} onChange={change} />);
+    const height = screen.getByRole("spinbutton", { name: "视口高度" }) as HTMLInputElement;
+    act(() => height.focus());
+    fireEvent.change(height, { target: { value: "5000" } });
+    fireEvent.keyDown(height, { key: "Enter", isComposing: true });
+    expect(document.activeElement).toBe(height);
+    fireEvent.keyDown(height, { key: "Enter", keyCode: 229 });
+    expect(document.activeElement).toBe(height);
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.keyDown(height, { key: "Enter" });
+    expect(document.activeElement).not.toBe(height);
+    expect(change).toHaveBeenCalledWith({ ...DEFAULT_DEVICE_VIEWPORT, height: 4096 });
+  });
+
+  it("clears a raw dimension draft on preset, rotation and actual resize revision", () => {
+    const change = vi.fn();
+    const props = { conversationId: "owner", tabId: "native-page", viewport: DEFAULT_DEVICE_VIEWPORT, onChange: change };
+    const view = render(<BrowserDeviceToolbar {...props} />);
+    const width = screen.getByRole("spinbutton", { name: "视口宽度" }) as HTMLInputElement;
+    act(() => width.focus());
+    fireEvent.change(width, { target: { value: "100" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "设备视口" }), { target: { value: "iphone-15-pro" } });
+    expect(width.value).toBe("390");
+    const phone = { ...DEFAULT_DEVICE_VIEWPORT, presetId: "iphone-15-pro", width: 393, height: 852 };
+    view.rerender(<BrowserDeviceToolbar {...props} viewport={phone} />);
+    fireEvent.focus(width);
+    fireEvent.change(width, { target: { value: "100" } });
+    fireEvent.click(screen.getByRole("button", { name: "旋转视口" }));
+    expect(change).toHaveBeenLastCalledWith({ ...phone, width: 852, height: 393 });
+    expect(width.value).toBe("393");
+    fireEvent.focus(width);
+    fireEvent.change(width, { target: { value: "100" } });
+    view.rerender(<BrowserDeviceToolbar {...props} viewport={{ ...phone, width: 852, height: 393 }} dimensionsRevision={1} />);
+    expect(width.value).toBe("852");
+  });
+
+  it("retains a matching rotated preset and returns changed dimensions to responsive with source limits", () => {
+    const change = vi.fn();
+    const view = render(<BrowserDeviceToolbar conversationId="owner" tabId="native-page" viewport={{ ...DEFAULT_DEVICE_VIEWPORT, presetId: "iphone-15-pro", width: 852, height: 393 }} onChange={change} />);
+    fireEvent.click(screen.getByRole("button", { name: "旋转视口" }));
+    expect(change).toHaveBeenLastCalledWith({ ...DEFAULT_DEVICE_VIEWPORT, presetId: "iphone-15-pro", width: 393, height: 852 });
+    view.rerender(<BrowserDeviceToolbar conversationId="owner" tabId="native-page" viewport={{ ...DEFAULT_DEVICE_VIEWPORT, presetId: "iphone-15-pro", width: 400, height: 160 }} onChange={change} />);
+    fireEvent.click(screen.getByRole("button", { name: "旋转视口" }));
+    expect(change).toHaveBeenLastCalledWith({ ...DEFAULT_DEVICE_VIEWPORT, width: 240, height: 400 });
+  });
+
   it("opens site information and connects its nested data action to the same real page", async () => {
     render(<BrowserSiteInfo conversationId="owner" tabId="native-page" url="https://example.com/" onClose={vi.fn()} />);
     fireEvent.click(await screen.findByRole("button", { name: "Cookie 和网站数据" }));
@@ -152,27 +222,5 @@ describe("observed Codex browser menu", () => {
     await screen.findByText("125%");
     await act(async () => finish({ zoomFactor: 3 }));
     expect(screen.getByText("125%")).toBeTruthy();
-  });
-
-  it("uses native download pushes and current menu records instead of late or captured snapshots", async () => {
-    let initial!: (records: BrowserDownload[]) => void;
-    native.downloads.mockReturnValueOnce(new Promise(resolve => { initial = resolve; }) as never);
-    const record: BrowserDownload = { id: "live", filename: "live.txt", url: "https://example.com/live.txt", path: "C:/audit/live.txt", state: "progressing",
-      receivedBytes: 10, totalBytes: 100, startedAt: 1, canPause: true, canResume: false, canCancel: true, fileExists: false };
-    render(<BrowserDownloads onClose={vi.fn()} />);
-    act(() => native.downloadListeners.forEach(listener => listener([record])));
-    await act(async () => initial([{ ...record, id: "stale", filename: "stale.txt" }]));
-    expect(screen.queryByRole("button", { name: /stale.txt/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "live.txt 下载操作" }));
-    expect(screen.getByRole("menuitem", { name: "打开", exact: true }).getAttribute("aria-disabled")).toBe("true");
-    const completed = { ...record, filename: "actual-file.txt", path: "C:/audit/actual-file.txt", state: "completed", canPause: false, canCancel: false, fileExists: true, receivedBytes: 100 };
-    act(() => native.downloadListeners.forEach(listener => listener([completed])));
-    expect(screen.getByRole("menuitem", { name: "打开", exact: true }).getAttribute("aria-disabled")).not.toBe("true");
-    expect(screen.getByRole("menuitem", { name: "从列表中移除" }).getAttribute("aria-disabled")).not.toBe("true");
-    fireEvent.click(screen.getByRole("menuitem", { name: "复制路径" }));
-    expect(copyText).toHaveBeenLastCalledWith(completed.path, "路径");
-    fireEvent.click(screen.getByRole("button", { name: "actual-file.txt 下载操作" }));
-    act(() => native.downloadListeners.forEach(listener => listener([])));
-    expect(screen.queryByRole("menu", { name: "下载操作" })).toBeNull();
   });
 });

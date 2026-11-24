@@ -49,7 +49,11 @@ describe("child provider failure evidence", () => {
     expect(activity.title).toBe("Reconnecting 1/2");
     expect(activity.progress).toMatchObject({ phase: "recover", retryAttempt: 1, maxRetries: 2, errorMessage: error });
     const view = render(<ActivityCell cell={{ ...activity, collapsed: false }} conversationId="child-parent" />);
-    expect(view.container.textContent).toContain("正在重连 1/2");
+    const summary = screen.getByRole("button", { name: "正在重新连接 1/2" });
+    const counter = summary.querySelector(".stream-error-counter");
+    expect(counter?.querySelector(".rolling-number")?.getAttribute("aria-label")).toBe("1");
+    expect((counter?.querySelector(".rolling-number-stack") as HTMLElement | null)?.style.transform).toBe("translateY(-1lh)");
+    expect(counter?.textContent).toContain("/2");
     expect(view.container.textContent).toContain("stream closed before response.completed");
     expect(view.container.textContent).not.toContain("已连接，模型正在响应");
   });

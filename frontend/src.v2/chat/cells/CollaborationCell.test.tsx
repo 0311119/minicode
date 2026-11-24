@@ -1,6 +1,8 @@
 /* @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
 import { Profiler } from "react";
 import { CollaborationCell } from "./CollaborationCell";
 import { useAppStore } from "../../stores";
@@ -42,11 +44,12 @@ describe("CollaborationCell agent navigation", () => {
     const avatar = container.querySelector(".mc-agent-avatar")!;
     const identity = avatar.getAttribute("data-identity-index");
     expect(identity).not.toBeNull();
+    expect(screen.getByRole("button", { name: "打开子智能体：Parser review" })).toBeTruthy();
     act(() => useAppStore.setState({ subagents: [{ id: "ordinary", agentPath: "/root/parser_review", displayName: "parser_review",
-      role: "explore", status: "running", objective: "Mutable explanation" }] }));
-    expect(screen.getByRole("button", { name: "打开子智能体：parser_review" })).toBeTruthy();
+      sourceSpawnVersion: "v2", role: "explore", status: "running", objective: "Mutable explanation" }] }));
+    expect(screen.getByRole("button", { name: "打开子智能体：Parser review" })).toBeTruthy();
     expect(avatar.getAttribute("data-identity-index")).toEqual(identity);
-    fireEvent.click(screen.getByRole("button", { name: "打开子智能体：parser_review" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开子智能体：Parser review" }));
     expect(useAppStore.getState().focusedSubagentId).toBe("ordinary");
   });
 
@@ -360,5 +363,24 @@ describe("CollaborationCell agent navigation", () => {
     expect(screen.queryByText("开始工作")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: `打开子智能体：${name}` }));
     expect(useAppStore.getState().focusedSubagentId).toBe("worker-a");
+  });
+
+  it("aligns the started subagent row CSS and avatar strip with Codex oHw9 -> AQ20 -> q5qu", () => {
+    const { container } = render(<CollaborationCell cell={cell} conversationId="collaboration-owner" />);
+    const avatarStrip = container.querySelector(".collaboration-delegated-avatar");
+    expect(avatarStrip).toBeTruthy();
+    expect(avatarStrip?.querySelector(".mc-agent-avatar")).toBeTruthy();
+
+    const css = fs.readFileSync(path.join(process.cwd(), "src.v2/chat/cells/CollaborationCell.css"), "utf8");
+    expect(css).toContain("padding-block: 0");
+    expect(css).toContain("height: 20px");
+    expect(css).toContain("--agent-avatar-size: 16px");
+    expect(css).toContain("gap: 6px");
+    expect(css).toContain("overflow-wrap: break-word");
+    expect(css).toContain("display: inline");
+    expect(css).toContain("transition: none");
+    expect(css).toContain("border-radius: calc(0.25rem * 1.25)");
+    expect(css).toContain("outline: 2px solid var(--focus-ring)");
+    expect(css).toContain("outline-offset: 0");
   });
 });

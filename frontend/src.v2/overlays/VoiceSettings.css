@@ -1,25 +1,40 @@
+.voice-settings-page { display: flex; flex-direction: column; gap: 40px; }
+.voice-settings-content { display: flex; flex-direction: column; gap: 6px; }
+.voice-settings-page .settings-icon-button { --mc-icon-size: 16px; border: 0; background: transparent; color: var(--text-secondary); }
 .settings-row-control.voice-settings-device { display: flex; align-items: center; flex-wrap: nowrap; }
 .voice-settings-device .mc-select-menu { flex: 1; min-width: 0; }
 .voice-microphone-message { padding: 12px 8px; color: var(--text-secondary); font-size: var(--text-chrome); line-height: var(--leading-snug); overflow-wrap: anywhere; }
 .voice-microphone-loading { display: flex; align-items: center; justify-content: center; gap: 8px; padding-block: 8px; }
 .voice-microphone-error { display: grid; gap: 4px; color: var(--state-danger); }
-.voice-settings-error { color: var(--state-danger); overflow-wrap: anywhere; margin: 6px 20px 12px; font-size: var(--text-xs); }
+.voice-settings-error { color: var(--state-danger); overflow-wrap: anywhere; margin: 6px 16px 12px; font-size: var(--text-2xs); }
 .settings-row-copy .voice-settings-error { margin: 4px 0 0; }
-.voice-settings-observation { display: flex; align-items: center; gap: 12px; padding: 0 20px 12px; font-size: var(--text-xs); }
+.voice-settings-observation { display: flex; align-items: center; gap: 12px; padding: 0 16px 12px; font-size: var(--text-2xs); }
 .voice-settings-observation p { margin: 0; color: var(--text-muted); overflow-wrap: anywhere; }
-.voice-settings-advanced { padding: 0 20px 12px; }
-.voice-settings-advanced button { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-xs); }
-.voice-shortcut-control { display: flex; align-items: center; gap: 5px; }
-.voice-shortcut-capture[data-capturing="true"] { outline: 1px solid var(--border-focus); }
-.voice-history-row { display: flex; align-items: center; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--border-subtle); }
+.voice-shortcut-description { display: flex; flex-direction: column; gap: 4px; }
+.voice-settings-advanced { display: block; }
+.voice-settings-advanced button { display: inline-flex; align-items: center; gap: 4px; padding: 0; color: var(--text-tertiary); font-size: var(--text-2xs); font-weight: var(--font-ui-weight); line-height: 16px; }
+.voice-shortcut-control { display: flex; align-items: center; gap: 4px; min-height: 32px; }
+.voice-shortcut-value { display: flex; align-items: center; min-height: 32px; color: var(--text-secondary); font-size: var(--text-chrome); font-weight: var(--font-ui-weight); white-space: nowrap; }
+.voice-shortcut-capture { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 10px; background: transparent; color: var(--text-secondary); font: inherit; font-size: var(--text-chrome); font-weight: var(--font-ui-weight); cursor: pointer; }
+.voice-shortcut-capture:hover:not(:disabled) { background: var(--surface-hover); color: var(--text-primary); }
+.voice-shortcut-capture:disabled { opacity: .52; cursor: default; }
+.voice-shortcut-capture > svg { width: 16px; height: 16px; }
+.voice-shortcut-capture[data-capturing="true"] { width: auto; padding-inline: 8px; outline: 1px solid var(--border-focus); }
+.voice-shortcut-control .voice-shortcut-clear { width: 28px; height: 28px; margin-inline-start: 8px; }
+.voice-history-row { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border-subtle); }
 .voice-history-copy { display: grid; flex: 1; min-width: 0; gap: 4px; }
-.voice-history-transcript { display: block; overflow: hidden; color: var(--text-primary); font-size: var(--text-sm); font-weight: var(--fw-regular); text-overflow: ellipsis; white-space: nowrap; }
-.voice-history-time { font-size: var(--text-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.voice-history-transcript { display: block; overflow: hidden; color: var(--text-primary); font-size: var(--text-chrome); font-weight: var(--font-ui-weight); text-overflow: ellipsis; white-space: nowrap; }
+.voice-history-time { font-size: var(--text-2xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .voice-history-actions { display: flex; flex-shrink: 0; align-items: center; gap: 8px; }
-.voice-history-copy p { margin: 5px 0 0; font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; }
+.voice-history-copy p { margin: 5px 0 0; font-size: var(--text-2xs); white-space: pre-wrap; overflow-wrap: anywhere; }
 .voice-history-copy .voice-recording-error { color: var(--text-muted); }
-.voice-dictionary-entry { display: flex; align-items: center; gap: 8px; padding: 8px 20px 8px 36px; }
-.voice-dictionary-entry input { flex: 1; min-width: 0; color: var(--text-primary); padding: 7px 10px; font-size: var(--text-sm); }
+.voice-realtime-card { display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px; color: var(--text-secondary); }
+.voice-realtime-card svg { flex-shrink: 0; margin-top: 2px; color: var(--text-tertiary); }
+.voice-realtime-copy { display: grid; gap: 2px; }
+.voice-dictionary-entry { position: relative; display: flex; align-items: center; gap: 8px; padding: 8px 16px; }
+.voice-dictionary-entry:not(:last-child)::after { content: ""; position: absolute; inset: auto 16px 0; height: 1px; background: var(--border-subtle); pointer-events: none; }
+.voice-dictionary-entry input { flex: 1; min-width: 0; height: 36px; min-height: 36px; padding: 0 10px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--surface-base); color: var(--text-primary); font-size: var(--text-chrome); font-weight: var(--font-ui-weight); line-height: calc(1.25 / .875); }
+.voice-dictionary-entry input::placeholder { color: var(--text-tertiary); opacity: 1; }
 
 .voice-history-row[data-selected="true"] .voice-history-transcript { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .voice-history-show-all { padding: 8px 16px; }

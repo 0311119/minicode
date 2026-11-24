@@ -1,8 +1,9 @@
 import { useI18n, type Translate } from "../i18n";
 import { lazy, memo, Suspense, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { RefreshCw, X } from "lucide-react";
+import { RefreshCw, X } from "../lib/icons";
 import { getWebSocket } from "../hooks/useWebSocket";
+import { openNewBrowserTab } from "../chat/openWebInBrowser";
 import { HeaderBar } from "./HeaderBar";
 import { SidebarLeft } from "./SidebarLeft";
 import { NavigationRail } from "./NavigationRail";
@@ -10,12 +11,14 @@ import { SidebarRight } from "./SidebarRight";
 import { BottomDock } from "./BottomDock";
 import { MainSlots } from "./MainSlots";
 import { ChatPane } from "../chat/ChatPane";
+import { OrdinaryVisualizationProvider } from "../chat/visualizations/OrdinaryVisualizationSurface";
 import { useAppStore } from "../stores";
 import { selectPreviewSurface } from "../lib/preview-projection";
-import { isCompactWorkbenchViewport } from "../stores/shared-helpers";
+import { isCompactWorkbenchViewport, LEFT_SIDEBAR_RAIL_MIN_WIDTH, visibleLeftSidebarWidth } from "../stores/shared-helpers";
 import { SafeBoundary } from "./ChunkErrorBoundary";
 import { ChatErrorFallback } from "../components/ChatErrorFallback";
 import { isDesktop, runtime } from "../desktop/runtime";
+import { isMacDesktop } from "../desktop/platform";
 import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 import { getConnectionPresentation } from "./connectionPresentation";
 import { toggleAutomationsSidebar, useAutomationsPageState } from "../lib/automations-navigation";
@@ -24,15 +27,15 @@ const SkillsMarketplace = lazy(() => import("../overlays/SkillsMarketplace").the
 const ProjectsPage = lazy(() => import("./ProjectsPage").then((m) => ({ default: m.ProjectsPage })));
 const ScheduledTasksPage = lazy(() => import("../overlays/ScheduledTasksPage").then(module => ({ default: module.ScheduledTasksPage })));
 
-const useCompactWorkbench = () => {
-  const [compact, setCompact] = useState(isCompactWorkbenchViewport);
+const useWorkbenchWidth = () => {
+  const [width, setWidth] = useState(() => window.innerWidth);
   useEffect(() => {
-    const onResize = () => setCompact(isCompactWorkbenchViewport());
+    const onResize = () => setWidth(window.innerWidth);
     onResize();
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
-  return compact;
+  return width;
 };
 
 const currentConnectionPresentation = (state: {
@@ -109,7 +112,7 @@ const ChatModeShell = () => (
   </div>
 );
 
-const WorkbenchModeShell = ({ mode }: { mode: "cowork" | "code" }) => {
+const WorkbenchModeShell = ({ mode, titlebarActions }: { mode: "cowork" | "code"; titlebarActions?: HTMLDivElement | null }) => {
   const ensureCodeLayout = useAppStore((s) => s.ensureCodeLayout);
   const workbenchLayout = useAppStore((s) => s.workbenchLayout);
   useEffect(() => {
@@ -121,7 +124,7 @@ const WorkbenchModeShell = ({ mode }: { mode: "cowork" | "code" }) => {
         className="flex-1 flex overflow-hidden min-h-0"
         style={{ flex: 1, display: "flex", overflow: "hidden", minWidth: 0, minHeight: 0 }}
       >
-        <MainSlots mode={mode === "cowork" ? "tabs" : workbenchLayout} forceChat={mode === "cowork"} />
+        <MainSlots mode={mode === "cowork" ? "tabs" : workbenchLayout} forceChat={mode === "cowork"} titlebarActions={titlebarActions} />
       </div>
     </>
   );
@@ -233,7 +236,10 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
   const rightStackTab = useAppStore((s) => s.rightStackTab);
   const toggleLeftSidebar = useAppStore((s) => s.toggleLeftSidebar);
   const toggleRightPanel = useAppStore((s) => s.toggleRightPanel);
-  const compact = useCompactWorkbench();
+  const nativeTitlebar = isMacDesktop();
+  const shellWidth = useWorkbenchWidth();
+  const compact = isCompactWorkbenchViewport();
+  const [titlebarActions, setTitlebarActions] = useState<HTMLDivElement | null>(null);
   const compactPanel = useAppStore((s) => s.compactPanel);
   const setCompactPanel = useAppStore((s) => s.setCompactPanel);
   const previousRightPanelOpenRef = useRef(rightPanelOpen);
@@ -250,6 +256,11 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
   const rightPanelAvailable = !automationsOpen && !projectsOpen && !skillsMarketplaceOpen && (rightPanelExpanded || sideChatOpen || appMode !== "code" || !codePanelMaximized);
   const expandedRight = rightPanelExpanded && rightPanelOpen && rightPanelAvailable;
   const bottomVisible = !automationsOpen && !codePanelMaximized && !settingsOpen && !projectsOpen && !skillsMarketplaceOpen && !expandedRight;
+  const showConversationTitle = !automationsOpen && !settingsOpen && !projectsOpen && !skillsMarketplaceOpen && appMode !== "chat";
+  const compactPageGutter = !settingsOpen && !compact && leftPanelAvailable && !automationsOpen && !projectsOpen && leftSidebarWidth > 0;
+  const [rightTabsTitlebar, setRightTabsTitlebar] = useState<HTMLDivElement | null>(null);
+  const headerLeadingWidth = !compact && leftPanelAvailable && !automationsOpen && !projectsOpen && !settingsOpen
+    ? visibleLeftSidebarWidth(leftSidebarWidth, shellWidth, LEFT_SIDEBAR_RAIL_MIN_WIDTH) : 0;
 
   useEffect(() => {
     if (!compact) setCompactPanel(null);
@@ -304,6 +315,10 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
 
   const toggleWorkbenchRightPanel = () => {
     if (expandedRight) { toggleRightPanel(); return; }
+    if (nativeTitlebar && !rightPanelOpen && rightStackTab === "tasks") {
+      openNewBrowserTab();
+      return;
+    }
     if (compact) {
       if (compactPanel !== "right" && !rightPanelOpen) toggleRightPanel();
       setCompactPanel(compactPanel === "right" ? null : "right");
@@ -313,8 +328,11 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
   };
 
   return (
+    <OrdinaryVisualizationProvider active={!settingsOpen && !projectsOpen && !skillsMarketplaceOpen && !automationsOpen}>
     <div
       className="mc-desktop-shell"
+      data-native-titlebar={nativeTitlebar || undefined}
+      data-app-shell-page-surface={nativeTitlebar || undefined}
       data-app-shell-application-menu-header={isDesktop() ? "true" : undefined}
       style={{
         position: "fixed",
@@ -328,10 +346,15 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
       }}
     >
       <HeaderBar
+        nativeTitlebar={nativeTitlebar}
+        leadingWidth={headerLeadingWidth}
+        showConversationTitle={showConversationTitle}
+        chatActionsRef={setTitlebarActions}
+        rightTabsRef={nativeTitlebar ? setRightTabsTitlebar : undefined}
         leftPanelControls={compact && !automationsOpen ? "left-sidebar-drawer" : undefined}
         leftPanelAvailable={leftPanelControlsAvailable}
         leftPanelOpen={leftPanelIsOpen}
-        rightPanelControls={compact && !expandedRight ? "right-panel-drawer" : undefined}
+        rightPanelControls={compact && !expandedRight ? "right-panel-drawer" : nativeTitlebar ? "workbench-right-sidebar" : undefined}
         rightPanelAvailable={!settingsOpen && rightPanelAvailable}
         rightPanelOpen={expandedRight || (compact ? compactPanel === "right" : rightPanelOpen)}
         onToggleLeftPanel={toggleLeftPanel}
@@ -341,15 +364,16 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
 
       <div className="mc-desktop-body">
         <NavigationRail onExpandSidebar={leftPanelControlsAvailable && !leftPanelIsOpen ? toggleLeftPanel : undefined} />
-        <div className="workbench-mode-body mc-desktop-workspace" hidden={settingsOpen} style={{ flex: 1, minHeight: 0, display: settingsOpen ? "none" : "flex", overflow: "hidden" }}>
+        <div className="workbench-mode-body mc-desktop-workspace" data-app-shell-compact-page-gutter={compactPageGutter ? "true" : undefined} hidden={settingsOpen} style={{ flex: 1, minHeight: 0, display: settingsOpen ? "none" : "flex", overflow: "hidden" }}>
           <div hidden={automationsOpen} style={{ display: automationsOpen ? "none" : "flex", flex: 1, minWidth: 0, minHeight: 0 }}>
           <div hidden={projectsOpen} style={{ display: projectsOpen ? "none" : "contents" }}>
             {!compact && leftPanelAvailable && <SidebarLeft withGlobalRail />}
           </div>
-          <div className="workbench-stage" style={{ position: "relative", flex: 1, minWidth: 0, minHeight: 0, display: "flex", overflow: "hidden" }}>
+          <div className="workbench-stage" data-app-shell-main-divider={!compact && leftPanelAvailable && !projectsOpen && leftSidebarWidth > 0 || undefined} style={{ position: "relative", flex: 1, minWidth: 0, minHeight: 0, display: "flex", overflow: "hidden" }}>
             <div className="workbench-primary" data-floating={expandedRight ? "true" : "false"} hidden={skillsMarketplaceOpen || projectsOpen} style={{ flex: 1, minWidth: 0, minHeight: 0, display: skillsMarketplaceOpen || projectsOpen ? "none" : "flex", flexDirection: "column", overflow: "hidden" }} onFocusCapture={() => { if (compact) setCompactPanel(null); }}>
               <div className="workbench-content" style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", overflow: "hidden" }}>
-                {appMode === "chat" ? <ChatModeShell /> : <WorkbenchModeShell mode={appMode === "code" ? "code" : "cowork"} />}
+                {appMode === "chat" ? <ChatModeShell /> : <WorkbenchModeShell mode={appMode === "code" ? "code" : "cowork"}
+                  titlebarActions={nativeTitlebar ? showConversationTitle ? titlebarActions : null : undefined} />}
               </div>
               <div hidden={!bottomVisible} style={{ display: bottomVisible ? "contents" : "none" }}>
                 <BottomDock visible={bottomVisible} />
@@ -366,7 +390,9 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
               modal={compact && !expandedRight} open={!settingsOpen && rightPanelAvailable && (expandedRight || !compact || compactPanel === "right")}
               onClose={() => setCompactPanel(null)}
             >
-              <SidebarRight embedded={compact && !expandedRight} visible={!settingsOpen && rightPanelAvailable && (expandedRight || (compact ? compactPanel === "right" : rightPanelOpen))} />
+              <SidebarRight embedded={compact && !expandedRight} closeInTitlebar={nativeTitlebar}
+                titlebar={nativeTitlebar && !compact && !expandedRight ? rightTabsTitlebar : null}
+                visible={!settingsOpen && rightPanelAvailable && (expandedRight || (compact ? compactPanel === "right" : rightPanelOpen))} />
             </NarrowSidebarDrawer>
           </div>
           </div>
@@ -382,5 +408,6 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
         </NarrowSidebarDrawer>
       )}
     </div>
+    </OrdinaryVisualizationProvider>
   );
 });

@@ -62,14 +62,23 @@ function restoreFocus(target: HTMLElement | null | undefined): boolean {
 export function useFocusTrap(isActive: boolean, fallbackFocusRef?: RefObject<HTMLElement>) {
   const containerRef = useRef<HTMLDivElement>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  // A child with autoFocus takes focus while the trap commits, before its
+  // effect runs. What held focus when the trap was rendered active is the
+  // element to return to in that case.
+  const focusAtActivation = useRef<{ active: boolean; element: HTMLElement | null }>({ active: false, element: null });
+  if (focusAtActivation.current.active !== isActive) {
+    focusAtActivation.current = { active: isActive, element: isActive ? document.activeElement as HTMLElement : null };
+  }
 
   useEffect(() => {
     if (!isActive) return;
     const container = containerRef.current;
     if (!container) return;
 
-    // Save current focus
-    previouslyFocusedRef.current = document.activeElement as HTMLElement;
+    // Save current focus. Focus already inside the container was placed
+    // there by this trap's own content during commit.
+    const focused = document.activeElement as HTMLElement;
+    previouslyFocusedRef.current = container.contains(focused) ? focusAtActivation.current.element : focused;
 
     // Disable background scrolling
     if (activeFocusTraps.length === 0) bodyOverflowBeforeTraps = document.body.style.overflow;

@@ -13,11 +13,10 @@ export function EditorPreferencesSettings({ children, canReset = false, resettin
   const models = useAppStore((state) => state.availableModels);
   const usage = useAppStore((state) => state.inlineCompletionUsage);
   const [snippet, setSnippet] = useState<CodeSnippet>({ id: "", language: "typescript", prefix: "", body: "", description: "" });
-  return <details className="settings-appearance-advanced">
-    <summary className="settings-appearance-advanced-trigger"><span>{t("高级")}<ChevronDown size={15} aria-hidden="true" /></span>
-      {canReset && <button type="button" className="appearance-reset-advanced" disabled={resetting} onClick={event => { event.preventDefault(); event.stopPropagation(); onReset?.(); }}>{t("重置为默认设置")}</button>}
-    </summary>
-    <div className="settings-appearance-advanced-body">
+  return <div className="settings-appearance-advanced-shell" style={{ position: "relative" }}>
+    <details className="settings-appearance-advanced">
+      <summary className="settings-appearance-advanced-trigger" style={{ width: "fit-content" }}><span>{t("高级")}<ChevronDown size={15} aria-hidden="true" /></span></summary>
+      <div className="settings-appearance-advanced-body">
     {children}
     <section className="settings-group">
       <h3 className="settings-group-title">{t("AI 代码预测")}</h3>
@@ -58,5 +57,6 @@ export function EditorPreferencesSettings({ children, canReset = false, resettin
     </section>
       </div>
     </details>
-  ;
+    {canReset && <button type="button" className="appearance-reset-advanced" style={{ position: "absolute", top: 0, right: 0, padding: "6px 0" }} disabled={resetting} onClick={() => onReset?.()}>{t("重置为默认设置")}</button>}
+  </div>;
 }

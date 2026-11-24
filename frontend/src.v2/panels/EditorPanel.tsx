@@ -2,7 +2,7 @@ import { useI18n, type Translate } from "../i18n";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { lazy, Suspense } from "react";
 import type { EditorProps as MonacoEditorProps } from "@monaco-editor/react";
-import { ArrowLeft, ArrowRight, Braces, ChevronRight, Circle, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, RefreshCw, Sparkles, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Braces, ChevronRight, Circle, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, RefreshCw, Sparkles, X } from "../lib/icons";
 import { fileGlyphColor, fileIcon } from "../lib/file-icons";
 import { defaultUrlTransform } from "react-markdown";
 import { useAppStore } from "../stores";
@@ -38,6 +38,8 @@ import {
 } from "../lib/markdown";
 import { useAgentEditReview } from "./useAgentEditReview";
 import { AgentEditReviewBar } from "../components/AgentEditReviewBar";
+import { ImagePreviewWorkspace } from "../components/image-preview/ImagePreviewWorkspace";
+import { openImagePreviewOverlay } from "../components/image-preview/image-preview-state";
 import type { EditorTextSurface } from "./editor-text-surface";
 import type { MarkdownEditorSession } from "./LiveMarkdownEditor";
 import { EditorActions, type EditorAction } from "./EditorActions";
@@ -1796,21 +1798,44 @@ const ImageViewer = ({ path, workingDirectory }: { path: string; workingDirector
   useEffect(() => setFailed(false), [imgSrc]);
 
   return (
-    <div className="flex-1 min-h-0 flex items-center justify-center p-6 overflow-auto" style={{ background: "var(--surface-base)" }}>
+    <div className="flex-1 min-h-0 flex flex-col overflow-hidden" style={{ background: "var(--surface-base)" }}>
       {failed ? (
-        <div className="flex flex-col items-center gap-2" style={{ color: "var(--text-muted)" }}>
+        <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-2 p-6" style={{ color: "var(--text-muted)" }}>
           <Image size={32} />
           <span style={{ fontSize: "var(--text-sm)" }}>{tr("无法显示图片")}</span>
           <span style={{ fontSize: "var(--text-sm)", fontFamily: "var(--font-ui)" }}>{basename(path)}</span>
           <button type="button" className="btn-secondary" onClick={() => setRetryNonce((value) => value + 1)}>{tr("重试图片预览")}</button>
         </div>
       ) : (
-        <img
-          src={imgSrc}
-          alt={basename(path)}
-          className="block max-w-full max-h-full object-contain rounded-[4px]"
-          style={{ width: "auto", height: "auto" }}
+        <ImagePreviewWorkspace
+          presentation="panel"
+          item={{
+            id: path,
+            src: imgSrc,
+            alt: basename(path),
+            title: basename(path),
+            filePath: path,
+            workspaceRoot: workingDirectory,
+            source: "workspace",
+          }}
           onError={() => setFailed(true)}
+          onOpenOverlay={() =>
+            openImagePreviewOverlay({
+              ownerId: `editor:${path}`,
+              initialIndex: 0,
+              items: [
+                {
+                  id: path,
+                  src: imgSrc,
+                  alt: basename(path),
+                  title: basename(path),
+                  filePath: path,
+                  workspaceRoot: workingDirectory,
+                  source: "workspace",
+                },
+              ],
+            })
+          }
         />
       )}
     </div>

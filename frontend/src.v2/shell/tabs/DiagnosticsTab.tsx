@@ -124,12 +124,12 @@ export const DiagnosticsTab = () => {
   }, [mcpSnapshot, refresh])
 
   return (
-    <div style={{ display: 'grid', gap: 10 }}>
+    <div style={{ display: 'grid', gap: 10, fontFamily: 'var(--font-ui)', fontWeight: 'var(--font-ui-weight, 430)' }}>
       <PanelHeader title="运行诊断" meta={stateLabel} action={<SmallButton icon={<RefreshCw size={14} />} label="刷新" onClick={() => void refresh()} />} />
 
       {issues.length > 0 ? <section aria-label="需要处理的组件" style={{ display: 'grid', gap: 8 }}>
         {issues.map((issue) => <div key={issue.title} style={errorStyle}>
-          <strong>{issue.title}</strong><p style={{ margin: '5px 0', color: 'var(--text-secondary)' }}>{issue.description}</p>
+          <strong style={{ fontWeight: 'var(--fw-medium)' }}>{issue.title}</strong><p style={{ margin: '5px 0', color: 'var(--text-secondary)' }}>{issue.description}</p>
           <SmallButton icon={<Wrench size={14} />} label={issue.tab === 'provider' ? '打开模型设置' : issue.tab === 'connectors' ? '打开 MCP 设置' : '打开环境设置'} onClick={() => openSettings(issue.tab)} />
           {issue.detail && <details><summary>详细信息</summary><code style={{ overflowWrap: 'anywhere' }}>{issue.detail}</code></details>}
         </div>)}

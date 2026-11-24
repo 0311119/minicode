@@ -192,7 +192,7 @@ describe("PluginsTab loading", () => {
     const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input));
       if (url.pathname.endsWith("/marketplaces")) return Promise.resolve(Response.json({ marketplaces: [
-        { name: "team", status: "ready", source: { source: "github", repo: "org/plugins" }, plugins: [{ id: pluginA.id, name: pluginA.name }] },
+        { name: "team", directory: "personal", status: "ready", source: { source: "github", repo: "org/plugins" }, plugins: [pluginA, pluginB, pluginC].map(p => ({ id: p.id, name: p.name })) },
       ] }));
       if (["POST", "PUT", "DELETE"].includes(init?.method || "")) { writes += 1; return mutation.promise; }
       if (url.searchParams.get("workspace_root") === rootB) { bReads += 1; return bReads === 1 ? oldB.promise : freshB.promise; }
@@ -202,9 +202,9 @@ describe("PluginsTab loading", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
     useAppStore.setState({ workingDirectory: rootA });
-    render(<PluginsTab catalog />);
-    fireEvent.click(screen.getByRole("tab", { name: "个人", exact: true }));
-    const entry = await screen.findByRole("button", { name: `${operation === "install" ? "安装插件" : "管理插件"} ${pluginA.id}` });
+    render(operation === "install" ? <PluginsTab catalog /> : <PluginsTab />);
+    if (operation === "install") fireEvent.click(screen.getByRole("tab", { name: "个人", exact: true }));
+    const entry = await screen.findByRole("button", { name: `${operation === "install" ? "安装插件" : "查看插件详情"} ${pluginA.id}` });
     await waitFor(() => expect(entry).toHaveProperty("disabled", false));
     fireEvent.click(entry);
     if (operation !== "install") {
@@ -220,7 +220,7 @@ describe("PluginsTab loading", () => {
     await waitFor(() => expect(bReads).toBe(1));
     if (order === "old-before") {
       await act(async () => { oldB.resolve(Response.json({ plugins: [pluginB, ...oldInventory] })); });
-      await screen.findByRole("button", { name: `管理插件 ${pluginB.id}` });
+      await waitFor(() => expect(screen.getByRole("button", { name: `${operation === "install" ? "安装插件" : "查看插件详情"} ${pluginB.id}` })).toBeTruthy());
     }
     await act(async () => { mutation.resolve(Response.json({ plugins: globalAfter })); });
     await waitFor(() => expect(bReads).toBe(2));
@@ -228,17 +228,24 @@ describe("PluginsTab loading", () => {
       act(() => useAppStore.setState({ workingDirectory: rootC }));
       await waitFor(() => expect(cReads).toBe(2));
       await act(async () => { freshC.resolve(Response.json({ plugins: [pluginC, ...globalAfter] })); });
-      await screen.findByRole("button", { name: `管理插件 ${pluginC.id}` });
+      await screen.findByRole("button", { name: `${operation === "install" ? "安装插件" : "查看插件详情"} ${pluginC.id}` });
     }
     await act(async () => { freshB.resolve(Response.json({ plugins: bAfter })); });
     if (order !== "old-before") await act(async () => { oldB.resolve(Response.json({ plugins: [pluginB, ...oldInventory] })); });
     if (order === "return-c") await act(async () => { oldC.resolve(Response.json({ plugins: [pluginC, ...oldInventory] })); });
     const selected = order === "return-c" ? pluginC : pluginB;
-    expect(await screen.findByRole("button", { name: `管理插件 ${selected.id}` })).toBeTruthy();
-    if (operation === "remove") expect(screen.queryByRole("button", { name: `管理插件 ${pluginA.id}` })).toBeNull();
-    else expect(screen.getByRole("button", { name: `管理插件 ${pluginA.id}` }).getAttribute("data-enabled"))
-      .toBe(String(order === "return-c" || operation !== "install"));
-    if (order === "return-c") expect(screen.queryByRole("button", { name: `管理插件 ${pluginB.id}` })).toBeNull();
+    if (operation === "install") {
+      await waitFor(() => expect(screen.getByRole("button", { name: `安装插件 ${selected.id}` }).title).toBe("已安装"));
+      expect(screen.getByRole("button", { name: `安装插件 ${pluginA.id}` }).title).toBe("已安装");
+      if (order === "return-c") expect(screen.getByRole("button", { name: `安装插件 ${pluginB.id}` }).title).toBe("安装插件");
+    } else {
+      const selectedButton = await screen.findByRole("button", { name: `查看插件详情 ${selected.id}` });
+      expect(selectedButton).toBeTruthy();
+      if (operation === "remove") expect(screen.queryByRole("button", { name: `查看插件详情 ${pluginA.id}` })).toBeNull();
+      else expect(screen.getByRole("button", { name: `查看插件详情 ${pluginA.id}` }).closest("article")?.getAttribute("data-enabled"))
+        .toBe(String(order === "return-c" || operation !== "install"));
+      if (order === "return-c") expect(screen.queryByRole("button", { name: `查看插件详情 ${pluginB.id}` })).toBeNull();
+    }
     expect(screen.queryByText("插件设置加载失败。")).toBeNull();
     expect(useAppStore.getState().workingDirectory).toBe(order === "return-c" ? rootC : rootB);
     expect(aReads).toBe(1);
@@ -385,14 +392,12 @@ describe("PluginsTab loading", () => {
     expect(pushToast).not.toHaveBeenCalledWith("已启用插件：review", "success");
   });
 
-  it("opens management from the installed icon strip without inventing activation", async () => {
+  it("opens management from the installed list without inventing activation", async () => {
     const plugin = { id: "review@team", name: "review", path: "/plugins/review", enabled: false, dependencies: ["parser@team"], load_errors: ["dependency-unsatisfied"] };
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(new Response(JSON.stringify(new URL(String(input)).pathname.endsWith("/marketplaces") ? { marketplaces: [] } : { plugins: [plugin] }), { status: 200 }))));
-    render(<PluginsTab catalog />);
-    const icon = await screen.findByRole("button", { name: "管理插件 review@team" });
-    expect(screen.queryByRole("switch", { name: "启用插件 review@team" })).toBeNull();
-    await waitFor(() => expect((icon as HTMLButtonElement).disabled).toBe(false));
-    fireEvent.click(icon);
+    render(<PluginsTab />);
+    const open = await screen.findByRole("button", { name: "查看插件详情 review@team" });
+    fireEvent.click(open);
     expect(screen.getByRole("region", { name: "插件详情" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "启用插件", exact: true })).toBeTruthy();
     expect(screen.getByText("插件依赖尚未满足：parser@team")).toBeTruthy();
@@ -456,6 +461,8 @@ describe("PluginsTab loading", () => {
     const detail = await screen.findByRole("region", { name: "插件详情" });
     expect(within(detail).getByText("Original marketplace package detail")).toBeTruthy();
     expect(within(detail).getByRole("button", { name: "安装插件", exact: true })).toBeTruthy();
+    expect(useAppStore.getState().skillsMarketplaceSelectedPluginId).toBe(plugin.id);
+    fireEvent.click(within(detail).getByRole("button", { name: "返回插件列表" }));
     expect(useAppStore.getState().skillsMarketplaceSelectedPluginId).toBeNull();
     expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "POST" || init?.method === "PUT")).toBe(false);
   });
@@ -537,9 +544,9 @@ describe("PluginsTab loading", () => {
     expect(install.querySelector(".settings-spin")).toBeTruthy();
     committed = true; await act(async () => commit(Response.json({ plugins: [installed] })));
     await waitFor(() => expect(finishInventory).toBeTypeOf("function"));
-    expect(screen.queryByRole("button", { name: "管理插件 review@public" })).toBeNull();
+    expect(install.title).toBe("安装插件");
     await act(async () => finishInventory(Response.json({ plugins: [installed] })));
-    await screen.findByRole("button", { name: "管理插件 review@public" });
+    await waitFor(() => expect(install.title).toBe("已安装"));
     expect(install).toHaveProperty("disabled", true);
     expect(install.querySelector(".settings-spin")).toBeNull();
     expect(install.title).toBe("已安装");
@@ -788,5 +795,16 @@ describe("PluginsTab loading", () => {
     }
   });
 
-
+  it("hides unsupported Record a skill entries and aligns catalog grid spacing", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const cssText = readFileSync(resolve(process.cwd(), "src.v2/overlays/PluginsTab.css"), "utf8");
+    expect(cssText).toContain("gap: 8px 24px;");
+    expect(cssText).toContain('[data-app-shell-compact-page-gutter="true"] .plugins-catalog');
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(new URL(String(input)).pathname.endsWith("/marketplaces") ? { marketplaces: [] } : { plugins: [] })));
+    render(<PluginsTab catalog />);
+    await screen.findByText("没有找到插件");
+    fireEvent.click(screen.getByRole("button", { name: "添加", exact: true }));
+    expect(screen.queryByRole("menuitem", { name: "录制技能" })).toBeNull();
+  });
 });

@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { beforeEach, expect, it, vi } from "vitest";
 import { browserOwnerId, currentBrowserOwnerId, draftBrowserOwnerId, projectBrowserWorkbenchEvent, readBrowserWorkbench,
   transferDraftBrowserWorkbench, writeBrowserWorkbench } from "./browser-workbench";
@@ -9,7 +10,7 @@ import type { ConversationDraftContext } from "./types";
 
 const native = vi.hoisted(() => ({ transfer: vi.fn() }));
 vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(),
-  desktop: () => ({ embeddedBrowser: { transferOwner: native.transfer }, preferences: { get: async () => ({ defaultTaskDirectory: "", defaultPermissionMode: "confirm" }) } }) }));
+  desktop: () => ({ embeddedBrowser: { transferOwner: native.transfer }, preferences: { ...sidebarWidthHost, get: async () => ({ defaultTaskDirectory: "", defaultPermissionMode: "confirm" }) } }) }));
 const context = { id: "local", workspaceRoot: "", adopted: false } as ConversationDraftContext;
 const state = { conversationId: null, activeConversationDraftId: "local", conversationDrafts: { local: context } };
 

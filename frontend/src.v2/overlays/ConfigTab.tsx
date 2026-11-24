@@ -1,38 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
-import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { SelectMenu } from "../components/SelectMenu";
 import { openManagedSettingsTarget } from "../desktop/runtime";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import "./ConfigTab.css";
+import { readSettingsAgentConfig as readConfig, updateSettingsAgentConfig as updateConfig, type AgentConfigFields, type AgentConfigSnapshot, type ConfigScope, type WriteField } from "../protocol/agent-config-settings";
+import { currentSettingsHost } from "../protocol/settings-host";
+import { useSettingsHost } from "../hooks/useSettingsHost";
 
-export type AgentConfigFields = {
-  approval_policy: string | Record<string, unknown>;
-  sandbox_mode: string;
-  network_access: boolean;
-  web_search: string;
-  model_verbosity: string | null;
-  model_reasoning_summary: string;
-};
+export type { AgentConfigFields, AgentConfigSnapshot } from "../protocol/agent-config-settings";
 type Field = keyof AgentConfigFields;
-type ConfigSource = { type: string; display: string; file?: string | null; profile?: string | null };
-type ConfigOrigin = { source: ConfigSource; version: string };
-type ConfigScope = { id: string; kind: "project" | "user" | "managed"; path: string | null;
-  workspace_root: string | null; disabled_reason: string | null;
-  version: string; values: Partial<AgentConfigFields>; readonly: boolean; source: ConfigSource };
-type WriteField = { requested_value: unknown; effective_value: unknown; overriding_source?: ConfigOrigin };
-export type AgentConfigSnapshot = AgentConfigFields & {
-  path: string;
-  default_scope_id: string;
-  effective: AgentConfigFields;
-  scopes: ConfigScope[];
-  origins: Partial<Record<Field, ConfigOrigin>>;
-  warnings: string[];
-  requirements: { allowed_approval_policies?: Array<string | Record<string, unknown>>;
-    allowed_sandbox_modes?: string[]; allowed_web_search_modes?: string[] };
-  write?: { status: "applied" | "overridden"; path: string; version: string; fields: Partial<Record<Field, WriteField>> };
-};
 type ConfigPage = { snapshot: AgentConfigSnapshot | null; scopeId: string | null; loading: boolean;
   loadError: string; openError: { scopeId: string; message: string } | null; pending: Record<string, Field[]>;
   errors: Record<string, Partial<Record<Field, string>>>; overrides: Record<string, Partial<Record<Field, WriteField>>> };
@@ -41,24 +19,19 @@ const newPage = (): ConfigPage => ({ snapshot: null, scopeId: null, loading: fal
 const managedSources = new Set(["policy", "mdm", "session_flags", "legacy_managed_config_file", "legacy_managed_config_mdm", "enterprise_managed"]);
 const modelDefault = "model-default";
 const errorText = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
-let pendingConfigWrite: Promise<void> = Promise.resolve();
-const readConfig = async (workspaceRoot: string, signal?: AbortSignal): Promise<AgentConfigSnapshot> => {
-  const url = new URL("/api/settings/agent-config", apiBase());
-  url.searchParams.set("workspace_root", workspaceRoot);
-  const response = await fetchWithTimeout(url, { headers: authHeaders(), signal });
-  if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
-  return response.json() as Promise<AgentConfigSnapshot>;
-};
-
+const pendingConfigWrites = new Map<string, Promise<void>>();
 export function ConfigTab({ active, children }: { active: boolean; children?: ReactNode }) {
   const { t } = useI18n();
   const workspaceRoot = useAppStore(state => state.workingDirectory);
+  const { hostId } = useSettingsHost(active);
+  const configCwd = hostId === "local" && currentSettingsHost().id === "local" ? workspaceRoot || null : null;
+  const pageId = JSON.stringify([hostId, configCwd]);
   const [pages, setPages] = useState<Record<string, ConfigPage>>({});
   const reads = useRef(new Map<string, AbortController>());
   const updatePage = (owner: string, update: (page: ConfigPage) => ConfigPage) => {
     setPages(current => ({ ...current, [owner]: update(current[owner] ?? newPage()) }));
   };
-  const page = pages[workspaceRoot];
+  const page = pages[pageId];
   const config = page?.snapshot;
   const scope = config?.scopes.find(item => item.id === page?.scopeId)
     ?? config?.scopes.find(item => item.id === config.default_scope_id) ?? config?.scopes[0];
@@ -67,7 +40,7 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
   const globalScopes = config?.scopes.filter(item => item.kind !== "project") ?? [];
   const scopeLabel = (item: ConfigScope) => item.kind === "project"
     ? item.workspace_root!.split(/[/\\]/).at(-1) || item.workspace_root!
-    : item.kind === "managed" ? t("管理员") : t("用户");
+    : item.kind === "managed" ? t("管理员配置") : t("用户配置");
   const projectDisabledReason = scope?.kind === "project" ? scope.disabled_reason : null;
   const effective = config?.effective;
   const values = scope?.values;
@@ -76,42 +49,37 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
   useEffect(() => {
     if (!active) return;
     const controller = new AbortController();
-    reads.current.set(workspaceRoot, controller);
-    updatePage(workspaceRoot, current => ({ ...current, loading: true, loadError: "" }));
-    void readConfig(workspaceRoot, controller.signal).then(next => {
-      if (!controller.signal.aborted) updatePage(workspaceRoot, current => ({ ...current, snapshot: next }));
+    reads.current.set(pageId, controller);
+    updatePage(pageId, current => ({ ...current, loading: true, loadError: "" }));
+    void readConfig(hostId, configCwd, controller.signal).then(next => {
+      if (!controller.signal.aborted) updatePage(pageId, current => ({ ...current, snapshot: next }));
     }).catch(reason => {
-      if (!controller.signal.aborted) updatePage(workspaceRoot, current => ({ ...current, loadError: errorText(reason) }));
+      if (!controller.signal.aborted) updatePage(pageId, current => ({ ...current, loadError: errorText(reason) }));
     }).finally(() => {
-      if (!controller.signal.aborted) updatePage(workspaceRoot, current => ({ ...current, loading: false }));
+      if (!controller.signal.aborted) updatePage(pageId, current => ({ ...current, loading: false }));
     });
     return () => {
       controller.abort();
-      if (reads.current.get(workspaceRoot) === controller) reads.current.delete(workspaceRoot);
+      if (reads.current.get(pageId) === controller) reads.current.delete(pageId);
     };
-  }, [active, workspaceRoot]);
+  }, [active, hostId, configCwd, pageId]);
 
   const save = (field: Field, requested: AgentConfigFields[Field] | null) => {
-    const owner = workspaceRoot;
+    const owner = pageId, requestHost = hostId, cwd = configCwd;
     const targetId = scope!.id;
     reads.current.get(owner)?.abort();
     updatePage(owner, current => ({ ...current, loading: false, pending: { ...current.pending, [targetId]: [...(current.pending[targetId] ?? []), field] },
       errors: { ...current.errors, [targetId]: { ...current.errors[targetId], [field]: undefined } },
       overrides: { ...current.overrides, [targetId]: { ...current.overrides[targetId], [field]: undefined } } }));
-    // Serialize writes and refresh the chosen layer version at dispatch; the
-    // queued edit retains its original workspace and scope.
-    pendingConfigWrite = pendingConfigWrite.then(async () => {
+    // Each host has its own write queue. A queued edit keeps its config cwd
+    // and scope, and refreshes that layer version when it is dispatched.
+    const pending = (pendingConfigWrites.get(requestHost) ?? Promise.resolve()).then(async () => {
       try {
-        const current = await readConfig(owner);
+        const current = await readConfig(requestHost, cwd);
         const target = current.scopes.find(item => item.id === targetId)!;
-        const response = await fetchWithTimeout(new URL("/api/settings/agent-config", apiBase()), {
-          method: "PUT", headers: authHeaders({ "content-type": "application/json" }),
-          body: JSON.stringify({ workspace_root: owner, scope_id: targetId, expected_version: target.version, [field]: requested }),
-        });
-        if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
-        const next = await response.json() as AgentConfigSnapshot;
+        const next = await updateConfig(requestHost, { workspace_root: cwd, scope_id: targetId, expected_version: target.version, [field]: requested });
         // A return to this page can start a read during the write. Retire it
-        // before publishing the saved snapshot.
+        // before publishing the saved snapshot, including on the native bridge.
         reads.current.get(owner)?.abort();
         updatePage(owner, state => ({ ...state, snapshot: next, loading: false, loadError: "", overrides: { ...state.overrides,
           [targetId]: { ...state.overrides[targetId], [field]: next.write?.status === "overridden" ? next.write.fields[field] : undefined } } }));
@@ -123,12 +91,13 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
           [targetId]: current.pending[targetId].filter(item => item !== field) } }));
       }
     });
-    return pendingConfigWrite;
+    pendingConfigWrites.set(requestHost, pending);
+    return pending;
   };
   const openConfig = () => {
-    const owner = workspaceRoot, target = scope!;
+    const owner = pageId, target = scope!;
     updatePage(owner, current => ({ ...current, openError: null }));
-    void openManagedSettingsTarget({ kind: "config", workspaceRoot: owner, scopeId: target.id })?.catch(reason => {
+    void openManagedSettingsTarget({ kind: "config", hostId, workspaceRoot: configCwd, scopeId: target.id })?.catch(reason => {
       updatePage(owner, current => ({ ...current, openError: { scopeId: target.id, message: errorText(reason) } }));
     });
   };
@@ -164,17 +133,17 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
       </div>
     </div>{control}</div>;
   };
-  const labels: Record<string, string> = { "on-request": t("按需"), never: t("从不"), untrusted: t("不受信任"), "on-failure": t("失败时"),
+  const labels: Record<string, string> = { "on-request": t("按请求"), never: t("从不"), untrusted: t("不受信任"), "on-failure": t("失败时"),
     "read-only": t("只读"), "workspace-write": t("工作区写入"), "danger-full-access": t("完整访问权限"),
     disabled: t("已禁用"), cached: t("缓存"), indexed: t("索引"), live: t("实时"),
-    [modelDefault]: t("模型默认值"), low: t("低"), medium: t("中"), high: t("高"),
+    [modelDefault]: t("模型默认"), low: t("低"), medium: t("中"), high: t("高"),
     auto: t("自动"), concise: t("简洁"), detailed: t("详细"), none: t("无") };
   const choice = (field: Exclude<Field, "network_access">, label: string, options: string[], optionDescriptions?: Record<string, string>) => {
     const current = value(field);
     const selected = current === null ? modelDefault : typeof current === "object" ? "granular" : current ?? "";
     const selectedLabel = !config ? t("正在加载…") : selected === "granular" ? t("自定义") : labels[selected] ?? selected;
     return row(field, label, <SelectMenu ariaLabel={label} ariaDescribedBy={`config-description-${field}`} className="settings-select"
-      align="end" menuWidth={360} value={selected} selectedLabel={selectedLabel} disabled={disabled(field, options.length > 0)}
+      align="end" menuWidth={360} sideOffset={6} value={selected} selectedLabel={selectedLabel} disabled={disabled(field, options.length > 0)}
       optionDescriptions={optionDescriptions} onValueChange={next => { void save(field, next === modelDefault ? null : next); }}>
       {options.map(option => <option key={option} value={option}>{labels[option] ?? option}</option>)}
     </SelectMenu>, options.length > 0);
@@ -191,13 +160,14 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
       {config?.warnings.map((warning, index) => <div className="config-scope-warning" role="alert" key={`${index}:${warning}`}><span>{warning}</span></div>)}
       <div className="settings-section-heading-row config-scope-toolbar">
         <SelectMenu ariaLabel={t("配置作用域")} value={scopeId} selectedLabel={!config ? t("正在加载…") : undefined}
-          className="settings-select config-scope-select" menuWidth={240} disabled={!config || config.scopes.length === 0}
-          title={scope?.path ?? scope?.source.display} onValueChange={next => updatePage(workspaceRoot, current => ({ ...current, scopeId: next }))}>
+          className="settings-select config-scope-select" menuWidth={240} sideOffset={6} disabled={!config || config.scopes.length === 0}
+          title={scope?.path ?? scope?.source.display} onValueChange={next => updatePage(pageId, current => ({ ...current, scopeId: next }))}>
           {projectScopes.length > 0 && <optgroup label={t("项目配置")}>{projectScopes.map(item => <option key={item.id} value={item.id} title={item.path ?? item.source.display}>{scopeLabel(item)}</option>)}</optgroup>}
+          {projectScopes.length > 0 && <hr />}
           <optgroup label={t("全局配置")}>{globalScopes.map(item => <option key={item.id} value={item.id} title={item.path ?? item.source.display}>{scopeLabel(item)}</option>)}</optgroup>
         </SelectMenu>
-        <button type="button" className="config-open-button" disabled={!scope?.path} onClick={openConfig}>
-          {t("打开配置文件")}<SettingsSourceIcon icon="openConfig" size={14} />
+        <button type="button" className="config-open-button" title={scope?.path ?? undefined} disabled={!scope?.path} onClick={openConfig}>
+          {t("打开 config.toml")}<SettingsSourceIcon icon="openConfig" size={14} />
         </button>
       </div>
       {page?.loadError && <p role="alert">{page.loadError}</p>}
@@ -229,3 +199,4 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
     {children}
   </>;
 }
+

@@ -34,6 +34,7 @@ const BUILTIN_TOOL_LABELS: Record<string, string> = {
   task_update: "Update task",
   task_output: "Save task result",
   preview_server: "Preview",
+  view_image: "View image",
 };
 
 const BUILTIN_TOOL_NAME_RE = new RegExp(
@@ -61,6 +62,9 @@ const RUNTIME_ACTION_LABELS: Record<string, string> = {
   Writing: "Edit",
   Wrote: "Edit",
   "Apply patch": "Edit",
+  "View image": "View image",
+  "Viewing image": "View image",
+  "Viewed image": "View image",
   Run: "Run",
   Ran: "Run",
   Running: "Run",
@@ -123,6 +127,9 @@ const RUNTIME_ACTION_LABELS: Record<string, string> = {
   脚本仍在运行: "Running code",
   脚本执行失败: "Run code · Failed",
   脚本已取消: "Run code · Cancelled",
+  查看图像: "View image",
+  正在查看图像: "View image",
+  已查看图像: "View image",
 };
 
 const RUNTIME_ACTION_RE = new RegExp(
@@ -140,6 +147,7 @@ const ACTION_CHROME: Record<string, [string, string]> = {
   "Create task": ["创建任务", "正在创建任务"], "Read task": ["读取任务", "正在读取任务"],
   "List tasks": ["查看任务", "正在查看任务"], "Update task": ["更新任务", "正在更新任务"],
   "Save task result": ["保存任务结果", "正在保存任务结果"], Preview: ["预览", "正在预览"],
+  "View image": ["查看图像", "正在查看图像"],
   "Run code · Failed": ["错误详情", "错误详情"],
   "Run code · Cancelled": ["操作结果", "操作结果"],
 };

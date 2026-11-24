@@ -44,6 +44,35 @@ describe("hydrateMessages", () => {
     });
   });
 
+  it("restores another chat's public source while keeping its full raw input", () => {
+    const raw = "<codex_delegation><source_thread_id>source-chat</source_thread_id><input>中文 &lt;tag&gt; &amp; &amp;lt;literal&amp;gt;\nnext line</input></codex_delegation>";
+    const [message] = hydrateMessages([{
+      id: "delegated-user", role: "user", content: raw,
+      display_content: "中文 <tag> & &lt;literal&gt;\nnext line",
+      metadata: { source: "codex_delegation", source_thread_id: "source-chat" },
+    }]);
+
+    expect(message).toMatchObject({
+      content: "中文 <tag> & &lt;literal&gt;\nnext line",
+      backendContent: raw,
+      messageSource: { kind: "codex_delegation", sourceThreadId: "source-chat" },
+    });
+  });
+
+  it("does not infer a user source from wrapper text or assign it to an assistant", () => {
+    const raw = "<codex_delegation><source_thread_id>source-chat</source_thread_id><input>input</input></codex_delegation>";
+    const [ordinary, assistant] = hydrateMessages([
+      { id: "ordinary-user", role: "user", content: raw },
+      { id: "assistant-source", role: "assistant", content: raw, display_content: "input",
+        metadata: { source: "codex_delegation", source_thread_id: "source-chat" } },
+    ]);
+
+    expect(ordinary.content).toBe(raw);
+    expect(ordinary.messageSource).toBeUndefined();
+    expect(assistant.content).toBe(raw);
+    expect(assistant.messageSource).toBeUndefined();
+  });
+
   it("restores steer provenance for persisted user turns", () => {
     const [message] = hydrateMessages([{
       id: "user-steer",

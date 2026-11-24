@@ -10,6 +10,7 @@ import { useFileBrowserShell } from "./file-browser-state";
 
 beforeEach(() => {
   localStorage.removeItem("app-shell-file-tree-open");
+  localStorage.removeItem("app-shell-file-tree-width");
   useFileBrowserShell.setState({ treeVisible: false, treeWidth: 250, animateTree: false });
   useAppStore.setState({ reducedMotion: true, draft: "unsent", attachments: [] });
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 800, 600));
@@ -40,9 +41,15 @@ it("shares the toggle across file panels while retaining mounted content and the
 it("resizes within the page width and closes below the native drag threshold", async () => {
   useFileBrowserShell.setState({ treeVisible: true });
   render(frame("sizing"));
+  const tree = screen.getByLabelText("文件树");
+  expect(tree.style.maxWidth).toBe("60%");
   const separator = screen.getByRole("separator", { name: "调整文件树宽度" });
   fireEvent.keyDown(separator, { key: "ArrowLeft" });
   expect(separator.getAttribute("aria-valuenow")).toBe("266");
+  expect(localStorage.getItem("app-shell-file-tree-width")).toBe("266");
+  act(() => useFileBrowserShell.getState().setTreeWidth(275.5));
+  expect(localStorage.getItem("app-shell-file-tree-width")).toBe("275.5");
+  expect(useFileBrowserShell.getState().treeWidth).toBe(275.5);
   act(() => useFileBrowserShell.getState().setTreeWidth(900));
   expect(separator.getAttribute("aria-valuenow")).toBe("480");
   act(() => useFileBrowserShell.getState().setTreeWidth(250));
@@ -58,6 +65,16 @@ it("resizes within the page width and closes below the native drag threshold", a
   await waitFor(() => expect(screen.getByLabelText("文件树").style.width).toBe("0px"));
 });
 
+it("exposes both the wide inline search button and narrow overflow controls menu", () => {
+  const onSearch = vi.fn();
+  render(<FileBrowserFrame navigation="/" controls={<FileBrowserControls onSearch={onSearch} />} tree={<div />} />);
+  fireEvent.click(screen.getByRole("button", { name: "在文件中查找" }));
+  expect(onSearch).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "文件控件" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "在文件中查找" }));
+  expect(onSearch).toHaveBeenCalledTimes(2);
+});
+
 it("returns focus to the overflow button after Escape, even when another control was focused", () => {
   render(<FileBrowserFrame navigation="/" controls={<FileBrowserControls onSearch={() => {}} />} tree={<div />} />);
   const previous = screen.getByRole("button", { name: "显示文件" });
@@ -71,6 +88,25 @@ it("returns focus to the overflow button after Escape, even when another control
   fireEvent.keyDown(menu, { key: "Escape" });
   expect(screen.queryByRole("menu")).toBeNull();
   expect(document.activeElement).toBe(trigger);
+});
+
+it("moves focus to inline search when resizing hides the open overflow menu", () => {
+  const observed = new Map<Element, ResizeObserverCallback>();
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(private callback: ResizeObserverCallback) {}
+    observe(target: Element) { observed.set(target, this.callback); }
+    disconnect() {}
+  });
+  render(<FileBrowserFrame navigation="/" controls={<FileBrowserControls onSearch={() => {}} />} tree={<div />} />);
+  const trigger = screen.getByRole("button", { name: "文件控件" });
+  const search = screen.getByRole("button", { name: "在文件中查找" });
+  vi.spyOn(search, "getClientRects").mockReturnValue([new DOMRect(0, 0, 32, 32)] as unknown as DOMRectList);
+  fireEvent.click(trigger);
+  expect(screen.getByRole("menu")).toBeTruthy();
+  act(() => observed.get(trigger)!([{ target: trigger, contentRect: new DOMRect() } as ResizeObserverEntry], {} as ResizeObserver));
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(search);
 });
 
 it("retains the shell preference when this page has no tree root", () => {

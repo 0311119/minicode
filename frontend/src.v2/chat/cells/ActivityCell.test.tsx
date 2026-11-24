@@ -1660,6 +1660,246 @@ describe("ActivityCell", () => {
     expect(record.args).toEqual(args);
     expect(args.title).toBe(title);
   });
+
+  describe("image view gallery", () => {
+    const imageSourceA = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+    const imageSourceB = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgav3/HwAEmQKGVdx6pwAAAABJRU5ErkJggg==";
+    const makeImageRecord = (id: string, overrides: Partial<ToolCallRecord> = {}): ToolCallRecord => ({
+      id,
+      name: "view_image",
+      args: { path: `/workspace/screenshots/${id}.png` },
+      activityKind: "imageView",
+      resultKind: "image_view",
+      status: "success",
+      sourceUrl: imageSourceA,
+      artifactKind: "image",
+      artifactMediaType: "image/png",
+      startedAt: 1,
+      finishedAt: 2,
+      ...overrides,
+    });
+    const makeImageCell = (records: ToolCallRecord[], overrides: Partial<ActivityCellState> = {}): ActivityCellState => ({
+      kind: "activity",
+      id: "activity-image-view",
+      activityKind: "imageView",
+      title: "View image",
+      status: "done",
+      collapsed: true,
+      startedAt: 1,
+      toolCallRecords: records,
+      ...overrides,
+    });
+    const summaryButton = (container: HTMLElement) => container.querySelector(".activity-cell-main-button") as HTMLButtonElement;
+    const galleryImages = (container: HTMLElement) => [...container.querySelectorAll<HTMLImageElement>(".activity-cell-image-view-gallery img")];
+    const loadGallery = async (container: HTMLElement) => {
+      const images = galleryImages(container);
+      expect(images.length).toBeGreaterThan(0);
+      images.forEach((image) => fireEvent.load(image));
+      await waitFor(() => expect(summaryButton(container).disabled).toBe(false));
+      return images;
+    };
+
+    it("enables the default-open disclosure only after the real image load capture and makes a closed gallery inert", async () => {
+      const record = makeImageRecord("first");
+      const { container, rerender } = render(<ActivityCell conversationId="conv-image-view"
+        cell={makeImageCell([{ ...record, status: "running", finishedAt: undefined }], { status: "running" })} />);
+      expect(container.querySelector(".activity-cell-name")?.textContent).toContain("正在查看");
+      expect(container.querySelector('[data-image-view-gallery="true"]')).toBeNull();
+
+      rerender(<ActivityCell conversationId="conv-image-view" cell={makeImageCell([record])} />);
+      expect(container.querySelector(".activity-cell-name")?.textContent).toContain("已查看");
+      const image = galleryImages(container)[0];
+      const disclosure = image.closest(".activity-cell-image-view-disclosure") as HTMLElement;
+      const summary = summaryButton(container);
+      expect(image.hasAttribute("data-loaded")).toBe(false);
+      expect(summary.disabled).toBe(true);
+      expect(summary.hasAttribute("aria-expanded")).toBe(false);
+      expect(disclosure.getAttribute("aria-hidden")).toBe("true");
+      expect(disclosure.hasAttribute("inert")).toBe(true);
+
+      fireEvent.load(image);
+      await waitFor(() => expect(summary.disabled).toBe(false));
+      expect(image.getAttribute("data-loaded")).toBe("true");
+      expect(summary.getAttribute("aria-expanded")).toBe("true");
+      expect(disclosure.getAttribute("aria-hidden")).toBe("false");
+      expect(disclosure.hasAttribute("inert")).toBe(false);
+      expect(container.querySelector(".activity-cell-expanded")).toBeNull();
+      expect(container.querySelector(".activity-cell-evidence-footer")).toBeNull();
+
+      fireEvent.click(summary);
+      expect(summary.getAttribute("aria-expanded")).toBe("false");
+      expect(disclosure.getAttribute("aria-hidden")).toBe("true");
+      expect(disclosure.hasAttribute("inert")).toBe(true);
+      expect(galleryImages(container)[0]).toBe(image);
+      fireEvent.click(summary);
+      expect(summary.getAttribute("aria-expanded")).toBe("true");
+      expect(disclosure.hasAttribute("inert")).toBe(false);
+
+      fireEvent.error(image);
+      await waitFor(() => expect(summary.disabled).toBe(true));
+      expect(summary.hasAttribute("aria-expanded")).toBe(false);
+      expect(galleryImages(container)).toHaveLength(0);
+      expect(disclosure.getAttribute("aria-hidden")).toBe("true");
+      expect(disclosure.hasAttribute("inert")).toBe(true);
+      expect(container.querySelector(".activity-cell-artifact-retry")).toBeNull();
+    });
+
+    it.each(["pending", "running", "partial"] as const)("does not build a gallery from %s arguments or a source URL before a success receipt", (status) => {
+      const record = makeImageRecord("unsettled", { status });
+      const { container } = render(<ActivityCell conversationId="conv-image-view" workspaceRoot="/workspace"
+        cell={makeImageCell([record], { status })} />);
+      expect(container.querySelector('[data-image-view-gallery="true"]')).toBeNull();
+      expect(galleryImages(container)).toHaveLength(0);
+      expect(record.args).toEqual({ path: "/workspace/screenshots/unsettled.png" });
+      expect(record.sourceUrl).toBe(imageSourceA);
+    });
+
+    it.each(["workspace", "inline", "artifact"] as const)("keeps two real %s reads of the same image in record order", async (source) => {
+      const shared = source === "workspace"
+        ? { sourceUrl: undefined }
+        : source === "artifact"
+          ? { artifactId: "shared-image-artifact", sourceUrl: imageSourceA }
+          : { sourceUrl: imageSourceA };
+      const records = [
+        makeImageRecord("read-first", { ...shared, args: { path: "/workspace/screenshots/shared.png" } }),
+        makeImageRecord("read-second", { ...shared, args: { path: "/workspace/screenshots/shared.png" } }),
+      ];
+      const { container } = render(<ActivityCell conversationId="conv-image-view" workspaceRoot="/workspace"
+        cell={makeImageCell(records)} />);
+      const images = await loadGallery(container);
+      expect(images).toHaveLength(2);
+      expect(images.map((image) => image.getAttribute("src"))).toEqual([images[0].getAttribute("src"), images[0].getAttribute("src")]);
+      expect(records.map((record) => record.id)).toEqual(["read-first", "read-second"]);
+      expect(records.map((record) => record.args.path)).toEqual([
+        "/workspace/screenshots/shared.png", "/workspace/screenshots/shared.png",
+      ]);
+    });
+
+    it.each(["failed", "partial"] as const)("keeps %s tool evidence folded by the ordinary preference and available on disclosure", async (status) => {
+      const evidence = "Image reader could not open /workspace/screenshots/unreadable.png.";
+      const record = makeImageRecord("unreadable", { status, outputPreview: evidence });
+      const { container } = render(<ActivityCell conversationId="conv-image-view" workspaceRoot="/workspace"
+        cell={makeImageCell([record], { status, collapsed: true })} />);
+      expect(container.querySelector('[data-image-view-gallery="true"]')).toBeNull();
+      expect(container.querySelector(".activity-cell-expanded")).toBeNull();
+      const summary = summaryButton(container);
+      expect(summary.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(summary);
+      await waitFor(() => expect(container.querySelector(".activity-cell-error-detail")?.textContent).toContain(evidence));
+      expect(record.outputPreview).toBe(evidence);
+      expect(record.status).toBe(status);
+    });
+
+    it("resets fit for a second occurrence of the same source and returns focus to its thumbnail after Escape", async () => {
+      const records = [makeImageRecord("first"), makeImageRecord("second")];
+      const { container } = render(<ActivityCell conversationId="conv-image-view" cell={makeImageCell(records)} />);
+      await loadGallery(container);
+      const thumbnails = [...container.querySelectorAll<HTMLButtonElement>("button.activity-cell-image-view-button")];
+      thumbnails[0].focus();
+      fireEvent.click(thumbnails[0]);
+      const dialog = await screen.findByRole("dialog", { name: "图片预览" });
+      expect(dialog.getAttribute("data-presentation")).toBe("classic");
+      expect(dialog.getAttribute("data-image-view-occurrence")).toBe("first");
+      const loadPreview = (current: HTMLElement) => {
+        const area = current.querySelector<HTMLElement>(".mc-image-view-dialog-viewport")!;
+        area.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
+        const image = current.querySelector<HTMLImageElement>("img")!;
+        Object.defineProperties(image, {
+          naturalWidth: { configurable: true, value: 4000 },
+          naturalHeight: { configurable: true, value: 3000 },
+        });
+        fireEvent.load(image);
+        return image;
+      };
+      const firstImage = loadPreview(dialog);
+      expect(firstImage.style.width).toBe("800px");
+      fireEvent.click(screen.getByRole("button", { name: "放大图片" }));
+      expect(firstImage.style.width).toBe("1000px");
+      expect(screen.queryByRole("button", { name: "上一张图片" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "下一张图片" }));
+      const current = screen.getByRole("dialog", { name: "图片预览" });
+      expect(current.getAttribute("data-image-view-occurrence")).toBe("second");
+      const nextImage = loadPreview(current);
+      expect(nextImage.src).toBe(firstImage.src);
+      expect(nextImage.style.width).toBe("800px");
+      expect(screen.queryByRole("button", { name: "下一张图片" })).toBeNull();
+      fireEvent.keyDown(current, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(thumbnails[1]));
+    });
+
+    it("closes only the failed preview occurrence, skips it in navigation, and makes a changed source available again", async () => {
+      const first = makeImageRecord("first");
+      const second = makeImageRecord("second");
+      const { container, rerender } = render(<ActivityCell conversationId="conv-image-view" cell={makeImageCell([first, second])} />);
+      await loadGallery(container);
+      fireEvent.click(container.querySelector("button.activity-cell-image-view-button") as HTMLButtonElement);
+      const dialog = await screen.findByRole("dialog", { name: "图片预览" });
+      fireEvent.error(dialog.querySelector("img") as HTMLImageElement);
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+      await waitFor(() => expect(galleryImages(container)).toHaveLength(1));
+      expect(galleryImages(container)[0].alt).toBe("second.png");
+      expect(container.querySelector(".activity-cell-artifact-retry")).toBeNull();
+      fireEvent.click(container.querySelector("button.activity-cell-image-view-button") as HTMLButtonElement);
+      const remaining = await screen.findByRole("dialog", { name: "图片预览" });
+      expect(remaining.getAttribute("data-image-view-occurrence")).toBe("second");
+      expect(screen.queryByRole("button", { name: "上一张图片" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "下一张图片" })).toBeNull();
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+
+      rerender(<ActivityCell conversationId="conv-image-view" cell={makeImageCell([{ ...first, sourceUrl: imageSourceB }, second])} />);
+      const recovered = galleryImages(container).find((image) => image.alt === "first.png")!;
+      expect(recovered.getAttribute("src")).toBe(imageSourceB);
+      expect(recovered.hasAttribute("data-loaded")).toBe(false);
+      fireEvent.load(recovered);
+      await waitFor(() => expect(summaryButton(container).disabled).toBe(false));
+      fireEvent.click(recovered.closest("button")!);
+      const restored = await screen.findByRole("dialog", { name: "图片预览" });
+      expect(restored.getAttribute("data-image-view-occurrence")).toBe("first");
+      expect(restored.querySelector("img")?.getAttribute("src")).toBe(imageSourceB);
+      expect(screen.getByRole("button", { name: "下一张图片" })).toBeTruthy();
+    });
+
+    it("keeps a user's closed choice across source changes, a late running record, its completion, and a remount", async () => {
+      const readingPreferences = new Map<string, unknown>();
+      const first = makeImageRecord("first");
+      const second = makeImageRecord("second");
+      const element = (cell: ActivityCellState) => <TranscriptReadingContext.Provider value={readingPreferences}>
+        <ActivityCell conversationId="conv-image-view" cell={cell} />
+      </TranscriptReadingContext.Provider>;
+      let cell = makeImageCell([first, second]);
+      const view = render(element(cell));
+      await loadGallery(view.container);
+      fireEvent.click(summaryButton(view.container));
+      expect(summaryButton(view.container).getAttribute("aria-expanded")).toBe("false");
+
+      cell = makeImageCell([{ ...first, sourceUrl: imageSourceB }, second]);
+      view.rerender(element(cell));
+      const changedImage = galleryImages(view.container).find((image) => image.alt === "first.png")!;
+      expect(changedImage.hasAttribute("data-loaded")).toBe(false);
+      await loadGallery(view.container);
+      expect(summaryButton(view.container).getAttribute("aria-expanded")).toBe("false");
+      expect(view.container.querySelector(".activity-cell-image-view-disclosure")?.hasAttribute("inert")).toBe(true);
+
+      const late = makeImageRecord("late", { status: "running", finishedAt: undefined });
+      view.rerender(element(makeImageCell([...cell.toolCallRecords!, late], { status: "running" })));
+      expect(view.container.querySelector('[data-image-view-gallery="true"]')).toBeNull();
+      cell = makeImageCell([...cell.toolCallRecords!, { ...late, status: "success", finishedAt: 3 }]);
+      view.rerender(element(cell));
+      await loadGallery(view.container);
+      expect(galleryImages(view.container)).toHaveLength(3);
+      expect(summaryButton(view.container).getAttribute("aria-expanded")).toBe("false");
+      expect(view.container.querySelector(".activity-cell-image-view-disclosure")?.getAttribute("aria-hidden")).toBe("true");
+      view.unmount();
+
+      const restored = render(element(cell));
+      await loadGallery(restored.container);
+      expect(summaryButton(restored.container).getAttribute("aria-expanded")).toBe("false");
+      expect(restored.container.querySelector(".activity-cell-image-view-disclosure")?.hasAttribute("inert")).toBe(true);
+    });
+  });
+
   it("distinguishes created and deleted fileChange verbs with clickable workspace file links and the native pencil", () => {
     useAppStore.setState({
       conversationId: "conv-file-link",

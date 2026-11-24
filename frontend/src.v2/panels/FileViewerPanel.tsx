@@ -1,6 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ClipboardCopy } from "lucide-react";
-import { DisableRichView, DisableWordWrap, EnableRichView, EnableWordWrap } from "../lib/icons";
+import { ClipboardCopy, DisableRichView, DisableWordWrap, EnableRichView, EnableWordWrap } from "../lib/icons";
 import { ChevronDown, ChevronUp, LoaderCircle, MoreHorizontal, Search, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { useI18n } from "../i18n";
@@ -28,6 +27,8 @@ import { FileViewerBreadcrumbs } from "./FileViewerBreadcrumbs";
 import { FileBrowserFrame } from "./FileBrowserFrame";
 import { useFileBrowserShell } from "./file-browser-state";
 import { PanelVisibilityContext, usePanelVisible } from "../shell/panelVisibility";
+import { ImagePreviewWorkspace } from "../components/image-preview/ImagePreviewWorkspace";
+import { openImagePreviewOverlay } from "../components/image-preview/image-preview-state";
 import "./FileViewerPanel.css";
 
 export interface FileViewerPanelProps { tabId: string; active?: boolean }
@@ -148,8 +149,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const isGitRepo = Boolean(branches?.is_git_repo);
   const comparisonError = (withinComparisonRoot && branchState?.key === gitOwnerKey ? branchState.error : undefined)
     || (comparisonFailure?.key === refreshKey && comparisonFailure.base === base ? comparisonFailure.message : "");
-  const treeOwner = useMemo(() => !workspacePathWithin(treeRoot, tab.owner.browserRoot)
-    ? { ...tab.owner, conversationId: null, executionCwd: treeRoot, browserRoot: treeRoot } : tab.owner, [tab.owner, treeRoot]);
+  const treeOwner = useMemo(() => fileWorkspaceComparisonOwner(tab.owner, treeRoot), [tab.owner, treeRoot]);
   const readOriginal = (signal?: AbortSignal) => tab.comparisonTarget
     ? readFileWorkspaceComparisonOriginal(tab.owner, tab.path, tab.comparisonTarget, tab.isDeleted ? "old" : "new", signal, comparisonRoot)
     : readFileWorkspaceOriginal(tab.owner, tab.path, signal);
@@ -310,7 +310,45 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
         {preview?.parse_warning && <div className="mc-file-viewer-message">{preview.parse_warning}</div>}
         {preview?.parse_error && <div className="mc-file-viewer-message" role="status">{preview.parse_error}</div>}
         {preview?.truncated && <div className="mc-file-viewer-message">{t("文件较大，仅显示可预览的内容。")}</div>}
-        {mediaUrl && media.startsWith("image/") ? <img className="mc-file-viewer-media" src={mediaUrl} alt={tab.title} />
+        {mediaUrl && media.startsWith("image/") ? (
+          <div className="mc-file-viewer-media" style={{ display: "flex", flexDirection: "column" }}>
+            <ImagePreviewWorkspace
+              presentation="panel"
+              hideHostOpenActions
+              item={{
+                id: tab.id,
+                src: mediaUrl,
+                alt: tab.title,
+                title: tab.title,
+                mediaType: media,
+                filePath: absolutePath,
+                workspaceRoot: tab.owner.executionCwd,
+                conversationId: tab.owner.conversationId ?? undefined,
+                source: "workspace",
+              }}
+              onOpenOverlay={() =>
+                openImagePreviewOverlay({
+                  ownerId: `file-viewer:${tab.id}`,
+                  conversationId: tab.owner.conversationId ?? undefined,
+                  initialIndex: 0,
+                  items: [
+                    {
+                      id: tab.id,
+                      src: mediaUrl,
+                      alt: tab.title,
+                      title: tab.title,
+                      mediaType: media,
+                      filePath: absolutePath,
+                      workspaceRoot: tab.owner.executionCwd,
+                      conversationId: tab.owner.conversationId ?? undefined,
+                      source: "workspace",
+                    },
+                  ],
+                })
+              }
+            />
+          </div>
+        )
           : mediaUrl && media === "application/pdf" ? <iframe className="mc-file-viewer-media" src={mediaUrl} title={tab.title} />
           : mediaUrl && media.startsWith("audio/") ? <audio className="mc-file-viewer-media" controls src={mediaUrl} />
           : mediaUrl && media.startsWith("video/") ? <video className="mc-file-viewer-media" controls src={mediaUrl} />

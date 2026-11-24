@@ -100,7 +100,7 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
   ]),
   ...options("pets", [["选择宠物", "Mini 管理聊天并显示需要关注的事项", "mini pets avatar sprite hatch 宠物 动画 自定义 大小"]]),
   ...options("import", [
-    ["从其他 AI 应用导入", "将其他 AI 应用的配置、项目和聊天导入 MiniCode", "Claude Code Cursor 聊天 指令 设置 技能 插件 MCP agents hooks commands 记忆"],
+    ["从其他 AI 应用导入", "将其他 AI 应用的设置、项目和聊天导入 MiniCode", "Claude Code Cursor 聊天 指令 设置 技能 插件 MCP agents hooks commands 记忆"],
     ["自动同步", "自动同步已连接来源中新增和更新的内容", "同步 导入 sync"],
   ]),
   ...options("config", [

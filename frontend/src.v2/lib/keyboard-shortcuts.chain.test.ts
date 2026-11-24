@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
-import { DEFAULT_SHORTCUT_BINDINGS, findShortcutConflict, formatShortcut, isCodeShortcut, nativeMenuAccelerators, nativeMenuBindings, nativeShortcutAction, shortcutFromEvent, toElectronAccelerator } from "./keyboard-shortcuts";
-import { initialShortcutBindings, LS } from "../stores/shared-helpers";
+import { DEFAULT_SHORTCUT_BINDINGS, allowsShortcutSequences, findShortcutConflict, findShortcutConflicts, formatShortcut, formatShortcutForDisplay, isCodeShortcut, matchesShortcut, nativeMenuAccelerators, nativeMenuBindings, nativeShortcutAction, shortcutFromEvent, shortcutsEqual, toElectronAccelerator } from "./keyboard-shortcuts";
+import { initialShortcutBindings, initialShortcutKeymap, LS } from "../stores/shared-helpers";
+import { resolveShortcutKeymap, shortcutKeymapActions, updateShortcutKeymap } from "./shortcut-keymap";
 import { useAppStore } from "../stores";
 
 afterEach(() => localStorage.removeItem(LS.shortcutBindings));
@@ -70,7 +71,7 @@ describe("Source shortcut settings and native accelerator contract", () => {
   });
 
   it("persists separate bindings through edit, delete, reload and the native menu contract", () => {
-    useAppStore.setState({ shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS } });
+    useAppStore.setState({ shortcutKeymap: [], shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS } });
     useAppStore.getState().setShortcutBinding("newConversation", "Mod+Alt+Y", 1);
     expect(initialShortcutBindings().newConversation).toEqual(["Mod+N", "Mod+Alt+Y"]);
     useAppStore.getState().setShortcutBinding("newConversation", "", 0);
@@ -83,7 +84,7 @@ describe("Source shortcut settings and native accelerator contract", () => {
   });
 
   it("persists and exports each configured chat binding, including an explicit removal", () => {
-    useAppStore.setState({ shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS } });
+    useAppStore.setState({ shortcutKeymap: [], shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS } });
     const actions = ["renameThread", "toggleThreadPin", "archiveThread", "copyDeeplink", "copyWorkingDirectory", "openSideChat"] as const;
     actions.forEach((action, index) => useAppStore.getState().setShortcutBinding(action, `Mod+Alt+F${index + 1}`));
     const restored = initialShortcutBindings();
@@ -94,5 +95,52 @@ describe("Source shortcut settings and native accelerator contract", () => {
     useAppStore.getState().setShortcutBinding("archiveThread", "");
     expect(initialShortcutBindings().archiveThread).toEqual([]);
     expect(nativeMenuAccelerators(initialShortcutBindings()).archiveThread).toBeNull();
+  });
+
+  it("keeps chord order while normalizing modifier order and excludes sequences from Electron registration", () => {
+    expect(shortcutsEqual("Alt+Mod+A B", "Mod+Alt+A B")).toBe(true);
+    expect(shortcutsEqual("A B", "B A")).toBe(false);
+    expect(formatShortcutForDisplay("A B")).toBe("A B");
+    expect(matchesShortcut(new KeyboardEvent("keydown", { key: "b", code: "KeyB" }), "A B")).toBe(false);
+    expect(toElectronAccelerator("A B")).toBeNull();
+    expect(nativeMenuBindings({ ...DEFAULT_SHORTCUT_BINDINGS, newConversation: ["A B", "Mod+Alt+Y"] }).newConversation).toEqual(["CommandOrControl+Alt+Y"]);
+    expect(allowsShortcutSequences("newProjectlessTask")).toBe(true);
+    expect(allowsShortcutSequences("copyLastCodeBlock")).toBe(true);
+    expect(allowsShortcutSequences("renameThread")).toBe(false);
+  });
+
+  it("warns on prefixes and multiple owners while allowing only one exact owner to be reassigned", () => {
+    const map = { ...DEFAULT_SHORTCUT_BINDINGS, modelMenu: ["A B"], permissionMenu: ["A C"] };
+    expect(findShortcutConflicts(map, "settings", "A").map(conflict => conflict.reassignable)).toEqual([false, false]);
+    expect(findShortcutConflicts(map, "settings", "A B")).toMatchObject([{ definition: { id: "modelMenu" }, reassignable: true }]);
+    expect(findShortcutConflicts(map, "settings", "Mod+F X")).toMatchObject([{ definition: { id: "find" }, reassignable: false }]);
+  });
+
+  it("saves a reassignment atomically and restores a displaced default after its custom chord is released", () => {
+    useAppStore.setState({ shortcutKeymap: [], shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS } });
+    useAppStore.getState().updateShortcutBinding("modelMenu", { type: "set", accelerator: "Mod+Comma" });
+    expect(initialShortcutKeymap()).toEqual([{ command: "modelMenu", key: "Mod+Comma" }, { command: "settings", key: null }]);
+    expect(initialShortcutBindings()).toMatchObject({ modelMenu: ["Mod+Comma"], settings: [] });
+    useAppStore.getState().updateShortcutBinding("modelMenu", { type: "replace", previousAccelerator: "Mod+Comma", accelerator: "Alt+H" });
+    expect(initialShortcutKeymap()).toEqual([{ command: "modelMenu", key: "Alt+H" }]);
+    expect(initialShortcutBindings()).toMatchObject({ modelMenu: ["Alt+H"], settings: ["Mod+Comma"] });
+  });
+
+  it("retains explicit customization provenance and lets only implicit aliases yield to first chords", () => {
+    const custom = updateShortcutKeymap([], "modelMenu", { type: "set", accelerator: "Mod+B C" });
+    expect(shortcutKeymapActions(custom)).toEqual(["modelMenu"]);
+    expect(resolveShortcutKeymap(custom).leftSidebar).toEqual(["Mod+Shift+S"]);
+    const explicit = updateShortcutKeymap([], "leftSidebar", { type: "set", accelerator: "Mod+Shift+S" });
+    expect(resolveShortcutKeymap(explicit).leftSidebar).toEqual(DEFAULT_SHORTCUT_BINDINGS.leftSidebar);
+    expect(shortcutKeymapActions(explicit)).toEqual(["leftSidebar"]);
+    localStorage.setItem(LS.shortcutBindings, JSON.stringify(explicit));
+    expect(initialShortcutKeymap()).toEqual(explicit);
+  });
+
+  it("removes a displaced nondefault customization instead of inventing an unbinding", () => {
+    const original = updateShortcutKeymap([], "modelMenu", { type: "set", accelerator: "Alt+H" });
+    const reassigned = updateShortcutKeymap(original, "permissionMenu", { type: "set", accelerator: "Alt+H" });
+    expect(reassigned).toEqual([{ command: "permissionMenu", key: "Alt+H" }]);
+    expect(resolveShortcutKeymap(reassigned).modelMenu).toEqual(DEFAULT_SHORTCUT_BINDINGS.modelMenu);
   });
 });

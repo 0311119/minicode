@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, AtSign, LoaderCircle, MessageCirclePlus, Plus, Square, X } from "lucide-react";
+import { ArrowDown, ArrowUp, AtSign, LoaderCircle, MessageCirclePlus, Plus, Square, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import type { CommandResultEvent } from "../protocol/events";
 import { attachmentRefFromPayload, sendChatMessage } from "../chat/sendChatMessage";
@@ -20,6 +20,7 @@ import { getWebSocket } from "../hooks/useWebSocket";
 import { pushToast } from "../overlays/ToastContainer";
 import { formatModelLabel } from "../lib/model-label";
 import { ChatTurn } from "../chat/components/ChatTurn";
+import { OrdinaryVisualizationSurface } from "../chat/visualizations/OrdinaryVisualizationSurface";
 import { projectMessagesToTurns } from "../chat/chatSurfaceState";
 import { applyAuthoritativeTurnDiff } from "../lib/turn-diff";
 import { InlineAgentPrompt } from "../chat/InlineAgentPrompt";
@@ -362,6 +363,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
           }}
           onLoadCapture={followLatest}
         >
+          <OrdinaryVisualizationSurface id={`side-chat:${id}`} threadId={id} active={active}>
           {thread.messages.length === 0 ? (
             <div className="side-chat-empty">
               <MessageCirclePlus size={32} strokeWidth={1.5} aria-hidden="true" />
@@ -375,6 +377,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
               <ChatTurn turn={turn} conversationId={id} workspaceRoot={workingDirectory} />
             </div>)
           )}
+          </OrdinaryVisualizationSurface>
         </div>
         {showScrollButton && <button type="button" className="side-chat-follow-latest" aria-label={tr("回到侧边对话最新消息")} onClick={() => {
           isFollowingRef.current = true;

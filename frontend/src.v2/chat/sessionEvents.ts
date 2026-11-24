@@ -30,6 +30,7 @@ import { pushToast } from "../overlays/ToastContainer";
 import {
   hydrateMessages,
   normalizeMessageContextRefs,
+  normalizeMessageSource,
   normalizeQuotedMessage,
   normalizeTranscriptAttachmentRefs,
   type BackendTranscriptMessage,
@@ -194,6 +195,7 @@ export const applyUserMessageQueueUpdate = (event: UserMessageQueueUpdatedEvent)
           ...(isUser && event.input ? {
             content: event.input.display_content ?? event.input.content,
             backendContent: event.input.content,
+            messageSource: normalizeMessageSource(event.input.metadata),
             attachmentRefs: normalizeTranscriptAttachmentRefs(event.input.attachments),
             contextRefs: normalizeMessageContextRefs(event.input.context_refs),
             quotedMessage: normalizeQuotedMessage(event.input.quoted_message),
@@ -684,22 +686,23 @@ const applyQueuedSnapshotToMessages = (messages: ChatMessage[], entry: QueuedSna
   const position = typeof entry.position === "number" ? entry.position : undefined;
   const queuePaused = entry.paused ?? false;
   const backendContent = String(entry.content ?? "");
+  const userIndex = current.findIndex((message) => message.role === "user"
+    && (message.id === userMessageId || message.queueMessageId === messageId));
   const input = {
-    content: entry.display_content ?? backendContent,
+    ...(entry.display_content !== undefined ? { content: entry.display_content }
+      : userIndex < 0 || current[userIndex].backendContent !== backendContent ? { content: backendContent } : {}),
+    backendContent,
+    messageSource: normalizeMessageSource(entry.metadata),
     ...(entry.async_request_id !== undefined ? { asyncRequestId: entry.async_request_id } : {}),
-    ...(entry.display_content !== undefined ? { backendContent } : {}),
     ...(entry.context_refs !== undefined ? { contextRefs: normalizeMessageContextRefs(entry.context_refs) } : {}),
     ...(entry.quoted_message !== undefined ? { quotedMessage: normalizeQuotedMessage(entry.quoted_message) } : {}),
     ...(entry.attachments !== undefined ? { attachmentRefs: normalizeTranscriptAttachmentRefs(entry.attachments) } : {}),
   };
-  const userIndex = current.findIndex((message) => message.role === "user"
-    && (message.id === userMessageId || message.queueMessageId === messageId));
   const timestamp = Date.now();
   if (userIndex >= 0) {
     current[userIndex] = {
       ...current[userIndex],
       ...input,
-      ...(entry.display_content === undefined ? { content: current[userIndex].content } : {}),
       queueState: "queued",
       queuePosition: position,
       queuePaused,
@@ -710,6 +713,7 @@ const applyQueuedSnapshotToMessages = (messages: ChatMessage[], entry: QueuedSna
     current.splice(queuedAssistantIndex >= 0 ? queuedAssistantIndex : current.length, 0, {
       id: userMessageId,
       role: "user",
+      content: backendContent,
       ...input,
       artifacts: [],
       timestamp,
@@ -795,9 +799,11 @@ const applySteerSnapshotToMessages = (messages: ChatMessage[], entry: PendingTur
   const attachmentRefs = normalizeTranscriptAttachmentRefs(entry.attachments);
   const backendContent = String(entry.content ?? "");
   const input = {
-    content: entry.display_content ?? backendContent,
+    ...(entry.display_content !== undefined ? { content: entry.display_content }
+      : existingUserIndex < 0 || withoutPlaceholder[existingUserIndex].backendContent !== backendContent ? { content: backendContent } : {}),
+    backendContent,
+    messageSource: normalizeMessageSource(entry.metadata),
     ...(entry.async_request_id !== undefined ? { asyncRequestId: entry.async_request_id } : {}),
-    ...(entry.display_content !== undefined ? { backendContent } : {}),
     ...(entry.context_refs !== undefined ? { contextRefs: normalizeMessageContextRefs(entry.context_refs) } : {}),
     ...(entry.quoted_message !== undefined ? { quotedMessage: normalizeQuotedMessage(entry.quoted_message) } : {}),
   };
@@ -805,7 +811,6 @@ const applySteerSnapshotToMessages = (messages: ChatMessage[], entry: PendingTur
     ? {
         ...withoutPlaceholder[existingUserIndex]!,
         ...input,
-        ...(entry.display_content === undefined ? { content: withoutPlaceholder[existingUserIndex]!.content } : {}),
         queueState: undefined,
         queuePosition: undefined,
         queueMessageId: messageId,
@@ -815,6 +820,7 @@ const applySteerSnapshotToMessages = (messages: ChatMessage[], entry: PendingTur
     : {
         id: userMessageId,
         role: "user",
+        content: backendContent,
         ...input,
         attachmentRefs,
         artifacts: [],

@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { handleChatStreamEvent } from "./chatStreamEvents";
@@ -9,7 +10,7 @@ import type { ServerEvent } from "../protocol/events";
 import type { StreamBuffer } from "../lib/stream-buffer";
 
 const native = vi.hoisted(() => ({ notify: vi.fn() }));
-vi.mock("../desktop/runtime", async load => ({ ...await load<Record<string, unknown>>(), desktop: () => native }));
+vi.mock("../desktop/runtime", async load => ({ ...await load<Record<string, unknown>>(), desktop: () => ({ ...native, preferences: sidebarWidthHost }) }));
 vi.mock("../protocol/ws-outbox", async load => ({ ...await load<Record<string, unknown>>(), sendClientCommand: vi.fn(() => true) }));
 const notice = (overrides: Partial<CompletionNotification> = {}): CompletionNotification => ({
   thread_source: "user", automation_kind: null, automation_notification_decision: null,

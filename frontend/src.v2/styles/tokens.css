@@ -28,8 +28,6 @@
   --codex-editor-find-match-background: rgb(14, 42, 69);
   --codex-background-secondary-soft-alpha: rgb(from var(--codex-base-ink) r g b / .078);
   --codex-ring-secondary: #0285ff;
-  --codex-link-primary-text: #339cff;
-  --codex-link-primary-text-hover: #0285ff;
   --codex-background-neutral-soft-alpha: rgb(from var(--codex-base-ink) r g b / .032);
   --codex-background-control: rgba(45, 45, 45, .96);
   --codex-background-control-opaque: rgb(45, 45, 45);
@@ -159,6 +157,7 @@
   --color-background-danger-soft-alpha: color-mix(in srgb, #fa423e 16%, transparent);
   --color-background-danger-soft-alpha-hover: color-mix(in srgb, #fa423e 30%, transparent);
   --color-text-danger: #e02e2a;
+  --color-text-warning: #e25507;
   --color-text-danger-soft-alpha: #fa423e;
   --app-color-accent-green: #40c977;
   --app-color-accent-yellow: #ffd240;
@@ -475,8 +474,6 @@
   --codex-editor-find-match-background: rgb(226, 241, 255);
   --codex-background-secondary-soft-alpha: rgb(from var(--codex-base-ink) r g b / .053);
   --codex-ring-secondary: #0169cc;
-  --codex-link-primary-text: #0169cc;
-  --codex-link-primary-text-hover: #013566;
   --codex-background-neutral-soft-alpha: rgb(255 255 255 / .96);
   --codex-background-control: rgba(255, 255, 255, .96);
   --codex-background-control-opaque: rgb(255, 255, 255);
@@ -603,10 +600,12 @@
   --state-info-soft:    oklch(0.48 0 0 / 0.12);
   --app-color-accent-red: #e02e2a;
   --color-text-danger: #911e1b;
+  --color-text-warning: #923b0f;
   --color-text-danger-soft-alpha: #ba2623;
   --app-color-accent-green: #00a240;
   --app-color-accent-yellow: #ffc300;
   --app-color-accent-purple: #924ff7;
+  --app-color-accent-blue: #0285ff;
   --app-color-simple-scrim: rgb(0 0 0 / .098);
   --agent-identity-teal:   oklch(0.55 0.10 183);
   --agent-identity-blue:   oklch(0.55 0.11 242);
@@ -666,6 +665,7 @@
   --app-color-accent-blue: light-dark(#1e66f5, #89b4fa);
   --app-color-accent-red: light-dark(#d20f39, #f38ba8);
   --color-text-danger: light-dark(#6d081e, #f9c5d4);
+  --color-text-warning: light-dark(#843406, #fbc6a5);
   --color-text-danger-soft-alpha: light-dark(#6d081e, #f9c5d4);
   --app-color-accent-green: light-dark(#40a02b, #a6e3a1);
   --app-color-accent-yellow: light-dark(#df8e1d, #f9e2af);
@@ -675,6 +675,7 @@
   --app-color-accent-blue: light-dark(#3a94c5, #7fbbb3);
   --app-color-accent-red: light-dark(#f85552, #e67e80);
   --color-text-danger: light-dark(#812c2b, #f3bfc0);
+  --color-text-warning: light-dark(#7f4114, #f3ccba);
   --color-text-danger-soft-alpha: light-dark(#812c2b, #f3bfc0);
   --app-color-accent-green: light-dark(#8da101, #a7c080);
   --app-color-accent-yellow: light-dark(#dfa000, #dbbc7f);
@@ -684,6 +685,7 @@
   --app-color-accent-blue: #81a1c1;
   --app-color-accent-red: #bf616a;
   --color-text-danger: light-dark(#633237, #efd8da);
+  --color-text-warning: light-dark(#6c463a, #e8c3b8);
   --color-text-danger-soft-alpha: light-dark(#633237, #dfb0b5);
   --app-color-accent-green: #a3be8c;
   --app-color-accent-yellow: #ebcb8b;
@@ -693,6 +695,7 @@
   --app-color-accent-blue: light-dark(#56949f, #9ccfd8);
   --app-color-accent-red: light-dark(#b4637a, #eb6f92);
   --color-text-danger: light-dark(#5e333f, #fadbe4);
+  --color-text-warning: light-dark(#704442, #f5cdcb);
   --color-text-danger-soft-alpha: light-dark(#5e333f, #f5b7c9);
   --app-color-accent-green: light-dark(#286983, #3e8fb0);
   --app-color-accent-yellow: light-dark(#ea9d34, #f6c177);
@@ -702,6 +705,7 @@
   --app-color-accent-blue: #7aa2f7;
   --app-color-accent-red: #f7768e;
   --color-text-danger: light-dark(#803d4a, #fbbbc7);
+  --color-text-warning: light-dark(#855234, #ffcfb2);
   --color-text-danger-soft-alpha: light-dark(#803d4a, #fbbbc7);
   --app-color-accent-green: #41a6b5;
   --app-color-accent-yellow: #e0af68;

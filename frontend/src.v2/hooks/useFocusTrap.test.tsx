@@ -109,6 +109,21 @@ describe("useFocusTrap", () => {
     outer.unmount();
   });
 
+  it("returns to the trigger when the trap's own content autofocused during commit", () => {
+    const trigger = document.createElement("button");
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const AutofocusTrap = () => {
+      const ref = useFocusTrap(true);
+      return <div ref={ref} tabIndex={-1}><button>Cancel</button><button autoFocus>Confirm</button></div>;
+    };
+    const dialog = render(<AutofocusTrap />);
+    expect(document.activeElement).toBe(within(dialog.container).getByText("Confirm"));
+    dialog.unmount();
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
   it("restores the explicit parent trigger after a nested autofocus input captured previous focus", () => {
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
     const trigger = createRef<HTMLButtonElement>();

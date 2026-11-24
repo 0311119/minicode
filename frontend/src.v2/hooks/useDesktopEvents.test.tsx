@@ -1,12 +1,13 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { useDesktopEvents } from "./useDesktopEvents";
 import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import { __resetOpenWebInBrowserForTests, subscribeBrowserRequests } from "../chat/openWebInBrowser";
 import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
+import { registerImagePreviewZoomHandler, retainImagePreviewContext } from "../lib/image-preview-zoom";
 
 vi.hoisted(() => {
   Object.defineProperty(globalThis, "matchMedia", {
@@ -25,10 +26,14 @@ vi.hoisted(() => {
   });
 });
 
+const settingsMocks = vi.hoisted(() => ({ openTarget: vi.fn(), toast: vi.fn() }));
+vi.mock("../overlays/ToastContainer", () => ({ pushToast: settingsMocks.toast }));
+
 vi.mock("../desktop/runtime", async load => ({
   ...await load<Record<string, unknown>>(),
   isDesktop: () => true,
   desktop: () => null,
+  openManagedSettingsTarget: settingsMocks.openTarget,
   onEmbeddedBrowserEvent: () => () => {},
 }));
 
@@ -55,8 +60,11 @@ const originalActions = {
 describe("useDesktopEvents open actions", () => {
   beforeEach(() => {
     __resetOpenWebInBrowserForTests();
+    settingsMocks.openTarget.mockReset().mockResolvedValue(true);
+    settingsMocks.toast.mockReset();
     useAppStore.setState({
       ...originalActions,
+      shortcutKeymap: [],
       shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS },
       settingsOpen: false, modelsOpen: false,
       projectsOpen: false,
@@ -89,6 +97,9 @@ describe("useDesktopEvents open actions", () => {
   afterEach(() => {
     cleanup();
     window.__MINICODE_RUNTIME__ = undefined;
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith("minicode.browserWorkbench:")) localStorage.removeItem(key);
+    }
     vi.clearAllMocks();
     useAppStore.setState(originalActions);
   });
@@ -406,6 +417,62 @@ describe("useDesktopEvents open actions", () => {
     expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ accelerators: expect.objectContaining({ terminal: null }) }));
   });
 
+  it("publishes the real image-preview owner, forwards zoom commands, and clears routing on shell unmount", () => {
+    const setState = vi.fn(async () => {}), zoom = vi.fn();
+    window.__MINICODE_RUNTIME__ = { desktop: { menu: { setState },
+      windowControls: { getState: async () => ({ isFocused: false }), onStateChanged: () => () => {} },
+      onDeepLink: () => () => {}, hideNotifications: vi.fn(async () => 0),
+    } } as never;
+    const view = render(<Harness />);
+    const releaseHandler = registerImagePreviewZoomHandler(zoom);
+    let releaseContext = () => {};
+    try {
+      expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ imagePreviewOpen: false }));
+      act(() => { releaseContext = retainImagePreviewContext(); });
+      expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ imagePreviewOpen: true }));
+      for (const command of [{ type: "step-zoom", delta: 1 }, { type: "step-zoom", delta: -1 }, { type: "reset-zoom" }] as const) {
+        fireEvent(window, new CustomEvent("image-preview-zoom", { detail: command }));
+        expect(zoom).toHaveBeenLastCalledWith(command);
+      }
+      act(() => releaseContext());
+      expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ imagePreviewOpen: false }));
+      act(() => { releaseContext = retainImagePreviewContext(); });
+      expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ imagePreviewOpen: true }));
+      view.unmount();
+      expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ imagePreviewOpen: false }));
+      zoom.mockClear();
+      setState.mockClear();
+      fireEvent(window, new CustomEvent("image-preview-zoom", { detail: { type: "reset-zoom" } }));
+      expect(zoom).not.toHaveBeenCalled();
+      act(() => releaseContext());
+      expect(setState).not.toHaveBeenCalled();
+    } finally {
+      releaseContext();
+      releaseHandler();
+      view.unmount();
+    }
+  });
+
+  it("sends explicit default-equivalent bindings and provenance-only changes to the native menu", () => {
+    const setState = vi.fn(async () => {});
+    window.__MINICODE_RUNTIME__ = { desktop: { menu: { setState },
+      windowControls: { getState: async () => ({ isFocused: false }), onStateChanged: () => () => {} },
+      onDeepLink: () => () => {}, hideNotifications: vi.fn(async () => 0),
+    } } as never;
+    render(<Harness />);
+    expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ shortcutOverrides: [] }));
+    act(() => useAppStore.getState().setShortcutBinding("terminal", DEFAULT_SHORTCUT_BINDINGS.terminal[0]));
+    expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ shortcutOverrides: ["terminal"],
+      acceleratorBindings: expect.objectContaining({ terminal: ["Ctrl+`"] }) }));
+    const resolved = useAppStore.getState().shortcutBindings;
+    act(() => useAppStore.setState({ shortcutKeymap: [] }));
+    expect(useAppStore.getState().shortcutBindings).toBe(resolved);
+    expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ shortcutOverrides: [] }));
+    act(() => useAppStore.setState({ shortcutKeymap: [{ command: "terminal", key: DEFAULT_SHORTCUT_BINDINGS.terminal[0] }] }));
+    expect(useAppStore.getState().shortcutBindings).toBe(resolved);
+    expect(setState).toHaveBeenLastCalledWith(expect.objectContaining({ shortcutOverrides: ["terminal"] }));
+  });
+
   it("binds only an empty Popout's initial project without borrowing another window's conversation or draft", () => {
     useAppStore.setState({ isConnected: false, conversationId: null, workingDirectory: "", draft: "", workspaceComposerDrafts: {} });
     window.__MINICODE_RUNTIME__ = { windowOwnerId: "popout", initialNavigation: { conversationId: null, popout: true, workspaceRoot: "C:/PopoutProject", restoreLastConversation: true } };
@@ -415,6 +482,42 @@ describe("useDesktopEvents open actions", () => {
     act(() => useAppStore.setState({ isConnected: false, conversationId: "restored-popout", workingDirectory: "C:/RestoredProject", draft: "Kept Popout draft" }));
     act(() => useAppStore.setState({ isConnected: true }));
     expect(useAppStore.getState()).toMatchObject({ conversationId: "restored-popout", workingDirectory: "C:/RestoredProject", draft: "Kept Popout draft" });
+  });
+
+  it("opens a settings scope once after its target window owns a connected editor context and retains its draft", async () => {
+    const create = vi.fn(async () => false), switchChat = vi.fn(async () => {});
+    useAppStore.setState({ createConversation: create, requestConversationSwitch: switchChat, conversationId: null,
+      workingDirectory: "", isConnected: false, draft: "Target window authored draft" });
+    window.__MINICODE_RUNTIME__ = { windowOwnerId: "target-window", initialNavigation: { conversationId: null, settingsTarget: { scopeId: "user" } },
+      remoteHost: { id: "ssh-target", displayName: "Target host", kind: "ssh", platform: "linux", home: "/home/target", generation: "target-generation" } };
+    const before = useAppStore.getState();
+    render(<Harness />);
+    expect(settingsMocks.openTarget).not.toHaveBeenCalled();
+    act(() => useAppStore.setState({ isConnected: true }));
+    expect(settingsMocks.openTarget).not.toHaveBeenCalled();
+    act(() => useAppStore.setState({ workingDirectory: "/home/target/own-editor" }));
+    await waitFor(() => expect(settingsMocks.openTarget).toHaveBeenCalledExactlyOnceWith({
+      kind: "config", hostId: "ssh-target", workspaceRoot: null, scopeId: "user",
+    }));
+    act(() => useAppStore.setState({ isConnected: false, draft: "Later target draft" }));
+    act(() => useAppStore.setState({ isConnected: true, workingDirectory: "/home/target/other" }));
+    expect(settingsMocks.openTarget).toHaveBeenCalledOnce();
+    expect(create).not.toHaveBeenCalled(); expect(switchChat).not.toHaveBeenCalled();
+    expect(useAppStore.getState()).toMatchObject({ conversationId: null, draft: "Later target draft", messages: before.messages,
+      attachments: before.attachments, workspaceComposerDrafts: before.workspaceComposerDrafts });
+  });
+
+  it("reports the actual target-window settings open failure without replacing the draft or retrying on store updates", async () => {
+    settingsMocks.openTarget.mockRejectedValue(new Error("Target config registration was rejected"));
+    window.__MINICODE_RUNTIME__ = { initialNavigation: { conversationId: null, settingsTarget: { scopeId: "managed" } } };
+    useAppStore.setState({ conversationId: null, workingDirectory: "C:/Target owner", isConnected: true });
+    const before = useAppStore.getState();
+    render(<Harness />);
+    await waitFor(() => expect(settingsMocks.toast).toHaveBeenCalledWith("Target config registration was rejected", "error"));
+    expect(settingsMocks.openTarget).toHaveBeenCalledExactlyOnceWith({ kind: "config", hostId: "local", workspaceRoot: null, scopeId: "managed" });
+    act(() => useAppStore.setState({ draft: "Still authored" }));
+    expect(settingsMocks.openTarget).toHaveBeenCalledOnce();
+    expect(useAppStore.getState()).toMatchObject({ conversationId: null, draft: "Still authored", attachments: before.attachments });
   });
 
   it("removes native action listeners when the desktop harness unmounts", () => {
@@ -451,5 +554,53 @@ describe("useDesktopEvents open actions", () => {
     await onDeepLink?.({ id: "link-1", target: { kind: "conversation", conversationId: "conv-target" } });
     expect(useAppStore.getState().requestConversationSwitch).toHaveBeenCalledWith("conv-target");
     expect(ackDeepLink).toHaveBeenCalledWith("link-1");
+  });
+
+  it("restores saved browser workbench layout for persisted conversations on cold start and initial switch", async () => {
+    const { writeBrowserWorkbench, readBrowserWorkbench } = await import("../stores/browser-workbench");
+    writeBrowserWorkbench("persisted-cold", {
+      activeId: "tab-1",
+      tabs: [{ id: "tab-1", title: "Docs", url: "https://example.com/", draftUrl: "https://example.com/" }],
+      layout: { rightPanelOpen: true, rightPanelExpanded: false, rightStackTab: "browser", rightStackTabLocked: false },
+    });
+    writeBrowserWorkbench("persisted-switch", {
+      activeId: "tab-2",
+      tabs: [{ id: "tab-2", title: "Preview", url: "https://preview.example/", draftUrl: "https://preview.example/" }],
+      layout: { rightPanelOpen: true, rightPanelExpanded: true, rightStackTab: "browser", rightStackTabLocked: true },
+    });
+    useAppStore.setState({
+      conversationId: "persisted-cold",
+      conversations: [
+        { id: "persisted-cold", title: "Cold", updatedAt: new Date().toISOString() },
+        { id: "persisted-switch", title: "Switch", updatedAt: new Date().toISOString() },
+      ],
+      rightPanelOpen: false,
+      rightPanelExpanded: false,
+      rightStackTab: "tasks",
+      rightStackTabLocked: false,
+    });
+    render(<Harness />);
+    expect(useAppStore.getState()).toMatchObject({
+      draft: "Current unsent 中文",
+      rightPanelOpen: true,
+      rightStackTab: "browser",
+    });
+
+    act(() => {
+      useAppStore.getState().applyConversationSwitched({ conversationId: "persisted-switch" });
+    });
+    expect(useAppStore.getState()).toMatchObject({
+      conversationId: "persisted-switch",
+      rightPanelOpen: true,
+      rightPanelExpanded: true,
+      rightStackTab: "browser",
+      rightStackTabLocked: true,
+    });
+    expect(readBrowserWorkbench("persisted-switch")?.layout).toMatchObject({
+      rightPanelOpen: true,
+      rightPanelExpanded: true,
+      rightStackTab: "browser",
+      rightStackTabLocked: true,
+    });
   });
 });

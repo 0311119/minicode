@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_SHORTCUT_BINDINGS,
   findShortcutConflict,
+  findShortcutConflicts,
   formatShortcut,
   formatShortcutForDisplay,
   hasNumberShortcutConflicts,
@@ -46,6 +47,15 @@ describe("platform modifiers and the native shortcut contract", () => {
     expect(matchesShiftedShortcutVariant(fileKey({ metaKey: true, shiftKey: true }), "Mod+P")).toBe(true);
     expect(matchesShiftedShortcutVariant(fileKey({ ctrlKey: true, shiftKey: true }), "Mod+P")).toBe(false);
     expect(matchesShiftedShortcutVariant(fileKey({ ctrlKey: true, metaKey: true, shiftKey: true }), "Mod+P")).toBe(false);
+  });
+
+  it.each([
+    ["MacIntel", "Mod+Shift+G"], ["Win32", "Shift+F3"], ["Linux x86_64", "Shift+F3"],
+  ])("protects the native fixed Find Previous first chord on %s", (value, binding) => {
+    platform(value);
+    expect(findShortcutConflicts(DEFAULT_SHORTCUT_BINDINGS, "modelMenu", `${binding} A`)).toMatchObject([
+      { definition: { id: "findPrevious" }, binding, reassignable: false },
+    ]);
   });
 
   it("records macOS Control separately and exports both real modifiers in a saved combination", () => {

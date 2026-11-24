@@ -5,11 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => {
   Object.defineProperty(globalThis, "matchMedia", { configurable: true, writable: true,
     value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
-  return { send: vi.fn(), prompt: vi.fn(), confirm: vi.fn(), copy: vi.fn(), toast: vi.fn() };
+  return { send: vi.fn(), remove: vi.fn(), prompt: vi.fn(), confirm: vi.fn(), copy: vi.fn(), toast: vi.fn() };
 });
 vi.mock("../protocol/ws-outbox", () => ({
   sendClientCommand: vi.fn(() => true),
   sendClientCommandAwaitResult: mocks.send,
+  sendConversationDeleteCommand: mocks.remove,
   commandResultSucceeded: (result: { level: string }) => result.level === "success",
 }));
 vi.mock("../overlays/DialogService", () => ({ showPrompt: mocks.prompt, showConfirm: mocks.confirm }));
@@ -20,7 +21,8 @@ import { useAppStore } from "../stores";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useDesktopEvents } from "../hooks/useDesktopEvents";
 import { DEFAULT_SHORTCUT_BINDINGS } from "./keyboard-shortcuts";
-import { captureThreadActionOwner } from "./thread-actions";
+import { canExecuteThreadAction, captureThreadActionOwner, executeThreadAction, THREAD_ACTION_EVENTS } from "./thread-actions";
+import { automaticReadHolds } from "../chat/threadReadState";
 import { LS } from "../stores/shared-helpers";
 
 const KeyboardHarness = () => { useKeyboardShortcuts(); return null; };
@@ -40,13 +42,15 @@ beforeEach(() => {
   vi.clearAllMocks();
   window.__MINICODE_RUNTIME__ = undefined;
   mocks.send.mockResolvedValue({ type: "command.result", level: "success", data: {} });
+  mocks.remove.mockResolvedValue(true);
   mocks.prompt.mockResolvedValue("Renamed A");
   mocks.confirm.mockResolvedValue(true);
   mocks.copy.mockResolvedValue(true);
   useAppStore.setState({
-    shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS }, appMode: "cowork", conversationId: "A", pendingConversationSwitchId: null,
+    shortcutKeymap: [], shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS }, appMode: "cowork", conversationId: "A", pendingConversationSwitchId: null,
+    activeConversationDraftId: null,
     conversations: [
-      { id: "A", title: "Chat A", workspaceRoot: "C:/project/A", executionCwd: "C:/execution/A", updatedAt: "today" },
+      { id: "A", title: "Chat A", workspaceRoot: "C:/project/A", executionCwd: "C:/execution/A", updatedAt: "today", readState: { firstUnread: null, revision: "read-A" } },
       { id: "B", title: "Chat B", workspaceRoot: "C:/project/B", updatedAt: "today" },
     ],
     workingDirectory: "C:/visible", permissionMode: "confirm", isConnected: false, isStreaming: true, conversationStreaming: { A: true },
@@ -56,6 +60,7 @@ beforeEach(() => {
     commandPaletteOpen: false, settingsOpen: false, shortcutsHelpOpen: false, quickOpenVisible: false, skillsMarketplaceOpen: false,
     projectsOpen: false, liveArtifactsOpen: false, agentEditorOpen: false,
   });
+  automaticReadHolds.clear();
 });
 afterEach(() => { cleanup(); window.__MINICODE_RUNTIME__ = undefined; localStorage.removeItem(LS.shortcutBindings); });
 
@@ -268,5 +273,137 @@ describe("desktop thread action consumers", () => {
     useAppStore.setState({ isStreaming: false, conversationStreaming: {},
       conversations: [{ ...useAppStore.getState().conversations[0], sessionStatus: "waiting" }] });
     expect(captureThreadActionOwner()).toMatchObject({ id: "A", workspaceRoot: "C:/execution/A", isRunning: true, permissionMode: "confirm" });
+  });
+});
+
+describe("new source chat action chains", () => {
+  it("copies the actual last complete assistant code block through its physical default chord", async () => {
+    useAppStore.setState({ messages: [
+      { id: "assistant", role: "assistant", content: "```ts\nconst last = 1;\n```\n```ts\nincomplete", timestamp: 1 },
+      { id: "user", role: "user", content: "```ts\nuserText()\n```", timestamp: 2 },
+    ] });
+    render(<KeyboardHarness />);
+    fireEvent.keyDown(window, { key: ":", code: "Semicolon", ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(mocks.copy).toHaveBeenCalledExactlyOnceWith("const last = 1;", "代码块", "已复制代码块到剪贴板"));
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "A", draft: "Retain main draft" });
+  });
+
+  it.each([false, true])("deletes the captured owner with cleanup determined by real gitIsolated=%s", async gitIsolated => {
+    let finish!: (confirmed: boolean) => void;
+    mocks.confirm.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve; }));
+    useAppStore.setState({ conversations: [{ ...useAppStore.getState().conversations[0], worktreePath: "C:/worktree/A", gitIsolated },
+      useAppStore.getState().conversations[1]] });
+    const captured = captureThreadActionOwner()!;
+    expect(captured).toMatchObject({ id: "A", isWorktree: true, gitIsolated });
+    const action = executeThreadAction("deleteChat", captured);
+    expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({ title: "删除聊天？", danger: true, confirmLabel: "删除" }));
+    act(() => useAppStore.setState({ conversationId: "B", workingDirectory: "C:/project/B", draft: "Retain B draft" }));
+    await act(async () => { finish(true); await action; });
+    expect(mocks.remove).toHaveBeenCalledExactlyOnceWith({ type: "conversation.delete", conversation_id: "A", cleanup_worktree: gitIsolated });
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "B", draft: "Retain B draft" });
+    expect(useAppStore.getState().conversations.map(conversation => conversation.id)).toEqual(["A", "B"]);
+  });
+
+  it("preserves the owner and unsent content when deletion is cancelled or its existing cleanup fence rejects", async () => {
+    const captured = captureThreadActionOwner()!;
+    mocks.confirm.mockResolvedValueOnce(false);
+    await executeThreadAction("deleteChat", captured);
+    expect(mocks.remove).not.toHaveBeenCalled();
+    mocks.remove.mockResolvedValueOnce(false);
+    await executeThreadAction("deleteChat", captured);
+    expect(mocks.remove).toHaveBeenCalledOnce();
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "A", draft: "Retain main draft" });
+    expect(useAppStore.getState().conversations.map(conversation => conversation.id)).toEqual(["A", "B"]);
+  });
+
+  it("marks A unread with its captured revision and holds automatic reads while its actual acknowledgement is pending", async () => {
+    let finish!: (result: unknown) => void;
+    mocks.send.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    render(<KeyboardHarness />);
+    key("u", "shift");
+    expect(mocks.send).toHaveBeenCalledExactlyOnceWith({ type: "conversation.read_state.set", conversation_id: "A",
+      has_unread_turn: true, expected_revision: "read-A" }, "conversation.read_state.set");
+    expect(automaticReadHolds.has("A")).toBe(true);
+    expect(useAppStore.getState().conversations[0].readState).toEqual({ firstUnread: null, revision: "read-A" });
+    act(() => useAppStore.setState({ conversationId: "B", workingDirectory: "C:/project/B", draft: "Retain B draft" }));
+    await act(async () => finish({ type: "command.result", level: "success", data: {
+      readState: { firstUnread: { type: "threadStart" }, revision: "read-A-2" }, revision: 2,
+    } }));
+    expect(useAppStore.getState().conversations[0]).toMatchObject({ hasUnreadTurn: true,
+      readState: { firstUnread: { type: "threadStart" }, revision: "read-A-2" } });
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "B", draft: "Retain B draft" });
+    expect(automaticReadHolds.has("A")).toBe(true);
+  });
+
+  it("preserves a newer reader revision and reports the real unread conflict or transport error", async () => {
+    const captured = captureThreadActionOwner()!;
+    act(() => useAppStore.setState({ conversations: [{ ...useAppStore.getState().conversations[0],
+      readState: { firstUnread: null, revision: "read-newer" } }, useAppStore.getState().conversations[1]] }));
+    mocks.send.mockResolvedValueOnce({ type: "command.result", level: "error", message: "reader changed", data: {
+      reason: "readStateConflict", readState: { firstUnread: { type: "threadStart" }, revision: "stale-read" },
+    } });
+    await executeThreadAction("markThreadUnread", captured);
+    expect(mocks.toast).toHaveBeenCalledWith("reader changed", "error");
+    expect(useAppStore.getState().conversations[0].readState).toEqual({ firstUnread: null, revision: "read-newer" });
+    expect(automaticReadHolds.has("A")).toBe(true);
+    mocks.send.mockRejectedValueOnce(new Error("reader connection lost"));
+    await executeThreadAction("markThreadUnread", captureThreadActionOwner()!);
+    expect(mocks.toast).toHaveBeenCalledWith("reader connection lost", "error");
+    expect(useAppStore.getState().draft).toBe("Retain main draft");
+  });
+
+  it("does not synthesize an unread revision for a chat whose backend metadata has none", async () => {
+    useAppStore.setState({ conversations: [{ ...useAppStore.getState().conversations[0], readState: undefined }] });
+    const captured = captureThreadActionOwner()!;
+    expect(canExecuteThreadAction("markThreadUnread", captured)).toBe(false);
+    await executeThreadAction("markThreadUnread", captured);
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(automaticReadHolds.size).toBe(0);
+  });
+
+  it("opens the captured local main chat through the existing native window owner after selection changes", async () => {
+    const openConversation = vi.fn(async () => {});
+    window.__MINICODE_RUNTIME__ = { desktop: { platformInfo: { isDesktop: true, platform: "win32" },
+      windowControls: { openConversation } } } as never;
+    const captured = captureThreadActionOwner()!;
+    act(() => useAppStore.setState({ conversationId: "B", draft: "Retain B draft" }));
+    await executeThreadAction("openThreadInNewWindow", captured);
+    expect(openConversation).toHaveBeenCalledExactlyOnceWith("A");
+    for (const restriction of [{ archived: true }, { conversationType: "side_chat" as const }, { environment: "remote" as const }, { environment: "ssh" as const }]) {
+      await executeThreadAction("openThreadInNewWindow", { ...captured, ...restriction });
+    }
+    expect(openConversation).toHaveBeenCalledOnce();
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "B", draft: "Retain B draft" });
+  });
+
+  it("routes all four added preload events through their actual thread action consumers", async () => {
+    const openConversation = vi.fn(async () => {});
+    window.__MINICODE_RUNTIME__ = { desktop: { platformInfo: { isDesktop: true, platform: "win32" },
+      menu: { setState: vi.fn(async () => {}) }, windowControls: { openConversation, onStateChanged: () => () => {}, getState: async () => ({ isFocused: false }) },
+      embeddedBrowser: { onEvent: () => () => {} }, onDeepLink: () => () => {}, hideNotifications: vi.fn(async () => 0),
+    } } as never;
+    useAppStore.setState({ messages: [{ id: "assistant", role: "assistant", content: "```ts\nfromEvent()\n```", timestamp: 1 }] });
+    render(<DesktopHarness />);
+    for (const action of ["copyLastCodeBlock", "deleteChat", "markThreadUnread", "openThreadInNewWindow"] as const) {
+      fireEvent(window, new Event(THREAD_ACTION_EVENTS[action]));
+    }
+    await waitFor(() => expect(mocks.remove).toHaveBeenCalledOnce());
+    expect(mocks.copy).toHaveBeenCalledExactlyOnceWith("fromEvent()", "代码块", "已复制代码块到剪贴板");
+    expect(mocks.send).toHaveBeenCalledExactlyOnceWith({ type: "conversation.read_state.set", conversation_id: "A", has_unread_turn: true,
+      expected_revision: "read-A" }, "conversation.read_state.set");
+    expect(openConversation).toHaveBeenCalledExactlyOnceWith("A");
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "A", draft: "Retain main draft" });
+  });
+
+  it.each(["settings", "dialog"])("keeps the four added desktop events outside the active %s keyboard boundary", context => {
+    if (context === "settings") useAppStore.setState({ settingsOpen: true });
+    render(<>{context === "dialog" && <div role="dialog"><input /></div>}<DesktopHarness /></>);
+    document.querySelector<HTMLInputElement>("input")?.focus();
+    for (const action of ["copyLastCodeBlock", "deleteChat", "markThreadUnread", "openThreadInNewWindow"] as const) {
+      fireEvent(window, new Event(THREAD_ACTION_EVENTS[action]));
+    }
+    expect(mocks.copy).not.toHaveBeenCalled(); expect(mocks.send).not.toHaveBeenCalled();
+    expect(mocks.confirm).not.toHaveBeenCalled(); expect(mocks.remove).not.toHaveBeenCalled();
   });
 });

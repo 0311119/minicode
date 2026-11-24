@@ -27,6 +27,7 @@ import { useAppStore } from "../../stores";
 import { knownFilePathsForCell } from "../cells/activityCellHelpers";
 import { conversationReadingState, createConversationReadingState, TranscriptConversationReadingContext, TranscriptReadingContext, turnReadingState } from "../transcriptReadingState";
 import { McpAppInlineSlot } from "../mcp-apps/app-surfaces";
+import { OrdinaryVisualizationTranscriptScope } from "../visualizations/OrdinaryVisualizationSurface";
 import type { ToolCallRecord } from "../../lib/tool-call-reducer";
 import { AsyncUserMessage } from "./AsyncUserMessage";
 
@@ -34,17 +35,16 @@ import { AsyncUserMessage } from "./AsyncUserMessage";
 
 export const ChatTurn = memo(function ChatTurn({
   turn,
-  wide = false,
   defaultProcessExpanded,
   isTranscriptMode = false,
   readOnly = isTranscriptMode,
   allowFileRevert = !readOnly,
   conversationId,
+  sourceThreadId,
   workspaceRoot,
   onBeforeHistoryPrepend,
 }: {
   turn: ChatTurnState;
-  wide?: boolean;
   defaultProcessExpanded?: boolean;
   isTranscriptMode?: boolean;
   readOnly?: boolean;
@@ -53,6 +53,8 @@ export const ChatTurn = memo(function ChatTurn({
    * because transcript cells can be rendered while another conversation is
    * active (for example, a child-agent replay). */
   conversationId?: string;
+  /** Present only when the visualization has an explicit source transcript. */
+  sourceThreadId?: string;
   /** Workspace that owns file paths projected into this transcript. */
   workspaceRoot?: string;
   onBeforeHistoryPrepend?: () => void;
@@ -90,21 +92,23 @@ export const ChatTurn = memo(function ChatTurn({
           isTranscriptMode={readOnly}
           allowFileRevert={allowFileRevert}
           conversationId={conversationId}
+          turnId={turn.turnId}
+          sourceThreadId={sourceThreadId}
           workspaceRoot={workspaceRoot}
           knownFilePaths={knownFilePaths}
           afterContent={afterContent}
         />
       </div>
     ),
-    [conversationId, readOnly, allowFileRevert, workspaceRoot, knownFilePaths],
+    [conversationId, turn.turnId, sourceThreadId, readOnly, allowFileRevert, workspaceRoot, knownFilePaths],
   );
 
   return (
+    <OrdinaryVisualizationTranscriptScope threadId={conversationId} readOnly={readOnly}>
     <TranscriptConversationReadingContext.Provider value={conversationReading}>
     <TranscriptReadingContext.Provider key={`${conversationId ?? ""}:${turn.id}`} value={readingState}>
     <AgentTurn
       turn={agentTurn}
-      wide={wide}
       renderCell={renderCell}
       defaultProcessExpanded={defaultProcessExpanded}
       hasMoreHistory={hasMoreHistory}
@@ -119,6 +123,7 @@ export const ChatTurn = memo(function ChatTurn({
     />
     </TranscriptReadingContext.Provider>
     </TranscriptConversationReadingContext.Provider>
+    </OrdinaryVisualizationTranscriptScope>
   );
 });
 
@@ -130,6 +135,8 @@ export const HistoryCellRenderer = memo(function HistoryCellRenderer({
   isTranscriptMode = false,
   allowFileRevert = !isTranscriptMode,
   conversationId,
+  turnId,
+  sourceThreadId,
   workspaceRoot,
   knownFilePaths,
   afterContent,
@@ -139,13 +146,15 @@ export const HistoryCellRenderer = memo(function HistoryCellRenderer({
   isTranscriptMode?: boolean;
   allowFileRevert?: boolean;
   conversationId?: string;
+  turnId?: string;
+  sourceThreadId?: string;
   workspaceRoot?: string;
   knownFilePaths?: string[];
   afterContent?: React.ReactNode;
 }) {
   switch (cell.kind) {
     case "user_message":
-      return <UserMessageCell cell={cell} isTranscriptMode={isTranscriptMode} conversationId={conversationId} workspaceRoot={workspaceRoot} />;
+      return <UserMessageCell cell={cell} isTranscriptMode={isTranscriptMode} conversationId={conversationId} turnId={turnId} workspaceRoot={workspaceRoot} />;
 
     case "status_notice":
       return <StatusNoticeCell cell={cell} />;
@@ -186,6 +195,8 @@ export const HistoryCellRenderer = memo(function HistoryCellRenderer({
         cell={cell}
         isTranscriptMode={isTranscriptMode}
         conversationId={conversationId}
+        turnId={turnId}
+        sourceThreadId={sourceThreadId}
         workspaceRoot={workspaceRoot}
         knownFilePaths={knownFilePaths}
         afterContent={afterContent}

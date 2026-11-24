@@ -1,12 +1,13 @@
 import { useEffect, useId, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ArrowUp, Folder, LoaderCircle, X } from "lucide-react";
+import { ArrowUp, Folder, LoaderCircle, X } from "../lib/icons";
 import type { RemoteDirectoryEntries } from "../desktop/runtime";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { AppLanguageBridge, useI18n } from "../i18n";
 import "./RemoteDirectoryPicker.css";
 
 interface PickerOptions {
+  title?: string;
   initialDirectoryPath: string;
   platform: string;
   listDirectory(path: string | null): Promise<RemoteDirectoryEntries>;
@@ -47,8 +48,9 @@ export function showRemoteDirectoryPicker(options: PickerOptions): Promise<strin
   });
 }
 
-export function RemoteDirectoryPicker({ initialDirectoryPath, platform, listDirectory, onResult }: PickerOptions & { onResult(path: string | null): void }) {
+export function RemoteDirectoryPicker({ title, initialDirectoryPath, platform, listDirectory, onResult }: PickerOptions & { onResult(path: string | null): void }) {
   const { t: tr } = useI18n();
+  const label = title ?? tr("选择源文件夹");
   const focus = useFocusTrap(true);
   const listId = useId();
   const [directory, setDirectory] = useState(initialDirectoryPath);
@@ -89,7 +91,7 @@ export function RemoteDirectoryPicker({ initialDirectoryPath, platform, listDire
   const dismiss = () => { if (!saving) onResult(null); };
   return <div className="mc-dialog-backdrop remote-directory-backdrop" ref={focus}
     onMouseDown={event => { if (event.target === event.currentTarget) dismiss(); }}>
-    <form className="mc-dialog-panel remote-directory-dialog" role="dialog" aria-modal="true" aria-label={tr("选择源文件夹")}
+    <form className="mc-dialog-panel remote-directory-dialog" role="dialog" aria-modal="true" aria-label={label}
       onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismiss(); } }}
       onSubmit={event => {
         event.preventDefault();
@@ -99,7 +101,7 @@ export function RemoteDirectoryPicker({ initialDirectoryPath, platform, listDire
           setError(reason.message); setSaving(false);
         });
       }}>
-      <header><h3>{tr("选择源文件夹")}</h3><button type="button" className="mc-icon-btn" aria-label={tr("关闭")} disabled={saving} onClick={dismiss}><X size={16} /></button></header>
+      <header><h3>{label}</h3><button type="button" className="mc-icon-btn" aria-label={tr("关闭")} disabled={saving} onClick={dismiss}><X size={16} /></button></header>
       <div className="remote-directory-body" onBlur={event => {
         if (editing && !event.currentTarget.contains(event.relatedTarget as Node)) commitInput();
       }}>
@@ -130,7 +132,7 @@ export function RemoteDirectoryPicker({ initialDirectoryPath, platform, listDire
           {!validInput ? <p>{tr("输入完整的文件夹路径以浏览")}</p> : loading ? <p role="status">{tr("正在加载文件夹内容…")}</p>
             : error ? <p role="alert" title={error}>{tr("无法加载此文件夹")}</p>
               : entries.length === 0 ? <p>{tr("此目录中没有文件夹。")}</p>
-                : <div role="listbox" id={listId} aria-label={tr("选择源文件夹")}>{entries.map(entry => <button type="button" role="option"
+                : <div role="listbox" id={listId} aria-label={label}>{entries.map(entry => <button type="button" role="option"
                   id={`${listId}-${encodeURIComponent(entry.path)}`} key={entry.path} aria-selected={selectedPath === entry.path}
                   data-active={activePath === entry.path || selectedPath === entry.path || undefined} disabled={saving || loading}
                   onClick={() => open(entry.path)}><Folder size={16} aria-hidden="true" /><span>{entry.name}</span></button>)}</div>}

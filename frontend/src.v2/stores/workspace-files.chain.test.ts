@@ -114,7 +114,7 @@ describe("independent file tabs and persistent references", () => {
 });
 
 describe("single-click browsing reuses the scope's transient tab in place", () => {
-  it("persists the selected comparison and exact match range, replaces it in place, then clears comparison on all-files reopen", () => {
+  it("persists the selected comparison and exact match range, replaces it in place and retains comparison on same-file reopen", () => {
     const root = `${home.browserRoot}/selected`;
     const first = useAppStore.getState().openWorkspaceFileTab(home, "selected/removed.md", undefined, 3,
       { transient: true, workspaceRoot: root, comparisonTarget: { source: "commit", commitSha: "selected-commit" }, isDeleted: true,
@@ -131,10 +131,27 @@ describe("single-click browsing reuses the scope's transient tab in place", () =
       { transient: true, workspaceRoot: root, column: 2, endLine: 6, endColumn: 5 });
     const state = useAppStore.getState();
     expect(state.workspaceFileTabs[0]).toMatchObject({ id: first, path: "selected/staged.txt", workspaceRoot: root, line: 6, column: 2, endLine: 6, endColumn: 5 });
-    expect(state.workspaceFileTabs[0].comparisonTarget).toBeUndefined();
-    expect(state.workspaceFileTabs[0].isDeleted).toBeUndefined();
+    expect(state.workspaceFileTabs[0].comparisonTarget).toEqual({ source: "staged" });
+    expect(state.workspaceFileTabs[0].isDeleted).toBe(false);
     expect(state).toMatchObject({ workingDirectory: home.executionCwd, draft: "home draft" });
     expect(state.editorTabs[0]).toMatchObject({ content: "unsaved", original: "saved" });
+  });
+
+  it("retains a deleted same-file comparison, accepts an explicit new comparison and clears metadata for a different file", () => {
+    const root = `${home.browserRoot}/selected`;
+    const id = useAppStore.getState().openWorkspaceFileTab(home, "selected/removed.md", undefined, undefined,
+      { transient: true, workspaceRoot: root, comparisonTarget: { source: "commit", commitSha: "removed-at-commit" }, isDeleted: true });
+    useAppStore.getState().openWorkspaceFileTab(home, "selected/removed.md", undefined, 8, { transient: true, column: 2 });
+    expect(useAppStore.getState().workspaceFileTabs[0]).toMatchObject({ id, line: 8, column: 2, isDeleted: true,
+      workspaceRoot: root, comparisonTarget: { source: "commit", commitSha: "removed-at-commit" } });
+    useAppStore.getState().openWorkspaceFileTab(home, "selected/removed.md", undefined, undefined,
+      { comparisonTarget: { source: "unstaged" }, isDeleted: false });
+    expect(useAppStore.getState().workspaceFileTabs[0]).toMatchObject({ comparisonTarget: { source: "unstaged" }, isDeleted: false });
+    expect(useAppStore.getState().openWorkspaceFileTab(home, "next.ts", undefined, undefined, { transient: true })).toBe(id);
+    const changed = useAppStore.getState().workspaceFileTabs[0];
+    expect(changed).toMatchObject({ id, path: "next.ts" });
+    expect(changed.comparisonTarget).toBeUndefined(); expect(changed.isDeleted).toBeUndefined();
+    expect(changed.line).toBeUndefined(); expect(changed.workspaceRoot).toBeUndefined();
   });
 
   it("replaces the transient tab on the next single click and keeps its id so the viewer does not remount", () => {

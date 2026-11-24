@@ -8,17 +8,27 @@
   border: 0;
   background: transparent !important;
   box-shadow: none;
-  gap: 16px;
+  gap: 0;
+}
+
+.personalization-tab > .settings-section > .settings-section-heading {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  min-height: 46px;
+  padding-bottom: 6px;
 }
 
 .personalization-tab > .personalization-memory-section { gap: 0; }
 .personalization-memory-heading { gap: 16px; padding-bottom: 12px; }
 .personalization-memory-heading-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 2px; }
-.personalization-memory-heading-copy > .settings-section-description { font-size: var(--text-chrome); line-height: calc(18 / 13); text-wrap: balance; }
+.personalization-memory-heading-copy > .settings-section-description { color: var(--text-secondary); font-size: var(--text-chrome); font-weight: 400; line-height: 18px; text-wrap: balance; }
 .personalization-memory-learn-more { display: inline-flex; color: var(--text-info); font: inherit; text-decoration: none; }
 .personalization-memory-learn-more:hover { color: var(--text-info); }
-.personalization-host-selector { display:inline-flex; align-items:center; gap:7px; }
-.personalization-host-selector svg { flex-shrink:0; }
+.personalization-host-selector { width: max-content; max-width: 100%; flex: 0 0 auto; }
+.settings-host-icon { flex-shrink: 0; width: 16px; height: 16px; }
+.mc-select-popover .mc-select-option-content:has(.settings-host-icon) { gap: 8px; }
+.personalization-tab .settings-row-description { color: var(--text-secondary); }
 
 .personalization-memory-card,
 .personalization-instructions-entry {
@@ -39,8 +49,11 @@
 }
 
 .personalization-memory-row:last-child { border-bottom: 0; }
+.personalization-memory-row .settings-action-button[data-danger="true"] { border-color: transparent; background: var(--color-background-danger-soft-alpha); color: var(--color-text-danger-soft-alpha); }
+.personalization-memory-row .settings-action-button[data-danger="true"]:hover:not(:disabled) { border-color: transparent; background: var(--color-background-danger-soft-alpha-hover); }
 
 .personalization-instructions-entry {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -53,8 +66,12 @@
   cursor: pointer;
 }
 
-.personalization-instructions-entry:hover { background: var(--surface-hover); }
-.personalization-instructions-entry > svg { flex: 0 0 auto; width: 16px; height: 16px; color: var(--text-muted); stroke-width: var(--mc-icon-stroke); }
+.personalization-instructions-entry:is(:hover, :focus-within) { background: var(--surface-hover); }
+.personalization-instructions-entry > svg { flex: 0 0 auto; width: 16px; height: 16px; color: var(--text-primary); stroke-width: var(--mc-icon-stroke); }
+.personalization-instructions-open { position: absolute; inset: 0; padding: 0; border: 0; background: transparent; cursor: pointer; }
+.personalization-instructions-open:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.personalization-learn-more { position: relative; z-index: 1; display: inline-flex; color: var(--text-info); font: inherit; text-decoration: none; }
+.personalization-learn-more:hover { color: var(--text-info); }
 
 /* The detail page owns its heading only while this exact pane is visible. */
 .settings-center-content:has(.settings-tab-pane[data-settings-tab="personalization"]:not([hidden]) .personalization-instructions-page) > .settings-page-heading { display: none; }

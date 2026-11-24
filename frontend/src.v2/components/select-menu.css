@@ -185,6 +185,30 @@
   font-weight: var(--fw-medium);
 }
 
+.mc-select-popover[data-settings-select="true"] .mc-select-group {
+  padding: 4px 8px;
+  font-size: var(--text-chrome);
+  font-weight: var(--font-ui-weight);
+  line-height: calc(1.25 / .875);
+}
+
+.mc-select-title {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 5px 8px;
+  color: var(--text-tertiary);
+  font-size: var(--text-chrome);
+  font-weight: var(--font-ui-weight);
+  line-height: 16px;
+}
+
+.mc-select-options {
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .mc-select-option {
   width: 100%;
   min-height: 34px;

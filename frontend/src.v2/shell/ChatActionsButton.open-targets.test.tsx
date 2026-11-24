@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
@@ -11,7 +12,7 @@ vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { configurable:
   value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
 }));
 vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(),
-  isDesktop: () => true, getDesktopPreferenceTargets: mocks.preferences, desktop: () => ({ openPreferredPath: mocks.open }),
+  isDesktop: () => true, getDesktopPreferenceTargets: mocks.preferences, desktop: () => ({ preferences: sidebarWidthHost, openPreferredPath: mocks.open }),
 }));
 
 const targets = [

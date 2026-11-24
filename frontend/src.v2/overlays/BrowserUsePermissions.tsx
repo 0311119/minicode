@@ -1,0 +1,141 @@
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { SelectMenu } from "../components/SelectMenu";
+import { embeddedBrowserValidateUseOrigin, type BrowserUsePermissionValue, type BrowserUseResource, type BrowserUseSettings, type BrowserUseSettingsMutation, type BrowserUseSitePermissionValue } from "../desktop/runtime";
+import { useFocusTrap } from "../hooks/useFocusTrap";
+import { useI18n, type Translate } from "../i18n";
+import { ChevronLeft, ChevronRight, CircleAlert, Plus, Trash2, X } from "../lib/icons";
+
+const RESOURCES: BrowserUseResource[] = ["origin", "download", "upload", "webMcp", "fullCdp"];
+const RESOURCE_LABELS = { origin: "浏览", download: "下载", upload: "上传", webMcp: "网站工具", fullCdp: "调试 / CDP" } as const;
+const EMPTY_VALUES: Record<BrowserUseResource, BrowserUseSitePermissionValue> = { origin: "default", download: "default", upload: "default", webMcp: "default", fullCdp: "default" };
+type SavePermissions = (mutation: BrowserUseSettingsMutation) => Promise<void>;
+
+function permissionLabel(t: Translate, resource: BrowserUseResource, value: BrowserUseSitePermissionValue) {
+  if (value === "default") return t("使用默认");
+  if (value === "ask") return t("需要批准");
+  if (resource === "webMcp") return value === "allow" ? t("启用") : t("禁用");
+  if (value === "block") return t("阻止");
+  return resource === "fullCdp" ? t("允许") : t("始终允许");
+}
+
+function PermissionSelect({ resource, value, defaultValue, site, form, disabled, label, onChange }: {
+  resource: BrowserUseResource; value: BrowserUseSitePermissionValue; defaultValue: BrowserUsePermissionValue;
+  site?: boolean; form?: boolean; disabled: boolean; label: string; onChange: (value: BrowserUseSitePermissionValue) => void;
+}) {
+  const { t } = useI18n();
+  const supportsAsk = resource === "origin" || resource === "download" || resource === "upload";
+  const inherited = site && value === "default" && !form;
+  const unavailableAsk = site && defaultValue === "allow";
+  return <SelectMenu ariaLabel={label} className={`settings-select settings-browser-permission-select${form ? " settings-browser-permission-select-form" : ""}${inherited ? " settings-browser-permission-inherited" : ""}`} align="end" disabled={disabled} value={value}
+    selectedLabel={permissionLabel(t, resource, inherited ? defaultValue : value)} title={inherited ? t("使用默认权限") : undefined} onValueChange={value => onChange(value as BrowserUseSitePermissionValue)}>
+    {site && <option value="default">{t("使用默认")}</option>}
+    {supportsAsk && <option value="ask" disabled={unavailableAsk} title={unavailableAsk ? t("先将默认设置从“始终允许”改为其他选项，再为单个网站要求批准") : undefined}>{t("需要批准")}</option>}
+    <option value="allow">{permissionLabel(t, resource, "allow")}</option>
+    <option value="block">{permissionLabel(t, resource, "block")}</option>
+  </SelectMenu>;
+}
+
+export function BrowserUsePermissions({ settings, active, saving, onChange, onManageSites }: {
+  settings: BrowserUseSettings; active: boolean; saving: boolean; onChange: SavePermissions; onManageSites: () => void;
+}) {
+  const { t } = useI18n();
+  const [error, setError] = useState("");
+  const [addOpen, setAddOpen] = useState(false);
+  const [removeOrigin, setRemoveOrigin] = useState<string | null>(null);
+  const save = async (mutation: BrowserUseSettingsMutation) => {
+    setError("");
+    try { await onChange(mutation); }
+    catch (reason) { setError(String(reason)); }
+  };
+  return <>
+    <section className="settings-group settings-browser-group"><h3 className="settings-group-title">{t("浏览器权限")}</h3><div className="settings-card">
+      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("网站设置")}</div><div className="settings-row-description">{t("管理内置浏览器中的摄像头和麦克风权限")}</div></div><button type="button" className="settings-action-button" aria-label={t("管理网站设置")} onClick={onManageSites}>{t("管理")}</button></div>
+      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("历史记录")}</div><div className="settings-row-description">{t("选择 MiniCode 是否可访问你的内置浏览器历史记录")}</div></div><SelectMenu ariaLabel={t("浏览器历史记录权限")} className="settings-select settings-select-regular" align="end" value={settings.iabHistoryApprovalMode} disabled={saving} onValueChange={value => void save({ operation: "preferences", iabHistoryApprovalMode: value as BrowserUseSettings["iabHistoryApprovalMode"] })}><option value="alwaysAsk">{t("始终询问")}</option><option value="neverAsk">{t("始终允许")}</option><option value="disabled">{t("禁用")}</option></SelectMenu></div>
+      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("默认使用网站工具")}</div><div className="settings-row-description">{t("允许 MiniCode 发现并调用网站提供的工具（包括 WebMCP），除非你为某个站点设置了其他权限")}</div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("默认使用网站工具")} aria-checked={settings.webMcpEnabled} data-active={settings.webMcpEnabled} disabled={saving} onClick={() => void save({ operation: "preferences", webMcpEnabled: !settings.webMcpEnabled })}><span /></button></div>
+    </div></section>
+    <section className="settings-group settings-browser-group settings-browser-site-permissions">
+      <div className="settings-browser-group-heading"><div><h3 className="settings-group-title">{t("网站权限")}</h3><p className="settings-browser-permissions-description">{t("设置默认权限，并为特定网站单独配置例外")}</p></div><button type="button" className="settings-action-button settings-browser-add-site" disabled={saving} onClick={() => setAddOpen(true)}><Plus size={16} />{t("添加")}</button></div>
+      <PermissionsMatrix settings={settings} saving={saving} onChange={save} onRemove={setRemoveOrigin} />
+      <p className="settings-browser-permissions-footnote">{t("此处仅显示设置了自定义权限的网站")}</p>
+      {error && <p role="alert">{error}</p>}
+    </section>
+    <section className="settings-group settings-browser-group"><h3 className="settings-group-title">{t("开发者模式")}</h3><div className="settings-card"><div className="settings-row settings-browser-full-cdp-row"><div className="settings-row-copy"><div className="settings-browser-risk"><CircleAlert size={16} aria-hidden="true" />{t("风险升高")}</div><div className="settings-row-title">{t("启用完整 CDP 访问权限")}</div><div className="settings-row-description">{t("允许 MiniCode 在已连接的 Browser Use 会话中使用完整的 Chrome DevTools Protocol（CDP）访问权限。完整 CDP 访问权限可让 MiniCode 检查并控制敏感的浏览器内部功能，可能使你的数据面临风险。")}</div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("启用完整 CDP 访问权限")} aria-checked={settings.fullCdpAccessEnabled} data-active={settings.fullCdpAccessEnabled} disabled={saving} onClick={() => void save({ operation: "preferences", fullCdpAccessEnabled: !settings.fullCdpAccessEnabled })}><span /></button></div></div></section>
+    {active && addOpen && <AddSiteDialog settings={settings} saving={saving} onChange={onChange} onClose={() => setAddOpen(false)} />}
+    {active && removeOrigin !== null && <RemoveSiteDialog origin={removeOrigin} saving={saving} onChange={onChange} onClose={() => setRemoveOrigin(null)} />}
+  </>;
+}
+
+function PermissionsMatrix({ settings, saving, onChange, onRemove }: { settings: BrowserUseSettings; saving: boolean; onChange: SavePermissions; onRemove: (origin: string) => void }) {
+  const { t } = useI18n();
+  const table = useRef<HTMLTableElement>(null);
+  const [pageSize, setPageSize] = useState(3);
+  const [offset, setOffset] = useState(0);
+  const maxOffset = Math.max(0, RESOURCES.length - pageSize);
+  const currentOffset = Math.min(offset, maxOffset);
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setPageSize(Math.max(1, Math.min(3, Math.floor((entry.contentRect.width - 248) / 168)))));
+    observer.observe(table.current!);
+    return () => observer.disconnect();
+  }, []);
+  const page = (direction: -1 | 1) => {
+    const target = table.current!;
+    const next = Math.max(0, Math.min(maxOffset, (direction === 1 ? Math.floor(currentOffset / pageSize) + 1 : Math.ceil(currentOffset / pageSize) - 1) * pageSize));
+    target.scrollTo({ left: (target.scrollWidth - target.clientWidth) / maxOffset * next * (getComputedStyle(target).direction === "rtl" ? -1 : 1), behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+  };
+  const style = { "--browser-site-column": pageSize === 1 ? "96px" : "192px", "--browser-resource-count": Math.min(pageSize, RESOURCES.length) } as CSSProperties;
+  return <div className="settings-browser-permissions-viewport"><table ref={table} className="settings-browser-permissions-table" aria-label={t("网站权限")} data-page-size={pageSize} style={style} onScroll={event => { const target = event.currentTarget; const distance = target.scrollWidth - target.clientWidth; setOffset(distance === 0 ? 0 : Math.round(Math.abs(target.scrollLeft) / distance * maxOffset)); }}>
+    <thead><tr><th scope="col">{t("网站或模式")}</th>{RESOURCES.map(resource => <th key={resource} scope="col">{t(RESOURCE_LABELS[resource])}</th>)}<th scope="col" className="settings-browser-permissions-actions"><span className="sr-only">{t("操作")}</span>{maxOffset > 0 && <div className="settings-browser-permissions-pager"><button type="button" aria-label={t("上一组权限")} disabled={currentOffset === 0} onClick={() => page(-1)}><ChevronLeft size={16} /></button><button type="button" aria-label={t("下一组权限")} disabled={currentOffset === maxOffset} onClick={() => page(1)}><ChevronRight size={16} /></button></div>}</th></tr>
+      <tr className="settings-browser-permissions-default"><th scope="row">{t("默认")}</th>{RESOURCES.map(resource => <td key={resource}><PermissionSelect resource={resource} value={settings.defaults[resource]} defaultValue={settings.defaults[resource]} disabled={saving} label={t("默认{permission}权限", { permission: t(RESOURCE_LABELS[resource]) })} onChange={value => void onChange({ operation: "default", resource, value: value as BrowserUsePermissionValue })} /></td>)}<td className="settings-browser-permissions-actions" /></tr></thead>
+    <tbody>{settings.sites.map(site => <tr key={site.origin}><th scope="row" title={site.origin}><span>{site.origin}</span></th>{RESOURCES.map(resource => <td key={resource}><PermissionSelect resource={resource} value={site.values[resource]} defaultValue={settings.defaults[resource]} site disabled={saving} label={t("{origin} 的{permission}权限", { origin: site.origin, permission: t(RESOURCE_LABELS[resource]) })} onChange={value => void onChange({ operation: "site", origin: site.origin, values: { [resource]: value } })} /></td>)}<td className="settings-browser-permissions-actions"><button type="button" className="settings-browser-remove-site" aria-label={t("移除 {origin} 的自定义权限", { origin: site.origin })} disabled={saving} onClick={() => onRemove(site.origin)}><Trash2 size={16} /></button></td></tr>)}</tbody>
+  </table></div>;
+}
+
+function PermissionDialog({ title, description, saving, onClose, children }: { title: string; description: string; saving: boolean; onClose: () => void; children: ReactNode }) {
+  const { t } = useI18n();
+  const trap = useFocusTrap(true);
+  return createPortal(<div className="settings-browser-import-backdrop" onClick={() => { if (!saving) onClose(); }}><div ref={trap} role="dialog" aria-modal="true" aria-labelledby="browser-site-permission-title" aria-describedby="browser-site-permission-description" tabIndex={-1} className="settings-browser-import-dialog settings-browser-permission-dialog" onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!saving) onClose(); } }}>
+    <header><h2 id="browser-site-permission-title">{title}</h2><button type="button" aria-label={t("关闭")} disabled={saving} onClick={onClose}><X size={18} /></button><p id="browser-site-permission-description">{description}</p></header>{children}
+  </div></div>, document.body);
+}
+
+function AddSiteDialog({ settings, saving, onChange, onClose }: { settings: BrowserUseSettings; saving: boolean; onChange: SavePermissions; onClose: () => void }) {
+  const { t } = useI18n();
+  const [origin, setOrigin] = useState("");
+  const [validation, setValidation] = useState<{ input: string; canonicalOrigin: string | null }>({ input: "", canonicalOrigin: null });
+  const [values, setValues] = useState(EMPTY_VALUES);
+  const [moreOptions, setMoreOptions] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!origin) return;
+    let current = true;
+    void embeddedBrowserValidateUseOrigin(origin)!.then(canonicalOrigin => { if (current) setValidation({ input: origin, canonicalOrigin }); }).catch(reason => { if (current) setError(String(reason)); });
+    return () => { current = false; };
+  }, [origin]);
+  const canonicalOrigin = validation.input === origin ? validation.canonicalOrigin : null;
+  const invalid = origin.length > 0 && validation.input === origin && canonicalOrigin === null;
+  const hasChanges = RESOURCES.some(resource => values[resource] !== "default") || settings.sites.some(site => site.origin === canonicalOrigin && RESOURCES.some(resource => site.values[resource] !== "default"));
+  const requiresUnavailableApproval = RESOURCES.some(resource => values[resource] === "ask" && settings.defaults[resource] === "allow");
+  const submit = async () => {
+    setError("");
+    try { await onChange({ operation: "site", origin: canonicalOrigin!, values }); onClose(); }
+    catch (reason) { setError(String(reason)); }
+  };
+  return <PermissionDialog title={t("添加网站权限")} description={t("选择 MiniCode 在网站上拥有哪些访问权限")} saving={saving} onClose={onClose}><form className="settings-browser-permission-form" onSubmit={event => { event.preventDefault(); void submit(); }}>
+    <fieldset disabled={saving}><label><span>{t("网站")}</span><input autoFocus aria-label={t("网站")} aria-invalid={invalid} aria-describedby={invalid ? "browser-use-add-origin-error" : undefined} placeholder="https://example.com" value={origin} onChange={event => { setOrigin(event.currentTarget.value); setError(""); }} />{invalid && <span id="browser-use-add-origin-error" role="alert" className="settings-browser-invalid-origin">{t("请输入有效的网站来源，例如 https://example.com 或 https://*.example.com")}</span>}</label>
+      {(moreOptions ? RESOURCES : ["origin"] as BrowserUseResource[]).map(resource => <div key={resource} className="settings-browser-permission-field"><span>{t(RESOURCE_LABELS[resource])}</span><PermissionSelect resource={resource} value={values[resource]} defaultValue={settings.defaults[resource]} site form disabled={saving} label={t("网站的{permission}权限", { permission: t(RESOURCE_LABELS[resource]) })} onChange={value => setValues(current => ({ ...current, [resource]: value }))} /></div>)}
+      {canonicalOrigin !== null && !hasChanges && <p role="status" className="settings-browser-permissions-description">{t("这些权限与默认设置相同，添加此网站不会产生任何变化")}</p>}
+    </fieldset>{error && <p role="alert">{error}</p>}<footer>{!moreOptions && <button type="button" className="settings-browser-more-permissions" disabled={saving} onClick={() => setMoreOptions(true)}>{t("更多选项")}</button>}<button type="button" disabled={saving} onClick={onClose}>{t("取消")}</button><button type="submit" data-primary="true" disabled={saving || canonicalOrigin === null || !hasChanges || requiresUnavailableApproval}>{t("添加")}</button></footer>
+  </form></PermissionDialog>;
+}
+
+function RemoveSiteDialog({ origin, saving, onChange, onClose }: { origin: string; saving: boolean; onChange: SavePermissions; onClose: () => void }) {
+  const { t } = useI18n();
+  const [error, setError] = useState("");
+  const remove = async () => {
+    setError("");
+    try { await onChange({ operation: "remove", origin }); onClose(); }
+    catch (reason) { setError(String(reason)); }
+  };
+  return <PermissionDialog title={t("移除 {origin} 的自定义权限？", { origin })} description={t("这会将此网站的自定义权限恢复为默认设置")} saving={saving} onClose={onClose}><form className="settings-browser-permission-form" onSubmit={event => { event.preventDefault(); void remove(); }}>{error && <p role="alert">{error}</p>}<footer><button type="button" disabled={saving} onClick={onClose}>{t("取消")}</button><button type="submit" className="settings-browser-permission-remove" disabled={saving}>{t("移除")}</button></footer></form></PermissionDialog>;
+}

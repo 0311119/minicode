@@ -4,6 +4,13 @@
   gap: 40px;
 }
 
+.settings-worktrees-error {
+  margin: 0;
+  color: var(--color-text-danger, var(--state-danger));
+  font-size: var(--text-xs);
+  line-height: 16px;
+}
+
 .settings-center-main .settings-card.settings-worktrees-empty-card {
   padding: 0;
 }
@@ -14,7 +21,36 @@
   justify-content: center;
   min-height: 64px;
   padding: 0 16px;
+  font-size: var(--text-xs);
+  line-height: 16px;
   text-align: center;
+}
+
+.settings-worktrees-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 16px 12px;
+}
+
+.settings-worktrees-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-worktrees-detail-heading {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-chrome);
+  font-weight: var(--fw-medium);
+  line-height: calc(18 / 13);
+}
+
+.settings-worktrees-known-chats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .settings-worktrees-creation-select { max-width: 260px; }

@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { buildTaskPresenceSnapshot, startTaskPresenceMirror } from "./taskPresence";
@@ -6,7 +7,7 @@ import type { AppStore } from "../stores/types";
 
 const bridge = vi.hoisted(() => ({ update: vi.fn(), clear: vi.fn(), remote: false }));
 vi.mock("./runtime", () => ({
-  desktop: () => ({ taskPresence: { update: bridge.update, clear: bridge.clear } }),
+  desktop: () => ({ preferences: sidebarWidthHost, taskPresence: { update: bridge.update, clear: bridge.clear } }),
   runtime: () => bridge.remote ? { remoteHost: { id: "ssh-original" } } : {},
 }));
 

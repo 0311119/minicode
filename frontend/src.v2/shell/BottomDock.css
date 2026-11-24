@@ -14,8 +14,8 @@
   opacity: 1;
   visibility: visible;
   transition:
-    flex-basis var(--transition-normal),
-    height var(--transition-normal),
+    flex-basis var(--transition-panel),
+    height var(--transition-panel),
     opacity var(--transition-fast),
     visibility 0s linear;
 }
@@ -27,7 +27,7 @@
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
-  transition-delay: 0s, 0s, 0s, 180ms;
+  transition-delay: 0s, 0s, 0s, var(--duration-panel);
 }
 
 .mc-bottom-drawer-resize {

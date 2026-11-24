@@ -1,5 +1,5 @@
-.config-scope-select { width: fit-content; min-width: 116px; }
-.settings-section-heading-row.config-scope-toolbar { align-items: center; gap: 8px; }
+.config-scope-select { width: max-content; min-width: 0; max-width: 100%; }
+.settings-section-heading-row.config-scope-toolbar { align-items: center; box-sizing: border-box; min-height: 46px; gap: 8px; padding-bottom: 6px; }
 .config-open-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 28px; padding: 0 8px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-secondary); font: inherit; cursor: pointer; }
 .config-open-button:hover:not(:disabled) { background: var(--surface-hover); }
 .config-open-button:disabled { color: var(--text-muted); cursor: default; }

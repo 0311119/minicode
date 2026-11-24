@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { cloneElement, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { cloneElement, memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   Folder,
@@ -7,7 +7,7 @@ import {
   MoreHorizontal,
   Plus,
   SquarePen,
-} from "lucide-react";
+} from "../lib/icons";
 import { useAppStore } from "../stores";
 import type { ConversationMeta } from "../stores/types";
 import type { ClientCommand, CommandResultEvent } from "../protocol/events";
@@ -17,6 +17,7 @@ import * as wsOutbox from "../protocol/ws-outbox";
 import { canonicalWorkspacePath, workspaceDisplayName } from "../lib/workspace-display";
 import { runtimePendingUserActionLabels } from "../lib/runtime-session";
 import { SessionRow } from "./SessionRow";
+import { useProcessDisclosure } from "../agent-loop/components/useProcessDisclosure";
 import { useThreadPullRequestStatuses } from "./ThreadPullRequestBadge";
 import { PinnedConversationList } from "./PinnedConversationList";
 import { PinnedWorkspaceFiles } from "./WorkspaceFileTabs";
@@ -38,6 +39,7 @@ import { setConversationArchived } from "../chat/archiveConversation";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { useSidebarSections, type SidebarSection } from "../protocol/thread-metadata";
 import { SidebarSectionFrame, SidebarSections } from "./SidebarSections";
+import { SidebarMarqueeText } from "./SidebarMarqueeText";
 import { handoffConversationWorktree } from "../lib/handoff-worktree";
 import { fetchConversationDirectory, publishDirectoryPage } from "../protocol/conversation-directory";
 import { setThreadReadState } from "../chat/threadReadState";
@@ -791,7 +793,7 @@ export const ConversationsTab = memo(function ConversationsTab({
           ? <ProjectMarkerIcon appearance={recentWorkspaces.find(project => project.path === group.path)!.appearance} size={16} /> : collapsedGroups.has(projectKey)
           ? <Folder className="mc-workspace-folder-glyph" size={16} data-testid={`workspace-folder-closed-${projectKey}`} />
           : <FolderOpen className="mc-workspace-folder-glyph" size={16} data-testid={`workspace-folder-open-${projectKey}`} />}</span>
-        <span className="mc-workspace-label" title={group.path}>{group.label}</span>
+        <SidebarMarqueeText key={group.label} className="mc-workspace-label" title={group.path}>{group.label}</SidebarMarqueeText>
       </button>
       {!overlay && <div className="mc-workspace-actions" data-menu-open={workspaceMenu?.path === group.path || undefined}>
       <button type="button" className="mc-workspace-menu" aria-label={tr("项目操作：{name}", { name: group.label })}
@@ -799,25 +801,23 @@ export const ConversationsTab = memo(function ConversationsTab({
         onClick={event => {
           const bounds = event.currentTarget.getBoundingClientRect();
           setWorkspaceMenu(workspaceMenu?.path === group.path ? null : { path: group.path, x: bounds.left, y: bounds.bottom + 4, anchor: event.currentTarget });
-        }}><MoreHorizontal size={16} aria-hidden="true" /></button>
+        }}><MoreHorizontal size={14} aria-hidden="true" /></button>
       <button type="button" className="mc-workspace-new-session" aria-label={tr("在 {name} 中新建任务", { name: group.label })}
         title={tr("在 {name} 中新建任务", { name: group.label })} data-testid={`workspace-new-session-${projectKey}`}
-        onClick={() => startWorkspaceConversation(projectKey, group)}><SquarePen size={15} aria-hidden="true" /></button>
+        onClick={() => startWorkspaceConversation(projectKey, group)}><SquarePen size={14} aria-hidden="true" /></button>
       </div>}
     </div>
   );
   const renderWorkspaceGroup = (projectKey: string, group: WorkspaceConversationGroup, orderedConversations: TreeConversation[], binding?: SidebarDragBinding) => (
     <section aria-label={tr("工作区 {name}", { name: group.label })} style={taskSectionStyle}>
       {renderWorkspaceHeader(projectKey, group, binding)}
-      {!collapsedGroups.has(projectKey) && <div className="mc-workspace-group-body">
-        <div className="mc-workspace-group-body-inner" style={taskSectionBodyStyle}>
+      <WorkspaceGroupBody expanded={!collapsedGroups.has(projectKey)}>
           {renderSortableThreads(expandedProjects.has(projectKey) ? orderedConversations : orderedConversations.slice(0, 5), "project", group.path)}
           {(orderedConversations.length > 5 || directory?.projectCursors[projectKey]) && <button type="button" className="mc-sidebar-more-recents mc-sidebar-more-project-sessions"
             disabled={loadingDirectory === projectKey} aria-expanded={expandedProjects.has(projectKey)}
             onClick={() => directory?.projectCursors[projectKey] ? void loadDirectoryPage(projectKey) : toggleProjectExpansion(projectKey)}>
             {expandedProjects.has(projectKey) && !directory?.projectCursors[projectKey] ? tr("收起") : tr("展开显示")}</button>}
-        </div>
-      </div>}
+      </WorkspaceGroupBody>
     </section>
   );
   const sectionThreads = async (section: SidebarSection) => {
@@ -948,16 +948,17 @@ const taskSectionStyle: React.CSSProperties = {
 
 const taskSectionHeaderStyle: React.CSSProperties = {
   width: "100%",
-  minHeight: 34,
+  minHeight: "var(--mc-sidebar-row-height)",
   display: "flex",
   alignItems: "center",
   gap: 8,
-  padding: "0 8px",
+  padding: "0 0 0 8px",
   border: 0,
   borderRadius: "var(--radius-sm, 6px)",
   background: "transparent",
   color: "var(--text-primary)",
   cursor: "pointer",
+  fontFamily: "var(--font-ui)",
   fontSize: "calc(14px * var(--app-text-scale))",
   fontWeight: "var(--font-ui-weight)",
   lineHeight: 1.5,
@@ -984,3 +985,10 @@ const sidebarProjectEmptyRowStyle: React.CSSProperties = {
   ...sidebarEmptyRowStyle,
   padding: "4px 32px",
 };
+
+function WorkspaceGroupBody({ expanded, children }: { expanded: boolean; children: ReactNode }) {
+  const { mounted, element } = useProcessDisclosure(expanded);
+  return mounted ? <div ref={element} className="mc-workspace-group-body">
+    <div className="mc-workspace-group-body-inner" style={taskSectionBodyStyle}>{children}</div>
+  </div> : null;
+}

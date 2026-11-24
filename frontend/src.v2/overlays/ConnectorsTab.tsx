@@ -1,7 +1,8 @@
 import { useI18n, type Translate } from "../i18n";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { ArrowLeft, ExternalLink, Plus, Search, Trash2 } from "../lib/icons";
+import { ArrowLeft, ExternalLink, Plus, RotateCw, Search, Trash2 } from "../lib/icons";
 import { useAppStore } from "../stores";
+import { mcpServerNeedsAttention } from "../lib/mcp-status";
 import {
   commandResultSucceeded,
   LONG_COMMAND_RESULT_TIMEOUT_MS,
@@ -185,6 +186,8 @@ export const ConnectorsTab = ({ active = true, editorRequest = 0, search: extern
   const [addingServer, setAddingServer] = useState(false);
   const [pendingEnabled, setPendingEnabled] = useState<Record<string, boolean>>({});
   const [pendingRemovals, setPendingRemovals] = useState<Record<string, boolean>>({});
+  const [dirtyRestartServers, setDirtyRestartServers] = useState<string[]>([]);
+  const [restartingServers, setRestartingServers] = useState(false);
   const [authenticationStarts, setAuthenticationStarts] = useState<Record<string, boolean>>({});
   const [oauthLogins, setOAuthLogins] = useState<Record<string, OAuthLogin>>({});
   const completedLogins = useRef(new Set<string>());
@@ -196,6 +199,7 @@ export const ConnectorsTab = ({ active = true, editorRequest = 0, search: extern
     const completed = event as McpOAuthLoginCompletedEvent;
     const key = authenticationKey(completed.workspace_root, completed.name);
     completedLogins.current.add(JSON.stringify([key, completed.login_id]));
+    setDirtyRestartServers(current => current.includes(completed.name) ? current : [...current, completed.name]);
     setOAuthLogins(current => {
       if (current[key]?.loginId !== completed.login_id) return current;
       const next = { ...current };
@@ -407,6 +411,7 @@ export const ConnectorsTab = ({ active = true, editorRequest = 0, search: extern
         return;
       }
       if (result.data?.configuration_saved !== false) {
+        setDirtyRestartServers(current => current.includes(name) ? current : [...current, name]);
         showCommandFeedback(tr,
           result,
           editingServerName ? tr("已保存 MCP 服务：{v0}", { v0: name }) : tr("已添加 MCP 服务：{v0}", { v0: name }),
@@ -434,6 +439,7 @@ export const ConnectorsTab = ({ active = true, editorRequest = 0, search: extern
         { timeoutMs: LONG_COMMAND_RESULT_TIMEOUT_MS },
       );
       if (!reportCommandFailure(result, enabled ? tr("启用 MCP 服务") : tr("停用 MCP 服务"), tr("服务未返回具体原因"))) {
+        setDirtyRestartServers(current => enabled ? (current.includes(name) ? current : [...current, name]) : current.filter(item => item !== name));
         showCommandFeedback(tr, result, tr("{v0} MCP 服务：{v1}", { v0: enabled ? tr("已启用") : tr("已停用"), v1: name }));
       }
     } catch (error) {
@@ -520,14 +526,61 @@ export const ConnectorsTab = ({ active = true, editorRequest = 0, search: extern
     }
   };
 
+  const serverStatusBadge = (server: typeof mcpServers[number]): { label: string; tone: "danger" | "warning" | "muted" } | null => {
+    if (server.approvalStatus === "pending") return { label: tr("等待审批"), tone: "warning" };
+    if (server.phase === "auth_required" || server.phase === "expired") return { label: tr("需要登录"), tone: "warning" };
+    if (server.phase === "failed" || server.status === "error") return { label: tr("连接出错"), tone: "danger" };
+    if (server.phase === "reconnecting" || server.status === "reconnecting") return { label: tr("正在重连"), tone: "muted" };
+    if (server.phase === "connecting" || server.status === "starting") return { label: tr("正在连接"), tone: "muted" };
+    return null;
+  };
+  const isConnectableServer = (server: typeof mcpServers[number]) =>
+    server.enabled !== false && (server.source !== "project" || server.approvalStatus === "approved");
+  const restartTargets = Array.from(new Set(
+    mcpServers
+      .filter(server => isConnectableServer(server) && (dirtyRestartServers.includes(server.name) || mcpServerNeedsAttention(server)))
+      .map(server => server.name),
+  ));
+  const restartServers = async () => {
+    if (restartingServers || restartTargets.length === 0) return;
+    setRestartingServers(true);
+    const restarted: string[] = [];
+    try {
+      for (const name of restartTargets) {
+        try {
+          const result = await sendClientCommandAwaitResult(
+            { type: "mcp.restart", name }, "mcp.restart", { timeoutMs: LONG_COMMAND_RESULT_TIMEOUT_MS },
+          );
+          if (!reportCommandFailure(result, tr("重启"), tr("服务未返回具体原因"))) {
+            restarted.push(name);
+          }
+        } catch (error) {
+          pushToast(tr("{v0}失败：{v1}", { v0: tr("重启"), v1: operationError(tr, error) }), "error");
+        }
+      }
+      if (restarted.length > 0) {
+        setDirtyRestartServers(current => current.filter(item => !restarted.includes(item)));
+      }
+    } finally {
+      setRestartingServers(false);
+    }
+  };
   const editingServer = mcpServers.find(server => server.name === editingServerName);
   const renderServerRow = (server: typeof mcpServers[number]) => {
     const displayName = server.pluginServerName || server.name;
     const enabled = pendingEnabled[server.name] ?? (server.enabled !== false);
     const authenticating = authenticationStarts[authenticationKey(workingDirectory || "", server.name)] === true;
     const canAuthenticate = server.authStatus === "not_logged_in";
+    const statusBadge = serverStatusBadge(server);
     return <div key={server.name} className="settings-row settings-mcp-server-row">
-      <span className="settings-mcp-list-name">{displayName}</span>
+      <div className="settings-mcp-row-title">
+        <span className="settings-mcp-list-name">{displayName}</span>
+        {statusBadge && (
+          <span className="settings-mcp-status" data-tone={statusBadge.tone} title={server.lastError || statusBadge.label}>
+            {statusBadge.label}
+          </span>
+        )}
+      </div>
       {(!server.pluginId || canAuthenticate) && <div className="settings-row-control settings-mcp-server-actions">
         {canAuthenticate && <button type="button" className="settings-action-button settings-mcp-authenticate"
           disabled={authenticating} aria-busy={authenticating} aria-label={tr("登录 {v0}", { v0: displayName })}
@@ -610,11 +663,19 @@ export const ConnectorsTab = ({ active = true, editorRequest = 0, search: extern
       {(standaloneServers.length > 0 || pluginServers.length === 0) && <section className="settings-group settings-mcp-services" aria-label={tr("MCP 服务")}>
         <div className="settings-mcp-services-heading">
           <h3>{tr("服务器")}</h3>
-          {externalSearch === undefined && <div className="settings-mcp-services-actions">
-            <label className="settings-mcp-search"><Search size={15} /><input aria-label={tr("搜索 MCP 服务器")} placeholder={tr("搜索 MCP 服务器")} value={search} onChange={event => setSearch(event.target.value)} /></label>
-            {!editorOpen && <button type="button" className="settings-action-button settings-mcp-add" aria-expanded={false} aria-controls="mcp-server-editor"
-              disabled={addingServer} onClick={openNewEditor}><Plus size={14} aria-hidden="true" />{tr("添加服务")}</button>}
-          </div>}
+          <div className="settings-mcp-services-actions">
+            {restartTargets.length > 0 && (
+              <button type="button" className="settings-action-button settings-mcp-restart" disabled={restartingServers} aria-busy={restartingServers}
+                aria-label={tr("重启")} onClick={() => void restartServers()}>
+                <RotateCw size={14} className={restartingServers ? "settings-spin" : undefined} aria-hidden="true" />{tr("重启")}
+              </button>
+            )}
+            {externalSearch === undefined && <>
+              <label className="settings-mcp-search"><Search size={15} /><input aria-label={tr("搜索 MCP 服务器")} placeholder={tr("搜索 MCP 服务器")} value={search} onChange={event => setSearch(event.target.value)} /></label>
+              {!editorOpen && <button type="button" className="settings-action-button settings-mcp-add" aria-expanded={false} aria-controls="mcp-server-editor"
+                disabled={addingServer} onClick={openNewEditor}><Plus size={14} aria-hidden="true" />{tr("添加服务")}</button>}
+            </>}
+          </div>
         </div>
             <div className="settings-card settings-mcp-list">
             {standaloneServers.length === 0 && <div className="settings-row settings-mcp-empty">{query ? tr("未找到 MCP 服务器") : tr("没有已连接的 MCP 服务器")}</div>}

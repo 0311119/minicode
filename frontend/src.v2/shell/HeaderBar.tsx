@@ -5,6 +5,8 @@ import {
   Minus,
   LoaderCircle,
   Monitor,
+  PanelLeft,
+  PanelRight,
   Search,
   Square,
   Copy,
@@ -14,7 +16,6 @@ import {
   WifiOff,
   X,
 } from "../lib/icons";
-import { PanelLeft, PanelRight } from "../lib/codex-source-icons";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { desktop, isDesktop, runtime, type DesktopMenuKey, type DesktopWindowState } from "../desktop/runtime";
 import { getMacTitlebarInset } from "../desktop/platform";

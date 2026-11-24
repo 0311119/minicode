@@ -10,7 +10,8 @@ it("uses the desktop system font for UI and prose", () => {
   expect(tokens).toMatch(/--font-app:\s*-apple-system,\s*BlinkMacSystemFont,\s*"Segoe UI",\s*sans-serif;/);
   expect(tokens).toMatch(/--font-ui:\s*var\(--font-app\)/);
   expect(tokens).toMatch(/--font-prose:\s*var\(--font-app\)/);
-  expect(tokens).toMatch(/--font-mono:[^;]*Consolas[^;]*monospace/);
+  expect(tokens).toMatch(/--font-mono-default:\s*ui-monospace,\s*"SFMono-Regular",\s*"SF Mono",\s*Menlo,\s*Consolas,\s*"Liberation Mono",\s*monospace;/);
+  expect(tokens).toMatch(/--font-mono:\s*var\(--font-mono-default\);/);
 });
 
 it("ships optional faces locally with non-blocking loading", () => {

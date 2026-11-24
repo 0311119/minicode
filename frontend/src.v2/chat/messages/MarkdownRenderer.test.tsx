@@ -1011,15 +1011,23 @@ describe("MarkdownRenderer", () => {
     unsubscribe();
   });
 
-  it("shows the actual website preview icon without guessing a resource from the article URL", async () => {
-    const { container } = render(<MarkdownRenderer content={"[OpenAI article](https://unknown.example/articles/github)"} />);
-    const link = screen.getByRole("link", { name: "OpenAI article" });
-    expect(container.querySelector('.md-web-link .brand-icon')).toBeNull();
-    fireEvent.pointerEnter(link.parentElement!);
-    const preview = await screen.findByRole("tooltip", { name: "https://unknown.example/articles/github" });
-    expect(preview.querySelector('.md-website-preview-icon[data-brand="generic"] svg')).toBeTruthy();
-    expect(preview.querySelector('.brand-icon-remote')?.getAttribute('src'))
-      .toBe('https://www.google.com/s2/favicons?domain=unknown.example&sz=32');
+  it("shows a local website icon without guessing a resource from the article URL", () => {
+    vi.useFakeTimers();
+    try {
+      render(<MarkdownRenderer content={"[OpenAI article](https://unknown.example/articles/github)"} />);
+      const link = screen.getByRole("link", { name: "OpenAI article" });
+      expect(link.classList.contains("md-web-link")).toBe(true);
+      expect(link.querySelector(".brand-icon, .md-web-link-icon")).toBeNull();
+      fireEvent.pointerEnter(link.parentElement!);
+      act(() => vi.advanceTimersByTime(700));
+      const preview = screen.getByRole("tooltip", { name: "https://unknown.example/articles/github" });
+      expect(preview.querySelector('.md-website-preview-icon[data-brand="generic"] svg')).toBeTruthy();
+      expect(preview.querySelector('.brand-icon-remote')?.getAttribute('src'))
+        .toBe('https://www.google.com/s2/favicons?domain=unknown.example&sz=32');
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
   });
 
   it("keeps mail and heading links as text links without website or file icons", () => {
@@ -1031,20 +1039,30 @@ describe("MarkdownRenderer", () => {
     expect(screen.getByRole("link", { name: "Email" }).getAttribute("href")).toBe("mailto:team@example.com");
   });
 
-  it("renders descriptive external links with their actual website preview and keeps their label", async () => {
-    const { container } = render(
-      <MarkdownRenderer
-        content={"[NeurIPS 2026 官方时间表](https://neurips.cc/Conferences/2026/Dates)"}
-      />,
-    );
+  it("renders descriptive external links with a website icon in preview and keeps their label", () => {
+    vi.useFakeTimers();
+    try {
+      render(
+        <MarkdownRenderer
+          content={"[NeurIPS 2026 官方时间表](https://neurips.cc/Conferences/2026/Dates)"}
+        />,
+      );
 
-    const link = screen.getByRole("link", { name: "NeurIPS 2026 官方时间表" });
-    expect(link.getAttribute("href")).toBe("https://neurips.cc/Conferences/2026/Dates");
-    expect(link.classList.contains("md-web-link")).toBe(true);
-    expect(container.querySelector(".md-web-link .brand-icon")).toBeNull();
-    fireEvent.pointerEnter(link.parentElement!);
-    const preview = await screen.findByRole("tooltip", { name: "https://neurips.cc/Conferences/2026/Dates" });
-    expect(preview.querySelector(".brand-icon")).toBeTruthy();
+      const link = screen.getByRole("link", { name: "NeurIPS 2026 官方时间表" });
+      expect(link.getAttribute("href")).toBe("https://neurips.cc/Conferences/2026/Dates");
+      expect(link.classList.contains("md-web-link")).toBe(true);
+      expect(link.querySelector(".md-web-link-label")?.textContent).toBe("NeurIPS 2026 官方时间表");
+      expect(link.querySelector(".brand-icon")).toBeNull();
+
+      fireEvent.pointerEnter(link.parentElement!);
+      act(() => vi.advanceTimersByTime(700));
+      const preview = screen.getByRole("tooltip", { name: "https://neurips.cc/Conferences/2026/Dates" });
+      expect(preview.querySelector(".md-website-preview-icon.brand-icon")).toBeTruthy();
+      expect(preview.textContent).toContain("neurips.cc");
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
   });
 
   it("delivers each explicit Browser click for the same URL", () => {
@@ -1423,7 +1441,8 @@ describe("MarkdownRenderer", () => {
     expect(document.body.textContent).toContain("weather.com.cn");
     expect(document.body.textContent).toContain("[2]");
     expect(container.querySelectorAll("a")).toHaveLength(1);
-    expect(container.querySelector(".md-web-link .brand-icon")).toBeNull();
+    expect(container.querySelector("a.md-web-link .md-web-link-label")?.textContent).toBe("weather.com.cn");
+    expect(container.querySelector("a.md-web-link .brand-icon")).toBeNull();
     const link = screen.getByRole("link", { name: "weather.com.cn" });
     expect(link.getAttribute("href")).toBe("https://www.weather.com.cn/weather/101010100.shtml");
     fireEvent.pointerEnter(link.parentElement!);

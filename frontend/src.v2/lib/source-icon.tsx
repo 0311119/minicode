@@ -3,6 +3,22 @@ import type { LucideProps } from "lucide-react";
 
 type Artwork = { viewBox: string; body: string };
 
+/** The same registered native artwork for DOM-owned editor nodes and widgets. */
+export function createSourceIconElementFactory<Name extends string>(artwork: Readonly<Record<Name, Artwork>>) {
+  return function sourceIconElement(document: Document, name: Name, size = 16): SVGSVGElement {
+    const icon = artwork[name];
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("viewBox", icon.viewBox);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("data-source-icon", name);
+    svg.innerHTML = icon.body;
+    return svg;
+  };
+}
+
 export function createSourceIconFactory<Name extends string>(artwork: Readonly<Record<Name, Artwork>>) {
   return function sourceIcon(names: readonly Name[], mirrorX = false, mirrorY = false) {
     return forwardRef<SVGSVGElement, LucideProps>(function SourceIcon({ size = 16, absoluteStrokeWidth: _absoluteStrokeWidth, ...props }, ref) {

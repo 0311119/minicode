@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft } from "../lib/icons";
 import { desktop } from "../desktop/runtime";
 import { useI18n } from "../i18n";
 import "./GeneralTab.css";

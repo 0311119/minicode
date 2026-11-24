@@ -37,7 +37,7 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); releaseConversationReadingState(owner); });
 
-it.each(["model_final", "pending"])("streams %s store text into ChatTurn without reprojecting either side of admitted input", source => {
+it.each(["model_final", "pending"])("streams %s store text into ChatTurn without reprojecting either side of admitted input", async source => {
   seed(assistant([
     ...Array.from({ length: 64 }, (_, index) => read(`before-${index}`)), input(),
     ...Array.from({ length: 64 }, (_, index) => read(`after-${index}`)), text(source),
@@ -62,7 +62,7 @@ it.each(["model_final", "pending"])("streams %s store text into ChatTurn without
   expect(latest.activeCell).toMatchObject({ source, partialMarkdown: expect.stringContaining("word25") });
   expect(latest.finalAnswerCell).toBeNull();
   expect(screen.queryByRole("button", { name: "复制回复" })).toBeNull();
-  expect(screen.getByText("admitted-user")).toBeTruthy();
+  expect(await screen.findByText("admitted-user")).toBeTruthy();
   expect(workCells(latest)).toHaveLength(128);
   expect(workCells(latest).map(cell => cell.id)).toEqual(initial.committedCells.map(cell => cell.id));
   const disclosures = screen.getAllByRole("button", { name: /^(?:已读取文件|正在读取 after-63\.ts)$/ });
@@ -72,7 +72,7 @@ it.each(["model_final", "pending"])("streams %s store text into ChatTurn without
     fireEvent.click(button);
   }
   expect(screen.getByTitle("before-0.ts")).toBeTruthy();
-  expect(screen.getByTitle("after-63.ts")).toBeTruthy();
+  expect(await screen.findByTitle("after-63.ts")).toBeTruthy();
   expect(latest).toEqual(cold());
 });
 

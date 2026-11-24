@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { sendChatMessage, resetPendingUserMessagesForTests } from "../chat/sendChatMessage";
 import { sendClientCommandAwaitResult } from "../protocol/ws-outbox";
@@ -17,6 +18,7 @@ const runtimeMocks = vi.hoisted(() => ({
 
 vi.mock("../desktop/runtime", () => ({
   desktop: () => ({
+    preferences: sidebarWidthHost,
     pickWorkspaceDirectory: runtimeMocks.pickWorkspaceDirectory,
   }),
   pickWorkspaceDirectory: runtimeMocks.pickWorkspaceDirectory,

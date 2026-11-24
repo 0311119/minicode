@@ -37,7 +37,7 @@ const SortableSidebarRow = ({ identifier, index, count, dragging, disabled, scop
     {...listeners} onKeyDown={undefined} onPointerDown={event => {
       const target = event.target as HTMLElement;
       if ((scope === "projects" || scope === "sections" || scope === "section" && identifier.startsWith("project:"))
-        && target.closest(".mc-workspace-group-toggle") !== event.currentTarget.querySelector("button")) return;
+        && target.closest(".mc-workspace-group-toggle, .mc-sidebar-section-toggle") !== event.currentTarget.querySelector("button")) return;
       if (!target.closest(".session-row-actions, .session-row-pin, .mc-workspace-new-session, input")) listeners?.onPointerDown?.(event);
     }} onKeyDownCapture={event => {
       if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.target !== event.currentTarget.querySelector("button") || disabled) return;

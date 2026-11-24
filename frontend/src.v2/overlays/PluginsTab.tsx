@@ -2,22 +2,24 @@ import { useI18n } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  AtSign,
   Blocks,
   Check,
   ChevronDown,
   ChevronRight,
   LockKeyhole,
   Folder,
+  GitBranch,
   LoaderCircle,
   RefreshCw,
   Search,
   Settings,
   Plus,
-  PlugZap,
+  Plugin,
   Trash2,
-} from "lucide-react";
+  X,
+} from "../lib/icons";
 import { BrandIcon } from "../components/BrandIcon";
+import { McpSourceIcon } from "../lib/customize-source-icons";
 import { ContextMenu } from "../components/ContextMenu";
 import { useAppStore } from "../stores";
 import { invalidateConversationDraftSelection } from "../stores/conversation-drafts";
@@ -190,11 +192,11 @@ export function PluginSettingsToolbar({ onAddMarketplace, onAddMcpServer, busy =
   const [menu, setMenu] = useState<HTMLElement | null>(null);
   return <div className="plugin-settings-toolbar">
     <button type="button" className="settings-action-button" onClick={onBrowseDirectory ?? (() => useAppStore.getState().toggleSkillsMarketplace("settings", "plugins"))}>{t("浏览目录")}</button>
-    <button type="button" className="plugin-primary-button" disabled={busy} aria-haspopup="menu" aria-expanded={Boolean(menu)} onClick={event => setMenu(menu ? null : event.currentTarget)}>{t("添加")}<ChevronDown size={14} /></button>
-    {menu && <ContextMenu position={{ x: 0, y: 0 }} anchor={menu} onClose={() => setMenu(null)} ariaLabel={t("添加插件")} items={[
-      { label: t("创建插件"), icon: <AtSign />, disabled: true },
+    <button type="button" className="plugin-primary-button" disabled={busy} aria-haspopup="menu" aria-expanded={Boolean(menu)} onClick={event => setMenu(menu ? null : event.currentTarget)}>{t("添加")}<ChevronDown size={16} /></button>
+    {menu && <ContextMenu position={{ x: 0, y: 0 }} anchor={menu} className="plugin-add-menu" itemFontSize="var(--text-chrome)" onClose={() => setMenu(null)} ariaLabel={t("添加插件")} items={[
+      { label: t("创建插件"), icon: <Plugin />, disabled: true },
       { label: t("添加插件市场"), icon: <Plus />, onClick: onAddMarketplace },
-      { label: t("添加 MCP 服务器"), icon: <PlugZap />, onClick: onAddMcpServer },
+      { label: t("添加 MCP 服务器"), icon: <McpSourceIcon />, onClick: onAddMcpServer },
     ]} />}
   </div>;
 }
@@ -216,6 +218,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
   const operationRef = useRef<PluginOperation>("");
   const [activeOperation, setActiveOperation] = useState<PluginOperation>("");
   const [marketplaces, setMarketplaces] = useState<PluginMarketplace[]>([]);
+  const [marketplacesLoaded, setMarketplacesLoaded] = useState(false);
   const [marketplaceError, setMarketplaceError] = useState("");
   const [marketplacesLoading, setMarketplacesLoading] = useState(false);
   const [removingMarketplace, setRemovingMarketplace] = useState<MarketplaceRemoval>();
@@ -224,9 +227,13 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
   const removalOwnerActive = (target: MarketplaceRemoval) => target.api === apiBase()
     && new Headers(target.headers).get("X-MiniCode-Token") === new Headers(authHeaders()).get("X-MiniCode-Token");
   const [query, setQuery] = useState("");
+  const catalogSearchInput = useRef<HTMLInputElement>(null);
+  const catalogHeaderRef = useRef<HTMLDivElement>(null);
+  const [catalogHeaderScrolled, setCatalogHeaderScrolled] = useState(false);
   const [directory, setDirectory] = useState<"public" | "personal">("public");
   const [marketplaceDialogOpen, setMarketplaceDialogOpen] = useState(false);
-  const [addMenu, setAddMenu] = useState<{ x: number; y: number } | null>(null);
+  const [addMenu, setAddMenu] = useState<HTMLElement | null>(null);
+  const selectedCategoryId = useAppStore(state => state.skillsMarketplaceSelectedCategoryId);
   const marketplaceRequestRef = useRef<AbortController | null>(null);
   const [detail, setDetail] = useState<{ id: string; installed?: PluginEntry; catalog?: CatalogPlugin; source?: PluginMarketplace } | null>(null);
   const [skillDetailPath, setSkillDetailPath] = useState<string | null>(null);
@@ -246,30 +253,45 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     } else state.addPanel({ id: "main-chat", kind: "chat", label: t("对话") });
     window.requestAnimationFrame(() => window.dispatchEvent(new Event("composer:focus")));
   };
-  const selectedCategoryId = useAppStore(state => state.skillsMarketplaceSelectedCategoryId);
   const requestedPluginId = useAppStore(state => state.skillsMarketplaceSelectedPluginId);
   const [runtimeWarnings, setRuntimeWarnings] = useState<string[]>([]);
   const detailRef = useRef<HTMLElement>(null);
   const detailTrigger = useRef<HTMLElement | null>(null);
-  const openDetail = (next: NonNullable<typeof detail>) => { detailTrigger.current = document.activeElement as HTMLElement; setDetail(next); };
+  const openDetail = (next: NonNullable<typeof detail>) => {
+    detailTrigger.current = document.activeElement as HTMLElement;
+    setDetail(next);
+    if (catalog) useAppStore.setState({ skillsMarketplaceSelectedPluginId: next.id });
+  };
   useEffect(() => {
-    if (!catalog || !active || !requestedPluginId) return;
+    if (!catalog || !active) return;
+    if (!requestedPluginId) { setDetail(null); return; }
+    if (detail?.id === requestedPluginId) return;
     const installed = plugins.find(plugin => (plugin.id || plugin.name) === requestedPluginId);
     if (installed) {
       openDetail({ id: requestedPluginId, installed });
-      useAppStore.setState({ skillsMarketplaceSelectedPluginId: null });
       return;
     }
     for (const source of marketplaces) {
       const entry = source.plugins.find(plugin => plugin.id === requestedPluginId);
       if (entry) {
         openDetail({ id: requestedPluginId, catalog: entry, source });
-        useAppStore.setState({ skillsMarketplaceSelectedPluginId: null });
         return;
       }
     }
-  }, [catalog, active, requestedPluginId, plugins, marketplaces]);
-  const closeDetail = () => { setDetail(null); window.requestAnimationFrame(() => detailTrigger.current?.focus()); };
+  }, [catalog, active, requestedPluginId, detail?.id, plugins, marketplaces]);
+  const closeDetail = () => {
+    setDetail(null);
+    if (catalog) useAppStore.setState({ skillsMarketplaceSelectedPluginId: null });
+    window.requestAnimationFrame(() => detailTrigger.current?.focus());
+  };
+  const returnToDirectory = () => {
+    useAppStore.setState({ skillsMarketplaceSelectedPluginId: null, skillsMarketplaceSelectedCategoryId: null });
+    closeDetail();
+  };
+  const selectDirectory = (next: "public" | "personal") => {
+    setDirectory(next);
+    useAppStore.setState({ skillsMarketplaceSelectedCategoryId: null });
+  };
   useEffect(() => { if (detail) detailRef.current?.focus(); }, [detail]);
   useEffect(() => { if (searchTarget === "插件来源" || searchTarget === "添加插件市场") setMarketplaceDialogOpen(true); }, [searchTarget]);
   useEffect(() => { if (marketplaceRequest > 0) setMarketplaceDialogOpen(true); }, [marketplaceRequest]);
@@ -295,6 +317,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       const payload = await response.json() as { marketplaces: PluginMarketplace[] };
       if (!controller.signal.aborted && workspaceRootsEqual(workspaceRoot, useAppStore.getState().workingDirectory)) {
         setMarketplaces(payload.marketplaces);
+        setMarketplacesLoaded(true);
         onMarketplacesChange?.(payload.marketplaces.filter(source => !source.isBuiltIn && source.isConfigured !== false).length);
         return true;
       }
@@ -381,7 +404,9 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     }
   }, [readPluginSettings, workingDirectory, onPluginsChange]);
 
-  useEffect(() => { setPlugins([]); setMarketplaces([]); setMarketplaceError(""); setDetail(null); setRuntimeWarnings([]); }, [workingDirectory]);
+  useEffect(() => {
+    setPlugins([]); setMarketplaces([]); setMarketplacesLoaded(false); setMarketplaceError(""); setDetail(null); setRuntimeWarnings([]);
+  }, [workingDirectory]);
 
   useEffect(() => {
     if (loadInventory) { void refresh(); void loadMarketplaces(); }
@@ -489,11 +514,13 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
   const filteredPlugins = useMemo(() => plugins.filter((plugin) => !q || `${plugin.name} ${plugin.displayName} ${plugin.description}`.toLocaleLowerCase().includes(q)), [plugins, q]);
   const installedPluginIds = useMemo(() => new Set(plugins.map(plugin => plugin.id || plugin.name)), [plugins]);
   const directorySources = useMemo(() => marketplaces.filter(source => (source.directory ?? "personal") === directory), [marketplaces, directory]);
+  const directoryTabs = useMemo<readonly ("public" | "personal")[]>(() => {
+    const showPersonal = directory === "personal" || !marketplacesLoaded || marketplaces.some(source => (source.directory ?? "personal") === "personal" && (source.plugins.length > 0 || Boolean(source.error)));
+    return showPersonal ? ["public", "personal"] : ["public"];
+  }, [directory, marketplaces, marketplacesLoaded]);
   const catalogSections = useMemo(() => {
     const sections = new Map<string, { title: string; items: { plugin: CatalogPlugin; source: PluginMarketplace }[] }>();
     for (const source of directorySources) for (const plugin of source.plugins) {
-      if (q && ![plugin.name, plugin.description, plugin.interface?.displayName, plugin.interface?.shortDescription,
-        plugin.interface?.category, plugin.category, marketplaceName(source)].filter(Boolean).join(" ").toLocaleLowerCase().includes(q)) continue;
       const title = directory === "personal" ? marketplaceName(source) : plugin.interface?.category || plugin.category || marketplaceName(source);
       const key = directory === "personal" ? source.name : title;
       let section = sections.get(key);
@@ -501,22 +528,32 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       section.items.push({ plugin, source });
     }
     return Array.from(sections, ([id, section]) => ({ id, ...section }));
-  }, [directorySources, directory, q]);
+  }, [directorySources, directory]);
+  const selectedCategory = catalogSections.find(section => section.id === selectedCategoryId);
   const visibleCatalogSections = selectedCategoryId === null ? catalogSections : catalogSections.filter(section => section.id === selectedCategoryId);
+  const catalogItems = visibleCatalogSections.flatMap(section => section.items).filter(({ plugin, source }) => !q || [
+    plugin.name, plugin.description, plugin.interface?.displayName, plugin.interface?.shortDescription,
+    plugin.interface?.category, plugin.category, marketplaceName(source),
+  ].filter(Boolean).join(" ").toLocaleLowerCase().includes(q));
   const selectedMarketplace = directory === "personal" ? directorySources.find(source => source.name === selectedCategoryId) : undefined;
-  const categoryTitle = selectedMarketplace ? marketplaceName(selectedMarketplace) : undefined;
+  const categoryTitle = selectedCategory?.title || (selectedMarketplace ? marketplaceName(selectedMarketplace) : undefined);
+  const catalogOrigin = (source: PluginMarketplace) => {
+    const Icon = source.source.source === "git" || source.source.source === "github" ? GitBranch
+      : ["directory", "local", "file"].includes(source.source.source) ? Folder : null;
+    return Icon && <span className="plugin-catalog-origin" role="img" aria-label={marketplaceName(source)} title={marketplaceName(source)}><Icon size={16} aria-hidden="true" /></span>;
+  };
   const catalogLogo = (plugin: CatalogPlugin, size: number) => {
     const asset = resolvedTheme === "dark" ? plugin.iconDarkAsset || plugin.iconAsset : plugin.iconAsset;
     if (asset) return <img className="plugin-catalog-asset" src={new URL(asset, document.baseURI).href} width={size} height={size} alt="" />;
     const variant = resolvedTheme === "dark" && plugin.iconVariants?.includes("logo-dark") ? "logo-dark" : plugin.iconVariant;
     const localIcon = plugin.path && variant ? pluginAssetResourceUrlWithToken(plugin.path, variant, undefined, workingDirectory) : undefined;
     return <BrandIcon value={plugin.interface?.displayName || plugin.name} inferBrand={false} fallback="plugin" size={size}
-      fallbackIcon={<span className="plugin-icon-initial">{(plugin.interface?.displayName || plugin.name).slice(0, 1).toLocaleUpperCase()}</span>}
+      fallbackIcon={<Plugin size={size} aria-hidden="true" />}
       iconUrl={resolvedTheme === "dark" ? plugin.iconDarkUrl || plugin.iconUrl || localIcon : plugin.iconUrl || localIcon} />;
   };
   const pluginLogo = (plugin: PluginEntry, size: number) => {
     return <BrandIcon value={plugin.displayName || plugin.name} inferBrand={false} size={size}
-      fallbackIcon={<span className="plugin-icon-initial">{(plugin.displayName || plugin.name).slice(0, 1).toLocaleUpperCase()}</span>}
+      fallbackIcon={<Plugin size={size} aria-hidden="true" />}
       iconUrl={resolvedTheme === "dark" && plugin.iconVariants?.includes("logo-dark")
         ? pluginAssetResourceUrlWithToken(plugin.path, "logo-dark") : plugin.iconUrl} websiteUrl={plugin.websiteUrl} />;
   };
@@ -555,6 +592,23 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     } finally {
       setSavingName(""); endOperation("install");
     }
+  };
+
+  const renderCatalogPlugin = ({ plugin, source }: { plugin: CatalogPlugin; source: PluginMarketplace }) => {
+    const installed = installedPluginIds.has(plugin.id);
+    const title = plugin.interface?.displayName || plugin.name;
+    const installing = activeOperation === "install" && savingName === plugin.id;
+    return <article className="plugin-discover-row" key={`${source.name}:${plugin.id}`} aria-busy={installing}>
+      <button type="button" className="plugin-catalog-open" aria-label={`查看插件详情 ${plugin.id}`} onClick={() => openDetail({ id: plugin.id, catalog: plugin, source })}>
+        <span className="plugin-catalog-logo">{catalogLogo(plugin, 34)}</span>
+        <span className="plugin-catalog-copy"><span className="plugin-catalog-title"><span>{title}</span>{catalogOrigin(source)}</span>
+          <span className="plugin-catalog-description" title={plugin.load_error || plugin.installation?.reason || plugin.description}>{plugin.load_error || plugin.interface?.shortDescription || plugin.description}</span>
+        </span>
+      </button>
+      <button type="button" className="plugin-catalog-install skills-icon-button" disabled={busy || installed || Boolean(plugin.load_error) || plugin.installation?.available === false}
+        title={plugin.installation?.reason || plugin.load_error || (installed ? t("已安装") : t("安装插件"))}
+        onClick={() => void installPlugin(plugin, source.name)} aria-label={`安装插件 ${plugin.id}`}>{installing ? <LoaderCircle className="settings-spin" /> : installed ? <Check /> : <Plus />}</button>
+    </article>;
   };
 
   const upgradeMarketplace = async (name: string) => {
@@ -659,7 +713,15 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
   };
 
   return (
-    <div className={catalog ? "plugins-catalog" : "plugins-settings"}>
+    <div className={catalog ? "plugins-catalog" : "plugins-settings"} onScroll={catalog ? event => {
+      const page = event.currentTarget;
+      const header = catalogHeaderRef.current;
+      if (!header) return;
+      const pageTop = page.getBoundingClientRect().top;
+      const headerTop = header.getBoundingClientRect().top;
+      setCatalogHeaderScrolled(page.scrollTop > 0 && headerTop <= pageTop + parseFloat(getComputedStyle(header).top));
+      header.style.setProperty("--plugin-catalog-header-top-inset", `${Math.max(0, pageTop - headerTop)}px`);
+    } : undefined}>
       {managedView === "marketplaces" ? <MarketplaceSettings marketplaces={marketplaces} search={search || ""} loading={marketplacesLoading}
         error={marketplaceError} busy={busy} upgrading={upgradingMarketplace} onRetry={() => void loadMarketplaces()} onUpgrade={source => void upgradeMarketplace(source.name)} onRemove={openMarketplaceRemoval} /> : <>
       {detail && (() => {
@@ -704,7 +766,8 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
         return <section ref={detailRef} tabIndex={-1} className="plugin-detail-page" aria-label={t("插件详情")} onKeyDown={(event) => {
           if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeDetail(); }
         }}>
-          <nav className="plugin-detail-breadcrumb" aria-label={t("插件位置")}><button type="button" className="plugin-detail-back" aria-label={t("返回插件列表")} onClick={closeDetail}>{t("插件")}<ChevronDown size={14} /></button><span>{name}</span></nav>
+          <nav className="plugin-detail-breadcrumb" aria-label={t("插件位置")}><button type="button" className="plugin-detail-back" aria-label={t("返回插件列表")} onClick={catalog ? returnToDirectory : closeDetail}>{t("插件")}<ChevronRight size={14} /></button>
+            {catalog && categoryTitle && <button type="button" className="plugin-detail-back" onClick={closeDetail}>{categoryTitle}<ChevronRight size={14} /></button>}<span>{name}</span></nav>
           <div className="plugin-detail-heading"><div className="plugin-detail-identity">{installed ? pluginLogo(installed, 48) : entry ? catalogLogo(entry, 48) : null}<div><h2>{name}</h2>{shortDescription && <span>{shortDescription}</span>}{installed && <span>{t(status)}{installed.version ? ` · ${installed.version}` : ""}</span>}</div></div>
             {installed ? <button type="button" className="plugin-primary-button plugin-detail-try" disabled={busy || installed.feature_disabled || Boolean((installed.policy_managed || installed.user_config_writable === false) && !installed.enabled)} onClick={() => installed.enabled ? tryPlugin(installed, name) : void setPluginEnabled(installed, true)}>{installed.enabled ? t("立即试用") : t("启用插件")}</button>
               : entry && detail.source && <button type="button" className="plugin-primary-button plugin-detail-try" disabled={busy || Boolean(entry.load_error) || entry.installation?.available === false}
@@ -773,28 +836,49 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
         return toolbarHost ? createPortal(toolbar, toolbarHost) : toolbar;
       })()}
       {catalog && <>
-        {categoryTitle && <nav className="plugin-detail-breadcrumb" aria-label={t("插件位置")}><button type="button" className="plugin-detail-back" aria-label={t("返回插件列表")} onClick={() => useAppStore.setState({ skillsMarketplaceSelectedCategoryId: null })}>{t("插件")}<ChevronRight size={14} /></button><span>{categoryTitle}</span></nav>}
+        {categoryTitle && <nav className="plugin-category-navigation" aria-label={t("插件位置")}>
+          <button type="button" className="plugin-detail-back" aria-label={t("返回插件列表")} onClick={returnToDirectory}>{t("插件")}<ChevronRight size={14} /></button><span>{categoryTitle}</span>
+        </nav>}
+        <div ref={catalogHeaderRef} className="plugin-catalog-header-shell" data-scrolled={catalogHeaderScrolled || undefined}>
         <header className="plugin-catalog-page-header">
-          <div className="skills-page-heading"><h1>{categoryTitle || t("插件")}</h1><p>{t("连接插件，让 MiniCode 在你的各类工具中协同工作")}</p></div>
+          <h1>{categoryTitle || t("插件")}</h1>
           <div className="plugin-catalog-toolbar">
-            <label className="skills-search"><Search aria-hidden="true" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("搜索插件")} aria-label={t("搜索插件")} /></label>
-            <button type="button" className="skills-icon-button" disabled={busy || marketplacesLoading} onClick={() => { void refresh({ showToast: true }); void loadMarketplaces(); }} aria-label={t("刷新插件")} title={t("刷新插件")}><RefreshCw className={loading || marketplacesLoading ? "settings-spin" : undefined} /></button>
-            <button type="button" className="skills-icon-button" onClick={() => openSettings("plugins")} aria-label={t("插件设置")} title={t("插件设置")}><Settings /></button>
-            <button type="button" className="skills-create-button" disabled={busy} aria-haspopup="menu" aria-expanded={Boolean(addMenu)} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setAddMenu({ x: rect.right - 200, y: rect.bottom + 4 }); }}>{t("添加")}<ChevronDown /></button>
+            <div className="skills-search"><Search aria-hidden="true" /><input ref={catalogSearchInput} type="text" autoComplete="off" value={query} onChange={(event) => {
+              setQuery(event.target.value);
+              if (directory === "personal" && event.target.value.length > 0) useAppStore.setState({ skillsMarketplaceSelectedCategoryId: null });
+            }} placeholder={t("搜索插件")} aria-label={t("搜索插件")} />
+              {query.length > 0 && <button type="button" className="plugin-search-clear" aria-label={t("清除搜索")} onClick={() => { catalogSearchInput.current?.focus(); setQuery(""); }}><X size={16} /></button>}
+            </div>
+            <div className="plugin-catalog-actions">
+              <button type="button" className="skills-icon-button" disabled={busy || marketplacesLoading} onClick={() => { void refresh({ showToast: true }); void loadMarketplaces(); }} aria-label={t("刷新插件")} title={t("刷新插件")}><RefreshCw className={loading || marketplacesLoading ? "settings-spin" : undefined} /></button>
+              <button type="button" className="skills-icon-button" onClick={() => openSettings("plugins")} aria-label={t("插件设置")} title={t("插件设置")}><Settings /></button>
+              <button type="button" className="skills-create-button" disabled={busy} aria-haspopup="menu" aria-expanded={Boolean(addMenu)} onClick={(event) => setAddMenu(addMenu ? null : event.currentTarget)}>{t("添加")}<ChevronDown /></button>
+            </div>
           </div>
         </header>
-        <div className="plugin-directory-tabs skills-scope-tabs" role="tablist" aria-label={t("插件目录")} onKeyDown={event => {
-          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-          event.preventDefault();
-          const next = event.key === "Home" ? "public" : event.key === "End" ? "personal" : directory === "public" ? "personal" : "public";
-          setDirectory(next); useAppStore.setState({ skillsMarketplaceSelectedCategoryId: null }); event.currentTarget.querySelector<HTMLButtonElement>(`[data-directory="${next}"]`)?.focus();
-        }}>
-          {(["public", "personal"] as const).map(value => <button type="button" key={value} role="tab" data-directory={value} id={`plugin-directory-${value}`} aria-controls="plugin-directory-results"
-            aria-selected={directory === value} tabIndex={directory === value ? 0 : -1} onClick={() => { setDirectory(value); useAppStore.setState({ skillsMarketplaceSelectedCategoryId: null }); }}>{value === "public" ? t("公开") : t("个人")}</button>)}
         </div>
+        {!categoryTitle && <div className="plugin-catalog-subtitle"><p>{t("连接插件，让 MiniCode 在你的各类工具中协同工作")}</p></div>}
+        {!q && selectedCategoryId === null && <div className="plugin-directory-tabs" role="tablist" aria-label={t("插件目录")} onWheel={event => {
+          const delta = event.deltaX || event.deltaY;
+          if (delta !== 0) event.currentTarget.scrollLeft += delta;
+        }} onKeyDown={event => {
+          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+          const current = tabs.findIndex(button => button === event.target);
+          if (current < 0 || tabs.length === 0) return;
+          event.preventDefault(); event.stopPropagation();
+          const rtl = getComputedStyle(event.currentTarget).direction === "rtl";
+          const index = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+            : (current + (event.key === (rtl ? "ArrowLeft" : "ArrowRight") ? 1 : -1) + tabs.length) % tabs.length;
+          tabs[index].focus();
+          tabs[index].scrollIntoView({ block: "nearest", inline: "nearest" });
+          selectDirectory(directoryTabs[index]);
+        }}>
+          {directoryTabs.map(value => <button type="button" key={value} role="tab" data-directory={value} id={`plugin-directory-${value}`} aria-controls="plugin-directory-results"
+            aria-selected={directory === value} tabIndex={directory === value ? 0 : -1} onClick={() => selectDirectory(value)}>{value === "public" ? t("公开") : t("个人")}</button>)}
+        </div>}
       </>}
-      {(!catalog || plugins.length > 0 || loadError) && <section className={catalog ? "plugin-catalog-section" : "settings-group plugin-settings-group"}>
-        {catalog && <div className="settings-section-heading"><h3 className="settings-section-title">{t("已安装插件")}</h3></div>}
+      {!catalog && <section className="settings-group plugin-settings-group">
         {loadError && (
           <div className="plugin-load-error" role="alert">
             <div><strong>插件设置加载失败。</strong><code>{loadError}</code></div>
@@ -802,14 +886,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
           </div>
         )}
 
-        {catalog && plugins.length > 0 ? <div className="plugin-installed-strip" aria-label={t("已安装插件")}>
-          {filteredPlugins.map((plugin) => <button type="button" key={plugin.id || plugin.name} className="plugin-installed-tile" disabled={busy}
-            data-enabled={plugin.enabled} title={`${plugin.displayName || plugin.name} · ${plugin.enabled ? t("已启用") : t("已停用")}`}
-            aria-label={`管理插件 ${plugin.id || plugin.name}`} onClick={() => openDetail({ id: plugin.id || plugin.name, installed: plugin })}>
-            {pluginLogo(plugin, 32)}<span>{plugin.displayName || plugin.name}</span>
-          </button>)}
-          {filteredPlugins.length === 0 && <p className="plugin-section-description">没有匹配的已安装插件。</p>}
-        </div> : <div className="plugin-local-list">
+        <div className="plugin-local-list">
           {filteredPlugins.map((plugin) => {
             const pluginKey = plugin.id || plugin.name;
             const saving = savingName === pluginKey;
@@ -828,14 +905,6 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
                 <div className="plugin-local-copy">
                   <div className="plugin-local-title">
                     <button type="button" className="plugin-detail-link" aria-label={`查看插件详情 ${pluginKey}`} onClick={() => openDetail({ id: pluginKey, installed: plugin })}>{displayName}</button>
-                    {catalog && <span className="plugin-local-state">
-                      {saving
-                        ? activeOperation === "remove" ? "正在卸载…" : "正在更新…"
-                        : plugin.load_errors?.length ? t("加载失败")
-                        : plugin.policy_managed
-                          ? plugin.enabled ? "策略启用" : "策略停用"
-                          : plugin.enabled ? t("已启用") : t("已停用")}
-                    </span>}
                     {plugin.policy_managed && (
                       <span className="plugin-policy-lock" title="此插件状态由组织策略管理" aria-label="组织策略锁定">
                         <LockKeyhole aria-hidden="true" />
@@ -843,14 +912,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
                     )}
                   </div>
                   <p title={plugin.longDescription || description}>{description}</p>
-                  {catalog && plugin.marketplace && <span className="plugin-origin">{plugin.marketplace}</span>}
                   {(plugin.load_errors?.length ?? 0) > 0 && <p className="plugin-runtime-error" role="status">{pluginErrorText(plugin)}</p>}
-                  {catalog && (plugin.developerName || (plugin.capabilities?.length ?? 0) > 0) && (
-                    <small>{[
-                      plugin.developerName ? `开发者：${plugin.developerName}` : "",
-                      ...(plugin.capabilities ?? []).slice(0, 3),
-                    ].filter(Boolean).join(" · ")}</small>
-                  )}
                 </div>
                 <label className="plugin-switch">
                   <input
@@ -877,38 +939,38 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
               <p>{t("从插件市场浏览并安装插件。")}</p>
             </div>
           )}
-        </div>}
+        </div>
       </section>}
       {!catalog && marketplaceError && <div className="plugin-load-error" role="alert" aria-label={t("插件来源加载失败")}><span>{marketplaceError}</span><button type="button" onClick={() => void loadMarketplaces()}>{t("重试来源")}</button></div>}
 
-      {catalog && <section className="plugin-marketplace-catalog" id="plugin-directory-results" role="tabpanel" aria-labelledby={`plugin-directory-${directory}`}>
+      {catalog && <div className="plugin-catalog-body"><section className="plugin-marketplace-catalog" id="plugin-directory-results"
+        role={q || selectedCategoryId !== null ? "region" : "tabpanel"} aria-labelledby={!q && selectedCategoryId === null ? `plugin-directory-${directory}` : undefined}
+        aria-label={q || selectedCategoryId !== null ? categoryTitle || t("插件目录") : undefined}>
+        {loadError && <div className="plugin-load-error" role="alert"><div><strong>插件设置加载失败。</strong><code>{loadError}</code></div><button type="button" onClick={() => void refresh({ showToast: true })} disabled={busy}>{t("重试")}</button></div>}
         {marketplaceError && <div className="plugin-load-error" role="alert" aria-label="插件来源加载失败"><span>{marketplaceError}</span><button type="button" onClick={() => void loadMarketplaces()}>重试来源</button></div>}
         {directorySources.filter(source => source.error).map(source => <div className="plugin-load-error" role="alert" key={source.name}><span>{marketplaceName(source)}：{source.error}</span><button type="button" disabled={busy} onClick={() => void upgradeMarketplace(source.name)}>{t("重试")}</button></div>)}
         {marketplacesLoading && marketplaces.length === 0 && <div className="plugin-empty" role="status">{t("正在加载插件…")}</div>}
-        {visibleCatalogSections.map(section => <section className="plugin-source-catalog" key={section.id} aria-label={section.title}>
-          <div className="plugin-catalog-heading"><h3>{section.title}</h3></div>
-            <div className="plugin-discover-grid">{section.items.map(({ plugin, source }) => {
-              const installed = installedPluginIds.has(plugin.id);
-              const title = plugin.interface?.displayName || plugin.name;
-              const installing = activeOperation === "install" && savingName === plugin.id;
-              return <article className="plugin-discover-row" key={`${source.name}:${plugin.id}`} aria-busy={installing}>
-                <button type="button" className="plugin-catalog-open plugin-detail-link" aria-label={`查看插件详情 ${plugin.id}`} onClick={() => openDetail({ id: plugin.id, catalog: plugin, source })}>
-                  <span className="plugin-local-icon">{catalogLogo(plugin, 32)}</span>
-                  <span className="plugin-local-copy"><span className="plugin-local-title"><span>{title}</span><Folder size={14} aria-hidden="true" /></span><span className="plugin-section-description" title={plugin.load_error || plugin.installation?.reason || plugin.description}>{plugin.load_error || plugin.interface?.shortDescription || plugin.description}</span></span>
-                </button>
-                <button type="button" className="plugin-catalog-install skills-icon-button" disabled={busy || installed || Boolean(plugin.load_error) || plugin.installation?.available === false}
-                  title={plugin.installation?.reason || plugin.load_error || (installed ? t("已安装") : t("安装插件"))}
-                  onClick={() => void installPlugin(plugin, source.name)} aria-label={`安装插件 ${plugin.id}`}>{installing ? <LoaderCircle className="settings-spin" /> : installed ? <Check /> : <Plus />}</button>
-              </article>;
-            })}</div>
-          </section>)}
-        {!marketplacesLoading && !marketplaceError && visibleCatalogSections.length === 0 && <div className="plugin-empty" role="status"><strong>{t("没有找到插件")}</strong>
+        {q || selectedCategoryId !== null ? <div className="plugin-discover-grid">{catalogItems.map(renderCatalogPlugin)}</div> : catalogSections.map(section => {
+          const remaining = section.items.slice(6);
+          const previewPlugins = remaining.filter(({ plugin }) => plugin.iconAsset || plugin.iconDarkAsset || plugin.iconUrl || plugin.iconDarkUrl || (plugin.path && (plugin.iconVariant || plugin.iconVariants?.length))).slice(0, 3);
+          return <section className="plugin-source-catalog" key={section.id} aria-label={section.title}>
+            <div className="plugin-catalog-heading"><h3>{directory === "public"
+              ? <button type="button" onClick={() => useAppStore.setState({ skillsMarketplaceSelectedCategoryId: section.id })}>{section.title}<ChevronRight size={16} /></button>
+              : section.title}</h3></div>
+            <div className="plugin-discover-grid">{section.items.slice(0, 6).map(renderCatalogPlugin)}</div>
+            {directory === "personal" && remaining.length > 0 && <button type="button" className="plugin-category-more" onClick={() => useAppStore.setState({ skillsMarketplaceSelectedCategoryId: section.id })}>
+              {previewPlugins.length > 0 && <span className="plugin-category-preview" aria-hidden="true">{previewPlugins.map(({ plugin, source }) => <span key={`${source.name}:${plugin.id}`}>{catalogLogo(plugin, 24)}</span>)}</span>}
+              <span>{t("查看 {pluginNames} 等更多插件", { pluginNames: remaining.slice(0, 2).map(({ plugin }) => plugin.interface?.displayName || plugin.name).join(", ") })}</span>
+            </button>}
+          </section>;
+        })}
+        {marketplacesLoaded && !marketplacesLoading && !marketplaceError && !directorySources.some(source => source.error) && catalogItems.length === 0 && <div className="plugin-empty" role="status"><strong>{t("没有找到插件")}</strong>
           {directory === "personal" && directorySources.length === 0 && <p>{t("添加 GitHub 仓库、Git 地址或本地插件市场。")}</p>}
         </div>}
-      </section>}
+      </section></div>}
 
-      {active && addMenu && <ContextMenu position={addMenu} onClose={() => setAddMenu(null)} items={[
-        { label: t("创建插件"), icon: <AtSign />, disabled: true },
+      {active && addMenu && <ContextMenu position={{ x: 0, y: 0 }} anchor={addMenu} className="plugin-add-menu" itemFontSize="var(--text-chrome)" ariaLabel={t("添加插件")} onClose={() => setAddMenu(null)} items={[
+        { label: t("创建插件"), icon: <Plugin />, disabled: true },
         { label: t("添加插件市场"), icon: <Plus />, onClick: () => setMarketplaceDialogOpen(true) },
       ]} />}
       </div>

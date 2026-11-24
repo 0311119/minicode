@@ -2,6 +2,8 @@
 
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
 import { ThinkingCell } from "./ThinkingCell";
 import type { ThinkingCellState } from "./cellTypes";
 
@@ -90,30 +92,45 @@ describe("ThinkingCell", () => {
     expect(document.body.textContent).toBe("");
   });
 
-  it("preserves a provider reasoning summary after streaming settles", () => {
-    const { rerender } = render(<ThinkingCell cell={thinkingCell({
+  it("preserves the literal provider summary record when its standalone cell settles", () => {
+    const content = "**Fetching Beijing's Weather**\n\nChecking current conditions.";
+    const { container, rerender } = render(<ThinkingCell cell={thinkingCell({
       source: "provider",
       providerReasoningType: "reasoning_summary_text",
-      content: "**Fetching Beijing's Weather**\n\nChecking current conditions.",
+      content,
       isStreaming: true,
     })} isStreaming />);
 
-    expect(document.body.textContent).toContain("Fetching Beijing's Weather");
-    expect(document.body.textContent).toContain("Checking current conditions.");
-    expect(document.querySelector("strong")).toBeTruthy();
-    expect(document.querySelector(".thinking-cell-summary")).toBeTruthy();
-    expect(document.querySelector('.thinking-cell-summary')?.getAttribute('data-processing')).toBe('true');
+    const live = container.querySelector(".thinking-cell-summary")!;
+    const primary = live.querySelector(".process-shimmer")!;
+    expect(primary.firstChild?.textContent).toBe(content);
+    const sweep = primary.querySelector(".process-shimmer-sweep")!;
+    expect(sweep.getAttribute("aria-hidden")).toBe("true");
+    expect(sweep.textContent).toBe(content);
+    expect(live.querySelector("strong")).toBeNull();
+    expect(live.getAttribute("data-processing")).toBe("true");
 
     rerender(<ThinkingCell cell={thinkingCell({
       source: "provider",
       providerReasoningType: "reasoning_summary_text",
-      content: "**Fetching Beijing's Weather**\n\nChecking current conditions.",
+      content,
       isStreaming: false,
     })} />);
 
-    expect(document.body.textContent).toContain("Fetching Beijing's Weather");
-    expect(document.body.textContent).toContain("Checking current conditions.");
-    expect(document.querySelector(".thinking-cell-summary")).toBeTruthy();
-    expect(document.querySelector('.thinking-cell-summary')?.getAttribute('data-processing')).toBeNull();
+    const settled = container.querySelector(".thinking-cell-summary")!;
+    expect(settled.textContent).toBe(content);
+    expect(settled.querySelector("strong")).toBeNull();
+    expect(settled.querySelector(".process-shimmer-sweep")).toBeNull();
+    expect(settled.getAttribute("data-streaming")).toBe("false");
+    expect(settled.getAttribute("data-processing")).toBeNull();
+  });
+
+  it("keeps plain commentary/summary prose triggerless while collapsible thinking uses Codex 10px inset focus ring", () => {
+    const { container } = render(<ThinkingCell cell={thinkingCell({ source: "model_preamble", content: "检查实现细节" })} />);
+    expect(container.querySelector("button")).toBeNull();
+    const agentLoopCss = fs.readFileSync(path.join(process.cwd(), "src.v2/agent-loop/styles/agent-loop.css"), "utf8");
+    expect(agentLoopCss).toContain(".agent-loop-timeline-group-title:focus-visible");
+    expect(agentLoopCss).toContain("border-radius: calc(.5rem * 1.25)");
+    expect(agentLoopCss).toContain("box-shadow: inset 0 0 0 2px var(--focus-ring)");
   });
 });

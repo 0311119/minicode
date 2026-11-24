@@ -1,0 +1,246 @@
+import { useEffect, useSyncExternalStore } from "react";
+import { apiBase, runtimeToken } from "../protocol/api";
+import { openPreferredWebLink } from "../lib/open-preferred-target";
+import {
+  officialAccountsChangedEvent, notifyOfficialAccountsChanged, requestOfficialAccounts,
+  type OfficialAgentAccounts, type OfficialAgentConnection, type OfficialAgentModel, type OfficialAgentProvider,
+} from "../protocol/official-agents";
+
+export { notifyOfficialAccountsChanged } from "../protocol/official-agents";
+export type OfficialAccountLoginIntent = { id: number; provider: string; connectionId?: string; busy: boolean; error?: string };
+type Snapshot = {
+  connections: OfficialAgentConnection[];
+  providers: OfficialAgentProvider[];
+  modelsByConnection: Record<string, OfficialAgentModel[]>;
+  loading: boolean;
+  error: string;
+  loginIntent: OfficialAccountLoginIntent | null;
+  busyConnectionIds: string[];
+};
+const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
+const ownerKey = () => JSON.stringify([apiBase(), runtimeToken()]);
+const pollDelay = 1500;
+const stores = new Map<string, OfficialAccountsStore>();
+
+/** One cache, read owner and poll loop for the rail, account page and composer. */
+class OfficialAccountsStore {
+  private snapshot: Snapshot = { connections: [], providers: [], modelsByConnection: {}, loading: false, error: "", loginIntent: null, busyConnectionIds: [] };
+  private listeners = new Set<() => void>();
+  private activeConsumers = 0;
+  private loaded = false;
+  private read?: { controller: AbortController; promise: Promise<void>; version: number };
+  private readVersion = 0;
+  private poll?: ReturnType<typeof setTimeout>;
+  private writes = new Map<string, { controller: AbortController; promise: Promise<OfficialAgentConnection | undefined> }>();
+  private intentId = 0;
+  private openedAuthorization = new Set<string>();
+  private dispatchingChange = false;
+
+  constructor(private readonly owner: string, private readonly base: string) {}
+  getSnapshot = () => this.snapshot;
+  subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
+  private publish(patch: Partial<Snapshot>) {
+    this.snapshot = { ...this.snapshot, ...patch };
+    this.listeners.forEach(listener => listener());
+  }
+  private currentOwner = () => this.activeConsumers > 0 && ownerKey() === this.owner;
+  private onChanged = () => { if (!this.dispatchingChange) void this.refresh(); };
+  activate = () => {
+    this.activeConsumers += 1;
+    if (this.activeConsumers === 1) {
+      window.addEventListener(officialAccountsChangedEvent, this.onChanged);
+      void this.refresh();
+    }
+    return () => {
+      this.activeConsumers -= 1;
+      if (this.activeConsumers > 0) return;
+      window.removeEventListener(officialAccountsChangedEvent, this.onChanged);
+      this.stopPoll();
+      this.abortRead();
+      for (const write of this.writes.values()) write.controller.abort();
+      this.writes.clear();
+      this.publish({ loading: false, busyConnectionIds: [], loginIntent: this.snapshot.loginIntent ? { ...this.snapshot.loginIntent, busy: false } : null });
+    };
+  };
+  private abortRead() { this.readVersion += 1; this.read?.controller.abort(); this.read = undefined; }
+  private stopPoll() { if (this.poll !== undefined) clearTimeout(this.poll); this.poll = undefined; }
+  private schedulePoll() {
+    this.stopPoll();
+    if (!this.currentOwner() || !this.snapshot.connections.some(connection => connection.operation?.status === "pending")) return;
+    this.poll = setTimeout(() => { this.poll = undefined; void this.refresh(); }, pollDelay);
+  }
+  private changed() {
+    this.dispatchingChange = true;
+    try { notifyOfficialAccountsChanged(); } finally { this.dispatchingChange = false; }
+  }
+  private updateConnections(connections: OfficialAgentConnection[], notify = false) {
+    const modelsByConnection = Object.fromEntries(connections.map(connection => [connection.id, connection.models ?? []]));
+    this.publish({ connections, modelsByConnection });
+    void this.openLoginAuthorization();
+    if (notify) this.changed();
+    this.schedulePoll();
+  }
+  private updateConnection(connection: OfficialAgentConnection) {
+    const rows = this.snapshot.connections;
+    this.updateConnections(rows.some(row => row.id === connection.id)
+      ? rows.map(row => row.id === connection.id ? connection : row) : [...rows, connection], true);
+  }
+  refresh = (connectionId?: string): Promise<void> => {
+    if (!this.currentOwner()) return Promise.resolve();
+    if (this.read) return this.read.promise;
+    if (this.writes.size > 0) { this.schedulePoll(); return Promise.resolve(); }
+    const controller = new AbortController(), version = ++this.readVersion;
+    this.publish({ loading: !this.loaded, error: "" });
+    const promise = (async () => {
+      try {
+        if (connectionId) {
+          const result = await requestOfficialAccounts<{ connection: OfficialAgentConnection }>(`/${encodeURIComponent(connectionId)}`, { signal: controller.signal }, this.base);
+          if (controller.signal.aborted || this.readVersion !== version || !this.currentOwner()) return;
+          this.updateConnection(result.connection);
+        } else {
+          const result = await requestOfficialAccounts<OfficialAgentAccounts>("", { signal: controller.signal }, this.base);
+          if (controller.signal.aborted || this.readVersion !== version || !this.currentOwner()) return;
+          this.publish({ providers: result.providers ?? [] });
+          this.updateConnections(result.connections ?? []);
+        }
+        this.loaded = true;
+      } catch (error) {
+        if (!controller.signal.aborted && this.readVersion === version && this.currentOwner()) this.publish({ error: messageOf(error) });
+      } finally {
+        if (this.read?.controller === controller) {
+          this.read = undefined;
+          this.publish({ loading: false });
+          this.schedulePoll();
+        }
+      }
+    })();
+    this.read = { controller, version, promise };
+    return promise;
+  };
+  private intentPatch(id: number, patch: Partial<OfficialAccountLoginIntent>) {
+    if (this.snapshot.loginIntent?.id === id) this.publish({ loginIntent: { ...this.snapshot.loginIntent, ...patch } });
+  }
+  private async openLoginAuthorization(force = false) {
+    const intent = this.snapshot.loginIntent;
+    if (!intent?.connectionId || !this.currentOwner()) return false;
+    const connection = this.snapshot.connections.find(row => row.id === intent.connectionId), operation = connection?.operation;
+    if (!operation || operation.type !== "login" || operation.status !== "pending" || !operation.authorization_url || operation.requires_consent) return false;
+    const key = JSON.stringify([connection!.id, operation.id, operation.authorization_url]);
+    if (!force && this.openedAuthorization.has(key)) return true;
+    this.openedAuthorization.add(key);
+    const url = operation.authorization_url;
+    try {
+      const opened = await openPreferredWebLink(url);
+      if (!this.currentOwner() || this.snapshot.loginIntent?.id !== intent.id || this.snapshot.connections.find(row => row.id === intent.connectionId)?.operation?.id !== operation.id) return false;
+      if (!opened) this.intentPatch(intent.id, { error: "无法打开登录页面，请重试。" });
+      return opened;
+    } catch (error) {
+      if (this.currentOwner()) this.intentPatch(intent.id, { error: messageOf(error) });
+      return false;
+    }
+  }
+  private mutate = (key: string, path: string, body?: unknown, method = "POST", intentId?: number): Promise<OfficialAgentConnection | undefined> => {
+    const pending = this.writes.get(key);
+    if (pending) return pending.promise;
+    if (!this.currentOwner()) return Promise.resolve(undefined);
+    this.abortRead(); this.stopPoll();
+    const controller = new AbortController();
+    const promise = (async () => {
+      try {
+        const result = await requestOfficialAccounts<{ connection?: OfficialAgentConnection }>(path, {
+          method, signal: controller.signal, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        }, this.base);
+        if (controller.signal.aborted || !this.currentOwner() || this.writes.get(key)?.controller !== controller) return undefined;
+        if (result.connection) this.updateConnection(result.connection);
+        if (intentId !== undefined && result.connection) {
+          this.intentPatch(intentId, { connectionId: result.connection.id, error: undefined });
+          void this.openLoginAuthorization();
+        }
+        return result.connection;
+      } catch (error) {
+        if (!controller.signal.aborted && this.currentOwner() && this.writes.get(key)?.controller === controller) {
+          this.publish({ error: messageOf(error) });
+          if (intentId !== undefined) this.intentPatch(intentId, { error: messageOf(error) });
+        }
+        return undefined;
+      } finally {
+        if (this.writes.get(key)?.controller === controller) {
+          this.writes.delete(key);
+          this.publish({ busyConnectionIds: [...this.writes.keys()] });
+          if (intentId !== undefined) this.intentPatch(intentId, { busy: false });
+          this.schedulePoll();
+        }
+      }
+    })();
+    this.writes.set(key, { controller, promise });
+    this.publish({ busyConnectionIds: [...this.writes.keys()] });
+    return promise;
+  };
+  login = (provider: string) => {
+    const existing = this.snapshot.loginIntent;
+    const pending = this.writes.get(`connect:${provider}`);
+    if (existing?.provider === provider && pending) return pending.promise;
+    const connection = this.snapshot.connections.find(row => row.provider === provider && row.operation?.type === "login" && row.operation.status === "pending");
+    const id = ++this.intentId;
+    this.publish({ loginIntent: { id, provider, connectionId: connection?.id, busy: !connection }, error: "" });
+    if (connection) { void this.openLoginAuthorization(); this.schedulePoll(); return Promise.resolve(connection); }
+    return this.mutate(`connect:${provider}`, "/connect", { provider }, "POST", id);
+  };
+  startLogin = this.login;
+  verify = (connectionId: string) => this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/refresh`, undefined, "POST",
+    this.snapshot.loginIntent?.connectionId === connectionId ? this.snapshot.loginIntent.id : undefined);
+  logout = (connectionId: string) => this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/logout`);
+  remove = async (connectionId: string) => {
+    if (this.writes.has(connectionId)) return;
+    await this.mutate(connectionId, `/${encodeURIComponent(connectionId)}`, undefined, "DELETE");
+    if (!this.currentOwner() || this.snapshot.error) return;
+    this.updateConnections(this.snapshot.connections.filter(row => row.id !== connectionId), true);
+    if (this.snapshot.loginIntent?.connectionId === connectionId) this.dismissLogin();
+  };
+  loginWithMethod = (connectionId: string, methodId: string) => {
+    const connection = this.snapshot.connections.find(row => row.id === connectionId);
+    if (!connection?.auth.methods?.some(method => method.id === methodId && method.type === "agent")) return Promise.resolve(undefined);
+    const id = this.snapshot.loginIntent?.connectionId === connectionId ? this.snapshot.loginIntent.id : ++this.intentId;
+    this.publish({ loginIntent: { id, provider: connection.provider, connectionId, busy: true } });
+    return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/login`, { method_id: methodId }, "POST", id);
+  };
+  submitCode = (connectionId: string, operationId: string, code: string) => {
+    const connection = this.snapshot.connections.find(row => row.id === connectionId);
+    if (connection?.operation?.id !== operationId || !connection.operation.requires_code || connection.operation.status !== "pending" || !code.trim()) return Promise.resolve(undefined);
+    return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/login/${encodeURIComponent(operationId)}/submit`, { code: code.trim() }, "POST", this.snapshot.loginIntent?.id);
+  };
+  respondLogin = async (connectionId: string, operationId: string, interactionId: string, action: "accept" | "decline") => {
+    const connection = this.snapshot.connections.find(row => row.id === connectionId), operation = connection?.operation;
+    if (this.writes.has(connectionId) || operation?.id !== operationId || operation.status !== "pending" || !operation.requires_consent || operation.interaction_id !== interactionId) return;
+    if (action === "accept") {
+      if (!operation.authorization_url) return;
+      const opened = await openPreferredWebLink(operation.authorization_url);
+      const latest = this.snapshot.connections.find(row => row.id === connectionId)?.operation;
+      if (!opened || !this.currentOwner() || latest?.id !== operationId || latest.interaction_id !== interactionId || latest.status !== "pending") return;
+      this.openedAuthorization.add(JSON.stringify([connectionId, operationId, operation.authorization_url]));
+    }
+    return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/login/${encodeURIComponent(operationId)}/respond`, { interaction_id: interactionId, action }, "POST", this.snapshot.loginIntent?.id);
+  };
+  cancelLogin = async (connectionId: string, operationId: string) => {
+    const operation = this.snapshot.connections.find(row => row.id === connectionId)?.operation;
+    if (operation?.id !== operationId || operation.status !== "pending" || operation.type !== "login") return;
+    const pending = this.writes.get(connectionId);
+    if (pending) { pending.controller.abort(); this.writes.delete(connectionId); }
+    return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/login/${encodeURIComponent(operationId)}/cancel`, undefined, "POST", this.snapshot.loginIntent?.id);
+  };
+  dismissLogin = () => { this.publish({ loginIntent: null }); };
+  retryOpenLogin = () => this.openLoginAuthorization(true);
+}
+
+export function useOfficialAccounts(active: boolean) {
+  const owner = ownerKey();
+  let store = stores.get(owner);
+  if (!store) { store = new OfficialAccountsStore(owner, apiBase()); stores.set(owner, store); }
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  useEffect(() => { if (active) return store.activate(); }, [active, store]);
+  return {
+    ...snapshot, refresh: store.refresh, login: store.login, startLogin: store.startLogin, verify: store.verify,
+    logout: store.logout, remove: store.remove, loginWithMethod: store.loginWithMethod, submitCode: store.submitCode,
+    respondLogin: store.respondLogin, cancelLogin: store.cancelLogin, dismissLogin: store.dismissLogin, retryOpenLogin: store.retryOpenLogin,
+  };
+}

@@ -70,6 +70,28 @@ const conversationMessages: ChatMessage[] = [
   },
 ];
 
+const controlTranscriptFrames = () => {
+  let now = 0;
+  let nextFrame = 0;
+  const frames = new Map<number, FrameRequestCallback>();
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  const request = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation(callback => {
+    const id = ++nextFrame;
+    frames.set(id, callback);
+    return id;
+  });
+  const cancel = vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(id => { frames.delete(id); });
+  return {
+    advance(milliseconds = 16) {
+      now += milliseconds;
+      const pending = [...frames.values()];
+      frames.clear();
+      act(() => { pending.forEach(callback => callback(now)); });
+    },
+    restore() { request.mockRestore(); cancel.mockRestore(); clock.mockRestore(); },
+  };
+};
+
 describe("MessageList cell UI", () => {
   beforeEach(() => {
     releaseConversationReadingState("conv-message-list-test");
@@ -127,11 +149,11 @@ describe("MessageList cell UI", () => {
     expect(useAppStore.getState().draft).toBe("source draft");
     expect(useAppStore.getState().messages).toBe(conversationMessages);
     view.rerender(<MessageList />);
-    expect(screen.getByText("请检查聊天 UI 输出。")).toBeTruthy();
+    expect(await screen.findByText("请检查聊天 UI 输出。")).toBeTruthy();
     expect(screen.queryByText("Cached target question")).toBeNull();
   });
 
-  it.each([1, 9, 12, 40])("retains the previous reply DOM and open details when appending to %i turns", (count) => {
+  it.each([1, 9, 12, 40])("retains the previous reply DOM and open details when appending to %i turns", async (count) => {
     const history: ChatMessage[] = Array.from({ length: count - 1 }, (_, index) => [
       { id: `history-user-${index}`, role: "user" as const, content: `question ${index}`, artifacts: [], timestamp: index },
       { id: `history-answer-${index}`, role: "assistant" as const, content: `answer ${index}`, artifacts: [], timestamp: index },
@@ -154,7 +176,7 @@ describe("MessageList cell UI", () => {
     expect(screen.getByTitle("frontend/src.v2/chat/MessageList.tsx")).toBe(previousTool);
     expect(screen.getByText("请检查聊天 UI 输出。")).toBe(previousUser);
     expect(previousTurn?.querySelector('.agent-loop-process')?.getAttribute("data-collapsed")).toBe("false");
-    expect(screen.getByText("追加消息")).toBeTruthy();
+    expect(await screen.findByText("追加消息")).toBeTruthy();
     expect(screen.getByTestId("streaming-turn-tail").contains(previousTurn)).toBe(false);
   });
 
@@ -188,9 +210,16 @@ describe("MessageList cell UI", () => {
         turn_id: "child-turn", message_id: "child-answer", diff: own, revision: 3 } } }]);
     const { container } = render(<ChatTurn turn={projectMessagesToTurns(child, false)[0]} isTranscriptMode conversationId="conv-message-list-test" />);
     expect(container.querySelectorAll(".diff-cell")).toHaveLength(1);
-    expect(screen.getByText("ledger_check/parser.py", { exact: true })).toBeTruthy();
+    expect(screen.getByText("已编辑 parser.py", { selector: ".diff-cell-title" })).toBeTruthy();
+    expect(container.querySelector(".diff-file-section")).toBeNull();
     expect(screen.queryByText("tests/test_parser.py")).toBeNull();
     expect(screen.queryByRole("button", { name: "撤销", exact: true })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "查看这一轮的变更", exact: true }));
+    expect(useAppStore.getState().diffReview).toMatchObject({
+      conversationId: "conv-message-list-test", selectedPath: "ledger_check/parser.py",
+      files: [{ path: "ledger_check/parser.py", patch: own }],
+    });
+    expect(useAppStore.getState().diffReview?.files).toHaveLength(1);
   });
 
   it("uses turn-based HistoryCell rendering by default", () => {
@@ -267,13 +296,20 @@ describe("MessageList cell UI", () => {
     expect(work.querySelector(".diff-cell")).toBeNull();
     expect(diff.querySelector(".diff-cell")).toBeTruthy();
     expect(reply.compareDocumentPosition(diff) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getByText("src/app.ts")).toBeTruthy();
+    expect(diff.querySelector(".diff-file-section")).toBeNull();
     expect(within(work).getByTitle("src/app.ts")).toBeTruthy();
     expect(work.querySelector(".activity-cell")).toBeTruthy();
     if (aggregate === "unavailable") {
       expect(screen.getByText("编辑记录 1 个文件")).toBeTruthy();
       expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
+    } else {
+      expect(within(diff).getByText("已编辑 app.ts", { selector: ".diff-cell-title" })).toBeTruthy();
     }
+    fireEvent.click(within(diff).getByRole("button", { name: "查看这一轮的变更" }));
+    expect(useAppStore.getState().diffReview).toMatchObject({
+      conversationId: "conv-message-list-test", selectedPath: "src/app.ts",
+      files: [{ path: "src/app.ts", patch: "@@ -1 +1 @@\n-old\n+new" }],
+    });
   });
 
   it("marks Code mode for the wide conversation axis", () => {
@@ -361,7 +397,7 @@ describe("MessageList cell UI", () => {
     expect(screen.getByText("我们要构建什么？")).toBeTruthy();
   });
 
-  it("shows an optimistic first turn before conversation metadata arrives", () => {
+  it("shows an optimistic first turn before conversation metadata arrives", async () => {
     useAppStore.setState({
       conversationId: null,
       conversations: [],
@@ -388,7 +424,7 @@ describe("MessageList cell UI", () => {
 
     render(<MessageList />);
 
-    expect(screen.getByText("First query should appear immediately.")).toBeTruthy();
+    expect(await screen.findByText("First query should appear immediately.")).toBeTruthy();
     expect(screen.queryByText("今天想构建什么？")).toBeNull();
   });
 
@@ -492,31 +528,99 @@ describe("MessageList cell UI", () => {
     expect(screen.getByTestId("streaming-turn-tail")).toBeTruthy();
   });
 
-  it("uses a larger visible hit target for scrolling back to the bottom", async () => {
+  it("keeps the large bottom target and follows live height changes throughout the jump", async () => {
     useAppStore.setState({ reducedMotion: false });
-    const { container } = render(<MessageList />);
-    const scroll = screen.getByTestId("message-list-scroll");
-    const scrollTo = vi.fn();
-    Object.defineProperty(scroll, "scrollHeight", { configurable: true, value: 1200 });
-    Object.defineProperty(scroll, "clientHeight", { configurable: true, value: 400 });
-    Object.defineProperty(scroll, "scrollTop", { configurable: true, writable: true, value: 0 });
-    Object.defineProperty(scroll, "scrollTo", { configurable: true, value: scrollTo });
+    const frames = controlTranscriptFrames();
+    const view = render(<MessageList />);
+    try {
+      frames.advance();
+      frames.advance();
+      const scroll = screen.getByTestId("message-list-scroll");
+      const scrollTo = vi.fn();
+      let height = 1200;
+      let top = 0;
+      Object.defineProperty(scroll, "scrollHeight", { configurable: true, get: () => height });
+      Object.defineProperty(scroll, "clientHeight", { configurable: true, value: 400 });
+      Object.defineProperty(scroll, "scrollTop", {
+        configurable: true,
+        get: () => top,
+        set: value => { top = Math.min(height - scroll.clientHeight, Math.max(0, value)); },
+      });
+      Object.defineProperty(scroll, "scrollTo", { configurable: true, value: scrollTo });
+      fireEvent.scroll(scroll);
 
-    fireEvent.scroll(scroll);
+      const button = await screen.findByRole("button", { name: "回到底部" });
+      expect(button).toBe(screen.getByTestId("scroll-to-bottom-button"));
+      expect(button.className).toContain("inline-flex");
+      expect(button.style.width).toBe("44px");
+      expect(button.style.minWidth).toBe("44px");
+      expect(button.style.minHeight).toBe("44px");
 
-    const button = await screen.findByRole("button", { name: "回到底部" });
-    expect(button).toBe(screen.getByTestId("scroll-to-bottom-button"));
-    expect(button.className).toContain("inline-flex");
-    expect(button.style.width).toBe("44px");
-    expect(button.style.minWidth).toBe("44px");
-    expect(button.style.minHeight).toBe("44px");
+      fireEvent.click(button);
+      frames.advance();
+      frames.advance(130);
+      expect(top).toBeGreaterThan(0);
+      expect(top).toBeLessThan(height - scroll.clientHeight);
+      height = 1840;
+      fireEvent.scroll(scroll);
+      expect(view.container.querySelector('[aria-label="回到底部"]')).toBeNull();
+      frames.advance(130);
+      frames.advance();
+      expect(scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop).toBeLessThan(2);
+      expect(scrollTo).not.toHaveBeenCalled();
+      expect(view.container.querySelector('[aria-label="回到底部"]')).toBeNull();
+    } finally {
+      view.unmount();
+      frames.restore();
+    }
+  });
 
-    fireEvent.click(button);
-
-    await waitFor(() => {
-      expect(scrollTo).toHaveBeenCalledWith({ top: 1200, behavior: "smooth" });
-      expect(container.querySelector('[aria-label="回到底部"]')).toBeNull();
-    });
+  it.each(["wheel", "keyboard", "scrollbar"])("hands an active bottom jump back to actual %s input", async (input) => {
+    useAppStore.setState({ reducedMotion: false });
+    const frames = controlTranscriptFrames();
+    const view = render(<MessageList />);
+    try {
+      frames.advance();
+      frames.advance();
+      const scroll = screen.getByTestId("message-list-scroll");
+      let height = 1200;
+      let top = 0;
+      Object.defineProperty(scroll, "scrollHeight", { configurable: true, get: () => height });
+      Object.defineProperty(scroll, "clientHeight", { configurable: true, value: 400 });
+      Object.defineProperty(scroll, "scrollTop", {
+        configurable: true,
+        get: () => top,
+        set: value => { top = Math.min(height - scroll.clientHeight, Math.max(0, value)); },
+      });
+      fireEvent.scroll(scroll);
+      fireEvent.click(await screen.findByRole("button", { name: "回到底部" }));
+      frames.advance();
+      frames.advance(100);
+      expect(top).toBeGreaterThan(0);
+      expect(top).toBeLessThan(height - scroll.clientHeight);
+      if (input === "wheel") fireEvent.wheel(scroll, { deltaY: -120 });
+      else if (input === "keyboard") fireEvent.keyDown(scroll, { key: "PageUp" });
+      else {
+        const pointer = new Event("pointerdown", { bubbles: true });
+        Object.defineProperty(pointer, "pointerType", { value: "mouse" });
+        fireEvent(scroll, pointer);
+      }
+      const readingTop = Math.max(0, top - 100);
+      scroll.scrollTop = readingTop;
+      fireEvent.scroll(scroll);
+      height = 1840;
+      act(() => useAppStore.setState({ messages: [...conversationMessages, {
+        id: "growing-after-jump", role: "assistant", content: "The reply continued while the user read history.",
+        artifacts: [], timestamp: 5,
+      }] }));
+      frames.advance(300);
+      frames.advance();
+      expect(scroll.scrollTop).toBe(readingTop);
+      expect(screen.getByTestId("scroll-to-bottom-button")).toBeTruthy();
+    } finally {
+      view.unmount();
+      frames.restore();
+    }
   });
 
   it("returns to the latest reply without smooth motion when reduced motion is enabled", async () => {
@@ -585,7 +689,7 @@ describe("MessageList cell UI", () => {
     if (!following) { fireEvent.wheel(scroll, { deltaY: -120 }); scroll.scrollTop = 250; }
     act(() => useAppStore.getState().recordTurnUserInput({ id: "admitted-steer", role: "user", content: "Same-turn actual input",
       artifacts: [], timestamp: 10, steeredIntoMessageId: "assistant-1" }, "conv-message-list-test", "assistant-1"));
-    expect(screen.getAllByText("Same-turn actual input")).toHaveLength(1);
+    expect(await screen.findAllByText("Same-turn actual input")).toHaveLength(1);
     expect(screen.getByTestId("streaming-turn-tail").querySelector('.chat-turn')?.getAttribute("data-message-id")).toBe("assistant-1");
     Object.defineProperty(scroll, "scrollHeight", { configurable: true, value: 1420 });
     act(() => useAppStore.setState(state => ({ messages: state.messages.map(message => message.id === "assistant-1" ? {

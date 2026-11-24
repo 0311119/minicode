@@ -301,7 +301,7 @@
 }
 
 .settings-center-tab:hover {
-  background: var(--surface-hover) !important;
+  background: var(--codex-background-secondary-soft-alpha) !important;
   color: var(--text-primary) !important;
 }
 
@@ -322,13 +322,10 @@
 }
 
 .app-route-loading[data-scope="settings"] {
-  inset: var(--header-height) 6px 6px var(--desktop-rail-width);
-  border: 1px solid var(--desktop-frame-border);
-  border-radius: 16px;
-}
-
-@media (max-width: 1199px) {
-  .app-route-loading[data-scope="settings"] { inset: var(--header-height) 0 0 var(--desktop-rail-width); border: 0; border-radius: 0; }
+  inset: var(--header-height) var(--shell-page-inset-end) var(--shell-page-inset-bottom) var(--desktop-rail-width);
+  border: 0;
+  border-radius: var(--shell-page-radius);
+  box-shadow: var(--shell-page-shadow);
 }
 
 /* 导航项文字始终显示；此前为「仅图标」导航时代设为 display:none，
@@ -566,7 +563,7 @@
 
 .mc-connection-banner[data-kind="reconnecting"] .mc-connection-banner-dot {
   background: var(--state-info);
-  animation: mc-connection-pulse 1.2s ease-in-out infinite;
+  animation: mc-connection-pulse 1.2s var(--easing-breathe) infinite;
 }
 
 .mc-connection-banner[data-kind="failed"] .mc-connection-banner-dot {
@@ -793,7 +790,7 @@ body:has(.settings-workspace.settings-center) .toast-container {
 }
 
 .mc-connection-status-spinner {
-  animation: spin 1s linear infinite;
+  animation: spin var(--duration-spin) linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -980,78 +977,10 @@ body:has(.settings-workspace.settings-center) .toast-container {
 /* @keyframes spin lives in reset.css (global) */
 
 .animate-spin {
-  animation: spin 1s linear infinite;
+  animation: spin var(--duration-spin) linear infinite;
 }
 
 /* ========== Ask user prompt ========== */
-.ask-user-option-card {
-  transition: background-color var(--transition-fast),
-              border-color var(--transition-fast),
-              box-shadow var(--transition-fast),
-              color var(--transition-fast),
-              transform var(--transition-fast);
-}
-
-.ask-user-option-card:hover {
-  background: var(--surface-hover);
-  border-color: var(--accent-primary);
-  box-shadow: var(--shadow-sm);
-  transform: translateY(-1px);
-
-}
-
-.ask-user-option-card:active {
-  transform: translateY(0) scale(0.99);
-}
-
-.ask-user-option-card:focus-visible,
-.ask-user-input:focus-visible,
-.ask-user-send:focus-visible {
-  outline: 2px solid var(--accent-primary);
-  outline-offset: 2px;
-}
-
-.ask-user-option-card:hover .ask-user-option-letter,
-.ask-user-option-card:focus-visible .ask-user-option-letter {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent-primary);
-}
-
-.ask-user-input {
-  transition: background-color var(--transition-fast),
-              border-color var(--transition-fast),
-              box-shadow var(--transition-fast);
-}
-
-.ask-user-input:hover {
-  border-color: var(--border-soft) !important;
-
-}
-
-.ask-user-input:focus {
-  border-color: var(--accent-primary);
-  box-shadow: 0 0 0 3px color-mix(in oklch, var(--accent-primary) 12%, transparent);
-
-}
-
-.ask-user-send {
-  transition: background-color var(--transition-fast),
-              box-shadow var(--transition-fast),
-              opacity var(--transition-fast),
-              transform var(--transition-fast);
-}
-
-.ask-user-send:not(:disabled):hover {
-  background: var(--accent-strong);
-  box-shadow: var(--shadow-sm);
-  transform: translateY(-1px);
-
-}
-
-.ask-user-send:not(:disabled):active {
-  transform: translateY(0) scale(0.98);
-}
 
 /* ========== 响应式工具类 ========== */
 @media (max-width: 768px) {
@@ -1361,8 +1290,8 @@ body:has(.settings-workspace.settings-center) .toast-container {
 }
 
 @keyframes agent-edit-review-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: none; }
 }
 
 .agent-edit-review-count {

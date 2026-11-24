@@ -7,9 +7,13 @@ import { captureSteerTurnId } from "../lib/steer-command";
 import type { UserMessageQueueAddCommand } from "../protocol/conversation-types";
 import type { ChatMessage, ComposerAttachment } from "../stores/types";
 import type { SendChatMessageOptions } from "../chat/sendChatMessage";
+import { userMessageAttachmentsForTransport as transportAttachments } from "../chat/userMessageInput";
 import { pushToast } from "../overlays/ToastContainer";
 import { getDiffCommentScope, readDiffCommentState, setDiffComments, subscribeDiffComments } from "../lib/diff-comment-storage";
 import { recordQueuedMessageUndo } from "./queued-message-undo";
+import { currentSettingsHost } from "../protocol/settings-host";
+import { saveLocalUserMessageFormat } from "../chat/localUserMessageFormats";
+import { restoreComposerDocument, richDocumentState } from "./rich-composer-document";
 
 // The captured original stays stable while uploads replace the mutable backup.
 const editUndoActions = new WeakMap<ChatMessage, ReturnType<typeof recordQueuedMessageUndo>>();
@@ -32,11 +36,6 @@ const restoreBackup = (edit: QueuedMessageEdit) => {
   writeOwnerDraft(edit.ownerId, edit.backup);
   setDiffComments(commentScope(edit), edit.backupDiffComments);
 };
-
-const transportAttachments = (message: ChatMessage): Record<string, unknown>[] => (message.attachmentRefs ?? []).map(ref => ({
-  id: ref.id, file_name: ref.name, kind: ref.kind, media_type: ref.mediaType, artifact_id: ref.artifactId,
-  doc_id: ref.docId, size_bytes: ref.sizeBytes ?? 0, input_source: ref.inputSource, source_char_count: ref.sourceCharCount ?? 0,
-}));
 
 const restoredAttachments = (message: ChatMessage, ownerId: string, workspaceRoot: string): ComposerAttachment[] =>
   (message.attachmentRefs ?? []).map((ref, index) => ({ id: `queued-edit-${message.id}-${index}`,
@@ -120,9 +119,13 @@ export const beginQueuedMessageEdit = async (ownerId: string, message: ChatMessa
     await removeQueuedMessage(ownerId, message);
     if (changed) { await addMessage(ownerId, message); await restorePosition(edit, message.queueMessageId); return; }
     const refs = message.contextRefs ?? [];
+    // i5AJ restores through setPromptText in the current composer mode. Seed
+    // the document as well as its text, including when the text is unchanged.
+    const plainTextMode = useAppStore.getState().composerPlainTextMode;
+    const richDraft = richDocumentState(restoreComposerDocument(message.content, undefined, plainTextMode), plainTextMode);
     setDiffComments(commentScope(edit), refs.flatMap(ref => ref.kind === "diff_comment" ? [ref.comment] : []));
     writeOwnerDraft(ownerId, { ...emptyComposerDraft(), agentMode: backup.agentMode, queuedEdit: edit,
-      draft: message.content, attachments: restoredAttachments(message, ownerId, edit.workspaceRoot),
+      draft: richDraft.markdown, richDraft, attachments: restoredAttachments(message, ownerId, edit.workspaceRoot),
       quotedMessage: message.quotedMessage ?? null,
       selectedMentions: refs.filter(ref => ["file", "folder", "url", "plugin", "browser_annotation"].includes(ref.kind)) as ComposerDraft["selectedMentions"],
       selectedSkills: refs.filter((ref): ref is ComposerDraft["selectedSkills"][number] => ref.kind === "skill"),
@@ -195,6 +198,11 @@ export const submitQueuedMessageEdit = async (options: SendChatMessageOptions): 
   const edit = options.queuedEdit!;
   const messageId = uniqueMessageId("a");
   const userMessageId = options.userMessageId ?? uniqueMessageId("u");
+  if (options.userMessageFormat != null) {
+    await saveLocalUserMessageFormat(currentSettingsHost().id, userMessageId, options.userMessageFormat);
+    options.signal?.throwIfAborted();
+    if (options.active?.() === false) return false;
+  }
   try {
     const result = await sendClientCommandAwaitResult({ type: "user_message.queue.add", conversation_id: edit.ownerId,
       message_id: messageId, user_message_id: userMessageId, content: options.backendContent ?? options.displayContent ?? "",

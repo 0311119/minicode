@@ -47,7 +47,7 @@
 .settings-center .settings-search-result[aria-current="page"] { background: transparent !important; }
 .settings-center .settings-search-result:hover,
 .settings-center .settings-search-result:focus-visible,
-.settings-center .settings-search-result[data-highlighted] { background: var(--surface-selected) !important; }
+.settings-center .settings-search-result[data-highlighted] { background: var(--codex-background-secondary-soft-alpha) !important; }
 .settings-center .settings-search-result-detailed { height: auto; padding-block: 4px; }
 .settings-search-result-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; }
 .settings-search-result-detailed .settings-search-result-copy { gap: 2px; padding-bottom: 2px; }
@@ -138,15 +138,16 @@
   flex: 1;
   border: 0;
   outline: 0;
+  box-shadow: none;
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: calc(14px * var(--app-text-scale));
-  font-weight: inherit;
+  font-size: var(--text-base);
+  font-weight: var(--font-ui-weight);
   line-height: 18px;
 }
 
-.settings-search input::placeholder { color: var(--text-muted); opacity: 1; }
+.settings-search input::placeholder { color: var(--text-tertiary); opacity: 1; }
 
 .settings-search-clear { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; padding: 0; border: 0; background: transparent; color: var(--text-secondary); }
 .settings-search-clear:hover { color: var(--text-primary); }
@@ -248,7 +249,7 @@
 .settings-page-heading-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
 .settings-page-header .settings-page-heading-actions { min-height: 60px; padding-block: 12px; box-sizing: border-box; }
 .settings-page-heading-actions:empty { display: none; }
-.settings-center-main:has(.settings-tab-pane:not([hidden]) .settings-browser-history) > .settings-page-header { display: none; }
+.settings-center-main:has(.settings-tab-pane:not([hidden]) :is(.settings-browser-history, .settings-browser-personal-data)) > .settings-page-header { display: none; }
 .settings-center-main:has(.settings-tab-pane:not([hidden]) .personalization-instructions-page) > .settings-page-header { display: none; }
 .settings-browser-history { display: grid; gap: 22px; }
 .settings-browser-history .settings-page-heading { margin: 0; }
@@ -509,7 +510,7 @@
   width: 16px;
   height: 16px;
   border-radius: var(--radius-full);
-  background: var(--text-on-accent);
+  background: white;
   box-shadow: 0 1px 2px -1px #00000014;
   transition: transform var(--transition-fast);
 }
@@ -628,6 +629,17 @@
   color: var(--text-secondary);
   font: inherit;
   font-weight: var(--fw-medium);
+}
+
+/* 对齐 Codex bqtn.Content 设置下拉弹层玻璃底色、细边框、阴影与模糊，不染色普通/危险按钮 */
+:root:has(.settings-workspace .settings-select[data-open="true"]) .mc-select-popover[data-settings-select="true"] {
+  background: color-mix(in oklab, var(--menu-surface) 90%, transparent);
+  box-shadow: 0 0 0 .5px var(--border-subtle), 0 8px 16px -4px rgb(0 0 0 / 12%);
+  backdrop-filter: blur(8px);
+}
+
+:root:has(.settings-workspace .settings-select[data-open="true"]) .mc-select-popover[data-settings-select="true"] .mc-select-option:is(:hover, :focus, :focus-visible, [data-search-active="true"]) {
+  background: var(--codex-background-secondary-soft-alpha);
 }
 
 .settings-select:disabled {

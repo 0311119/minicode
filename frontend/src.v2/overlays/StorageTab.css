@@ -27,6 +27,10 @@
   gap: 12px;
 }
 
+[data-theme="light"] .settings-storage-breakdown {
+  --app-color-accent-blue: #0285ff;
+}
+
 :root:is([data-code-theme="catppuccin"], [data-code-theme="everforest"], [data-code-theme="nord"], [data-code-theme="rose-pine"], [data-code-theme="tokyo-night"]) .settings-storage-breakdown {
   --storage-chat-color: var(--app-color-accent-yellow);
   --storage-worktree-color: var(--app-color-accent-green);

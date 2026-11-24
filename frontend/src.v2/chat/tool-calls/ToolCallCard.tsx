@@ -7,7 +7,7 @@ import {
   Image as ImageIcon,
   LoaderCircle,
   RotateCw,
-} from "lucide-react";
+} from "../../lib/icons";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useSharedSecondTick } from "../../lib/shared-tick";
 import type { ToolCallRecord } from "../../lib/tool-call-reducer";
@@ -20,7 +20,11 @@ import { useAppStore } from "../../stores";
 import type { ViewMode } from "../../stores/types";
 import { pushToast } from "../../overlays/ToastContainer";
 import { openWebInBrowser } from "../openWebInBrowser";
-import { openArtifactPreview } from "../openAttachmentPreview";
+import {
+  openArtifactPreview,
+  openLocalFilePreview,
+  openWorkspaceFileLink,
+} from "../openAttachmentPreview";
 import { CommandToolRenderer } from "./renderers/CommandRenderer";
 import { WebSearchResultsView } from "./renderers/WebSearchRenderer";
 import { isUserQuestionRecord, ToolResultText, UserQuestionResult } from "./renderers/ToolTextRenderer";
@@ -46,6 +50,42 @@ const LOCAL_URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d+(?:[/?
 function isWebSearchRecord(record: ToolCallRecord): boolean {
   return record.resultKind === "search" || record.name === "web_search" || record.name === "websearch";
 }
+
+function isImageViewRecord(record: ToolCallRecord): boolean {
+  return record.name === "view_image"
+    || record.activityKind === "imageView"
+    || record.resultKind === "imageView";
+}
+
+function imageViewPaths(record: ToolCallRecord): string[] {
+  const args = record.args || {};
+  const raw = Array.isArray(args.paths)
+    ? args.paths
+    : Array.isArray(args.image_paths)
+      ? args.image_paths
+      : Array.isArray(args.images)
+        ? args.images
+        : [args.path ?? args.file_path ?? args.image_path ?? args.file];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const entry of raw) {
+    const value = String(entry || "").trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    result.push(value);
+  }
+  for (const file of record.outputFiles ?? []) {
+    if (!file.isImage) continue;
+    const value = String(file.path || "").trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    result.push(value);
+  }
+  return result;
+}
+
+const fileBaseName = (filePath: string): string =>
+  filePath.replace(/\\/g, "/").split("/").filter(Boolean).pop() || filePath;
 
 function normalizeLocalUrl(url: string): string {
   return url.replace(/^https?:\/\/0\.0\.0\.0/i, (prefix) => prefix.replace("0.0.0.0", "localhost"));
@@ -123,12 +163,53 @@ export const ToolCallCard = memo(({
         : undefined);
   const filePath = extractToolFilePath(record.args);
   const inputTarget = recordInputTarget(record);
-  const displayInput = filePath && inputTarget === filePath
+  const rawDisplayInput = filePath && inputTarget === filePath
     ? workspaceRelativeDiffPath(filePath, workspaceDirectory) || inputTarget
     : inputTarget;
   const resultText = getRecordOutputText(record);
   const previewUrl = normalizeLocalUrl(resultText.match(LOCAL_URL_RE)?.[0] ?? "");
-  const toolLabel = readableRecordLabel(record);
+  const imageView = isImageViewRecord(record);
+  const viewedPaths = imageView ? imageViewPaths(record) : [];
+  const viewedImageCount = imageView ? Math.max(viewedPaths.length, record.artifactId ? 1 : 0, 1) : 0;
+
+  const diffFiles = record.diff?.files;
+  const singleDiffFile = diffFiles && diffFiles.length === 1 ? diffFiles[0] : undefined;
+  const singleFileStatus = String(singleDiffFile?.status || "").toLowerCase();
+  const isSingleFileChange = !imageView
+    && (record.activityKind === "fileChange" || record.resultKind === "edit" || Boolean(record.diff))
+    && (!diffFiles || diffFiles.length <= 1);
+  const singleFilePath = singleDiffFile?.path || filePath || "";
+  const singleFileRelative = singleFilePath
+    ? workspaceRelativeDiffPath(singleFilePath, workspaceDirectory) || singleFilePath
+    : "";
+  const singleFileVerb = singleFileStatus === "added" || singleFileStatus === "created"
+    ? isActive ? "正在创建" : "已创建"
+    : singleFileStatus === "deleted" || singleFileStatus === "removed"
+      ? isActive ? "正在删除" : "已删除"
+      : undefined;
+  const singleFileLink = isSingleFileChange && singleFilePath
+    ? {
+        path: singleFilePath,
+        basename: fileBaseName(singleFilePath),
+        label: singleDiffFile ? fileBaseName(singleFilePath) : (rawDisplayInput || singleFileRelative || fileBaseName(singleFilePath)),
+        title: singleFileRelative || singleFilePath,
+        isCreated: singleFileStatus === "added" || singleFileStatus === "created",
+        stats: singleDiffFile
+          ? { plus: singleDiffFile.plus, minus: singleDiffFile.minus }
+          : record.diff && (record.diff.plus > 0 || record.diff.minus > 0)
+            ? { plus: record.diff.plus, minus: record.diff.minus }
+            : null,
+      }
+    : null;
+
+  const displayInput = imageView || singleFileLink ? "" : rawDisplayInput;
+  const toolLabel = imageView
+    ? isActive
+      ? viewedImageCount > 1
+        ? `正在查看 ${viewedImageCount} 张图像`
+        : "正在查看图像"
+      : `已查看 ${viewedImageCount} 张图像`
+    : singleFileVerb || readableRecordLabel(record);
   const imageArtifact = recordHasImageArtifact(record)
     ? {
         kind: canonicalArtifactKind(record.artifactKind, record.artifactMediaType, record),
@@ -138,6 +219,8 @@ export const ToolCallCard = memo(({
         ),
       }
     : null;
+  const inlineImageUrl = inlineImageResourceUrl(record.sourceUrl);
+  const hasInlineGalleryImage = Boolean((imageArtifact && record.artifactId) || (imageView && inlineImageUrl));
 
   const copyResult = () => {
     // The same user-facing result is displayed and copied. Canonical raw
@@ -153,11 +236,34 @@ export const ToolCallCard = memo(({
     if (!ownerConversationId) return;
     openArtifactPreview({
       artifactId: record.artifactId,
-      name: isWebFetchRecord(record) ? "页面正文" : isBrowserRecord(record) && imageArtifact ? "浏览器截图" : artifactFallbackLabel(record.artifactKind, record.artifactMediaType),
+      name: isWebFetchRecord(record)
+        ? "页面正文"
+        : imageView
+          ? (viewedPaths[0] ? fileBaseName(viewedPaths[0]) : "已检查的图像")
+          : isBrowserRecord(record) && imageArtifact
+            ? "浏览器截图"
+            : artifactFallbackLabel(record.artifactKind, record.artifactMediaType),
       kind: record.artifactKind || record.resultKind,
       mediaType: record.artifactMediaType,
       conversationId: ownerConversationId,
     });
+  };
+
+  const openImagePreview = () => {
+    if (record.artifactId) {
+      openArtifact();
+      return;
+    }
+    if (inlineImageUrl) {
+      openLocalFilePreview({
+        id: record.id,
+        name: viewedPaths[0] ? fileBaseName(viewedPaths[0]) : "已检查的图像",
+        mediaType: record.artifactMediaType || "image/png",
+        kind: "image",
+        url: inlineImageUrl,
+        conversationId: String(conversationId || "").trim() || undefined,
+      });
+    }
   };
 
   const openPreviewUrl = () => {
@@ -224,7 +330,7 @@ export const ToolCallCard = memo(({
           }}
           style={{
             display: "flex",
-            flex: "1 1 auto",
+            flex: singleFileLink ? "0 1 auto" : "1 1 auto",
             minWidth: 0,
             alignItems: "center",
             gap: 8,
@@ -241,18 +347,70 @@ export const ToolCallCard = memo(({
           <span className="text-[var(--accent-primary)] font-semibold">
             {toolLabel}
           </span>
-          {displayInput && (
+          {!singleFileLink && displayInput && (
             <span style={{ ...toolInputInlineStyle, fontFamily: "var(--font-ui)" }}>
               {displayInput}
             </span>
           )}
-          <span className="flex-1" />
-          {duration && (
+          {!singleFileLink && <span className="flex-1" />}
+          {!singleFileLink && duration && (
             <span className="text-[var(--text-muted)] text-xs shrink-0">
               {duration}
             </span>
           )}
         </button>
+        {singleFileLink && (
+          <>
+            <button
+              type="button"
+              role="link"
+              data-agent-activity-file-link="true"
+              title={singleFileLink.title}
+              aria-label={singleFileLink.title}
+              onClick={(event) => {
+                event.stopPropagation();
+                openWorkspaceFileLink(
+                  {
+                    path: singleFileLink.path,
+                    name: singleFileLink.basename,
+                    workspaceRoot: workspaceDirectory,
+                    conversationId,
+                    isPreview: true,
+                  },
+                  { button: event.button, ctrlKey: event.ctrlKey, metaKey: event.metaKey },
+                );
+              }}
+              style={fileLinkButtonStyle}
+            >
+              {singleFileLink.label}
+            </button>
+            {singleFileLink.stats && (
+              <span className="activity-cell-file-change-stats inline-flex items-center gap-1.5 text-xs shrink-0">
+                <span className="activity-cell-added text-[var(--state-success)]">+{singleFileLink.stats.plus}</span>
+                <span className="activity-cell-removed text-[var(--state-danger)]">-{singleFileLink.stats.minus}</span>
+              </span>
+            )}
+            {singleFileLink.isCreated && (
+              <span
+                className="tool-call-file-created-dot shrink-0"
+                style={createdDotStyle}
+                aria-hidden="true"
+              />
+            )}
+            <span
+              className="flex-1 self-stretch cursor-pointer"
+              onClick={() => {
+                userToggled.current = true;
+                setOpen((value) => !value);
+              }}
+            />
+            {duration && (
+              <span className="text-[var(--text-muted)] text-xs shrink-0">
+                {duration}
+              </span>
+            )}
+          </>
+        )}
         {record.artifactId && (
           <SmallAction label={isWebFetchRecord(record) ? "查看页面正文" : "打开产物预览"} onClick={openArtifact}>
             <FileText size={14} />
@@ -285,12 +443,24 @@ export const ToolCallCard = memo(({
         </button>
       </div>
       {cleanupNotice && <div className="text-xs text-[var(--text-secondary)]" role="status">{cleanupNotice}</div>}
-      {imageArtifact && record.artifactId && (
-        <ToolCallArtifactImage
-          record={record}
-          conversationId={conversationId}
-          onOpen={openArtifact}
-        />
+      {hasInlineGalleryImage && (
+        <div
+          className="tool-call-image-gallery activity-cell-artifact-gallery"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            overflowX: "auto",
+            padding: compact ? "2px 7px 6px" : "2px 12px 8px",
+          }}
+        >
+          <ToolCallArtifactImage
+            record={record}
+            conversationId={conversationId}
+            isImageView={imageView}
+            onOpen={openImagePreview}
+          />
+        </div>
       )}
       {open && (
         <div className="border-t border-[var(--border-subtle)] bg-[var(--surface-base)] overflow-y-auto"
@@ -364,10 +534,12 @@ ToolCallCard.displayName = "ToolCallCard";
 function ToolCallArtifactImage({
   record,
   conversationId,
+  isImageView = false,
   onOpen,
 }: {
   record: ToolCallRecord;
   conversationId?: string;
+  isImageView?: boolean;
   onOpen: () => void;
 }) {
   const isConnected = useAppStore((state) => state.isConnected);
@@ -403,7 +575,7 @@ function ToolCallArtifactImage({
   if (!imageUrl || loadState === "error") {
     return (
       <div
-        data-artifact-id={artifactId}
+        data-artifact-id={artifactId || undefined}
         data-artifact-conversation-id={ownerConversationId || undefined}
         style={toolArtifactFallbackStyle}
       >
@@ -425,7 +597,7 @@ function ToolCallArtifactImage({
 
   return (
     <div
-      data-artifact-id={artifactId}
+      data-artifact-id={artifactId || undefined}
       data-artifact-conversation-id={ownerConversationId || undefined}
       style={toolArtifactImageWrapStyle}
     >
@@ -441,7 +613,7 @@ function ToolCallArtifactImage({
         <img
           key={`${imageUrl}:${reloadNonce}`}
           src={imageUrl}
-          alt="工具生成图片"
+          alt={isImageView ? "已检查的图像" : "工具生成图片"}
           style={toolArtifactImageStyle}
           data-load-state={loadState}
           onLoad={() => setLoadState("loaded")}
@@ -458,6 +630,32 @@ const summaryValueStyle: React.CSSProperties = {
   textOverflow: "ellipsis",
   whiteSpace: "nowrap",
   fontFamily: "var(--font-ui)",
+};
+
+const fileLinkButtonStyle: React.CSSProperties = {
+  minWidth: 0,
+  maxWidth: "min(420px, 42vw)",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+  whiteSpace: "nowrap",
+  padding: 0,
+  border: 0,
+  background: "transparent",
+  color: "inherit",
+  font: "inherit",
+  textDecoration: "underline dotted",
+  textDecorationThickness: "0.5px",
+  textDecorationColor: "currentColor",
+  textUnderlineOffset: "2px",
+  cursor: "pointer",
+};
+
+const createdDotStyle: React.CSSProperties = {
+  display: "inline-block",
+  width: 6,
+  height: 6,
+  borderRadius: 9999,
+  background: "color-mix(in oklab, var(--accent-primary) 70%, transparent)",
 };
 
 const toolInputInlineStyle: React.CSSProperties = {
@@ -491,16 +689,19 @@ const sourceUrlStyle: React.CSSProperties = {
 };
 
 const toolArtifactImageWrapStyle: React.CSSProperties = {
-  margin: "0 12px 8px",
+  flex: "0 0 auto",
+  width: 80,
+  height: 80,
   overflow: "hidden",
   border: "1px solid var(--border-subtle)",
-  borderRadius: "var(--radius-sm, 6px)",
+  borderRadius: 8,
   background: "var(--surface-soft)",
 };
 
 const toolArtifactImageButtonStyle: React.CSSProperties = {
   display: "block",
-  width: "100%",
+  width: 80,
+  height: 80,
   padding: 0,
   border: 0,
   background: "transparent",
@@ -509,9 +710,9 @@ const toolArtifactImageButtonStyle: React.CSSProperties = {
 
 const toolArtifactImageStyle: React.CSSProperties = {
   display: "block",
-  width: "100%",
-  maxHeight: 220,
-  objectFit: "contain",
+  width: 80,
+  height: 80,
+  objectFit: "cover",
 };
 
 const toolArtifactFallbackStyle: React.CSSProperties = {

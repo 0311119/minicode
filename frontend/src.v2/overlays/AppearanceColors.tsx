@@ -140,6 +140,30 @@ export function AppearanceColors({ advanced = false, variant: requestedVariant, 
       pushToast(t("主题更新失败：{v0}", { v0: String(error) }), "error");
     });
   };
+  const resetToDefaultAccent = () => {
+    const defaults = defaultThemePreferences(variant);
+    const baseColors = defaultAppearanceColors[variant];
+    const hasCustomSurfaceOrInk = effective.surface !== baseColors.surface || effective.ink !== baseColors.ink;
+    const hasCustomThemePrefs = codeThemeId !== "codex"
+      || contrast !== defaults.contrast
+      || opaqueWindows !== defaults.opaqueWindows
+      || semanticColors.diffAdded !== defaults.semanticColors.diffAdded
+      || semanticColors.diffRemoved !== defaults.semanticColors.diffRemoved
+      || semanticColors.skill !== defaults.semanticColors.skill
+      || Boolean(fonts?.ui || fonts?.content || fonts?.code || fonts?.uiFace || fonts?.contentFace || fonts?.codeFace);
+    if (!hasCustomSurfaceOrInk && !hasCustomThemePrefs) {
+      void setCodeThemeId(variant, "codex").catch(error => {
+        pushToast(t("主题更新失败：{v0}", { v0: String(error) }), "error");
+      });
+      return;
+    }
+    void importTheme(variant, {
+      codeThemeId,
+      theme: { accentSource: "chatgpt", contrast, opaqueWindows, semanticColors, fonts, ...effective, accent: baseColors.accent },
+    }).catch(error => {
+      pushToast(t("主题更新失败：{v0}", { v0: String(error) }), "error");
+    });
+  };
   if (advanced) return <section className="settings-group">{separateModes && <h3 className="settings-group-title">{t("{variant}主题", { variant: variantLabel })}</h3>}<div className="settings-card settings-appearance-colors-advanced">
       <AppearanceFonts advanced variant={variant} fonts={fonts} onChange={next => patchPreferences(variant, { fonts: next })} active={active} />
       {supportsTranslucency && <div className="settings-row settings-row-compact">
@@ -153,7 +177,7 @@ export function AppearanceColors({ advanced = false, variant: requestedVariant, 
         <div className="settings-row-control"><div className="appearance-contrast-control">
           <input className="appearance-contrast-slider cursor-pointer" type="range" min={0} max={100} step={1} value={contrast}
             aria-label={t("{variant}对比度", { variant: variantLabel })}
-            style={{ background: `linear-gradient(90deg, color-mix(in srgb, ${effective.accent} 35%, ${effective.surface}) 0%, ${effective.accent} 32%, ${effective.accent} 100%)` }}
+            style={{ background: `linear-gradient(90deg, color-mix(in srgb, ${effective.accent} 35%, ${effective.surface}) 0%, ${effective.accent} ${contrast}%, color-mix(in srgb, var(--text-primary) 12%, transparent) ${contrast}%, color-mix(in srgb, var(--text-primary) 12%, transparent) 100%)` }}
             onChange={event => patchTheme({ contrast: Number(event.target.value) })} />
           <span className="appearance-contrast-value">{contrast}</span>
         </div></div>
@@ -167,7 +191,7 @@ export function AppearanceColors({ advanced = false, variant: requestedVariant, 
     {roles.map(({ role, label, input }) => <div className="settings-row settings-row-compact" key={role}>
       <div className="settings-row-copy"><div className="settings-row-title">{t(label)}</div></div>
       <div className="settings-row-control">
-        {role === "accent" && <AppearanceAccentPicker variant={variant} accentSource={accentSource} onCustomSelect={() => setColor(variant, "accent", effective.accent)} active={active} />}
+        {role === "accent" && <AppearanceAccentPicker variant={variant} accentSource={accentSource} onDefaultSelect={resetToDefaultAccent} onCustomSelect={() => setColor(variant, "accent", effective.accent)} active={active} />}
         {(role !== "accent" || accentSource !== "chatgpt") && <ColorControl key={`${variant}:${role}`} label={t(input, { variant: variantLabel })}
           value={effective[role]} onChange={value => setColor(variant, role, value)} active={active} />}
       </div>

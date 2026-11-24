@@ -540,4 +540,23 @@ describe("CommandPalette pending user action guard", () => {
     expect(screen.queryByText(/冒险岛|Computer|main/)).toBeNull();
     expect(document.querySelector(".command-palette-hint, .mc-kbd")?.textContent).toBe("Ctrl+1");
   });
+
+  it("applies Codex command menu surface classes and updates keyboard aria-selected rows", () => {
+    useAppStore.setState({ runtimeSession: null, slashCommands: [] });
+    render(<CommandPalette />);
+
+    const dialog = screen.getByRole("dialog", { name: "命令面板" });
+    expect(dialog.classList.contains("command-palette-surface")).toBe(true);
+    const input = screen.getByRole("combobox");
+    expect(input.classList.contains("command-palette-input")).toBe(true);
+
+    const options = screen.getAllByRole("option");
+    expect(options.length).toBeGreaterThan(1);
+    expect(options[0].getAttribute("aria-selected")).toBe("true");
+    expect(options[1].getAttribute("aria-selected")).toBe("false");
+
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(options[0].getAttribute("aria-selected")).toBe("false");
+    expect(options[1].getAttribute("aria-selected")).toBe("true");
+  });
 });

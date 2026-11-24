@@ -94,7 +94,8 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
       const previewMode = options?.isPreview === undefined ? {} : { isPreview: current?.isPreview === false || current?.pinned ? false : options.isPreview };
       const transientMode = options?.transient === undefined ? {} : { transient: current ? current.transient === true && options.transient : options.transient };
       const navigation = { workspaceRoot: options?.workspaceRoot ?? current?.workspaceRoot,
-        comparisonTarget: options?.comparisonTarget, isDeleted: options?.isDeleted };
+        comparisonTarget: options?.comparisonTarget ?? current?.comparisonTarget,
+        isDeleted: options?.isDeleted ?? current?.isDeleted };
       set(state => ({ workspaceFileTabs: saveFiles(current
         ? state.workspaceFileTabs.map(tab => tab.id === id ? { ...tab, open: true, ...location, ...previewMode, ...transientMode, ...navigation } : tab)
         : transientHost
@@ -160,16 +161,18 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
     setLeftSidebarWidth: (w, options) => {
       const v = w <= 0 ? 0 : clamp(LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH, w);
       const persist = options?.persist !== false;
+      const preserveCollapsed = options?.preserveCollapsed === true && get().leftSidebarWidth === 0;
+      const leftSidebarWidth = preserveCollapsed ? 0 : v;
       if (persist) {
         const host = desktop();
         if (host) {
           if (v > 0) void host.preferences.set({ sidebarWidth: v }).catch(error => pushToast(String(error), "error"));
         } else {
-          writeLS(LS.layout.leftWidth, String(v));
+          writeLS(LS.layout.leftWidth, String(leftSidebarWidth));
           if (v > 0) writeLS(LS.layout.leftExpandedWidth, String(v));
         }
       }
-      set({ leftSidebarWidth: v, ...(persist && v > 0 ? { leftSidebarExpandedWidth: v } : {}) });
+      set({ leftSidebarWidth, ...((persist || preserveCollapsed) && v > 0 ? { leftSidebarExpandedWidth: v } : {}) });
     },
     setRightSidebarWidth: (w, options) => {
       const mainContentWidth = options?.mainContentWidth ?? window.innerWidth - get().leftSidebarWidth;

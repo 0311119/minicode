@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ShortcutsTab } from "./ShortcutsTab";
@@ -12,7 +13,7 @@ import { showConfirm } from "./DialogService";
 const native = vi.hoisted(() => ({ get: vi.fn(), set: vi.fn(), listeners: new Set<(value: never) => void>() }));
 vi.mock("../desktop/runtime", async load => {
   const onChanged = (listener: (value: never) => void) => { native.listeners.add(listener); return () => native.listeners.delete(listener); };
-  const api = { platformInfo: { isDesktop: true, platform: "win32", arch: "x64" }, preferences: { get: native.get, set: native.set, onChanged } };
+  const api = { platformInfo: { isDesktop: true, platform: "win32", arch: "x64" }, preferences: { ...sidebarWidthHost, get: native.get, set: native.set, onChanged } };
   return { ...await load<typeof import("../desktop/runtime")>(), isDesktop: () => true, desktop: () => api,
     getDesktopPreferences: native.get, setDesktopPreferences: native.set, onDesktopPreferencesChanged: onChanged };
 });
@@ -171,4 +172,20 @@ it("routes both key groups live and gives custom bindings priority without switc
   fireEvent.keyDown(window, { key: "2", code: "Digit2", altKey: true });
   expect(selected()).toHaveLength(before);
   expect(useAppStore.getState()).toMatchObject({ commandPaletteOpen: true, appMode: "cowork", draft: "Keep keyboard draft" });
+});
+
+it("syncs shortcut bindings when another window updates localStorage", async () => {
+  const { LS } = await import("../stores/shared-helpers");
+  render(<ShortcutsTab active />);
+  const next = [{ command: "commandPalette", key: "Mod+Alt+Q" }];
+  localStorage.setItem(LS.shortcutBindings, JSON.stringify(next));
+  act(() => {
+    window.dispatchEvent(new StorageEvent("storage", {
+      key: LS.shortcutBindings,
+      newValue: JSON.stringify(next),
+      storageArea: localStorage,
+    }));
+  });
+  expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(["Mod+Alt+Q"]);
+  localStorage.removeItem(LS.shortcutBindings);
 });

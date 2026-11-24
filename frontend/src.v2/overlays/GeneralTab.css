@@ -5,6 +5,26 @@
   min-width: 0;
 }
 
+.settings-general-groups .settings-card {
+  border-radius: 16px;
+}
+
+.settings-general-groups .settings-select .mc-select-trigger {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 8px;
+  font-size: var(--text-xs);
+  line-height: 16px;
+  font-weight: var(--font-ui-weight);
+}
+
+.settings-general-groups .settings-row-control [role="alert"] {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 16px;
+  color: var(--color-text-danger, var(--state-danger));
+}
+
 .settings-segmented.settings-general-segmented {
   padding: 0;
   gap: 2px;
@@ -13,16 +33,25 @@
 }
 
 .settings-general-segmented .settings-segment {
-  min-height: 24px;
+  min-height: 28px;
   border: 0;
   border-radius: 999px;
-  padding: 0 10px;
-  font-weight: var(--fw-regular);
+  padding: 4px 10px;
+  color: var(--text-secondary);
+  font-size: var(--text-chrome);
+  line-height: 18px;
+  font-weight: var(--font-ui-weight);
+}
+
+.settings-general-segmented .settings-segment:hover:not(:disabled) {
+  color: var(--text-primary);
 }
 
 .settings-general-segmented .settings-segment[data-active="true"] {
   border: 0;
-  background: var(--surface-selected);
+  background: var(--codex-background-secondary-soft-alpha);
+  color: var(--text-primary);
+  font-weight: var(--fw-medium);
 }
 
 .settings-open-source-back {
@@ -74,7 +103,7 @@
 }
 
 .settings-popout-shortcut { display: flex; align-items: center; gap: 8px; }
-.settings-popout-shortcut > span { color: var(--text-secondary); }
+.settings-popout-shortcut > span { color: var(--text-secondary); font-size: var(--text-xs); line-height: 16px; font-weight: var(--font-ui-weight); }
 .settings-popout-shortcut .settings-icon-button {
   width: 26px;
   height: 26px;
@@ -84,7 +113,7 @@
   background: transparent;
   color: var(--text-tertiary);
 }
-.settings-popout-error { display: block; margin-top: 4px; color: var(--text-primary); }
+.settings-popout-error { display: block; margin-top: 4px; font-size: var(--text-xs); line-height: 16px; font-weight: var(--font-ui-weight); color: var(--color-text-danger, var(--state-danger)); }
 .settings-action-button.settings-general-task-reset { border-color: transparent; background: transparent; font-weight: var(--fw-regular); }
 
 .settings-open-source-licenses .settings-page-heading { display: grid; gap: 4px; margin-bottom: 32px; }

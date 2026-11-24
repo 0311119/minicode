@@ -221,3 +221,32 @@ it("retires both review and confirmation when the settings page is hidden", asyn
   expect(await readyReview()).toBeTruthy();
   expect(screen.queryByRole("dialog", { name: "删除选中的聊天？" })).toBeNull();
 });
+
+it("renders workspace_root folder usage when reported, includes light accent blue token, and reports freed bytes", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const cssText = readFileSync(resolve(process.cwd(), "src.v2/overlays/StorageTab.css"), "utf8");
+  expect(cssText).toContain('[data-theme="light"] .settings-storage-breakdown');
+  expect(cssText).toContain("--app-color-accent-blue: #0285ff;");
+  let afterDelete = false;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api/settings/storage") {
+      return Response.json(afterDelete
+        ? { ...usage, root_bytes: 5_000, total_bytes: 7_000, workspace_root: "C:/workspace-external", workspace_bytes: 2_000 }
+        : { ...usage, total_bytes: 10_000, workspace_root: "C:/workspace-external", workspace_bytes: 3_000 });
+    }
+    if (path === "/api/settings/storage/review") return Response.json(review());
+    throw new Error(`Unexpected storage fixture request: ${input}`);
+  }));
+  render(<StorageTab />);
+  expect(await screen.findByText("工作空间文件夹")).toBeTruthy();
+  expect(screen.getByText("C:/workspace-external")).toBeTruthy();
+  const dialog = await readyReview();
+  afterDelete = true;
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(expect.stringContaining("已释放聊天存储空间"), "success"));
+  await waitFor(() => expect(screen.getByRole("button", { name: "查看" })).toHaveProperty("disabled", false));
+  expect(vi.mocked(fetch).mock.calls.filter(([input]) => new URL(String(input)).pathname === "/api/settings/storage")).toHaveLength(2);
+});

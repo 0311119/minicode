@@ -209,19 +209,22 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   useEffect(() => () => resizeCleanupRef.current?.(), []);
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabFocusFrame = useRef<number | null>(null);
+  const tabFocusOwnerVisibleRef = useRef(false);
   const cancelTabFocus = () => { if (tabFocusFrame.current !== null) window.cancelAnimationFrame(tabFocusFrame.current); tabFocusFrame.current = null; };
   useEffect(() => () => cancelTabFocus(), []);
   const requestedActiveTab = initialTab === undefined ? rightStackTab : localTab;
   const normalizedRequestedTab = requestedActiveTab === "plan" ? "tasks" : requestedActiveTab;
   const activeTab = normalizedRequestedTab;
   const ownerVisible = usePanelVisible() && visible && (embedded || rightPanelOpen);
+  tabFocusOwnerVisibleRef.current = ownerVisible;
   const expanded = initialTab === undefined && rightPanelExpanded;
   const canExpand = initialTab === undefined && (activeTab !== "goal" || goalsEnabled) && (["browser", "preview", "diff", "artifacts", "terminal", "sidechat", "files", "subagents", "goal"].includes(activeTab) || activeTab.startsWith("sources:") || activeTab.startsWith("mcp-app:") || activeTab.startsWith("automation:") || activeTab.startsWith("file:"));
   const setActiveTab = initialTab === undefined ? setRightStackTab : setLocalTab;
   useEffect(() => {
     setOpenedPanelPosition(null);
     setTabMenu(null);
-  }, [ownerVisible, conversationId]);
+    cancelTabFocus();
+  }, [ownerVisible, conversationId, tabScopeKey]);
 
   const subagents = useAppStore((s) => s.subagents);
   const activePreviewArtifact = useAppStore((s) => selectActiveConversationPreview(s).previewArtifact);
@@ -291,14 +294,23 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     setTabOrder(current => current.filter(key => live.has(key)));
   }, [sharedTabKeys]);
   const activateSharedTab = (key: string) => {
-    const frame = Array.from(tabListRef.current!.querySelectorAll<HTMLElement>('[data-panel-tab-present="true"] [data-workspace-tab-key]'))
-      .find(node => node.dataset.workspaceTabKey === key)!;
-    const button = frame.querySelector<HTMLButtonElement>('button[role="tab"]')!;
+    const state = useAppStore.getState();
+    if (!tabFocusOwnerVisibleRef.current || state.pendingConversationSwitchId
+      || state.settingsOpen || state.skillsMarketplaceOpen || state.projectsOpen
+      || (!embedded && !state.rightPanelOpen)) return;
+    const frame = Array.from(tabListRef.current?.querySelectorAll<HTMLElement>('[data-panel-tab-present="true"] [data-workspace-tab-key]') ?? [])
+      .find(node => node.dataset.workspaceTabKey === key);
+    const button = frame?.querySelector<HTMLButtonElement>('button[role="tab"]');
+    if (!button?.isConnected || button.disabled) return;
     button.click(); button.focus();
   };
   const scheduleTabActivation = (key: string) => {
     cancelTabFocus();
-    tabFocusFrame.current = window.requestAnimationFrame(() => { tabFocusFrame.current = null; activateSharedTab(key); });
+    const scope = tabScopeKeyRef.current;
+    tabFocusFrame.current = window.requestAnimationFrame(() => {
+      tabFocusFrame.current = null;
+      if (tabScopeKeyRef.current === scope) activateSharedTab(key);
+    });
   };
   const finishTabDrag = () => {
     const drag = tabPointerDrag.current;

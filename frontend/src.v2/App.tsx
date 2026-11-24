@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { LoaderCircle } from "lucide-react";
+import { LoaderCircle } from "./lib/icons";
 import { WorkbenchShell } from "./shell/WorkbenchShell";
 import { ToastContainer } from "./overlays/ToastContainer";
 import { useWebSocketConnection } from "./hooks/useWebSocket";

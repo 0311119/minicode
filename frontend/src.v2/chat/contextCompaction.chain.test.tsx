@@ -55,9 +55,9 @@ describe("Source ContextCompaction item to live/history UI", () => {
   it("uses Source ten-second delay text and stops scanning when the real completed item arrives", () => {
     vi.useFakeTimers(); vi.setSystemTime(time); accept(event());
     const { rerender, container } = render(<ContextCompactionCell cell={cells()[0] as ContextCompactionCellState} />);
-    expect(screen.getByText("正在优化对话")).toBeTruthy();
+    expect(screen.getByText("正在优化对话", { selector: ".context-compaction-cell > span" })).toBeTruthy();
     act(() => vi.advanceTimersByTime(9999)); expect(screen.queryByText(/可能需要几分钟/)).toBeNull();
-    act(() => vi.advanceTimersByTime(1)); expect(screen.getByText("正在优化对话 · 可能需要几分钟")).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1)); expect(screen.getByText("正在优化对话 · 可能需要几分钟", { selector: ".context-compaction-cell > span" })).toBeTruthy();
     accept(event(true)); rerender(<ContextCompactionCell cell={cells()[0] as ContextCompactionCellState} />);
     expect(screen.getByText("已优化对话")).toBeTruthy();
     expect(container.querySelector('[data-processing="true"]')).toBeNull();

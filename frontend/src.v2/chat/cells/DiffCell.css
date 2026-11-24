@@ -40,9 +40,8 @@
 }
 
 .diff-cell .diff-cell-action-button:focus-visible,
-.diff-cell .diff-file-toggle:focus-visible,
 .diff-cell .diff-cell-more-files:focus-visible,
-.diff-cell button.diff-cell-file-path:focus-visible {
+.diff-cell button.diff-file-section-header:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 2px var(--focus-ring);
 }
@@ -84,17 +83,12 @@
 }
 
 .diff-cell .diff-cell-file-name {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
   overflow: hidden;
   color: var(--text-primary);
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.diff-cell button.diff-cell-file-path:hover .diff-cell-file-dir,
-.diff-cell button.diff-cell-file-path:hover .diff-cell-file-name {
-  color: var(--text-primary);
 }
 
 .diff-cell .diff-cell-more-chevron {
@@ -181,46 +175,30 @@
 .diff-cell-header-row:has(.diff-cell-header-review-hit:not(:disabled)):is(:hover, :focus-within) .diff-cell-header-default-subtitle { display: none; }
 .diff-cell-header-row:has(.diff-cell-header-review-hit:not(:disabled)):is(:hover, :focus-within) .diff-cell-header-hover-subtitle { display: inline-flex; }
 
-.diff-cell .diff-cell-files { margin: 0; }
+.diff-cell .diff-cell-files { margin: 0; border-top: 1px solid var(--border-subtle); }
 .diff-cell .diff-file-section-header {
-  position: relative;
   height: 36px;
   min-height: 36px;
   padding: 4px 12px;
+  width: 100%;
+  border: 0;
+  font: inherit;
+  text-align: start;
+  background: color-mix(in oklab, var(--surface-base) 70%, transparent);
+}
+
+.diff-cell button.diff-file-section-header {
   cursor: pointer;
 }
 
-.diff-file-section-header:hover {
+.diff-cell button.diff-file-section-header:hover:not(:disabled) {
   background: color-mix(in oklab, var(--codex-background-secondary-ghost-hover) 60%, transparent);
 }
 
 .diff-cell .diff-file-section-header > .diff-cell-stats { gap: 4px; }
 
-/* Keep per-file disclosure inside the path so statistics retain their position. */
-.diff-file-path-controls {
-  position: relative;
-  display: flex;
-  align-items: center;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.diff-cell .diff-file-toggle {
-  position: absolute;
-  inset-inline-end: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  opacity: 0;
-  pointer-events: none;
-}
-
-.diff-file-section-header:is(:hover, :focus-within) .diff-file-path-controls > .diff-file-toggle {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-.diff-file-section-header:is(:hover, :focus-within) .diff-file-path-controls:has(> .diff-file-toggle) > .diff-cell-file-path {
-  padding-inline-end: 24px;
+.diff-cell .diff-file-section:last-child button.diff-file-section-header {
+  border-radius: 0 0 calc(.625rem * var(--corner-radius-scale, 1)) calc(.625rem * var(--corner-radius-scale, 1));
 }
 
 .diff-cell .diff-cell-more-files {
@@ -297,7 +275,7 @@
 .diff-cell-hover-scroll .inline-diff { margin: 0; border: 0; border-radius: 0; }
 .diff-cell-hover-content:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--focus-ring); }
 
-#root .diff-cell :is(.diff-cell-action-button, .diff-file-toggle, .diff-cell-more-files, .diff-cell-file-path, .diff-cell-header-review-hit):focus-visible {
+#root .diff-cell :is(.diff-cell-action-button, .diff-file-section-header, .diff-cell-more-files, .diff-cell-header-review-hit):focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 2px var(--focus-ring);
 }

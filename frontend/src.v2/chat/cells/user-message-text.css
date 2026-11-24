@@ -1,0 +1,55 @@
+.user-cell-text-body {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.user-cell-text-layout {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  font-family: var(--font-prose);
+  font-size: var(--mc-font-reading);
+  line-height: 1.625;
+}
+
+.user-cell-text-layout > .user-cell-content[data-collapsed="true"] {
+  overflow: hidden;
+}
+
+.user-cell-content.user-cell-markdown-content { white-space: normal; }
+
+.user-cell-text-ellipsis {
+  display: block;
+}
+
+.user-cell-text-toggle {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  margin-top: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font-size: var(--mc-font-reading);
+  font-weight: inherit;
+  line-height: 1.5;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.user-cell-text-toggle:hover {
+  background: transparent;
+}
+
+#root .user-cell-text-toggle:focus-visible,
+.user-cell-text-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 0;
+}

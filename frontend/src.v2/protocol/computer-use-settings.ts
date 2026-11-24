@@ -12,7 +12,7 @@ export type ComputerUsePluginControl = {
 export type ComputerUsePluginAction = { action: "install" } | { action: "set_enabled"; enabled: boolean };
 export type ComputerUseSettingsSnapshot = {
   owner: { session_id: string; conversation_id: string | null; workspace_root: string | null };
-  provider_id: "minicode-win32" | "installed-source" | null;
+  provider_id: "minicode-win32" | "minicode-macos" | "minicode-native" | "installed-source" | null;
   selection_id: string | null;
   navigation_visible: boolean;
   available: boolean;

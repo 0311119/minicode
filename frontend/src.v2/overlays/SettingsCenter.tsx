@@ -7,7 +7,8 @@ import {
   X,
 } from "../lib/icons";
 import { useAppStore } from "../stores";
-import { LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_RAIL_MIN_WIDTH, visibleLeftSidebarWidth } from "../stores/shared-helpers";
+import { LeftSidebarResizeHandle, useLeftSidebarResize } from "../shell/useLeftSidebarResize";
+import { XmarkCircleFill } from "../lib/codex-source-icons";
 import { runtime } from "../desktop/runtime";
 import { openDictationProviderSettings } from "../lib/dictation-preferences";
 import { openModelsAccounts } from "../lib/settings-navigation";
@@ -62,14 +63,7 @@ const ImportSettingsTab = memo(ImportSettingsTabComponent);
 export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = false }: { withGlobalRail?: boolean }) {
   const { t: tr } = useI18n();
   const settingsOpen = useAppStore((s) => s.settingsOpen);
-  const sidebarWidth = useAppStore((s) => s.leftSidebarExpandedWidth);
-  const [windowWidth, setWindowWidth] = useState(window.innerWidth);
-  const sidebarTotalWidth = visibleLeftSidebarWidth(sidebarWidth, windowWidth, withGlobalRail ? LEFT_SIDEBAR_RAIL_MIN_WIDTH : LEFT_SIDEBAR_MIN_WIDTH);
-  useEffect(() => {
-    const resize = () => setWindowWidth(window.innerWidth);
-    window.addEventListener("resize", resize);
-    return () => window.removeEventListener("resize", resize);
-  }, []);
+  const { sidebarRef, contentTotalWidth: sidebarTotalWidth, resizeHandleProps } = useLeftSidebarResize({ withGlobalRail, collapsible: false });
   const toggleSettings = useAppStore((s) => s.toggleSettings);
   const pageRef = useRef<HTMLDivElement>(null);
   useEscapeKey(toggleSettings, settingsOpen, pageRef);
@@ -143,6 +137,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const contentRef = useRef<HTMLElement>(null);
   const [toolbarHost, setToolbarHost] = useState<HTMLDivElement | null>(null);
   const [integrationSearch, setIntegrationSearch] = useState("");
+  const integrationSearchInput = useRef<HTMLInputElement>(null);
+  const integrationTabsRef = useRef<HTMLElement>(null);
   const [licensesOpen, setLicensesOpen] = useState(false);
   const generalBeforeLicenses = useRef(0);
   const openLicenses = useCallback(() => { generalBeforeLicenses.current = contentRef.current?.scrollTop || 0; setLicensesOpen(true); }, []);
@@ -212,7 +208,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
 
   const tabs = useMemo(() => [
     { id: "general" as const, group: tr("个人"), label: tr("常规"), description: tr("设置工作方式、消息跟进、过程展示与内容加载。"), keywords: "permissions composer notifications terminal updates", icon: <SettingsSourceIcon icon="general" /> },
-    { id: "import" as const, group: tr("个人"), label: tr("导入"), description: tr("将其他 AI 应用的配置、项目和聊天导入 MiniCode"), keywords: "Claude Code Cursor", icon: <SettingsSourceIcon icon="import" /> },
+    { id: "import" as const, group: tr("个人"), label: tr("导入"), description: tr("将其他 AI 应用的设置、项目和聊天导入 MiniCode"), keywords: "Claude Code Cursor", icon: <SettingsSourceIcon icon="import" /> },
     { id: "appearance" as const, group: tr("个人"), label: tr("外观"), description: tr("调整界面主题、字号与显示密度。"), keywords: tr("系统 浅色 深色 紧凑 字号"), icon: <SettingsSourceIcon icon="appearance" /> },
     { id: "archived" as const, group: tr("个人"), label: tr("已归档的聊天"), description: tr("存放已归档任务及消息，并可恢复到任务列表。"), keywords: tr("会话 消息 恢复 隐藏"), icon: <SettingsSourceIcon icon="archived" /> },
     { id: "voice" as const, group: tr("个人"), label: tr("语音"), description: tr("设置麦克风与听写服务，录音转成可编辑草稿。"), keywords: tr("听写 录音 转录 麦克风 词汇"), icon: <SettingsSourceIcon icon="voice" /> },
@@ -222,7 +218,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     { id: "pets" as const, group: tr("个人"), label: tr("Mini 与虚拟宠物"), description: tr("Mini 管理聊天并显示需要关注的事项"), keywords: "mini pets avatar sprite hatch", icon: <SourcePetIcon active={activeTab === "pets"} /> },
     { id: "shortcuts" as const, group: tr("个人"), label: tr("键盘快捷键"), description: tr("查看当前可用的键盘操作。"), keywords: tr("命令面板 终端 侧栏 发送 换行"), icon: <SettingsSourceIcon icon="shortcuts" /> },
     { id: "provider" as const, group: tr("个人"), label: tr("模型与账号"), description: tr("配置提供商、接口、认证与默认模型。"), keywords: tr("API 密钥 Base URL 推理 供应商"), icon: <SettingsSourceIcon icon="config" /> },
-    { id: "plugins" as const, group: tr("集成"), label: tr("插件"), description: tr("管理插件、技能和 MCP。"), keywords: tr("导入 Zip 验证 打包 Hook App MCP 技能 服务"), icon: <SettingsSourceIcon icon="plugins" /> },
+    { id: "plugins" as const, group: tr("集成"), label: tr("插件"), description: tr("管理插件、技能和 MCP"), keywords: tr("导入 Zip 验证 打包 Hook App MCP 技能 服务"), icon: <SettingsSourceIcon icon="plugins" /> },
     { id: "marketplace" as const, group: tr("集成"), label: tr("插件市场"), description: tr("管理插件市场"), keywords: "marketplace git source upgrade", icon: <SettingsSourceIcon icon="plugins" /> },
     { id: "skills" as const, group: tr("集成"), label: tr("技能"), description: tr("查看任务工作流，并选择用于下一条消息。"), keywords: tr("SKILL.md 工作流 市场 安装"), icon: <SettingsSourceIcon icon="skills" /> },
     { id: "connectors" as const, group: tr("集成"), label: "MCP", description: tr("安装和管理外部工具服务、连接与认证状态。"), keywords: tr("stdio HTTP 服务 工具 市场"), icon: <SettingsSourceIcon icon="mcp" /> },
@@ -237,6 +233,26 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     { id: "advanced" as const, group: tr("编码"), label: tr("环境"), description: tr("本地环境用于配置项目工作树的设置脚本和操作。"), keywords: "environment setup cleanup actions worktree", icon: <SettingsSourceIcon icon="advanced" /> },
     { id: "worktrees" as const, group: tr("编码"), label: "Worktrees", description: tr("查看工作副本，并选择保留多少个旧工作树。"), keywords: "worktree root upstream cleanup", icon: <SettingsSourceIcon icon="worktrees" /> },
   ], [tr, activeTab === "pets"]);
+  useLayoutEffect(() => {
+    if (!settingsOpen || !integrationOpen) return;
+    const tabs = integrationTabsRef.current!;
+    const keepSelectedVisible = () => {
+      const selected = tabs.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
+      if (!selected) return;
+      const start = selected.offsetLeft;
+      const end = start + selected.offsetWidth;
+      const visibleStart = tabs.scrollLeft;
+      const visibleEnd = visibleStart + tabs.clientWidth;
+      if (start < visibleStart) tabs.scrollLeft = start;
+      else if (end > visibleEnd) tabs.scrollLeft = end - tabs.clientWidth;
+    };
+    const observer = new ResizeObserver(keepSelectedVisible);
+    observer.observe(tabs);
+    tabs.querySelectorAll("button").forEach(button => observer.observe(button));
+    keepSelectedVisible();
+    return () => observer.disconnect();
+  }, [settingsOpen, integrationOpen, activeTab, pluginsEnabled, pluginCount, mcpCount, skillCount, marketplaceCount]);
+
   useEffect(() => {
     if (settingsOpen && ((pluginsEnabled === false && ["plugins", "skills", "marketplace"].includes(activeTab)) || (activeTab === "plugins" && pluginCount === 0) || (activeTab === "skills" && skillCount === 0) || (activeTab === "marketplace" && marketplaceCount === 0))) {
       setActiveTab("connectors");
@@ -326,7 +342,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
         }
       }}
     >
-      <aside className="settings-workspace-sidebar">
+      <aside ref={sidebarRef} className="settings-workspace-sidebar">
+        <div className="settings-workspace-sidebar-content">
         <div className="settings-navigation-heading">
         <h2>{tr("设置")}</h2>
         </div>
@@ -338,7 +355,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
             onChange={(event) => { setSettingsQuery(event.target.value); setSearchTarget(null); setHighlightedSearchIndex(-1); }}
             onKeyDown={navigateSearchResults} placeholder={tr("搜索")} aria-label={tr("搜索设置")} />
           {settingsQuery.length > 0 && <button type="button" className="settings-search-clear" aria-label={tr("清除搜索")}
-            onClick={() => { settingsSearchRef.current!.focus(); clearSettingsSearch(); }}><X size={14} aria-hidden="true" /></button>}
+            onClick={() => { settingsSearchRef.current!.focus(); clearSettingsSearch(); }}><XmarkCircleFill size={16} aria-hidden="true" /></button>}
         </div>
         <nav className="settings-center-tabs" aria-label={tr("设置分类")} onKeyDown={event => {
           if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
@@ -389,17 +406,20 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
           })}
           {visibleTabs.length === 0 && matchingOptions.length === 0 && <div className="settings-nav-empty">{tr("没有匹配的设置")}</div>}
         </nav>
+        </div>
+        <LeftSidebarResizeHandle {...resizeHandleProps} />
       </aside>
 
       <section className="settings-center-main" data-settings-panel="" ref={contentRef} onScroll={(event) => { if (!(activeTab === "general" && licensesOpen)) pagePositions.current.set(activeTab, event.currentTarget.scrollTop); }} aria-labelledby="settings-page-title">
             {!(activeTab === "general" && licensesOpen) && <div className="settings-page-header"><header className="settings-page-heading">
               <div className="settings-page-heading-copy">
               <h1 id="settings-page-title">{activeTab === "storage" ? tr("存储空间") : activeTabMeta.label}</h1>
+              {activeTab === "import" && <p>{activeTabMeta.description}</p>}
               {documentationHref && <p>{activeTabMeta.description}{" "}<a
                 className="settings-learn-more" href={documentationHref} target="_blank" rel="noreferrer"
                 onClick={event => { event.preventDefault(); void import("../lib/open-preferred-target").then(({ openPreferredWebLink }) => openPreferredWebLink(documentationHref)); }}
               >{tr("了解更多")}</a></p>}
-              {integrationOpen && <p>{tr("管理插件、技能和 MCP。")}</p>}
+              {integrationOpen && <p>{tr("管理插件、技能和 MCP")}</p>}
               {activeTab === "computerUse" && <p>{tr("管理 MiniCode 如何使用电脑上的其他应用。")}</p>}
               {activeTab === "browser" && browserSettingsSection === "general" && <p>{tr("管理你的 Browser Use 偏好设置和网站访问权限。")}</p>}
               </div>
@@ -412,7 +432,10 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
               </div>
             </header></div>}
           <div className="settings-center-content">
-            {integrationOpen && <div className="settings-integration-controls"><nav className="settings-integration-tabs" aria-label={tr("插件能力")}>
+            {integrationOpen && <div className="settings-integration-controls"><nav ref={integrationTabsRef} className="settings-integration-tabs" role="group" aria-label={tr("插件能力")} onWheel={event => {
+              const delta = event.deltaX || event.deltaY;
+              if (delta !== 0) event.currentTarget.scrollLeft += delta;
+            }}>
               {([
                 { id: "plugins", label: tr("插件"), name: tr("已安装插件"), count: pluginCount },
                 { id: "connectors", label: "MCP", name: tr("MCP 服务"), count: mcpCount },
@@ -423,9 +446,12 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
             </nav>
             <label className="settings-search settings-integration-search">
               <Search size={16} aria-hidden="true" />
-              <input value={integrationSearch} onChange={event => setIntegrationSearch(event.target.value)}
+              <input ref={integrationSearchInput} type="text" autoComplete="off" value={integrationSearch} onChange={event => setIntegrationSearch(event.target.value)}
                 aria-label={activeTab === "connectors" ? tr("搜索 MCP 服务器") : activeTab === "skills" ? tr("搜索技能") : activeTab === "marketplace" ? tr("搜索插件市场") : tr("搜索插件")}
                 placeholder={activeTab === "connectors" ? tr("搜索 MCP 服务器") : activeTab === "skills" ? tr("搜索技能") : activeTab === "marketplace" ? tr("搜索插件市场") : tr("搜索插件")} />
+              {integrationSearch.length > 0 && <button type="button" className="settings-integration-search-clear" aria-label={tr("清除搜索")} onClick={() => {
+                integrationSearchInput.current?.focus(); setIntegrationSearch("");
+              }}><X size={16} aria-hidden="true" /></button>}
             </label></div>}
             <div className="settings-page-body">
               {Array.from(new Set([...visitedTabs, ...(settingsOpen ? [activeTab, ...(integrationOpen ? ["plugins" as const, "connectors" as const, "skills" as const] : [])] : [])])).filter(tab => tab !== "marketplace" && tab !== "provider").map((tab) => <div

@@ -32,20 +32,32 @@ beforeEach(() => {
 afterEach(() => { cleanup(); releaseConversationReadingState(owner); releaseConversationReadingState("reading-other"); });
 
 it("does not re-render or rescan a thousand completed tool rows when only the live answer grows", () => {
-  let kindReads = 0;
-  const committedCells: ChatTurnState["committedCells"] = Array.from({ length: 1000 }, (_, index) => ({
-    get kind() { kindReads++; return "activity" as const; }, id: `tool-${index}`, activityKind: "fileRead" as const,
-    title: `Read ${index}`, status: "done" as const, startedAt: 1, collapsed: true, segment: 1, segmentClosed: true,
-  }));
-  const turn: ChatTurnState = { id: "long-turn", userCell: null, committedCells, finalAnswerCell: null, startedAt: 1,
-    status: "streaming", activeCell: { kind: "streaming_assistant_tail", id: "live", partialMarkdown: "开始回答", updatedAt: 1 } };
-  const view = render(<ChatTurn turn={turn} conversationId={owner} />);
-  kindReads = 0;
-  view.rerender(<ChatTurn turn={{ ...turn, activeCell: { ...turn.activeCell!, partialMarkdown: "开始回答，继续输出", updatedAt: 2 } }} conversationId={owner} />);
-  expect(screen.getByText("开始回答，继续输出")).toBeTruthy();
-  // The answer projector locates a possible error once; no process grouping,
-  // glyph, attention, or historical row rendering runs for this text delta.
-  expect(kindReads).toBe(1000);
+  const deltaKindReads = [10, 1000].map((length) => {
+    let kindReads = 0;
+    const committedCells: ChatTurnState["committedCells"] = Array.from({ length }, (_, index) => ({
+      get kind() { kindReads++; return "activity" as const; }, id: `tool-${index}`, activityKind: "fileRead" as const,
+      title: `Read ${index}`, status: "done" as const, startedAt: 1, collapsed: true, segment: 1, segmentClosed: true,
+    }));
+    const turn: ChatTurnState = { id: `long-turn-${length}`, userCell: null, committedCells, finalAnswerCell: null, startedAt: 1,
+      status: "streaming", activeCell: { kind: "streaming_assistant_tail", id: "live", partialMarkdown: "开始回答", updatedAt: 1 } };
+    const view = render(<ChatTurn turn={turn} conversationId={owner} />);
+    const workGroup = view.container.querySelector(".agent-loop-timeline-group-work");
+    expect(workGroup).not.toBeNull();
+    const reads = [2, 3].map((updatedAt) => {
+      kindReads = 0;
+      const partialMarkdown = `开始回答，继续输出 ${updatedAt}`;
+      view.rerender(<ChatTurn turn={{ ...turn, activeCell: { ...turn.activeCell!, partialMarkdown, updatedAt } }} conversationId={owner} />);
+      expect(screen.getByText(partialMarkdown)).toBeTruthy();
+      expect(view.container.querySelector(".agent-loop-timeline-group-work")).toBe(workGroup);
+      // hasProcessContent short-circuits at the first activity. Its constant
+      // metadata read must not grow into a scan or render of completed rows.
+      expect(kindReads).toBeLessThanOrEqual(1);
+      return kindReads;
+    });
+    view.unmount();
+    return reads;
+  });
+  expect(deltaKindReads[1]).toEqual(deltaKindReads[0]);
 });
 
 it("retains the reader's process and tool disclosure through unmounts without borrowing another conversation's choices", () => {
@@ -174,8 +186,33 @@ it("saves the owner's reading position before a shorter cached preview clamps th
   scroll.scrollTop = 420;
   fireEvent.scroll(scroll);
   view.rerender(<MessageList previewConversationId={target} />);
+  await screen.findByText("Short cached conversation");
   expect(scroll.scrollTop).toBe(0);
   expect(conversationReadingState(owner).viewport).toMatchObject({ scrollTop: 420, isFollowing: false });
   view.rerender(<MessageList />);
   await waitFor(() => expect(scroll.scrollTop).toBe(420));
+});
+
+it("keeps standalone read evidence open when the complete answer arrives after narration", () => {
+  const live: ChatMessage[] = messages.map((message) => message.role === "assistant" ? { ...message,
+    content: "读取后继续核对", terminalStatus: undefined, isStreaming: true,
+    blocks: [message.blocks![0], { type: "text", itemId: "continuing", content: "读取后继续核对",
+      source: "model_preamble", status: "completed", isStreaming: false }],
+  } : message);
+  const liveTurn = projectMessagesToTurns(live, true)[0];
+  let view = render(<ChatTurn turn={liveTurn} conversationId={owner} />);
+  expect(view.container.querySelector(".agent-loop-timeline-group-work")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "展开活动详情" }));
+  expect(screen.getByText("真实文件内容")).toBeTruthy();
+  const completed = projectMessagesToTurns(messages, false)[0];
+  expect(completed.id).toBe(liveTurn.id);
+  view.rerender(<ChatTurn turn={completed} conversationId={owner} />);
+  expect(screen.getByRole("button", { name: "收起处理步骤" })).toBeTruthy();
+  expect(screen.getByText("真实文件内容")).toBeTruthy();
+  expect(conversationReadingState(owner).lastInteractedTurn).toBe(liveTurn.id);
+  view.unmount();
+  view = render(<ChatTurn turn={completed} conversationId={owner} />);
+  expect(screen.getByText("真实文件内容")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
+  expect(screen.queryByText("真实文件内容")).toBeNull();
 });

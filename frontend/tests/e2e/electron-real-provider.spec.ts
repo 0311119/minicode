@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { electronFrontendEnv } from "./electron-fixtures";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -51,7 +52,7 @@ function realProviderEnv({
   } = process.env;
   return {
     ...cleanEnv,
-    MINICODE_FRONTEND_URL: `http://127.0.0.1:${frontendPort}/`,
+    ...electronFrontendEnv(`http://127.0.0.1:${frontendPort}/`),
     MINICODE_BACKEND_PORT: String(backendPort),
     MINICODE_USER_DATA_DIR: userDataDir,
     MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",

@@ -71,7 +71,7 @@ describe("SubagentsTab", () => {
     expect(sendClientCommandAwaitResultMock).toHaveBeenCalledWith(expect.objectContaining({ type: "subagent.transcript",
       subagent_id: "historical-child", conversation_id: "conversation-1", workspace_root: "C:\\workspace" }), "subagent.transcript", { silent: true });
     expect(screen.getByRole("region", { name: "子智能体任务详情：Historical review" })).toBeTruthy();
-    expect(screen.getByText("6.1 Sol · 高")).toBeTruthy();
+    expect(screen.getByText("GPT-6.1 Sol · 高")).toBeTruthy();
     expect(screen.queryByText("parent-only-model")).toBeNull();
     expect(useAppStore.getState().subagents[0]).toMatchObject({ id: "historical-child", status: "done",
       displayName: "Historical review", agentPath: "/root/historical_review", model: "gpt-6.1-sol", provider: "child-provider" });
@@ -87,7 +87,7 @@ describe("SubagentsTab", () => {
     });
     render(<SubagentsTab />);
     await waitFor(() => expect(sendClientCommandAwaitResultMock).toHaveBeenCalled());
-    expect(screen.getByText("6.1 Sol · off")).toBeTruthy();
+    expect(screen.getByText("GPT-6.1 Sol · off")).toBeTruthy();
     expect(screen.getByTitle("custom · gpt-6.1-sol · off")).toBeTruthy();
     expect(useAppStore.getState().subagents[0]).toMatchObject({ model: "gpt-6.1-sol", provider: "custom", reasoningEffort: "off" });
   });
@@ -97,9 +97,21 @@ describe("SubagentsTab", () => {
       objective: "核对强度标签", model: "gpt-6.1-sol", provider: "custom", reasoningEffort: "xhigh" }] });
     render(<SubagentsTab />);
     await waitFor(() => expect(sendClientCommandAwaitResultMock).toHaveBeenCalled());
-    expect(screen.getByText("6.1 Sol · 极高")).toBeTruthy();
+    expect(screen.getByText("GPT-6.1 Sol · 极高")).toBeTruthy();
     expect(screen.getByTitle("custom · gpt-6.1-sol · xhigh")).toBeTruthy();
     expect(useAppStore.getState().subagents[0].reasoningEffort).toBe("xhigh");
+  });
+
+  it.each([
+    { effort: "max", expected: "GPT-6.1 Sol · Max" },
+    { effort: "low", expected: "GPT-6.1 Sol · 轻度" },
+    { effort: "none", expected: "GPT-6.1 Sol · 无" },
+  ])("formats Codex $effort reasoning label alongside full GPT model name", async ({ effort, expected }) => {
+    useAppStore.setState({ focusedSubagentId: `effort-${effort}`, subagents: [{ id: `effort-${effort}`, role: "reviewer", status: "done",
+      objective: "核对推理强度", model: "gpt-6.1-sol", provider: "openai", reasoningEffort: effort }] });
+    render(<SubagentsTab />);
+    await waitFor(() => expect(sendClientCommandAwaitResultMock).toHaveBeenCalled());
+    expect(screen.getByText(expected)).toBeTruthy();
   });
   it("does not borrow the parent picker model for an unknown child", async () => {
     useAppStore.setState({ focusedSubagentId: "unknown-model", currentModel: "parent-only-model",
@@ -713,6 +725,52 @@ describe("SubagentsTab", () => {
     }
   });
 
+  it("renders a centered relative timestamp separator above a delegated prompt older than one hour", async () => {
+    const now = new Date();
+    const sentAt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 15, 0).getTime();
+    const fakeNow = sentAt + 2 * 60 * 60 * 1000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fakeNow);
+    try {
+      sendClientCommandAwaitResultMock.mockImplementationOnce(async (command: unknown) => {
+        sendClientCommandMock(command);
+        return {
+          type: "command.result",
+          command: "subagent.transcript",
+          level: "success",
+          message: "",
+          data: {
+            model: "gpt-6.1-sol",
+            reasoning_effort: "max",
+            messages: [
+              { id: "old-child-user", role: "user", content: "Review all recent UI changes carefully", timestamp: sentAt },
+              {
+                id: "old-child-turn",
+                role: "assistant",
+                content: "Checked",
+                timestamp: sentAt + 5000,
+                completed_at: sentAt + 10000,
+                terminal_status: "completed",
+                blocks: [{ type: "text", item_id: "ans", content: "Checked", source: "model_final", status: "completed" }],
+              },
+            ],
+          },
+        };
+      });
+      useAppStore.setState({
+        conversationId: "conv-timestamp",
+        focusedSubagentId: "subagent-timestamp",
+        subagents: [{ id: "subagent-timestamp", role: "reviewer", status: "done", objective: "Review UI" }],
+      });
+      const { container } = render(<SubagentsTab />);
+      await waitFor(() => expect(container.querySelector(".subagents-timestamp-separator")).toBeTruthy());
+      const separator = screen.getByRole("separator");
+      expect(separator.textContent).toBe("今天 9:15");
+      expect(separator.querySelector(".subagents-timestamp-day")?.textContent).toBe("今天");
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it("projects child tools and diffs with the same ordinary ChatTurn cells", async () => {
     sendClientCommandAwaitResultMock.mockImplementation(async (command: unknown) => {
       sendClientCommandMock(command);
@@ -845,8 +903,13 @@ describe("SubagentsTab", () => {
     const replyArea = screen.getByLabelText("Agent 回复");
     const diffArea = screen.getByLabelText("文件修改");
     expect(within(diffArea).getByText("已编辑 app.ts", { selector: ".diff-cell-title" })).toBeTruthy();
-    expect(within(diffArea).getByRole("button", { name: "src/app.ts" })).toBeTruthy();
-    expect(within(diffArea).getByRole("button", { name: "展开 src/app.ts 的差异" }).getAttribute("aria-expanded")).toBe("false");
+    expect(diffArea.querySelector(".diff-file-section")).toBeNull();
+    fireEvent.click(within(diffArea).getByRole("button", { name: "查看这一轮的变更" }));
+    expect(useAppStore.getState().diffReview).toMatchObject({
+      conversationId: "conv-tool-transcript", workspaceRoot: "", selectedPath: "src/app.ts",
+      files: [{ path: "src/app.ts", patch: "@@ -1 +1 @@\n-export const app = false;\n+export const app = true;" }],
+    });
+    expect(useAppStore.getState().diffReview?.files).toHaveLength(1);
     expect(workArea.compareDocumentPosition(replyArea) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(replyArea.compareDocumentPosition(diffArea) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(container.querySelectorAll(".chat-turn")).toHaveLength(1);

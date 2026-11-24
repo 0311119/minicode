@@ -33,14 +33,17 @@ export function ComputerUseSettings({ model }: { model: ReturnType<typeof useCom
   return <div className="settings-computer-use">
     {model.error && <p className="settings-note" role="alert">{model.error}</p>}
     {!data.available && data.reason && <p className="settings-note">{data.reason}</p>}
-    {data.controls.length > 0 && <section className="settings-group" aria-labelledby="computer-use-control">
+    <section className="settings-group" aria-labelledby="computer-use-control">
       <h3 className="settings-group-title" id="computer-use-control">{t("控制")}</h3>
       <div className="settings-card" aria-busy={busy}>
-        {data.controls.map(control => <div className="settings-row settings-computer-use-control" key={control.id}>
+        {data.controls.length === 0 ? <div className="settings-row settings-computer-use-empty"><span className="settings-note">{t("电脑操控插件不可用")}</span></div>
+          : data.controls.map(control => {
+          const iconUrl = pluginIcon(control);
+          return <div className="settings-row settings-computer-use-control" key={control.id}>
           <button type="button" className="settings-computer-use-plugin-details" disabled={busy}
             aria-label={t("查看插件详情 {pluginName}", { pluginName: control.display_name })} onClick={() => model.openPluginDetails(control)}>
-            <BrandIcon className="settings-computer-use-plugin-icon" value={control.display_name} inferBrand={false} fallback="plugin" size={40} iconUrl={pluginIcon(control)} />
-            <span className="settings-row-copy"><span className="settings-row-title">{t("任意应用")}</span>
+            <BrandIcon className="settings-computer-use-plugin-icon" value={control.display_name} inferBrand={false} fallback="plugin" size={40} iconUrl={iconUrl} />
+            <span className="settings-row-copy"><span className="settings-row-title">{control.id === "any-app" ? t("任意应用") : control.display_name}</span>
               <span className="settings-row-description">{t("让 MiniCode 控制电脑上的应用。")}</span>
               {control.load_errors.length > 0 && <span className="settings-note" role="alert">{control.load_errors.join("；")}</span>}
             </span>
@@ -52,13 +55,13 @@ export function ComputerUseSettings({ model }: { model: ReturnType<typeof useCom
             : <Button size="sm" className="settings-action-button" disabled={busy || !control.can_install} loading={model.pluginPending === control.id}
               aria-label={t("安装 {pluginName}", { pluginName: control.display_name })}
               onClick={() => void model.updatePlugin(control, { action: "install" })}>{t("安装")}</Button>}
-        </div>)}
+        </div>; })}
       </div>
-    </section>}
+    </section>
     {data.capabilities.persistent_approvals && <section className="settings-group" aria-labelledby="computer-use-allowed-apps">
       <h3 className="settings-group-title" id="computer-use-allowed-apps">{t("始终允许的应用")}</h3>
       <div className="settings-card" aria-busy={busy}>
-        {data.approved_apps!.length === 0 ? <div className="settings-row"><span className="settings-note">{t("暂无")}</span></div>
+        {data.approved_apps!.length === 0 ? <div className="settings-row settings-computer-use-empty"><span className="settings-note">{t("暂无")}</span></div>
           : data.approved_apps!.map(app => <div className="settings-row" key={app.app_id}>
             <div className="settings-computer-use-app">
               {app.icon_data_url ? <img className="settings-computer-use-app-icon" alt="" draggable={false} src={app.icon_data_url} />

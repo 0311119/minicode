@@ -1,8 +1,8 @@
-import { useI18n, type Translate, type TranslationKey } from "../../i18n";
+import { useI18n, type Locale, type Translate, type TranslationKey } from "../../i18n";
 // Desktop JNYD → bw7M: the overview and child journal keep their own scroll
 // surfaces. The journal continues to use the same real transcript projection.
 import { PromptSourceIcon } from "../../lib/prompt-source-icons";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { projectMessagesToTurns } from "../../chat/chatSurfaceState";
 import { ChatTurn } from "../../chat/components/ChatTurn";
 import type { ChatTurnState } from "../../chat/cells/cellTypes";
@@ -104,12 +104,13 @@ const relativeTimeText = (value: string, t: Translate): string => {
 };
 
 const statusText = (view: AgentView, t: Translate): string => t(agentUiText(view.statusLabel) as TranslationKey);
-const reasoningLabels: Record<string, TranslationKey | "Ultra"> = {
-  none: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最大", ultra: "Ultra",
+const reasoningLabels: Record<string, TranslationKey | "Max" | "Ultra"> = {
+  none: "无", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "Max", ultra: "Ultra",
 };
-const reasoningText = (effort: string, t: Translate): string => {
+const reasoningText = (effort: string, t: Translate, locale: Locale): string => {
+  if (effort === "low" && locale === "zh-CN") return "轻度";
   const label = reasoningLabels[effort];
-  return label && label !== "Ultra" ? t(label) : label ?? effort;
+  return label && label !== "Ultra" && label !== "Max" ? t(label) : label ?? effort;
 };
 const agentElapsedText = (startedAt: number | undefined, now: number, t: Translate): string => {
   if (!startedAt) return "";
@@ -186,6 +187,83 @@ const AgentRelationLink = ({ agent }: { agent: AgentLink }) => (
   </button>
 );
 
+const ONE_HOUR_MS = 60 * 60 * 1000;
+const TEN_MINUTES_MS = 10 * 60 * 1000;
+
+const normalizeEpochMs = (value?: number): number | null => {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  if (value < 1_000_000_000) return null;
+  return value < 100_000_000_000 ? value * 1000 : value;
+};
+
+const computeTurnTimestampSeparators = (turns: ChatTurnState[], nowMs: number): Array<number | null> => {
+  let previousRole: "user" | "assistant" | null = null;
+  let previousSentAtMs: number | null = null;
+  let seenUserTurn = false;
+  return turns.map((turn) => {
+    let markerMs: number | null = null;
+    if (turn.userCell) {
+      const userMs = normalizeEpochMs(turn.userCell.createdAt);
+      if (userMs !== null && (
+        (!seenUserTurn && nowMs - userMs > ONE_HOUR_MS)
+        || (previousRole === "assistant" && previousSentAtMs !== null && userMs - previousSentAtMs > ONE_HOUR_MS)
+      )) {
+        markerMs = userMs;
+      }
+      seenUserTurn = true;
+      previousRole = "user";
+      previousSentAtMs = userMs;
+    }
+    const assistantStartMs = normalizeEpochMs(turn.startedAt ?? turn.finalAnswerCell?.createdAt ?? turn.completedAt);
+    const assistantEndMs = normalizeEpochMs(turn.completedAt ?? turn.finalAnswerCell?.createdAt ?? turn.startedAt);
+    if (assistantStartMs !== null) {
+      if (
+        markerMs === null
+        && previousRole === "assistant"
+        && previousSentAtMs !== null
+        && assistantStartMs - previousSentAtMs > TEN_MINUTES_MS
+      ) {
+        markerMs = assistantStartMs;
+      }
+      previousRole = "assistant";
+      previousSentAtMs = assistantEndMs ?? assistantStartMs;
+    }
+    return markerMs;
+  });
+};
+
+const calendarDayDiff = (left: Date, right: Date): number =>
+  (Date.UTC(left.getFullYear(), left.getMonth(), left.getDate())
+    - Date.UTC(right.getFullYear(), right.getMonth(), right.getDate())) / 86_400_000;
+
+const SubagentTimestampSeparator = ({ sentAtMs, nowMs, locale }: { sentAtMs: number; nowMs: number; locale: Locale }) => {
+  const sentDate = new Date(sentAtMs);
+  const nowDate = new Date(nowMs);
+  const daysAgo = Math.max(calendarDayDiff(nowDate, sentDate), 0);
+  const date = daysAgo <= 1
+    ? (() => {
+        const label = new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(-daysAgo, "day");
+        return locale.startsWith("en") ? `${label.charAt(0).toUpperCase()}${label.slice(1)}` : label;
+      })()
+    : daysAgo <= 7
+      ? new Intl.DateTimeFormat(locale, { weekday: "long" }).format(sentDate)
+      : daysAgo <= 365
+        ? new Intl.DateTimeFormat(locale, { weekday: "short", month: "short", day: "numeric" }).format(sentDate)
+        : new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", year: "numeric" }).format(sentDate);
+  const time = new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" }).format(sentDate);
+  const useAtConnector = daysAgo > 7 && locale.startsWith("en");
+  const ariaLabel = useAtConnector ? `${date} at ${time}` : `${date} ${time}`;
+
+  return (
+    <div className="subagents-timestamp-separator" role="separator" aria-label={ariaLabel} data-markdown-copy="exclude">
+      <time className="subagents-timestamp-time" dateTime={sentDate.toISOString()}>
+        <span className="subagents-timestamp-day">{date}</span>
+        {useAtConnector ? ` at ${time}` : ` ${time}`}
+      </time>
+    </div>
+  );
+};
+
 const AgentDetail = ({
   agentId,
   title,
@@ -220,7 +298,9 @@ const AgentDetail = ({
   source?: SubagentState;
   planRequest?: PendingAskUser;
 }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const [mountNowMs] = useState(() => Date.now());
+  const timestampSeparators = useMemo(() => computeTurnTimestampSeparators(turns, mountNowMs), [turns, mountNowMs]);
   const metadata = source ?? executionMetadata;
   const executionWorkspaceRoot = metadata.workspaceRoot ?? "";
   const finalAnswer = turns.at(-1)?.finalAnswerCell;
@@ -248,7 +328,7 @@ const AgentDetail = ({
           <strong title={title}>{title}</strong>
         </span>
         {metadata.model && <span className="subagents-detail-model" title={[metadata.provider, metadata.model, metadata.reasoningEffort].filter(Boolean).join(" · ")}>
-          {formatModelLabel(metadata.model)}{metadata.reasoningEffort ? ` · ${reasoningText(metadata.reasoningEffort, t)}` : ""}
+          {formatModelLabel(metadata.model, "--", { stripGptPrefix: false })}{metadata.reasoningEffort ? ` · ${reasoningText(metadata.reasoningEffort, t, locale)}` : ""}
         </span>}
       </header>
 
@@ -285,23 +365,28 @@ const AgentDetail = ({
             {isLive ? t("子智能体正在启动，工作记录会实时显示在这里。") : view?.resultContent ? t("此任务保留了结果，暂无可回放的工作记录。") : t("这个子智能体没有可回放的工作记录。")}
           </div>
         )}
-        {view?.resultContent && !hasCanonicalResult && <div className="subagents-retained-result" aria-label={t("保留结果")}>
-          <div className="subagents-retained-result-content md-prose"><MarkdownRenderer content={view.resultContent} conversationId={conversationId} workspaceRoot={executionWorkspaceRoot} /></div>
-        </div>}
         {turns.length > 0 && (
           <div className="subagents-transcript" aria-label={t("子智能体工作记录")}>
-            {turns.map((turn) => (
-              <ChatTurn
-                key={turn.id}
-                turn={turn}
-                isTranscriptMode
-                conversationId={conversationId}
-                workspaceRoot={executionWorkspaceRoot}
-                allowFileRevert={Boolean(executionWorkspaceRoot && workspaceRootsEqual(executionWorkspaceRoot, workspaceRoot))}
-              />
+            {turns.map((turn, index) => (
+              <Fragment key={turn.id}>
+                {timestampSeparators[index] != null && (
+                  <SubagentTimestampSeparator sentAtMs={timestampSeparators[index]!} nowMs={mountNowMs} locale={locale} />
+                )}
+                <ChatTurn
+                  turn={turn}
+                  isTranscriptMode
+                  readOnly
+                  conversationId={conversationId}
+                  workspaceRoot={executionWorkspaceRoot}
+                  allowFileRevert={Boolean(executionWorkspaceRoot && workspaceRootsEqual(executionWorkspaceRoot, workspaceRoot))}
+                />
+              </Fragment>
             ))}
           </div>
         )}
+        {view?.resultContent && !hasCanonicalResult && <div className="subagents-retained-result" aria-label={t("保留结果")}>
+          <div className="subagents-retained-result-content md-prose"><MarkdownRenderer content={view.resultContent} conversationId={conversationId} workspaceRoot={executionWorkspaceRoot} /></div>
+        </div>}
       </div>
     </section>
   );

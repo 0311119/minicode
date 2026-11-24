@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
@@ -11,7 +12,7 @@ const mocks = vi.hoisted(() => ({
   onAction: vi.fn(() => () => {}), complete: vi.fn(async () => {}),
 }));
 vi.mock("../desktop/runtime", async load => ({ ...await load<Record<string, unknown>>(), isDesktop: () => true,
-  desktop: () => ({ pets: { publishActivity: mocks.publish, update: mocks.update, onActionRequested: mocks.onAction, completeAction: mocks.complete } }) }));
+  desktop: () => ({ preferences: sidebarWidthHost, pets: { publishActivity: mocks.publish, update: mocks.update, onActionRequested: mocks.onAction, completeAction: mocks.complete } }) }));
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: (...args: unknown[]) => mocks.toast(...args) }));
 const Harness = () => { useDesktopPets(); return null; };
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.clearAllMocks(); });

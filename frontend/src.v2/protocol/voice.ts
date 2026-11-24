@@ -1,8 +1,8 @@
 import { apiBase, runtimeToken, errorMessageFromResponseText, fetchWithTimeout } from "./api";
-import { desktop } from "../desktop/runtime";
+import { dictationHost } from "../desktop/dictation-runtime";
 
 async function voiceRequest(path: string, options: RequestInit = {}, timed = true): Promise<Response> {
-  const native = desktop()?.dictation;
+  const native = dictationHost();
   const transport = native ? await native.getLocalRuntime() : { apiBaseUrl: apiBase(), runtimeToken: runtimeToken() };
   const headers = new Headers(options.headers);
   if (transport.runtimeToken) headers.set("X-MiniCode-Token", transport.runtimeToken);

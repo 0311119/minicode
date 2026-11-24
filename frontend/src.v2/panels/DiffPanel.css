@@ -41,8 +41,7 @@
 .mc-diff-file-section-actions button:disabled { opacity: .4; cursor: default; }
 .mc-diff-file-disclosure { color: var(--text-muted); transition: transform var(--transition-fast); }
 .mc-diff-file-section[data-open="false"] .mc-diff-file-disclosure { transform: rotate(-90deg); }
-.mc-diff-file-section-body { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows var(--transition-normal), opacity var(--transition-fast); }
-.mc-diff-file-section[data-open="true"] > .mc-diff-file-section-body { grid-template-rows: 1fr; opacity: 1; }
+.mc-diff-file-section-body { display: block; overflow: hidden; }
 .mc-diff-file-section-content { min-height: 0; overflow: hidden; }
 .mc-diff-reading-inline { flex: initial; overflow-x: auto; overflow-y: hidden; padding-block: 4px 10px; }
 .mc-diff-reading-inline .mc-diff-code-body { width: max-content; min-width: 100%; }

@@ -29,4 +29,4 @@ export const PanelErrorFallback = ({ panelName, error }: { panelName?: string; e
     </div>
   );
 };
-import { TriangleAlert } from "lucide-react";
+import { TriangleAlert } from "../lib/icons";

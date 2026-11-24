@@ -1,0 +1,158 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { browserUseSettings } from "../../test/browser-settings";
+import type { BrowserUseSettings, BrowserUseSettingsMutation } from "../desktop/runtime";
+import { BrowserUsePermissions } from "./BrowserUsePermissions";
+
+const validateOrigin = vi.hoisted(() => vi.fn<(origin: string) => Promise<string | null>>());
+vi.mock("../desktop/runtime", () => ({ embeddedBrowserValidateUseOrigin: validateOrigin }));
+
+let resize: (width: number) => void;
+beforeEach(() => {
+  validateOrigin.mockReset().mockImplementation(async origin => origin);
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(callback: ResizeObserverCallback) {
+      resize = width => callback([{ contentRect: { width } } as ResizeObserverEntry], this as unknown as ResizeObserver);
+    }
+    observe() {}
+    disconnect() {}
+  });
+  vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} })));
+});
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+const values = { origin: "default", download: "default", upload: "default", webMcp: "default", fullCdp: "default" } as const;
+const show = (settings: BrowserUseSettings = browserUseSettings(), onChange = vi.fn(async (_mutation: BrowserUseSettingsMutation) => {})) => {
+  const onManageSites = vi.fn();
+  const view = render(<BrowserUsePermissions settings={settings} active saving={false} onChange={onChange} onManageSites={onManageSites} />);
+  return { ...view, onChange, onManageSites };
+};
+const trigger = (label: string) => screen.getByRole("button", { name: name => name.startsWith(`${label}，当前：`) });
+const choose = (label: string, choice: string) => {
+  fireEvent.click(trigger(label));
+  fireEvent.click(screen.getByRole("option", { name: choice, exact: true }));
+};
+const addDialog = () => {
+  fireEvent.click(screen.getByRole("button", { name: "添加", exact: true }));
+  return screen.getByRole("dialog", { name: "添加网站权限" });
+};
+
+describe("Browser Use permission preferences and exceptions", () => {
+  it("saves history, website tools and full CDP as independent preferences", async () => {
+    const { onChange, onManageSites } = show();
+    choose("浏览器历史记录权限", "禁用");
+    fireEvent.click(screen.getByRole("switch", { name: "默认使用网站工具" }));
+    fireEvent.click(screen.getByRole("switch", { name: "启用完整 CDP 访问权限" }));
+    fireEvent.click(screen.getByRole("button", { name: "管理网站设置" }));
+    await waitFor(() => expect(onChange.mock.calls).toEqual([
+      [{ operation: "preferences", iabHistoryApprovalMode: "disabled" }],
+      [{ operation: "preferences", webMcpEnabled: false }],
+      [{ operation: "preferences", fullCdpAccessEnabled: true }],
+    ]));
+    expect(onManageSites).toHaveBeenCalledOnce();
+    expect(screen.getByText("风险升高")).toBeTruthy();
+  });
+
+  it("shows inherited defaults and prevents per-site approval beneath a global allow", () => {
+    const settings = browserUseSettings({ defaults: { origin: "allow", download: "ask", upload: "ask", webMcp: "allow", fullCdp: "block" },
+      sites: [{ origin: "https://example.com", values }] });
+    const { onChange } = show(settings);
+    const inherited = trigger("https://example.com 的浏览权限");
+    expect(inherited.textContent).toContain("始终允许");
+    expect(inherited.title).toBe("使用默认权限");
+    fireEvent.click(inherited);
+    expect(screen.getByRole("option", { name: "需要批准" })).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByRole("option", { name: "需要批准" }));
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("option", { name: "阻止" }));
+    expect(onChange).toHaveBeenCalledWith({ operation: "site", origin: "https://example.com", values: { origin: "block" } });
+    choose("默认下载权限", "始终允许");
+    expect(onChange).toHaveBeenLastCalledWith({ operation: "default", resource: "download", value: "allow" });
+  });
+
+  it("uses privileged origin canonicalization, disables a no-op add and retains a real save failure", async () => {
+    validateOrigin.mockResolvedValue("https://*.example.com");
+    const onChange = vi.fn(async (_mutation: BrowserUseSettingsMutation) => {}).mockRejectedValueOnce(new Error("Native permission write failed"));
+    show(browserUseSettings(), onChange);
+    const dialog = addDialog();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "网站" }), { target: { value: "HTTPS://*.EXAMPLE.COM/" } });
+    await screen.findByRole("status");
+    expect(validateOrigin).toHaveBeenCalledWith("HTTPS://*.EXAMPLE.COM/");
+    expect(within(dialog).getByRole("button", { name: "添加", exact: true })).toHaveProperty("disabled", true);
+    choose("网站的浏览权限", "阻止");
+    fireEvent.click(within(dialog).getByRole("button", { name: "更多选项" }));
+    choose("网站的上传权限", "始终允许");
+    fireEvent.click(within(dialog).getByRole("button", { name: "添加", exact: true }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Native permission write failed");
+    expect(screen.getByRole("dialog")).toBe(dialog);
+    expect(onChange).toHaveBeenLastCalledWith({ operation: "site", origin: "https://*.example.com", values: { ...values, origin: "block", upload: "allow" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "添加", exact: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("ignores an old validation reply after the user changes the origin", async () => {
+    let oldReply!: (value: string | null) => void;
+    validateOrigin.mockReturnValueOnce(new Promise(resolve => { oldReply = resolve; })).mockResolvedValueOnce("https://new.example");
+    const { onChange } = show();
+    const dialog = addDialog();
+    const origin = within(dialog).getByRole("textbox", { name: "网站" });
+    fireEvent.change(origin, { target: { value: "https://old.example" } });
+    fireEvent.change(origin, { target: { value: "https://new.example/" } });
+    await screen.findByRole("status");
+    choose("网站的浏览权限", "阻止");
+    await act(async () => oldReply(null));
+    expect(origin.getAttribute("aria-invalid")).toBe("false");
+    fireEvent.click(within(dialog).getByRole("button", { name: "添加", exact: true }));
+    await waitFor(() => expect(onChange).toHaveBeenCalledWith({ operation: "site", origin: "https://new.example", values: { ...values, origin: "block" } }));
+  });
+
+  it("allows all-default values to clear an existing exception and keeps an invalid origin uncommitted", async () => {
+    const { onChange } = show(browserUseSettings({ sites: [{ origin: "https://existing.example", values: { ...values, download: "block" } }] }));
+    const dialog = addDialog();
+    validateOrigin.mockResolvedValueOnce(null).mockResolvedValueOnce("https://existing.example");
+    const origin = within(dialog).getByRole("textbox", { name: "网站" });
+    fireEvent.change(origin, { target: { value: "invalid origin" } });
+    await screen.findByRole("alert");
+    expect(origin.getAttribute("aria-invalid")).toBe("true");
+    expect(within(dialog).getByRole("button", { name: "添加", exact: true })).toHaveProperty("disabled", true);
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.change(origin, { target: { value: "https://existing.example/" } });
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "添加", exact: true })).toHaveProperty("disabled", false));
+    fireEvent.click(within(dialog).getByRole("button", { name: "添加", exact: true }));
+    await waitFor(() => expect(onChange).toHaveBeenCalledWith({ operation: "site", origin: "https://existing.example", values }));
+  });
+
+  it("removes only the selected exception and retains the confirmation when the write fails", async () => {
+    const onChange = vi.fn(async (_mutation: BrowserUseSettingsMutation) => {}).mockRejectedValueOnce(new Error("Original host unavailable"));
+    show(browserUseSettings({ sites: [{ origin: "https://example.com", values: { ...values, origin: "block" } }] }), onChange);
+    fireEvent.click(screen.getByRole("button", { name: "移除 https://example.com 的自定义权限" }));
+    const dialog = screen.getByRole("dialog", { name: "移除 https://example.com 的自定义权限？" });
+    expect(within(dialog).getByText("这会将此网站的自定义权限恢复为默认设置")).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "移除", exact: true }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Original host unavailable");
+    expect(screen.getByRole("dialog")).toBe(dialog);
+    expect(onChange).toHaveBeenCalledWith({ operation: "remove", origin: "https://example.com" });
+  });
+});
+
+describe("Browser Use permission matrix paging", () => {
+  it.each([["ltr", false, 400, "smooth"], ["rtl", true, -400, "instant"]] as const)("uses actual scroll position and %s direction with reduced motion %s", (direction, reduced, left, behavior) => {
+    show();
+    act(() => resize(584));
+    const table = screen.getByRole("table", { name: "网站权限" });
+    Object.defineProperties(table, { scrollWidth: { configurable: true, value: 1184 }, clientWidth: { configurable: true, value: 584 } });
+    table.style.direction = direction;
+    table.scrollTo = vi.fn();
+    vi.mocked(matchMedia).mockReturnValue({ matches: reduced } as MediaQueryList);
+    expect(screen.getByRole("button", { name: "上一组权限" })).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByRole("button", { name: "下一组权限" }));
+    expect(table.scrollTo).toHaveBeenLastCalledWith({ left, behavior });
+    table.scrollLeft = direction === "rtl" ? -600 : 600;
+    fireEvent.scroll(table);
+    expect(screen.getByRole("button", { name: "下一组权限" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "上一组权限" })).toHaveProperty("disabled", false);
+    act(() => resize(400));
+    expect(table.getAttribute("data-page-size")).toBe("1");
+  });
+});

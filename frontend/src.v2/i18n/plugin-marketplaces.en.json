@@ -45,7 +45,6 @@
   "组件连接出错": "Component connection error",
   "已安装 · 已停用": "Installed · Disabled",
   "正在连接": "Connecting",
-  "正在重连": "Reconnecting",
   "读取技能详情失败": "Unable to load skill contents",
   "关闭技能详情": "Close skill details",
   "查看技能详情": "View skill details",
@@ -62,5 +61,8 @@
   "插件隐私政策": "Privacy Policy",
   "插件服务条款": "Terms of Service",
   "插件信息不可用": "Unavailable",
-  "技能设置已保存，但当前配置尚未生效。": "Skill settings were saved, but the requested state is not effective."
+  "技能设置已保存，但当前配置尚未生效。": "Skill settings were saved, but the requested state is not effective.",
+  "搜索已安装插件": "Search installed plugins",
+  "没有匹配的插件": "No matching plugins",
+  "查看 {pluginNames} 等更多插件": "See {pluginNames}, and more"
 }

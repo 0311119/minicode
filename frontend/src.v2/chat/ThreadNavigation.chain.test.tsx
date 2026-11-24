@@ -1,0 +1,328 @@
+/* @vitest-environment jsdom */
+
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ChatMessage } from "../stores/types";
+import { ThreadNavigation } from "./ThreadNavigation";
+import { groupNavigationItems, hasNavigationGutter, threadNavigationItems, type ThreadNavigationItem } from "./thread-navigation";
+
+const bounds = (left: number, top: number, width: number, height: number) => ({
+  x: left, y: top, left, top, width, height, right: left + width, bottom: top + height, toJSON() {},
+}) as DOMRect;
+
+function navigationItems(count: number, prefix = "user"): ThreadNavigationItem[] {
+  return Array.from({ length: count }, (_, index) => ({
+    id: `${prefix}-${index}`, turnKey: `${prefix}-turn-${index}`, isLoaded: true, isHeartbeat: false,
+    getLabel: () => `Question ${index}`, getPreview: () => ({ response: `Answer ${index}`, outputs: [] }),
+  }));
+}
+
+function transcript(items: ThreadNavigationItem[]) {
+  const host = document.createElement("div");
+  const scroll = document.createElement("div");
+  scroll.className = "message-list-scroll";
+  const content = document.createElement("div");
+  content.setAttribute("data-thread-user-message-navigation-content", "");
+  scroll.append(content);
+  host.append(scroll);
+  document.body.append(host);
+  const geometry = { zoom: 1, gutter: 64 };
+  Object.defineProperty(scroll, "offsetWidth", { configurable: true, value: 1000 });
+  scroll.getBoundingClientRect = () => bounds(40, 0, 1000 * geometry.zoom, 400 * geometry.zoom);
+  content.getBoundingClientRect = () => bounds(40 + geometry.gutter * geometry.zoom, 0, 872 * geometry.zoom, 800);
+  const rows = items.map((item, index) => {
+    const row = document.createElement("div");
+    row.dataset.messageId = item.id;
+    row.getBoundingClientRect = () => bounds(104, index * 200, 872, 100);
+    row.scrollIntoView = vi.fn();
+    const bubble = document.createElement("div");
+    bubble.setAttribute("data-user-message-bubble", "");
+    bubble.getBoundingClientRect = () => row.getBoundingClientRect();
+    bubble.animate = vi.fn();
+    row.append(bubble);
+    content.append(row);
+    return row;
+  });
+  return { host, scroll, content, rows, geometry, getScrollElement: () => scroll };
+}
+
+const frames = new Map<number, FrameRequestCallback>();
+let nextFrame = 0;
+function flushFrames() {
+  act(() => {
+    const pending = [...frames.values()];
+    frames.clear();
+    for (const callback of pending) callback(performance.now());
+  });
+}
+
+function marker(id: string): HTMLButtonElement {
+  return document.querySelector<HTMLButtonElement>(`[data-thread-user-message-navigation-item-id="${id}"]`)!;
+}
+
+function pointer(target: Element, type: string, init: MouseEventInit & { pointerId: number }) {
+  const event = new MouseEvent(type, { bubbles: true, ...init });
+  Object.defineProperty(event, "pointerId", { value: init.pointerId });
+  fireEvent(target, event);
+}
+
+describe("ThreadNavigation native behavior chain", () => {
+  let pointDescriptor: PropertyDescriptor | undefined;
+  beforeEach(() => {
+    nextFrame = 0;
+    frames.clear();
+    pointDescriptor = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      const id = ++nextFrame;
+      frames.set(id, callback);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => { frames.delete(id); });
+    vi.stubGlobal("IntersectionObserver", class {
+      observe() {} unobserve() {} disconnect() {}
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    document.body.replaceChildren();
+    frames.clear();
+    if (pointDescriptor) Object.defineProperty(document, "elementFromPoint", pointDescriptor);
+    else delete (document as Partial<Document>).elementFromPoint;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("requires four transcript user messages for the rail and excludes queued and async inputs", () => {
+    const user = (id: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({
+      id, role: "user", content: id, artifacts: [], timestamp: 1, ...extra,
+    });
+    const messages = [user("one"), user("queued", { queueState: "queued" }),
+      user("two"), user("async", { asyncRequestId: "question-request" }), user("three")];
+    const items = threadNavigationItems(messages, "/workspace");
+    expect(items.map(item => item.id)).toEqual(["one", "two", "three"]);
+    const fixture = transcript(items);
+    const props = { getScrollElement: fixture.getScrollElement, reducedMotion: false, onBeforeScroll: vi.fn(), onRevealItem: vi.fn(async () => {}) };
+    const view = render(<ThreadNavigation {...props} items={items} />);
+    flushFrames();
+    expect(screen.queryByRole("navigation")).toBeNull();
+    const four = threadNavigationItems([...messages, user("four")], "/workspace");
+    view.rerender(<ThreadNavigation {...props} items={four} />);
+    flushFrames();
+    expect(screen.getByRole("navigation").querySelectorAll("[data-thread-user-message-navigation-item-id]")).toHaveLength(4);
+    expect(marker("queued")).toBeNull();
+    expect(marker("async")).toBeNull();
+  });
+
+  it("navigates fewer than four prompts by their bubbles even without the rail gutter", () => {
+    const items = navigationItems(3);
+    const fixture = transcript(items);
+    fixture.geometry.gutter = 20;
+    const bubbles = fixture.rows.map(row => row.querySelector<HTMLElement>("[data-user-message-bubble]")!);
+    fixture.rows[0].getBoundingClientRect = () => bounds(104, -100, 872, 100);
+    bubbles[0].getBoundingClientRect = () => bounds(104, 18, 872, 70);
+    fixture.rows[1].getBoundingClientRect = () => bounds(104, -20, 872, 250);
+    bubbles[1].getBoundingClientRect = () => bounds(104, 200, 872, 70);
+    const hold = vi.fn();
+    render(<ThreadNavigation getScrollElement={fixture.getScrollElement} items={items} reducedMotion={false} onBeforeScroll={hold} onRevealItem={async () => {}} />);
+    expect(screen.queryByRole("navigation")).toBeNull();
+    expect(fireEvent.keyDown(fixture.scroll, { key: "ArrowDown", altKey: true })).toBe(false);
+    expect(fixture.rows[1].scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "start", behavior: "smooth" });
+    bubbles[0].getBoundingClientRect = () => bounds(104, -200, 872, 70);
+    bubbles[1].getBoundingClientRect = () => bounds(104, 18, 872, 70);
+    expect(fireEvent.keyDown(fixture.scroll, { key: "ArrowUp", altKey: true })).toBe(false);
+    expect(fixture.rows[0].scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "start", behavior: "smooth" });
+    expect(hold).toHaveBeenCalled();
+    for (const bubble of bubbles) expect(bubble.animate).not.toHaveBeenCalled();
+  });
+
+  it.each([24, 25])("rechecks keyboard alignment after 350ms when the prompt is %s pixels from the viewport top", distance => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const items = navigationItems(2);
+    const fixture = transcript(items);
+    const target = fixture.rows[1];
+    const bubble = target.querySelector<HTMLElement>("[data-user-message-bubble]")!;
+    render(<ThreadNavigation getScrollElement={fixture.getScrollElement} items={items} reducedMotion={false} onBeforeScroll={() => {}} onRevealItem={async () => {}} />);
+    fireEvent.keyDown(fixture.scroll, { key: "ArrowDown", altKey: true });
+    expect(target.scrollIntoView).toHaveBeenCalledOnce();
+    bubble.getBoundingClientRect = () => bounds(104, distance, 872, 70);
+    act(() => { vi.advanceTimersByTime(349); });
+    expect(target.scrollIntoView).toHaveBeenCalledOnce();
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(target.scrollIntoView).toHaveBeenCalledTimes(distance === 24 ? 1 : 2);
+    expect(bubble.animate).not.toHaveBeenCalled();
+  });
+
+  it("aligns an image-only prompt using its actual attachment target", () => {
+    const items = navigationItems(3);
+    const fixture = transcript(items);
+    const row = fixture.rows[1];
+    row.replaceChildren();
+    row.getBoundingClientRect = () => bounds(104, -60, 872, 350);
+    const attachment = document.createElement("button");
+    attachment.className = "user-cell-attachment-image";
+    attachment.getBoundingClientRect = () => bounds(104, 200, 140, 80);
+    attachment.scrollIntoView = vi.fn();
+    row.append(attachment);
+    render(<ThreadNavigation getScrollElement={fixture.getScrollElement} items={items} reducedMotion={false} onBeforeScroll={() => {}} onRevealItem={async () => {}} />);
+    fireEvent.keyDown(fixture.scroll, { key: "ArrowDown", altKey: true });
+    expect(attachment.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "start", behavior: "smooth" });
+    expect(row.scrollIntoView).not.toHaveBeenCalled();
+  });
+
+  it("yields to consumed keys, extra modifiers and another transcript owner", () => {
+    const items = navigationItems(4);
+    const fixture = transcript(items);
+    render(<ThreadNavigation getScrollElement={fixture.getScrollElement} items={items} reducedMotion={false} onBeforeScroll={() => {}} onRevealItem={async () => {}} />);
+    const consumed = new KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true, cancelable: true });
+    consumed.preventDefault();
+    fireEvent(fixture.scroll, consumed);
+    for (const modifiers of [{}, { altKey: true, ctrlKey: true }, { altKey: true, metaKey: true }, { altKey: true, shiftKey: true }]) {
+      fireEvent.keyDown(fixture.scroll, { key: "ArrowDown", ...modifiers });
+    }
+    const other = document.createElement("div");
+    other.className = "message-list-scroll";
+    const input = document.createElement("textarea");
+    other.append(input);
+    document.body.append(other);
+    expect(fireEvent.keyDown(input, { key: "ArrowDown", altKey: true })).toBe(true);
+    for (const row of fixture.rows) expect(row.scrollIntoView).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(fixture.scroll, { key: "ArrowDown", altKey: true })).toBe(false);
+    expect(fixture.rows[1].scrollIntoView).toHaveBeenCalledOnce();
+  });
+
+  it("retains 64-item group and marker identities while prepending history", () => {
+    const items = navigationItems(130);
+    const groups = groupNavigationItems(items.map(item => item.id));
+    expect(groups.map(group => group.itemIds.length)).toEqual([64, 64, 2]);
+    const earlier = navigationItems(70, "earlier");
+    const next = groupNavigationItems([...earlier, ...items].map(item => item.id), groups);
+    for (const group of groups) {
+      expect(next.find(candidate => candidate.key === group.key)).toEqual({ ...group, startIndex: group.startIndex + earlier.length });
+    }
+    const fixture = transcript(items);
+    const props = { getScrollElement: fixture.getScrollElement, reducedMotion: false, onBeforeScroll: vi.fn(), onRevealItem: vi.fn(async () => {}) };
+    const view = render(<ThreadNavigation {...props} items={items} />);
+    flushFrames();
+    const previousMarker = marker("user-80");
+    const previousGroup = previousMarker.parentElement;
+    view.rerender(<ThreadNavigation {...props} items={[...earlier, ...items]} />);
+    expect(marker("user-80")).toBe(previousMarker);
+    expect(previousMarker.parentElement).toBe(previousGroup);
+    expect(previousMarker.getAttribute("aria-label")).toContain("151");
+  });
+
+  it.each([0.8, 1, 1.25, 2])("measures the 48 CSS pixel gutter at zoom %s", (zoom) => {
+    const items = navigationItems(4);
+    const fixture = transcript(items);
+    fixture.geometry.zoom = zoom;
+    fixture.geometry.gutter = 47.5;
+    expect(hasNavigationGutter(fixture.scroll, fixture.content)).toBe(false);
+    render(<ThreadNavigation getScrollElement={fixture.getScrollElement} items={items} reducedMotion={false} onBeforeScroll={() => {}} onRevealItem={async () => {}} />);
+    flushFrames();
+    expect(screen.queryByRole("navigation")).toBeNull();
+    fixture.geometry.gutter = 48;
+    expect(hasNavigationGutter(fixture.scroll, fixture.content)).toBe(true);
+    fireEvent.resize(window);
+    flushFrames();
+    expect(screen.getByRole("navigation")).toBeTruthy();
+  });
+
+  it.each([
+    { distance: 250, reducedMotion: false, behavior: "smooth", duration: 1400 },
+    { distance: 401, reducedMotion: false, behavior: "instant", duration: 1400 },
+    { distance: 250, reducedMotion: true, behavior: "instant", duration: 0 },
+  ])("uses $behavior for a $distance pixel jump with reduced motion $reducedMotion", ({ distance, reducedMotion, behavior, duration }) => {
+    const items = navigationItems(4);
+    const fixture = transcript(items);
+    const target = fixture.rows[0];
+    target.getBoundingClientRect = () => bounds(104, distance, 872, 100);
+    const hold = vi.fn();
+    const reveal = vi.fn(async () => {});
+    target.scrollIntoView = vi.fn(() => { expect(hold).toHaveBeenCalled(); });
+    render(<ThreadNavigation getScrollElement={fixture.getScrollElement} items={items} reducedMotion={reducedMotion} onBeforeScroll={hold} onRevealItem={reveal} />);
+    flushFrames();
+    fireEvent.click(marker(items[0].id));
+    expect(target.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "start", behavior });
+    expect(target.firstElementChild!.animate).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ duration }));
+    expect(reveal).not.toHaveBeenCalled();
+  });
+
+  it("scrubs to another marker once and suppresses the pointer-up click", () => {
+    const items = navigationItems(4);
+    const fixture = transcript(items);
+    render(<ThreadNavigation getScrollElement={fixture.getScrollElement} items={items} reducedMotion={false} onBeforeScroll={() => {}} onRevealItem={async () => {}} />);
+    flushFrames();
+    const first = marker(items[0].id);
+    const second = marker(items[1].id);
+    const list = document.querySelector<HTMLElement>("[data-thread-user-message-navigation-rail-list]")!;
+    list.getBoundingClientRect = () => bounds(16, 0, 36, 100);
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: vi.fn(() => second) });
+    act(() => {
+      pointer(first, "pointerdown", { pointerId: 7, button: 0, buttons: 1 });
+      pointer(list, "pointermove", { pointerId: 7, buttons: 1, clientY: 20 });
+      pointer(first, "pointerup", { pointerId: 7, button: 0, buttons: 0 });
+      fireEvent.click(first);
+    });
+    expect(fixture.rows[1].scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "start", behavior: "instant" });
+    expect(fixture.rows[0].scrollIntoView).not.toHaveBeenCalled();
+    fireEvent.click(first);
+    expect(fixture.rows[0].scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "start", behavior: "smooth" });
+  });
+
+  it("aborts an earlier reveal when a newer navigation target is selected", async () => {
+    const items = navigationItems(4);
+    const fixture = transcript(items);
+    fixture.rows[0].remove();
+    fixture.rows[1].remove();
+    const pending: { signal: AbortSignal; finish: () => void }[] = [];
+    const reveal = vi.fn((_item: ThreadNavigationItem, signal: AbortSignal) => new Promise<void>(finish => { pending.push({ signal, finish }); }));
+    render(<ThreadNavigation getScrollElement={fixture.getScrollElement} items={items} reducedMotion={false} onBeforeScroll={() => {}} onRevealItem={reveal} />);
+    flushFrames();
+    fireEvent.click(marker(items[0].id));
+    fireEvent.click(marker(items[1].id));
+    expect(pending[0].signal.aborted).toBe(true);
+    expect(pending[1].signal.aborted).toBe(false);
+    await act(async () => { fixture.content.append(fixture.rows[0]); pending[0].finish(); });
+    expect(fixture.rows[0].scrollIntoView).not.toHaveBeenCalled();
+    await act(async () => { fixture.content.append(fixture.rows[1]); pending[1].finish(); });
+    expect(fixture.rows[1].scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "start", behavior: "instant" });
+  });
+
+  it("retires a pending keyboard reveal when the pointer selects another prompt", async () => {
+    const items = navigationItems(4);
+    const fixture = transcript(items);
+    fixture.rows[0].remove();
+    let pending!: { signal: AbortSignal; finish: () => void };
+    const reveal = (_item: ThreadNavigationItem, signal: AbortSignal) => new Promise<void>(finish => { pending = { signal, finish }; });
+    render(<ThreadNavigation getScrollElement={fixture.getScrollElement} items={items} reducedMotion={false} onBeforeScroll={() => {}} onRevealItem={reveal} />);
+    flushFrames();
+    fireEvent.keyDown(fixture.scroll, { key: "ArrowDown", altKey: true });
+    expect(pending.signal.aborted).toBe(false);
+    fireEvent.click(marker(items[1].id));
+    expect(pending.signal.aborted).toBe(true);
+    expect(fixture.rows[1].scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "start", behavior: "smooth" });
+    await act(async () => { fixture.content.append(fixture.rows[0]); pending.finish(); });
+    expect(fixture.rows[0].scrollIntoView).not.toHaveBeenCalled();
+  });
+
+  it("retires an in-flight reveal when its conversation owner changes", async () => {
+    const items = navigationItems(4);
+    const original = transcript(items);
+    original.rows[0].remove();
+    let pending!: { signal: AbortSignal; finish: () => void };
+    const reveal = (_item: ThreadNavigationItem, signal: AbortSignal) => new Promise<void>(finish => { pending = { signal, finish }; });
+    const view = render(<ThreadNavigation key="original" getScrollElement={original.getScrollElement} items={items} reducedMotion={false} onBeforeScroll={() => {}} onRevealItem={reveal} />);
+    flushFrames();
+    fireEvent.click(marker(items[0].id));
+    const incomingItems = navigationItems(4, "incoming");
+    const incoming = transcript(incomingItems);
+    view.rerender(<ThreadNavigation key="incoming" getScrollElement={incoming.getScrollElement} items={incomingItems} reducedMotion={false} onBeforeScroll={() => {}} onRevealItem={async () => {}} />);
+    flushFrames();
+    expect(pending.signal.aborted).toBe(true);
+    await act(async () => { original.content.append(original.rows[0]); pending.finish(); });
+    expect(original.rows[0].scrollIntoView).not.toHaveBeenCalled();
+    fireEvent.click(marker(incomingItems[0].id));
+    expect(incoming.rows[0].scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: "start", behavior: "smooth" });
+  });
+});

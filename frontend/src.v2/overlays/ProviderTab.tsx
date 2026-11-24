@@ -128,6 +128,7 @@ type ProviderOperation = "" | "save" | "models" | "delete" | "oauth" | "bedrock"
 
 export const ProviderTab = ({
   selectedProvider,
+  applyToConversation = true,
   settingsPayload,
   settingsPayloadRef,
   onProviderChange,
@@ -136,6 +137,7 @@ export const ProviderTab = ({
   isActive = true,
 }: {
   selectedProvider: ProviderId;
+  applyToConversation?: boolean;
   settingsPayload: LLMSettingsPayload | null;
   settingsPayloadRef: React.MutableRefObject<LLMSettingsPayload | null>;
   onProviderChange: (id: ProviderId) => void;
@@ -442,14 +444,14 @@ export const ProviderTab = ({
       // durable conversation and is rejected by the backend as a stale blank
       // conversation. Apply the per-conversation override only once an
       // actual conversation id exists.
-      if (conversationId) {
+      if (conversationId && applyToConversation) {
         const result = await sendClientCommandAwaitResult({ type: "llm.config.set", provider: "custom", model: active,
           conversation_id: conversationId, workspace_root: workspaceRoot, source: "settings.provider.bedrock" }, "llm.config.set", { silent: true });
         if (!commandResultSucceeded(result)) throw new Error(result.message || tr("无法应用到发起会话"));
       }
       setProvider("custom"); onProviderChange("custom"); applyProviderSection("custom", section);
       setActiveIdentityOverride(cardIdentityForDraft("custom", section));
-      if (isCurrentOwner()) useAppStore.setState({ currentProvider: "custom", currentProviderId: "custom", currentModel: active,
+      if (applyToConversation && isCurrentOwner()) useAppStore.setState({ currentProvider: "custom", currentProviderId: "custom", currentModel: active,
         currentProviderBaseUrl: section.base_url ?? "", currentWireApi: "responses",
         availableModels: selectableModelsForProvider(section.available_models ?? [], active, "custom", section.models_source),
         availableModelLabels: section.model_labels ?? {}, modelsSource: section.models_source ?? "" });
@@ -818,7 +820,7 @@ export const ProviderTab = ({
       applyCapabilitySection(draft.provider, section, active || draft.modelName);
       // Persisting a global profile and applying it to this conversation are
       // separate operations. The latter retains the initiating owner across IO.
-      if (conversationId) {
+      if (conversationId && applyToConversation) {
         const result = await sendClientCommandAwaitResult({
           type: "llm.config.set", provider: bp, model: active || draft.modelName,
           conversation_id: conversationId, workspace_root: workspaceRoot,
@@ -832,7 +834,7 @@ export const ProviderTab = ({
         bp,
         section?.models_source ?? draft.modelsSource,
       );
-      if (isCurrentOwner()) useAppStore.setState({
+      if (applyToConversation && isCurrentOwner()) useAppStore.setState({
         currentProvider: bp,
         currentModel: active || draft.modelName,
         availableModels: composerModels,
@@ -863,7 +865,7 @@ export const ProviderTab = ({
       if (!options.quiet) {
         pushToast(
           options.activate
-            ? tr("提供商已启用 · 模型：{v0}", { v0: active || draft.modelName })
+            ? tr("已设为 API 默认 · 模型：{v0}", { v0: active || draft.modelName })
             : tr("提供商已保存 · 模型：{v0}", { v0: active || draft.modelName }),
           "success",
         );
@@ -1271,11 +1273,11 @@ export const ProviderTab = ({
                   disabled={active || busy}
                   className="settings-action-button provider-use-action"
                   data-active={active ? "true" : "false"}
-                  aria-label={active ? tr("{v0} 已启用", { v0: card.title }) : tr("使用 {v0}", { v0: card.title })}
-                  title={active ? tr("已启用") : tr("使用提供商")}
+                  aria-label={active ? tr("{v0} · API 默认", { v0: card.title }) : tr("将 {v0} 设为 API 默认", { v0: card.title })}
+                  title={active ? tr("API 默认") : tr("设为 API 默认")}
                 >
                   {active ? <Check size={14} /> : <Play size={14} />}
-                  <span>{active ? tr("已启用") : tr("使用")}</span>
+                  <span>{active ? tr("API 默认") : tr("设为默认")}</span>
                 </button>
                 {card.entry && card.historyIndex != null && (
                   <button

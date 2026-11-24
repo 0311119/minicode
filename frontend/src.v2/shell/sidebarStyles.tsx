@@ -88,28 +88,24 @@ export const sessionRowStyle: React.CSSProperties = {
   boxSizing: "border-box",
   display: "flex",
   alignItems: "center",
-  minHeight: 34,
-  padding: "0 8px 0 40px",
+  minHeight: "var(--mc-sidebar-row-height)",
+  padding: "0 8px 0 32px",
   cursor: "pointer",
   gap: 6,
   position: "relative",
-  transition: "var(--transition-fast)",
   textAlign: "left",
-  border: "1px solid transparent",
+  border: 0,
   borderRadius: "var(--radius-sm, 6px)",
 };
 
 export const sessionTitleStyle: React.CSSProperties = {
   flex: 1,
   minWidth: 0,
-  fontSize: "var(--text-sm)",
+  fontSize: "calc(14px * var(--app-text-scale))",
   fontFamily: "var(--font-ui)",
   fontWeight: "var(--font-ui-weight)",
-  lineHeight: 1.35,
+  lineHeight: "20px",
   color: "var(--text-primary)",
-  overflow: "hidden",
-  textOverflow: "ellipsis",
-  whiteSpace: "nowrap",
 };
 
 export const renameInputStyle: React.CSSProperties = {

@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, FileText, Globe2, Image, Presentation, Sheet } from "lucide-react";
+import { ChevronDown, ChevronUp, FileText, Globe2, Image, Presentation, Sheet } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { selectActiveConversationPreview } from "../lib/preview-projection";

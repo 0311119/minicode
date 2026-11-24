@@ -35,22 +35,8 @@
   animation: fade-in var(--duration-base) var(--easing-standard) both;
 }
 
-/* Send ↔ stop icon change — the glyph fades in when the button
-   switches role (ArrowUp → Square), reading as one control changing state
-   instead of two icons hard-swapping. */
-@keyframes icon-swap-in {
-  from {
-    opacity: 0;
-    transform: scale(0.85);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
 .anim-icon-swap {
-  animation: icon-swap-in var(--duration-fast) var(--easing-enter) both;
+  animation: fade-in var(--transition-fast) both;
 }
 
 /* ════════════════════════════════════════════════════════
@@ -69,74 +55,63 @@
   transition: opacity var(--transition-fast);
 }
 
-/* Rolling number — odometer updates for live stats. */
+/* Native x8co digit columns retain their places across live updates. */
 .rolling-number {
-  position: relative;
-  display: inline-grid;
-  grid-template-areas: "value";
-  min-width: max-content;
-  height: 1.15em;
-  overflow: hidden;
-  vertical-align: -0.12em;
+  display: inline-flex;
+  height: 1lh;
+  align-items: baseline;
   font-variant-numeric: tabular-nums;
-  line-height: 1.15;
+  line-height: inherit;
 }
 
-.rolling-number-value {
-  grid-area: value;
+.rolling-number-separator {
+  display: inline-block;
+  height: 1lh;
+  align-self: start;
+  line-height: inherit;
+}
+
+.rolling-number-column {
+  position: relative;
+  display: inline-block;
+  width: 1ch;
+  height: 1lh;
+  contain: layout paint style;
+  line-height: inherit;
+}
+
+.rolling-number-column::before {
+  content: "0";
+  visibility: hidden;
+}
+
+.rolling-number-column[data-variant="inline"] {
+  contain: none;
+}
+
+.rolling-number-column[data-variant="inline"] .rolling-number-stack {
+  margin-top: var(--rolling-number-y-offset, 0);
+}
+
+.rolling-number-window {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+.rolling-number-stack {
   display: block;
-}
-
-/* A conversation can hold hundreds of these (one per +/- count), so the
-   compositor hint is scoped to the animation window instead of living on every
-   idle element. */
-.rolling-number[data-animating="true"] .rolling-number-value {
-  will-change: transform, opacity;
-}
-
-.rolling-number[data-animating="true"][data-direction="up"] .rolling-number-old {
-  animation: rolling-number-old-up var(--duration-base) var(--easing-enter) forwards;
-}
-
-.rolling-number[data-animating="true"][data-direction="up"] .rolling-number-new {
-  animation: rolling-number-new-up var(--duration-base) var(--easing-enter) both;
-}
-
-.rolling-number[data-animating="true"][data-direction="down"] .rolling-number-old {
-  animation: rolling-number-old-down var(--duration-base) var(--easing-enter) forwards;
-}
-
-.rolling-number[data-animating="true"][data-direction="down"] .rolling-number-new {
-  animation: rolling-number-new-down var(--duration-base) var(--easing-enter) both;
-}
-
-@keyframes rolling-number-old-up {
-  to { opacity: 0; transform: translateY(-100%); }
-}
-
-@keyframes rolling-number-new-up {
-  from { opacity: 0; transform: translateY(100%); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-@keyframes rolling-number-old-down {
-  to { opacity: 0; transform: translateY(100%); }
-}
-
-@keyframes rolling-number-new-down {
-  from { opacity: 0; transform: translateY(-100%); }
-  to { opacity: 1; transform: translateY(0); }
+  height: 1lh;
+  contain: layout size style;
+  white-space: pre;
+  transition: transform .3s cubic-bezier(.16, 1, .3, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {
   html:not([data-reduced-motion="false"]) .rolling-number,
-  html:not([data-reduced-motion="false"]) .rolling-number-value {
+  html:not([data-reduced-motion="false"]) .rolling-number-stack {
     animation: none !important;
     transition: none !important;
-  }
-
-  html:not([data-reduced-motion="false"]) .rolling-number-old {
-    display: none;
   }
 
   /* Honor reduced-motion app-wide: stop infinite/decorative animations

@@ -36,6 +36,7 @@ export type BackendTranscriptMessage = {
   role?: unknown;
   content?: unknown;
   display_content?: unknown;
+  submitted_content?: unknown;
   code_review?: import("../protocol/code-review-types").CodeReviewScope;
   quoted_message?: unknown;
   thinking?: unknown;
@@ -242,12 +243,15 @@ const messageTurnDiff = (metadata: unknown, messageId: string, turnId?: string):
   };
 };
 
-const toMessageSource = (value: unknown): ChatMessage["messageSource"] => {
+export const normalizeMessageSource = (value: unknown): ChatMessage["messageSource"] => {
   if (!value || typeof value !== "object") return undefined;
   const metadata = value as Record<string, unknown>;
-  if (String(metadata.source ?? "").trim().toLowerCase() !== "scheduled_task") {
-    return undefined;
+  const source = String(metadata.source ?? "").trim().toLowerCase();
+  if (source === "codex_delegation") {
+    const sourceThreadId = stringValue(metadata.source_thread_id);
+    return sourceThreadId ? { kind: "codex_delegation", sourceThreadId } : undefined;
   }
+  if (source !== "scheduled_task") return undefined;
   const taskId = stringValue(metadata.scheduled_task_id ?? metadata.scheduledTaskId);
   const runId = stringValue(metadata.scheduled_run_id ?? metadata.scheduledRunId);
   return {
@@ -933,9 +937,10 @@ export const hydrateMessages = (
       ...(realtimeItem ? { realtimeItem, realtimeCompleted: true } : {}),
       asyncRequestId: message.async_request_id,
       ...(hasDisplayContent ? { backendContent } : {}),
+      ...(role === "user" && typeof message.submitted_content === "string" ? { submittedContent: message.submitted_content } : {}),
       ...(message.code_review ? { codeReview: message.code_review } : {}),
       ...(role === "user" ? { quotedMessage: normalizeQuotedMessage(message.quoted_message) } : {}),
-      messageSource: toMessageSource(message.metadata),
+      messageSource: role === "user" ? normalizeMessageSource(message.metadata) : undefined,
       blocks,
       artifacts: toArray<ArtifactPreview>(message.artifacts),
       attachmentRefs: normalizeTranscriptAttachmentRefs(message.attachmentRefs ?? message.attachments),

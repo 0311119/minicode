@@ -32,18 +32,25 @@ it("reads the chat-owned Files tab and previews the selected file without openin
   expect(useAppStore.getState().workspaceFileTabs).toEqual([expect.objectContaining({ owner, path: "note.txt", title: "note.txt", open: true })]);
   expect(useAppStore.getState().rightStackTab).toBe(`file:${useAppStore.getState().workspaceFileTabs[0].id}`);
   expect(useAppStore.getState()).toMatchObject({ quickOpenVisible: false, workingDirectory: "C:/different-editor", draft: "keep my draft", attachments: [{ name: "keep.txt" }] });
-  expect(screen.getByRole("button", { name: "选择文件树根目录" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "选择文件树根目录" })).toBeNull();
+  const emptyPath = screen.getByText("D:", { selector: ".mc-file-browser-empty-path" });
+  expect(emptyPath.closest("nav")?.getAttribute("aria-label")).toBe("文件路径");
 });
 
 it("reuses file watcher revisions and suspends hidden Files tabs", async () => {
   const view = render(<FilesPanel active={false} />);
   expect(mocks.tree).not.toHaveBeenCalled();
+  expect(useFileBrowserShell.getState().treeVisible).toBe(false);
   view.rerender(<FilesPanel active />);
   await screen.findByText("note.txt");
   act(() => useAppStore.setState({ fileTreeVersion: 2 }));
   await waitFor(() => expect(mocks.tree).toHaveBeenCalledTimes(2));
   view.rerender(<FilesPanel active={false} />);
   act(() => useAppStore.setState({ fileTreeVersion: 3 }));
+  expect(mocks.tree).toHaveBeenCalledTimes(2);
+  act(() => useFileBrowserShell.getState().setTreeVisible(false));
+  view.rerender(<FilesPanel active />);
+  expect(useFileBrowserShell.getState().treeVisible).toBe(false);
   expect(mocks.tree).toHaveBeenCalledTimes(2);
 });
 
@@ -73,11 +80,12 @@ it("keeps an absent root distinct from a real filesystem root", async () => {
   useAppStore.setState({ conversationId: null, conversations: [], workingDirectory: "" });
   const view = render(<FilesPanel />);
   expect(screen.getByRole("heading", { name: "打开文件" })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "选择文件树根目录" }).textContent).toBe("选择文件夹");
+  expect(screen.queryByRole("button", { name: "选择文件树根目录" })).toBeNull();
+  expect(screen.getByText("/", { selector: ".mc-file-browser-empty-path" })).toBeTruthy();
   expect(mocks.tree).not.toHaveBeenCalled();
   act(() => useAppStore.setState({ workingDirectory: "/" }));
   await screen.findByText("note.txt");
-  expect(screen.getByRole("button", { name: "选择文件树根目录" }).textContent).toBe("/");
+  expect(screen.getByText("/", { selector: ".mc-file-browser-empty-path" })).toBeTruthy();
   expect(mocks.tree).toHaveBeenLastCalledWith({ scopeId: "home:/", conversationId: null, executionCwd: "/", browserRoot: "/" }, ".", expect.any(AbortSignal));
   view.unmount();
 });
@@ -95,6 +103,6 @@ it("cancels a collapsed tree and retains its root, filter and drafts when reopen
   fireEvent.click(screen.getByRole("button", { name: "显示文件" }));
   await waitFor(() => expect(mocks.tree).toHaveBeenCalledTimes(2));
   expect((screen.getByRole("textbox", { name: "筛选文件" }) as HTMLInputElement).value).toBe("note");
-  expect(screen.getByRole("button", { name: "选择文件树根目录" }).title).toBe("D:/browse");
+  expect(screen.getByText("D:", { selector: ".mc-file-browser-empty-path" })).toBeTruthy();
   expect(useAppStore.getState()).toMatchObject({ workingDirectory: "C:/different-editor", draft: "keep my draft", attachments: [{ name: "keep.txt" }] });
 });

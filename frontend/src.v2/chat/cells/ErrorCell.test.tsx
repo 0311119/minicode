@@ -119,7 +119,7 @@ describe("ErrorCell", () => {
     expect(container.querySelector(".error-cell-message")).toBeNull();
   });
 
-  it("uses semantic Lucide icons for permission errors and recovery guidance", () => {
+  it("uses native permission artwork and semantic recovery guidance", () => {
     const { container } = render(
       <ErrorCell
         cell={base({
@@ -129,7 +129,12 @@ describe("ErrorCell", () => {
       />,
     );
 
-    expect(container.querySelector(".lucide-shield-alert")).toBeTruthy();
+    const shield = container.querySelector('svg[data-source-icon="shield-exclamationmark-light-16"]');
+    expect(shield).toBeTruthy();
+    expect(shield?.getAttribute("viewBox")).toBe("0 0 16 16");
+    expect(shield?.getAttribute("width")).toBe("16");
+    expect(shield?.getAttribute("height")).toBe("16");
+    expect(shield?.querySelector("path")).toBeTruthy();
     expect(container.querySelector(".lucide-lightbulb")).toBeTruthy();
     expect(screen.getByText("Allow access and retry")).toBeTruthy();
   });

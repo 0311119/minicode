@@ -5,6 +5,7 @@ import { createServer, type Server } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { electronFrontendEnv } from "./electron-fixtures";
 import type { Socket } from "node:net";
 
 type JsonRecord = Record<string, unknown>;
@@ -392,7 +393,7 @@ async function launchDesktop(backend: MultiAgentBackend, userDataDir: string, en
   return electron.launch({ executablePath: electronExecutable,
     args: [...(process.platform === "win32" ? [] : ["--disable-gpu", "--no-sandbox"]), "--lang=zh-CN", entry], cwd: desktopEntry,
     env: { ...cleanEnv, ...backend.peer.env, MINICODE_SKIP_BACKEND: "1",
-      MINICODE_FRONTEND_URL: `http://127.0.0.1:${frontendPort}/`, MINICODE_API_BASE_URL: `http://127.0.0.1:${backend.port}`,
+      ...electronFrontendEnv(`http://127.0.0.1:${frontendPort}/`), MINICODE_API_BASE_URL: `http://127.0.0.1:${backend.port}`,
       MINICODE_WS_BASE_URL: `ws://127.0.0.1:${backend.port}`, MINICODE_RUNTIME_TOKEN: `e2e-${randomUUID()}`,
       MINICODE_USER_DATA_DIR: userDataDir },
   });
@@ -524,6 +525,8 @@ test("real Electron composer deletes reference spacing without a caret jump and 
     expect(draftOwner.id).toBeTruthy();
     expect(draftOwner.conversationId).toBeNull();
     expect(draftOwner.isStreaming).toBe(false);
+    const documentEnd = process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End";
+    const documentStart = process.platform === "darwin" ? "Meta+ArrowUp" : "Control+Home";
     const composer = page.locator(".composer-input-region").getByRole("textbox", { name: "消息输入", exact: true });
     await expect(composer).toHaveAttribute("data-rich-composer", "");
     await expect(composer).toHaveAttribute("aria-disabled", "false");
@@ -536,7 +539,7 @@ test("real Electron composer deletes reference spacing without a caret jump and 
       // reference reconciliation through editing, history and layout is real.
       await page.evaluate(reference => (window as any).__zustandStore.getState().addSelectedSkill(reference), deletionReferences[1]);
       await expect(composer.locator("[data-composer-reference]")).toHaveCount(1);
-      await composer.press("Control+End");
+      await composer.press(documentEnd);
       const inserted = await composerDocument(page);
       expect(inserted!.content).toHaveLength(1);
       expect(inserted!.content![0]!.content!.map(node => node.type)).toEqual(["context_mention", "text"]);
@@ -577,19 +580,19 @@ test("real Electron composer deletes reference spacing without a caret jump and 
       // still owns its empty paragraph and its undo stack.
       await expect.poll(() => composerDocument(page)).toBeNull();
       observations.push({ mode, phase: "after-atom-delete", ...await composerDeletionSnapshot(composer) });
-      await composer.press("Control+z");
+      await composer.press("ControlOrMeta+z");
       await expect.poll(() => composerDocument(page)).toEqual(withoutSpace);
       await expect(composer.locator("[data-composer-reference]")).toHaveCount(1);
-      await composer.press("Control+z");
+      await composer.press("ControlOrMeta+z");
       await expect.poll(() => composerDocument(page)).toEqual(inserted);
-      await composer.press("Control+Shift+z");
+      await composer.press("ControlOrMeta+Shift+z");
       await expect.poll(() => composerDocument(page)).toEqual(withoutSpace);
-      await composer.press("Control+Shift+z");
+      await composer.press("ControlOrMeta+Shift+z");
       await expect(composer.locator("[data-composer-reference]")).toHaveCount(0);
 
       await page.evaluate(reference => (window as any).__zustandStore.getState().addSelectedSkill(reference), deletionReferences[1]);
       await expect(composer.locator("[data-composer-reference]")).toHaveCount(1);
-      await composer.press("Control+End");
+      await composer.press(documentEnd);
       const beforeNewline = await composerDocument(page);
       await composer.press("Shift+Enter");
       await expect(composer.locator("p")).toHaveCount(2);
@@ -603,7 +606,7 @@ test("real Electron composer deletes reference spacing without a caret jump and 
       await expect.poll(() => composerDocument(page)).toEqual(beforeNewline);
       await expect(composer.locator("p")).toHaveCount(1);
       await expect(composer.locator("[data-composer-reference]")).toHaveCount(1);
-      await composer.press("Control+a");
+      await composer.press("ControlOrMeta+a");
       await composer.press("Backspace");
       await expect(composer.locator("[data-composer-reference]")).toHaveCount(0);
 
@@ -615,7 +618,7 @@ test("real Electron composer deletes reference spacing without a caret jump and 
         }, reference);
         await expect(composer.locator("[data-composer-reference]")).toHaveCount(index + 1);
       }
-      await composer.press("Control+Home");
+      await composer.press(documentStart);
       // Cross the plugin, its space and the Skill using actual arrow keys.
       // References are nonselectable inline atoms, not a two-key node selection.
       await composer.press("ArrowRight");
@@ -633,13 +636,13 @@ test("real Electron composer deletes reference spacing without a caret jump and 
       expect(afterMixed.referenceKinds).toEqual(["plugin", "url", "file", "folder"]);
       expect(afterMixed.selectedSkills).toEqual([]);
       expect(afterMixed.selectedMentions).toEqual(beforeMixed.selectedMentions);
-      await composer.press("Control+z");
+      await composer.press("ControlOrMeta+z");
       await expect.poll(() => composerDocument(page)).toEqual(mixed);
       await expect(composer.locator("[data-composer-reference]")).toHaveCount(5);
-      await composer.press("Control+Shift+z");
+      await composer.press("ControlOrMeta+Shift+z");
       await expect.poll(() => composerDocument(page)).toEqual(afterMixed.document);
       await expect(composer.locator("[data-composer-reference]")).toHaveCount(4);
-      await composer.press("Control+a");
+      await composer.press("ControlOrMeta+a");
       await composer.press("Backspace");
       await expect(composer.locator("[data-composer-reference]")).toHaveCount(0);
 
@@ -690,7 +693,7 @@ test("real Electron composer deletes reference spacing without a caret jump and 
       observations.push({ mode, phase: "alt-enter-with-slash-menu", ...menuNewline });
       expect(menuNewline.selection.insideComposer).toBe(true);
       expect(menuNewline.paragraphs[1]!.y).toBeGreaterThan(menuNewline.paragraphs[0]!.y);
-      await composer.press("Control+a");
+      await composer.press("ControlOrMeta+a");
       await composer.press("Backspace");
       await expect.poll(() => composerDocument(page)).toBeNull();
       await expect(composer.locator("p")).toHaveCount(1);

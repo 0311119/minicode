@@ -14,6 +14,9 @@ type ProjectEnvironmentEntry = EnvironmentDocument & {
   file_name?: string;
   source_root?: string;
   source_folder_name?: string;
+  distance?: number;
+  inherited?: boolean;
+  config_dir_kind?: "minicode" | "codex";
   error?: { code?: string; message?: string };
 };
 type ProjectEnvironmentsWithDiscovery = ProjectEnvironments & {
@@ -118,7 +121,7 @@ export function SourceEnvironmentsTab({ active = true }: { active?: boolean }) {
 
   return <section className={`source-environments${project ? " source-environment-detail" : ""}${draft ? " source-environment-editor" : ""}`} aria-label={t("本地环境")}>
     {project && <nav className="source-environment-breadcrumb" aria-label={t("设置导航")}><button type="button" disabled={busy} onClick={() => { setEditPath(null); setProject(null); setInfo(null); }}>{t("环境")}</button><ChevronRight size={14} /><button type="button" disabled={busy} onClick={() => setEditPath(null)}>{project.name}</button>{draft && <><ChevronRight size={14} /><span>{t("编辑")}</span></>}</nav>}
-    {error && <p role="alert">{error}</p>}
+    {error && <p className="source-environment-error" role="alert">{error}</p>}
     {!project ? <>
       <p className="settings-section-description">{t("本地环境用于配置项目工作树的设置脚本和操作。")} <button type="button" className="source-environment-learn" onClick={() => void openPreferredWebLink("https://developers.openai.com/codex/app/local-environments")}>{t("了解更多")}</button></p>
       <div className="source-environment-section-heading"><h3>{t("选择项目")}</h3><button type="button" className="settings-action-button" onClick={() => useAppStore.setState({ projectEditTarget: "create" })}>{t("添加项目")}</button></div>

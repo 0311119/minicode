@@ -1,12 +1,16 @@
+.settings-group.remote-connections { margin-top: 12px; }
+.remote-connections .settings-card { border-radius: 16px; }
 .remote-connections-heading, .remote-connection-dialog header, .remote-connection-dialog footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.remote-connections-heading h3, .remote-connection-dialog h3 { margin: 0; font: inherit; color: var(--text-primary); }
-.settings-row.remote-connection-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 14px; }
+.remote-connections-heading h3, .remote-connection-dialog h3 { margin: 0; color: var(--text-primary); }
+.remote-connection-dialog h3 { font: inherit; font-weight: var(--fw-medium); }
+.settings-row.remote-connection-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 16px; padding: 8px 16px; }
 .remote-connection-row > svg { flex: 0 0 auto; color: var(--text-secondary); }
 .remote-connection-actions { display: flex; align-items: center; gap: 12px; flex-wrap: nowrap; }
-.remote-connection-status { color: var(--text-muted); white-space: nowrap; }
-.remote-connections-empty { display: grid; justify-items: center; padding: 28px 16px; gap: 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); color: var(--text-secondary); }
+.remote-connection-status { color: var(--text-secondary); font-size: var(--text-xs); line-height: 16px; font-weight: var(--font-ui-weight); white-space: nowrap; }
+.remote-connections-empty { display: grid; justify-items: center; padding: 28px 16px; gap: 12px; border: 1px solid var(--border-subtle); border-radius: 16px; background: var(--surface-base); color: var(--text-secondary); }
 .remote-connections-empty-icon { display: flex; align-items: center; gap: 2px; color: var(--text-primary); }
-.remote-connections-empty p { margin: 0; }
+.remote-connections-empty p { margin: 0; font-size: var(--text-sm); line-height: 18px; }
+.remote-connection-dialog .settings-select .mc-select-trigger { height: 28px; min-height: 28px; padding: 0 8px; font-size: var(--text-xs); line-height: 16px; font-weight: var(--font-ui-weight); }
 #root .remote-connections-empty .settings-action-button[data-primary="true"] { border-color: var(--accent-primary); background: var(--accent-primary); color: var(--text-on-accent); }
 .remote-connection-backdrop { position: fixed; inset: 0; z-index: var(--z-dialog); display: grid; place-items: center; padding: 16px; background: var(--backdrop-strong); font-family: var(--font-ui); }
 .remote-connection-backdrop[data-dialog-variant="default"] { background: var(--dialog-overlay); }
@@ -48,8 +52,7 @@
 .remote-connection-discovery footer { gap: 12px; }
 .remote-connection-add-manually { flex: 1; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--text-muted); font: inherit; text-align: start; cursor: pointer; }
 .remote-connection-add-manually:hover { color: var(--text-primary); }
-.remote-connection-refreshing { animation: remote-connection-refresh 1s linear infinite; }
-@keyframes remote-connection-refresh { to { transform: rotate(360deg); } }
+.remote-connection-refreshing { animation: spin var(--duration-spin) linear infinite; }
 @media (prefers-reduced-motion: reduce) { html:not([data-reduced-motion="false"]) .remote-connection-refreshing { animation: none; } }
 
 /* Native lofq uses a 520px add dialog and 420px compact edit dialog. */

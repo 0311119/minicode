@@ -1,5 +1,5 @@
 /* @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { WorkspaceSearchPanel } from "./WorkspaceSearchPanel";
@@ -16,69 +16,6 @@ afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 const content = "😀 foo\r\nfoo\r\n";
 const match = (id: string, offset: number, line: number, column: number) => ({ id, offset, length: 3, line, column, end_line: line, end_column: column + 3, text: "foo", snippet: "foo", groups: [], named_groups: {} });
-
-describe("Files content search on a captured root", () => {
-  it("searches actual disk content, opens the exact range in a Files tab and preserves unsaved and hidden work", async () => {
-    const workspace = "/captured-files-search";
-    const owner = { scopeId: "conversation:captured", conversationId: "captured", executionCwd: workspace, browserRoot: workspace };
-    const target = { owner, root: `${workspace}/selected`, initialQuery: "foo" };
-    useAppStore.setState({ conversationId: "captured", workingDirectory: workspace,
-      conversations: [{ id: "captured", title: "Captured", updatedAt: "", executionCwd: workspace }], workspaceFileTabs: [],
-      draft: "authored draft", attachments: [{ id: "keep", name: "keep.txt", type: "text/plain", size: 1, status: "ready" }],
-      editorTabs: [{ id: "dirty", path: "selected/src/main.ts", content: "unsaved foo", original: "saved", loading: false }],
-      conversationWorkbenchStates: { hidden: { ...emptyConversationWorkbenchState(), draft: "hidden draft" } },
-      workspaceComposerDrafts: {}, appMode: "chat", panelSlots: [{ id: "chat", kind: "chat", focused: true }],
-      pendingConversationSwitchId: null, editorOpenRequests: [] });
-    const before = useAppStore.getState();
-    vi.mocked(searchWorkspaceText).mockResolvedValue({ workspace_root: target.root, match_count: 1, truncated: false, issues: [], files: [
-      { path: "src/main.ts", content, original: content, content_hash: "disk-hash", size_bytes: 16, read_only: false, from_buffer: false, matches: [match("captured-result", 3, 1, 4)] },
-    ] });
-    const onNavigate = vi.fn();
-    render(<WorkspaceSearchPanel target={target} onNavigate={onNavigate} />);
-    const result = await screen.findByRole("option", { name: /src\/main.ts.*1:4/ });
-    expect(searchWorkspaceText).toHaveBeenCalledWith(target.root, expect.objectContaining({ query: "foo" }), [], expect.any(AbortSignal), owner);
-    expect(screen.queryByText("替换", { selector: "summary" })).toBeNull();
-    fireEvent.click(result);
-    const state = useAppStore.getState();
-    expect(state.workspaceFileTabs[0]).toMatchObject({ owner, path: "selected/src/main.ts", workspaceRoot: target.root,
-      line: 1, column: 4, endLine: 1, endColumn: 7, transient: true });
-    expect(onNavigate).toHaveBeenCalledOnce();
-    expect(state.editorTabs).toBe(before.editorTabs);
-    expect(state.conversationWorkbenchStates).toBe(before.conversationWorkbenchStates);
-    expect(state.attachments).toBe(before.attachments);
-    expect(state).toMatchObject({ workingDirectory: workspace, draft: "authored draft", editorOpenRequests: [] });
-  });
-
-  it("aborts an old captured search and excludes its late results when the chosen directory changes", async () => {
-    const owner = { scopeId: "home:/captured-abort", conversationId: null, executionCwd: "/captured-abort", browserRoot: "/captured-abort" };
-    let finish!: (value: Awaited<ReturnType<typeof searchWorkspaceText>>) => void;
-    vi.mocked(searchWorkspaceText).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
-      .mockResolvedValue({ workspace_root: "/captured-abort/next", match_count: 0, truncated: false, issues: [], files: [] });
-    const old = { owner, root: "/captured-abort/old", initialQuery: "foo" };
-    const mounted = render(<WorkspaceSearchPanel target={old} />);
-    await waitFor(() => expect(searchWorkspaceText).toHaveBeenCalledOnce());
-    const oldSignal = vi.mocked(searchWorkspaceText).mock.calls[0][3]!;
-    mounted.rerender(<WorkspaceSearchPanel target={{ ...old, root: "/captured-abort/next" }} />);
-    await screen.findByText("没有匹配项。");
-    expect(oldSignal.aborted).toBe(true);
-    await act(async () => finish({ workspace_root: old.root, match_count: 1, truncated: false, issues: [], files: [
-      { path: "stale.ts", content, original: content, content_hash: "old", size_bytes: 16, read_only: false, from_buffer: false, matches: [match("stale", 3, 1, 4)] },
-    ] }));
-    expect(screen.queryByRole("option")).toBeNull();
-    expect(screen.getByText("/captured-abort/next")).toBeTruthy();
-    mounted.unmount();
-    expect(vi.mocked(searchWorkspaceText).mock.calls[1][3]!.aborted).toBe(true);
-  });
-
-  it("shows the actual captured search rejection and keeps its chosen directory", async () => {
-    const owner = { scopeId: "home:/captured-error", conversationId: null, executionCwd: "/captured-error", browserRoot: "/captured-error" };
-    vi.mocked(searchWorkspaceText).mockRejectedValue(new Error("Executor read permission denied: file:///captured-error/keep.ts"));
-    render(<WorkspaceSearchPanel target={{ owner, root: owner.browserRoot, initialQuery: "foo" }} />);
-    expect((await screen.findByRole("alert")).textContent).toBe("Executor read permission denied: file:///captured-error/keep.ts");
-    expect(screen.getByText(owner.browserRoot)).toBeTruthy();
-    expect(screen.queryByRole("option")).toBeNull();
-  });
-});
 
 describe("project search and selected replacement UI", () => {
   it("invalidates a pending query before a late result can enable replacement", async () => {

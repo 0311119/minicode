@@ -13,7 +13,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   X,
-} from "lucide-react";
+} from "../lib/icons";
 import { useAppStore } from "../stores";
 import { buildApprovalResponseCommand, buildNetworkApprovalResponseCommand, buildAskUserResponseCommand, buildElicitationResponseCommand, buildPermissionsResponseCommand } from "../protocol/prompt-responses";
 import type { NetworkApprovalDecision } from "../protocol/common-types";

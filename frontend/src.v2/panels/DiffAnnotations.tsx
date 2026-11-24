@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Plus, UserRound } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
@@ -10,7 +10,7 @@ import {
   saveDiffComment, removeDiffComment, setDiffCommentDraft, removeDiffCommentDraft,
 } from "../lib/diff-comment-storage";
 import {
-  diffCommentHunk, diffCommentPosition, diffSelectionContains,
+  createDiffSelectionMatcher, diffCommentHunk, diffCommentPosition,
   type DiffLine, type DiffLineLocation, type DiffLineSelection,
 } from "../lib/diff-comment-lines";
 import { Button } from "../components/Button";
@@ -36,6 +36,7 @@ export function useDiffAnnotations({ lines, rawPatch, filePath, workspaceRoot, c
   const snapshot = useSyncExternalStore(subscribeDiffComments, () => readDiffCommentState(scope));
   const ownerId = `${useContext(DiffReaderOwnerContext)}::${sourceKey}`;
   const [selection, setSelection] = useState<DiffLineSelection | null>(null);
+  const selectionMatches = useMemo(() => createDiffSelectionMatcher(lines), [lines]);
   const anchor = useRef<DiffLineLocation | null>(null);
   const dragging = useRef<DiffLineSelection | null>(null);
   const suppressClick = useRef(false);
@@ -96,7 +97,7 @@ export function useDiffAnnotations({ lines, rawPatch, filePath, workspaceRoot, c
     }
   };
   const utility = (location: DiffLineLocation) => enabled ? <DiffCommentUtility location={location}
-    selected={diffSelectionContains(lines, selection, location)}
+    selected={selectionMatches(selection, location)}
     onPointerDown={event => {
       if (event.button !== 0) return;
       event.preventDefault();
@@ -137,7 +138,7 @@ export function useDiffAnnotations({ lines, rawPatch, filePath, workspaceRoot, c
   return { utility, enter, render,
     requestChanges: (location?: DiffLineLocation) => { if (location) openSelection({ start: location, end: location }); },
     positions: [...fileComments.map(comment => comment.position), ...drafts.map(draft => draft.position)],
-    selected: (location: DiffLineLocation) => diffSelectionContains(lines, selection, location) };
+    selected: (location: DiffLineLocation) => selectionMatches(selection, location) };
 }
 
 export type DiffAnnotations = ReturnType<typeof useDiffAnnotations>;

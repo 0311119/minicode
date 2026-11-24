@@ -37,6 +37,16 @@ vi.hoisted(() => {
 });
 
 describe("AttachmentStrip", () => {
+  it.each([ ["capturing", "正在截取应用快照"], ["permissionRequired", "需要系统权限"] ] as const)(
+    "shows the actual native %s stage before upload begins", (capturePhase, label) => {
+      useAppStore.setState({ attachments: [{ id: "native-capture", captureId: "native-capture", capturePhase,
+        name: "Browser", type: "image/png", size: 0, status: "uploading", uploadPhase: "processing" }] });
+      const view = render(<AttachmentStrip />);
+      expect(screen.getByRole("status").textContent).toBe(label);
+      expect(screen.queryByText("上传中 0%")).toBeNull();
+      expect(view.container.querySelector(".composer-attachment-file-progress")).toBeNull();
+    });
+
   beforeEach(() => {
     uploadMocks.cancelComposerUpload.mockClear();
     uploadMocks.retryComposerAttachment.mockClear();

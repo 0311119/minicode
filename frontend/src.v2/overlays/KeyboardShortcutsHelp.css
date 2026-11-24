@@ -1,0 +1,166 @@
+.mc-shortcuts-help-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--backdrop-overlay);
+  pointer-events: auto;
+  font-family: var(--font-ui);
+}
+
+.mc-shortcuts-help-dialog {
+  box-sizing: border-box;
+  width: min(624px, 90vw);
+  max-height: 70vh;
+  padding: 20px;
+  overflow: auto;
+  pointer-events: auto;
+  border: 0;
+  border-radius: 24px;
+  background: color-mix(in srgb, var(--surface-raised) 90%, transparent);
+  backdrop-filter: blur(24px);
+  box-shadow: 0 0 0 .5px var(--border-subtle), var(--shadow-strong-overlay);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--text-base);
+  font-weight: var(--font-ui-weight, 430);
+  line-height: 20px;
+}
+
+@supports (corner-shape: superellipse(1.5)) {
+  .mc-shortcuts-help-dialog {
+    border-radius: 25px;
+    corner-shape: superellipse(1.5);
+  }
+}
+
+.mc-shortcuts-help-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.mc-shortcuts-help-header h2 {
+  margin: 0;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--text-heading-md, 20px);
+  font-weight: var(--fw-medium, 500);
+  line-height: 28px;
+  letter-spacing: normal;
+}
+
+.mc-shortcuts-help-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.mc-shortcuts-help-close:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.mc-shortcuts-help-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-full);
+  background: var(--surface-base);
+  color: var(--text-secondary);
+}
+
+.mc-shortcuts-help-search:focus-within {
+  border-color: var(--border-strong);
+}
+
+.mc-shortcuts-help-search > svg {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.mc-shortcuts-help-search > input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--text-base);
+  font-weight: var(--font-ui-weight, 430);
+  line-height: 20px;
+}
+
+.mc-shortcuts-help-search > input::placeholder {
+  color: var(--text-tertiary, var(--text-muted));
+  opacity: 1;
+}
+
+#root .mc-shortcuts-help-search > input:focus,
+#root .mc-shortcuts-help-search > input:focus-visible,
+.mc-shortcuts-help-search > input:focus,
+.mc-shortcuts-help-search > input:focus-visible {
+  outline: none !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+.mc-shortcuts-help-list {
+  display: grid;
+  gap: 12px;
+  padding-top: 20px;
+}
+
+.mc-shortcuts-help-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.mc-shortcuts-help-label {
+  padding: 3px 0;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: var(--font-ui-weight, 430);
+  line-height: 20px;
+}
+
+.mc-shortcuts-help-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mc-shortcuts-help-dialog kbd.mc-kbd,
+#root .mc-shortcuts-help-dialog kbd.mc-kbd {
+  font-family: var(--font-ui) !important;
+  font-size: var(--text-sm);
+  font-weight: var(--font-ui-weight, 430);
+  line-height: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  box-shadow: none;
+  background: color-mix(in oklab, currentColor 10%, transparent);
+  color: var(--text-secondary);
+}

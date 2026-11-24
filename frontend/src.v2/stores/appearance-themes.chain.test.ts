@@ -221,6 +221,15 @@ it.each(["light", "dark"] as const)("restores the %s Codex defaults after an aut
     ? { accent: "#339cff", surface: "#ffffff", ink: "#1a1c1f" }
     : { accent: "#339cff", surface: "#181818", ink: "#ffffff" };
   expect(effectiveAppearanceColors()).toEqual(defaults);
+  expect(document.documentElement.style.getPropertyValue("--codex-base-ink")).toBe(defaults.ink);
+  expect(document.documentElement.style.getPropertyValue("--text-primary")).toBe(variant === "light" ? "#1a1c1f" : "#dfdfdf");
+  const under = variant === "light" ? "rgb(246, 246, 246)" : "rgb(20, 20, 20)";
+  for (const token of ["--desktop-shell-background", "--surface-sunken", "--workbench-sidebar"]) {
+    expect(document.documentElement.style.getPropertyValue(token)).toBe(under);
+  }
+  for (const token of ["--editor-background", "--editor-foreground", "--editor-selection", "--editor-find-match"]) {
+    expect(document.documentElement.style.getPropertyValue(token)).toBe("");
+  }
   for (const token of ["--font-ui", "--font-prose", "--font-mono"]) {
     expect(document.documentElement.style.getPropertyValue(token)).toBe("");
   }
@@ -233,6 +242,7 @@ it.each(["light", "dark"] as const)("restores the %s Codex defaults after an aut
   state.setThemeMode(variant);
   applyTheme(variant, readAppearanceStorage());
   expect(effectiveAppearanceColors()).toEqual(defaults);
+  expect(document.documentElement.style.getPropertyValue("--desktop-shell-background")).toBe(under);
   expect(document.documentElement.dataset.codeTheme).toBeUndefined();
   expect(readAppearanceVariant(peer)).toEqual(savedPeer);
 });

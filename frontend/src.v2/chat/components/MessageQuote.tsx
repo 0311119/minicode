@@ -1,5 +1,5 @@
 import { useI18n } from "../../i18n";
-import { Quote, X } from "lucide-react";
+import { Quote, X } from "../../lib/icons";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ComposerQuote } from "../../stores/types";

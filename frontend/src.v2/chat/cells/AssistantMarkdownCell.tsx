@@ -1,10 +1,9 @@
 import { LiveWave } from "../../components/Particles";
 import { useI18n } from "../../i18n";
-import { AlertTriangle, ChevronDown, ChevronUp, Copy, Download, Image as ImageIcon, LoaderCircle, Maximize2, Quote, RotateCw, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronUp, Copy, Download, Image as ImageIcon, LoaderCircle, Maximize2, Quote, RotateCw } from "../../lib/icons";
 import { fileIcon } from "../../lib/file-icons";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type React from "react";
-import { createPortal } from "react-dom";
 import type { AssistantMarkdownCellState, AssistantReplyAttachment } from "./cellTypes";
 import type { ArtifactPreview, ProgressContentBlock } from "../../stores/types";
 import { MarkdownRenderer, projectStandaloneFileResources } from "../messages/MarkdownRenderer";
@@ -25,11 +24,13 @@ import { readMarkdownClipboard, writeMarkdownSelection } from "../../lib/markdow
 import { saveBlobFile } from "../../lib/save-blob";
 import { openArtifactPreview, openWorkspaceFilePreview } from "../openAttachmentPreview";
 import { sendChatMessage } from "../sendChatMessage";
+import { userMessageAttachmentsForTransport } from "../userMessageInput";
 import { workspaceFilePathComparisonKey, workspaceRootsEqual } from "../../lib/workspace-path";
 import { mediaTypeForPath } from "../../lib/media-types";
 import { pushToast } from "../../overlays/ToastContainer";
 import { getWebSocket } from "../../hooks/useWebSocket";
-import { useEscapeKey, useFocusTrap } from "../../hooks/useFocusTrap";
+type ImagePreviewStateModule = typeof import("../../components/image-preview/image-preview-state");
+const loadImagePreviewState = () => import("../../components/image-preview/image-preview-state");
 import {
   artifactMediaTypeForProjection,
   canonicalArtifactKind,
@@ -46,11 +47,14 @@ import { extractInlineCitationIndexes } from "../../lib/markdown";
 import "./cells.css";
 import "./OutputFileCards.css";
 import { ProposedPlanAnswer } from "./ProposedPlanAnswer";
+import { useOrdinaryVisualizations } from "../visualizations/useOrdinaryVisualizations";
 
 export function AssistantMarkdownCell({
   cell,
   isTranscriptMode = false,
   conversationId: ownerConversationId,
+  turnId,
+  sourceThreadId,
   workspaceRoot: ownerWorkspaceRoot,
   knownFilePaths,
   afterContent,
@@ -59,6 +63,8 @@ export function AssistantMarkdownCell({
   isTranscriptMode?: boolean;
   /** Owner of this transcript; child/history views may differ from active chat. */
   conversationId?: string;
+  turnId?: string;
+  sourceThreadId?: string;
   /** Workspace that owns paths emitted in this transcript. */
   workspaceRoot?: string;
   knownFilePaths?: string[];
@@ -92,6 +98,7 @@ export function AssistantMarkdownCell({
   // "reply" marks an explicit BriefTool reply; "stream" (default) is
   // final-answer text streamed after the tool work.
   const replySource = cell.source === "reply" ? "reply" : "stream";
+  const renderInlineVisualizations = useOrdinaryVisualizations();
   const fileMarkdown = useMemo(() => {
     const paths = (cell.attachments ?? []).map(attachment => attachment.path);
     return {
@@ -263,17 +270,7 @@ export function AssistantMarkdownCell({
         conversationId: current.conversationId || undefined,
         contextRefs: userMessage.contextRefs ?? [],
         attachmentRefs,
-        attachments: attachmentRefs.map((attachment) => ({
-          id: attachment.id,
-          kind: attachment.kind,
-          file_name: attachment.name,
-          media_type: attachment.mediaType,
-          artifact_id: attachment.artifactId,
-          doc_id: attachment.docId,
-          size_bytes: attachment.sizeBytes,
-          input_source: attachment.inputSource,
-          source_char_count: attachment.sourceCharCount,
-        })),
+        attachments: userMessageAttachmentsForTransport(userMessage),
         retryFromMessageId: userMessage.id,
       });
     }
@@ -330,6 +327,10 @@ export function AssistantMarkdownCell({
           knownFilePaths={knownFilePaths}
           workspaceRoot={workspaceRoot}
           conversationId={conversationId}
+          turnId={turnId}
+          sourceThreadId={sourceThreadId}
+          renderInlineVisualizations={renderInlineVisualizations}
+          allowVisualizationInteractions={!isTranscriptMode}
           openFileLinksInSidePanel
           />
         )}
@@ -367,6 +368,10 @@ export function AssistantMarkdownCell({
           knownFilePaths={knownFilePaths}
           workspaceRoot={workspaceRoot}
           conversationId={conversationId}
+          turnId={turnId}
+          sourceThreadId={sourceThreadId}
+          renderInlineVisualizations={renderInlineVisualizations}
+          allowVisualizationInteractions={!isTranscriptMode}
           openFileLinksInSidePanel
           />
         )}
@@ -565,7 +570,11 @@ function GeneratedArtifactCard({
   conversationId?: string;
 }) {
   const { t: tr } = useI18n();
-  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const ownerId = useId();
+  const stateModRef = useRef<ImagePreviewStateModule | null>(null);
+  const overlayWantedRef = useRef(false);
+  const [fallbackOverlayOpen, setFallbackOverlayOpen] = useState(false);
+  const openBtnRef = useRef<HTMLButtonElement | null>(null);
   const [loadedImageUrl, setLoadedImageUrl] = useState("");
   const [failedImageUrl, setFailedImageUrl] = useState("");
   const [imageReloadNonce, setImageReloadNonce] = useState(0);
@@ -586,9 +595,6 @@ function GeneratedArtifactCard({
     }), imageReloadNonce);
   }, [artifact.artifactId, conversationId, imageReloadNonce, inlineUrl, isConnected, kind, mediaType, sessionId]);
   const imageUrl = persistedImageUrl;
-  const lightboxUrl = lightboxOpen ? imageUrl : "";
-  const lightboxRef = useFocusTrap(Boolean(lightboxUrl));
-  useEscapeKey(() => setLightboxOpen(false), Boolean(lightboxUrl), lightboxRef);
   const imageLoaded = Boolean(imageUrl && loadedImageUrl === imageUrl);
   const imageFailed = Boolean(imageUrl && failedImageUrl === imageUrl);
 
@@ -603,13 +609,83 @@ function GeneratedArtifactCard({
     }), imageReloadNonce) || imageUrl;
   };
 
+  useEffect(() => {
+    const mod = stateModRef.current;
+    if (!mod || !overlayWantedRef.current) return;
+    const snap = mod.getImagePreviewOverlaySnapshot();
+    if (!snap.open || snap.ownerId !== ownerId) return;
+    mod.updateImagePreviewOverlay(ownerId, {
+      conversationId,
+      items: [
+        {
+          id: artifact.artifactId,
+          src: imageUrl,
+          alt: tr("图片"),
+          title: artifact.summary || generatedImageFilename(artifact),
+          mediaType: mediaType || "image/png",
+          artifactId: artifact.artifactId,
+          conversationId,
+          source: "artifact",
+          keepOpenWhileReconnecting: true,
+        },
+      ],
+    });
+  }, [artifact, conversationId, imageUrl, mediaType, ownerId, tr]);
+
+  useEffect(() => {
+    return () => {
+      overlayWantedRef.current = false;
+      const mod = stateModRef.current;
+      if (!mod) return;
+      const current = mod.getImagePreviewOverlaySnapshot();
+      if (current.open && current.ownerId === ownerId) {
+        mod.closeImagePreviewOverlay({ restoreFocus: false });
+      }
+    };
+  }, [ownerId]);
+
   const openImageLightbox = () => {
     const nextUrl = freshImageUrl();
     if (!nextUrl) {
       pushToast(tr("图片内容尚未载入。"), "warning", 2400);
       return;
     }
-    setLightboxOpen(true);
+    overlayWantedRef.current = true;
+    const openWithMod = (mod: ImagePreviewStateModule) => {
+      stateModRef.current = mod;
+      if (!overlayWantedRef.current) return;
+      if (!mod.hasGlobalImagePreviewHost()) {
+        setFallbackOverlayOpen(true);
+      }
+      mod.openImagePreviewOverlay({
+        ownerId,
+        conversationId,
+        initialIndex: 0,
+        onCloseFocusReturn: () => {
+          overlayWantedRef.current = false;
+          setFallbackOverlayOpen(false);
+          openBtnRef.current?.focus();
+        },
+        items: [
+          {
+            id: artifact.artifactId,
+            src: nextUrl,
+            alt: tr("图片"),
+            title: artifact.summary || generatedImageFilename(artifact),
+            mediaType: mediaType || "image/png",
+            artifactId: artifact.artifactId,
+            conversationId,
+            source: "artifact",
+            keepOpenWhileReconnecting: true,
+          },
+        ],
+      });
+    };
+    if (stateModRef.current) {
+      openWithMod(stateModRef.current);
+    } else {
+      void loadImagePreviewState().then(openWithMod);
+    }
   };
 
   const openPreview = () => {
@@ -670,6 +746,7 @@ function GeneratedArtifactCard({
       >
         {imageUrl && !imageFailed ? (
           <button
+            ref={openBtnRef}
             type="button"
             className="assistant-cell-image-open"
             data-loaded={imageLoaded ? "true" : "false"}
@@ -731,30 +808,10 @@ function GeneratedArtifactCard({
             </button>
           </span>
         )}
-        {lightboxOpen && lightboxUrl && createPortal(
-          <div
-              ref={lightboxRef}
-              tabIndex={-1}
-              className="assistant-cell-image-lightbox"
-              role="dialog"
-              aria-modal="true"
-              aria-label={tr("图片大图")}
-              onClick={() => setLightboxOpen(false)}
-            >
-              <div className="assistant-cell-image-lightbox-content" onClick={(event) => event.stopPropagation()}>
-                <img src={lightboxUrl} alt={tr("图片")} />
-                <button
-                  type="button"
-                  className="assistant-cell-image-lightbox-close"
-                  onClick={() => setLightboxOpen(false)}
-                  title={tr("关闭")}
-                  aria-label={tr("关闭大图")}
-                >
-                  <X size={18} />
-                </button>
-              </div>
-            </div>,
-          document.body,
+        {fallbackOverlayOpen && (
+          <Suspense fallback={null}>
+            <LazyFallbackImagePreviewOverlay />
+          </Suspense>
         )}
       </div>
     );
@@ -775,6 +832,10 @@ function GeneratedArtifactCard({
     </button>
   );
 }
+
+const LazyFallbackImagePreviewOverlay = lazy(
+  () => import("../../components/image-preview/ImagePreviewOverlay"),
+);
 
 function generatedImageFilename(artifact: ArtifactPreview): string {
   const extension = artifact.mediaType === "image/jpeg"

@@ -51,6 +51,36 @@ const baseTurn = (): ChatTurnState => ({
 });
 
 describe("agent-loop process detail projection", () => {
+  it("retains a recovered stream error as process evidence after the final answer completes", () => {
+    const turn: ChatTurnState = {
+      ...baseTurn(),
+      committedCells: [{ kind: "error", id: "retry", title: "Reconnecting", message: "Stream disconnected; retrying", source: "network", recoverable: true, createdAt: 1 }],
+      finalAnswerCell: { kind: "assistant_markdown", id: "answer", markdownSource: "The retry succeeded.", phase: "final", copyable: true, createdAt: 2 },
+    };
+    const projection = projectChatTurnToAgentLoop(turn);
+    expect(projection.status).toBe("completed");
+    expect(projection.hasCompleteFinalAnswer).toBe(true);
+    expect(projection.failureMessage).toBeUndefined();
+    expect(projection.processCells).toBe(turn.committedCells);
+    expect(projection.initialProcessExpanded).toBe(false);
+  });
+
+  it("uses the failed turn's error when there is no final answer and preserves an explicit partial failure", () => {
+    const turn: ChatTurnState = {
+      ...baseTurn(),
+      status: "failed",
+      committedCells: [{ kind: "error", id: "terminal", title: "Request failed", message: "The retries were exhausted.", source: "agent", recoverable: false, createdAt: 2 }],
+    };
+    expect(projectChatTurnToAgentLoop(turn).failureMessage).toBe("The retries were exhausted.");
+    const partial = projectChatTurnToAgentLoop({ ...turn, status: "partial", finalAnswerCell: {
+      kind: "assistant_markdown", id: "partial", markdownSource: "Partial response", copyable: true, createdAt: 2,
+      failureMessage: "The response ended before completion.",
+    } });
+    expect(partial.failureMessage).toBe("The response ended before completion.");
+    expect(partial.hasCompleteFinalAnswer).toBe(false);
+    expect(partial.initialProcessExpanded).toBe(true);
+  });
+
   it("keeps a pending item live without final-answer actions or a completed process state", () => {
     const turn: ChatTurnState = { ...baseTurn(), status: "streaming", committedCells: [],
       activeCell: { kind: "streaming_assistant_tail", id: "pending", partialMarkdown: "Working text", source: "pending", updatedAt: 3 } };
@@ -113,6 +143,19 @@ describe("agent-loop process detail projection", () => {
     expect(projection.processCells).toEqual([]);
     expect(projection.hasProcessContent).toBe(false);
     expect(projection.durationMs).toBe(1_500);
+  });
+
+  it("retains an authoritative diff without advertising an empty process disclosure", () => {
+    const turn: ChatTurnState = { ...baseTurn(), committedCells: [{
+      kind: "diff", id: "turn-diff", status: "updated", files: [{ path: "src/app.ts", additions: 2, deletions: 1 }],
+      summary: { added: 2, deleted: 1, modifiedFiles: 1 }, collapsed: false, createdAt: 1,
+    }] };
+    const projection = projectChatTurnToAgentLoop(turn);
+
+    expect(projection.hasProcessContent).toBe(false);
+    expect(projection.processCells).toEqual(turn.committedCells);
+    expect(projectChatTurnToAgentLoop({ ...turn, status: "streaming" }).hasProcessContent).toBe(true);
+    expect(projectChatTurnToAgentLoop({ ...turn, status: "interrupted" }).hasProcessContent).toBe(true);
   });
 
   it("keeps the processing area present before the first activity without fabricating a model state", () => {

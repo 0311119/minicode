@@ -1,6 +1,34 @@
-import { runtime, type PersonalizationHost } from "../desktop/runtime";
+import { desktop, runtime, type SettingsAction, type SettingsHost } from "../desktop/runtime";
+import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "./api";
 
-export const currentSettingsHost = (): PersonalizationHost => {
+export const currentSettingsHost = (): SettingsHost => {
   const host = runtime()?.remoteHost;
   return host ? { id: host.id, displayName: host.displayName, kind: host.kind } : { id: "local", displayName: "Local", kind: "local" };
 };
+
+export async function listSettingsHosts(): Promise<SettingsHost[]> {
+  const native = desktop()?.settings;
+  return native ? native.listHosts() : [currentSettingsHost()];
+}
+
+export async function settingsRequest<T>(hostId: string, action: SettingsAction, payload?: unknown, signal?: AbortSignal): Promise<T> {
+  const native = desktop()?.settings;
+  if (native) return await native.request(hostId, action, payload) as T;
+  if (hostId !== currentSettingsHost().id) throw new Error("This settings host is not connected to this page.");
+  const operations = {
+    "read-memory": ["GET", "/api/settings/memory"], "update-memory": ["PUT", "/api/settings/memory"],
+    "read-instructions": ["GET", "/api/settings/personalization"], "update-instructions": ["PUT", "/api/settings/personalization"],
+    "reset-memory": ["POST", "/api/settings/memory/reset"],
+    "read-config": ["GET", "/api/settings/agent-config"], "update-config": ["PUT", "/api/settings/agent-config"],
+  } as const;
+  const [method, path] = operations[action];
+  const url = new URL(path, apiBase());
+  if (action === "read-config") {
+    const { workspace_root } = payload as { workspace_root: string | null };
+    if (workspace_root !== null) url.searchParams.set("workspace_root", workspace_root);
+  }
+  const response = await fetchWithTimeout(url, { method, headers: authHeaders({ "content-type": "application/json" }),
+    cache: "no-store", signal, ...method !== "GET" ? { body: JSON.stringify(payload) } : {} });
+  if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+  return await response.json() as T;
+}

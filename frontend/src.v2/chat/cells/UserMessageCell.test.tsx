@@ -1,12 +1,14 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { Blob as NativeBlob } from "node:buffer";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UserMessageCell } from "./UserMessageCell";
 import { useAppStore } from "../../stores";
 import * as desktopRuntime from "../../desktop/runtime";
+import * as blobSaving from "../../lib/save-blob";
 
-const { sendMock, cancelQueuedMessageMock, openAttachmentPreviewMock, openLocalFilePreviewMock, socket } = vi.hoisted(() => {
+const { sendMock, cancelQueuedMessageMock, openAttachmentPreviewMock, openLocalFilePreviewMock, socket, geometry } = vi.hoisted(() => {
   Object.defineProperty(globalThis, "__MINICODE_RUNTIME__", { configurable: true,
     value: { runtimeToken: "attachment-thumbnail-test-token", apiBaseUrl: "http://127.0.0.1:8000" } });
   Object.defineProperty(globalThis, "matchMedia", {
@@ -24,6 +26,7 @@ const { sendMock, cancelQueuedMessageMock, openAttachmentPreviewMock, openLocalF
     }),
   });
   return {
+    geometry: { width: 400, height: 20 },
     socket: { sessionId: "" },
     sendMock: vi.fn(),
     cancelQueuedMessageMock: vi.fn(async () => ({
@@ -34,6 +37,45 @@ const { sendMock, cancelQueuedMessageMock, openAttachmentPreviewMock, openLocalF
     openAttachmentPreviewMock: vi.fn(() => true),
     openLocalFilePreviewMock: vi.fn(() => true),
   };
+});
+
+// The inline edit chain exercises the asynchronous format owner separately.
+vi.mock("../useUserMessageFormat", () => ({
+  useUserMessageFormat: () => ({ format: "plain", isPending: false }),
+}));
+
+class CellResizeObserver {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+
+class CellIntersectionObserver {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+
+beforeEach(() => {
+  geometry.width = 400;
+  geometry.height = 20;
+  vi.stubGlobal("ResizeObserver", CellResizeObserver);
+  vi.stubGlobal("IntersectionObserver", CellIntersectionObserver);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: vi.fn(async () => {}) } });
+  useAppStore.setState({ messages: [], conversationMessages: {}, sideChats: {}, conversationId: null,
+    isStreaming: false, conversationStreaming: {}, retainedComposerInputs: {}, composerDraftsReady: true });
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function () {
+    return this.hasAttribute("data-user-message-measurement") ? geometry.width : 0;
+  });
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function () {
+    return this.hasAttribute("data-user-message-measurement") ? geometry.height : 0;
+  });
+  const computed = window.getComputedStyle.bind(window);
+  vi.spyOn(window, "getComputedStyle").mockImplementation(element => element.hasAttribute("data-user-message-measurement")
+    ? { ...computed(element), fontSize: "14px", lineHeight: "20px", whiteSpace: "pre-wrap" } as CSSStyleDeclaration
+    : computed(element));
 });
 
 vi.mock("../../hooks/useWebSocket", () => ({
@@ -69,6 +111,10 @@ afterEach(() => {
     isStreaming: false,
   });
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+  else Reflect.deleteProperty(navigator, "clipboard");
   socket.sessionId = "";
 });
 
@@ -81,7 +127,8 @@ describe("UserMessageCell", () => {
     const pill = screen.getByRole("button", { name: "打开引用 assets", exact: true });
     expect(pill.hasAttribute("disabled")).toBe(false); expect(pill.className).toBe("user-cell-attachment-chip");
     expect(pill.textContent).toBe("assets"); expect(pill.querySelector('svg[data-source-icon="folder-light-16"]')).toBeTruthy();
-    expect(pill.closest(".user-cell-attachments")?.nextElementSibling).toBe(container.querySelector(".edit-bubble-wrap"));
+    expect(pill.closest(".user-cell-attachments")?.nextElementSibling).toBe(container.querySelector(".user-cell-text-group"));
+    expect(pill.hasAttribute("data-composer-attachment-pill")).toBe(true);
     expect(container.querySelector(".composer-attachment-file")).toBeNull();
     fireEvent.click(pill); expect(reveal).toHaveBeenCalledExactlyOnceWith("/outside/assets/");
     expect(useAppStore.getState().editorOpenRequests).toEqual([]);
@@ -99,12 +146,19 @@ describe("UserMessageCell", () => {
     now += 15_000;
     view.rerender(<UserMessageCell cell={cell()} conversationId="owner-A" />);
     expect(image.getAttribute("src")).toBe(first);
+    const rebuilt = cell();
+    rebuilt.attachments[0].name = "renamed.png";
+    rebuilt.attachments.push({ id: "new-image", artifactId: "new-artifact", name: "new.png", type: "image/png", size: 1 });
+    now += 15_000;
+    view.rerender(<UserMessageCell cell={rebuilt} conversationId="owner-A" />);
+    expect(image.getAttribute("src")).toBe(first);
+    expect(image.getAttribute("alt")).toBe("renamed.png");
     socket.sessionId = "session-b";
     view.rerender(<UserMessageCell cell={cell()} conversationId="owner-A" />);
     expect(image.getAttribute("src")).not.toBe(first);
     expect(image.getAttribute("src")).toContain("owner-A");
   });
-  it("places image thumbnails and files above a separate message bubble", () => {
+  it("places image thumbnails and files above a separate message bubble", async () => {
     const { container } = render(<UserMessageCell conversationId="owner" cell={{
       kind: "user_message", id: "attachments-above", createdAt: 1, content: "核对这两份资料",
       attachments: [
@@ -112,14 +166,23 @@ describe("UserMessageCell", () => {
         { id: "doc", name: "brief.pdf", type: "application/pdf", size: 1, artifactId: "pdf-artifact" },
       ],
     }} />);
-    const attachments = container.querySelector(".user-cell-attachments")!;
+    const images = container.querySelector(".user-cell-images")!;
+    const files = container.querySelector(".user-cell-files")!;
     const bubble = container.querySelector(".edit-bubble-wrap")!;
-    expect(attachments.nextElementSibling).toBe(bubble);
+    expect(images.nextElementSibling).toBe(files);
+    expect(files.nextElementSibling).toBe(bubble.closest(".user-cell-text-group"));
     expect(bubble.querySelector(".user-cell-attachments")).toBeNull();
     expect(screen.getByRole("img", { name: "diagram.png" }).getAttribute("src")).toBe("data:image/png;base64,AA==");
-    expect(screen.getByRole("button", { name: "brief.pdf" }).closest(".user-cell-attachments")).toBe(attachments);
+    const file = screen.getByRole("button", { name: "brief.pdf" });
+    expect(file.closest(".user-cell-attachments")).toBe(files);
+    expect(file.closest("[data-composer-attachment-pill]")).toBeTruthy();
+    expect(bubble.querySelector("[data-user-message-bubble]")).toBeTruthy();
+    fireEvent.click(file);
+    expect(openAttachmentPreviewMock).toHaveBeenCalledExactlyOnceWith({ artifactId: "pdf-artifact", name: "brief.pdf", mediaType: "application/pdf", kind: "document", conversationId: "owner" });
     fireEvent.click(screen.getByRole("button", { name: "diagram.png" }));
-    expect(openLocalFilePreviewMock).toHaveBeenCalledWith(expect.objectContaining({ conversationId: "owner", id: "img" }));
+    const dialog = await screen.findByRole("dialog", { name: "图片预览" });
+    expect(within(dialog).getByRole("img", { name: "diagram.png" }).getAttribute("src")).toBe("data:image/png;base64,AA==");
+    expect(openLocalFilePreviewMock).not.toHaveBeenCalled();
   });
   it("labels messages initiated by a scheduled task", () => {
     render(
@@ -144,8 +207,9 @@ describe("UserMessageCell", () => {
     expect(screen.getByTitle("定时任务")).toBeTruthy();
   });
 
-  it("collapses long user messages by default and allows expanding them", () => {
-    const longMessage = Array.from({ length: 20 }, (_, index) => `line ${index}`).join("\n");
+  it("collapses at the rendered twenty-line boundary and allows expanding the whole input", () => {
+    geometry.height = 402;
+    const longMessage = "A soft-wrapped paragraph with no explicit line breaks.";
     const { container } = render(
       <UserMessageCell
         cell={{
@@ -158,13 +222,24 @@ describe("UserMessageCell", () => {
     );
 
     expect(container.querySelector(".user-cell-content")?.getAttribute("data-collapsed")).toBe("true");
-    const expand = screen.getByRole("button", { name: "展开消息" });
+    expect(container.querySelector(".user-cell-content")?.getAttribute("style")).toContain("19lh");
+    expect(container.querySelector(".user-cell-text-ellipsis")?.textContent).toBe("…");
+    const expand = screen.getByRole("button", { name: "显示更多" });
     expect(expand.getAttribute("aria-expanded")).toBe("false");
 
     fireEvent.click(expand);
 
     expect(container.querySelector(".user-cell-content")?.getAttribute("data-collapsed")).toBe("false");
-    expect(screen.getByRole("button", { name: "收起消息" }).getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector(".user-cell-text-ellipsis")).toBeNull();
+    expect(screen.getByRole("button", { name: "显示更少" }).getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("leaves the measured twenty lines plus one pixel expanded", () => {
+    geometry.height = 401;
+    const { container } = render(<UserMessageCell cell={{ kind: "user_message", id: "at-boundary", createdAt: 1,
+      content: Array.from({ length: 25 }, (_, index) => `line ${index}`).join("\n") }} />);
+    expect(container.querySelector(".user-cell-content")?.getAttribute("data-collapsed")).toBe("false");
+    expect(screen.queryByRole("button", { name: "显示更多" })).toBeNull();
   });
 
   it("keeps short user messages expanded without a toggle", () => {
@@ -175,7 +250,7 @@ describe("UserMessageCell", () => {
     );
 
     expect(container.querySelector(".user-cell-content")?.getAttribute("data-collapsed")).toBe("false");
-    expect(screen.queryByRole("button", { name: "展开消息" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "显示更多" })).toBeNull();
   });
 
   it("keeps admitted steer content without an extra delivery status", () => {
@@ -235,11 +310,14 @@ describe("UserMessageCell", () => {
       />,
     );
 
-    expect(screen.getAllByText("image.png")).toHaveLength(2);
+    expect(screen.getAllByRole("img", { name: "image.png" })).toHaveLength(2);
     expect(errorSpy.mock.calls.flat().join("\n")).not.toContain("Encountered two children with the same key");
   });
 
-  it("opens a local image attachment in the unified Preview panel", () => {
+  it("opens a local uploaded image in the native gallery dialog and saves its original bytes", async () => {
+    const original = new Blob([new Uint8Array([0])], { type: "image/png" });
+    const fetchImage = vi.spyOn(globalThis, "fetch").mockResolvedValue({ ok: true, blob: async () => original } as Response);
+    const saveImage = vi.spyOn(blobSaving, "saveBlobFile").mockResolvedValue(true);
     render(
       <UserMessageCell
         cell={{
@@ -261,18 +339,21 @@ describe("UserMessageCell", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "image.png" }));
 
-    expect(openLocalFilePreviewMock).toHaveBeenCalledWith({
-      id: "att-1",
-      name: "image.png",
-      mediaType: "image/png",
-      kind: "image",
-      url: "data:image/png;base64,AA==",
-    });
+    const dialog = await screen.findByRole("dialog", { name: "图片预览" });
+    expect(within(dialog).getByRole("img", { name: "image.png" }).getAttribute("src")).toBe("data:image/png;base64,AA==");
+    fireEvent.click(within(dialog).getByRole("button", { name: "下载图片" }));
+    await waitFor(() => expect(saveImage).toHaveBeenCalledExactlyOnceWith(original, "image.png"));
+    expect(fetchImage).toHaveBeenCalledExactlyOnceWith("data:image/png;base64,AA==");
+    expect(screen.getByRole("dialog", { name: "图片预览" })).toBe(dialog);
+    expect(openLocalFilePreviewMock).not.toHaveBeenCalled();
   });
 
-  it("opens an already-uploaded image by artifact id when no local dataUrl remains", async () => {
+  it("resolves an uploaded image from its transcript owner for the gallery", async () => {
+    socket.sessionId = "uploaded-gallery-session";
+    useAppStore.setState({ isConnected: true, conversationId: "active-other-owner" });
     render(
       <UserMessageCell
+        conversationId="uploaded-gallery-owner"
         cell={{
           kind: "user_message",
           id: "user-3",
@@ -292,17 +373,22 @@ describe("UserMessageCell", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "uploaded.png" }));
 
-    expect(openAttachmentPreviewMock).toHaveBeenCalledWith({
-      artifactId: "artifact-image-1",
-      name: "uploaded.png",
-      mediaType: "image/png",
-      kind: "image",
-    });
+    const dialog = await screen.findByRole("dialog", { name: "图片预览" });
+    const preview = within(dialog).getByRole("img", { name: "uploaded.png" }).getAttribute("src");
+    expect(preview).toContain("artifact-image-1");
+    expect(preview).toContain("uploaded-gallery-session");
+    expect(preview).toContain("uploaded-gallery-owner");
+    expect(preview).not.toContain("active-other-owner");
+    expect(within(dialog).getByRole("link", { name: "下载图片" }).getAttribute("href")).toBe(preview);
+    expect(openAttachmentPreviewMock).not.toHaveBeenCalled();
   });
 
-  it("keeps multiple uploaded images individually addressable by artifact id", async () => {
+  it("keeps repeated image names individually addressable by artifact id", async () => {
+    socket.sessionId = "multiple-gallery-session";
+    useAppStore.setState({ isConnected: true });
     render(
       <UserMessageCell
+        conversationId="multiple-gallery-owner"
         cell={{
           kind: "user_message",
           id: "user-4",
@@ -319,12 +405,14 @@ describe("UserMessageCell", () => {
     const chips = screen.getAllByRole("button", { name: "image.png" });
     fireEvent.click(chips[1]);
 
-    expect(openAttachmentPreviewMock).toHaveBeenCalledWith({
-      artifactId: "artifact-image-2",
-      name: "image.png",
-      mediaType: "image/png",
-      kind: "image",
-    });
+    const dialog = await screen.findByRole("dialog", { name: "图片预览" });
+    const preview = within(dialog).getByRole("img", { name: "image.png" }).getAttribute("src");
+    expect(preview).toContain("artifact-image-2");
+    expect(preview).toContain("multiple-gallery-owner");
+    expect(within(dialog).queryByRole("button", { name: "下一张图片" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "上一张图片" }));
+    expect(within(dialog).getByRole("img", { name: "image.png" }).getAttribute("src")).toContain("artifact-image-1");
+    expect(openAttachmentPreviewMock).not.toHaveBeenCalled();
   });
 
   it("cancels a queued message against its transcript owner instead of the active conversation", async () => {
@@ -353,9 +441,72 @@ describe("UserMessageCell", () => {
     }, "user_message.queue.cancel"));
   });
 
-  it("requests Stop and waits for its terminal event before recalling", async () => {
-    const focusListener = vi.fn();
-    window.addEventListener("composer:focus", focusListener);
+  it("copies both complete MIME payloads beyond the render budget and preserves the collapsed choice", async () => {
+    vi.stubGlobal("Blob", NativeBlob);
+    class ClipboardPayload {
+      constructor(readonly data: Record<string, Blob>) {}
+    }
+    vi.stubGlobal("ClipboardItem", ClipboardPayload);
+    const write = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { write } });
+    const text = `start\n${"长消息 & <literal> ".repeat(900)}ACTUAL-END`;
+    const { container } = render(<UserMessageCell cell={{ kind: "user_message", id: "copy-complete", content: text, createdAt: 1 }} />);
+    expect(container.textContent).not.toContain("ACTUAL-END");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "复制消息" })); });
+    expect(write).toHaveBeenCalledOnce();
+    const payload = (write.mock.calls[0] as unknown as [ClipboardPayload[]])[0][0].data;
+    expect(await (payload["text/plain"] as unknown as NativeBlob).text()).toBe(text);
+    const html = await (payload["text/html"] as unknown as NativeBlob).text();
+    expect(html).toContain('style="white-space: pre-wrap"');
+    expect(html).toContain("start<br>");
+    expect(html).toContain("&amp; &lt;literal&gt;");
+    expect(html).toContain("ACTUAL-END");
+    expect(container.querySelector(".user-cell-content")?.getAttribute("data-collapsed")).toBe("true");
+    expect(container.textContent).not.toContain("ACTUAL-END");
+    expect(html).not.toContain("显示更多");
+  });
+
+  it("copies native citation paths and line ranges while retaining unrecognized citations", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const content = " \n见【/repo/a.ts†L1】和【F: relative%20path.md†L2-L4】；保留【relative.md†L8】\n"
+      + "【C:\\project\\b.ts†L3-L3】；【//server/share/a.ts†L4】；【F: malformed%xy.md†L1】\n ";
+    render(<UserMessageCell cell={{ kind: "user_message", id: "copy-citations", content, createdAt: 1 }} />);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "复制消息" })); });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("见/repo/a.ts和relative path.md:2-4；保留【relative.md†L8】\n"
+      + "C:\\project\\b.ts:3；//server/share/a.ts:4；malformed%xy.md");
+  });
+
+  it("shows copied feedback only after a successful write and restores it at 1500 ms", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    render(<UserMessageCell cell={{ kind: "user_message", id: "copy-feedback", content: " \ntext\n\nend \n", createdAt: 1 }} />);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "复制消息" })); });
+    expect(screen.getByRole("button", { name: "已复制" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "已复制" }));
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("text\n\nend");
+    act(() => { vi.advanceTimersByTime(1499); });
+    expect(screen.getByRole("button", { name: "已复制" })).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(screen.getByRole("button", { name: "复制消息" })).toBeTruthy();
+  });
+
+  it("retains the disclosure choice and permits retry after a rejected clipboard write", async () => {
+    const writeText = vi.fn(async () => {}).mockRejectedValueOnce(new Error("clipboard denied"));
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const text = "long user input ".repeat(900);
+    const { container } = render(<UserMessageCell cell={{ kind: "user_message", id: "copy-rejected", content: text, createdAt: 1 }} />);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "复制消息" })); });
+    expect(screen.queryByRole("button", { name: "已复制" })).toBeNull();
+    expect(container.querySelector(".user-cell-content")?.getAttribute("data-collapsed")).toBe("true");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "复制消息" })); });
+    expect(writeText).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "已复制" })).toBeTruthy();
+    expect(container.querySelector(".user-cell-content")?.getAttribute("data-collapsed")).toBe("true");
+  });
+
+  it("offers no inline edit while the real turn is running", () => {
     useAppStore.setState({
       conversationId: "conv-recall",
       messages: [
@@ -374,6 +525,8 @@ describe("UserMessageCell", () => {
 
     render(
       <UserMessageCell
+        conversationId="conv-recall"
+        turnId="real-turn"
         cell={{
           kind: "user_message",
           id: "user-5",
@@ -383,15 +536,9 @@ describe("UserMessageCell", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "撤回到输入框" }));
-
-    await waitFor(() => expect(sendMock).toHaveBeenCalledWith({
-      type: "interrupt",
-      conversation_id: "conv-recall",
-      message_id: "assistant-5",
-    }));
-    expect(focusListener).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "编辑消息" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "撤回到输入框" })).toBeNull();
+    expect(sendMock).not.toHaveBeenCalled();
     expect(useAppStore.getState().isStreaming).toBe(true);
-    window.removeEventListener("composer:focus", focusListener);
   });
 });

@@ -1,0 +1,93 @@
+.mc-sidebar-marquee {
+  --marquee-gap: 1.15em;
+  --marquee-left-fade: 0.571429em;
+  --marquee-right-fade: 1.14286em;
+  --marquee-scroll-direction: -1;
+  --marquee-mask-direction: to right;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.mc-sidebar-marquee:dir(rtl) {
+  --marquee-scroll-direction: 1;
+  --marquee-mask-direction: to left;
+}
+
+.mc-sidebar-marquee-clip {
+  display: block;
+  width: calc(100% + var(--marquee-left-fade));
+  min-width: 0;
+  margin-inline-start: calc(-1 * var(--marquee-left-fade));
+  overflow: hidden;
+}
+
+.mc-sidebar-marquee-track {
+  display: inline-flex;
+  min-width: max-content;
+  gap: var(--marquee-gap);
+  padding-inline-start: var(--marquee-left-fade);
+}
+
+.mc-sidebar-marquee-content {
+  display: inline-block;
+  min-width: max-content;
+}
+
+.mc-sidebar-marquee.mc-workspace-label {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.mc-sidebar-marquee[data-marquee-overflowing] .mc-sidebar-marquee-clip {
+  -webkit-mask-image: linear-gradient(var(--marquee-mask-direction), transparent, #000 var(--marquee-left-fade), #000 calc(100% - var(--marquee-right-fade)), transparent);
+  mask-image: linear-gradient(var(--marquee-mask-direction), transparent, #000 var(--marquee-left-fade), #000 calc(100% - var(--marquee-right-fade)), transparent);
+  -webkit-mask-size: 100% 100%;
+  mask-size: 100% 100%;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+
+.mc-sidebar-marquee[data-marquee-overflowing] .mc-sidebar-marquee-clip:dir(rtl) {
+  -webkit-mask-position: 100% 0;
+  mask-position: 100% 0;
+}
+
+:is(.session-row-hover:hover, .mc-workspace-group-header:hover) .mc-sidebar-marquee[data-marquee-overflowing] .mc-sidebar-marquee-track {
+  animation: mc-sidebar-marquee-scroll var(--marquee-duration) var(--marquee-scroll-timing) forwards;
+  will-change: transform;
+}
+
+:is(.session-row-hover:hover, .mc-workspace-group-header:hover) .mc-sidebar-marquee[data-marquee-overflowing] .mc-sidebar-marquee-clip {
+  animation: mc-sidebar-marquee-fade var(--marquee-duration) linear forwards;
+}
+
+@keyframes mc-sidebar-marquee-scroll {
+  to { transform: translateX(calc(var(--marquee-scroll-direction) * var(--marquee-scroll-distance))); }
+}
+
+@keyframes mc-sidebar-marquee-fade {
+  75% {
+    -webkit-mask-size: 100% 100%;
+    mask-size: 100% 100%;
+  }
+  to {
+    -webkit-mask-size: calc(100% + var(--marquee-right-fade)) 100%;
+    mask-size: calc(100% + var(--marquee-right-fade)) 100%;
+  }
+}
+
+:root[data-reduced-motion="true"] .mc-sidebar-marquee-track,
+:root[data-reduced-motion="true"] .mc-sidebar-marquee-clip {
+  animation: none !important;
+  will-change: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduced-motion="false"]) .mc-sidebar-marquee-track,
+  html:not([data-reduced-motion="false"]) .mc-sidebar-marquee-clip {
+    animation: none !important;
+    will-change: auto !important;
+  }
+}

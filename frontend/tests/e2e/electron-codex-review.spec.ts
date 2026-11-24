@@ -7,6 +7,8 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { electronFrontendEnv, frontendFile } from "./electron-fixtures";
 
 type Fact = Record<string, any>;
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -30,7 +32,8 @@ test("Source Markdown review targets, actual file read, model comments and cold 
   test.setTimeout(240_000);
   await mkdir(evidence, { recursive: true });
   const profile = await mkdtemp(path.join(tmpdir(), "minicode-review-qa-"));
-  const workBase = path.join(path.parse(process.env.SystemRoot!).root, "Temp");
+  const workBase = process.platform === "win32"
+    ? path.join(path.parse(process.env.SystemRoot!).root, "Temp") : tmpdir();
   await mkdir(workBase, { recursive: true });
   const workspace = await mkdtemp(path.join(workBase, "minicode-review-work-"));
   const git = (...args: string[]) => execFileSync("git", ["-C", workspace, ...args], { encoding: "utf8", windowsHide: true }).trim();
@@ -81,20 +84,21 @@ test("Source Markdown review targets, actual file read, model comments and cold 
   const launch = async () => {
     app = await _electron.launch({ executablePath: createRequire(path.join(root, "desktop/package.json"))("electron"),
       args: [entry], cwd: path.join(root, "desktop"),
-      env: { ...environment, MINICODE_USER_DATA_DIR: profile, MINICODE_BACKEND_PORT: String(await freePort()), MINICODE_FRONTEND_URL: "",
+      env: { ...environment, MINICODE_USER_DATA_DIR: profile, MINICODE_BACKEND_PORT: String(await freePort()), ...electronFrontendEnv(),
         MINICODE_DISABLE_HARDWARE_ACCELERATION: "1", MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "absent-system.toml"),
         MINICODE_REQUIREMENTS_FILE: path.join(profile, "absent-requirements.toml"), MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"),
         LLM_PROVIDER: "custom", CUSTOM_API_KEY: "fixture-model-control", CUSTOM_BASE_URL: providerUrl, CUSTOM_MODEL: "audit-model-a", CUSTOM_WIRE_API: "chat",
         CUSTOM_REASONING_EFFORT: "", CUSTOM_SMALL_FAST_MODEL: "", OPENAI_API_KEY: "", OPENAI_BASE_URL: "", OPENAI_MODEL: "",
         ANTHROPIC_API_KEY: "", ANTHROPIC_BASE_URL: "", ANTHROPIC_MODEL: "" } });
     app.process().stdout?.on("data", chunk => desktopOutput.push(String(chunk))); app.process().stderr?.on("data", chunk => desktopOutput.push(String(chunk)));
+    app.context().on("dialog", dialog => { expect(dialog.type()).toBe("beforeunload"); });
     const page = await app.firstWindow(); page.on("pageerror", error => errors.push(error.message));
     page.on("console", message => { if (["warning", "error"].includes(message.type())) warnings.push(message.text()); });
     const cdp = await page.context().newCDPSession(page); await cdp.send("Network.enable");
     cdp.on("Network.webSocketFrameReceived", ({ response }) => { if (response.opcode === 1) wire.push(JSON.parse(response.payloadData)); });
     cdp.on("Network.webSocketFrameSent", ({ response }) => { if (response.opcode === 1) wire.push({ outbound: true, ...JSON.parse(response.payloadData) }); });
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
-    expect(page.url()).toContain("/dist/index.html"); return page;
+    expect(page.url()).toBe(pathToFileURL(frontendFile()).href); return page;
   };
   try {
     let page = await launch();

@@ -4,7 +4,7 @@ import { createServer } from "node:net";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { electronFrontendEnv, pythonExecutable } from "./electron-fixtures";
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const electron = createRequire(path.join(root, "desktop/package.json"))("electron") as string;
@@ -64,9 +64,9 @@ test("host width survives legacy migration, independent windows, settings and co
     const { ELECTRON_RUN_AS_NODE: _nodeMode, ...environment } = process.env;
     app = await _electron.launch({ executablePath: electron,
       args: [path.join(root, "frontend/tests/e2e/fixtures/offscreen-desktop.cjs")], cwd: path.join(root, "desktop"),
-      env: { ...environment, MINICODE_PYTHON: path.join(root, process.platform === "win32" ? ".venv/Scripts/python.exe" : ".venv/bin/python"),
+      env: { ...environment, MINICODE_PYTHON: pythonExecutable(),
         MINICODE_USER_DATA_DIR: profile, MINICODE_BACKEND_PORT: String(port),
-        MINICODE_FRONTEND_URL: pathToFileURL(path.join(root, "frontend/dist/index.html")).href,
+        ...electronFrontendEnv(),
         MINICODE_CONFIG_DIR: path.join(profile, "config"), MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "absent.toml"),
         MINICODE_REQUIREMENTS_FILE: path.join(profile, "absent-requirements.toml"), MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"),
         LLM_PROVIDER: "custom", CUSTOM_API_KEY: "", CUSTOM_BASE_URL: "", CUSTOM_MODEL: "", OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "",

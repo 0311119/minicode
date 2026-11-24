@@ -1,11 +1,12 @@
 import { useI18n } from "../i18n";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { KeyboardEvent, PointerEvent, ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { createPortal, flushSync } from "react-dom";
-import { Bell, BookOpenText, Check, ChevronDown, Clock3, Puzzle, Search, SquarePen } from "../lib/icons";
+import { Bell, Check, ChevronDown, Clock3, Plugin, Puzzle, Search, SquarePen, X } from "../lib/icons";
+import { CustomizeSkillsIcon } from "../lib/customize-source-icons";
 import { useAppStore } from "../stores";
 import { readLS, writeLS } from "../stores/shared-helpers";
-import { LEFT_SIDEBAR_DEFAULT_WIDTH, LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_RAIL_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH, visibleLeftSidebarWidth } from "../stores/shared-helpers";
+import { LeftSidebarResizeHandle, useLeftSidebarResize } from "./useLeftSidebarResize";
 import { ConfirmDialog, type ConfirmDialogState } from "./sidebarComponents";
 import { ConversationsTab } from "./ConversationsTab";
 import { ContextMenu } from "../components/ContextMenu";
@@ -36,9 +37,6 @@ export const SidebarLeft = ({
   const { t: tr } = useI18n();
   const appMode = useAppStore((s) => s.appMode);
   const conversationId = useAppStore((s) => s.conversationId);
-  const leftSidebarWidth = useAppStore((s) => s.leftSidebarWidth);
-  const leftSidebarExpandedWidth = useAppStore((s) => s.leftSidebarExpandedWidth);
-  const setLeftSidebarWidth = useAppStore((s) => s.setLeftSidebarWidth);
   const workingDirectory = useAppStore((s) => s.workingDirectory);
   const startConversationDraft = useAppStore((s) => s.startConversationDraft);
   const toggleCommandPalette = useAppStore((s) => s.toggleCommandPalette);
@@ -49,74 +47,21 @@ export const SidebarLeft = ({
   const globalSearchEnabled = capabilityFeatureEnabled(runtimeCapabilities, "global_search", true);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState>(null);
   const [profileMenu, setProfileMenu] = useState<{ x: number; y: number } | null>(null);
+  const [catalogQuery, setCatalogQuery] = useState<string | null>(null);
+  const catalogSearchTrigger = useRef<HTMLButtonElement>(null);
+  const catalogSearchInput = useRef<HTMLInputElement>(null);
   const profileTrigger = useRef<HTMLButtonElement>(null);
   const [modeMenu, setModeMenu] = useState<{ x: number; y: number } | null>(null);
   const [activityView, setActivityView] = useState(() => readLS(ACTIVITY_VIEW_KEY) === "true");
   const toggleActivityView = () => setActivityView(active => { writeLS(ACTIVITY_VIEW_KEY, String(!active)); return !active; });
   const modeTrigger = useRef<HTMLButtonElement>(null);
-  const isOpen = embedded || leftSidebarWidth > 0;
+  const { sidebarRef, isOpen, contentTotalWidth, resizeHandleProps } = useLeftSidebarResize({ embedded, withGlobalRail });
   useEffect(() => {
     if (!isOpen || skillsMarketplaceOpen) setModeMenu(null);
     if (!isOpen || withGlobalRail) setProfileMenu(null);
   }, [isOpen, skillsMarketplaceOpen, withGlobalRail]);
-  const sidebarRef = useRef<HTMLElement>(null);
-  const [shellWidth, setShellWidth] = useState(window.innerWidth);
-  const minimumWidth = withGlobalRail && !embedded ? LEFT_SIDEBAR_RAIL_MIN_WIDTH : LEFT_SIDEBAR_MIN_WIDTH;
-  const visibleTotalWidth = visibleLeftSidebarWidth(leftSidebarWidth, shellWidth, minimumWidth);
-  const resizeRef = useRef<{ x: number; width: number; nextWidth: number; didMove: boolean; frame: number | null } | null>(null);
+  useEffect(() => { if (!skillsMarketplaceOpen) setCatalogQuery(null); }, [skillsMarketplaceOpen]);
   useEffect(() => { sidebarRef.current!.inert = !isOpen; }, [isOpen]);
-  useEffect(() => {
-    const resized = () => setShellWidth(window.innerWidth);
-    window.addEventListener("resize", resized);
-    return () => window.removeEventListener("resize", resized);
-  }, []);
-  useLayoutEffect(() => {
-    if (embedded) return;
-    const workspace = sidebarRef.current!.closest(withGlobalRail ? ".mc-desktop-body" : ".mc-desktop-workspace");
-    if (!workspace) return;
-    const observer = new ResizeObserver(([entry]) => setShellWidth(entry.contentRect.width));
-    observer.observe(workspace);
-    return () => observer.disconnect();
-  }, [embedded, withGlobalRail]);
-  useEffect(() => () => finishResize(), []);
-
-  const finishResize = () => {
-    const drag = resizeRef.current;
-    if (!drag) return;
-    if (drag.frame !== null) cancelAnimationFrame(drag.frame);
-    if (drag.didMove) setLeftSidebarWidth(drag.nextWidth);
-    resizeRef.current = null;
-    document.body.classList.remove("layout-dragging");
-  };
-  const startResize = (event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    resizeRef.current = { x: event.clientX, width: visibleTotalWidth, nextWidth: visibleTotalWidth, didMove: false, frame: null };
-    event.currentTarget.setPointerCapture(event.pointerId);
-    document.body.classList.add("layout-dragging");
-  };
-  const resize = (event: PointerEvent<HTMLDivElement>) => {
-    const drag = resizeRef.current;
-    if (!drag) return;
-    drag.didMove ||= event.clientX !== drag.x;
-    const width = drag.width + event.clientX - drag.x;
-    drag.nextWidth = width < minimumWidth / 2 ? 0 : visibleLeftSidebarWidth(width, Infinity, minimumWidth);
-    if (drag.frame === null) drag.frame = requestAnimationFrame(() => {
-      drag.frame = null;
-      setLeftSidebarWidth(drag.nextWidth, { persist: false });
-    });
-  };
-  const resizeWithKeyboard = (event: KeyboardEvent<HTMLDivElement>) => {
-    const step = 10;
-    const next = event.key === "ArrowLeft" ? visibleTotalWidth - step
-      : event.key === "ArrowRight" ? visibleTotalWidth + step
-      : event.key === "Home" ? minimumWidth
-      : event.key === "End" ? LEFT_SIDEBAR_MAX_WIDTH : null;
-    if (next === null) return;
-    event.preventDefault();
-    event.stopPropagation();
-    setLeftSidebarWidth(visibleLeftSidebarWidth(next, Infinity, minimumWidth));
-  };
 
   const startSession = () => {
     const state = useAppStore.getState();
@@ -139,7 +84,6 @@ export const SidebarLeft = ({
 
   const openAutomationsPanel = () => navigate(() => visitNavigationRoot("automations"));
 
-  const contentTotalWidth = visibleTotalWidth || visibleLeftSidebarWidth(leftSidebarExpandedWidth, shellWidth, minimumWidth);
   const navigationWidth = withGlobalRail ? `calc(${contentTotalWidth}px - var(--desktop-rail-width))` : `${contentTotalWidth}px`;
   const sidebarWidth = embedded ? "100%" : isOpen ? navigationWidth : "0px";
 
@@ -154,10 +98,9 @@ export const SidebarLeft = ({
         position: "relative",
         display: "flex",
         flexDirection: "column",
-        overflow: "hidden",
+        overflow: "visible",
         padding: 0,
         boxSizing: "border-box",
-        borderRight: embedded || !isOpen ? 0 : "1px solid color-mix(in oklch, var(--border-subtle) 55%, transparent)",
         width: sidebarWidth,
         minWidth: 0,
         background: "var(--surface-sidebar)",
@@ -173,12 +116,25 @@ export const SidebarLeft = ({
       <div className="mc-sidebar-heading-actions">
         {!skillsMarketplaceOpen && <button type="button" className="btn-ghost mc-icon-button" aria-label={activityView ? tr("关闭活动视图") : tr("查看活动")}
           title={activityView ? tr("关闭活动视图") : tr("查看活动")} aria-pressed={activityView} onClick={toggleActivityView}><Bell size={16} /></button>}
-        {globalSearchEnabled && <button type="button" className="btn-ghost mc-icon-button" aria-label={tr("搜索")} title={skillsMarketplaceOpen ? tr("搜索插件与技能") : tr("搜索任务与命令")} aria-haspopup={skillsMarketplaceOpen ? undefined : "dialog"} onClick={() => {
-          if (skillsMarketplaceOpen) document.querySelector<HTMLInputElement>('.skills-workspace [role="tabpanel"]:not([hidden]) input[placeholder]')?.focus();
+        {(skillsMarketplaceOpen || globalSearchEnabled) && <button ref={catalogSearchTrigger} type="button" className="btn-ghost mc-icon-button" aria-label={skillsMarketplaceOpen ? tr("搜索已安装插件") : tr("搜索")} title={skillsMarketplaceOpen ? tr("搜索已安装插件") : tr("搜索任务与命令")}
+          aria-haspopup={skillsMarketplaceOpen ? undefined : "dialog"}
+          aria-expanded={skillsMarketplaceOpen ? catalogQuery !== null : undefined} aria-controls={skillsMarketplaceOpen ? "customize-installed-search" : undefined}
+          aria-pressed={skillsMarketplaceOpen ? catalogQuery !== null : undefined} onClick={() => {
+          if (skillsMarketplaceOpen) setCatalogQuery(query => query === null ? "" : null);
           else navigate(() => toggleCommandPalette());
         }}>{skillsMarketplaceOpen ? <Search size={16} /> : <SidebarSearchIcon />}</button>}
       </div>
       </div>
+
+      {skillsMarketplaceOpen && catalogQuery !== null && <label className="mc-sidebar-catalog-search">
+        <Search size={16} aria-hidden="true" />
+        <input ref={catalogSearchInput} id="customize-installed-search" type="text" autoComplete="off" autoFocus value={catalogQuery} aria-label={tr("搜索已安装插件")} placeholder={tr("搜索已安装插件")}
+          onChange={event => setCatalogQuery(event.target.value)} onKeyDown={event => {
+            if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+            event.preventDefault(); event.stopPropagation(); setCatalogQuery(null); catalogSearchTrigger.current?.focus();
+          }} />
+        {catalogQuery.length > 0 && <button type="button" className="mc-sidebar-catalog-search-clear" aria-label={tr("清除搜索")} onClick={() => { catalogSearchInput.current?.focus(); setCatalogQuery(""); }}><X size={16} aria-hidden="true" /></button>}
+      </label>}
 
       <nav hidden={skillsMarketplaceOpen} className="mc-sidebar-nav" aria-label={tr("工作区导航")} style={{ display: skillsMarketplaceOpen ? "none" : "grid", gap: 2, padding: "8px 2px 12px" }}>
         <div className="mc-sidebar-primary-actions">
@@ -188,7 +144,7 @@ export const SidebarLeft = ({
         {!withGlobalRail && <SidebarAction icon={<Puzzle />} label={tr("插件")} active={skillsMarketplaceOpen} onClick={() => navigate(() => visitNavigationRoot("plugins"))} />}
       </nav>
 
-      {skillsMarketplaceOpen && <CatalogSidebar key={workingDirectory} workspaceRoot={workingDirectory} onNavigate={onNavigate} />}
+      {skillsMarketplaceOpen && <CatalogSidebar key={workingDirectory} workspaceRoot={workingDirectory} searchQuery={catalogQuery ?? ""} onNavigate={onNavigate} />}
       <div hidden={skillsMarketplaceOpen} className="mc-sidebar-mode-content" data-mode={appMode} style={skillsMarketplaceOpen ? { display: "none" } : undefined}>
           <ConversationsTab
             conversationId={conversationId ?? ""}
@@ -221,14 +177,7 @@ export const SidebarLeft = ({
         leaveMarketplace(); const state = useAppStore.getState(); state.setAppMode(mode);
         if (mode === "code") state.focusPanel(useAppStore.getState().panelSlots.find(slot => slot.kind === "editor")!.id);
       })} />}
-      {!embedded && <div className="mc-sidebar-left-resize-handle" role="separator" aria-orientation="vertical"
-        aria-label={tr("调整左侧栏宽度")} aria-valuemin={minimumWidth} aria-valuemax={LEFT_SIDEBAR_MAX_WIDTH}
-        aria-valuenow={visibleTotalWidth} tabIndex={isOpen ? 0 : -1} title={tr("拖动调整侧栏宽度，双击恢复默认")}
-        onPointerDown={startResize}
-        onPointerMove={resize}
-        onPointerUp={(event) => { if (resizeRef.current?.didMove) resize(event); finishResize(); }}
-        onPointerCancel={finishResize} onLostPointerCapture={finishResize}
-        onDoubleClick={() => setLeftSidebarWidth(LEFT_SIDEBAR_DEFAULT_WIDTH)} onKeyDown={resizeWithKeyboard} />}
+      {!embedded && <LeftSidebarResizeHandle {...resizeHandleProps} insetIndicator={withGlobalRail && !skillsMarketplaceOpen} />}
 
       {confirmDialog && (
         <ConfirmDialog
@@ -286,26 +235,37 @@ function SidebarModeMenu({ position, mode, onClose, onRestoreFocus, onSelect }: 
   </div>, document.body);
 }
 
-function CatalogSidebar({ workspaceRoot, onNavigate }: { workspaceRoot: string; onNavigate?: () => void }) {
-  const { t: tr } = useI18n();
+function CatalogSidebar({ workspaceRoot, searchQuery, onNavigate }: { workspaceRoot: string; searchQuery: string; onNavigate?: () => void }) {
+  const { t: tr, locale } = useI18n();
   const tab = useAppStore(state => state.skillsMarketplaceTab);
+  const selectedPluginId = useAppStore(state => state.skillsMarketplaceSelectedPluginId);
   const resolvedTheme = useAppStore(state => state.resolvedTheme);
   const { plugins, loading, error, refresh } = useComposerPlugins(true, workspaceRoot);
+  const query = searchQuery.trim().toLocaleLowerCase();
+  const visiblePlugins = useMemo(() => {
+    const collator = new Intl.Collator(locale, { sensitivity: "base" });
+    return plugins.filter(plugin => !query || [plugin.name, plugin.displayName].filter(Boolean).join(" ").toLocaleLowerCase().includes(query))
+      .sort((a, b) => collator.compare(a.displayName || a.name, b.displayName || b.name));
+  }, [plugins, query, locale]);
   return <div className="mc-sidebar-catalog">
     <nav aria-label={tr("自定义导航")}>
-      <SidebarAction icon={<Puzzle />} label={tr("插件")} active={tab === "plugins"} onClick={() => { useAppStore.setState({ skillsMarketplaceTab: "plugins" }); onNavigate?.(); }} />
-      <SidebarAction icon={<BookOpenText />} label={tr("技能")} active={tab === "skills"} onClick={() => { useAppStore.setState({ skillsMarketplaceTab: "skills" }); onNavigate?.(); }} />
+      <SidebarAction icon={<Plugin />} label={tr("插件")} active={tab === "plugins" && selectedPluginId === null} onClick={() => { useAppStore.setState({ skillsMarketplaceTab: "plugins", skillsMarketplaceSelectedPluginId: null, skillsMarketplaceSelectedCategoryId: null }); onNavigate?.(); }} />
+      <SidebarAction icon={<CustomizeSkillsIcon />} label={tr("技能")} active={tab === "skills"} onClick={() => { useAppStore.setState({ skillsMarketplaceTab: "skills", skillsMarketplaceSelectedPluginId: null, skillsMarketplaceSelectedCategoryId: null }); onNavigate?.(); }} />
     </nav>
+    <section className="mc-sidebar-catalog-installed" aria-label={tr("已安装")}>
     <div className="mc-sidebar-catalog-heading">{tr("已安装")}</div>
+    <div className="mc-sidebar-catalog-list">
       {loading && <div className="mc-sidebar-catalog-status" role="status">{tr("正在读取插件…")}</div>}
       {error && <div className="mc-sidebar-catalog-status" role="alert">{error}<button type="button" onClick={refresh}>{tr("重新读取")}</button></div>}
-      {!loading && !error && !plugins.length && <div className="mc-sidebar-catalog-status">{tr("未安装任何插件")}</div>}
-      {plugins.map(plugin => {
+      {!loading && !error && !visiblePlugins.length && <div className="mc-sidebar-catalog-status">{query ? tr("没有匹配的插件") : tr("未安装任何插件")}</div>}
+      {visiblePlugins.map(plugin => {
         const variant = resolvedTheme === "dark" && plugin.iconVariants?.includes("logo-dark") ? "logo-dark" : plugin.iconVariant;
         const iconUrl = variant ? pluginAssetResourceUrlWithToken(plugin.path, variant, undefined, workspaceRoot) : plugin.iconUrl;
-        return <SidebarAction key={plugin.id} icon={<BrandIcon value={plugin.displayName || plugin.name} iconUrl={iconUrl} inferBrand={false} size={16} fallbackIcon={<Puzzle size={16} />} />} label={plugin.displayName || plugin.name} onClick={() => {
+        return <SidebarAction key={plugin.id} icon={<BrandIcon value={plugin.displayName || plugin.name} iconUrl={iconUrl} inferBrand={false} size={16} fallbackIcon={<Plugin size={16} />} />} label={plugin.displayName || plugin.name} active={tab === "plugins" && selectedPluginId === plugin.id} onClick={() => {
         useAppStore.setState({ skillsMarketplaceTab: "plugins", skillsMarketplaceSelectedPluginId: plugin.id }); onNavigate?.();
       }} />; })}
+    </div>
+    </section>
   </div>;
 }
 

@@ -28,14 +28,17 @@ function AppearanceFontSizeInput({ value, min, max, label, onCommit }: {
 }) {
   const [draft, setDraft] = useState<{ savedValue: number; value: string } | null>(null);
   const pointerValue = useRef<string | null>(null);
-  if (draft !== null && draft.savedValue !== value) setDraft(null);
+  useEffect(() => {
+    setDraft(current => current && current.savedValue !== value ? null : current);
+  }, [value]);
+  const displayValue = draft !== null && draft.savedValue === value ? draft.value : String(value);
   const commit = (input: HTMLInputElement) => {
     setDraft(null);
     const parsed = z.number().min(min).max(max).safeParse(Number.parseFloat(input.value));
     if (parsed.success && parsed.data !== value) onCommit(parsed.data);
   };
   return <input className="appearance-font-size-input" type="number" min={min} max={max} step={1}
-    aria-label={label} value={draft?.value ?? String(value)}
+    aria-label={label} value={displayValue}
     onChange={event => setDraft({ savedValue: value, value: event.currentTarget.value })}
     onPointerDown={event => { pointerValue.current = event.currentTarget.value; }}
     onPointerUp={event => {
@@ -104,7 +107,7 @@ function AppearanceSettings({ active }: { active: boolean }) {
         <div className="settings-theme-grid" role="radiogroup" aria-label={t("应用主题")} onKeyDown={onRadioGroupKeyDown}>
           {THEMES.map(({ id, label }) => <button key={id} type="button" className="settings-theme-card" data-theme-preview={id}
             data-active={String(themeMode === id)} role="radio" aria-checked={themeMode === id} tabIndex={themeMode === id ? 0 : -1} aria-label={t(label)}
-            onClick={() => useAppStore.getState().setThemeMode(id)}>
+            onClick={() => { document.startViewTransition(() => useAppStore.getState().setThemeMode(id)); }}>
             <span className="settings-theme-preview" aria-hidden="true"><AppearanceModePreview mode={id} /></span>
           </button>)}
         </div>
@@ -114,9 +117,9 @@ function AppearanceSettings({ active }: { active: boolean }) {
     <EditorPreferencesSettings canReset={canReset} resetting={resetting} onReset={reset}>
       <section className="settings-group"><div className="settings-card">
         <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("界面字号")}</div><div className="settings-row-description">{t("调整 MiniCode 的基础字号")}</div></div>
-          <span className="settings-row-control"><AppearanceFontSizeInput label={t("界面字号")} min={11} max={16} value={14 * textScale} onCommit={value => useAppStore.getState().setTextScale(value / 14)} /><span className="appearance-font-size-unit">px</span></span></div>
+          <span className="settings-row-control"><AppearanceFontSizeInput label={t("界面字号")} min={11} max={16} value={Math.round(14 * textScale * 100) / 100} onCommit={value => useAppStore.getState().setTextScale(value / 14)} /><span className="appearance-font-size-unit">px</span></span></div>
         <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("代码字体大小")}</div><div className="settings-row-description">{t("调整聊天和差异视图中代码使用的基础字号")}</div></div>
-          <span className="settings-row-control"><AppearanceFontSizeInput label={t("代码字体大小")} min={8} max={24} value={codeBase * codeScale} onCommit={value => useAppStore.getState().setCodeTextScale(value / codeBase)} /><span className="appearance-font-size-unit">px</span></span></div>
+          <span className="settings-row-control"><AppearanceFontSizeInput label={t("代码字体大小")} min={8} max={24} value={Math.round(codeBase * codeScale * 100) / 100} onCommit={value => useAppStore.getState().setCodeTextScale(value / codeBase)} /><span className="appearance-font-size-unit">px</span></span></div>
       </div></section>
       <section className="settings-group"><div className="settings-card">
         <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("减少动态效果")}</div><div className="settings-row-description">{t("减少动画效果或匹配系统设置")}</div></div>

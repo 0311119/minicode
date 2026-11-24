@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import { useEffect, useMemo, useState } from "react";
-import { ExternalLink, GitBranch, GitCompare, RefreshCw, Trash2 } from "lucide-react";
+import { ExternalLink, GitBranch, GitCompare, RefreshCw, Trash2 } from "../lib/icons";
 import { useAppStore } from "../stores";
 import {
   fetchWorkspaceGitStatus,

@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
-import { Check, GitBranch, GitCommitHorizontal, GitPullRequest, Sparkles, Upload } from "lucide-react";
+import { Check, GitBranch, GitCommitHorizontal, GitPullRequest, Sparkles, Upload } from "../lib/icons";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { appendWorkspaceOwner, workspaceFileOwner, workspaceRequestOwner, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
 import { showConfirm } from "../overlays/DialogService";

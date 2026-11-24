@@ -58,7 +58,9 @@ export const agentPathDisplayName = (path: string): string | null => {
 };
 
 const titleFor = (agent: SubagentState): string => {
-  return String(agent.displayName || agent.teammateName || agent.objective || agent.summary || "").trim() || "子任务";
+  const pathName = agent.sourceSpawnVersion === "v2" && agent.agentPath
+    ? agentPathDisplayName(agent.agentPath) : null;
+  return pathName || String(agent.displayName || agent.teammateName || agent.objective || agent.summary || "").trim() || "子任务";
 };
 
 const displayStatus = (agent: SubagentState): AgentDisplayStatus => {

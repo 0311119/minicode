@@ -159,7 +159,8 @@ describe("real item/terminal disclosure and child roles", () => {
     useAppStore.setState((state) => ({ messages: state.messages.map((message) => message.role === "assistant" ? { ...message,
       blocks: message.blocks?.map((block) => block.type === "tool_call" ? { ...block, record: { ...block.record, outputPreview: "Actual file contents" } } : block) } : message) }));
     closeToolSegment();
-    const {rerender}=render(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
+    const {container,rerender}=render(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
+    expect(container.querySelector(".agent-loop-timeline-group-work")).toBeNull();
     fireEvent.click(screen.getByRole("button",{name:"展开活动详情"}));
     expect(screen.getByText("Actual file contents")).toBeTruthy();
     complete();rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
@@ -196,11 +197,10 @@ describe("real item/terminal disclosure and child roles", () => {
       blocks: [...message.blocks!, { type: "tool_call", record: { id: "read-two", name: "read_file", args: { file_path: "second.md" },
         status: "success", startedAt: 4, finishedAt: 5, outputPreview: "Second file contents" } }] } : message) }));
     const {rerender}=render(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
-    // The tool segment is still active until the following assistant item.
-    const workGroup = screen.getByRole("button", { name: "正在读取 second.md" });
-    expect(workGroup.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(workGroup);
-    expect(workGroup.getAttribute("aria-expanded")).toBe("true");
+    const completedGroup = screen.getByRole("button", { name: "正在读取 second.md" });
+    expect(completedGroup.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(completedGroup);
+    expect(completedGroup.getAttribute("aria-expanded")).toBe("true");
     complete();rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
     expect(screen.getByRole("button", { name: "收起处理步骤" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "已读取文件" }).getAttribute("aria-expanded")).toBe("true");
@@ -228,6 +228,7 @@ describe("real item/terminal disclosure and child roles", () => {
     replaceTool(rawTool(kind));
     if (kind === "exec") closeToolSegment();
     const first = render(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
+    expect(first.container.querySelector(".agent-loop-timeline-group-work")).toBeNull();
     const detail = () => kind === "exec" ? first.container.querySelector<HTMLButtonElement>(".exec-cell-header-button")!
       : first.container.querySelector<HTMLButtonElement>(".activity-cell-main-button")!;
     fireEvent.click(detail());
@@ -331,6 +332,7 @@ describe("real item/terminal disclosure and child roles", () => {
       blocks: message.blocks?.map((block) => block.type === "tool_call" ? { ...block, record: { ...block.record, outputPreview: "Remounted details" } } : block) } : message) }));
     closeToolSegment();
     const first = render(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
+    expect(first.container.querySelector(".agent-loop-timeline-group-work")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name:"展开活动详情" }));
     expect(screen.getByText("Remounted details")).toBeTruthy();
     if (offscreen) first.unmount();

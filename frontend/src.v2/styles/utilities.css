@@ -551,13 +551,6 @@
 /* ════════════════════════════════════════════════════════
    Button interaction feedback (Phase 3 UI optimization)
    ════════════════════════════════════════════════════════ */
-.btn-primary,
-.btn-send {
-  transition: filter var(--transition-fast),
-              box-shadow var(--transition-fast),
-              transform var(--transition-fast);
-}
-
 .btn-primary:hover,
 .btn-send:hover {
   filter: brightness(1.1);
@@ -566,7 +559,6 @@
 
 .btn-primary:active,
 .btn-send:active {
-  transform: scale(0.98);
   filter: brightness(0.95);
 }
 

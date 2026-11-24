@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "./index";
 import { emptyComposerDraft, composerWorkspaceKey } from "./composer-drafts";
@@ -13,7 +14,7 @@ import type { CommandResultEvent } from "../protocol/events";
 const native = vi.hoisted(() => ({ get: vi.fn(), trust: vi.fn(), wire: [] as Record<string, unknown>[], listeners: new Set<(data: unknown) => void>() }));
 vi.mock("../desktop/runtime", async importOriginal => ({
   ...await importOriginal<typeof import("../desktop/runtime")>(),
-  desktop: () => ({ preferences: { get: native.get }, trustWorkspace: native.trust }),
+  desktop: () => ({ preferences: { ...sidebarWidthHost, get: native.get }, trustWorkspace: native.trust }),
 }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ send: (command: Record<string, unknown>) => { native.wire.push(command); return true; }, sessionId: "default-task",
   subscribe: (listener: (data: unknown) => void) => { native.listeners.add(listener); return () => native.listeners.delete(listener); },

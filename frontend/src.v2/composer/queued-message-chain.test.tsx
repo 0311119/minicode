@@ -20,8 +20,11 @@ import { collectComposerDrafts, emptyComposerDraft, flushComposerDrafts, loadCom
 import { clearDiffCommentScope, getDiffCommentScope, readDiffCommentState, setDiffComments } from "../lib/diff-comment-storage";
 import { completeRetainedInputEdit, retainFailedComposerInput, restoreRetainedComposerInput } from "./retainedComposerInputs";
 import { buildContextNativeAttachments, buildContextPayload } from "./contextPayload";
+import { saveLocalUserMessageFormat } from "../chat/localUserMessageFormats";
+import { richComposerSchema } from "./rich-composer-document";
 
-const wire = vi.hoisted(() => ({ commands: [] as ClientCommand[], toast: vi.fn() }));
+const wire = vi.hoisted(() => ({ commands: [] as ClientCommand[], toast: vi.fn(),
+  onQueueAdd: null as ((command: ClientCommand) => void) | null }));
 vi.hoisted(() => Object.defineProperty(window, "matchMedia", { configurable: true,
   value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) }));
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: wire.toast }));
@@ -38,6 +41,21 @@ const second: ChatMessage = { id: "queued-user-two", role: "user", content: "sec
 let queue: ChatMessage[];
 let pending: (() => void)[];
 let hold = false;
+
+async function storedMessageFormat(id: string): Promise<unknown> {
+  const database = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open("minicode-local-user-message-formats");
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  try {
+    return await new Promise((resolve, reject) => {
+      const request = database.transaction("formats", "readonly").objectStore("formats").get(["local", id]);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  } finally { database.close(); }
+}
 const acknowledge = (command: ClientCommand, data: Record<string, unknown>, level = "success") => resolveClientCommandResult({
   type: "command.result", command: command.type, client_command_id: command.client_command_id,
   level, message: level === "warning" ? "Queued message is no longer available" : "", data: { conversation_id: owner, ...data },
@@ -55,10 +73,11 @@ const publish = () => queue.forEach((message, index) => applyUserMessageQueueUpd
 beforeEach(async () => {
   await waitComposerDraftRecovery();
   vi.stubGlobal("File", NativeFile);
-  wire.commands = []; wire.toast.mockClear(); hold = false; pending = [];
+  wire.commands = []; wire.toast.mockClear(); wire.onQueueAdd = null; hold = false; pending = [];
   resetQueuedMessageHistoryForTests();
   queue = [{ ...first }, { ...second }];
   useAppStore.setState({ ...emptyComposerDraft(), conversationId: owner, workingDirectory: root,
+    composerPlainTextMode: false,
     conversationWorkbenchStates: {}, workspaceComposerDrafts: {}, retainedComposerInputs: {}, composerDraftsReady: true,
     messages: [{ id: "actual-active-assistant", role: "assistant", content: "working", artifacts: [], timestamp: 0,
       isStreaming: true, turnId: "actual-active-turn" }, ...queue.map(message => ({ ...message }))],
@@ -69,6 +88,7 @@ beforeEach(async () => {
   clearDiffCommentScope(getDiffCommentScope(owner, root));
   registerWebSocketSender(command => {
     wire.commands.push(command);
+    if (command.type === "user_message.queue.add") wire.onQueueAdd?.(command);
     if (!["user_message.queue.cancel", "user_message.queue.add", "user_message.queue.reorder"].includes(command.type)) return true;
     const execute = () => {
       if (command.type === "user_message.queue.cancel") {
@@ -102,6 +122,30 @@ afterEach(async () => {
   await flushComposerDrafts();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it.each([false, true])("restores the queued document in current plain=%s mode and restores its previous draft on cancel", async plainTextMode => {
+  const message = { ...second, content: "# Restored title\n\n**restored bold** tail" };
+  queue[1] = message;
+  const backupText = "existing unsaved input";
+  useAppStore.setState(state => ({ composerPlainTextMode: plainTextMode, draft: backupText, richDraft: undefined,
+    messages: state.messages.map(item => item.id === message.id ? message : item) }));
+  await saveLocalUserMessageFormat("local", message.id, plainTextMode ? "markdown" : "plain");
+  await beginQueuedMessageEdit(owner, message);
+  const restored = useAppStore.getState();
+  expect(restored.composerPlainTextMode).toBe(plainTextMode);
+  expect(restored.richDraft).toBeDefined();
+  expect(restored.richDraft!.plainTextMode).toBe(plainTextMode ? true : undefined);
+  const document = richComposerSchema.nodeFromJSON(restored.richDraft!.document);
+  expect(document.firstChild!.type.name).toBe(plainTextMode ? "paragraph" : "heading");
+  expect(document.textContent).toContain(plainTextMode ? "**restored bold**" : "restored bold");
+  expect(restored.queuedEdit?.backup.draft).toBe(backupText);
+  expect(queue.some(item => item.id === message.id)).toBe(false);
+  expect(await cancelQueuedMessageEdit()).toBe(true);
+  expect(useAppStore.getState().draft).toBe(backupText);
+  expect(useAppStore.getState().richDraft).toBeUndefined();
+  expect(useAppStore.getState().composerPlainTextMode).toBe(plainTextMode);
+  expect(queue.find(item => item.id === message.id)?.content).toBe(message.content);
 });
 
 it("keeps a recalled queued directory as path context without preparing directory media", async () => {
@@ -157,12 +201,18 @@ it("saves the edited input through the durable queue without starting a model tu
   await beginQueuedMessageEdit(owner, first);
   const captured = useAppStore.getState().queuedEdit!;
   useAppStore.setState({ draft: "actual edited text" });
+  let formatAtDispatch: Promise<unknown> | undefined;
+  wire.onQueueAdd = command => {
+    if (command.type === "user_message.queue.add") formatAtDispatch = storedMessageFormat(command.user_message_id);
+  };
   const result = await sendChatMessage({ queuedEdit: captured, conversationId: owner, displayContent: "actual edited text",
+    userMessageFormat: "plain",
     backendContent: "actual model-visible edit", attachments: useAppStore.getState().attachments.map(attachment => attachment.attachment!),
     contextRefs: first.contextRefs, quotedMessage: first.quotedMessage,
     onReceived: () => useAppStore.setState({ draft: "", attachments: [], quotedMessage: null, selectedMentions: [], selectedSkills: [] }),
   });
   expect(result).toBe(true);
+  expect(await formatAtDispatch).toBe("plain");
   expect(queue.map(message => message.content)).toEqual(["actual edited text", second.content]);
   expect(queue[0].backendContent).toBe("actual model-visible edit");
   expect(queue[0].attachmentRefs?.[0].artifactId).toBe("original-artifact");

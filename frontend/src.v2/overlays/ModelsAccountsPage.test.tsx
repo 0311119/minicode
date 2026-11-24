@@ -6,12 +6,13 @@ vi.mock("./OfficialAgentsSettings", () => ({ OfficialAgentsSettings: () => <div>
 import { useAppStore } from "../stores";
 import type { LLMSettingsPayload } from "./settingsShared";
 const mocks = vi.hoisted(() => ({ load: vi.fn(), fetch: vi.fn(), command: vi.fn() }));
+vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: "models-session" }) }));
 vi.mock("../protocol/api", async original => ({ ...await original<typeof import("../protocol/api")>(), fetchLLMSettings: mocks.load, fetchWithTimeout: mocks.fetch }));
 vi.mock("../protocol/ws-outbox", async original => ({ ...await original<typeof import("../protocol/ws-outbox")>(), sendClientCommand: mocks.command }));
 const payload: LLMSettingsPayload = { provider: "custom", active_model: "local-model", provider_history: [], custom: {
   display_name: "Local gateway", base_url: "http://127.0.0.1:9123/v1", model: "local-model", available_models: ["local-model"], wire_api: "chat", has_api_key: false, auth_header: false,
 } };
-beforeEach(() => { useAppStore.setState({ modelsOpen: false, modelsSearchTarget: null, settingsOpen: false, conversationId: null, workingDirectory: "", draft: "authored draft", pageNavigation: { activeRoot: "home", roots: {}, pending: null } }); mocks.load.mockResolvedValue(payload); });
+beforeEach(() => { mocks.fetch.mockReset(); useAppStore.setState({ modelsOpen: false, modelsSearchTarget: null, settingsOpen: false, conversationId: null, isConnected: true, pendingConversationSwitchId: null, isStreaming: false, workingDirectory: "", draft: "authored draft", pageNavigation: { activeRoot: "home", roots: {}, pending: null } }); mocks.load.mockResolvedValue(payload); });
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 it("loads only in its independent page and keeps the existing provider card consumer", async () => {
@@ -25,6 +26,38 @@ it("loads only in its independent page and keeps the existing provider card cons
   expect(mocks.command).toHaveBeenCalledExactlyOnceWith({ type: "runtime.capabilities.inspect", source: "settings.provider" }, { silent: true });
   act(() => useAppStore.setState({ modelsOpen: false }));
   expect((mocks.load.mock.calls[0][0] as AbortSignal).aborted).toBe(true);
+});
+
+it("shows the actual official account and keeps API profile saves in their own scope", async () => {
+  useAppStore.setState({ modelsOpen: true, conversationId: "official-chat", currentProvider: "api-fixture", currentModel: "api-model" });
+  const selection = { binding: { connection_id: "work-account", provider: "codex", label: "Work Codex", model: "native-model" }, models: [{ id: "native-model", name: "Native model" }] };
+  mocks.fetch.mockImplementation(async (url: URL | string) => Response.json(String(url).includes("/official-agents/conversations/") ? selection : payload));
+  render(<ModelsAccountsPage />);
+  await screen.findByText("Work Codex · Native model");
+  expect(screen.getByText("API 默认用于新建 API 对话；当前对话继续使用上方的官方智能体账号。")).toBeTruthy();
+  fireEvent.click(await screen.findByRole("button", { name: "编辑 Local gateway" }));
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+  await waitFor(() => expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
+  await waitFor(() => expect(screen.getByRole("button", { name: "编辑 Local gateway" })).toHaveProperty("disabled", false));
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "official-chat", currentProvider: "api-fixture", currentModel: "api-model", draft: "authored draft" });
+  expect(mocks.command.mock.calls.some(([command]) => command.type === "llm.config.set")).toBe(false);
+  expect(screen.getByText("Work Codex · Native model")).toBeTruthy();
+});
+
+it("does not label an unread account as an API conversation or apply settings to it", async () => {
+  useAppStore.setState({ modelsOpen: true, conversationId: "unknown-chat", currentProvider: "old-provider", currentModel: "old-model" });
+  mocks.fetch.mockImplementation(async (url: URL | string) => {
+    if (String(url).includes("/official-agents/conversations/")) throw new Error("account lookup offline");
+    return Response.json(payload);
+  });
+  render(<ModelsAccountsPage />);
+  await screen.findByText("当前对话账号读取失败");
+  expect(screen.getByText("API 默认用于新建 API 对话；当前对话账号尚未确认，保存仅更新 API 配置。")).toBeTruthy();
+  fireEvent.click(await screen.findByRole("button", { name: "编辑 Local gateway" }));
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+  await waitFor(() => expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
+  await waitFor(() => expect(screen.getByRole("button", { name: "编辑 Local gateway" })).toHaveProperty("disabled", false));
+  expect(useAppStore.getState()).toMatchObject({ currentProvider: "old-provider", currentModel: "old-model" });
 });
 
 it("retains an authored provider draft when reopening fails", async () => {

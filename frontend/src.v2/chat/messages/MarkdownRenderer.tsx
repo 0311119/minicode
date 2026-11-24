@@ -4,6 +4,14 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import { decodeString } from "micromark-util-decode-string";
 import { formatHex } from "culori";
 import { StreamingMarkdownPartition, type MarkdownPart } from "./streamingMarkdown";
+import {
+  OrdinaryVisualizationElement,
+  OrdinaryVisualizationScope,
+  prepareOrdinaryVisualizationMarkdown,
+  remarkOrdinaryVisualizations,
+  type OrdinaryVisualizationRenderer,
+  type PreparedVisualizationMarkdown,
+} from "../visualizations/ordinary-visualization-markdown";
 import { codeBlockStyle } from "./code-block-presentation";
 import { promptFileReference, type PromptPathReference } from "./prompt-file-reference";
 import { CodeBlockContent } from "./CodeBlockContent";
@@ -62,6 +70,11 @@ interface Props {
   documentDirectory?: string;
   fileOwner?: WorkspaceFileOwner;
   conversationId?: string;
+  turnId?: string;
+  sourceThreadId?: string;
+  /** A renderer is supplied only after its real service capability is available. */
+  renderInlineVisualizations?: OrdinaryVisualizationRenderer;
+  allowVisualizationInteractions?: boolean;
   knownFilePaths?: string[];
   openFileLinksInSidePanel?: boolean;
 }
@@ -1039,7 +1052,7 @@ const absoluteReferencePath = (path: string, workspaceRoot: string, conversation
   workspaceFileAbsolutePath(fileOwner ? { ...fileOwner, browserRoot: workspaceRoot }
     : fileWorkspaceOwner(useAppStore.getState(), conversationId ?? null, workspaceRoot), path);
 
-type MessageResourceScope = { workspaceRoot?: string; documentDirectory?: string; conversationId?: string; knownFilePaths?: string[]; fileOwner?: WorkspaceFileOwner; openFileLinksInSidePanel?: boolean };
+type MessageResourceScope = { workspaceRoot?: string; documentDirectory?: string; conversationId?: string; turnId?: string; sourceThreadId?: string; knownFilePaths?: string[]; fileOwner?: WorkspaceFileOwner; openFileLinksInSidePanel?: boolean };
 
 const filePreviewScope = (workspaceRoot: string, conversationId: string | undefined, fileOwner: WorkspaceFileOwner | undefined) =>
   fileOwner ? { fileOwner, pathRoot: workspaceRoot } : { workspaceRoot, conversationId };
@@ -1179,7 +1192,7 @@ const GenericFileReferenceChip = ({ target, children, workspaceRoot, conversatio
   return (
     <span className="md-file-reference-wrap relative inline" onContextMenu={onContextMenu}>
       {presentation === "link" ? <InlineFileReference filename={target.path} extension={extension} label={label}
-        title={tooltipText ?? titlePath} disabled={workspaceRoot === ""} onOpen={openFile}>
+        title={tooltipText ?? t("打开 {path}", { path: titlePath })} disabled={workspaceRoot === ""} onOpen={openFile}>
         {directory ? <span className="md-file-chip-directory">{directory}</span> : null}
         <span className="md-file-chip-name">{name}</span>
       </InlineFileReference> : <button
@@ -1233,7 +1246,7 @@ export function renderPromptFileReference(link: { elementKey: string; href: stri
   return <GenericFileReferenceChip key={link.elementKey} target={reference} tooltipText={tooltipText} {...scope}>{label}</GenericFileReferenceChip>;
 }
 
-const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, fileOwner, knownFilePaths: _knownFilePaths, openFileLinksInSidePanel: _openFileLinksInSidePanel, ...props }: React.ImgHTMLAttributes<HTMLImageElement> & MessageResourceScope) => {
+const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnId: _turnId, sourceThreadId: _sourceThreadId, fileOwner, knownFilePaths: _knownFilePaths, openFileLinksInSidePanel: _openFileLinksInSidePanel, ...props }: React.ImgHTMLAttributes<HTMLImageElement> & MessageResourceScope) => {
   const { t } = useI18n();
   const [loadedRemoteUrl, setLoadedRemoteUrl] = useState<string | null>(null);
   const rawSrc = typeof props.src === "string" ? props.src : "";
@@ -1378,12 +1391,12 @@ const heading = (level: 1 | 2 | 3 | 4 | 5 | 6) => ({ node, ...props }: MarkdownP
     const id = headingId(base, node?.position?.start?.line);
     const Tag = `h${level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
     const className = level === 1
-      ? "text-[length:var(--text-2xl)] font-bold"
+      ? "text-[length:1.5em] font-semibold"
       : level === 2
-        ? "text-[length:var(--text-xl)] font-semibold"
+        ? "text-[length:1.25em] font-semibold"
         : level === 3
-          ? "text-[length:var(--text-lg)] font-semibold"
-          : "text-[length:var(--text-base)] font-semibold";
+          ? "text-[length:1.125em] font-semibold"
+          : "text-[length:1em] font-semibold";
     return <Tag {...props} id={id} data-markdown-heading={base} tabIndex={-1} className={className} style={{ scrollMarginTop: 16, ...props.style }} />;
   };
 const markdownComponents: MarkdownComponents = {
@@ -1556,6 +1569,10 @@ const markdownComponents: MarkdownComponents = {
     const resourceScope = useContext(MarkdownResourceContext);
     return <MarkdownImage {...props} workspaceRoot={resourceScope.workspaceRoot} documentDirectory={resourceScope.documentDirectory} conversationId={resourceScope.conversationId} fileOwner={resourceScope.fileOwner} />;
   },
+  div: ({ node: _node, "data-minicode-visualization": id, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLDivElement>> & { "data-minicode-visualization"?: string }) =>
+    id ? <OrdinaryVisualizationElement id={id} /> : <div {...props} />,
+  span: ({ node: _node, "data-minicode-visualization": id, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLSpanElement>> & { "data-minicode-visualization"?: string }) =>
+    id ? <OrdinaryVisualizationElement id={id} /> : <span {...props} />,
 };
 
 const remarkPlugins: MarkdownRemarkPlugins = [
@@ -1731,9 +1748,13 @@ export function findStableSplitPoint(content: string): number {
 }
 
 /** Memoized renderer for the stable (completed) portion of streaming content. */
-const StableMarkdown = memo(({ content, components, plugins }: { content: string; components: MarkdownComponents; plugins: MarkdownRemarkPlugins }) => {
+const StableMarkdown = memo(({ content, components, plugins, visualizationReferences }: {
+  content: string; components: MarkdownComponents; plugins: MarkdownRemarkPlugins;
+  visualizationReferences?: PreparedVisualizationMarkdown["references"];
+}) => {
   const resources = useContext(MarkdownResourceContext);
-  const urlTransform = useCallback((url: string, key: string) => markdownUrlTransform(url, key, resources), [resources]);
+  const urlTransform = useCallback((url: string, key: string) => key === "src" && visualizationReferences?.has(url)
+    ? url : markdownUrlTransform(url, key, resources), [resources, visualizationReferences]);
   return (
     <ReactMarkdown remarkPlugins={plugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform}>
       {content}
@@ -1744,9 +1765,12 @@ StableMarkdown.displayName = "StableMarkdown";
 
 export const MarkdownRenderer = memo(StreamingMarkdownView);
 
-const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, streamingTail = false }: {
+const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, streamingTail = false,
+  renderInlineVisualizations, allowVisualizationInteractions = false }: {
   part: MarkdownPart; scopeId: string; resolved: ResolvedTheme; plugins: MarkdownRemarkPlugins; openFence?: number; streamingTail?: boolean;
+  renderInlineVisualizations?: OrdinaryVisualizationRenderer; allowVisualizationInteractions?: boolean;
 }) => {
+  const resources = useContext(MarkdownResourceContext);
   const headingId = useMemo(() => createMarkdownHeadingIdAssigner(`${scopeId}-p${part.start}`), [scopeId, part.start]);
   const renderContext = useMemo(() => ({ resolvedTheme: resolved, scopeId, headingId, streamingTail }), [resolved, scopeId, headingId, streamingTail]);
   const fence = useMemo(() => {
@@ -1763,7 +1787,14 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
     const text = newline < 0 ? "" : part.content.slice(newline + 1).replace(/\n$/, "");
     return { text, language };
   }, [part, openFence]);
-  const content = useMemo(() => fence ? part.content : normalizeMarkdownSource(part.content), [part.content, fence]);
+  const visualization = useMemo(() => prepareOrdinaryVisualizationMarkdown(
+    fence ? part.content : normalizeMarkdownSource(part.content), {
+      original: part.content, enabled: Boolean(renderInlineVisualizations) && !fence,
+      isStreaming: streamingTail, partStart: part.start,
+    }), [part.content, part.start, fence, renderInlineVisualizations, streamingTail]);
+  const piecePlugins = useMemo<MarkdownRemarkPlugins>(() => visualization.references.size
+    ? [...plugins, [remarkOrdinaryVisualizations, visualization.references]] : plugins,
+  [plugins, visualization.references]);
   headingId.reset();
   if (fence) {
     return <CodeBlockFrame text={fence.text} language={fence.language}>
@@ -1772,11 +1803,17 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
     </CodeBlockFrame>;
   }
   return <MarkdownRenderContext.Provider value={renderContext}>
-    <StableMarkdown content={content} components={markdownComponents} plugins={plugins} />
+    <OrdinaryVisualizationScope references={visualization.references} renderer={renderInlineVisualizations}
+      owner={{ displayThreadId: resources.conversationId, turnId: resources.turnId, sourceThreadId: resources.sourceThreadId }}
+      isStreaming={streamingTail} allowInteractions={allowVisualizationInteractions}>
+      <StableMarkdown content={visualization.content} components={markdownComponents} plugins={piecePlugins}
+        visualizationReferences={visualization.references} />
+    </OrdinaryVisualizationScope>
   </MarkdownRenderContext.Provider>;
 });
 
-function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot, documentDirectory, conversationId, knownFilePaths, fileOwner, openFileLinksInSidePanel }: Props) {
+function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId,
+  renderInlineVisualizations, allowVisualizationInteractions, knownFilePaths, fileOwner, openFileLinksInSidePanel }: Props) {
   content = withoutCodeCommentDirectives(content);
   const resolved = useResolvedTheme();
   const rawId = useId();
@@ -1791,8 +1828,8 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
   const deferredTail = useDeferredValue(view.tail);
   const tail = isStreaming && view.tail.content.length > 8192 ? deferredTail : view.tail;
   const pathsKey = JSON.stringify(knownFilePaths);
-  const resources = useMemo(() => ({ workspaceRoot, documentDirectory, conversationId, fileOwner, openFileLinksInSidePanel,
-    knownFilePaths: pathsKey ? JSON.parse(pathsKey) : undefined }), [workspaceRoot, documentDirectory, conversationId, fileOwner, openFileLinksInSidePanel, pathsKey]);
+  const resources = useMemo(() => ({ workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId, fileOwner, openFileLinksInSidePanel,
+    knownFilePaths: pathsKey ? JSON.parse(pathsKey) : undefined }), [workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId, fileOwner, openFileLinksInSidePanel, pathsKey]);
   const boundCitationIndexes = useMemo(() => new Set(
     (citations ?? []).flatMap((citation, index) => citation.source || citation.url ? [index + 1] : []),
   ), [citations]);
@@ -1805,11 +1842,13 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
   // Completed blocks and the mutable tail share one keyed child list. Moving
   // a finished block under another component remounted its measured DOM.
   const committed = useMemo(() => view.wholeDocument ? [] : view.parts.map(part =>
-    <MarkdownPiece key={part.start} part={part} scopeId={scopeId} resolved={resolved} plugins={plugins} />),
-  [view.wholeDocument, view.parts, view.parts.length, scopeId, resolved, plugins]);
+    <MarkdownPiece key={part.start} part={part} scopeId={scopeId} resolved={resolved} plugins={plugins}
+      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} />),
+  [view.wholeDocument, view.parts, view.parts.length, scopeId, resolved, plugins, renderInlineVisualizations, allowVisualizationInteractions]);
   return <MarkdownResourceContext.Provider value={resources}><div id={scopeId} className="md-body">
     {[...committed, tail.content.trim() && <MarkdownPiece key={tail.start} part={tail} openFence={isStreaming ? view.openFence : -1}
-      streamingTail={Boolean(isStreaming)} scopeId={scopeId} resolved={resolved} plugins={plugins} />]}
+      streamingTail={Boolean(isStreaming)} scopeId={scopeId} resolved={resolved} plugins={plugins}
+      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} />]}
   </div></MarkdownResourceContext.Provider>;
 }
 

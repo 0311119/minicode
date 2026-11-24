@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -35,7 +36,7 @@ vi.mock("../protocol/api", async (load) => ({
 }));
 vi.mock("../desktop/runtime", async (load) => {
   const get = vi.fn(async () => ({ showFullAccess: true })), onChanged = vi.fn(() => () => {});
-  const api = { preferences: { get, onChanged } };
+  const api = { preferences: { ...sidebarWidthHost, get, onChanged } };
   return { ...await load<typeof import("../desktop/runtime")>(), isDesktop: () => true, desktop: () => api,
     getDesktopPreferences: get, onDesktopPreferencesChanged: onChanged,
     fsListTree: vi.fn(async () => []), fsSearchFiles: vi.fn(async () => []) };

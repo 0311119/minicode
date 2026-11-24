@@ -1,6 +1,6 @@
 import { useI18n, type TranslationKey } from "../i18n";
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, CircleSlash2, FolderGit2, RefreshCw, FileOutput, FolderOpen } from "lucide-react";
+import { CheckCircle2, CircleSlash2, FolderGit2, RefreshCw, FileOutput, FolderOpen } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { pushToast } from "./ToastContainer";
 import { envDetect, exportDiagnostics, isDesktop, type DesktopEnvInfo } from "../desktop/runtime";
@@ -155,7 +155,7 @@ export const AdvancedTab = ({ active = true }: { active?: boolean }) => {
   }, []);
 
   return (
-    <>
+    <div className="settings-group" style={{ gap: 40 }}>
       <ProjectEnvironmentSettings key={workingDirectory} workspaceRoot={workingDirectory} />
       <SandboxSettings active={active} />
       <section className="settings-group">
@@ -188,7 +188,7 @@ export const AdvancedTab = ({ active = true }: { active?: boolean }) => {
       <section className="settings-group">
         <h3 className="settings-group-title">{tr("工作区")}</h3>
         <div className="settings-card">
-          <div className="settings-row">
+          <div className="settings-row settings-row-compact">
             <div className="settings-row-copy">
               <div className="settings-row-title">{tr("当前目录")}</div>
               <div className="settings-row-description settings-path-description" title={workingDirectory || undefined}>{workingDirectory || tr("尚未打开项目")}</div>
@@ -197,7 +197,7 @@ export const AdvancedTab = ({ active = true }: { active?: boolean }) => {
               <span className="settings-state-pill"><FolderOpen aria-hidden="true" />{workingDirectory ? tr("已打开") : tr("未打开")}</span>
             </div>
           </div>
-          <div className="settings-row">
+          <div className="settings-row settings-row-compact">
             <div className="settings-row-copy">
               <div className="settings-row-title">{tr("Git 工作树")}</div>
               <div className="settings-row-description">{workspaceGit?.isWorktree ? tr("当前任务运行在独立 Worktree 中。") : tr("当前任务直接使用项目工作区。")}</div>
@@ -215,10 +215,10 @@ export const AdvancedTab = ({ active = true }: { active?: boolean }) => {
           <p className="settings-section-description">{tr("全局变量用于命令与 MCP 的下一次启动；专用变量只用于对应命令或服务。显式环境配置优先，模型登录凭据不自动注入。")}</p>
         </div>
         <div className="settings-card settings-env-card">
-          {envListState === "loading" && <p role="status">{tr("正在读取环境变量…")}</p>}
-          {envListError && <div role="alert" className="settings-page-note">
-            {tr("读取环境变量失败：")}{envListError}
-            <button type="button" className="settings-action-button" onClick={() => setEnvRefresh((value) => value + 1)}>{tr("重试")}</button>
+          {envListState === "loading" && <p className="settings-page-note" style={{ margin: 0, padding: "12px 16px" }} role="status">{tr("正在读取环境变量…")}</p>}
+          {envListError && <div role="alert" className="settings-row settings-row-compact">
+            <div className="settings-row-copy"><div className="settings-row-description">{tr("读取环境变量失败：")}{envListError}</div></div>
+            <div className="settings-row-control"><button type="button" className="settings-action-button" onClick={() => setEnvRefresh((value) => value + 1)}>{tr("重试")}</button></div>
           </div>}
           {envVars.map((variable) => (
             <div key={variable.name} className="settings-env-row">
@@ -257,7 +257,7 @@ export const AdvancedTab = ({ active = true }: { active?: boolean }) => {
       <section className="settings-group">
         <h3 className="settings-group-title">{tr("运行状态")}</h3>
         <div className="settings-card">
-          <div className="settings-row">
+          <div className="settings-row settings-row-compact">
             <div className="settings-row-copy">
               <div className="settings-row-title">{tr("后端、模型与 MCP")}</div>
               <div className="settings-row-description">{tr("查看连接状态、当前模型和服务错误。")}</div>
@@ -277,7 +277,7 @@ export const AdvancedTab = ({ active = true }: { active?: boolean }) => {
             <p className="settings-section-description">{tr("导出桌面日志和运行环境摘要，用于排查启动、后端或工具问题。")}</p>
           </div>
           <div className="settings-card">
-            <div className="settings-row">
+            <div className="settings-row settings-row-compact">
               <div className="settings-row-copy">
                 <div className="settings-row-title">{tr("导出诊断信息")}</div>
                 <div className="settings-row-description">{tr("生成可以本地检查的诊断包，不会自动发送给第三方。")}</div>
@@ -303,6 +303,6 @@ export const AdvancedTab = ({ active = true }: { active?: boolean }) => {
           {diagResult && <pre style={preStyle}>{JSON.stringify(diagResult, null, 2)}</pre>}
         </section>
       )}
-    </>
+    </div>
   );
 };

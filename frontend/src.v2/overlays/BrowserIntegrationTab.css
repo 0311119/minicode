@@ -52,3 +52,38 @@
 .settings-browser-personal-dialog label { display: grid; gap: 7px; color: var(--text-secondary); }
 .settings-browser-personal-dialog input { box-sizing: border-box; width: 100%; min-height: 36px; padding: 7px 11px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--surface-input); color: var(--text-primary); font: inherit; }
 .settings-browser-personal-dialog input:focus { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
+.settings-browser-site-permissions .settings-browser-group-heading { align-items: flex-start; }
+.settings-browser-site-permissions .settings-group-title { min-height: 0; padding-bottom: 3px; }
+.settings-browser-permissions-description, .settings-browser-permissions-footnote { margin: 0; color: var(--text-secondary); font-size: var(--mc-font-secondary); line-height: 1.5; }
+.settings-browser-permissions-footnote { padding-inline: 12px; }
+.settings-browser-add-site { display: inline-flex; align-items: center; gap: 6px; }
+.settings-browser-permissions-viewport { overflow: hidden; min-width: 0; border: 1px solid var(--border-subtle); border-radius: 16px; }
+.settings-browser-permissions-table { display: grid; width: 100%; min-width: 0; overflow-x: auto; scrollbar-width: none; border-collapse: collapse; grid-template-columns: var(--browser-site-column) repeat(5, calc((100% - var(--browser-site-column) - 56px) / var(--browser-resource-count))) 56px; scroll-padding-inline: var(--browser-site-column) 56px; color: var(--text-primary); font-size: var(--mc-font-secondary); }
+.settings-browser-permissions-table::-webkit-scrollbar { display: none; }
+.settings-browser-permissions-table thead, .settings-browser-permissions-table tbody, .settings-browser-permissions-table tr { display: contents; }
+.settings-browser-permissions-table th, .settings-browser-permissions-table td { display: flex; align-items: center; min-width: 0; padding: 12px 10px; background: var(--surface-raised); border-bottom: 1px solid var(--border-subtle); font-weight: var(--fw-regular); text-align: start; }
+.settings-browser-permissions-table th[scope="col"] { color: var(--text-secondary); font-weight: var(--fw-medium); }
+.settings-browser-permissions-table tr:last-child > * { border-bottom: 0; }
+.settings-browser-permissions-table:has(tbody tr) .settings-browser-permissions-default > * { border-bottom: 1px solid var(--border-subtle); }
+.settings-browser-permissions-table th:first-child { position: sticky; inset-inline-start: 0; z-index: 2; padding-inline: 12px; }
+.settings-browser-permissions-table th:first-child > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-browser-permissions-table .settings-browser-permissions-actions { position: sticky; inset-inline-end: 0; z-index: 2; justify-content: flex-end; padding-inline: 6px; }
+.settings-browser-permissions-pager { display: flex; align-items: center; }
+.settings-browser-permissions-pager button, .settings-browser-remove-site { display: grid; place-items: center; width: 22px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--text-secondary); cursor: pointer; }
+.settings-browser-permissions-pager button:hover:not(:disabled), .settings-browser-remove-site:hover:not(:disabled) { background: var(--surface-hover); color: var(--text-primary); }
+.settings-browser-permissions-pager button:disabled, .settings-browser-remove-site:disabled { opacity: .35; cursor: default; }
+.settings-browser-permission-select { width: max-content; max-width: 100%; color: var(--text-primary); }
+.settings-browser-permission-inherited { color: var(--text-secondary); }
+.settings-browser-permission-inherited .mc-select-trigger { color: var(--text-secondary); }
+.settings-browser-full-cdp-row .settings-row-copy { max-width: 100%; }
+.settings-browser-risk { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; color: var(--state-warning); font-weight: var(--fw-medium); }
+.settings-browser-permission-form { display: grid; gap: 18px; }
+.settings-browser-permission-form fieldset { display: grid; gap: 14px; margin: 0; padding: 0; min-width: 0; border: 0; }
+.settings-browser-permission-form label, .settings-browser-permission-field { display: grid; min-width: 0; gap: 6px; }
+.settings-browser-permission-form label > span:first-child, .settings-browser-permission-field > span { font-weight: var(--fw-medium); }
+.settings-browser-permission-form input { box-sizing: border-box; min-width: 0; width: 100%; height: 36px; padding: 7px 10px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--surface-input); color: var(--text-primary); font: inherit; }
+.settings-browser-permission-select-form { width: 100%; font-weight: var(--fw-regular); }
+.settings-browser-permission-select-form .mc-select-trigger { height: 36px; }
+.settings-browser-invalid-origin { color: var(--state-danger); font-size: var(--mc-font-caption); }
+.settings-browser-permission-dialog footer .settings-browser-more-permissions { margin-inline-end: auto; background: transparent; }
+.settings-browser-permission-dialog footer .settings-browser-permission-remove { color: var(--state-danger); }

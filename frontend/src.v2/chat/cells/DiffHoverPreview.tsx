@@ -79,7 +79,6 @@ export function DiffHoverPreview({ file, displayPath, disabled, onOpen, readingK
     onPointerDownCapture={event => {
       if (event.nativeEvent.composedPath().includes(event.currentTarget)) close();
     }} onFocus={event => {
-      if (event.target.closest(".diff-file-toggle")) { close(); return; }
       if (!canPreview || !event.target.matches(":focus-visible")) return;
       window.clearTimeout(openTimer.current); openTimer.current = undefined;
       setOpen(true);
@@ -103,7 +102,7 @@ export function DiffHoverPreview({ file, displayPath, disabled, onOpen, readingK
           <RollingNumber value={file.additions} prefix="+" className="diff-cell-added" /><RollingNumber value={file.deletions} prefix="-" className="diff-cell-removed" />
         </span></div>
         <div className="diff-cell-hover-scroll" data-testid="diff-preview-scroll">
-          <InlineDiff patch={file.patch!} filePath={file.path} readingKey={`${readingKey}:hover`} />
+          <InlineDiff patch={file.patch!} filePath={file.path} hunkSeparators="simple" readingKey={`${readingKey}:hover`} />
         </div>
       </div>
     </div>, document.body)}

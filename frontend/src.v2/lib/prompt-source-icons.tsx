@@ -1,3 +1,5 @@
+import type { CSSProperties } from "react";
+
 // Prompt control glyphs.
 const glyphs = {
   "hand-light-16": {
@@ -47,7 +49,7 @@ const glyphs = {
   },
 } as const;
 
-export function PromptSourceIcon({ icon, size = 16, className }: { icon: keyof typeof glyphs; size?: number; className?: string }) {
+export function PromptSourceIcon({ icon, size = 16, className, style }: { icon: keyof typeof glyphs; size?: number; className?: string; style?: CSSProperties }) {
   const glyph = glyphs[icon];
-  return <svg width={size} height={size} viewBox={glyph.viewBox} fill="none" aria-hidden="true" data-source-icon={glyph.name} className={className}>{glyph.path}</svg>;
+  return <svg width={size} height={size} viewBox={glyph.viewBox} fill="none" aria-hidden="true" data-source-icon={glyph.name} className={className} style={style}>{glyph.path}</svg>;
 }

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -21,7 +22,7 @@ vi.mock("./ToastContainer", () => ({ pushToast: mocks.toast }));
 vi.mock("./GithubConnection", () => ({ GithubConnection: () => null }));
 vi.mock("../desktop/runtime", () => {
   const api = { platformInfo: { isDesktop: true, platform: "linux", arch: "x64" },
-    preferences: { getTargets: mocks.getTargets, get: async () => ({ defaultTaskDirectory: "", defaultPermissionMode: "auto" }) },
+    preferences: { ...sidebarWidthHost, getTargets: mocks.getTargets, get: async () => ({ defaultTaskDirectory: "", defaultPermissionMode: "auto" }) },
     updates: { getStatus: mocks.getStatus, onStatus: mocks.onStatus } };
   return { isDesktop: () => true, envDetect: mocks.detect, exportDiagnostics: vi.fn(), desktop: () => api };
 });

@@ -267,4 +267,30 @@ describe("QuickOpen", () => {
     expect(useAppStore.getState().quickOpenResults).toEqual([]);
     expect(screen.queryByRole("option")).toBeNull();
   });
+
+  it("applies Codex command menu surface classes and updates keyboard aria-selected options", async () => {
+    mocks.searchWorkspaceFiles.mockResolvedValue([
+      { path: "src/alpha.ts", name: "alpha.ts" },
+      { path: "src/beta.ts", name: "beta.ts" },
+    ]);
+    render(<QuickOpen />);
+    const dialog = screen.getByRole("dialog", { name: "快速打开文件" });
+    expect(dialog.classList.contains("quick-open-surface")).toBe(true);
+    const input = screen.getByRole("combobox", { name: "搜索文件" });
+    expect(input.classList.contains("quick-open-input")).toBe(true);
+
+    fireEvent.change(input, { target: { value: "src" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+
+    const options = screen.getAllByRole("option");
+    expect(options).toHaveLength(2);
+    expect(options.every((option) => option.classList.contains("quick-open-option"))).toBe(true);
+    expect(options[0].getAttribute("aria-selected")).toBe("true");
+    expect(options[1].getAttribute("aria-selected")).toBe("false");
+
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(options[0].getAttribute("aria-selected")).toBe("false");
+    expect(options[1].getAttribute("aria-selected")).toBe("true");
+    expect(input.getAttribute("aria-activedescendant")).toBe("qo-1");
+  });
 });

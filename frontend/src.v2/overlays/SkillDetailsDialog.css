@@ -32,5 +32,5 @@
 .skill-details-dialog > footer > .settings-action-button:hover:not(:disabled) { background: color-mix(in oklab, var(--text-primary) 10%, transparent); }
 .skill-details-dialog > footer > .settings-action-button:disabled { opacity: .4; cursor: default; }
 .skill-details-dialog > footer > .skill-details-uninstall { margin-inline-end: auto; color: var(--state-danger); }
-.settings-skill-open { padding: 0; border: 0; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.settings-skill-open { padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; font: inherit; font-size: var(--mc-font-body); line-height: 1.4; text-align: left; cursor: pointer; }
 .settings-skill-open > span { overflow: hidden; color: var(--text-secondary); font-size: inherit; font-weight: var(--fw-medium); text-overflow: ellipsis; white-space: nowrap; }

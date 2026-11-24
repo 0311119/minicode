@@ -2,6 +2,7 @@
  * Markdown, workspace HTTP, IPC and WebContentsView use production code. */
 import { _electron as electron, expect, test, type ElectronApplication, type Locator, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { createServer as createPortServer } from "node:net";
 import { createRequire } from "node:module";
@@ -22,8 +23,14 @@ const evidenceRoot = path.resolve(process.env.MINICODE_HTML_LINK_E2E_EVIDENCE_RO
 const fixtureModel = "minicode-html-file-link-loopback";
 const linkLabel = "苍狼逐北 · 动态战场 HTML";
 const locatedLabel = "定位到第 6 行";
+const anchorLabel = "HTML 页内位置";
+const rangeLabel = "第 6 行局部范围";
 const documentMarker = "PROJECTION_HTML_DOCUMENT";
 const finalMarker = "HTML_FILE_LINK_COMPLETE";
+const cuaFinalMarker = "CUA_BROWSER_TASK_COMPLETE";
+const cuaScreenshotMarker = "CUA_BROWSER_SCREENSHOT_COMPLETE";
+const cuaTitles = ["读取实际浏览器状态", "检查 HTML 页面与鼠标操作", "检查网页脚本"];
+const nativeHold = process.env.MINICODE_HTML_LINK_NATIVE_HOLD === "1";
 const html = [
   "<!doctype html>",
   '<html lang="zh-CN">',
@@ -32,6 +39,9 @@ const html = [
   "<main>",
   `<h1 id="real-html-marker">${documentMarker}</h1>`,
   "<p>这份 HTML 来自生产 VM 的真实 write_file 与 read_file。</p>",
+  '<button id="real-cua-button" onclick="document.querySelector(\'#real-cua-result\').textContent=\'CUA_BROWSER_CLICKED\'">点按验证</button>',
+  '<input id="real-cua-input" aria-label="浏览器输入验证">',
+  '<p id="real-cua-result">等待真实点按</p>',
   "</main>",
   "</body>",
   "</html>",
@@ -53,14 +63,42 @@ class HtmlLinkProvider {
   readonly failures: Fact[] = [];
   readonly code: string;
   readonly markdown: string;
+  readonly cuaCode: string;
+  readonly syntaxCode = "var broken = '\n';";
   stage = 0;
+  cuaStage = 0;
   constructor(readonly filename: string) {
     this.code = [
       `text(await tools.write_file(${JSON.stringify({ file_path: filename, content: html })}));`,
       `text(await tools.read_file(${JSON.stringify({ file_path: filename })}));`,
     ].join("\n");
     this.markdown = `Verified deliverable: [${linkLabel}](<${filename}>)\n\n`
-      + `定位查看：[${locatedLabel}](<${filename}:6:1>)\n\n${finalMarker}`;
+      + `定位查看：[${locatedLabel}](<${filename}:6:1>)\n\n`
+      + `页内位置：[${anchorLabel}](<${filename}#real-html-marker>)\n\n`
+      + `范围查看：[${rangeLabel}](<${filename}#L6C5-L6C22>)\n\n${finalMarker}`;
+    this.cuaCode = [
+      "var browser = await cua.getBrowser({id:'iab'});",
+      "var tabs = await browser.listTabs();",
+      `var actual = tabs.targets.find(item => item.url.split('#')[0] === ${JSON.stringify(pathToFileURL(filename).href)});`,
+      "if (!actual) throw new Error('The real HTML browser target is missing');",
+      "var tab = await cua.getTab(actual.id, {browser:'iab'});",
+      `var navigation = await tab.navigate({url:${JSON.stringify(path.basename(filename))}});`,
+      "if (!navigation.ok) throw new Error('The original workspace HTML navigation failed: ' + JSON.stringify(navigation));",
+      "var ownedTarget = await tab.getUrl();",
+      "if (!ownedTarget.ok || ownedTarget.target.id !== actual.id || !/^http:\\/\\/(?:127\\.0\\.0\\.1|localhost):\\d+\\//.test(ownedTarget.target.url)) throw new Error('The original tab did not reach its real owned workspace preview');",
+      "await tab.getState();",
+      "var pageImage = await tab.screenshot();",
+      "if (!pageImage.ok || pageImage.mimeType !== 'image/png' || pageImage.width <= 1 || pageImage.height <= 1) throw new Error('No actual page screenshot');",
+      "var clickResult = await tab.click({selector:'#real-cua-button'});",
+      "if (!clickResult.ok) throw new Error('The real page click failed');",
+      "var typeResult = await tab.type({selector:'#real-cua-input',text:'CUA_BROWSER_TYPED',clear:true});",
+      "if (!typeResult.ok) throw new Error('The real page input failed');",
+      "var inputState = await tab.evaluate({expression:\"document.querySelector('#real-cua-input').value\"});",
+      "if (!inputState.ok || inputState.value !== 'CUA_BROWSER_TYPED') throw new Error('The actual browser input value was not retained');",
+      "var pageText = await tab.getText({max_chars:20000});",
+      "if (!JSON.stringify(pageText).includes('CUA_BROWSER_CLICKED')) throw new Error('The real page click did not complete');",
+      `nodeRepl.write(${JSON.stringify(cuaScreenshotMarker)} + ' ' + JSON.stringify({targetId:actual.id,ownedUrl:ownedTarget.target.url,width:pageImage.width,height:pageImage.height}));`,
+    ].join("\n");
   }
   readonly server = createServer(async (request, response) => {
     if (request.method === "GET") {
@@ -72,13 +110,16 @@ class HtmlLinkProvider {
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as ProviderRequest;
     const tools = body.tools?.map(tool => tool.function.name) || [];
-    const main = tools.length > 0 && body.messages.some(message => message.role === "user"
-      && messageText(message).includes("HTML_FILE_LINK_TASK"));
+    const task = body.messages.findLast(message => message.role === "user"
+      && /HTML_FILE_LINK_TASK|CUA_BROWSER_TASK/.test(messageText(message)));
+    const main = tools.length > 0 && Boolean(task);
+    const cua = main && messageText(task!).includes("CUA_BROWSER_TASK");
     const toolMessage = body.messages.findLast(message => message.role === "tool");
     const toolText = toolMessage ? messageText(toolMessage) : "";
     const report = nativeCodeReport(toolText);
     const index = this.requests.length;
-    this.requests.push({ at: Date.now(), main, stage: this.stage, model: body.model, tools, toolText, report });
+    this.requests.push({ at: Date.now(), main, phase: cua ? "cua" : "html", stage: cua ? this.cuaStage : this.stage,
+      model: body.model, tools, toolText, report });
     let content = "", failure = "";
     let calls: Fact[] = [];
     const call = (name: string, args: Fact) => {
@@ -90,6 +131,25 @@ class HtmlLinkProvider {
       failure = "code_mode_only exposed direct nested IO tools";
     } else if (report?.status === "running") {
       call("tool_wait", { cell_id: report.cellId, yield_time_ms: 10000, max_tokens: 8000 });
+    } else if (cua) {
+      if (tools.includes("browser_control")) failure = "Default production catalog still exposed duplicate browser_control";
+      else if (this.cuaStage === 0) {
+        this.cuaStage = 1;
+        call("mcp__cua_repl__js", { code: "var inventory = await cua.getState();", title: cuaTitles[0] });
+      } else if (this.cuaStage === 1) {
+        if (!toolText.includes("MiniCode Embedded Browser API")) failure = "The real CUA inventory did not return its browser documentation";
+        else {
+          this.cuaStage = 2;
+          call("mcp__cua_repl__js", { code: this.cuaCode, title: cuaTitles[1] });
+        }
+      } else if (this.cuaStage === 2) {
+        if (!toolText.includes(cuaScreenshotMarker)) failure = "The production CUA browser invocation did not finish its real screenshot and page actions";
+        else {
+          this.cuaStage = 3;
+          call("mcp__cua_repl__js", { code: this.syntaxCode, title: cuaTitles[2] });
+        }
+      } else if (!toolText.includes("SyntaxError")) failure = "The real invalid JavaScript did not return its original SyntaxError";
+      else content = cuaFinalMarker;
     } else if (this.stage === 0) {
       this.stage = 1;
       call("tool_exec", { code: this.code, yield_time_ms: 10000, max_output_tokens: 8000 });
@@ -214,8 +274,75 @@ function coldTranscript(profile: string, conversationId: string): Fact {
   }));
 }
 
+async function isolateQaWindow(app: ElectronApplication) {
+  await app.evaluate(({ BrowserWindow }) => {
+    const qa = BrowserWindow.getAllWindows()[0];
+    qa.webContents.setBackgroundThrottling(false);
+    qa.setIgnoreMouseEvents(true);
+    qa.setContentSize(1440, 960);
+    qa.hide();
+  });
+}
+
+async function holdForNativeFocusCheck(app: ElectronApplication, page: Page, conversationId: string, draft: string) {
+  await page.getByRole("button", { name: linkLabel, exact: true }).scrollIntoViewIfNeeded();
+  await app.evaluate(({ BrowserWindow }) => {
+    const qa = BrowserWindow.getAllWindows()[0];
+    qa.setTitle("MiniCode HTML / CUA Focus QA");
+    qa.setIgnoreMouseEvents(false);
+    qa.showInactive();
+  });
+  const continueFile = path.join(evidenceRoot, "native-focus-continue.local.json");
+  const snapshots: Fact[] = [];
+  const snapshot = () => app.evaluate(async ({ BrowserWindow, webContents }) => {
+    const qa = BrowserWindow.getAllWindows()[0];
+    const focused = webContents.getFocusedWebContents();
+    const main = await qa.webContents.executeJavaScript(`(() => {
+      const state = window.__zustandStore.getState(), active = document.activeElement;
+      return { conversationId:state.conversationId,draft:state.draft,rightStackTab:state.rightStackTab,
+        fileTabs:state.workspaceFileTabs,activeElement:{tag:active?.tagName,role:active?.getAttribute('role'),
+          label:active?.getAttribute('aria-label'),className:active?.className} };
+    })()`);
+    const children = await Promise.all(qa.contentView.children.filter(view => "webContents" in view).map(async view => {
+      const contents = (view as Electron.WebContentsView).webContents;
+      return { id:contents.id,url:contents.getURL(),focused:contents.isFocused(),
+        document:await contents.executeJavaScript('({url:location.href,hash:location.hash,activeId:document.activeElement?.id,input:document.querySelector("#real-cua-input")?.value})') };
+    }));
+    return { windowId:qa.id,windowFocused:qa.isFocused(),mainWebContentsId:qa.webContents.id,
+      focusedWebContentsId:focused?.id,main,children };
+  });
+  snapshots.push({ at:Date.now(),state:await snapshot() });
+  await writeFile(path.join(evidenceRoot, "native-focus-ready.local.json"), JSON.stringify({
+    phase:"ready for actual OS input",app:"com.github.Electron",title:"MiniCode HTML / CUA Focus QA",
+    conversationId,draft,continueFile,initial:snapshots[0],
+  },null,2));
+  const deadline = Date.now() + 600_000;
+  let receipt: Fact | undefined;
+  while (Date.now() < deadline) {
+    try { receipt = JSON.parse(await readFile(continueFile,"utf8")); break; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const state = await snapshot();
+    if (JSON.stringify(state) !== JSON.stringify(snapshots.at(-1)?.state)) {
+      snapshots.push({ at:Date.now(),state });
+      await writeFile(path.join(evidenceRoot,"native-focus-observations.local.json"),JSON.stringify(snapshots,null,2));
+    }
+    await new Promise(resolve => setTimeout(resolve,400));
+  }
+  snapshots.push({ at:Date.now(),state:await snapshot() });
+  await writeFile(path.join(evidenceRoot,"native-focus-observations.local.json"),JSON.stringify(snapshots,null,2));
+  expect(receipt, "Actual OS focus check did not return a completion receipt").toBeTruthy();
+  expect(snapshots.some(item => item.state.windowFocused && item.state.children.some((child: Fact) => child.focused))).toBe(true);
+  expect(snapshots.some(item => item.state.windowFocused && item.state.focusedWebContentsId === item.state.mainWebContentsId
+    && item.state.main.activeElement.label === "消息输入")).toBe(true);
+  expect(snapshots.some(item => item.state.main.fileTabs.some((tab: Fact) => tab.line === 6 && tab.column === 5
+    && tab.endLine === 6 && tab.endColumn === 22))).toBe(true);
+  expect(snapshots.some(item => item.state.children.some((child: Fact) => child.document.hash === "#real-html-marker"))).toBe(true);
+  expect(snapshots.at(-1)!.state.main).toMatchObject({conversationId,draft});
+  return { receipt,snapshots };
+}
+
 test("HTML FILE LINK: real VM deliverable opens browser or located source with its actual owner", async () => {
-  test.setTimeout(150_000);
+  test.setTimeout(nativeHold ? 900_000 : 240_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-html-file-link-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
   const workspacePath = path.join(testRoot, "AI测试");
@@ -236,13 +363,7 @@ test("HTML FILE LINK: real VM deliverable opens browser or located source with i
   try {
     app = await launch(profile, providerUrl);
     page = await app.firstWindow();
-    await app.evaluate(({ BrowserWindow }) => {
-      const qa = BrowserWindow.getAllWindows()[0];
-      qa.webContents.setBackgroundThrottling(false);
-      qa.setIgnoreMouseEvents(true);
-      qa.setContentSize(1440, 960);
-      qa.hide();
-    });
+    await isolateQaWindow(app);
     await expect.poll(() => page!.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
     expect(page.url()).toBe(pathToFileURL(frontendFile()).href);
     const cdp = await page.context().newCDPSession(page);
@@ -436,6 +557,132 @@ test("HTML FILE LINK: real VM deliverable opens browser or located source with i
     expect(await page.evaluate(() => (window as any).__zustandStore.getState().workingDirectory)).toBe(workspace);
     expect(await page.evaluate(() => (window as any).__zustandStore.getState().activeConversationDraftId)).toBe(draftId);
     expect(await readFile(filename, "utf8")).toBe(html);
+    expect(provider.failures).toEqual([]);
+
+    await presentQaWindow(app);
+    await answer.getByRole("button", { name: anchorLabel, exact: true }).click();
+    const anchorUrl = `${fileUrl}#real-html-marker`;
+    await expect.poll(async () => (await list()).some(item => item.url === anchorUrl && !item.loading)).toBe(true);
+    await expect.poll(async () => (await nativePageObservation(app!, anchorUrl))?.document.url).toBe(anchorUrl);
+    await answer.getByRole("button", { name: rangeLabel, exact: true }).click();
+    await expect.poll(() => page!.evaluate(() => (window as any).__zustandStore.getState().workspaceFileTabs[0])).toMatchObject({
+      line:6,column:5,endLine:6,endColumn:22,owner:{conversationId,executionCwd:workspace},
+    });
+    await expect(composer).toHaveText(draft);
+    observations.push({ phase:"html-fragment-and-range",anchorUrl,
+      fileTab:await page.evaluate(() => (window as any).__zustandStore.getState().workspaceFileTabs[0]) });
+    await capture(app,page,"07-real-html-fragment-and-range");
+
+    // The app's default environment preparation publishes CUA. No runtime MCP
+    // configuration or browser transport is supplied by this fixture.
+    await presentQaWindow(app);
+    await plain.click();
+    await composer.fill("CUA_BROWSER_TASK: 读取真实浏览器库存，在现有 HTML 页截图、点按和输入，再保留一次真实脚本错误。");
+    await composer.press("Enter");
+    const cuaAnswer = page.locator('.assistant-cell-wrap[data-streaming="false"]').filter({hasText:cuaFinalMarker});
+    await expect(cuaAnswer).toHaveCount(1,{timeout:90_000});
+    await expect.poll(() => page!.evaluate(() => (window as any).__zustandStore.getState().isStreaming)).toBe(false);
+    expect(provider.failures).toEqual([]);
+    const cuaFrames = incoming.filter(event => event.type === "tool_call" && event.name === "mcp__cua_repl__js");
+    const cuaCalls = [...new Map(cuaFrames.map(call => [call.id, call])).values()];
+    expect(cuaCalls).toHaveLength(3);
+    expect(cuaCalls.map(call => call.args.title)).toEqual(cuaTitles);
+    for(const call of cuaCalls) {
+      expect(cuaFrames.filter(frame => frame.id === call.id).map(frame => frame.status)).toEqual(["pending","running"]);
+      expect(call.mcp_source).toMatchObject({server:"cua_repl",tool:"js"});
+    }
+    const cuaResults = cuaCalls.map(call => {
+      const results = incoming.filter(event => event.type === "tool_result" && event.id === call.id);
+      expect(results).toHaveLength(1);
+      return results[0];
+    });
+    expect(cuaResults[1]).toMatchObject({status:"success",is_error:false,
+      mcp_source:{server:"cua_repl",tool:"js",result_meta:{"codex/toolSurface":{kind:"browserUse",backend:"iab"}}}});
+    expect(cuaResults[2]).toMatchObject({status:"failed",is_error:true,
+      mcp_source:{server:"cua_repl",tool:"js",result_meta:{}}});
+    const originalImage = cuaResults[1].mcp_result.content.find((block: Fact) => block.type === "image");
+    expect(originalImage.mimeType).toBe("image/png");
+    const originalPng = Buffer.from(originalImage.data,"base64");
+    expect(originalPng.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))).toBe(true);
+    expect(originalPng.subarray(12,16).toString("ascii")).toBe("IHDR");
+    const dimensions = {width:originalPng.readUInt32BE(16),height:originalPng.readUInt32BE(20)};
+    expect(dimensions.width).toBeGreaterThan(1);
+    expect(dimensions.height).toBeGreaterThan(1);
+    await writeFile(path.join(evidenceRoot,"08a-original-cua-page-screenshot.png"),originalPng);
+    const screenshotSha = createHash("sha256").update(originalPng).digest("hex");
+    const cuaProcess = page.locator(".chat-turn-process").last();
+    await expect(cuaProcess).toHaveAttribute("data-collapsed","true");
+    await expect(cuaProcess).not.toContainText("SyntaxError");
+    await cuaProcess.getByRole("button",{name:"展开处理步骤",exact:true}).click();
+    await expect(cuaProcess.locator(".mc-mcp-call")).toHaveCount(3);
+    await expect(cuaProcess.locator(".exec-cell, .activity-cell-failed, .activity-cell-generic-summary")).toHaveCount(0);
+    const browserCall = cuaProcess.locator(`[data-mcp-call-id="${cuaCalls[1].id}"]`);
+    await expect(browserCall.locator('[data-source-icon="web-browser-cursor-light-16"]')).toHaveCount(1);
+    await browserCall.getByRole("button",{name:cuaTitles[1],exact:true}).click();
+    await expect(browserCall.getByRole("img",{name:"工具返回的图像",exact:true})).toHaveAttribute("src",`data:image/png;base64,${originalImage.data}`);
+    expect(await browserCall.locator(".mc-mcp-call-detail-content").evaluate(element => getComputedStyle(element).paddingTop)).toBe("12px");
+    const syntaxCall = cuaProcess.locator(`[data-mcp-call-id="${cuaCalls[2].id}"]`);
+    await expect(syntaxCall).not.toContainText("SyntaxError");
+    await syntaxCall.getByRole("button",{name:cuaTitles[2],exact:true}).click();
+    await expect(syntaxCall).toContainText("SyntaxError");
+    const rawTrigger = syntaxCall.getByRole("button",{name:"显示原始工具调用输出",exact:true});
+    await rawTrigger.click();
+    const rawDialog = page.getByRole("dialog",{name:"原始 cua_repl.js 工具调用输出",exact:true});
+    await expect(rawDialog).toBeVisible();
+    expect(await rawDialog.locator("code").evaluate(element => JSON.parse(element.textContent || "{}").result)).toEqual(cuaResults[2].mcp_result);
+    await rawDialog.getByRole("button",{name:"关闭对话框",exact:true}).press("Escape");
+    await expect(rawTrigger).toBeFocused();
+    await composer.fill(draft);
+    observations.push({phase:"production-cua-live",calls:cuaCalls,results:cuaResults,screenshot:{...dimensions,sha256:screenshotSha}});
+    await capture(app,page,"08-production-cua-single-invocation-owners");
+    await expect.poll(() => {
+      durable = coldTranscript(profile,conversationId);
+      return durable.record.transcript.flatMap((message: Fact) => message.tool_calls || [])
+        .filter((call: Fact) => call.mcpSource?.server === "cua_repl").length;
+    }).toBe(3);
+    const durableCalls = durable!.record.transcript.flatMap((message: Fact) => message.tool_calls || [])
+      .filter((call: Fact) => call.mcpSource?.server === "cua_repl");
+    expect(durableCalls.map((call: Fact) => call.id)).toEqual(cuaCalls.map(call => call.id));
+    for(let index=0;index<durableCalls.length;index++) expect(durableCalls[index].mcpResult).toEqual(cuaResults[index].mcp_result);
+    nativeEvents = await page.evaluate(() => {
+      const observation = (window as any).__minicodeHtmlLinkObservation;
+      observation.unsubscribe();
+      return observation.events;
+    });
+    observerAttached = false;
+    const mainRequestCount = provider.requests.filter(request => request.main).length;
+    await app.close();
+    app = undefined;
+    app = await launch(profile,providerUrl);
+    page = await app.firstWindow();
+    await isolateQaWindow(app);
+    await expect.poll(() => page!.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)),{timeout:60_000}).toBe(true);
+    await expect.poll(() => page!.evaluate(() => (window as any).__zustandStore.getState().conversationId),{timeout:30_000}).toBe(conversationId);
+    const restoredProcess = page.locator(".chat-turn-process").last();
+    await expect(restoredProcess).toHaveAttribute("data-collapsed","true");
+    await expect(restoredProcess).not.toContainText("SyntaxError");
+    await restoredProcess.getByRole("button",{name:"展开处理步骤",exact:true}).click();
+    await expect(restoredProcess.locator(".mc-mcp-call")).toHaveCount(3);
+    const restoredBrowser = restoredProcess.locator(`[data-mcp-call-id="${cuaCalls[1].id}"]`);
+    await expect(restoredBrowser.locator('[data-source-icon="web-browser-cursor-light-16"]')).toHaveCount(1);
+    await restoredBrowser.getByRole("button",{name:cuaTitles[1],exact:true}).click();
+    await expect(restoredBrowser.getByRole("img",{name:"工具返回的图像",exact:true})).toHaveAttribute("src",`data:image/png;base64,${originalImage.data}`);
+    const restoredSyntax = restoredProcess.locator(`[data-mcp-call-id="${cuaCalls[2].id}"]`);
+    await restoredSyntax.getByRole("button",{name:cuaTitles[2],exact:true}).click();
+    await expect(restoredSyntax).toContainText("SyntaxError");
+    const restoredRawTrigger = restoredSyntax.getByRole("button",{name:"显示原始工具调用输出",exact:true});
+    await restoredRawTrigger.click();
+    const restoredRawDialog = page.getByRole("dialog",{name:"原始 cua_repl.js 工具调用输出",exact:true});
+    await expect(restoredRawDialog).toBeVisible();
+    expect(await restoredRawDialog.locator("code").evaluate(element => JSON.parse(element.textContent || "{}").result)).toEqual(cuaResults[2].mcp_result);
+    await restoredRawDialog.getByRole("button",{name:"关闭对话框",exact:true}).press("Escape");
+    await expect(restoredRawTrigger).toBeFocused();
+    expect(provider.requests.filter(request => request.main)).toHaveLength(mainRequestCount);
+    const restoredComposer = page.locator(".composer-input-region").getByRole("textbox",{name:"消息输入",exact:true});
+    await expect(restoredComposer).toHaveText(draft);
+    observations.push({phase:"production-cua-cold-replay",durableCalls,mainRequestCount});
+    await capture(app,page,"09-production-cua-cold-replay");
+    if(nativeHold) observations.push({phase:"actual-os-input",...await holdForNativeFocusCheck(app,page,conversationId,draft)});
     expect(provider.failures).toEqual([]);
   } finally {
     if (page && observerAttached && !page.isClosed()) nativeEvents = await page.evaluate(() => {

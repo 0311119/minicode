@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy, ExternalLink, Github, LoaderCircle, RefreshCw } from "lucide-react";
+import { Check, Copy, ExternalLink, Github, LoaderCircle, RefreshCw } from "../lib/icons";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { isDesktop, openExternal } from "../desktop/runtime";
 import { copyText } from "../lib/clipboard";
@@ -126,7 +126,7 @@ export function GithubConnection({ active = true }: { active?: boolean }) {
   return <section className="settings-group github-connection" aria-label={tr("GitHub 连接")}>
     <h3 className="settings-group-title">GitHub</h3>
     <div className="settings-card">
-      <div className="settings-row">
+      <div className="settings-row settings-row-compact">
         <div className="settings-row-copy"><div className="settings-row-title github-connection-title"><Github size={18} aria-hidden="true" />{knownAccount || tr("连接 GitHub")}</div>
           <div className="settings-row-description">{knownAccount ? connection!.host + (error ? tr(" · 上次连接账号，当前状态待确认。") : tr(" · 读取 PR 与检查状态，提交和推送由你发起。")) : tr("连接账号后，在工作区查看 PR、检查状态并创建草稿 PR。")}</div></div>
         <div className="settings-row-control github-connection-controls">
@@ -141,7 +141,7 @@ export function GithubConnection({ active = true }: { active?: boolean }) {
           <div className="github-authorization-code"><code aria-label={tr("GitHub 授权码")}>{authorization.user_code}</code><button type="button" className="settings-icon-button" aria-label={copied ? tr("授权码已复制") : tr("复制授权码")} onClick={() => {
             const controller = operation.current;
             void copyText(authorization.user_code!, tr("授权码")).then((success) => { if (operation.current === controller && !controller?.signal.aborted) setCopied(success); });
-          }}>{copied ? <Check size={15} /> : <Copy size={15} />}</button></div>
+          }}>{copied ? <Check size={15} className="anim-icon-swap" /> : <Copy size={15} />}</button></div>
           <p className="github-authorization-help">{tr("在 GitHub 授权页面输入验证码并确认。完成后，这里会显示连接账号。")}</p>
         </>}
         <div className="github-authorization-actions">{authorization?.verification_uri && <button type="button" className="settings-action-button" onClick={() => void openAuthorization()}><ExternalLink size={14} />{tr("打开授权页面")}</button>}

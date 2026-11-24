@@ -1,7 +1,7 @@
 import { useAppStore } from "../stores";
-import type { GitReviewRequest, WorkspaceFileOwner } from "../stores/types";
+import type { AppStore, GitReviewRequest, WorkspaceFileOwner } from "../stores/types";
 import { draftWindowOwnerId } from "../stores/draft-window-owner";
-import { normalizeWorkspacePath } from "./workspace-path";
+import { normalizeWorkspacePath, workspaceRootsEqual } from "./workspace-path";
 
 export function changesWorkbenchOwner(conversationId: string | null, draftId: string | null, workspaceRoot: string): string {
   return conversationId ?? JSON.stringify([draftWindowOwnerId(), draftId ?? "home", normalizeWorkspacePath(workspaceRoot)]);
@@ -14,6 +14,23 @@ export function draftChangesReviewRequest(draftId: string | null, workspaceRoot:
     conversationId: null, executionCwd: workspaceRoot, browserRoot: workspaceRoot };
   return { id: `draft-changes:${changesWorkbenchOwner(null, draftId, workspaceRoot)}`, path: "", section: "working",
     workspaceRoot, conversationId: null, fileOwner: owner };
+}
+
+/** The Changes surface and file search resolve the same selected filesystem review. */
+export function activeFileWorkspaceChangesRequest(state: Pick<AppStore,
+  "conversationId" | "workingDirectory" | "activeConversationDraftId" | "gitReviewRequest">): (GitReviewRequest & { fileOwner: WorkspaceFileOwner }) | null {
+  const { conversationId, workingDirectory, activeConversationDraftId, gitReviewRequest: request } = state;
+  if (request?.fileOwner && request.conversationId === conversationId) {
+    const owner = request.fileOwner;
+    if (!owner.conversationId || owner.conversationId !== conversationId || !workspaceRootsEqual(request.workspaceRoot, workingDirectory)) {
+      return { ...request, fileOwner: owner };
+    }
+  }
+  const draft = conversationId ? null : draftChangesReviewRequest(activeConversationDraftId, workingDirectory);
+  return draft && request?.conversationId === null && !request.fileOwner && workspaceRootsEqual(request.workspaceRoot, workingDirectory)
+    ? { ...draft, ...request, fileOwner: draft.fileOwner,
+        source: request.source ?? (request.section === "staged" ? "staged" : "unstaged") }
+    : draft;
 }
 
 export const standaloneChangesRoute = (workbenchOwner: string, owner: WorkspaceFileOwner, comparisonRoot: string): string =>

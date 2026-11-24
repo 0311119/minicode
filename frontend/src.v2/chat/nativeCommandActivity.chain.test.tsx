@@ -59,7 +59,7 @@ it("keeps provider arguments as raw evidence and projects only the real frozen s
   expect(cells()).toHaveLength(1);
   expect(execution()).toMatchObject({ id: callId, command, cwd: presentation.cwd, commandPresentation: presentation, durationMs: undefined });
   const view = render(<ExecCell cell={execution()} />);
-  expect(screen.getByText("正在运行命令")).toBeTruthy();
+  expect(screen.getByText("正在运行命令", { selector: ".process-line-summary > .exec-cell-title" })).toBeTruthy();
   expect(view.container.querySelector('[data-source-icon="terminal-light-16"]')).toBeTruthy();
   expect(view.container.querySelector(".exec-cell-command-preview")).toBeNull();
   expect(view.container.textContent).not.toMatch(/等待批准运行命令|准备命令|准备运行命令|7s|9s/);
@@ -94,7 +94,7 @@ it("uses the Source active group label and actual terminal glyph through the ful
   expect(group.querySelector('[data-source-icon="terminal-light-16"]')).toBeTruthy();
   expect(view.container.textContent).not.toMatch(/等待批准运行命令|准备运行命令|准备命令/);
   fireEvent.click(group);
-  expect(screen.getByText("正在运行命令")).toBeTruthy();
+  expect(screen.getByText("正在运行命令", { selector: ".process-line-summary > .exec-cell-title" })).toBeTruthy();
   expect(records()[0].executionStartedAt).toBeUndefined();
 });
 
@@ -107,7 +107,7 @@ it("starts execution timing only at the real runtime start, then preserves the o
     phase: "tool", status: "running", started_at: 9000, ui_visible: true, debug_only: false, iteration_id: "iter:1" });
   expect(execution().executionStartedAt).toBe(9000);
   const view = render(<ExecCell cell={execution()} />);
-  expect(screen.getByText("命令已运行 1s")).toBeTruthy();
+  expect(screen.getByText("命令已运行 1s", { selector: ".process-line-summary > .exec-cell-title" })).toBeTruthy();
   emit({ type: "tool_output_delta", id: callId, output: "ACTUAL_NATIVE_RESULT\n", stream: "stdout", seq: 4 });
   emit({ type: "tool_result", id: callId, status: "success", is_error: false, summary: "Exit code: 0\nACTUAL_NATIVE_RESULT",
     stdout_preview: "ACTUAL_NATIVE_RESULT\n", exit_code: 0, duration_ms: 1088, completed_at_ms: 10088,

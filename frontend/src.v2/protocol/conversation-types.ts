@@ -401,7 +401,7 @@ export interface UserMessageQueueUpdatedEvent {
   reason?: string;
   target_message_id?: string;
   turn_mode?: "follow_up" | "steer";
-  input?: { content: string; attachments?: Record<string, unknown>[]; display_content?: string;
+  input?: { content: string; attachments?: Record<string, unknown>[]; display_content?: string; metadata?: Record<string, unknown>;
     context_refs?: MessageContextRef[]; quoted_message?: ComposerQuote | null; code_review?: import("./code-review-types").CodeReviewScope; async_request_id?: string };
 }
 
@@ -429,6 +429,56 @@ export interface UserMessageQueueReorderCommand {
   message_ids: string[];
 }
 
+type AppInputJsonValue = string | number | boolean | null | AppInputJsonValue[] | AppInputJsonObject;
+type AppInputJsonObject = { [key: string]: AppInputJsonValue };
+
+/** Native vO.message; the host validates source identity and supported images. */
+export interface UntrustedAppMessage {
+  source: "mcp_app" | "visualization";
+  sourceId: string;
+  text: string;
+  imageUrls?: string[];
+  structuredContent?: AppInputJsonObject;
+}
+
+type McpAppContentAnnotations = {
+  audience?: ("user" | "assistant")[];
+  priority?: number;
+  lastModified?: string;
+};
+type McpAppContentMetadata = { annotations?: McpAppContentAnnotations; _meta?: AppInputJsonObject };
+type McpAppModelContextContent = McpAppContentMetadata & (
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string }
+  | { type: "resource"; resource: { uri: string; mimeType?: string; _meta?: AppInputJsonObject }
+      & ({ text: string } | { blob: string }) }
+  | { type: "resource_link"; name: string; title?: string; uri: string; description?: string;
+      mimeType?: string; size?: number;
+      icons?: { src: string; mimeType?: string; sizes?: string[]; theme?: "light" | "dark" }[] }
+);
+
+interface McpAppModelContextAttachmentBase {
+  kind?: "context" | "message";
+  untrusted: boolean;
+  server?: string;
+  composerAttachmentLayout?: "card" | "pill";
+  composerIcon?: { alt?: string; knownAppId?: string | null; logoDarkUrl?: string | null; logoUrl?: string | null };
+  composerLabel?: string;
+  composerTitle?: string;
+  sourceName?: string;
+  id: string;
+  modelContextUpdateId?: string;
+  showInComposer?: boolean;
+  structuredContent?: AppInputJsonObject;
+  title?: string;
+}
+
+/** Native vD/vM: raw text/images or structured MCP content, with host normalization. */
+export type McpAppModelContextAttachment = McpAppModelContextAttachmentBase & (
+  | { imageAttachments: { src: string }[]; text: string | null; content?: never }
+  | { content: McpAppModelContextContent[]; imageAttachments?: never; text?: never }
+);
+
 export interface UserMessageCommand {
   async_request_id?: string;
   type: "user_message";
@@ -444,11 +494,14 @@ export interface UserMessageCommand {
   agent_mode?: "build" | "plan" | "review" | "explore" | "subagent" | string;
   code_review?: import("./code-review-types").CodeReviewScope;
   attachments?: Record<string, unknown>[];
+  untrusted_app_message?: UntrustedAppMessage;
+  mcp_app_model_context_attachments?: McpAppModelContextAttachment[];
   skills?: { name: string; path: string }[];
   plugins?: { config_name: string; path: string }[];
   assistant_message_id?: string;
   user_message_id?: string;
   retry_from_message_id?: string;
+  turn_trigger?: "edit_user_message";
   queue_if_busy?: boolean;
   streaming_behavior?: "follow_up" | "steer";
   expected_turn_id?: string;
@@ -509,6 +562,8 @@ export interface ConversationCreateCommand {
   execution_cwd?: string;
   projectless_base?: string;
   initial_prompt?: string;
+  official_connection_id?: string;
+  official_model?: string;
   permission_mode?: "plan" | "confirm" | "bypass" | "auto";
   agent_mode?: "build" | "plan" | "review" | "explore";
 }
@@ -716,6 +771,7 @@ export interface ConversationGoalSetCommand {
   text?: string;
   goal?: string;
   status?: "active" | "paused" | "blocked" | "usage_limited" | "budget_limited" | "complete";
+  token_budget?: number | null;
   source?: string;
 }
 

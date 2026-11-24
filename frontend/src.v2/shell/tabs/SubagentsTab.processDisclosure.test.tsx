@@ -36,7 +36,7 @@ function publish(event: Record<string, unknown>) {
   expect(normalized).toBeTruthy();
   expect(handleRuntimeEvent(normalized!)).toBe(true);
 }
-function prepare(messages = runningMessages, status: "running" | "done" | "failed" = "running") {
+function prepare(messages = runningMessages, status: "running" | "done" | "error" | "partial" | "cancelled" = "running") {
   sendClientCommandAwaitResult.mockResolvedValue({ type: "command.result", command: "subagent.transcript",
     level: "success", message: "", data: { seq: 1, messages },
   });
@@ -147,7 +147,7 @@ describe("real child transcript process disclosure", () => {
   it.each(["failed", "partial", "interrupted"] as const)("starts %s evidence open and keeps it available after a manual fold", async (terminalStatus) => {
     prepare([{ ...runningMessages[0], content: "", is_streaming: false, terminal_status: terminalStatus,
       completed_at: 5000, ...(terminalStatus === "failed" ? { failure_message: "真实文件读取失败" } : {}),
-    }], "failed");
+    }], terminalStatus === "failed" ? "error" : terminalStatus === "partial" ? "partial" : "cancelled");
     render(<SubagentsTab />);
     expect(await screen.findByText("检查第一轮文件。")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
@@ -155,6 +155,9 @@ describe("real child transcript process disclosure", () => {
     if (terminalStatus === "failed") expect(screen.getByText("真实文件读取失败")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
     expect(screen.getByText("检查第一轮文件。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "返回子智能体列表" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开子智能体任务：Ada" }));
+    expect(await screen.findByText("检查第一轮文件。")).toBeTruthy();
     expect(useAppStore.getState().draft).toBe("用户主聊天草稿");
   });
 });

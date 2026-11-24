@@ -23,7 +23,6 @@ export type RenderAgentCell = (args: RenderAgentCellArgs) => React.ReactNode;
 
 export const AgentTurn = memo(function AgentTurn({
   turn,
-  wide = false,
   renderCell,
   defaultProcessExpanded,
   hasMoreHistory = false,
@@ -32,7 +31,6 @@ export const AgentTurn = memo(function AgentTurn({
   collapsedContent,
 }: {
   turn: AgentLoopTurnProjection;
-  wide?: boolean;
   renderCell: RenderAgentCell;
   defaultProcessExpanded?: boolean;
   hasMoreHistory?: boolean;
@@ -144,7 +142,6 @@ export const AgentTurn = memo(function AgentTurn({
       className="chat-turn agent-loop-turn"
       data-message-id={turn.id}
       data-status={turn.status}
-      style={turnStyle(wide)}
     >
       {turn.userCell && renderCell({
         cell: turn.userCell,
@@ -168,7 +165,7 @@ export const AgentTurn = memo(function AgentTurn({
           {turn.hasProcessContent && processSummary}
           {!processExpanded && collapsedContent}
 
-          {workItems ? workItems.map((item) => item.kind === "user"
+          {workItems ? <div className="agent-loop-work-items">{workItems.map((item) => item.kind === "user"
             ? renderCell({ key: item.id, cell: item.cell, className: "chat-turn-user-cell agent-loop-user-cell" })
             : processExpanded && (
               <AgentTimeline
@@ -180,7 +177,7 @@ export const AgentTurn = memo(function AgentTurn({
                 showAllOpenWork={turn.status !== "running" && !turn.hasCompleteFinalAnswer}
                 onHistoryStartReached={item === workItems.find((entry) => entry.kind === "process") ? onLoadHistory : undefined}
               />
-            )) : showProcessStack && (
+            ))}</div> : showProcessStack && (
             <AgentTimeline
               cells={visibleTimelineCells}
               renderCell={renderCell}
@@ -226,12 +223,4 @@ export const AgentTurn = memo(function AgentTurn({
 
     </div>
   );
-});
-
-const turnStyle = (wide: boolean): React.CSSProperties => ({
-  display: "flex",
-  flexDirection: "column",
-  gap: 8,
-  width: wide ? "var(--chat-wide-axis-width)" : "var(--chat-axis-width)",
-  margin: "0 auto",
 });

@@ -61,7 +61,7 @@ const chooseMode = (name: "代码" | "协作") => {
 };
 
 var runtimeState: { runtimeToken: string } | null = { runtimeToken: "test-token" };
-var nativeDesktop: { windowControls: { minimize: () => void; maximize: () => void; close: () => void;
+var nativeDesktop: { platformInfo: { platform: "darwin" }; windowControls: { minimize: () => void; maximize: () => void; close: () => void;
   getState: () => Promise<{ isMaximized: boolean }>; onStateChanged: () => () => void } } | null = null;
 
 describe("WorkbenchShell narrow navigation", () => {
@@ -113,7 +113,7 @@ describe("WorkbenchShell narrow navigation", () => {
   it("keeps native window controls live while Settings hides the mounted workspace and sidebar", () => {
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
     const minimize = vi.fn();
-    nativeDesktop = { windowControls: { minimize, maximize: vi.fn(), close: vi.fn(),
+    nativeDesktop = { platformInfo: { platform: "darwin" }, windowControls: { minimize, maximize: vi.fn(), close: vi.fn(),
       getState: vi.fn(async () => ({ isMaximized: false })), onStateChanged: vi.fn(() => () => {}) } };
     const { container } = render(<WorkbenchShell />);
     const titlebar = screen.getByRole("banner");
@@ -264,7 +264,7 @@ describe("WorkbenchShell narrow navigation", () => {
   it("uses semantic header icons and keeps the healthy connection status icon-only", () => {
     const { container } = render(<WorkbenchShell />);
 
-    expect(screen.getByRole("button", { name: "命令面板" }).querySelector("svg.lucide-search")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "命令面板" }).querySelector("svg[data-source-icon^='magnifying-glass']")).toBeTruthy();
     expect(within(screen.getByRole("banner")).queryByRole("button", { name: /^设置/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "打开左侧栏" }));
     expect(screen.getByRole("button", { name: "打开个人资料菜单" })).toBeTruthy();
@@ -676,6 +676,19 @@ describe("WorkbenchShell narrow navigation", () => {
     expect(button.closest('[aria-hidden="true"]')).toBeNull();
     fireEvent.click(button);
     expect(reconnect).toHaveBeenCalledOnce();
+  });
+
+  it("sets compact page gutter only when an expanded contextual left sidebar is visible", () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+    render(<WorkbenchShell />);
+    const workspace = () => document.querySelector<HTMLElement>(".mc-desktop-workspace")!;
+    expect(workspace().getAttribute("data-app-shell-compact-page-gutter")).toBe("true");
+    act(() => useAppStore.setState({ leftSidebarWidth: 0 }));
+    expect(workspace().getAttribute("data-app-shell-compact-page-gutter")).toBeNull();
+    act(() => useAppStore.setState({ leftSidebarWidth: 320, projectsOpen: true }));
+    expect(workspace().getAttribute("data-app-shell-compact-page-gutter")).toBeNull();
+    act(() => useAppStore.setState({ projectsOpen: false }));
+    expect(workspace().getAttribute("data-app-shell-compact-page-gutter")).toBe("true");
   });
 
 });

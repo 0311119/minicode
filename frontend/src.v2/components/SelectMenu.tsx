@@ -38,7 +38,10 @@ type SelectMenuProps = ({
   className?: string;
   style?: CSSProperties;
   menuMaxHeight?: number;
+  menuTitle?: string;
+  optionListMaxHeight?: number;
   menuWidth?: number;
+  sideOffset?: number;
   align?: "start" | "end";
   renderOptionIcon?: (value: string) => ReactNode;
   optionDescriptions?: Readonly<Record<string, string>>;
@@ -99,7 +102,10 @@ export const SelectMenu = (props: SelectMenuProps) => {
     className = "",
     style,
     menuMaxHeight = 280,
+    menuTitle,
+    optionListMaxHeight,
     menuWidth,
+    sideOffset: requestedSideOffset,
     align = "start",
     renderOptionIcon,
     optionDescriptions,
@@ -163,7 +169,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
     const place = () => {
       const rect = triggerRef.current!.getBoundingClientRect();
       const menu = menuRef.current!;
-      const sideOffset = settingsSelect ? 2 : 6;
+      const sideOffset = requestedSideOffset ?? (settingsSelect ? 2 : 6);
       const height = Math.min(menu.scrollHeight, menuMaxHeight);
       const below = window.innerHeight - rect.bottom - 14;
       const above = rect.top - 14;
@@ -194,7 +200,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", followScroll, true);
     };
-  }, [open, menuMaxHeight, menuWidth, options, align, settingsSelect]);
+  }, [open, menuMaxHeight, menuWidth, requestedSideOffset, options, align, settingsSelect]);
 
   useEffect(() => {
     if (!open) return;
@@ -403,6 +409,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
           data-settings-select={settingsSelect ? "true" : undefined}
           style={{ left: position.left, top: position.top, minWidth: position.width, width: menuWidth, maxHeight: position.maxHeight }}
         >
+          {menuTitle && <div className="mc-select-title">{menuTitle}</div>}
           {search ? <>
             <div className="mc-select-search">
               <Search size={16} aria-hidden="true" />
@@ -417,7 +424,9 @@ export const SelectMenu = (props: SelectMenuProps) => {
             <div id={`${menuId}-list`} role="listbox" aria-label={ariaLabel} className="mc-select-search-options">
               {menuOptions.map(option => renderOption(option))}
             </div>
-          </> : menuOptions.map(option => renderOption(option))}
+          </> : optionListMaxHeight !== undefined
+            ? <div className="mc-select-options" style={{ maxHeight: optionListMaxHeight }}>{menuOptions.map(option => renderOption(option))}</div>
+            : menuOptions.map(option => renderOption(option))}
           {status}
         </div>, document.body
       )}

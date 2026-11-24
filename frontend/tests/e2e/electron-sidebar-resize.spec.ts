@@ -137,7 +137,6 @@ test("native browser leaves the entire sidebar separator draggable and restores 
   let app: ElectronApplication | undefined;
   let observedPage: Page | undefined;
   const layoutSamples: unknown[] = [];
-  let passed = false;
   try {
     app = await _electron.launch({ executablePath: electron, args: [path.join(desktop, "main.js")], cwd: desktop,
       env: { ...environment, MINICODE_PYTHON: pythonExecutable(),
@@ -168,10 +167,25 @@ test("native browser leaves the entire sidebar separator draggable and restores 
     await composer.fill("Unsent draft must survive every sidebar resize");
     if (process.platform === "darwin") {
       const header = page.locator(".mc-header");
+      const workspace = page.locator(".mc-desktop-workspace");
+      const leftToggle = header.getByRole("button", { name: "收起左侧栏", exact: true });
+      expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getWindowButtonPosition()))
+        .toEqual({ x: 16, y: 16 });
+      await expect(workspace).toHaveCSS("border-top-left-radius", "12px");
+      await leftToggle.click();
+      await expect(header.getByRole("button", { name: "新聊天", exact: true })).toBeVisible();
+      await expect(workspace).toHaveCSS("border-top-left-radius", "12px");
+      await header.getByRole("button", { name: "打开左侧栏", exact: true }).click();
       await header.getByRole("button", { name: "打开右侧栏", exact: true }).click();
     }
     if (process.platform !== "darwin") await page.getByRole("button", { name: "新建标签页", exact: true }).click();
     const address = page.getByRole("textbox", { name: "搜索或输入网址", exact: true });
+    await expect(address).toBeVisible();
+    if (process.platform === "darwin") {
+      await expect(page.locator(".mc-header-right-tabs").getByRole("tab", { name: "新标签页", exact: true })).toBeVisible();
+      await expect(page.locator(".mc-sidebar-right .mc-sidebar-right-header")).toHaveCount(0);
+      await page.screenshot({ path: testInfo.outputPath("browser-split.png"), animations: "disabled" });
+    }
     await address.fill(url);
     await address.press("Enter");
     const nativeBounds = async () => app!.evaluate(({ BrowserWindow }) => {
@@ -329,13 +343,12 @@ test("native browser leaves the entire sidebar separator draggable and restores 
     await page.screenshot({ path: testInfo.outputPath("native-sidebar-restored.png") });
     await writeFile(testInfo.outputPath("native-sidebar-boundary-measurements.json"), JSON.stringify({ measurements, restored }, null, 2));
     expect(errors).toEqual([]);
-    passed = true;
   } finally {
     await writeFile(testInfo.outputPath("layout-samples.json"), JSON.stringify(layoutSamples, null, 2));
     if (observedPage && !observedPage.isClosed()) await writeFile(testInfo.outputPath("pointer-events.json"),
       JSON.stringify(await observedPage.evaluate(() => (window as any).__sidebarResizeEvents ?? []), null, 2));
     if (app) await app.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
-    if (passed) await rm(profile, { recursive: true, force: true });
+    await rm(profile, { recursive: true, force: true });
   }
 });

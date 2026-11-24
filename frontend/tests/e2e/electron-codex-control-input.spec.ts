@@ -292,7 +292,7 @@ require(${JSON.stringify(path.join(root, "desktop/main.js"))});
     const preferences = await page.evaluate(() => (window as any).__MINICODE_RUNTIME__.desktop.preferences.get());
     expect(preferences.fileOpenTarget).toBe("fileManager");
     expect(Object.entries(preferences.fileOpenTargetPerPath).find(([key]) => key.replaceAll("\\", "/").toLowerCase() === workspace.replaceAll("\\", "/").toLowerCase())?.[1]).toBe("fileManager");
-    checks.push({ scenario: "real installed Open in submenu, Work filtering and workspace global/perPath IPC persistence; external OS launch intercepted", passed: true });
+    checks.push({ scenario: "real installed Open in submenu, Work filtering and global/per-path IPC preference persistence; external OS launch intercepted", passed: true });
 
     await answer.locator(".assistant-cell-actions").hover();
     await answer.getByRole("button", { name: "从此处分支" }).click();

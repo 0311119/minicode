@@ -6,6 +6,7 @@ import { sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import type { ClientCommand, CommandResultEvent, ServerEvent } from "../protocol/events";
 import { handleRuntimeEvent } from "./runtimeEvents";
 import { handleSessionEvent } from "./sessionEvents";
+import { hydrateMessages } from "./transcriptHydration";
 import { latestProjectionCommandIds } from "../protocol/command-projection";
 import { composerWorkspaceKey } from "../stores/composer-drafts";
 import { captureSteerTurnId } from "../lib/steer-command";
@@ -134,6 +135,84 @@ describe("sendChatMessage attachment feedback", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it.each(["active", "hidden", "side"] as const)("applies the public source admission to the %s owner exactly once", async location => {
+    const owner = location === "active" ? "conv-test" : `delegation-${location}`;
+    const raw = "<codex_delegation><source_thread_id>source-chat</source_thread_id><input>中文 &lt;tag&gt; &amp; &amp;lt;literal&amp;gt;\nnext line</input></codex_delegation>";
+    const input = { content: raw, display_content: "中文 <tag> & &lt;literal&gt;\nnext line",
+      metadata: { source: "codex_delegation", source_thread_id: "source-chat" } };
+    const attachment = { id: "keep-source-draft", name: "notes.txt", type: "text/plain", size: 1, status: "ready" as const };
+    useAppStore.setState({ workingDirectory: "C:/receiver", draft: "main draft after sending", attachments: [attachment],
+      conversations: [{ id: "conv-test", title: "Main", workspaceRoot: "C:/receiver" },
+        { id: owner, title: "Receiver", workspaceRoot: "C:/receiver" }],
+      conversationMessages: {}, conversationStreaming: {}, messages: [], isStreaming: false,
+      sideChats: location === "side" ? { [owner]: { id: owner, workspaceRoot: "C:/receiver", draft: "side draft after sending",
+        attachments: [attachment], messages: [], isStreaming: false } } : {} });
+    let accept!: (result: CommandResultEvent) => void;
+    vi.mocked(sendClientCommandAwaitResult).mockImplementationOnce(command => {
+      clientCommands.push(command);
+      return new Promise(resolve => { accept = resolve; });
+    });
+    const onAdmission = vi.fn();
+    const submission = sendChatMessage({ conversationId: owner, displayContent: raw, awaitAdmission: true,
+      userMessageId: "delegated-user", assistantMessageId: "delegated-answer", onAdmission });
+    const command = clientCommands[0] as ClientCommand;
+    expect(command).toMatchObject({ type: "user_message", conversation_id: owner });
+    expect(command).not.toHaveProperty("metadata");
+    const receipt: CommandResultEvent = { type: "command.result", command: "user_message", level: "success", message: "admitted",
+      client_command_id: command.client_command_id, data: { admitted: true, conversation_id: owner, user_message_id: "delegated-user", input } };
+    accept(receipt);
+    expect(await submission).toBe(true);
+    handleUserMessageAdmission(receipt);
+
+    const state = useAppStore.getState();
+    const messages = location === "active" ? state.messages : location === "side" ? state.sideChats[owner].messages : state.conversationMessages[owner];
+    const users = messages.filter(message => message.id === "delegated-user");
+    const [hydrated] = hydrateMessages([{ id: "delegated-user", role: "user", ...input }]);
+    expect(users).toHaveLength(1);
+    expect(users[0]).toMatchObject({ content: hydrated.content, backendContent: hydrated.backendContent,
+      messageSource: hydrated.messageSource, deliveryStatus: "sent" });
+    expect(onAdmission).toHaveBeenCalledOnce();
+    expect(messages.filter(message => message.role === "assistant").every(message => message.messageSource === undefined)).toBe(true);
+    expect(state).toMatchObject({ conversationId: "conv-test", draft: "main draft after sending", attachments: [attachment] });
+    if (location !== "active") expect(state.messages).toEqual([]);
+    if (location === "side") expect(state.sideChats[owner]).toMatchObject({ draft: "side draft after sending", attachments: [attachment] });
+  });
+
+  it("keeps a newer ordinary queue edit when an older source admission arrives later", async () => {
+    const raw = "<codex_delegation><source_thread_id>source-chat</source_thread_id><input>source &amp; input</input></codex_delegation>";
+    const input = { content: raw, display_content: "source & input",
+      metadata: { source: "codex_delegation", source_thread_id: "source-chat" } };
+    const attachment = { id: "keep-queue-draft", name: "notes.txt", type: "text/plain", size: 1, status: "ready" as const };
+    useAppStore.setState({ sideChats: {}, draft: "keep the next draft", attachments: [attachment], workingDirectory: "C:/receiver",
+      isStreaming: true, messages: [{ id: "running-answer", role: "assistant", content: "working", artifacts: [], timestamp: 1, isStreaming: true }] });
+    let accept!: (result: CommandResultEvent) => void;
+    vi.mocked(sendClientCommandAwaitResult).mockImplementationOnce(command => {
+      clientCommands.push(command);
+      return new Promise(resolve => { accept = resolve; });
+    });
+    const submission = sendChatMessage({ displayContent: raw, allowWhileStreaming: true, awaitAdmission: true,
+      userMessageId: "delegated-queue-user", assistantMessageId: "delegated-queue-answer" });
+    const command = clientCommands[0] as ClientCommand;
+    const queue = { type: "user_message.queue.updated" as const, conversation_id: "conv-test", message_id: "delegated-queue-answer",
+      user_message_id: "delegated-queue-user", status: "queued" as const, position: 1, reason: "queue_updated" };
+    handleSessionEvent({ ...queue, input }, canonicalBuffers);
+    expect(useAppStore.getState().messages.find(message => message.id === "delegated-queue-user")).toMatchObject({
+      content: "source & input", backendContent: raw, messageSource: { kind: "codex_delegation", sourceThreadId: "source-chat" } });
+    handleSessionEvent({ ...queue, input: { content: "ordinary edited input", attachments: [] } }, canonicalBuffers);
+    const edited = useAppStore.getState().messages.find(message => message.id === "delegated-queue-user")!;
+    expect(edited).toMatchObject({ content: "ordinary edited input", backendContent: "ordinary edited input" });
+    expect(edited.messageSource).toBeUndefined();
+    accept({ type: "command.result", command: "user_message", level: "success", message: "queued", client_command_id: command.client_command_id,
+      data: { queued: true, conversation_id: "conv-test", user_message_id: "delegated-queue-user", input } });
+    expect(await submission).toBe(true);
+    const state = useAppStore.getState();
+    const users = state.messages.filter(message => message.id === "delegated-queue-user");
+    expect(users).toHaveLength(1);
+    expect(users[0]).toMatchObject({ content: "ordinary edited input", backendContent: "ordinary edited input", queueState: "queued" });
+    expect(users[0].messageSource).toBeUndefined();
+    expect(state).toMatchObject({ draft: "keep the next draft", attachments: [attachment], isStreaming: true });
   });
 
   it.each([false, true])("blocks the unowned current composer queue=%s during navigation without touching its draft", (allowWhileStreaming) => {
@@ -968,6 +1047,7 @@ describe("sendChatMessage attachment feedback", () => {
       conversationMessages: { [owner]: [live, realQueue] }, conversationStreaming: { [owner]: true } });
     vi.mocked(sendClientCommandAwaitResult).mockImplementationOnce(async (command, _type, options) => {
       options?.onReceived?.();
+      expect(useAppStore.getState().conversationMessages[owner].find(message => message.id === "rejected-user")?.deliveryStatus).toBe("sending");
       expect(useAppStore.getState().conversationMessages[owner].find(message => message.id === "rejected-user")?.queueState).toBe("queued");
       return { type: "command.result", command: "user_message", client_command_id: command.client_command_id, level: "error",
         message: "The expected turn already ended; input was not queued.", data: { conversation_id: owner, admitted: false, queued: false,
@@ -979,7 +1059,7 @@ describe("sendChatMessage attachment feedback", () => {
       userMessageId: "rejected-user", assistantMessageId: "rejected-answer", onRejected })).toBe(false);
     const state = useAppStore.getState();
     const rejected = state.conversationMessages[owner].find(message => message.id === "rejected-user")!;
-    expect(rejected).toMatchObject({ content: "keep rejected direction", attachmentRefs });
+    expect(rejected).toMatchObject({ content: "keep rejected direction", attachmentRefs, deliveryStatus: "failed" });
     expect(rejected.queueState).toBeUndefined(); expect(rejected.queueMessageId).toBeUndefined();
     expect(state.conversationMessages[owner].find(message => message.id === realQueue.id)).toBe(realQueue);
     expect(state.conversationMessages[owner].find(message => message.id === live.id)).toBe(live);
@@ -1935,7 +2015,7 @@ describe("sendChatMessage attachment feedback", () => {
     if (block?.type === "tool_call") expect(block.record.status).toBe("cancelled");
   });
 
-  it("retries atomically while streaming without queueing behind the old run", () => {
+  it("retries atomically while streaming without queueing behind the old run", async () => {
     useAppStore.setState({
       conversationId: "conv-test",
       messages: [
@@ -1949,7 +2029,7 @@ describe("sendChatMessage attachment feedback", () => {
       pendingApproval: { requestId: "approval-old", conversationId: "conv-test", toolName: "run_command", args: {} },
     });
 
-    const ok = sendChatMessage({
+    const ok = await sendChatMessage({
       displayContent: "try again",
       retryFromMessageId: "user-retry",
     });
@@ -1970,7 +2050,7 @@ describe("sendChatMessage attachment feedback", () => {
     expect(useAppStore.getState().isStreaming).toBe(false);
   });
 
-  it("keeps paused queued messages and attachment identities when a retry is admitted without another queue event", () => {
+  it("keeps paused queued messages and attachment identities when a retry is admitted without another queue event", async () => {
     const attachmentRefs = [{ id: "image-1", name: "queue.png", kind: "image" as const,
       mediaType: "image/png", artifactId: "uploaded-image" }];
     const queued = [
@@ -1988,7 +2068,7 @@ describe("sendChatMessage attachment feedback", () => {
       { id: "assistant-old", role: "assistant", content: "old", artifacts: [], timestamp: 2 },
       ...queued,
     ], conversationMessages: {}, conversationStreaming: {}, isStreaming: false, isConnected: true });
-    expect(sendChatMessage({ displayContent: "try again", retryFromMessageId: "user-retry" })).toBe(true);
+    expect(await sendChatMessage({ displayContent: "try again", retryFromMessageId: "user-retry" })).toBe(true);
     handleUserMessageAdmission({ type: "command.result", command: "user_message", level: "success", message: "admitted",
       client_command_id: (sent[0] as { client_command_id: string }).client_command_id,
       data: { admitted: true, conversation_id: "conv-test" } });
@@ -1997,7 +2077,7 @@ describe("sendChatMessage attachment feedback", () => {
     expect(useAppStore.getState().conversationMessages["conv-test"].filter(message => message.queueState === "queued")).toEqual(queued);
   });
 
-  it("does not rewind the local transcript when an atomic retry cannot be sent", () => {
+  it("does not rewind the local transcript when an atomic retry cannot be sent", async () => {
     const originalMessages = [
       { id: "user-retry", role: "user" as const, content: "try again", artifacts: [], timestamp: 1 },
       { id: "assistant-old", role: "assistant" as const, content: "old", artifacts: [], timestamp: 2 },
@@ -2005,7 +2085,7 @@ describe("sendChatMessage attachment feedback", () => {
     useAppStore.setState({ messages: originalMessages, isStreaming: false });
     wsMock.acceptSend = false;
 
-    expect(sendChatMessage({
+    expect(await sendChatMessage({
       displayContent: "try again",
       retryFromMessageId: "user-retry",
     })).toBe(false);

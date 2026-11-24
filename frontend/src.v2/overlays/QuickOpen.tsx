@@ -1,13 +1,14 @@
 import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { fileIcon } from "../lib/file-icons";
-import { X } from "lucide-react";
+import { X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { isDesktop, fsSearchFiles } from "../desktop/runtime";
 import { searchWorkspaceFiles } from "../protocol/workspace";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { workspaceRootsEqual } from "../lib/workspace-path";
+import "./QuickOpen.css";
 
 const fileNameOf = (path: string) => path.split(/[\\/]/).pop() || path;
 
@@ -140,22 +141,11 @@ export const QuickOpen = () => {
             close();
           }
         }}
-        style={{
-          width: "min(600px, 100%)",
-          maxHeight: "calc(90dvh - 16px)",
-          background: "var(--surface-raised)",
-          border: "1px solid var(--border-subtle)",
-          borderRadius: "var(--radius-lg)",
-          boxShadow: "var(--shadow-strong-overlay)",
-          overflow: "hidden",
-          display: "flex",
-          flexDirection: "column",
-          pointerEvents: "auto",
-        }}
       >
-        <div style={{ display: "flex", alignItems: "center", flexShrink: 0 }}>
+        <div className="quick-open-header">
         <input
           ref={inputRef}
+          className="quick-open-input"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           role="combobox"
@@ -180,36 +170,26 @@ export const QuickOpen = () => {
             }
           }}
           placeholder={tr("搜索文件…")}
-          style={{
-            minWidth: 0,
-            flex: 1,
-            background: "transparent",
-            border: 0,
-            padding: "14px 16px",
-            color: "var(--text-primary)",
-            fontSize: "var(--text-md)",
-            outline: 0,
-          }}
         />
-        <button type="button" className="mc-icon-btn" onClick={close} title={tr("关闭快速打开")} aria-label={tr("关闭快速打开")} style={{ width: 32, height: 32, flexShrink: 0, marginRight: 8 }}>
+        <button type="button" className="mc-icon-btn" onClick={close} title={tr("关闭快速打开")} aria-label={tr("关闭快速打开")} style={{ width: 28, height: 28, flexShrink: 0, marginRight: 10 }}>
           <X size={16} />
         </button>
         </div>
-        <div ref={resultsRef} id="quick-open-results" role="listbox" style={{ borderTop: "1px solid var(--border-subtle)", maxHeight: 360, minHeight: 0, overflowY: "auto" }}>
+        <div ref={resultsRef} id="quick-open-results" className="quick-open-results" role="listbox">
           {storeLoading && (
-            <div style={{ padding: 14, color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+            <div className="quick-open-state">
               {tr("正在搜索…")}</div>
           )}
           {!storeLoading && showingOpenTabs && results.length > 0 && (
-            <div aria-hidden="true" style={{ padding: "8px 16px 4px", color: "var(--text-muted)", fontSize: "var(--text-2xs)", fontWeight: "var(--fw-semibold)" }}>
+            <div aria-hidden="true" className="quick-open-group">
               {tr("打开的文件")}</div>
           )}
           {!storeLoading && showingOpenTabs && results.length === 0 && (
-            <div style={{ padding: 14, color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+            <div className="quick-open-state">
               {tr("输入关键词搜索工作区文件。")}</div>
           )}
           {!storeLoading && !showingOpenTabs && results.length === 0 && (
-            <div role={searchError ? "alert" : undefined} style={{ padding: 14, color: searchError ? "var(--state-danger)" : "var(--text-muted)", fontSize: "var(--text-sm)" }}>
+            <div className="quick-open-state" role={searchError ? "alert" : undefined}>
               {searchError || tr("未找到文件。")}
             </div>
           )}
@@ -217,30 +197,18 @@ export const QuickOpen = () => {
             <button
               key={file.path}
               id={`qo-${i}`}
+              className="quick-open-option"
               role="option"
               type="button"
               tabIndex={-1}
               aria-selected={i === activeIdx}
               onClick={() => openFile(file)}
               onMouseEnter={() => setActiveIdx(i)}
-              style={{
-                width: "100%",
-                textAlign: "left",
-                padding: "8px 16px",
-                background: i === activeIdx ? "var(--surface-active)" : "transparent",
-                border: 0,
-                cursor: "pointer",
-                color: "var(--text-primary)",
-                fontSize: "var(--text-sm)",
-                display: "flex",
-                alignItems: "center",
-                gap: 10,
-              }}
             >
               {fileIcon(file.path, { size: 18, className: "quick-open-file-icon" })}
               <span title={file.path} style={{ flex: 1, minWidth: 0 }}>
-                <span style={{ display: "block", color: "var(--text-primary)", fontWeight: "var(--fw-medium)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{file.name}</span>
-                <span style={{ display: "block", color: "var(--text-muted)", fontSize: "var(--text-xs)", fontFamily: "var(--font-mono)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                <span className="quick-open-option-name">{file.name}</span>
+                <span className="quick-open-option-path">
                   {file.path}
                 </span>
               </span>
@@ -249,17 +217,7 @@ export const QuickOpen = () => {
         </div>
         <div
           aria-hidden="true"
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            flexShrink: 0,
-            alignItems: "center",
-            gap: 12,
-            padding: "8px 16px",
-            borderTop: "1px solid var(--border-subtle)",
-            color: "var(--text-muted)",
-            fontSize: "var(--text-2xs)",
-          }}
+          className="quick-open-footer"
         >
           <span><kbd className="mc-kbd">↑↓</kbd> {tr("导航")}</span>
           <span><kbd className="mc-kbd">↵</kbd> {tr("打开")}</span>

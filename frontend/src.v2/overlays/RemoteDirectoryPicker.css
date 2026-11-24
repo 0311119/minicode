@@ -21,6 +21,5 @@
 .remote-directory-dialog .mc-dialog-btn:hover:not(:disabled) { background: var(--surface-hover); }
 .remote-directory-dialog .mc-dialog-btn[data-primary] { background: var(--accent-primary); color: var(--text-on-accent); }
 .remote-directory-dialog button:disabled { opacity: .5; cursor: default; }
-.remote-directory-spinner { animation: remote-directory-spin 1s linear infinite; }
-@keyframes remote-directory-spin { to { transform: rotate(360deg); } }
+.remote-directory-spinner { animation: spin var(--duration-spin) linear infinite; }
 @media (prefers-reduced-motion: reduce) { html:not([data-reduced-motion="false"]) .remote-directory-spinner { animation: none; } }

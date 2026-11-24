@@ -4,19 +4,24 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { VoiceInput } from "./VoiceInput";
 import { dictationController } from "./dictation-controller";
-import { defaultWorkbenchPreferences, migrateWorkbenchPreferences } from "../lib/workbench-preferences";
+import { defaultWorkbenchPreferences, dictationPreferencesOf, migrateWorkbenchPreferences } from "../lib/workbench-preferences";
 import { useNativeDictation } from "../hooks/useNativeDictation";
 import type { NativeDictationEvent } from "../desktop/runtime";
 import { composerWindowOwnerId } from "../stores/composer-drafts";
 import { pushToast } from "../overlays/ToastContainer";
 let nativeEvent: ((event: NativeDictationEvent) => void) | undefined;
-var nativeBridge: { get: ReturnType<typeof vi.fn>; complete: ReturnType<typeof vi.fn>; insert: ReturnType<typeof vi.fn>; onEvent: (listener: (event: NativeDictationEvent) => void) => () => void } | undefined;
+var nativeBridge: { get: ReturnType<typeof vi.fn>; started: ReturnType<typeof vi.fn>; complete: ReturnType<typeof vi.fn>; insert: ReturnType<typeof vi.fn>; onEvent: (listener: (event: NativeDictationEvent) => void) => () => void } | undefined;
 vi.mock("../desktop/runtime", async original => ({ ...await original<typeof import("../desktop/runtime")>(), desktop: () => nativeBridge ? {
-  dictation: { ...nativeBridge, getLocalRuntime: async () => ({ apiBaseUrl: "http://127.0.0.1:8000", runtimeToken: "fixture-local", revision: 1 }),
+  dictation: { ...nativeBridge, getPreferences: async () => dictationPreferencesOf(useAppStore.getState().workbenchPreferences), getLocalRuntime: async () => ({ apiBaseUrl: "http://127.0.0.1:8000", runtimeToken: "fixture-local", revision: 1 }),
     migratePreferences: async () => useAppStore.getState().workbenchPreferences, openProviderSettings: async () => true },
   preferences: { get: async () => useAppStore.getState().workbenchPreferences },
 } : undefined }));
 function NativeHarness() { useNativeDictation(); return null; }
+function createNativeBridge() {
+  return { get: vi.fn(async () => ({ available: true })), started: vi.fn(async () => true), complete: vi.fn(async () => {}), insert: vi.fn(async () => true),
+    onEvent: (listener: (event: NativeDictationEvent) => void) => { nativeEvent = listener; return () => { nativeEvent = undefined; }; } };
+}
+let recordingTime = 1000;
 const stopTrack = vi.fn();
 const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: stopTrack }] }));
 const recorders: Array<{ state: string; stop: () => void; onerror?: () => void }> = [];
@@ -36,7 +41,8 @@ async function readyDictationButton() {
 async function startFromButton() { fireEvent.click(await readyDictationButton()); }
 
 beforeEach(() => {
-  vi.clearAllMocks(); recorders.length = 0; nativeBridge = undefined; nativeEvent = undefined;
+  vi.clearAllMocks(); recorders.length = 0; nativeBridge = undefined; nativeEvent = undefined; recordingTime = 1000;
+  vi.spyOn(Date, "now").mockImplementation(() => recordingTime);
   class Recorder {
     state = "inactive"; mimeType = "audio/webm"; ondataavailable?: (event: { data: Blob }) => void; onstop?: () => void; onerror?: () => void;
     constructor() { recorders.push(this); }
@@ -56,7 +62,7 @@ beforeEach(() => {
     workbenchPreferences: { ...defaultWorkbenchPreferences, speechEnabled: true, speechModel: "asr-test", dictationDictionary: ["MiniCode", "词组,保留原样"] } });
 });
 
-afterEach(async () => { await act(() => dictationController.settle()); cleanup(); vi.unstubAllGlobals(); });
+afterEach(async () => { await act(() => dictationController.settle()); cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it("saves the actual audio before transcribing its ID and appending only the initiating owner's draft", async () => {
   render(<VoiceInput />);
@@ -129,7 +135,7 @@ it("rechecks current capability on click before capturing audio", async () => {
     ...available, configured: false, can_attempt: false, reason: "认证已移除",
   }));
   render(<VoiceInput />); await startFromButton();
-  await waitFor(() => expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, settingsTab: "provider" }));
+  await waitFor(() => expect(useAppStore.getState()).toMatchObject({ modelsOpen: true }));
   await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("idle"));
   expect(pushToast).toHaveBeenCalledWith("认证已移除", "error");
   expect(statusCalls()).toHaveLength(2); expect(recordingCalls()).toHaveLength(0);
@@ -314,11 +320,11 @@ it("updates the shared dictionary and device cache from the latest other-window 
 });
 
 it("native external events use the shared recorder and original insertion token, leaving all drafts editable", async () => {
-  nativeBridge = { get: vi.fn(async () => ({ available: true })), complete: vi.fn(async () => {}), insert: vi.fn(async () => true),
-    onEvent: listener => { nativeEvent = listener; return () => { nativeEvent = undefined; }; } };
+  nativeBridge = createNativeBridge();
   render(<NativeHarness />);
   act(() => nativeEvent!({ action: "start", token: "native-owner-token", targetKind: "external" }));
   await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("recording"));
+  recordingTime += 300;
   act(() => nativeEvent!({ action: "stop", token: "native-owner-token", targetKind: "external" }));
   await waitFor(() => expect(nativeBridge!.insert).toHaveBeenCalledWith("native-owner-token", "语音草稿"));
   expect(nativeBridge.complete).toHaveBeenCalledWith("native-owner-token"); expect(recorders).toHaveLength(1);
@@ -327,12 +333,11 @@ it("native external events use the shared recorder and original insertion token,
 
 it("an app settings input target that changes is retained in history without injecting into the primary draft", async () => {
   const input = document.createElement("input"); document.body.append(input); input.focus();
-  nativeBridge = { get: vi.fn(async () => ({ available: true })), complete: vi.fn(async () => {}), insert: vi.fn(async () => true),
-    onEvent: listener => { nativeEvent = listener; return () => { nativeEvent = undefined; }; } };
+  nativeBridge = createNativeBridge();
   render(<NativeHarness />);
   act(() => nativeEvent!({ action: "start", token: "app-input-token", targetKind: "composer" }));
   await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("recording"));
-  input.remove();
+  input.remove(); recordingTime += 300;
   act(() => nativeEvent!({ action: "stop", token: "app-input-token", targetKind: "composer" }));
   await waitFor(() => expect(nativeBridge!.complete).toHaveBeenCalledWith("app-input-token"));
   expect(nativeBridge.insert).not.toHaveBeenCalled(); expect(useAppStore.getState().draft).toBe("原有内容");
@@ -343,11 +348,11 @@ it("an app settings input target that changes is retained in history without inj
 
 it("an unchanged app settings input consumes the original native session without writing the primary chat", async () => {
   const input = document.createElement("input"); document.body.append(input); input.focus();
-  nativeBridge = { get: vi.fn(async () => ({ available: true })), complete: vi.fn(async () => {}), insert: vi.fn(async () => true),
-    onEvent: listener => { nativeEvent = listener; return () => { nativeEvent = undefined; }; } };
+  nativeBridge = createNativeBridge();
   render(<NativeHarness />);
   act(() => nativeEvent!({ action: "start", token: "unchanged-app-input", targetKind: "composer" }));
   await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("recording"));
+  recordingTime += 300;
   act(() => nativeEvent!({ action: "stop", token: "unchanged-app-input", targetKind: "composer" }));
   await waitFor(() => expect(nativeBridge!.insert).toHaveBeenCalledWith("unchanged-app-input", "语音草稿"));
   expect(document.activeElement).toBe(input); expect(useAppStore.getState().draft).toBe("原有内容"); input.remove();
@@ -371,4 +376,68 @@ it("retains audio rather than transcribing with changed provider credentials at 
   expect(fetch).toHaveBeenCalledTimes(2);
   expect((vi.mocked(fetch).mock.calls[1][1]!.body as FormData).get("status")).toBe("interrupted");
   expect(useAppStore.getState().draft).toBe("原有内容");
+});
+
+
+it("cancels an unconfirmed native press without saving audio or a transcript", async () => {
+  nativeBridge = createNativeBridge(); render(<NativeHarness />);
+  act(() => nativeEvent!({ action: "start", token: "unconfirmed-press", targetKind: "external", pendingConfirmation: true }));
+  await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("recording"));
+  recordingTime += 400;
+  act(() => nativeEvent!({ action: "cancel", token: "unconfirmed-press", targetKind: "external" }));
+  await waitFor(() => expect(nativeBridge!.complete).toHaveBeenCalledExactlyOnceWith("unconfirmed-press"));
+  expect(fetch).toHaveBeenCalledTimes(1); expect(nativeBridge.insert).not.toHaveBeenCalled();
+  expect(stopTrack).toHaveBeenCalled(); expect(useAppStore.getState().draft).toBe("原有内容");
+});
+
+it.each([249, 250])("saves native audio only at the actual 250ms boundary: %dms", async duration => {
+  nativeBridge = createNativeBridge(); render(<NativeHarness />);
+  act(() => nativeEvent!({ action: "start", token: "duration-boundary", targetKind: "external" }));
+  await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("recording"));
+  recordingTime += duration;
+  act(() => nativeEvent!({ action: "stop", token: "duration-boundary", targetKind: "external" }));
+  await waitFor(() => expect(nativeBridge!.complete).toHaveBeenCalledWith("duration-boundary"));
+  if (duration < 250) { expect(fetch).toHaveBeenCalledTimes(1); expect(nativeBridge.insert).not.toHaveBeenCalled(); }
+  else {
+    expect(fetch).toHaveBeenCalledTimes(3); expect(nativeBridge.insert).toHaveBeenCalledWith("duration-boundary", "语音草稿");
+    expect((vi.mocked(fetch).mock.calls[1][1]!.body as FormData).get("duration_ms")).toBe("250");
+  }
+});
+
+it("accepts a native confirmation and release in the same event turn", async () => {
+  nativeBridge = createNativeBridge(); render(<NativeHarness />);
+  act(() => nativeEvent!({ action: "start", token: "same-turn-confirmation", targetKind: "external", pendingConfirmation: true }));
+  await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("recording")); recordingTime += 250;
+  act(() => {
+    nativeEvent!({ action: "confirm", token: "same-turn-confirmation", targetKind: "external" });
+    nativeEvent!({ action: "stop", token: "same-turn-confirmation", targetKind: "external" });
+  });
+  await waitFor(() => expect(nativeBridge!.insert).toHaveBeenCalledWith("same-turn-confirmation", "语音草稿"));
+  expect(nativeBridge.complete).toHaveBeenCalledExactlyOnceWith("same-turn-confirmation");
+});
+
+it("keeps a new native session when the previous acknowledgement, completion and events arrive late", async () => {
+  nativeBridge = createNativeBridge();
+  let oldAck!: (accepted: boolean) => void, oldComplete!: () => void;
+  nativeBridge.started.mockReturnValueOnce(new Promise<boolean>(resolve => { oldAck = resolve; }));
+  nativeBridge.complete.mockReturnValueOnce(new Promise<void>(resolve => { oldComplete = resolve; }));
+  render(<NativeHarness />);
+  act(() => nativeEvent!({ action: "start", token: "old-owner", targetKind: "external", pendingConfirmation: true }));
+  await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("recording"));
+  act(() => nativeEvent!({ action: "cancel", token: "old-owner", targetKind: "external" }));
+  await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("idle"));
+  act(() => nativeEvent!({ action: "start", token: "new-owner", targetKind: "external" }));
+  await waitFor(() => expect(dictationController.getSnapshot().phase).toBe("recording"));
+  await act(async () => { oldAck(false); oldComplete(); });
+  act(() => {
+    nativeEvent!({ action: "confirm", token: "old-owner", targetKind: "external" });
+    nativeEvent!({ action: "cancel", token: "old-owner", targetKind: "external" });
+    nativeEvent!({ action: "stop", token: "old-owner", targetKind: "external" });
+  });
+  expect(dictationController.getSnapshot().phase).toBe("recording"); expect(dictationController.getTarget()).toMatchObject({ token: "new-owner" });
+  recordingTime += 300;
+  act(() => nativeEvent!({ action: "stop", token: "new-owner", targetKind: "external" }));
+  await waitFor(() => expect(nativeBridge!.insert).toHaveBeenCalledExactlyOnceWith("new-owner", "语音草稿"));
+  expect(nativeBridge.complete.mock.calls.map(([token]) => token)).toEqual(["old-owner", "new-owner"]);
+  expect(recorders).toHaveLength(2); expect(useAppStore.getState().draft).toBe("原有内容");
 });

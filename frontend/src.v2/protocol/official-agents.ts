@@ -1,0 +1,72 @@
+import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "./api";
+
+export type OfficialAgentConnectionState = "disabled" | "checking" | "not_installed" | "signed_out" | "error" | "ready" | "unverified";
+export type OfficialAgentProvider = {
+  id: string;
+  name: string;
+  description?: string;
+  installation_url?: string;
+  login_mode?: "browser" | "terminal" | "native";
+  login_command?: string;
+};
+export type OfficialAgentAuthMethod = {
+  id: string;
+  name: string;
+  description?: string;
+  type: "agent" | "terminal" | "env_var";
+  command?: string;
+  env_var_names?: string[];
+  link?: string;
+};
+export type OfficialAgentModel = { id: string; name: string; description?: string; reasoning_efforts?: string[] };
+export type OfficialAgentOperation = {
+  id: string;
+  type: "login" | "refresh";
+  status: "pending" | "requires_action" | "completed" | "cancelled" | "error";
+  authorization_url?: string | null;
+  user_code?: string;
+  message?: string;
+  requires_code?: boolean;
+  requires_consent?: boolean;
+  interaction_id?: string;
+};
+export type OfficialAgentConnection = {
+  id: string;
+  provider: string;
+  name: string;
+  binary_path: string;
+  arguments?: string[];
+  enabled: boolean;
+  can_run: boolean;
+  state?: OfficialAgentConnectionState;
+  runtime: { available: boolean; version?: string | null; path?: string | null; installation_url?: string };
+  auth: {
+    status: "unknown" | "signed_out" | "signed_in" | "error";
+    label?: string;
+    message?: string;
+    login_command?: string;
+    methods?: OfficialAgentAuthMethod[];
+    supports_logout?: boolean;
+  };
+  models: OfficialAgentModel[];
+  operation?: OfficialAgentOperation | null;
+  error?: string | null;
+};
+export type OfficialAgentAccounts = { connections: OfficialAgentConnection[]; providers: OfficialAgentProvider[] };
+
+export const officialAccountsChangedEvent = "official-agents:connections-changed";
+export function notifyOfficialAccountsChanged() { window.dispatchEvent(new Event(officialAccountsChangedEvent)); }
+
+export function isOfficialAccountReady(connection: OfficialAgentConnection) {
+  return connection.enabled && connection.can_run && (!connection.state || connection.state === "ready")
+    && connection.operation?.status !== "pending" && connection.auth.status !== "signed_out" && connection.auth.status !== "error";
+}
+
+/** Account queries are independent of the selected chat or workspace. */
+export async function requestOfficialAccounts<T>(path = "", options: RequestInit = {}, base = apiBase()): Promise<T> {
+  const response = await fetchWithTimeout(new URL(`/api/official-agents${path}`, base), {
+    ...options, headers: authHeaders({ "Content-Type": "application/json", ...options.headers }), cache: "no-store",
+  });
+  if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+  return response.json() as Promise<T>;
+}

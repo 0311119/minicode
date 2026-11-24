@@ -85,16 +85,25 @@ export function diffCommentHunk(raw: string, position: DiffCommentPosition): str
   }).join("\r\n");
 }
 
-export function diffSelectionContains(lines: DiffLine[], selection: DiffLineSelection | null, location: DiffLineLocation): boolean {
-  if (!selection) return false;
-  const indexOf = (location: DiffLineLocation) => {
-    const line = diffLineAtPosition(lines, location);
-    return line?.unifiedIndex ?? line?.lineIndex;
+export function createDiffSelectionMatcher(lines: readonly DiffLine[]) {
+  const positions = new Map<string, number>();
+  const key = (location: DiffLineLocation) => `${location.side}:${location.line}`;
+  for (const line of lines) {
+    const index = line.unifiedIndex ?? line.lineIndex;
+    if (index === undefined) continue;
+    for (const [side, number] of [["left", line.oldLine], ["right", line.newLine]] as const) {
+      if (number === undefined) continue;
+      const position = `${side}:${number}`;
+      if (!positions.has(position)) positions.set(position, index);
+    }
+  }
+  return (selection: DiffLineSelection | null, location: DiffLineLocation): boolean => {
+    if (!selection) return false;
+    const first = positions.get(key(selection.start));
+    const last = positions.get(key(selection.end));
+    const current = positions.get(key(location));
+    if (first === undefined || last === undefined || current === undefined) return false;
+    if (selection.start.side === selection.end.side) return location.side === selection.end.side && location.line >= Math.min(selection.start.line, selection.end.line) && location.line <= Math.max(selection.start.line, selection.end.line);
+    return current >= Math.min(first, last) && current <= Math.max(first, last);
   };
-  const first = indexOf(selection.start);
-  const last = indexOf(selection.end);
-  const current = indexOf(location);
-  if (first === undefined || last === undefined || current === undefined) return false;
-  if (selection.start.side === selection.end.side) return location.side === selection.end.side && location.line >= Math.min(selection.start.line, selection.end.line) && location.line <= Math.max(selection.start.line, selection.end.line);
-  return current >= Math.min(first, last) && current <= Math.max(first, last);
 }

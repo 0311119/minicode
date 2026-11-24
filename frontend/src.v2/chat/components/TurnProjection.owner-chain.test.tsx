@@ -31,6 +31,7 @@ import { UserMessageCell } from "../cells/UserMessageCell";
 import { DiffCell } from "../cells/DiffCell";
 import { ToolCallCard } from "../tool-calls/ToolCallCard";
 import { buildRunReplayEvents, buildRunReplaySummary, buildRunTimelineItems } from "../tool-calls/ToolCallTimeline";
+import { submitEditedUserMessage } from "../editUserMessage";
 
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
@@ -40,7 +41,7 @@ const deferred = <T,>() => {
 const message = (id: string, role: ChatMessage["role"], content = ""): ChatMessage => ({
   id, role, content, timestamp: 1, artifacts: [],
 });
-const userCell: UserMessageCellState = { kind: "user_message", id: "user-a", content: "question", createdAt: 1 };
+const userCell: UserMessageCellState = { kind: "user_message", id: "user-a", content: "question", localComposerFormat: "plain", createdAt: 1 };
 const diffCell: DiffCellState = {
   kind: "diff", id: "shared-history-diff", status: "updated", collapsed: false, createdAt: 1,
   files: [{ path: "src/file.ts", patch: "diff --git a/src/file.ts b/src/file.ts\n@@ -1 +1 @@\n-old\n+new\n", additions: 1, deletions: 1 }],
@@ -66,7 +67,7 @@ beforeEach(() => {
     conversationId: "A", workingDirectory: "C:/A", messages: [message("user-a", "user", "question")],
     conversations: [{ id: "A", title: "任务 A", workspaceRoot: "C:/A", updatedAt: "2026-10-06" },
       { id: "B", title: "任务 B", workspaceRoot: "C:/B", updatedAt: "2026-10-06" }],
-    isStreaming: false, sideChats: {}, conversationMessages: {},
+    isStreaming: false, composerDraftsReady: true, sideChats: {}, conversationMessages: {},
     recallMessage: mocks.recall, requestGitChanges: mocks.requestGit,
   });
 });
@@ -76,29 +77,37 @@ afterEach(() => {
 });
 
 describe("turn actions and outcome ownership", () => {
-  it.each([true, false])("does not recall A or stop B after confirmation outlives A (B streaming=%s)", async (isStreaming) => {
-    const confirmation = deferred<boolean>();
-    mocks.showConfirm.mockReturnValue(confirmation.promise);
-    render(<UserMessageCell cell={userCell} conversationId="A" />);
-    fireEvent.click(screen.getByRole("button", { name: "撤回到输入框" }));
-    await waitFor(() => expect(mocks.showConfirm).toHaveBeenCalled());
+  it.each([true, false])("does not submit an unavailable A edit or stop B after navigation (B streaming=%s)", async (isStreaming) => {
+    render(<UserMessageCell cell={userCell} conversationId="A" turnId="turn-a" />);
+    expect(await screen.findByRole("button", { name: "编辑消息" })).toBeTruthy();
     act(() => useAppStore.setState({ conversationId: "B", isStreaming, messages: [message("user-a", "user", "another question")] }));
-    await act(async () => confirmation.resolve(true));
+    const onAccepted = vi.fn();
+    expect(await submitEditedUserMessage({ conversationId: "A", messageId: "user-a", turnId: "turn-a",
+      message: "obsolete A edit", userMessageFormat: "plain", onAccepted })).toBe(false);
+    expect(screen.queryByRole("button", { name: "编辑消息" })).toBeNull();
     expect(mocks.sendCommand).not.toHaveBeenCalled();
     expect(mocks.recall).not.toHaveBeenCalled();
+    expect(mocks.showConfirm).not.toHaveBeenCalled();
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(useAppStore.getState().messages[0].content).toBe("another question");
+    expect(useAppStore.getState().isStreaming).toBe(isStreaming);
   });
 
-  it("retains the matching active turn fence when recall requests a stop", async () => {
+  it("keeps the matching active turn running when inline editing is unavailable", async () => {
     useAppStore.setState({
       isStreaming: true,
       messages: [message("user-a", "user", "question"), { ...message("assistant-a", "assistant"), isStreaming: true, turnId: "turn-a" }],
     });
-    render(<UserMessageCell cell={userCell} conversationId="A" />);
-    fireEvent.click(screen.getByRole("button", { name: "撤回到输入框" }));
-    await waitFor(() => expect(mocks.sendCommand).toHaveBeenCalledWith({
-      type: "interrupt", conversation_id: "A", turn_id: "turn-a", message_id: "assistant-a",
-    }));
+    render(<UserMessageCell cell={userCell} conversationId="A" turnId="turn-a" />);
+    expect(await screen.findByText("question")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "编辑消息" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "撤回到输入框" })).toBeNull();
+    expect(await submitEditedUserMessage({ conversationId: "A", messageId: "user-a", turnId: "turn-a",
+      message: "cannot edit a running turn", userMessageFormat: "plain", onAccepted: vi.fn() })).toBe(false);
+    expect(mocks.sendCommand).not.toHaveBeenCalled();
     expect(mocks.recall).not.toHaveBeenCalled();
+    expect(useAppStore.getState()).toMatchObject({ isStreaming: true,
+      messages: [expect.anything(), expect.objectContaining({ id: "assistant-a", turnId: "turn-a", isStreaming: true })] });
   });
 
   it("does not dispatch a diff revert after the user confirms in another workspace", async () => {

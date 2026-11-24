@@ -17,7 +17,10 @@ const wire = vi.hoisted(() => ({ commands: [] as UserMessageCommand[], toast: vi
 vi.hoisted(() => Object.defineProperty(window, "matchMedia", { configurable: true,
   value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: "side-admission-session",
-  send: () => true, subscribe: () => () => {},
+  send: (command: ClientCommand) => {
+    if (command.type === "user_message") wire.commands.push(command);
+    return true;
+  }, subscribe: () => () => {},
 }) }));
 vi.mock("../composer/RichComposerEditor", async () => ({ RichComposerEditor: (await import("../../test/literal-composer-editor")).LiteralComposerEditor }));
 vi.mock("../composer/contextPayload", () => ({ buildContextPayload: vi.fn(async () => ""),
@@ -73,7 +76,6 @@ beforeEach(async () => {
     runtimeSession: null, turnDiffs: {}, followUpBehavior: "queue", sendShortcut: "enter" });
   await flushComposerDrafts(); await resetComposerDraftStorageForTests();
   registerWebSocketSender((command: ClientCommand) => {
-    if (command.type === "user_message") wire.commands.push(command);
     if (command.type === "conversation.create" || command.type === "conversation.delete") queueMicrotask(() => handleCommandResultEvent({
       type: "command.result", command: command.type, client_command_id: command.client_command_id, level: "success", message: "",
       data: { conversation_id: command.conversation_id, ...(command.type === "conversation.create" ? { side_chat_transcript: [] } : { deleted: true }) },

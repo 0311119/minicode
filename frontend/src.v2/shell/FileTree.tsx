@@ -7,7 +7,7 @@ import {
   MoreHorizontal,
   RefreshCw,
   Search,
-} from "lucide-react";
+} from "../lib/icons";
 import {
   listWorkspaceTree,
   writeWorkspaceFile,

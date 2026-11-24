@@ -1,7 +1,7 @@
 import { useI18n, type Translate } from "../i18n";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { FileCog, Play, RefreshCw, RotateCcw, Server, ShieldCheck, Square, X } from "lucide-react";
+import { FileCog, Play, RefreshCw, RotateCcw, Server, ShieldCheck, Square, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { isDesktop } from "../desktop/runtime";
 import { selectPreviewForConversation } from "../lib/preview-projection";

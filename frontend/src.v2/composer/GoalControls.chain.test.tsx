@@ -8,10 +8,11 @@ import { useAppStore } from "../stores";
 import { sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { showConfirm } from "../overlays/DialogService";
 import { pushToast } from "../overlays/ToastContainer";
-import { enterComposerGoalMode, prepareGoalEditor, readGoalEditor, submitComposerGoal, toggleGoalEditor, updateGoalEditor } from "./goal-state";
+import { enterComposerGoalMode, prepareGoalEditor, readGoalEditor, submitComposerGoal, toggleGoalEditor, updateGoalEditor, updateThreadGoal } from "./goal-state";
 import { translate } from "../i18n";
 import { emptyConversationWorkbenchState } from "../stores/ui-slice";
-import type { CommandResultEvent } from "../protocol/events";
+import type { CommandResultEvent, ServerEvent } from "../protocol/events";
+import { handleSessionEvent } from "../chat/sessionEvents";
 
 vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: vi.fn(() => ({
   matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(),
@@ -38,58 +39,11 @@ const pasteGoal = (editor: HTMLElement, text: string) => fireEvent.paste(editor,
 let serial = 0;
 let owner = "";
 const tr = (key: Parameters<typeof translate>[1], values?: Parameters<typeof translate>[2]) => translate("zh-CN", key, values);
-const reply = (id: string, text: string, status = "active"): CommandResultEvent => ({ type: "command.result", command: "goal",
-  level: "success", message: "Updated", data: { conversation_id: id, revision: 10,
+const reply = (id: string, text: string, status = "active", revision = 10): CommandResultEvent => ({ type: "command.result", command: "goal",
+  level: "success", message: "Updated", data: { conversation_id: id, revision,
     goal: text ? { text, status, id: `goal-${id}`, updated_at: new Date().toISOString() } : {} } });
 
-it("preserves formatted goal text and selection across reopening without creating composer mentions", async () => {
-  const goal = { text: "Saved objective", status: "paused" };
-  useAppStore.setState({ activeGoal: goal });
-  prepareGoalEditor(owner, goal);
-  const fence = String.fromCharCode(96).repeat(3);
-  const draft = `**核对界面**\n\n[源码](file:///tmp/goal.ts)\n\n${fence}ts\nconst value = 1;\n${fence}`;
-  updateGoalEditor(owner, { draft });
-  const close = vi.fn();
-  let view = render(<GoalPanel active onClose={close} />);
-  const editor = screen.getByRole("textbox", { name: "目标" });
-  expect(editor.querySelector("strong")?.textContent).toBe("核对界面");
-  expect(editor.querySelector("pre code")?.textContent).toBe("const value = 1;");
-  expect(editor.querySelector("a")?.getAttribute("href")).toBe("file:///tmp/goal.ts");
-  expect(editor.querySelector("[data-composer-reference]")).toBeNull();
-  const document = readGoalEditor(owner)!.document;
-  expect(document?.selection).toBeTruthy();
-  view.unmount();
-  prepareGoalEditor(owner, goal);
-  view = render(<GoalPanel active onClose={close} />);
-  expect(readGoalEditor(owner)?.document).toEqual(document);
-  expect(screen.getByRole("textbox", { name: "目标" }).querySelector("strong")?.textContent).toBe("核对界面");
-  fireEvent.click(screen.getByRole("button", { name: "保存" }));
-  await waitFor(() => expect(readGoalEditor(owner)?.busy).toBeNull());
-  expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
-    conversation_id: owner, text: draft, status: "active",
-  }), "goal");
-  expect(useAppStore.getState().draft).toBe("Keep the original draft");
-});
-
-it("keeps goal links as links when pasting and saves only the exact platform shortcut", async () => {
-  const goal = { text: "", status: "paused" };
-  useAppStore.setState({ activeGoal: goal });
-  prepareGoalEditor(owner, goal);
-  render(<GoalPanel active onClose={vi.fn()} />);
-  const editor = screen.getByRole("textbox", { name: "目标" });
-  pasteGoal(editor, "[源码](file:///tmp/goal.ts)");
-  expect(editor.querySelector("a")?.getAttribute("href")).toBe("file:///tmp/goal.ts");
-  expect(editor.querySelector("[data-composer-reference]")).toBeNull();
-  fireEvent.keyDown(editor, { key: "s", ctrlKey: true, shiftKey: true });
-  fireEvent.keyDown(editor, { key: "s", ctrlKey: true, isComposing: true });
-  expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
-  fireEvent.keyDown(editor, { key: "s", ctrlKey: true });
-  await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledOnce());
-  expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({ text: "[源码](file:///tmp/goal.ts)" }), "goal");
-});
-
 beforeEach(() => {
-  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
   const rect = new DOMRect(0, 0, 600, 80);
   Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [rect] });
   Object.defineProperty(Range.prototype, "getBoundingClientRect", { configurable: true, value: () => rect });
@@ -97,20 +51,23 @@ beforeEach(() => {
   vi.spyOn(window, "scrollBy").mockImplementation(() => {});
   owner = `goal-controls-${++serial}`;
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ plugins: [] }), { status: 200 })));
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
   useAppStore.setState({ conversationId: owner, workingDirectory: "C:/goal-workspace", draft: "Keep the original draft", goalMode: false,
     attachments: [], quotedMessage: null, selectedMentions: [], selectedSkills: [], allowedRemoteImageDomains: [],
     conversationWorkbenchStates: {}, workspaceComposerDrafts: {}, pendingConversationSwitchId: null, activeGoal: null,
     agentMode: "build", permissionMode: "auto", pendingAgentModeChanges: {}, pendingPermissionModeChanges: {}, latestAgentModeCommandIds: {},
-    isConnected: true, isStreaming: false, prMonitor: null, prStatusIssue: null, availableModels: [], currentModel: "fixture",
+    isConnected: true, isStreaming: false, reducedMotion: true, prMonitor: null, prStatusIssue: null, availableModels: [], currentModel: "fixture",
     runtimeCapabilities: null, rightStackTab: "tasks", rightPanelOpen: false, conversations: [] });
   vi.mocked(sendClientCommandAwaitResult).mockImplementation(async command => {
     if (command.type !== "conversation.goal.set") return { type: "command.result", command: command.type, level: "success", message: "Updated", data: {} };
     const state = useAppStore.getState();
     const text = command.action === "clear" ? "" : String(command.text || state.activeGoal?.text || "Goal");
-    return reply(String(command.conversation_id), text, command.action === "pause" ? "paused" : "active");
+    const status = command.action === "pause" ? "paused" : command.action === "resume" ? "active"
+      : command.status ?? state.activeGoal?.status ?? "active";
+    return reply(String(command.conversation_id), text, status);
   });
 });
-afterEach(() => { cleanup(); vi.clearAllMocks(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.clearAllMocks(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it("consumes goals=false across entries and existing views while retaining the actual goal and drafts", async () => {
   const goal = { text: "Saved objective", status: "active" };
@@ -236,12 +193,139 @@ it("requires the source replacement confirmation and retains the composer on rej
   expect(useAppStore.getState()).toMatchObject({ draft: "Keep the original draft", goalMode: true });
 });
 
-it.each(["budget_limited", "complete"])("does not offer a nonexistent resume control for %s", status => {
-  useAppStore.setState({ activeGoal: { text: "Actual goal", status } });
+it("retains the actual token budget without offering resume for a budget-limited goal", () => {
+  useAppStore.setState({ activeGoal: { text: "Actual goal", status: "budget_limited", tokenBudget: 100, tokensUsed: 45, timeUsedSeconds: 20 } });
   render(<GoalBar />);
   expect(screen.queryByRole("button", { name: tr("继续目标") })).toBeNull();
   expect(screen.getByRole("button", { name: "清除目标" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "编辑目标" })).toBeTruthy();
+  expect(screen.getByText("45 / 100")).toBeTruthy();
+  expect(screen.queryByText("20s")).toBeNull();
+});
+
+it("removes the completed goal rail while preserving the actual goal and its unsaved editor", async () => {
+  const goal = { text: "Saved objective", status: "active" };
+  useAppStore.setState({ activeGoal: goal });
+  prepareGoalEditor(owner, goal);
+  updateGoalEditor(owner, { draft: "My unsaved goal edit" });
+  const { container } = render(<GoalBar />);
+  expect(screen.getByRole("button", { name: "编辑目标" })).toBeTruthy();
+  act(() => useAppStore.setState({ activeGoal: { ...goal, status: "complete" } }));
+  await waitFor(() => expect(container.querySelector("[data-composer-rail]")).toBeNull());
+  expect(screen.queryByRole("button", { name: "编辑目标" })).toBeNull();
+  expect(useAppStore.getState()).toMatchObject({ activeGoal: { ...goal, status: "complete" }, draft: "Keep the original draft" });
+  expect(readGoalEditor(owner)).toMatchObject({ draft: "My unsaved goal edit", savedObjective: goal.text });
+  expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["paused", 46800, "13h"],
+  ["blocked", 46780, "12h 59m 40s"],
+  ["usage_limited", 86401, "1d 1s"],
+  ["paused", 0, "0s"],
+] as const)("shows persisted whole-second elapsed time for a %s goal", (status, timeUsedSeconds, duration) => {
+  useAppStore.setState({ activeGoal: { text: "Saved objective", status, timeUsedSeconds: timeUsedSeconds + .8,
+    tokenBudget: 100, tokensUsed: 45 } });
+  render(<GoalBar />);
+  expect(screen.getByText(duration)).toBeTruthy();
+  if (status === "blocked") expect(screen.getByText("目标已停滞")).toBeTruthy();
+  expect(screen.getByRole("button", { name: tr("继续目标") })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "暂停目标" })).toBeNull();
+  expect(screen.queryByText("45 / 100")).toBeNull();
+});
+
+it("updates active elapsed time from the goal receipt and stops ticking when paused", () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  vi.setSystemTime(new Date("2026-11-18T00:00:00.000Z"));
+  const goal = { text: "Live objective", status: "active", updatedAt: new Date().toISOString(), timeUsedSeconds: 5.4 };
+  useAppStore.setState({ activeGoal: goal });
+  render(<GoalBar />);
+  expect(screen.getByText("5s")).toBeTruthy();
+  act(() => vi.advanceTimersByTime(2000));
+  expect(screen.getByText("7s")).toBeTruthy();
+  act(() => useAppStore.setState({ activeGoal: { ...goal, status: "paused", timeUsedSeconds: 7.8 } }));
+  act(() => vi.advanceTimersByTime(2000));
+  expect(screen.getByText("7s")).toBeTruthy();
+});
+
+it.each([
+  ["paused", "resume", tr("继续目标")],
+  ["active", "clear", "清除目标"],
+] as const)("keeps the goal and drafts when its %s goal %s receipt fails", async (status, action, label) => {
+  const goal = { text: "Saved objective", status };
+  useAppStore.setState({ activeGoal: goal });
+  prepareGoalEditor(owner, goal);
+  updateGoalEditor(owner, { draft: "My unsaved goal edit" });
+  vi.mocked(sendClientCommandAwaitResult).mockResolvedValue({ type: "command.result", command: "goal", level: "error",
+    message: "Actual goal operation rejected", data: {} });
+  render(<GoalBar />);
+  fireEvent.click(screen.getByRole("button", { name: label }));
+  expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
+    type: "conversation.goal.set", conversation_id: owner, action,
+  }), "goal");
+  await waitFor(() => expect(pushToast).toHaveBeenCalledWith("Actual goal operation rejected", "error"));
+  expect(useAppStore.getState()).toMatchObject({ activeGoal: goal, draft: "Keep the original draft" });
+  expect(readGoalEditor(owner)).toMatchObject({ draft: "My unsaved goal edit", savedObjective: goal.text, busy: null });
+});
+
+it("projects the actual pending status receipt and prevents duplicate goal operations", async () => {
+  let finish!: (result: CommandResultEvent) => void;
+  class RunningCSSAnimation {
+    animationName = "spin";
+    playState = "running";
+    pending = false;
+    startTime = 37;
+    ready = Promise.resolve(this);
+  }
+  const animation = new RunningCSSAnimation();
+  const unobserve = vi.fn();
+  vi.stubGlobal("CSSAnimation", RunningCSSAnimation);
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(private callback: IntersectionObserverCallback) {}
+    observe(target: Element) {
+      Object.defineProperty(target, "getAnimations", { value: () => [animation] });
+      this.callback([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+    }
+    unobserve = unobserve;
+    disconnect() {}
+  });
+  const goal = { text: "Saved objective", status: "paused" };
+  useAppStore.setState({ activeGoal: goal });
+  vi.mocked(sendClientCommandAwaitResult).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const view = render(<GoalBar />);
+  const resume = screen.getByRole("button", { name: tr("继续目标") }) as HTMLButtonElement;
+  fireEvent.click(resume);
+  expect(resume.disabled).toBe(true);
+  expect(resume.querySelector("[data-loading-indicator] [data-source-icon='JJW2']")).toBeTruthy();
+  const loading = resume.querySelector("[data-loading-indicator]")!;
+  expect((screen.getByRole("button", { name: "清除目标" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "编辑目标" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(resume);
+  expect(sendClientCommandAwaitResult).toHaveBeenCalledOnce();
+  expect(useAppStore.getState().activeGoal).toEqual(goal);
+  await waitFor(() => expect(animation.startTime).toBe(0));
+  await act(async () => finish(reply(owner, goal.text)));
+  expect(screen.getByRole("button", { name: "暂停目标" })).toBeTruthy();
+  expect(view.container.querySelector("[data-loading-indicator]")).toBeNull();
+  expect(unobserve).toHaveBeenCalledWith(loading);
+});
+
+it("restores the goal rail after the composer hides it without clearing the goal or drafts", () => {
+  const goal = { text: "Saved objective", status: "blocked", timeUsedSeconds: 46780 };
+  const attachment = { id: "kept", name: "notes.txt", type: "text/plain", size: 0, status: "ready" as const };
+  useAppStore.setState({ activeGoal: goal, attachments: [attachment] });
+  prepareGoalEditor(owner, goal);
+  updateGoalEditor(owner, { draft: "My unsaved goal edit" });
+  const view = render(<GoalBar />);
+  expect(screen.getByRole("button", { name: tr("继续目标") })).toBeTruthy();
+  view.rerender(<GoalBar hidden />);
+  expect(screen.queryByRole("button", { name: tr("继续目标") })).toBeNull();
+  view.rerender(<GoalBar />);
+  expect(screen.getByText("12h 59m 40s")).toBeTruthy();
+  expect(screen.getByRole("button", { name: tr("继续目标") })).toBeTruthy();
+  expect(useAppStore.getState()).toMatchObject({ activeGoal: goal, draft: "Keep the original draft", attachments: [attachment] });
+  expect(readGoalEditor(owner)?.draft).toBe("My unsaved goal edit");
+  expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
 });
 
 it("edits in the actual goal panel, reverts locally, and saves through the owner-bound API", async () => {
@@ -273,6 +357,52 @@ it("keeps an unsaved goal editor draft when the source objective changes and its
   act(() => useAppStore.setState({ activeGoal: { text: "External objective", status: "active" } }));
   await waitFor(() => expect(close).toHaveBeenCalled());
   expect(readGoalEditor(owner)?.draft).toBe("My unsaved goal edit");
+});
+
+it("preserves formatted goal text and selection across reopening without creating composer mentions", async () => {
+  const goal = { text: "Saved objective", status: "paused" };
+  useAppStore.setState({ activeGoal: goal });
+  prepareGoalEditor(owner, goal);
+  const fence = String.fromCharCode(96).repeat(3);
+  const draft = `**核对界面**\n\n[源码](file:///tmp/goal.ts)\n\n${fence}ts\nconst value = 1;\n${fence}`;
+  updateGoalEditor(owner, { draft });
+  const close = vi.fn();
+  let view = render(<GoalPanel active onClose={close} />);
+  const editor = screen.getByRole("textbox", { name: "目标" });
+  expect(editor.querySelector("strong")?.textContent).toBe("核对界面");
+  expect(editor.querySelector("pre code")?.textContent).toBe("const value = 1;");
+  expect(editor.querySelector("a")?.getAttribute("href")).toBe("file:///tmp/goal.ts");
+  expect(editor.querySelector("[data-composer-reference]")).toBeNull();
+  const document = readGoalEditor(owner)!.document;
+  expect(document?.selection).toBeTruthy();
+  view.unmount();
+  prepareGoalEditor(owner, goal);
+  view = render(<GoalPanel active onClose={close} />);
+  expect(readGoalEditor(owner)?.document).toEqual(document);
+  expect(screen.getByRole("textbox", { name: "目标" }).querySelector("strong")?.textContent).toBe("核对界面");
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(readGoalEditor(owner)?.busy).toBeNull());
+  expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
+    conversation_id: owner, text: draft, status: "active",
+  }), "goal");
+  expect(useAppStore.getState().draft).toBe("Keep the original draft");
+});
+
+it("keeps goal links as links when pasting and saves only the exact platform shortcut", async () => {
+  const goal = { text: "", status: "paused" };
+  useAppStore.setState({ activeGoal: goal });
+  prepareGoalEditor(owner, goal);
+  render(<GoalPanel active onClose={vi.fn()} />);
+  const editor = screen.getByRole("textbox", { name: "目标" });
+  pasteGoal(editor, "[源码](file:///tmp/goal.ts)");
+  expect(editor.querySelector("a")?.getAttribute("href")).toBe("file:///tmp/goal.ts");
+  expect(editor.querySelector("[data-composer-reference]")).toBeNull();
+  fireEvent.keyDown(editor, { key: "s", ctrlKey: true, shiftKey: true });
+  fireEvent.keyDown(editor, { key: "s", ctrlKey: true, isComposing: true });
+  expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+  fireEvent.keyDown(editor, { key: "s", ctrlKey: true });
+  await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledOnce());
+  expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({ text: "[源码](file:///tmp/goal.ts)" }), "goal");
 });
 
 it("allows reopening an already completed goal and closes only when an open goal becomes complete", () => {
@@ -314,6 +444,14 @@ it.each(["paused", "blocked", "usage_limited", "complete"])("editor saving a %s 
   expect(close).not.toHaveBeenCalled();
 });
 
+it("composer goal submission explicitly reactivates its original saved owner", async () => {
+  useAppStore.setState({ activeGoal: { text: "Keep the original draft", status: "paused" }, goalMode: true });
+  await submitComposerGoal(tr);
+  expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
+    type: "conversation.goal.set", conversation_id: owner, action: "set", text: "Keep the original draft", status: "active",
+  }), "goal");
+  expect(useAppStore.getState()).toMatchObject({ activeGoal: { text: "Keep the original draft", status: "active" }, draft: "", goalMode: false });
+});
 
 it("keeps the unsaved editor and original goal after the real 4001-character rejection", async () => {
   const goal = { text: "Saved objective", status: "paused" };
@@ -331,4 +469,33 @@ it("keeps the unsaved editor and original goal after the real 4001-character rej
     savedAtMs, busy: null, pendingSourceObjective: null });
   expect(useAppStore.getState()).toMatchObject({ activeGoal: goal, draft: "Keep the original draft" });
   expect(screen.getByRole("textbox", { name: "目标" }).textContent).toBe(draft);
+});
+
+it("keeps composer goal text and attachments on a rejected save receipt", async () => {
+  const draft = "中".repeat(4001);
+  const attachment = { id: "kept", name: "notes.txt", type: "text/plain", size: 0, status: "ready" as const };
+  useAppStore.setState({ draft, attachments: [attachment], goalMode: true });
+  vi.mocked(sendClientCommandAwaitResult).mockResolvedValueOnce({ type: "command.result", command: "goal", level: "error",
+    message: "Goal exceeds the 4000-character limit.", data: { conversation_id: owner, goal: {} } });
+  await expect(submitComposerGoal(tr)).rejects.toThrow("4000-character");
+  expect(useAppStore.getState()).toMatchObject({ draft, attachments: [attachment], goalMode: true, activeGoal: null });
+});
+
+it.each(["set", "clear"] as const)("late %s receipt cannot regress a newer real goal.updated for the same owner", async action => {
+  let finish!: (result: CommandResultEvent) => void;
+  vi.mocked(sendClientCommandAwaitResult).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const goal = { text: "Original objective", status: "active" };
+  useAppStore.setState({ activeGoal: goal, conversations: [{ id: owner, title: "Goal owner", updatedAt: new Date().toISOString(),
+    revision: 9, goal }] });
+  const pending = updateThreadGoal(owner, action, action === "set" ? "First saved objective" : undefined, action === "set" ? "active" : undefined);
+  const buffer = () => ({ push: vi.fn(), flush: vi.fn(), destroy: vi.fn() });
+  expect(handleSessionEvent({ type: "goal.updated", conversation_id: owner, revision: 12, source: "model",
+    goal: { id: "actual-newer-goal", text: "Newer committed objective", status: "blocked", tokens_used: 73,
+      updated_at: new Date().toISOString() } } as ServerEvent,
+    { textStreamBuffer: buffer(), thinkingStreamBuffer: buffer() })).toBe(true);
+  finish(reply(owner, action === "clear" ? "" : "First saved objective", "active", 10));
+  await pending;
+  expect(useAppStore.getState().activeGoal).toMatchObject({ id: "actual-newer-goal", text: "Newer committed objective", status: "blocked", tokensUsed: 73 });
+  expect(useAppStore.getState().conversations[0]).toMatchObject({ revision: 12,
+    goal: { id: "actual-newer-goal", text: "Newer committed objective", status: "blocked", tokensUsed: 73 } });
 });

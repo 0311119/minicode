@@ -282,4 +282,34 @@ describe("ToolCallTimeline helpers", () => {
     expect(items).toEqual([]);
     expect(items.slice(1).map((item) => item.label).join(" ")).not.toContain("正在重新连接");
   });
+
+  it("formats view_image tool records with Codex imageView summaries", () => {
+    const message = {
+      id: "m-img-running",
+      role: "assistant",
+      content: "",
+      artifacts: [],
+      timestamp: 100,
+      toolCalls: [
+        {
+          id: "img-run",
+          name: "view_image",
+          args: { path: "a.png" },
+          status: "running",
+          startedAt: 100,
+        },
+        {
+          id: "img-done",
+          name: "view_image",
+          args: { paths: ["a.png", "b.png"] },
+          status: "success",
+          startedAt: 200,
+          finishedAt: 300,
+        },
+      ],
+    } as ChatMessage;
+
+    const items = buildRunTimelineItems([message], []);
+    expect(items.map((item) => item.label)).toEqual(["正在查看图像", "已查看 2 张图像"]);
+  });
 });

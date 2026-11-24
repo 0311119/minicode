@@ -1,3 +1,4 @@
+import { ProcessShimmer } from "../../components/ProcessShimmer";
 import { useEffect, useState } from "react";
 import { useAppStore } from "../../stores";
 import { useI18n } from "../../i18n";
@@ -23,6 +24,6 @@ export function ContextCompactionCell({ cell }: { cell: ContextCompactionCellSta
     <svg width={14} height={14} viewBox={contextCompactionIcon.viewBox} aria-hidden="true" fill="none">
       {contextCompactionIcon.paths.map((path, index) => <path key={index} d={path} fill="currentColor" />)}
     </svg>
-    <span className={cell.status === "running" ? "agent-loop-timeline-group-live-title" : undefined}>{t(title)}</span>
+    <ProcessShimmer active={cell.status === "running"}>{t(title)}</ProcessShimmer>
   </div>;
 }

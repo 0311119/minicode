@@ -57,7 +57,7 @@ const tryParseColor = (raw: string): Color | undefined => {
   return parse(raw);
 };
 
-describe("Phase A — design token property tests", () => {
+describe("Native desktop token contracts and property tests", () => {
   it("P1.1 token coverage: dark ≥ 32 distinct tokens across 5 prefixes", () => {
     const prefixes = ["--surface-", "--text-", "--border-", "--accent-", "--state-"];
     const counts: Record<string, number> = {};

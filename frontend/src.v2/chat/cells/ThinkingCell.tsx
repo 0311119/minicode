@@ -1,3 +1,4 @@
+import { ProcessShimmer } from "../../components/ProcessShimmer";
 import { memo } from "react";
 import { MarkdownRenderer } from "../messages/MarkdownRenderer";
 import type { ThinkingCellState } from "./cellTypes";
@@ -35,7 +36,9 @@ export const ThinkingCell = memo(function ThinkingCell({
       data-streaming={streaming ? "true" : "false"}
       data-processing={streaming && (summary || transient) ? "true" : undefined}
     >
-      <MarkdownRenderer content={content} isStreaming={streaming} conversationId={conversationId} workspaceRoot={workspaceRoot} knownFilePaths={knownFilePaths} />
+      {transient || summary
+        ? <ProcessShimmer active={streaming}>{content}</ProcessShimmer>
+        : <MarkdownRenderer content={content} isStreaming={streaming} conversationId={conversationId} workspaceRoot={workspaceRoot} knownFilePaths={knownFilePaths} />}
     </div>
   );
 });

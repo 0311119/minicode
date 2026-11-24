@@ -204,6 +204,7 @@ data/worktree-snapshots/
 /docs/*ledger*.md
 /docs/validation-*.md
 desktop/dictation-runtime/
+desktop/appshot-runtime/
 
 # Local workstation and review files
 .DS_Store

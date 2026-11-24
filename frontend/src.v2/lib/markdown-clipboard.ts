@@ -14,6 +14,22 @@ const copyAttributes: Record<string, string[]> = {
   TD: ["colspan", "rowspan"], TH: ["colspan", "rowspan"], TIME: ["datetime"],
 };
 
+// vpGo.c → Z8fU.l → ZIaK.cx: citations copy as actual path/line text.
+export function normalizePromptClipboardText(prompt: string): string {
+  return prompt.replace(/【([^†】\n]+)†L(\d+)(?:-L(\d+))?】/g, (citation, encoded: string, start: string, end?: string) => {
+    const value = encoded.trim();
+    const explicit = value.startsWith("F:");
+    const raw = explicit ? value.slice(2).trim() : value;
+    let path: string;
+    try { path = decodeURI(raw); } catch { path = raw; }
+    const absolute = path.startsWith("/") && !path.startsWith("//") || /^[A-Za-z]:[\\/]/.test(path)
+      || /^\\\\[^\\]+\\[^\\]+/.test(path) || /^\/\/[^/]+\/[^/]+/.test(path);
+    if (explicit ? !path.length : !absolute) return citation;
+    const first = Number.parseInt(start, 10), last = end === undefined ? undefined : Number.parseInt(end, 10);
+    return last !== undefined && last !== first ? `${path}:${first}-${last}` : first === 1 ? path : `${path}:${first}`;
+  });
+}
+
 export function readMarkdownClipboard(root: HTMLElement): MarkdownClipboard | null {
   const range = root.ownerDocument.createRange();
   range.selectNodeContents(root);
@@ -55,6 +71,7 @@ function copyRange(original: Range): MarkdownClipboard | null {
     return { "text/plain": value, "text/html": "<p></p>".repeat(value.length) };
   }
   const clone = range.cloneContents();
+  preserveRenderedLineBreaks(range, clone);
   for (const math of clone.querySelectorAll(".katex")) {
     const annotation = math.querySelector('annotation[encoding="application/x-tex"]');
     if (!annotation) continue;
@@ -86,6 +103,32 @@ function copyRange(original: Range): MarkdownClipboard | null {
     math.textContent = latexText(math.getAttribute(mathSource) ?? "", math.getAttribute(mathDisplay) === "true");
   }
   return { "text/plain": plain, "text/html": html.innerHTML };
+}
+
+function preserveRenderedLineBreaks(range: Range, clone: DocumentFragment): void {
+  const doc = clone.ownerDocument;
+  const originals = doc.createNodeIterator(range.commonAncestorContainer, NodeFilter.SHOW_TEXT);
+  const copies = doc.createNodeIterator(clone, NodeFilter.SHOW_TEXT);
+  const lineBreaks = new Map<Node, string[]>();
+  for (let copied = copies.nextNode(); copied; copied = copies.nextNode()) {
+    let original = originals.nextNode();
+    while (original && !range.intersectsNode(original)) original = originals.nextNode();
+    const parent = original?.parentElement;
+    const text = copied.nodeValue;
+    if (parent && text?.includes("\n")
+      && !parent.closest(`pre, [${mathSource}], [data-markdown-copy="code-block"], [data-markdown-copy="inline-code"], [data-markdown-copy="blank-lines"]`)
+      && ["pre", "pre-wrap", "pre-line", "break-spaces"].includes(doc.defaultView!.getComputedStyle(parent).whiteSpace)) {
+      lineBreaks.set(copied, text.split("\n"));
+    }
+  }
+  for (const [node, lines] of lineBreaks) {
+    const fragment = doc.createDocumentFragment();
+    lines.forEach((line, index) => {
+      if (index > 0) fragment.append(doc.createElement("br"));
+      fragment.append(line);
+    });
+    node.parentNode!.replaceChild(fragment, node);
+  }
 }
 
 function appendSemantic(parent: Node, node: Node, doc: Document): void {

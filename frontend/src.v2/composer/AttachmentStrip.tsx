@@ -1,6 +1,5 @@
 import { useI18n, type Translate } from "../i18n";
-import { LoaderCircle, RotateCcw, TriangleAlert, X } from "lucide-react";
-import { Folder } from "../lib/icons";
+import { Folder, LoaderCircle, RotateCcw, TriangleAlert, X } from "../lib/icons";
 import { fileIcon } from "../lib/file-icons";
 import { useAppStore } from "../stores";
 import type { ComposerAttachment } from "../stores/types";

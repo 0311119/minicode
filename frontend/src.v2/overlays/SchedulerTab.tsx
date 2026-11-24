@@ -1,6 +1,6 @@
 import { useI18n, type Translate } from "../i18n";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { CalendarClock, History, MessageSquareText, Play, Plus, RotateCcw, Square, Trash2 } from "lucide-react";
+import { CalendarClock, History, MessageSquareText, Play, Plus, RotateCcw, Square, Trash2 } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { commandResultSucceeded, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import type { ClientCommand } from "../protocol/events";
@@ -323,7 +323,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
       {listState === "loading" && <p role="status">{tr("正在读取定时任务…")}</p>}
       {listError && <div role="alert" className="settings-page-note">
         {listState === "error" ? tr("读取定时任务失败：") : ""}{listError}
-        {listState === "error" && <button type="button" style={secondaryActionStyle}
+        {listState === "error" && <button type="button" className="settings-inline-action" style={secondaryActionStyle}
           onClick={() => setRefreshVersion((version) => version + 1)}>{tr("重试")}</button>}
       </div>}
       {scheduledTasks.length > 0 && (
@@ -351,7 +351,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
                   tr("{v0}定时任务：{v1}", { v0: t.enabled ? tr("已停用") : tr("已启用"), v1: t.name }),
                 )}
                 disabled={Boolean(pendingTaskActions[t.id])}
-                className="px-1.5 py-0.5 text-[11px]"
+                className="settings-inline-action px-1.5 py-0.5 text-[11px]"
                 style={secondaryActionStyle}
               >
                 {pendingTaskActions[t.id] === "scheduler.toggle" ? tr("处理中…") : t.enabled ? tr("停用") : tr("启用")}
@@ -515,7 +515,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
           <button
             onClick={() => void addTask()}
             disabled={!newTaskName.trim() || !newTaskPrompt.trim() || !effectiveSchedule.trim() || addingTask || !conversationId || !workingDirectory}
-            style={{ ...secondaryActionStyle, display: "inline-flex", alignItems: "center", gap: 7 }}
+            className="settings-inline-action" style={{ ...secondaryActionStyle, display: "inline-flex", alignItems: "center", gap: 7 }}
           >
             <Plus size={14} /> {addingTask ? tr("正在保存…") : editingTaskId ? tr("保存修改") : tr("添加")}
           </button>

@@ -38,7 +38,7 @@ it("renders only server-declared providers and creates the selected official con
 });
 
 it("shows installation guidance without suggesting an uninstalled connection is authenticated", async () => {
-  fixture.fetch.mockResolvedValue(response({ providers, connections: [{ ...connection, runtime: { available: false }, auth: { status: "signed_out" } }] }));
+  fixture.fetch.mockResolvedValue(response({ providers, connections: [{ ...connection, state: "not_installed", runtime: { available: false }, auth: { status: "signed_out" } }] }));
   render(<OfficialAgentsSettings active />); await screen.findByText("未安装"); await expandAccount();
   expect(screen.queryByRole("button", { name: "登录", exact: true })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "安装指南" }));
@@ -91,12 +91,48 @@ it("does not delete after a late confirmation from a deactivated page", async ()
   fixture.fetch.mockImplementation(async () => response({ providers, connections: [connection] }));
   const view = render(<OfficialAgentsSettings active />); await screen.findByText("尚未验证"); await expandAccount();
   fireEvent.click(screen.getByRole("button", { name: "编辑", exact: true }));
-  fireEvent.click(screen.getByRole("button", { name: "移除", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "移除 Work account", exact: true }));
   const dialog = await screen.findByRole("dialog", { name: "移除官方智能体账号？" });
   view.rerender(<OfficialAgentsSettings active={false} />);
   fireEvent.click(within(dialog).getByRole("button", { name: "移除", exact: true }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(writes()).toHaveLength(0);
+});
+
+it("keeps an unverified installation distinct from a completed missing-binary probe", async () => {
+  fixture.fetch.mockResolvedValue(response({ providers, connections: [{ ...connection, state: "unverified", runtime: { available: false } }] }));
+  render(<OfficialAgentsSettings active />); await expandAccount();
+  expect(screen.getByText("尚未验证")).toBeTruthy();
+  expect(screen.queryByText("未安装")).toBeNull();
+  expect(screen.queryByRole("button", { name: "安装指南" })).toBeNull();
+  expect(screen.getByRole("button", { name: "验证连接" })).toHaveProperty("disabled", false);
+});
+
+it("removes a collapsed account while its native login is pending", async () => {
+  const pending = { ...connection, state: "checking", operation: { id: "pending-login", type: "login", status: "pending" } };
+  fixture.fetch.mockImplementation(async (_url, init) => init?.method === "DELETE" ? response({ removed: true }) : response({ providers, connections: [pending] }));
+  render(<OfficialAgentsSettings active />);
+  const row = await screen.findByRole("button", { name: "Work account", exact: true });
+  expect(row).toHaveProperty("ariaExpanded", "false");
+  const remove = screen.getByRole("button", { name: "移除 Work account", exact: true });
+  expect(remove).toHaveProperty("disabled", false);
+  fireEvent.click(remove);
+  const dialog = await screen.findByRole("dialog", { name: "移除官方智能体账号？" });
+  expect(dialog.textContent).toContain("已有对话记录和本机登录资料会保留");
+  fireEvent.click(within(dialog).getByRole("button", { name: "移除", exact: true }));
+  await screen.findByText("尚未添加官方智能体账号。");
+  expect(writes()).toHaveLength(1);
+  expect(writes()[0][0].pathname).toBe("/api/official-agents/account-1");
+  expect(writes()[0][1].method).toBe("DELETE");
+});
+
+it("shows the bound account separately from whether its connection is enabled", async () => {
+  fixture.fetch.mockResolvedValue(response({ providers, connections: [{ ...connection, state: "disabled", enabled: false, auth: { status: "signed_in" }, can_run: false }] }));
+  render(<OfficialAgentsSettings active currentConnectionId="account-1" />); await expandAccount();
+  expect(screen.getByText("当前对话")).toBeTruthy();
+  expect(screen.getByText("已停用")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "用于新对话" })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("switch", { name: "启用 Work account" })).toHaveProperty("ariaChecked", "false");
 });
 
 it("keeps unknown server failures visible without claiming sign-in success", async () => {

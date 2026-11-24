@@ -1,10 +1,10 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AssistantMarkdownCell } from "./AssistantMarkdownCell";
 import type { AssistantMarkdownCellState } from "./cellTypes";
-import { useAppStore } from "../../stores";
+import { useAppStore, waitComposerDraftRecovery } from "../../stores";
 
 const { sendMock, openPathMock, revealPathMock, openArtifactPreviewMock, openWorkspaceFilePreviewMock, transport } = vi.hoisted(() => {
   Object.defineProperty(globalThis, "matchMedia", {
@@ -35,7 +35,8 @@ vi.mock("../../hooks/useWebSocket", () => ({
   getWebSocket: () => ({ send: sendMock, sessionId: transport.sessionId }),
 }));
 
-vi.mock("../../protocol/ws-outbox", () => ({
+vi.mock("../../protocol/ws-outbox", async original => ({
+  ...await original<typeof import("../../protocol/ws-outbox")>(),
   sendClientCommand: sendMock,
   sendClientCommandAwaitResult: async (command: { type: string }) => {
     sendMock(command);
@@ -49,6 +50,7 @@ vi.mock("../../desktop/runtime", () => ({
   revealPath: revealPathMock,
   isDesktop: () => false,
   desktop: () => undefined,
+  runtime: () => undefined,
 }));
 
 vi.mock("../openAttachmentPreview", () => ({
@@ -62,7 +64,11 @@ vi.mock("../../overlays/DialogService", () => ({
 
 const originalOpenEditorFile = useAppStore.getState().openEditorFile;
 const originalSetRightStackTab = useAppStore.getState().setRightStackTab;
-beforeEach(() => { transport.sessionId = "session-image-test"; useAppStore.setState({ appMode: "chat" }); });
+beforeEach(async () => {
+  await waitComposerDraftRecovery();
+  transport.sessionId = "session-image-test";
+  useAppStore.setState({ appMode: "chat" });
+});
 
 afterEach(() => {
   cleanup();
@@ -397,7 +403,7 @@ describe("AssistantMarkdownCell image generation", () => {
     expect(screen.getByRole("button", { name: "复制回复" })).toBeTruthy();
   });
 
-  it("keeps the retried image URL in the lightbox and renews it after reconnect", () => {
+  it("keeps the retried image URL in the lightbox and renews it after reconnect", async () => {
     useAppStore.setState({ conversationId: "image-retry-owner", isConnected: true });
     render(<AssistantMarkdownCell conversationId="image-retry-owner" cell={cell({ artifacts: [{
       artifactId: "image-retry", kind: "image", mediaType: "image/png", summary: "Image" }], })} />);
@@ -406,16 +412,18 @@ describe("AssistantMarkdownCell image generation", () => {
     const image = screen.getByRole("img", { name: "图片" });
     expect(image.getAttribute("src")).toContain("preview_retry=1");
     fireEvent.load(image); fireEvent.click(screen.getByRole("button", { name: "查看图片大图" }));
-    expect(screen.getByRole("dialog", { name: "图片大图" }).querySelector("img")?.getAttribute("src")).toBe(image.getAttribute("src"));
+    const openedDialog = await screen.findByRole("dialog", { name: "图片预览" });
+    expect(within(openedDialog).getByRole("img").getAttribute("src")).toBe(image.getAttribute("src"));
     act(() => useAppStore.setState({ isConnected: false }));
-    expect(screen.queryByRole("dialog", { name: "图片大图" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull();
     transport.sessionId = "session-image-restored";
     act(() => useAppStore.setState({ isConnected: true }));
-    const restored = screen.getByRole("dialog", { name: "图片大图" }).querySelector("img")?.getAttribute("src");
+    const restoredDialog = await screen.findByRole("dialog", { name: "图片预览" });
+    const restored = within(restoredDialog).getByRole("img").getAttribute("src");
     expect(restored).toContain("preview_retry=1");
     expect(restored).toContain("session_id=session-image-restored");
     expect(restored).not.toContain("session_id=session-image-test");
-    fireEvent.click(screen.getByRole("button", { name: "关闭大图" }));
+    fireEvent.click(within(restoredDialog).getByRole("button", { name: "关闭图片预览" }));
   });
 
   it("renders an embedded artifact once while preserving another unreferenced image", () => {
@@ -464,7 +472,7 @@ describe("AssistantMarkdownCell image generation", () => {
     expect(screen.getByRole("img", { name: "图片" })).toBeTruthy();
   });
 
-  it("replaces the mask with the complete live image artifact", () => {
+  it("replaces the mask with the complete live image artifact", async () => {
     const dataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     render(
       <AssistantMarkdownCell
@@ -495,12 +503,13 @@ describe("AssistantMarkdownCell image generation", () => {
     expect(openArtifactPreviewMock).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "查看图片大图" }));
-    expect(screen.getByRole("dialog", { name: "图片大图" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "关闭大图" }));
-    expect(screen.queryByRole("dialog", { name: "图片大图" })).toBeNull();
+    const dialog = await screen.findByRole("dialog", { name: "图片预览" });
+    expect(dialog).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭图片预览" }));
+    expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull();
   });
 
-  it("loads a cold-history generated image inline through the owner-scoped HTTP resource", () => {
+  it("loads a cold-history generated image inline through the owner-scoped HTTP resource", async () => {
     useAppStore.setState({ conversationId: "conv-history-image", isConnected: true });
     render(
       <AssistantMarkdownCell
@@ -527,7 +536,7 @@ describe("AssistantMarkdownCell image generation", () => {
     fireEvent.load(image);
     expect(screen.getByRole("button", { name: "查看大图" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "查看图片大图" }));
-    expect(screen.getByRole("dialog", { name: "图片大图" })).toBeTruthy();
+    expect(await screen.findByRole("dialog", { name: "图片预览" })).toBeTruthy();
   });
 
   it("renders the generated image between the provider intro and completion text", () => {

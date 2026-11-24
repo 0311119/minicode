@@ -1,4 +1,3 @@
-import { openNewSideChat } from "../chat/openSideChat";
 import { BrowserTab as BrowserTabFace, type BrowserTabSummary } from "./BrowserTab";
 export type { BrowserTabSummary } from "./BrowserTab";
 import { useI18n } from "../i18n";
@@ -8,7 +7,6 @@ import {
   ArrowUp,
   Bug,
   Crosshair,
-  Download,
   ExternalLink,
   FileDiff,
   FolderOpen,
@@ -27,12 +25,14 @@ import {
   Trash2,
   TerminalSquare,
   X,
-} from "lucide-react";
+} from "../lib/icons";
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { ContextMenu } from "../components/ContextMenu";
 import { usePanelVisible } from "../shell/panelVisibility";
 import {
+  browserHistorySearch,
+  desktop,
   embeddedBrowserActivate,
   embeddedBrowserCapture,
   embeddedBrowserClose,
@@ -46,6 +46,7 @@ import {
   onEmbeddedBrowserEvent,
   onEmbeddedBrowserSettingsChanged,
   openExternal,
+  type BrowserHistoryVisit,
   type EmbeddedBrowserState,
 } from "../desktop/runtime";
 import { parseHttpUrl, parseLocalFileUrl } from "../lib/network-target";
@@ -55,7 +56,8 @@ import { BrandIcon } from "../components/BrandIcon";
 import { SelectMenu } from "../components/SelectMenu";
 import { useAppStore } from "../stores";
 import { useTurnChanges } from "../chat/useTurnChanges";
-import { openArtifactPreview, openWorkspaceFilePreview } from "../chat/openAttachmentPreview";
+import { openArtifactPreview, openAttachmentPreview, openWorkspaceFilePreview } from "../chat/openAttachmentPreview";
+import { openNewSideChat } from "../chat/openSideChat";
 import { NewTabRecents, type NewTabRecentArtifact } from "./NewTabRecents";
 import { sendChatMessage } from "../chat/sendChatMessage";
 import { captureSteerTurnId } from "../lib/steer-command";
@@ -65,7 +67,7 @@ import {
 } from "../chat/openWebInBrowser";
 import "./BrowserPanel.css";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
-import { BrowserDeviceToolbar, BrowserDeviceResizeHandles, browserDeviceLayout, BrowserDownloads, BrowserFindBar, BrowserPageActions, BrowserSiteInfo, DEFAULT_DEVICE_VIEWPORT, type BrowserDeviceLayout, type BrowserDeviceViewport } from "./BrowserPageActions";
+import { BrowserDeviceToolbar, BrowserDeviceResizeHandles, browserDeviceLayout, BrowserFindBar, BrowserPageActions, BrowserSiteInfo, DEFAULT_DEVICE_VIEWPORT, type BrowserDeviceLayout, type BrowserDeviceViewport } from "./BrowserPageActions";
 import { captureBrowserAnnotationAttachments } from "./browser-annotation-capture";
 import { liveConversationWorkbenchState } from "../stores/ui-slice";
 import { pushToast } from "../overlays/ToastContainer";
@@ -87,10 +89,60 @@ interface BrowserTab {
 
 type InspectorKind = "console" | "network";
 
-const RENDERER_OVERLAYS = '[role="menu"], [role="listbox"], [role="dialog"], [role="tooltip"]';
+const RENDERER_OVERLAYS = '[role="menu"], [role="listbox"], [role="dialog"], .toast-container';
 const COMPOSER_REGION = ".workbench-primary .chat-pane-composer-region";
 const SIDEBAR_RESIZE_TARGET = ".mc-sidebar-right-resize-target";
 const RENDERER_BOUNDS_ELEMENTS = `${RENDERER_OVERLAYS}, ${COMPOSER_REGION}, ${SIDEBAR_RESIZE_TARGET}`;
+const DISMISSED_SITES_STORAGE_KEY = "minicode.browserDismissedSites";
+
+interface SuggestedBrowserSite {
+  origin: string;
+  url: string;
+  label: string;
+  score: number;
+  lastVisit: number;
+}
+
+const readDismissedSites = (): string[] => {
+  try {
+    const raw = localStorage.getItem(DISMISSED_SITES_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+};
+
+const summarizeSuggestedSites = (visits: BrowserHistoryVisit[], dismissed: string[]): SuggestedBrowserSite[] => {
+  const hidden = new Set(dismissed);
+  const grouped = new Map<string, SuggestedBrowserSite>();
+  for (const visit of visits) {
+    let parsed: URL;
+    try {
+      parsed = new URL(visit.url);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+    const origin = parsed.origin;
+    if (hidden.has(origin)) continue;
+    const label = (visit.title || "").trim() || parsed.hostname.replace(/^www\./, "");
+    const existing = grouped.get(origin);
+    if (!existing) {
+      grouped.set(origin, { origin, url: visit.url, label, score: 1, lastVisit: visit.visitTime });
+      continue;
+    }
+    existing.score += 1;
+    if (visit.visitTime > existing.lastVisit) {
+      existing.lastVisit = visit.visitTime;
+      existing.url = visit.url;
+      if ((visit.title || "").trim()) existing.label = visit.title.trim();
+    }
+  }
+  return Array.from(grouped.values())
+    .sort((left, right) => right.score - left.score || right.lastVisit - left.lastVisit)
+    .slice(0, 8);
+};
 
 const navigateTabList = (event: KeyboardEvent<HTMLDivElement>) => {
   if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -200,7 +252,7 @@ export interface BrowserPanelProps {
 }
 
 export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(function BrowserPanel({ externalTabs = false, onTabsChanged, onTabClosed, onLastTabClosed }, ref) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { preferences } = useDesktopPreferences();
   const [addressFocused, setAddressFocused] = useState(false);
   const serverConversationId = useAppStore((state) => state.conversationId) || "";
@@ -208,7 +260,6 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const conversationId = useAppStore(browserOwnerId);
   const pendingConversationSwitchId = useAppStore((state) => state.pendingConversationSwitchId);
   const shortcutBindings = useAppStore((state) => state.shortcutBindings);
-  const [terminalMenuAnchor, setTerminalMenuAnchor] = useState<HTMLButtonElement | null>(null);
   const rightStackTab = useAppStore((state) => state.rightStackTab);
   const browserVisible = usePanelVisible();
   const browserVisibleRef = useRef(browserVisible);
@@ -230,15 +281,12 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const [annotationDrafts, setAnnotationDrafts] = useState<Record<string, AnnotationDraft>>({});
   const [feedbackSubmittingPage, setFeedbackSubmittingPage] = useState<string | null>(null);
   const [feedbackStatus, setFeedbackStatus] = useState<Record<string, string>>({});
+  const [savedAnnotationPreviews, setSavedAnnotationPreviews] = useState<Record<string, { artifactId: string; name: string; mediaType?: string; conversationId: string }>>({});
+  const [dismissedSites, setDismissedSites] = useState<string[]>(() => readDismissedSites());
+  const [historyVisits, setHistoryVisits] = useState<BrowserHistoryVisit[]>([]);
   const [feedbackBusyBehavior, setFeedbackBusyBehavior] = useState<"queue" | "steer">("queue");
   const [pickerMode, setPickerMode] = useState<"element" | "region" | null>(null);
   const [moreMenuPosition, setMoreMenuPosition] = useState<{ x: number; y: number } | null>(null);
-  const [downloadsOpen, setDownloadsOpen] = useState(false);
-  useEffect(() => {
-    const openDownloads = () => setDownloadsOpen(true);
-    window.addEventListener("browser:downloads", openDownloads);
-    return () => window.removeEventListener("browser:downloads", openDownloads);
-  }, []);
   const [inspectorPage, setInspectorPage] = useState<string | null>(null);
   const [inspectorKind, setInspectorKind] = useState<InspectorKind>("console");
   const [diagnostics, setDiagnostics] = useState<BrowserDiagnosticItem[]>([]);
@@ -261,6 +309,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const [settingsPage, setSettingsPage] = useState<string | null>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const deviceResizeActive = useRef(false);
+  const [deviceDimensionsRevision, setDeviceDimensionsRevision] = useState(0);
   const [deviceFrame, setDeviceFrame] = useState<{ id: string; owner: string; layout: BrowserDeviceLayout } | null>(null);
   const activeDeviceLayout = deviceFrame?.id === activeId && deviceFrame.owner === conversationId ? deviceFrame.layout : null;
   const occlusion = useRef<{ id: string; owner: string; url: string; ready: boolean } | null>(null);
@@ -312,6 +361,30 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const annotationDraft = annotationDrafts[pageKey] ?? EMPTY_ANNOTATION_DRAFT;
   const { open: annotationOpen, note: annotationNote, selector: annotationSelector, pickedElement } = annotationDraft;
   const pickedElements = annotationDraft.elements ?? (pickedElement ? [pickedElement] : []);
+  const savedAnnotationPreview = savedAnnotationPreviews[pageKey] ?? null;
+  const suggestedSites = useMemo(
+    () => summarizeSuggestedSites(historyVisits, dismissedSites),
+    [historyVisits, dismissedSites],
+  );
+  useEffect(() => {
+    if (!isDesktop() || !browserVisible || activeTab?.url) return;
+    if (typeof desktop()?.browser?.history !== "function") return;
+    let cancelled = false;
+    void Promise.resolve(browserHistorySearch({ source: "all" }))
+      .then((visits) => {
+        if (!cancelled && Array.isArray(visits)) setHistoryVisits(visits);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [browserVisible, activeTab?.url, conversationId]);
+  const dismissSuggestedSite = (origin: string) => {
+    setDismissedSites((current) => {
+      if (current.includes(origin)) return current;
+      const next = [...current, origin];
+      try { localStorage.setItem(DISMISSED_SITES_STORAGE_KEY, JSON.stringify(next)); } catch {}
+      return next;
+    });
+  };
   const visibleDiagnostics = diagnostics.filter((item) => {
     const isError = inspectorKind === "console" ? item.level === 3 || item.level === "error" : Boolean(item.error) || (item.statusCode ?? 0) >= 400;
     return (diagnosticFilter !== "errors" || isError)
@@ -495,8 +568,9 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       if (occlusion.current?.id !== id || occlusion.current.owner !== owner || occlusion.current.url !== url) {
         const pending = { id, owner, url, ready: false };
         occlusion.current = pending;
-        // Capture the same visible native owner before yielding it to the
-        // renderer. This image is only an in-memory composition surface.
+        // Capture the same visible native owner while immediately yielding the
+        // native view below renderer overlays so live Chromium never leaks over
+        // menus, dialogs, or toasts while PNG capture completes.
         void embeddedBrowserCapture({ id, conversationId: owner, expectedUrl: url }).then(capture => {
           if (occlusion.current === pending) setOccludedSnapshot({ id, owner, url, src: `data:${capture.mimeType};base64,${capture.data}`,
             height: stage.height, token: pending });
@@ -504,12 +578,8 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           if (occlusion.current !== pending) return;
           pushToast(String(error), "error");
           pending.ready = true;
-          syncBounds();
         });
       }
-      // The image load event yields the native surface only after its actual
-      // pixels can be painted. Closing the overlay invalidates this request.
-      if (!occlusion.current.ready) return;
     } else if (occlusion.current) {
       occlusion.current = null;
       setOccludedSnapshot(null);
@@ -526,7 +596,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   }, []);
   useLayoutEffect(() => { syncBounds(); }, [browserVisible, syncBounds]);
   useEffect(() => { syncBounds(); }, [viewport, floatingComposerVisible, syncBounds]);
-  const setDeviceResizeActive = useCallback((active: boolean) => { deviceResizeActive.current = active; syncBounds(); }, [syncBounds]);
+  const setDeviceResizeActive = useCallback((active: boolean) => { if (active) setDeviceDimensionsRevision(revision => revision + 1); deviceResizeActive.current = active; syncBounds(); }, [syncBounds]);
 
   const reconcileNativeTab = useCallback(async (tabId: string): Promise<boolean> => {
     const owner = ownerRef.current;
@@ -635,6 +705,14 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     overlayObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-resizing"] });
     window.addEventListener("resize", syncBounds);
     document.addEventListener("scroll", syncBounds, true);
+    // Overlays and the panel that holds this surface are first measured as
+    // they mount, part-way through an entrance. The settled rectangles place
+    // the native page and decide whether it yields.
+    const settleOverlay = (event: AnimationEvent) => {
+      const animated = event.target as HTMLElement;
+      if (overlaysRef.current.has(animated) || animated.contains(element)) syncBounds();
+    };
+    document.addEventListener("animationend", settleOverlay, true);
     const animationFrame = window.requestAnimationFrame(syncBounds);
     return () => {
       observer.disconnect();
@@ -642,6 +720,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       overlaysRef.current.clear();
       window.removeEventListener("resize", syncBounds);
       document.removeEventListener("scroll", syncBounds, true);
+      document.removeEventListener("animationend", settleOverlay, true);
       window.cancelAnimationFrame(animationFrame);
     };
   }, [browserHydrated, syncBounds]);
@@ -747,6 +826,15 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       }
       if (event.type === "closed") {
         removeClosedTab(event.id);
+        return;
+      }
+      if (event.type === "pointer-down") {
+        if (event.id === activeIdRef.current) {
+          setMoreMenuPosition(null);
+          setSettingsPage(null);
+          if (document.activeElement === addressRef.current) addressRef.current?.blur();
+          document.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+        }
         return;
       }
       if (event.type === "new-tab-request" && event.requestedUrl) {
@@ -887,8 +975,11 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       }
       if (request.kind === "new") {
         const placeholder = tabsRef.current.find(tab => tab.id === placeholderTab.current && !tab.url);
-        if (placeholder) { setActiveId(placeholder.id); placeholderTab.current = ""; }
-        else openTab();
+        if (placeholder) {
+          setActiveId(placeholder.id);
+          placeholderTab.current = "";
+          addressRef.current?.focus();
+        } else openTab();
         return;
       }
       if (request.kind === "resume") {
@@ -1013,6 +1104,13 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     setFeedbackSubmittingPage(submittedPage);
     try {
       const captured = await captureBrowserAnnotationAttachments({ conversationId: owner, workspaceRoot, targetId: activeTab.id, url: activeTab.url, elements: pickedElements });
+      const firstCaptured = captured.composerAttachments.find((item) => Boolean(item.artifactId));
+      if (firstCaptured?.artifactId) {
+        setSavedAnnotationPreviews((current) => ({
+          ...current,
+          [submittedPage]: { artifactId: firstCaptured.artifactId!, name: firstCaptured.name, mediaType: firstCaptured.type, conversationId: owner },
+        }));
+      }
       useAppStore.setState((state) => {
         if (state.conversationId === owner) return { selectedMentions: [...state.selectedMentions, ...items.map((item) => item.reference)], attachments: [...state.attachments, ...captured.composerAttachments] };
         const workbench = state.conversationWorkbenchStates[owner] ?? initialWorkbench;
@@ -1200,6 +1298,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       </div>}
 
       <div className="mc-browser-toolbar">
+        <div className="mc-browser-navigation">
         <button
           type="button"
           aria-label={t("后退")}
@@ -1222,11 +1321,12 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           type="button"
           aria-label={activeTab.loading ? t("停止加载") : t("刷新")}
           title={activeTab.loading ? t("停止加载") : t("刷新")}
-          disabled={!activeTab.url}
+          disabled={!activeTab.url && !activeTab.loading}
           onClick={() => void runNavigationAction(activeTab.id, activeTab.loading ? "stop" : "reload")}
         >
           {activeTab.loading ? <X size={16} /> : <RefreshCw size={16} />}
         </button>
+        </div>
         <form
           className="mc-browser-address"
           onSubmit={(event) => {
@@ -1234,7 +1334,9 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
             void navigate(activeTab.id, activeTab.draftUrl);
           }}
         >
-          {activeTab.url && <button type="button" aria-label={t("站点信息")} onClick={() => setSettingsPage(settingsOpen ? null : pageKey)}><Settings2 size={15} /></button>}
+          {activeTab.url
+            ? <button type="button" aria-label={t("站点信息")} onClick={() => setSettingsPage(settingsOpen ? null : pageKey)}><Settings2 size={15} /></button>
+            : <Search size={15} className="mc-browser-address-search" aria-hidden="true" />}
           <input
             ref={addressRef}
             value={!addressFocused && preferences && !preferences.showFullUrl && activeTab.url && activeTab.draftUrl === activeTab.url ? new URL(activeTab.url).host : activeTab.draftUrl}
@@ -1253,7 +1355,17 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           />
           {activeTab.url && <button type="button" aria-label={t("在外部浏览器中打开")} onClick={() => void openExternal(activeTab.url)}><ExternalLink size={15} /></button>}
         </form>
-        <button type="button" aria-label={t("下载")} title={t("下载")} onClick={() => setDownloadsOpen(!downloadsOpen)}><Download size={16} /></button>
+        <button
+          type="button"
+          className="mc-browser-annotate-toggle"
+          aria-label={locale === "en-US" ? "Comment" : "批注"}
+          title={locale === "en-US" ? "Comment on this page" : "为此页面添加批注"}
+          aria-pressed={annotationOpen}
+          disabled={!activeTab.url}
+          onClick={() => updateAnnotationDraft({ open: !annotationOpen })}
+        >
+          <MessageSquarePlus size={16} />
+        </button>
         <button type="button" aria-label={t("更多浏览器操作")} title={t("更多浏览器操作")} aria-haspopup="menu" aria-expanded={moreMenuPosition != null} onClick={(event) => {
           const bounds = event.currentTarget.getBoundingClientRect();
           setMoreMenuPosition(moreMenuPosition ? null : { x: bounds.right - 190, y: bounds.bottom + 4 });
@@ -1263,7 +1375,6 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       {moreMenuPosition && <BrowserPageActions position={moreMenuPosition} onClose={() => setMoreMenuPosition(null)} conversationId={conversationId} tabId={activeTab.id} url={activeTab.url}
         viewportEnabled={Boolean(viewport)} onViewportChange={enabled => setViewport(enabled ? { ...DEFAULT_DEVICE_VIEWPORT } : null)} />}
       <BrowserFindBar key={`find:${pageKey}`} conversationId={conversationId} tabId={activeTab.id} />
-      {downloadsOpen && <BrowserDownloads onClose={() => setDownloadsOpen(false)} />}
 
       {settingsOpen && activeTab.url && <BrowserSiteInfo key={`site:${pageKey}`} conversationId={conversationId} tabId={activeTab.id} url={activeTab.url} onClose={() => setSettingsPage(null)} />}
 
@@ -1333,7 +1444,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         </section>
       )}
 
-      {viewport && activeTab.url && <BrowserDeviceToolbar key={`device:${pageKey}`} conversationId={conversationId} tabId={activeTab.id} viewport={viewport} onChange={setViewport} />}
+      {viewport && activeTab.url && <BrowserDeviceToolbar key={`device:${pageKey}`} conversationId={conversationId} tabId={activeTab.id} viewport={viewport} onChange={setViewport} dimensionsRevision={deviceDimensionsRevision} />}
       {annotationOpen && activeTab.url && (
         <div className="mc-browser-annotation" role="region" aria-label={t("页面批注")}>
           <div className="mc-browser-annotation-heading">
@@ -1372,6 +1483,9 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
             <input value={annotationSelector} onChange={(event) => updateAnnotationDraft({ selector: event.target.value, pickedElement: null, elements: [] })} placeholder={t("元素选择器（可选，例如 #save）")} aria-label={t("元素选择器")} spellCheck={false} />
           </details>
           <div className="mc-browser-annotation-actions">
+            {savedAnnotationPreview && (
+              <button type="button" onClick={() => openAttachmentPreview(savedAnnotationPreview)}>{locale === "en-US" ? "Preview screenshot" : "预览截图"}</button>
+            )}
             <button type="button" onClick={() => updateAnnotationDraft({ open: false })}>{t("收起")}</button>
             <button type="button" disabled={!serverConversationId || !isConnected || !annotationNote.trim() || feedbackSubmittingPage === pageKey} onClick={() => void saveAnnotation()}>{t("加入对话")}</button>
             {isStreaming && <SelectMenu ariaLabel={t("页面反馈发送方式")} value={feedbackBusyBehavior} onValueChange={(value) => setFeedbackBusyBehavior(value as "queue" | "steer")}><option value="queue">{t("排队发送")}</option><option value="steer">{t("立即引导")}</option></SelectMenu>}
@@ -1414,23 +1528,44 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
               {([
                 ["变更", FileDiff, "sidePanel", () => useAppStore.getState().setRightStackTab("diff")],
                 ["终端", TerminalSquare, "terminal", () => useAppStore.getState().setRightStackTab("terminal")],
-                ...serverConversationId ? [["侧边聊天", MessageSquarePlus, "openSideChat", () => { const state = useAppStore.getState(); openNewSideChat({ conversationId: serverConversationId, workspaceRoot: state.workingDirectory, permissionMode: state.permissionMode }); }] as const] : [],
+                ["侧边聊天", MessageSquarePlus, "openSideChat", () => {
+                  const store = useAppStore.getState();
+                  if (!serverConversationId) return;
+                  openNewSideChat({
+                    conversationId: serverConversationId,
+                    workspaceRoot: store.workingDirectory || "",
+                    permissionMode: store.permissionMode,
+                  });
+                }],
                 ["文件", FolderOpen, "fileTree", () => useAppStore.getState().setRightStackTab("files")],
               ] as const).map(([label, Icon, shortcut, action]) => <div className="mc-browser-tool-card" key={label}>
-                <button type="button" aria-label={t(label)} disabled={label === "变更" ? !hasChangesContext : label === "终端" && !serverConversationId} onClick={() => { action(); void closeTab(activeTab.id); }}>
+                <button type="button" aria-label={t(label)} disabled={label === "变更" ? !hasChangesContext : (label === "终端" || label === "侧边聊天") && !serverConversationId} onClick={() => { action(); void closeTab(activeTab.id); }}>
                   <Icon size={16} strokeWidth={1.5} aria-hidden="true" /><span>{t(label)}</span>
                   {shortcutBindings[shortcut].length > 0 && <kbd>{formatShortcut(shortcutBindings[shortcut][0])}</kbd>}
                 </button>
-                {label === "终端" && <button type="button" disabled={!serverConversationId} className="mc-browser-terminal-options" aria-label={t("终端选项")}
-                  aria-haspopup="menu" aria-expanded={Boolean(terminalMenuAnchor)} onClick={event => setTerminalMenuAnchor(event.currentTarget)}><MoreHorizontal size={16} /></button>}
               </div>)}
               </div>
-              {terminalMenuAnchor && <ContextMenu anchor={terminalMenuAnchor} returnFocusTo={terminalMenuAnchor} position={{ x: 0, y: 0 }}
-                ariaLabel={t("终端选项")} onClose={() => setTerminalMenuAnchor(null)} items={[{
-                  label: t("打开底部终端"), icon: <TerminalSquare size={16} />, shortcut: formatShortcut(shortcutBindings.bottomPanel),
-                  onClick: () => { useAppStore.getState().openBottomTab("terminal"); void closeTab(activeTab.id); },
-                }]} />}
             </div>
+            {suggestedSites.length > 0 && (
+              <section className="mc-browser-suggested" aria-label={t("推荐")}>
+                <h3>{t("推荐")}</h3>
+                <div className="mc-browser-suggested-grid">
+                  {suggestedSites.map((site) => (
+                    <div className="mc-browser-suggested-card" key={site.origin}>
+                      <button type="button" className="mc-browser-suggested-open" aria-label={site.label} onClick={() => void navigate(activeTab.id, site.url)}>
+                        <span className="mc-browser-suggested-icon" aria-hidden="true">
+                          <BrandIcon value={site.label} websiteUrl={site.url} fallback="web" size={24} />
+                        </span>
+                        <span className="mc-browser-suggested-label">{site.label}</span>
+                      </button>
+                      <button type="button" className="mc-browser-suggested-dismiss" aria-label={locale === "en-US" ? `Dismiss ${site.label}` : `忽略 ${site.label}`} onClick={() => dismissSuggestedSite(site.origin)}>
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
             {serverConversationId && browserVisible && !pendingConversationSwitchId && <NewTabRecents key={`${serverConversationId}:${activeTab.id}`}
               conversationId={serverConversationId} replaceTabId={activeTab.id} onOpen={openRecentArtifact} />}
           </div>

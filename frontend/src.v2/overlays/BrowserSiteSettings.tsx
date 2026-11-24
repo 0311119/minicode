@@ -8,7 +8,7 @@ const CATEGORY_LABELS = { camera: "摄像头", microphone: "麦克风", geolocat
   mediaKeySystem: "受保护内容 ID", sound: "声音", images: "图片", javascript: "JavaScript", usb: "USB 设备" } as const;
 const DECISION_LABELS = { ask: "询问", allow: "允许", block: "阻止" } as const;
 
-export function BrowserSiteSettings({ active, breadcrumb }: { active: boolean; breadcrumb: (current: string) => ReactNode }) {
+export function BrowserSiteSettings({ active, breadcrumb }: { active: boolean; breadcrumb: (current: string, onCurrentClick?: () => void, trailing?: ReactNode) => ReactNode }) {
   const { t } = useI18n();
   const [policy, setPolicy] = useState<BrowserSitePolicy>();
   const [category, setCategory] = useState<BrowserSiteCategory | null>(null);
@@ -46,8 +46,8 @@ export function BrowserSiteSettings({ active, breadcrumb }: { active: boolean; b
   };
   const visibleSites = (policy?.sites ?? []).filter(site => (!category || site.settings[category] !== undefined) && site.origin.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   return <section className="settings-browser-personal-data" aria-label={t("网站设置")}>
-    {breadcrumb(t("网站设置"))}
-    {(category || origin) && <nav className="settings-browser-breadcrumb"><button type="button" onClick={() => { setOrigin(""); setCategory(null); setQuery(""); }}>{t("网站设置")}</button><ChevronRight size={14} />{category && <><button type="button" onClick={() => { setOrigin(""); setQuery(""); }}>{t(CATEGORY_LABELS[category])}</button>{origin && <ChevronRight size={14} />}</>}{origin && <span aria-current="page">{origin}</span>}</nav>}
+    {breadcrumb(t("网站设置"), (category || origin) ? () => { setOrigin(""); setCategory(null); setQuery(""); } : undefined,
+      (category || origin) ? <>{category && <><ChevronRight size={14} aria-hidden="true" />{origin ? <button type="button" onClick={() => { setOrigin(""); setQuery(""); }}>{t(CATEGORY_LABELS[category])}</button> : <span aria-current="page">{t(CATEGORY_LABELS[category])}</span>}</>}{origin && <><ChevronRight size={14} aria-hidden="true" /><span aria-current="page">{origin}</span></>}</> : undefined)}
     <header className="settings-page-heading"><div className="settings-page-heading-copy"><h2>{origin || (category ? t(CATEGORY_LABELS[category]) : t("网站设置"))}</h2></div></header>
     {error && <p role="alert">{error}</p>}
     {!policy ? !error && <p role="status">{t("正在加载…")}</p> : <>

@@ -1,29 +1,139 @@
+import { useContext } from "react";
+import { useProcessDisclosure } from "../../agent-loop/components/useProcessDisclosure";
+import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
+import { RollingNumber } from "../../components/RollingNumber";
 import { useI18n } from "../../i18n";
-import { CheckCircle2, CircleAlert, Info, TriangleAlert } from "lucide-react";
-import type { LucideIcon } from "lucide-react";
+import { CheckCircle2, CircleAlert, Info, TriangleAlert } from "../../lib/icons";
+import type { LucideIcon } from "../../lib/icons";
+import { streamErrorIcon } from "../../lib/stream-error-icon";
+import { useTranscriptSearch } from "../TranscriptSearchContext";
+import { ProcessDetailReadingContext, useTranscriptReadingPreference } from "../transcriptReadingState";
 import type { StatusNoticeCellState } from "./cellTypes";
+import "./StatusNoticeCell.css";
 
-const TONE_STYLES: Record<
-  StatusNoticeCellState["tone"],
-  { color: string; icon: LucideIcon }
-> = {
-  info: {
-    color: "var(--text-muted)",
-    icon: Info,
-  },
-  warning: {
-    color: "var(--state-warning)",
-    icon: TriangleAlert,
-  },
-  success: {
-    color: "var(--text-muted)",
-    icon: CheckCircle2,
-  },
-  danger: {
-    color: "var(--state-danger)",
-    icon: CircleAlert,
-  },
+const TONE_ICONS: Record<StatusNoticeCellState["tone"], LucideIcon> = {
+  info: Info,
+  warning: TriangleAlert,
+  success: CheckCircle2,
+  danger: CircleAlert,
 };
+
+const RECONNECT_TITLE_RE = /^(?:正在重?连|正在重新连接|服务器繁忙，正在重连|Reconnecting|Server is busy, reconnecting)\b/i;
+const RETRY_COUNTER_RE = /^(.*?)\s+(\d+)\s*\/\s*(\d+)$/;
+
+function parseReconnectSummary(cell: StatusNoticeCellState): {
+  isReconnect: boolean;
+  label: string;
+  attempt?: number;
+  maxRetries?: number;
+} {
+  const title = cell.title.trim();
+  const isReconnect =
+    RECONNECT_TITLE_RE.test(title)
+    || /^(?:reconnect|stream[-_]?error)/i.test(cell.id);
+  if (!isReconnect) return { isReconnect: false, label: cell.title };
+  const match = RETRY_COUNTER_RE.exec(title);
+  if (!match) return { isReconnect: true, label: title };
+  return {
+    isReconnect: true,
+    label: match[1],
+    attempt: Number(match[2]),
+    maxRetries: Number(match[3]),
+  };
+}
+
+function ReconnectStatusNotice({
+  cell,
+  label,
+  attempt,
+  maxRetries,
+}: {
+  cell: StatusNoticeCellState;
+  label: string;
+  attempt?: number;
+  maxRetries?: number;
+}) {
+  const [preference, setExpanded, userToggled] = useTranscriptReadingPreference(
+    `status-notice:${cell.id}`,
+    false,
+  );
+  const details = cell.message?.trim() ?? "";
+  const hasDetails = details.length > 0;
+  const expanded = hasDetails && (useTranscriptSearch() || preference);
+  const protectDetailReading = useContext(ProcessDetailReadingContext);
+  const disclosure = useProcessDisclosure(expanded);
+
+  const wifiIcon = (
+    <svg
+      width={16}
+      height={16}
+      viewBox={streamErrorIcon.viewBox}
+      fill="none"
+      className="status-notice-icon"
+      aria-hidden="true"
+      data-source-icon="wifi-light-16"
+    >
+      {streamErrorIcon.paths.map((d, index) => (
+        <path key={index} d={d} fill="currentColor" />
+      ))}
+    </svg>
+  );
+
+  const summaryContent = (
+    <span className="status-notice-summary-content">
+      {wifiIcon}
+      <span className="status-notice-label">
+        {label}
+        {attempt !== undefined && maxRetries !== undefined && (
+          <>
+            {" "}
+            <span className="status-notice-counter">
+              <RollingNumber value={attempt} variant="inline" />/{maxRetries}
+            </span>
+          </>
+        )}
+      </span>
+    </span>
+  );
+
+  return (
+    <div
+      className="status-notice-cell status-notice-reconnect"
+      data-tone={cell.tone}
+      data-processing={cell.processing || undefined}
+      role={cell.processing ? "status" : undefined}
+    >
+      {hasDetails ? (
+        <>
+          <button
+            type="button"
+            className="status-notice-trigger"
+            aria-expanded={expanded}
+            onClick={() => {
+              userToggled.current = true;
+              if (!preference) protectDetailReading?.();
+              setExpanded((value) => !value);
+            }}
+          >
+            {summaryContent}
+            <ProcessDisclosureChevron expanded={expanded} className="status-notice-chevron" />
+          </button>
+          {disclosure.mounted && (
+            <div
+              ref={disclosure.element}
+              aria-hidden={!expanded}
+              style={{ pointerEvents: expanded ? "auto" : "none" }}
+            >
+              <div className="status-notice-details">{details}</div>
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="status-notice-row">{summaryContent}</div>
+      )}
+    </div>
+  );
+}
 
 export function StatusNoticeCell({
   cell,
@@ -31,8 +141,19 @@ export function StatusNoticeCell({
   cell: StatusNoticeCellState;
 }) {
   const { t: tr } = useI18n();
-  const s = TONE_STYLES[cell.tone];
-  const NoticeIcon = s.icon;
+  const reconnect = parseReconnectSummary(cell);
+  if (reconnect.isReconnect) {
+    return (
+      <ReconnectStatusNotice
+        cell={cell}
+        label={reconnect.label}
+        attempt={reconnect.attempt}
+        maxRetries={reconnect.maxRetries}
+      />
+    );
+  }
+
+  const NoticeIcon = TONE_ICONS[cell.tone];
 
   return (
     <div
@@ -40,29 +161,20 @@ export function StatusNoticeCell({
       data-tone={cell.tone}
       data-processing={cell.processing || undefined}
       role={cell.tone === "danger" ? "alert" : cell.processing ? "status" : undefined}
-      style={{
-        display: "inline-flex",
-        alignItems: "flex-start",
-        gap: 8,
-        maxWidth: "100%",
-        padding: "2px 0",
-        fontFamily: "var(--font-ui)",
-        fontSize: "var(--text-xs)",
-        color: s.color,
-      }}
     >
-      <NoticeIcon size={14} strokeWidth={1.75} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
-      <div style={{ minWidth: 0 }}>
-        <div className="status-notice-title" style={{ fontWeight: "var(--fw-regular)" }}>{cell.title}</div>
-        {cell.message && (
-          <div style={{
-            marginTop: 2,
-            opacity: 0.85,
-            whiteSpace: "pre-wrap",
-            overflowWrap: "anywhere",
-            fontFamily: cell.title === tr("命令执行记录") ? "var(--font-mono)" : undefined,
-          }}>{cell.message}</div>
-        )}
+      <div className="status-notice-static">
+        <NoticeIcon size={14} strokeWidth={1.75} aria-hidden="true" className="status-notice-glyph" />
+        <div className="status-notice-body">
+          <div className="status-notice-title">{cell.title}</div>
+          {cell.message && (
+            <div
+              className="status-notice-message"
+              data-mono={cell.title === tr("命令执行记录") ? "true" : undefined}
+            >
+              {cell.message}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

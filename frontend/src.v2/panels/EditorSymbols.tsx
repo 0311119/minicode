@@ -2,7 +2,7 @@ import { useI18n } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type * as Monaco from "monaco-editor/editor/editor.api.js";
-import { Braces, Search, X } from "lucide-react";
+import { Braces, Search, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { workspaceFilePathsEqual, workspacePathWithin, workspacePathsEqual } from "../lib/workspace-path";
 import { isDependencyIndexPath } from "./workspaceModelIndex";

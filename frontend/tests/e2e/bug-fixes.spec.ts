@@ -70,7 +70,7 @@ async function mockWebSocket(page: Page) {
       send(data: string) {
         messages.push(data);
         const parsed = JSON.parse(data);
-        if (parsed.type === "user_message") {
+        if (parsed.type === "user_message" && !(window as any).__suppressMockUserMessageAdmission) {
           setTimeout(() => {
             const conversation_id = parsed.conversation_id || "conv-e2e";
             const run_id = `turn-${parsed.assistant_message_id}`;
@@ -770,7 +770,7 @@ test.describe("Message context and compact assistant process UI", () => {
     await openApp(page);
   });
 
-  test("sent @file context remains visible and recall restores it", async ({ page }) => {
+  test("accepted @file context remains visible and unadmitted input restore preserves it", async ({ page }) => {
     await page.evaluate(() => {
       const store = (window as any).__zustandStore;
       store.getState().addSelectedMention({
@@ -796,15 +796,84 @@ test.describe("Message context and compact assistant process UI", () => {
       return payload.content?.includes("File reference: frontend/src.v2/App.tsx");
     })).toBeTruthy();
 
-    const recallButton = page.getByRole("button", { name: "撤回到输入框" }).first();
-    await recallButton.locator("xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' user-cell-wrap ')][1]").hover();
-    await recallButton.click();
-    await page.getByRole("dialog").getByRole("button", { name: "撤回" }).click();
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().isStreaming)).toBe(false);
+    const acceptedCommand = wsPayloads.map((raw: string) => JSON.parse(raw)).find((payload: any) => payload.type === "user_message");
+    expect(acceptedCommand).toBeTruthy();
+    const acceptedMessage = page.locator(`.user-cell-wrap[data-message-id="${acceptedCommand.user_message_id}"]`);
+    await acceptedMessage.hover();
+    await expect(acceptedMessage.getByRole("button", { name: "编辑消息", exact: true })).toBeVisible();
+    await expect(acceptedMessage.getByRole("button", { name: "撤回到输入框", exact: true })).toHaveCount(0);
+    const acceptedHistory = await page.evaluate(() => (window as any).__zustandStore.getState().messages);
+
+    // Transport receipt stays real; this one input waits for an authoritative
+    // admission rejection instead of the mock's automatic acceptance/reply.
+    await page.evaluate(() => {
+      (window as any).__suppressMockUserMessageAdmission = true;
+      (window as any).__suppressMockAutoResponse = true;
+      (window as any).__zustandStore.getState().addSelectedMention({
+        kind: "file", name: "App.tsx", path: "frontend/src.v2/App.tsx",
+      });
+    });
+    await composer.click();
+    await composer.press("Control+End");
+    await page.keyboard.insertText(" Help me answer this question");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => page.evaluate(() => ((window as any).__mockWsMessages ?? [])
+      .map((raw: string) => JSON.parse(raw)).filter((payload: any) => payload.type === "user_message").length)).toBe(2);
+    const unadmittedCommand = await page.evaluate(() => ((window as any).__mockWsMessages ?? [])
+      .map((raw: string) => JSON.parse(raw)).findLast((payload: any) => payload.type === "user_message"));
+    expect(unadmittedCommand.content).toContain("File reference: frontend/src.v2/App.tsx");
+    await expect.poll(() => page.evaluate(id => (window as any).__zustandStore.getState().retainedComposerInputs[id]?.unconfirmed,
+      unadmittedCommand.user_message_id)).toBe(true);
+
+    // Newer input owns the composer, so rejection must retain the failed input
+    // for its actual local restore action instead of overwriting that draft.
+    await page.evaluate(() => (window as any).__zustandStore.getState().setDraft("NEWER_LOCAL_DRAFT"));
+    await page.evaluate(command => (window as any).__mockWs._receive({
+      type: "command.result", command: "user_message", level: "error", message: "Input was not admitted.",
+      client_command_id: command.client_command_id, conversation_id: command.conversation_id,
+      data: { admitted: false, conversation_id: command.conversation_id,
+        user_message_id: command.user_message_id, assistant_message_id: command.assistant_message_id },
+    }), unadmittedCommand);
+    await expect.poll(() => page.evaluate(id => {
+      const retained = (window as any).__zustandStore.getState().retainedComposerInputs[id];
+      return Boolean(retained && !retained.unconfirmed && retained.message.failureMessage === "Input was not admitted.");
+    }, unadmittedCommand.user_message_id)).toBe(true);
+    expect(await page.evaluate(() => (window as any).__zustandStore.getState().draft)).toBe("NEWER_LOCAL_DRAFT");
+    const rejectionHistory = await page.evaluate(() => (window as any).__zustandStore.getState().messages);
+    expect(rejectionHistory).toHaveLength(acceptedHistory.length + 2);
+    expect(rejectionHistory.slice(0, acceptedHistory.length)).toEqual(acceptedHistory);
+    const rejectedInput = rejectionHistory.at(-2);
+    expect(rejectedInput).toMatchObject({
+      id: unadmittedCommand.user_message_id,
+      role: "user",
+      content: unadmittedCommand.display_content,
+      backendContent: unadmittedCommand.content,
+      deliveryStatus: "failed",
+      failureMessage: "Input was not admitted.",
+    });
+    expect(rejectedInput.contextRefs).toEqual(unadmittedCommand.context_refs);
+    expect(rejectedInput.contextRefs).toContainEqual(expect.objectContaining({
+      kind: "file", name: "App.tsx", path: "frontend/src.v2/App.tsx",
+    }));
+    expect(rejectionHistory.at(-1)).toMatchObject({ role: "system", content: "Input was not admitted." });
+
+    const retainedMessage = page.locator(`.user-cell-wrap[data-message-id="${unadmittedCommand.user_message_id}"]`);
+    await retainedMessage.hover();
+    await retainedMessage.getByRole("button", { name: "撤回到输入框", exact: true }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(composer).toContainText("Help me answer this question");
     const restoredMentions = await page.evaluate(() =>
       (window as any).__zustandStore?.getState().selectedMentions.map((item: any) => item.path),
     );
     expect(restoredMentions).toContain("frontend/src.v2/App.tsx");
+    expect(await page.evaluate(() => (window as any).__zustandStore.getState().retainedInputEdit?.backup.draft)).toBe("NEWER_LOCAL_DRAFT");
+    expect(await page.evaluate(() => (window as any).__zustandStore.getState().messages)).toEqual(
+      rejectionHistory.filter((message: any) => message.id !== unadmittedCommand.user_message_id),
+    );
+    await expect(retainedMessage).toHaveCount(0);
+    const restoredWire = await page.evaluate(() => (window as any).__mockWsMessages ?? []);
+    expect(restoredWire.some((raw: string) => JSON.parse(raw).type === "conversation.truncate")).toBeFalsy();
   });
 
   test("@ search attaches files directly and sends a durable file reference", async ({ page }) => {
@@ -1502,9 +1571,7 @@ test.describe("Conversation history scrolling", () => {
       }));
     }).toBe(0);
 
-    await scroller.evaluate((el) => {
-      el.scrollTop = el.scrollHeight;
-    });
+    await page.getByTestId("scroll-to-bottom-button").click();
     await expect
       .poll(() =>
         scroller.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop),

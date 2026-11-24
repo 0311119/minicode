@@ -55,7 +55,7 @@
 
 .turn-plan-spinner,
 .turn-plan-step-spinner {
-  animation: turn-plan-spin 1.05s linear infinite;
+  animation: spin var(--duration-spin) linear infinite;
 }
 
 .turn-plan-pill-count {
@@ -135,8 +135,6 @@
 }
 
 .turn-plan-step[data-active="true"] > svg { color: var(--accent-primary); }
-
-@keyframes turn-plan-spin { to { transform: rotate(360deg); } }
 
 @keyframes turn-plan-popover-in {
   from { opacity: 0; transform: translateX(-50%) translateY(4px) scale(0.985); }

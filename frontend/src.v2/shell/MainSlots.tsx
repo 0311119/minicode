@@ -1,6 +1,3 @@
-import { WorkspaceFileTabs } from "./WorkspaceFileTabs";
-import { ChatActionsButton } from "./ChatActionsButton";
-import { LocalEnvironmentActions } from "./LocalEnvironmentActions";
 import { useI18n } from "../i18n";
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type React from "react";
@@ -22,6 +19,10 @@ const loadEditorPanel = () => import("../panels/EditorPanel").then((module) => (
 
 const LazyEditorPanel = lazy(loadEditorPanel);
 const LazyFileViewerPanel = lazy(() => import("../panels/FileViewerPanel").then(module => ({ default: module.FileViewerPanel })));
+const LazyImagePreviewOverlayHost = lazy(() => import("../components/image-preview/ImagePreviewOverlayHost"));
+const LazyLocalEnvironmentActions = lazy(() => import("./LocalEnvironmentActions").then(module => ({ default: module.LocalEnvironmentActions })));
+const LazyChatActionsButton = lazy(() => import("./ChatActionsButton").then(module => ({ default: module.ChatActionsButton })));
+const LazyWorkspaceFileTabs = lazy(() => import("./WorkspaceFileTabs").then(module => ({ default: module.WorkspaceFileTabs })));
 const COMPACT_MAIN_WIDTH = 900;
 
 interface MainSlotsProps {
@@ -115,8 +116,10 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
     onClick={() => window.dispatchEvent(new Event("chat:request-search"))}
   ><Search size={16} /></button>;
   const taskActions = !home && <>
-    <LocalEnvironmentActions />
-    {(!nativeTitlebar || !conversationTitle?.trim()) && <ChatActionsButton />}
+    <Suspense fallback={null}>
+      <LazyLocalEnvironmentActions />
+      {(!nativeTitlebar || !conversationTitle?.trim()) && <LazyChatActionsButton />}
+    </Suspense>
     {visibleSlots.some((slot) => slot.kind === "chat") && <Tip content={tr("切换摘要")} delayDuration={250}>
       <button type="button" className="btn-ghost mc-icon-button" aria-label={tr("切换摘要")}
         aria-pressed={threadSummarySurface(summaryDisplayMode, contextCardPinned, !contextCardCollapsed) !== null} aria-controls="thread-summary-panel" onClick={() => {
@@ -186,7 +189,11 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
             </div>}
           </div>
         )}
-        {fileSlots.length > 0 && !forceChat && <WorkspaceFileTabs pane="left" activeTabId={auxiliarySlot?.kind === "file" ? auxiliarySlot.fileTabId : undefined} />}
+        {fileSlots.length > 0 && !forceChat && (
+          <Suspense fallback={null}>
+            <LazyWorkspaceFileTabs pane="left" activeTabId={auxiliarySlot?.kind === "file" ? auxiliarySlot.fileTabId : undefined} />
+          </Suspense>
+        )}
         <div style={slotDeckStyle}>
           {mountedSlots.map((slot) => {
             const visibleIndex = visibleSlots.findIndex((candidate) => candidate.id === slot.id);
@@ -227,6 +234,9 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
           })}
         </div>
       </main>
+      <Suspense fallback={null}>
+        <LazyImagePreviewOverlayHost />
+      </Suspense>
     </div>
   );
 };
@@ -336,10 +346,10 @@ const ResizeHandle = ({
 const PanelContent = ({ slot, active }: { slot: PanelSlot; active: boolean }) => {
   const { t: tr } = useI18n();
   return (
-  <div key={slot.id} className="anim-fade-in" style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
+  <div key={slot.id} className="anim-fade-in" style={mainCanvasStyle}>
     {slot.kind === "chat" && (
       <SafeBoundary fallback={<ChatErrorFallback />}>
-        <ChatPane />
+        <ChatPane active={active} />
       </SafeBoundary>
     )}
     {slot.kind === "editor" && (

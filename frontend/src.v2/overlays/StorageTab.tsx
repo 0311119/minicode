@@ -13,7 +13,7 @@ import { dismissToast, pushToast } from "./ToastContainer";
 import "./StorageTab.css";
 
 type CategoryName = "chats" | "archived" | "subagents" | "unclassified" | "worktrees" | "visualizations" | "other";
-type Usage = { path: string; root_bytes: number; total_bytes: number; categories: { name: CategoryName; bytes: number }[] };
+type Usage = { path: string; root_bytes: number; total_bytes: number; workspace_root?: string | null; workspace_bytes?: number; categories: { name: CategoryName; bytes: number }[] };
 type ReviewChat = { id: string; title: string; updated_at: string; archived: boolean; subagent_count: number; bytes: number; snapshot: Record<string, unknown> };
 type Review = { cutoff: string; days: number; archived_only: boolean; chats: ReviewChat[]; inventory: ReviewChat[] };
 const categoryOrder: CategoryName[] = ["chats", "subagents", "archived", "unclassified", "worktrees", "visualizations", "other"];
@@ -38,6 +38,7 @@ export function StorageTab({ active = true }: { active?: boolean }) {
   const [measuring, setMeasuring] = useState(true);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
+  const usageRequest = useRef<AbortController | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [reviewLoading, setReviewLoading] = useState(false);
@@ -69,7 +70,7 @@ export function StorageTab({ active = true }: { active?: boolean }) {
   ];
   useEffect(() => {
     if (!active) return;
-    const controller = new AbortController();
+    const controller = usageRequest.current = new AbortController();
     setError("");
     setMeasuring(true);
     void fetchWithTimeout(new URL("/api/settings/storage", apiBase()), { headers: authHeaders(), signal: controller.signal }).then(async response => {
@@ -108,6 +109,7 @@ export function StorageTab({ active = true }: { active?: boolean }) {
     setSelected(new Set(filterReview(review!, nextDays, nextArchivedOnly).map(chat => chat.id)));
   };
   const removeSelected = async () => {
+    const beforeTotal = usage?.total_bytes ?? null;
     const targets = chats.filter(chat => selected.has(chat.id));
     setBusy(true);
     setReviewOpen(false);
@@ -121,9 +123,27 @@ export function StorageTab({ active = true }: { active?: boolean }) {
         else failed += 1;
       } catch { failed += 1; }
     }
+    let freedMessage = "";
+    let measuredAfterDelete = false;
+    if (deleted > 0 && failed === 0 && skipped === 0 && beforeTotal !== null) {
+      try {
+        const measured = await fetchWithTimeout(new URL("/api/settings/storage", apiBase()), { headers: authHeaders() });
+        if (measured.ok) {
+          const updated = await measured.json() as Usage;
+          usageRequest.current?.abort();
+          setUsage(updated); setMeasuring(false); setError("");
+          measuredAfterDelete = true;
+          const freed = Math.max(0, beforeTotal - updated.total_bytes);
+          freedMessage = locale === "en-US"
+            ? `Chat storage freed: ${bytes(freed, locale)}`
+            : `已释放聊天存储空间：${bytes(freed, locale)}`;
+        }
+      } catch { /* fallback to counts toast below */ }
+    }
     dismissToast(pendingToast);
-    pushToast(t("已删除：{deleted}。已变化并跳过：{skipped}。未完成：{failed}。", { deleted, skipped, failed }), failed ? "error" : "success");
-    setBusy(false); setRevision(value => value + 1);
+    pushToast(freedMessage || t("已删除：{deleted}。已变化并跳过：{skipped}。未完成：{failed}。", { deleted, skipped, failed }), failed ? "error" : "success");
+    setBusy(false);
+    if (!measuredAfterDelete) setRevision(value => value + 1);
   };
   const dismissReview = () => {
     if (busy) return;
@@ -141,6 +161,10 @@ export function StorageTab({ active = true }: { active?: boolean }) {
           <ul className="settings-storage-legend">{categories.map(category => <li key={category.name}><span className="settings-storage-category"><span className="settings-storage-dot" data-category={category.name} aria-hidden="true" />{category.name === "chats" ? t("聊天存储空间") : categoryLabels[category.name]}</span><span className="settings-storage-category-bytes">{bytes(category.bytes, locale)}</span></li>)}</ul>
           <details className="settings-storage-details"><summary>{t("聊天存储占用明细")}</summary><dl>{chatCategories.filter(category => category.name !== "unclassified" || category.bytes > 0).map(category => <div key={category.name}><dt>{categoryLabels[category.name]}</dt><dd>{bytes(category.bytes, locale)}</dd></div>)}</dl></details>
           <section className="settings-storage-folders"><h3 className="settings-storage-folder-heading">{t("各文件夹的存储用量")}</h3><div className="settings-card">
+            {usage.workspace_root && (
+              <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{locale === "en-US" ? "Workspace folder" : "工作空间文件夹"}</div><div className="settings-row-description settings-storage-path">{usage.workspace_root}</div></div>
+                <div className="settings-storage-folder-control"><span className="settings-storage-folder-size">{bytes(typeof usage.workspace_bytes === "number" ? usage.workspace_bytes : Math.max(0, usage.total_bytes - usage.root_bytes), locale)}</span></div></div>
+            )}
             <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("应用数据文件夹")}</div><div className="settings-row-description settings-storage-path">{usage.path}</div></div>
               <div className="settings-storage-folder-control"><span className="settings-storage-folder-size">{bytes(usage.root_bytes, locale)}</span><button type="button" className="settings-action-button" aria-label={t("浏览存储文件夹 {path}", { path: usage.path })} onClick={() => { void openManagedSettingsTarget({ kind: "data" })?.catch(reason => pushToast(reason instanceof Error ? reason.message : String(reason), "error")); }}>{t("浏览存储文件夹")}</button></div></div>
           </div></section>
@@ -152,7 +176,7 @@ export function StorageTab({ active = true }: { active?: boolean }) {
     </div>{reviewError && <p role="alert">{reviewError}</p>}</section>
     <section className="settings-group"><div className="settings-card">
       <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("管理工作树")}</div><div className="settings-row-description">{t("查看工作副本，并选择保留多少个旧工作树。")}</div></div><button type="button" className="settings-action-button" onClick={() => useAppStore.getState().setSettingsTab("worktrees")}>{t("管理")}</button></div>
-      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("已归档聊天")}</div><div className="settings-row-description">{t("恢复或删除单个已归档聊天。")}</div></div><button type="button" className="settings-action-button" onClick={() => useAppStore.getState().setSettingsTab("archived")}>{t("管理")}</button></div>
+      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("已归档的聊天")}</div><div className="settings-row-description">{t("恢复或删除单个已归档聊天。")}</div></div><button type="button" className="settings-action-button" onClick={() => useAppStore.getState().setSettingsTab("archived")}>{t("管理")}</button></div>
     </div></section>
     </div>
     {reviewOpen && active && createPortal(<div className="settings-storage-review-backdrop" onClick={dismissReview}><div ref={reviewRef} role="dialog" aria-modal="true" tabIndex={-1} className="settings-storage-review" aria-labelledby={reviewTitleId} aria-describedby={reviewWarningId} onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); event.stopPropagation(); dismissReview(); } }}>

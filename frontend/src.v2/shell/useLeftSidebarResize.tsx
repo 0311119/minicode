@@ -1,0 +1,130 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { MouseEvent, PointerEvent } from "react";
+import { useAppStore } from "../stores";
+import { LEFT_SIDEBAR_DEFAULT_WIDTH, LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_RAIL_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH, visibleLeftSidebarWidth } from "../stores/shared-helpers";
+
+type SidebarDrag = {
+  pointerId: number;
+  captureTarget: HTMLDivElement;
+  x: number;
+  width: number;
+  nextWidth: number;
+  didMove: boolean;
+};
+
+export function useLeftSidebarResize({ embedded = false, withGlobalRail = false, collapsible = true }: {
+  embedded?: boolean;
+  withGlobalRail?: boolean;
+  collapsible?: boolean;
+} = {}) {
+  const leftSidebarWidth = useAppStore(state => state.leftSidebarWidth);
+  const leftSidebarExpandedWidth = useAppStore(state => state.leftSidebarExpandedWidth);
+  const setLeftSidebarWidth = useAppStore(state => state.setLeftSidebarWidth);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const resizeRef = useRef<SidebarDrag | null>(null);
+  const [shellWidth, setShellWidth] = useState(window.innerWidth);
+  const [isResizing, setIsResizing] = useState(false);
+  const minimumWidth = withGlobalRail && !embedded ? LEFT_SIDEBAR_RAIL_MIN_WIDTH : LEFT_SIDEBAR_MIN_WIDTH;
+  const isOpen = embedded || !collapsible || leftSidebarWidth > 0;
+  const totalWidth = visibleLeftSidebarWidth(leftSidebarWidth, shellWidth, minimumWidth);
+  const contentTotalWidth = totalWidth || visibleLeftSidebarWidth(leftSidebarExpandedWidth, shellWidth, minimumWidth);
+
+  useEffect(() => {
+    const resized = () => setShellWidth(window.innerWidth);
+    window.addEventListener("resize", resized);
+    return () => window.removeEventListener("resize", resized);
+  }, []);
+  useLayoutEffect(() => {
+    if (embedded) return;
+    const workspace = sidebarRef.current!.closest(withGlobalRail ? ".mc-desktop-body" : ".mc-desktop-workspace");
+    if (!workspace) return;
+    const observer = new ResizeObserver(([entry]) => setShellWidth(entry.contentRect.width));
+    observer.observe(workspace);
+    return () => observer.disconnect();
+  }, [embedded, withGlobalRail]);
+
+  useEffect(() => {
+    if (!isResizing) return;
+    const update = (event: globalThis.PointerEvent, drag: SidebarDrag) => {
+      // Electron's page zoom already expresses clientX in Chromium CSS pixels.
+      const width = drag.width + event.clientX - drag.x;
+      drag.nextWidth = collapsible && width < minimumWidth / 2 ? 0 : Math.max(minimumWidth, Math.min(width, LEFT_SIDEBAR_MAX_WIDTH));
+      setLeftSidebarWidth(drag.nextWidth, { persist: false, preserveCollapsed: !collapsible });
+    };
+    const finish = () => {
+      const drag = resizeRef.current;
+      if (!drag) return;
+      resizeRef.current = null;
+      if (drag.didMove) setLeftSidebarWidth(drag.nextWidth, { preserveCollapsed: !collapsible });
+      if (drag.captureTarget.hasPointerCapture?.(drag.pointerId)) drag.captureTarget.releasePointerCapture(drag.pointerId);
+      document.body.classList.remove("layout-dragging");
+      setIsResizing(false);
+    };
+    const move = (event: globalThis.PointerEvent) => {
+      const drag = resizeRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      event.preventDefault();
+      drag.didMove ||= event.clientX !== drag.x;
+      update(event, drag);
+    };
+    const up = (event: globalThis.PointerEvent) => {
+      const drag = resizeRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      event.preventDefault();
+      if (drag.didMove) update(event, drag);
+      finish();
+    };
+    const cancel = (event: globalThis.PointerEvent) => { if (resizeRef.current?.pointerId === event.pointerId) finish(); };
+    const lostCapture = (event: globalThis.PointerEvent) => { if (event.target === resizeRef.current?.captureTarget) cancel(event); };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("lostpointercapture", lostCapture);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("lostpointercapture", lostCapture);
+    };
+  }, [isResizing, collapsible, minimumWidth, setLeftSidebarWidth]);
+
+  useEffect(() => () => {
+    const drag = resizeRef.current;
+    if (!drag) return;
+    resizeRef.current = null;
+    if (drag.captureTarget.hasPointerCapture?.(drag.pointerId)) drag.captureTarget.releasePointerCapture(drag.pointerId);
+    document.body.classList.remove("layout-dragging");
+  }, []);
+
+  const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || resizeRef.current) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    resizeRef.current = { pointerId: event.pointerId, captureTarget: event.currentTarget, x: event.clientX, width: contentTotalWidth, nextWidth: contentTotalWidth, didMove: false };
+    document.body.classList.add("layout-dragging");
+    setIsResizing(true);
+  };
+  const onClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (event.detail !== 2) return;
+    event.preventDefault();
+    resizeRef.current = null;
+    document.body.classList.remove("layout-dragging");
+    setIsResizing(false);
+    setLeftSidebarWidth(LEFT_SIDEBAR_DEFAULT_WIDTH, { preserveCollapsed: !collapsible });
+  };
+
+  return { sidebarRef, isOpen, contentTotalWidth, resizeHandleProps: { onPointerDown, onClick, isResizing } };
+}
+
+export function LeftSidebarResizeHandle({ onPointerDown, onClick, isResizing, insetIndicator = false }: {
+  onPointerDown: (event: PointerEvent<HTMLDivElement>) => void;
+  onClick: (event: MouseEvent<HTMLDivElement>) => void;
+  isResizing: boolean;
+  insetIndicator?: boolean;
+}) {
+  return <div className="mc-sidebar-left-resize-handle" role="separator" aria-orientation="vertical"
+    data-resizing={isResizing || undefined} data-indicator={insetIndicator ? "inset-solid" : "gradient"}
+    onPointerDown={onPointerDown} onClick={onClick}>
+    <div className="mc-sidebar-left-resize-target" aria-hidden="true"><div className="mc-sidebar-left-resize-line" /></div>
+  </div>;
+}

@@ -580,14 +580,16 @@ function statusLabel(status: string): string {
 const activityPanelStyle: React.CSSProperties = {
   display: 'grid',
   gap: 7,
+  fontFamily: 'var(--font-ui)',
+  fontWeight: 'var(--font-ui-weight, 430)',
 }
 
 const activityButtonLabelStyle: React.CSSProperties = {
   display: 'block',
   color: 'var(--text-primary)',
-  fontSize: 'var(--text-xs)',
-  lineHeight: 1.3,
-  fontWeight: "var(--fw-semibold)",
+  fontSize: 'var(--text-sm)',
+  lineHeight: 1.4,
+  fontWeight: 'var(--font-ui-weight, 430)',
   overflow: 'hidden',
   textOverflow: 'ellipsis',
   whiteSpace: 'nowrap',
@@ -599,16 +601,16 @@ const activityWorkspaceValueStyle: React.CSSProperties = {
   textOverflow: 'ellipsis',
   whiteSpace: 'nowrap',
   color: 'var(--text-secondary)',
-  fontSize: 'var(--text-xs)',
-  fontWeight: "var(--fw-semibold)",
+  fontSize: 'var(--text-sm)',
+  fontWeight: 'var(--font-ui-weight, 430)',
 }
 
 const activityMetaTextStyle: React.CSSProperties = {
   display: 'block',
   marginTop: 2,
   color: 'var(--text-muted)',
-  fontSize: "var(--text-3xs)",
-  lineHeight: 1.2,
+  fontSize: 'var(--text-xs)',
+  lineHeight: 1.35,
   overflow: 'hidden',
   textOverflow: 'ellipsis',
   whiteSpace: 'nowrap',
@@ -617,14 +619,14 @@ const activityMetaTextStyle: React.CSSProperties = {
 const activityStatusPillStyle = (status: string): React.CSSProperties => ({
   flexShrink: 0,
   minWidth: 24,
-  height: 17,
-  padding: '0 5px',
+  height: 18,
+  padding: '0 6px',
   display: 'inline-flex',
   alignItems: 'center',
   justifyContent: 'center',
   border: '1px solid var(--border-subtle)',
-  borderRadius: 'var(--radius-sm, 4px)',
-  fontSize: "var(--text-3xs)",
+  borderRadius: 'var(--radius-sm, 8px)',
+  fontSize: 'var(--text-xs)',
   fontFamily: 'var(--font-mono)',
   color: status === 'verified'
     ? 'var(--state-success)'

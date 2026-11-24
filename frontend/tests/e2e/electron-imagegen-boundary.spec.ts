@@ -1,11 +1,13 @@
 /** The model and image API are loopback fixtures; desktop, tools, stores, WS and UI are production code. */
-import { _electron as electron, expect, test, type Page } from "@playwright/test";
+import { _electron as electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
 import { createServer } from "node:http";
 import { createServer as portServer } from "node:net";
 import { createRequire } from "node:module";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { electronFrontendEnv, frontendFile, pickComposerFiles } from "./electron-fixtures";
 
 type Fact = Record<string, any>;
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -83,6 +85,39 @@ class ImageProvider {
 async function freePort() { const server = portServer(); await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve)); const port = (server.address() as { port: number }).port; await new Promise<void>(resolve => server.close(() => resolve())); return port; }
 async function ready(page: Page) { await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true); }
 
+// This observes a real native window close before asking Playwright to exit the app.
+// CmdQ/appQuit is a separate owner and is not certified by this helper.
+async function closeNativeImageWindow(app: ElectronApplication, page: Page) {
+  const stages: Fact[] = [];
+  const record = async (stage: string, details: Fact = {}) => {
+    stages.push({ stage, at: new Date().toISOString(), ...details });
+    await writeFile(path.join(evidence, "native-close-stages.local.json"), JSON.stringify(stages, null, 2));
+  };
+  await record("native-window-target-requested");
+  const nativeWindow = await test.step("IMAGE teardown: obtain the actual BrowserWindow", () => app.browserWindow(page));
+  await record("native-window-target-received");
+  await record("native-close-evaluation-requested");
+  const closedReceipt = await test.step("IMAGE teardown: native close and actual closed event", () =>
+    nativeWindow.evaluate(window => new Promise<Fact>(resolve => {
+      const windowId = window.id;
+      window.once("closed", () => resolve({ windowId, closedEvent: true, mainProcessAt: Date.now() }));
+      window.close();
+    })));
+  await record("native-closed-evaluation-returned", { receipt: closedReceipt });
+  await record("playwright-app-close-requested");
+  await test.step("IMAGE teardown: Playwright app.close returns", () => app.close());
+  await record("playwright-app-close-returned");
+}
+
+async function closeImageProvider(provider: ImageProvider) {
+  const stages: Fact[] = [{ stage: "provider-close-requested", at: new Date().toISOString() }];
+  const target = path.join(evidence, "provider-close-stages.local.json");
+  await writeFile(target, JSON.stringify(stages, null, 2));
+  await test.step("IMAGE teardown: loopback provider.close returns", () => provider.close());
+  stages.push({ stage: "provider-close-returned", at: new Date().toISOString() });
+  await writeFile(target, JSON.stringify(stages, null, 2));
+}
+
 test("image API ownership, progress, hidden drafts, persisted projection and real errors", async () => {
   test.setTimeout(240_000);
   await mkdir(evidence, { recursive: true });
@@ -99,7 +134,7 @@ test("image API ownership, progress, hidden drafts, persisted projection and rea
   const { ELECTRON_RUN_AS_NODE: _node, ...environment } = process.env;
   const app = await electron.launch({ executablePath: createRequire(path.join(root, "desktop/package.json"))("electron"), args: [shim], cwd: path.join(root, "desktop"), env: {
     ...environment, MINICODE_USER_DATA_DIR: profile, MINICODE_STATE_ROOT: profile, MINICODE_CONFIG_DIR: config,
-    MINICODE_FRONTEND_URL: "", MINICODE_BACKEND_PORT: String(await freePort()), MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",
+    ...electronFrontendEnv(), MINICODE_BACKEND_PORT: String(await freePort()), MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",
     MINICODE_SYSTEM_CONFIG_FILE: path.join(profile, "no-system.toml"), MINICODE_REQUIREMENTS_FILE: path.join(profile, "no-requirements.toml"), MINICODE_MANAGED_SETTINGS_DIR: path.join(profile, "managed"),
     LLM_PROVIDER: "custom", CUSTOM_API_KEY: "loopback-model-key", CUSTOM_BASE_URL: providerUrl, CUSTOM_MODEL: fixtureModel, CUSTOM_WIRE_API: "chat", CUSTOM_REASONING_EFFORT: "", CUSTOM_SMALL_FAST_MODEL: "",
     OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "", OPENAI_BASE_URL: "", OPENAI_MODEL: "", ANTHROPIC_BASE_URL: "", ANTHROPIC_MODEL: "", PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8",
@@ -138,7 +173,7 @@ test("image API ownership, progress, hidden drafts, persisted projection and rea
   };
   let originalFailure: unknown;
   try {
-    await ready(page); expect(page.url()).toContain("/dist/index.html");
+    await ready(page); expect(page.url()).toBe(pathToFileURL(frontendFile()).href);
     provider.png = await page.evaluate(() => { const canvas = document.createElement("canvas"); canvas.width = 480; canvas.height = 300; const ctx = canvas.getContext("2d")!; ctx.fillStyle = "#6d5efc"; ctx.fillRect(0, 0, 480, 300); ctx.fillStyle = "#2cccb9"; ctx.fillRect(150, 75, 180, 150); return canvas.toDataURL("image/png").split(",")[1]; });
     await capture("00-current-build-home");
     await page.evaluate(() => { const store = (window as any).__zustandStore.getState(); store.setSettingsTab("connectors"); store.toggleSettings(); });
@@ -148,10 +183,7 @@ test("image API ownership, progress, hidden drafts, persisted projection and rea
     await expect.poll(() => provider.imageRequests.length, { timeout: 45_000 }).toBe(1);
     await expect(page.locator(".assistant-cell-image-placeholder").first()).toBeVisible(); await capture("01-running-image");
     const composer = page.locator('.composer-input-region [role="textbox"]').first(); await composer.fill("UNSENT_IMAGE_OWNER_DRAFT");
-    const chooser = page.waitForEvent("filechooser");
-    await page.getByRole("button", { name: "添加文件等内容", exact: true }).click();
-    await page.getByRole("menuitem", { name: "文件和文件夹", exact: true }).click();
-    await (await chooser).setFiles(attachment);
+    await pickComposerFiles(app, page, [attachment], path.join(evidence, "native-attachment-picker.json"));
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status)).toBe("ready");
     const second = await createConversation(); await page.locator('.composer-input-region [role="textbox"]').first().fill("UNSENT_OTHER_DRAFT");
     await expect.poll(() => provider.requests.some(request => request.route === "IMAGE_E2E_SUCCESS" && request.selectedTool === "tool_wait"), { timeout: 30_000 }).toBe(true);
@@ -165,8 +197,8 @@ test("image API ownership, progress, hidden drafts, persisted projection and rea
     await expect(page.locator('.composer-input-region [role="textbox"]').first()).toHaveText("UNSENT_IMAGE_OWNER_DRAFT");
     expect(await page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.name)).toBe("keep-draft.txt");
     await capture("03-generated-image-owner-draft");
-    const openAt = Date.now(); await page.getByRole("button", { name: "查看图片大图", exact: true }).click(); await expect(page.getByRole("dialog", { name: "图片大图", exact: true })).toBeVisible();
-    timings.push({ name: "open-image-lightbox", elapsedMs: Date.now() - openAt }); await capture("04-generated-image-lightbox"); await page.getByRole("button", { name: "关闭大图", exact: true }).click();
+    const openAt = Date.now(); await page.getByRole("button", { name: "查看图片大图", exact: true }).click(); await expect(page.getByRole("dialog", { name: "图片预览", exact: true })).toBeVisible();
+    timings.push({ name: "open-image-lightbox", elapsedMs: Date.now() - openAt }); await capture("04-generated-image-lightbox"); await page.getByRole("button", { name: "关闭图片预览", exact: true }).click();
     expect(Buffer.from(await readFile(path.join(workspace, "outputs/generated.png")))).toEqual(Buffer.from(provider.png, "base64"));
     expect(provider.imageRequests[0].authorization).toBe("");
     await page.reload(); await ready(page); await select(first);
@@ -225,8 +257,8 @@ test("image API ownership, progress, hidden drafts, persisted projection and rea
       const runtime = (window as any).__MINICODE_RUNTIME__ || {}, state = (window as any).__zustandStore?.getState();
       return { url: window.location.href, connected: state?.isConnected, runtimeKeys: Object.keys(runtime),
         runtimeLocation: Object.fromEntries(Object.entries(runtime).filter(([key, value]) => /url|port|ready|revision|status/i.test(key) && !/token|auth|key/i.test(key) && ["string", "number", "boolean"].includes(typeof value))) };
-    }).catch(() => ({ closed: true })), null, 2));
-    const cleanup = await Promise.allSettled([provider.close(), app.close()]);
+    }).catch(error => ({ connectionReadError: error instanceof Error ? { name: error.name, message: error.message } : String(error) })), null, 2));
+    const cleanup = await Promise.allSettled([closeImageProvider(provider), closeNativeImageWindow(app, page)]);
     const cleanupErrors = cleanup.flatMap(result => result.status === "rejected" ? [result.reason] : []);
     if (!originalFailure && cleanupErrors.length) throw new AggregateError(cleanupErrors, "Isolated desktop cleanup failed");
   }

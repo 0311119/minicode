@@ -74,6 +74,12 @@ class ControlledProvider {
       response.end(JSON.stringify({ error: { message: "CONTROLLED_GATEWAY_POLICY_REASON: project policy disallows this model", type: "permission_error", code: "controlled_policy" } }));
       return;
     }
+    if (route === "root-provider-retry" && index === 1) {
+      await new Promise<void>((resolve) => this.gates.set("retry-second-error", resolve));
+    }
+    if (route === "root-provider-retry" && index === 2) {
+      await new Promise<void>((resolve) => this.gates.set("retry-final-answer", resolve));
+    }
     if (route === "root-provider-retry" && index < 2) {
       response.writeHead(index === 0 ? 429 : 503, { "content-type": "application/json", "retry-after": "0" });
       response.end(JSON.stringify({ error: index === 0
@@ -295,8 +301,8 @@ test("CONTROLLED environment: real multi-agent start, follow-up, refusal, failur
   test.setTimeout(240_000);
   const testRoot = await mkdtemp(path.join(tmpdir(), "minicode-controlled-multiagent-"));
   const profile = path.join(testRoot, "profile"), data = path.join(profile, "data");
-  // The user home can itself be a Git checkout; its AppData temp tree is not
-  // a non-Git workspace. Windows Temp is outside that actual repository.
+  // Windows Temp avoids the user-home checkout; other platforms use their
+  // actual canonical temp directory. The Git probe below verifies isolation.
   const fixtureRoot = await workspaceFixtureRoot("minicode-controlled-workspace-");
   const workspace = path.join(fixtureRoot, "workspace");
   await mkdir(data, { recursive: true });
@@ -602,18 +608,21 @@ test("CONTROLLED V2: real waiting survives renderer reload and desktop restart w
     expect(finished).toHaveLength(5);
     expect(finished.every((record: Fact) => record.status === "success")).toBe(true);
     const parentRequest = provider.requests.findLast(request => request.route === "wait-parent")!;
+    const decodeReceipt = (receipt: Fact) => JSON.parse(receipt.content) as Fact;
     const receipts = parentRequest.toolReceipts.filter((receipt: Fact) => receipt.id?.startsWith("controlled-wait-parent-")
-      && receipt.id !== "controlled-wait-parent-0").map((receipt: Fact) => {
-        const wrapped = /^<function_call_result[^>]*>\n([\s\S]*?)\n\[wall_time:[^\n]*\]\n<\/function_call_result>$/.exec(receipt.content);
-        expect(wrapped, "Actual chat tool receipts retain their canonical function_call_result envelope").toBeTruthy();
-        return JSON.parse(wrapped![1]);
-      });
+      && receipt.id !== "controlled-wait-parent-0").map(decodeReceipt);
+    const spawnReceipt = parentRequest.toolReceipts.find((receipt: Fact) => receipt.id === "controlled-wait-parent-0")!;
+    expect(decodeReceipt(spawnReceipt)).toEqual({ task_name: "/root/wait_audit" });
     expect(receipts).toHaveLength(5);
     expect(receipts.some((receipt: Fact) => receipt.timed_out === true)).toBe(true);
-    expect(receipts.at(-1)).toMatchObject({ message: "Wait completed.", timed_out: false });
+    expect(receipts.slice(0, 4)).toEqual(Array.from({ length: 4 }, () => ({ message: "Wait timed out.", timed_out: true })));
+    expect(receipts.at(-1)).toEqual({ message: "Wait completed.", timed_out: false });
     const [child] = await readAgents(page);
     expect(child.status).toBe("done");
     await assertNoWaitRows(page);
+    const childStart = incoming.find(event => event.type === "subagent.start" && event.subagent_id === child.id)!;
+    expect(childStart.agent_path).toBe(`${childStart.parent_run_id}/wait_audit`);
+    expect(child).toMatchObject({ displayName: "wait_audit", agentPath: childStart.agent_path, mailboxEpoch: childStart.mailbox_epoch });
     await page.locator(".collaboration-delegated").getByRole("button", { name: `打开子智能体：${child.displayName || child.objective}`, exact: true }).click();
     await expect(page.locator(".subagents-detail")).toContainText("CONTROLLED_WAIT_CHILD_FINAL: CONTROLLED_FACT_A=alpha");
     await assertNoWaitRows(page);
@@ -775,7 +784,6 @@ test("CONTROLLED: queued follow-ups survive regeneration and desktop restart", a
     for (const content of expectedContents) {
       if (content === expectedContents[0]) {
         await pickComposerFiles(app, page, [path.join(repoRoot, "docs/assets/screenshot-chat.png")], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
-        await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
       }
       await composer.fill(content);
       await composer.press("Enter");
@@ -873,7 +881,6 @@ test("CONTROLLED: Escape closes a narrow queued attachment preview without inter
     await composer.press("Enter");
     await expect.poll(() => provider.gates.has("queue-block"), { timeout: 45_000 }).toBe(true);
     await pickComposerFiles(app, page, [path.join(repoRoot, "docs/assets/screenshot-chat.png")], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
-    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
     await composer.fill("Queued attachment must survive preview");
     await composer.press("Enter");
     await composer.fill("Unsent draft must survive preview");
@@ -882,8 +889,10 @@ test("CONTROLLED: Escape closes a narrow queued attachment preview without inter
     await preview.click();
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().rightStackTab)).toBe("preview");
     observations.push({ phase: "wide-preview", ...await observe(page) });
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1000, 800));
-    await expect.poll(() => page.evaluate(() => innerWidth)).toBeLessThanOrEqual(1023);
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(800, 800));
+    await expect.poll(() => page.evaluate(() => innerWidth)).toBeLessThanOrEqual(800);
+    await expect(page.getByRole("dialog", { name: "右侧面板" })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().compactPanel)).toBe("right");
     observations.push({ phase: "narrow-before-escape", ...await observe(page) });
     await page.keyboard.press("Escape");
     observations.push({ phase: "after-escape", ...await observe(page) });
@@ -923,6 +932,9 @@ test("CONTROLLED: first draft failure restores its error, capabilities and unsen
   try {
     app = await launch(profile, providerUrl, true);
     let page = await app.firstWindow();
+    // Electron's unload coordinator owns draft persistence and permits exit.
+    // Observing the dialog keeps Playwright from auto-dismissing the same one.
+    page.on("dialog", dialog => { expect(dialog.type()).toBe("beforeunload"); });
     await isolateQaWindow(app);
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
     await attachWireEvidence(page, incoming, outgoing);
@@ -944,6 +956,7 @@ test("CONTROLLED: first draft failure restores its error, capabilities and unsen
     await app.close();
     app = await launch(profile, providerUrl, true);
     page = await app.firstWindow();
+    page.on("dialog", dialog => { expect(dialog.type()).toBe("beforeunload"); });
     await isolateQaWindow(app);
     await expect.poll(() => page.evaluate(() => Boolean((window as any).__zustandStore?.getState().isConnected)), { timeout: 60_000 }).toBe(true);
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().conversationId)).toBe(conversation);
@@ -1265,14 +1278,13 @@ test("CONTROLLED: uploaded Markdown opens its real rendered attachment preview",
       store.getState().setPermissionMode("bypass");
     }, workspace);
     await pickComposerFiles(app, page, [path.join(fixtureRoot, name)], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
-    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
     await sendPrompt(page, "CONTROLLED_QUEUE_FIRST: Review the attached report.", "CONTROLLED_QUEUE_FIRST_FINAL");
     await page.getByRole("button", { name, exact: true }).click();
     await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText(paragraph, { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "查看源代码", exact: true })).toBeVisible();
     observations.push({ phase: "rendered", preview: await page.evaluate(() => (window as any).__zustandStore.getState().previewArtifact) });
-    await page.screenshot({ path: path.join(evidence, "rendered-attachment.png") });
+    await capture(app, page, "document-preview/rendered-attachment");
     await page.getByRole("button", { name: "查看源代码", exact: true }).click();
     await expect(page.locator("[data-preview-mode=artifact] pre")).toContainText(`# ${heading}`);
     await page.getByRole("button", { name: "查看预览", exact: true }).click();
@@ -1328,7 +1340,6 @@ test("CONTROLLED: workspace Markdown stays usable in the narrow drawer without s
       store.getState().setPermissionMode("bypass");
     }, workspace);
     await pickComposerFiles(app, page, [path.join(fixtureRoot, name)], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
-    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
     await sendPrompt(page, "CONTROLLED_QUEUE_FIRST: Review the attached report and include the workspace reference.", "CONTROLLED_QUEUE_FIRST_FINAL");
     const editorPath = path.join(workspace, "draft-source.ts");
     await page.evaluate(file => (window as any).__zustandStore.getState().openEditorFile(file), editorPath);
@@ -1338,9 +1349,20 @@ test("CONTROLLED: workspace Markdown stays usable in the narrow drawer without s
     await page.keyboard.type("UNSAVED_EDITOR_CHANGE");
     await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().editorTabs.find((tab: any) => tab.path.endsWith("draft-source.ts"))?.content)).toContain("UNSAVED_EDITOR_CHANGE");
     await page.evaluate(() => (window as any).__zustandStore.getState().setAppMode("cowork"));
-    const left = page.getByRole("separator", { name: "调整左侧栏宽度" });
-    await left.focus();
-    for (let i = 0; i < 10; i++) await left.press("ArrowLeft");
+    await expect.poll(() => page.evaluate(() => innerWidth)).toBeGreaterThan(840);
+    const left = page.locator(".mc-sidebar-left-resize-handle");
+    await expect(left).toBeVisible();
+    const leftBefore = await page.evaluate(() => (window as any).__zustandStore.getState().leftSidebarWidth);
+    const leftBox = (await left.boundingBox())!;
+    await page.mouse.move(leftBox.x + leftBox.width / 2, leftBox.y + leftBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(leftBox.x + leftBox.width / 2 - 80, leftBox.y + leftBox.height / 2, { steps: 8 });
+    await page.mouse.up();
+    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().leftSidebarWidth)).toBeCloseTo(Math.max(290, leftBefore - 80), 0);
+    observations.push({ phase: "wide-left-resized", ...await page.evaluate(() => ({
+      width: innerWidth, dpr: devicePixelRatio,
+      leftSidebarWidth: (window as any).__zustandStore.getState().leftSidebarWidth,
+    })) });
     const fileLink = page.locator(".md-file-chip").filter({ hasText: "工作区文件" });
     await expect(fileLink).toBeVisible();
     await fileLink.click();
@@ -1462,11 +1484,16 @@ test("CONTROLLED: workspace Markdown stays usable in the narrow drawer without s
     await viewer.getByRole("button", { name: "打开选项菜单", exact: true }).click();
     await expect(page.getByRole("menuitem", { name: "另存为…" })).toBeVisible();
     await page.keyboard.press("Escape");
+    await capture(app, page, "workspace-markdown-narrow/wide-workspace-markdown");
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(440, 850));
     await expect.poll(() => page.evaluate(() => innerWidth)).toBeLessThanOrEqual(420);
     await fileLink.click();
     await expect(page.getByRole("dialog", { name: "右侧面板" })).toBeVisible();
     await expect(viewer.locator(".mc-file-browser-header")).toBeVisible();
+    for (const name of ["复制路径", "文件查看选项", "打开选项菜单", "显示文件"]) {
+      await expect(viewer.getByRole("button", { name, exact: true })).toBeVisible();
+    }
+    await capture(app, page, "workspace-markdown-narrow/narrow-workspace-markdown");
     const boxes = await viewer.evaluate(element => {
       const headerElement = element.querySelector(".mc-file-browser-header")!;
       const header = headerElement.getBoundingClientRect();
@@ -1474,9 +1501,20 @@ test("CONTROLLED: workspace Markdown stays usable in the narrow drawer without s
         const rect = element.getBoundingClientRect();
         return { name: element.getAttribute("aria-label") ?? element.textContent, left: rect.left, right: rect.right };
       });
-      return { header: { left: header.left, right: header.right }, controls };
+      const ancestors = [];
+      for (let parent: Element | null = headerElement; parent; parent = parent.parentElement) {
+        const rect = parent.getBoundingClientRect();
+        const style = getComputedStyle(parent);
+        ancestors.push({ className: parent.className, left: rect.left, right: rect.right, width: style.width,
+          minWidth: style.minWidth, flex: style.flex, cssZoom: style.zoom });
+      }
+      return { viewportWidth: innerWidth, header: { left: header.left, right: header.right }, controls, ancestors };
     });
+    observations.push({ phase: "narrow-workspace-markdown", boxes });
     expect(boxes.header.right).toBeGreaterThan(boxes.header.left);
+    expect(boxes.header.left).toBeGreaterThanOrEqual(0);
+    expect(boxes.header.right).toBeLessThanOrEqual(boxes.viewportWidth);
+    expect(boxes.controls.length).toBeGreaterThanOrEqual(4);
     for (const control of boxes.controls) {
       expect(control.right).toBeGreaterThan(control.left);
       expect(control.left).toBeGreaterThanOrEqual(boxes.header.left);
@@ -1532,7 +1570,6 @@ test("CONTROLLED: question response keeps exact whitespace and the unsent draft"
     await composer.press("Enter");
     await expect.poll(() => provider.gates.has("question-parent"), { timeout: 45_000 }).toBe(true);
     await pickComposerFiles(app, page, [path.join(repoRoot, "docs/assets/screenshot-chat.png")], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
-    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
     await composer.fill("UNSENT_QUESTION_DRAFT");
     const draftAttachment = await page.evaluate(() => (window as any).__zustandStore.getState().attachments[0].artifactId);
     expect(draftAttachment).toBeTruthy();
@@ -1621,7 +1658,6 @@ test("CONTROLLED: native command approval timeout retains its diagnostic and dra
     await composer.press("Enter");
     await expect.poll(() => provider.gates.has("approval-parent"), { timeout: 45_000 }).toBe(true);
     await pickComposerFiles(app, page, [path.join(repoRoot, "docs/assets/screenshot-chat.png")], path.join(evidenceRoot, `native-attachment-picker-${test.info().testId}.json`));
-    await expect.poll(() => page.evaluate(() => (window as any).__zustandStore.getState().attachments[0]?.status), { timeout: 20_000 }).toBe("ready");
     await composer.fill("UNSENT_APPROVAL_DRAFT");
     const draftAttachment = await page.evaluate(() => (window as any).__zustandStore.getState().attachments[0].artifactId);
     expect(draftAttachment).toBeTruthy();

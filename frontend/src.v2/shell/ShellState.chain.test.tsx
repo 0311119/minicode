@@ -10,6 +10,9 @@ import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
 
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: "shell-fixture", send: vi.fn(() => true) }) }));
+// The composer waits for the session-owned official binding before showing the API picker.
+vi.mock("../protocol/api", async original => ({ ...await original<typeof import("../protocol/api")>(),
+  fetchWithTimeout: vi.fn(async () => new Response(JSON.stringify({ binding: null, models: [] }), { status: 200, headers: { "Content-Type": "application/json" } })) }));
 vi.mock("../panels/EditorPanel", () => ({ EditorPanel: () => <textarea aria-label="Editor input" /> }));
 vi.mock("../panels/GitPanel", () => ({ GitPanel: () => <div>Git fixture</div> }));
 vi.mock("./tabs/ActivityTab", () => ({ ActivityTab: () => <div>Activity fixture</div> }));
@@ -93,7 +96,7 @@ describe("shell resource ownership", () => {
 });
 
 describe("actual code-mode keyboard routes", () => {
-  it.each([{ key: "I", role: "listbox", name: "选择模型" }, { key: "M", role: "listbox", name: "更改权限" }])("opens $name from the hidden chat behind a maximized file", ({ key: shortcut, role, name }) => {
+  it.each([{ key: "I", role: "group", name: "选择模型" }, { key: "M", role: "listbox", name: "更改权限" }])("opens $name from the hidden chat behind a maximized file", ({ key: shortcut, role, name }) => {
     useAppStore.setState({ panelSlots: [{ id: "chat", kind: "chat", focused: false }, { id: "editor", kind: "editor", focused: true, maximized: true }] });
     render(<Harness />);
     key(shortcut, true);

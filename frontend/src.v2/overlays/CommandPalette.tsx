@@ -21,6 +21,7 @@ import { WorkspaceSearchPanel } from "../panels/WorkspaceSearchPanel";
 import { fileWorkspaceScope } from "../protocol/file-workspace";
 import type { WorkspaceFileSearchTarget } from "../stores/types";
 import { currentNewConversationOptions } from "../lib/new-conversation";
+import "./CommandPalette.css";
 
 const EMPTY_CONVERSATIONS: never[] = [];
 
@@ -60,8 +61,7 @@ function CommandMenuSurface({ label, close, children }: { label: string; close: 
       onClick={event => event.stopPropagation()} onKeyDown={event => {
         if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
         event.preventDefault(); event.stopPropagation(); close();
-      }} style={{ width: "min(560px, 100%)", background: "var(--surface-raised)", border: "1px solid var(--border-subtle)",
-        borderRadius: "var(--radius-lg)", boxShadow: "var(--shadow-strong-overlay)", overflow: "hidden", display: "flex", flexDirection: "column", pointerEvents: "auto" }}>
+      }}>
       {children}
     </div>
   </div>;
@@ -72,7 +72,7 @@ function FileContentCommandMenu({ target }: { target: WorkspaceFileSearchTarget 
   const scope = useAppStore(state => fileWorkspaceScope(state));
   const close = () => useAppStore.getState().closeWorkspaceSearch();
   useEffect(() => { if (scope !== target.owner.scopeId) close(); }, [scope, target.owner.scopeId]);
-  return <CommandMenuSurface label={t("在文件中搜索")} close={close}><WorkspaceSearchPanel target={target} onNavigate={close} /></CommandMenuSurface>;
+  return <CommandMenuSurface label={t("files.search.title")} close={close}><WorkspaceSearchPanel target={target} onNavigate={close} /></CommandMenuSurface>;
 }
 
 export const CommandPalette = () => {
@@ -232,7 +232,7 @@ const CommandPaletteActions = () => {
       group: "导航",
       run: () => {
         const next = themeMode === "dark" ? "light" : themeMode === "light" ? "system" : "dark";
-        setThemeMode(next);
+        document.startViewTransition(() => setThemeMode(next));
       },
     },
     {
@@ -498,14 +498,6 @@ const CommandPaletteActions = () => {
             }
           }}
           placeholder={tr("搜索命令或会话…")}
-          style={{
-            background: "transparent",
-            border: 0,
-            padding: "14px 16px",
-            color: "var(--text-primary)",
-            fontSize: "var(--text-md)",
-            outline: 0,
-          }}
         />
         <div
           id="command-palette-listbox"
@@ -516,20 +508,9 @@ const CommandPaletteActions = () => {
             const list = event.currentTarget;
             if (list.scrollHeight - list.scrollTop - list.clientHeight < 80) bodySearch.loadMore();
           }}
-          style={{
-            borderTop: "1px solid var(--border-subtle)",
-            maxHeight: 360,
-            overflowY: "auto",
-          }}
         >
           {filtered.length === 0 && !bodySearch.loading && !bodySearch.error ? (
-            <div
-              style={{
-                padding: 14,
-                color: "var(--text-muted)",
-                fontSize: "var(--text-sm)",
-              }}
-            >
+            <div className="command-palette-state">
               {tr("没有匹配结果 — 试试其他关键词，或按 Esc 关闭")}</div>
           ) : (
             filtered.map((a, i) => (
@@ -540,40 +521,24 @@ const CommandPaletteActions = () => {
                     data-palette-group={a.group}
                     className="command-palette-group"
                     style={{
-                      padding: i === 0 ? "8px 12px 4px" : "12px 12px 4px",
-                      color: "var(--text-muted)",
-                      fontSize: "var(--text-2xs)",
-                      fontWeight: "var(--fw-semibold)",
+                      padding: i === 0 ? "8px 16px 4px" : "12px 16px 4px",
                     }}
                   >
                     {tr(a.group)}
                   </div>
                 )}
                 <button
+                type="button"
                 id={`command-palette-option-${a.id}`}
                 className="command-palette-option"
                 role="option"
                 aria-selected={i === activeIdx}
                 onClick={() => runAction(i)}
                 onMouseEnter={() => setActiveIdx(i)}
-                style={{
-                  width: "100%",
-                  textAlign: "left",
-                  padding: "8px 12px",
-                  background: i === activeIdx ? "var(--surface-active)" : "transparent",
-                  border: 0,
-                  cursor: "pointer",
-                  color: "var(--text-primary)",
-                  fontSize: "var(--text-sm)",
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 10,
-                }}
               >
                 <span style={{ flex: 1, minWidth: 0, display: "grid", gap: 3 }}>
                   <span>{highlightMatch(a.label, query)}</span>
-                  {a.preview && <span className="command-palette-preview" style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)",
-                    overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{highlightMatch(a.preview, query)}</span>}
+                  {a.preview && <span className="command-palette-preview">{highlightMatch(a.preview, query)}</span>}
                 </span>
                 {a.hint && (
                   <kbd
@@ -589,20 +554,12 @@ const CommandPaletteActions = () => {
               </Fragment>
             ))
           )}
-          {bodySearch.loading && <div role="status" style={{ padding: "8px 12px", color: "var(--text-muted)" }}>{tr("正在搜索…")}</div>}
-          {bodySearch.error && <div role="alert" style={{ padding: "8px 12px", color: "var(--text-secondary)" }}>{bodySearch.error}</div>}
+          {bodySearch.loading && <div role="status" className="command-palette-state">{tr("正在搜索…")}</div>}
+          {bodySearch.error && <div role="alert" style={{ padding: "8px 16px", color: "var(--text-secondary)" }}>{bodySearch.error}</div>}
         </div>
         <div
           aria-hidden="true"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 12,
-            padding: "8px 16px",
-            borderTop: "1px solid var(--border-subtle)",
-            color: "var(--text-muted)",
-            fontSize: "var(--text-2xs)",
-          }}
+          className="command-palette-footer"
         >
           <span><kbd className="mc-kbd">↑↓</kbd> {tr("导航")}</span>
           <span><kbd className="mc-kbd">↵</kbd> {tr("选择")}</span>

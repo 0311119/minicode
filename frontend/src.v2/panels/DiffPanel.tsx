@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ExternalLink, FileDiff, GitCompare, Info, MessageCircle, Minus, Plus, RotateCcw, Rows3, X, XCircle } from "../lib/icons";
 import {
   commandResultSucceeded,
@@ -11,7 +11,7 @@ import { useAppStore } from "../stores";
 import { fileIcon } from "../lib/file-icons";
 import { buildApprovalResponseCommand } from "../protocol/prompt-responses";
 import { useColorizedLines, extractFilePathFromDiff, guessLanguageFromPath } from "../lib/monaco-colorize";
-import { buildReviewHistory, createReviewTranscriptSelector, type HistoryDiffTurn } from "../lib/review-history";
+import type { HistoryDiffTurn } from "../lib/review-history";
 import { EmptyState } from "../components/EmptyState";
 import { diffFileDecisionForPath, diffFilePathsEqual } from "../chat/diffReviewState";
 import { returnToBrowserPage } from "../chat/openWebInBrowser";
@@ -28,9 +28,10 @@ import { ChangesToolbarActions } from "../chat/diff/ChangesToolbarActions";
 import { copyGitApplyCommand, gitApplyCommand } from "../chat/diff/copy-git-apply-command";
 import { copyText } from "../lib/clipboard";
 import { readFileWorkspaceApplyPatch, readFileWorkspaceBranches, readFileWorkspaceChanges, workspaceFileAbsolutePath, type FileWorkspaceComparison } from "../protocol/file-workspace";
-import { ChangesFileJump, ChangedFilesTree, type ChangesFileEntry } from "../chat/diff/ChangesFileNavigation";
+import { ChangesFileJump, ChangedFilesTree } from "../chat/diff/ChangesFileNavigation";
 import { readGitReviewOptions, type GitReviewOptions } from "../chat/diff/git-review-options";
 import { useGitReviewSelection } from "../chat/diff/git-review-selection";
+import { fileWorkspaceReviewSelection, publishFileWorkspaceReviewProjection, useConversationReviewProjection } from "../chat/diff/review-file-projection";
 import { compactCommitTime } from "../chat/diff/commit-relative-time";
 import { reviewNeedsSingleFile } from "../chat/diff/review-file-layout";
 import { useReviewExpansion } from "../chat/diff/review-expansion-state";
@@ -53,17 +54,17 @@ import "../chat/diff/diff-word-spans.css";
 import { pushToast } from "../overlays/ToastContainer";
 import { loadMessageTurnDiff } from "../chat/loadMessageTurnDiff";
 import "./DiffPanel.css";
-import { codeReviewComments, publishCodeReview } from "../chat/codeReview";
+import { publishCodeReview } from "../chat/codeReview";
 import { prepareCodeReview } from "../protocol/code-review";
 import { MarkdownRenderer } from "../chat/messages/MarkdownRenderer";
+import { useProcessDisclosure } from "../agent-loop/components/useProcessDisclosure";
 import "./CodeReviewComments.css";
 import type { CodeReviewComment } from "../lib/code-comment";
 import { useDiffPalette } from "../lib/use-diff-palette";
 import { diffPaletteStyle } from "../lib/diff-palette";
-import { changesWorkbenchOwner, consumeStandaloneChangesRequest, draftChangesReviewRequest, standaloneChangesRequestPending, standaloneChangesRoute } from "../lib/changes-panel";
+import { activeFileWorkspaceChangesRequest, changesWorkbenchOwner, consumeStandaloneChangesRequest, standaloneChangesRoute } from "../lib/changes-panel";
 
 type DiffViewMode = "unified" | "split" | "auto";
-type ChangeScope = "review" | "history" | "git";
 const NO_COLORIZED_LINES: DiffLine[] = [];
 
 const visibleDiffLines = (lines: DiffLine[]): DiffLine[] =>
@@ -149,23 +150,10 @@ export const DiffPanel = ({ readerOwnerId }: { readerOwnerId?: string } = {}) =>
   const workspaceRoot = useAppStore(state => state.workingDirectory);
   const draftId = useAppStore(state => state.activeConversationDraftId);
   const workbenchOwner = changesWorkbenchOwner(conversationId, draftId, workspaceRoot);
-  const draftRequest = useMemo(() => {
-    const project = conversationId ? null : draftChangesReviewRequest(draftId, workspaceRoot);
-    // The Git file list also opens a real source/path request, without a fileOwner.
-    return project && request?.conversationId === null && !request.fileOwner && workspaceRootsEqual(request.workspaceRoot, workspaceRoot)
-      ? { ...project, ...request, fileOwner: project.fileOwner,
-          source: request.source ?? (request.section === "staged" ? "staged" as const : "unstaged" as const) }
-      : project;
-  }, [conversationId, draftId, workspaceRoot, request]);
-  if (request?.fileOwner && request.conversationId === conversationId) {
-    const owner = request.fileOwner;
-    if (!owner.conversationId || owner.conversationId !== conversationId || !workspaceRootsEqual(request.workspaceRoot, workspaceRoot)) {
-      return <FileWorkspaceChanges key={standaloneChangesRoute(workbenchOwner, owner, request.workspaceRoot)}
-        owner={owner} request={request} workbenchOwner={workbenchOwner} readerOwnerId={readerOwnerId} />;
-    }
-  }
-  if (draftRequest) return <FileWorkspaceChanges key={standaloneChangesRoute(workbenchOwner, draftRequest.fileOwner, workspaceRoot)}
-    owner={draftRequest.fileOwner} request={draftRequest} workbenchOwner={workbenchOwner} readerOwnerId={readerOwnerId} />;
+  const fileRequest = useMemo(() => activeFileWorkspaceChangesRequest({ conversationId, workingDirectory: workspaceRoot,
+    activeConversationDraftId: draftId, gitReviewRequest: request }), [conversationId, draftId, workspaceRoot, request]);
+  if (fileRequest) return <FileWorkspaceChanges key={standaloneChangesRoute(workbenchOwner, fileRequest.fileOwner, fileRequest.workspaceRoot)}
+    owner={fileRequest.fileOwner} request={fileRequest} workbenchOwner={workbenchOwner} readerOwnerId={readerOwnerId} />;
   return <ConversationDiffPanel readerOwnerId={readerOwnerId} />;
 };
 
@@ -177,28 +165,16 @@ const ConversationDiffPanel = ({ readerOwnerId }: { readerOwnerId?: string } = {
   const { palette, variant } = useDiffPalette();
   const { preferences } = useDesktopPreferences();
   const { targets } = useDesktopPreferenceTargets();
-  const selectReviewTranscript = useMemo(() => createReviewTranscriptSelector(), []);
-  const { historyMessages, commentMessages, latestReviewInput } = useAppStore(s => selectReviewTranscript(s.messages));
-  const diffReview = useAppStore(s => s.diffReview);
+  const { latestReviewInput, diffReview, displayedReview, historySources, historyTurn, comparison, files,
+    reviewSelection, setReviewSelection, selection, activeScope, setActiveScope, visibleScope,
+    conversationId, workspaceRoot, ownerKey } = useConversationReviewProjection();
   const gitChanges = useAppStore(s => s.gitChanges);
-  const conversationId = useAppStore(s => s.conversationId);
-  const workspaceRoot = useAppStore(s => s.workingDirectory);
   const pendingSwitch = useAppStore(s => s.pendingConversationSwitchId);
   const pendingCreate = useAppStore(s => s.pendingConversationCreateId);
-  const turnDiff = useAppStore(s => s.conversationId ? s.turnDiffs[s.conversationId] : undefined);
   const gitReviewRequest = useAppStore(s => s.gitReviewRequest);
   const requestGitComparison = useAppStore(s => s.requestGitComparison);
-  const modelComments = useMemo(() => codeReviewComments(commentMessages, diffReview?.workspaceRoot ?? ""), [commentMessages, diffReview?.workspaceRoot]);
-  const displayedReview = useMemo(() => diffReview?.codeReview ? { ...diffReview, modelComments } : diffReview, [diffReview, modelComments]);
-  const [reviewSelection, setReviewSelection] = useGitReviewSelection(conversationId ?? "", workspaceRoot);
-  const selection: GitReviewSelection = { ...reviewSelection, source: reviewSelection.source === "last-turn" ? "branch" : reviewSelection.source };
   const setSelection = (value: GitReviewSelection | ((current: GitReviewSelection) => GitReviewSelection)) =>
     setReviewSelection(typeof value === "function" ? value(selection) : value);
-  const ownerKey = JSON.stringify([conversationId, workspaceRoot]);
-  const [scopeState, setScopeState] = useState<{ key: string; scope: ChangeScope }>();
-  const activeScope = scopeState?.key === ownerKey ? scopeState.scope : diffReview ? "review" : reviewSelection.source === "last-turn" ? "history" : "git";
-  const setActiveScope = (value: ChangeScope | ((scope: ChangeScope) => ChangeScope)) =>
-    setScopeState({ key: ownerKey, scope: typeof value === "function" ? value(activeScope) : value });
   const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
   const [menuNow, setMenuNow] = useState(() => new Date());
   useEffect(() => {
@@ -243,10 +219,6 @@ const ConversationDiffPanel = ({ readerOwnerId }: { readerOwnerId?: string } = {
     }
   }, [reviewSelection.source, reviewSelection.commitSha, options]);
   useEffect(() => {
-    if (diffReview) setActiveScope("review");
-    else setActiveScope(scope => scope === "review" ? "git" : scope);
-  }, [diffReview?.requestId]);
-  useEffect(() => {
     if (diffReview || !conversationId || !latestReviewInput?.codeReview) return;
     const scope = latestReviewInput.codeReview;
     let active = true;
@@ -258,23 +230,6 @@ const ConversationDiffPanel = ({ readerOwnerId }: { readerOwnerId?: string } = {
       }); });
     return () => { active = false; };
   }, [conversationId, latestReviewInput?.id, diffReview?.requestId]);
-  const historySources = useMemo(() => buildReviewHistory(historyMessages, turnDiff, conversationId ?? undefined), [historyMessages, turnDiff, conversationId]);
-  const historyTurn = historySources[0];
-  const visibleScope = activeScope === "review" && !diffReview ? "git" : activeScope;
-  const comparison = gitChanges.comparison?.source === selection.source
-    && gitChanges.comparison.baseBranch === selection.baseBranch && gitChanges.comparison.commitSha === selection.commitSha
-    ? gitChanges.comparison : undefined;
-  const files: ChangesFileEntry[] = useMemo(() => {
-    if (visibleScope === "review" && displayedReview) {
-      const reviewFiles = displayedReview.files.length ? displayedReview.files : [{ path: extractFilePathFromDiff(parseUnifiedDiff(displayedReview.diff)) || "Diff", patch: displayedReview.diff }];
-      const comments = displayedReview.modelComments ?? [];
-      return [...reviewFiles, ...comments.filter((comment, index) => !reviewFiles.some(file => diffFilePathsEqual(file.path, comment.file, displayedReview.workspaceRoot))
-        && comments.findIndex(other => diffFilePathsEqual(other.file, comment.file, displayedReview.workspaceRoot)) === index).map(comment => ({ path: comment.file }))]
-        .map(file => ({ ...file, commentCount: comments.filter(comment => diffFilePathsEqual(comment.file, file.path, displayedReview.workspaceRoot)).length }));
-    }
-    if (visibleScope === "history") return historyTurn?.files ?? [];
-    return comparison?.files ?? [];
-  }, [visibleScope, displayedReview, historyTurn, comparison]);
   const totals = useMemo(() => {
     const entries: { patch?: string | null; additions?: number | null; deletions?: number | null }[] = visibleScope === "review"
       ? diffReview?.files.length ? diffReview.files : [{ patch: diffReview?.diff }]
@@ -425,9 +380,7 @@ const FileWorkspaceChanges = ({ owner, request, workbenchOwner, readerOwnerId }:
   useEffect(() => () => { if (readerOwnerId === undefined) clearDiffReaderDrafts(readerId); }, [readerOwnerId, readerId]);
   const route = standaloneChangesRoute(workbenchOwner, owner, comparisonRoot);
   const [savedSelection, updateSelection] = useGitReviewSelection(route, comparisonRoot);
-  const requestedSelection = standaloneChangesRequestPending(route, request.id) && (request.source !== undefined || request.baseBranch !== undefined);
-  const selection: GitReviewSelection = requestedSelection ? { source: request.source ?? "uncommitted", baseBranch: request.baseBranch }
-    : { ...savedSelection, source: savedSelection.source === "last-turn" ? "branch" : savedSelection.source };
+  const selection = fileWorkspaceReviewSelection(route, request, savedSelection);
   const setSelection = (next: GitReviewSelection | ((current: GitReviewSelection) => GitReviewSelection), explicitSource = false) =>
     updateSelection(typeof next === "function" ? next(selection) : next, explicitSource);
   const [refresh, setRefresh] = useState(0);
@@ -452,7 +405,10 @@ const FileWorkspaceChanges = ({ owner, request, workbenchOwner, readerOwnerId }:
     if (!connected || selection.source === "commit" && !selection.commitSha) return;
     const operation = new AbortController();
     void readFileWorkspaceChanges(owner, selection, hideWhitespace, operation.signal, comparisonRoot).then(data => {
-      if (!operation.signal.aborted) setComparisonState({ key: comparisonKey, data });
+      if (!operation.signal.aborted) {
+        setComparisonState({ key: comparisonKey, data });
+        publishFileWorkspaceReviewProjection(route, owner, comparisonRoot, selection, data.files);
+      }
     }, error => { if (!operation.signal.aborted) setComparisonState({ key: comparisonKey, error: error.message }); });
     return () => operation.abort();
   }, [owner, connected, comparisonKey]);
@@ -585,9 +541,9 @@ interface DiffReadingProps extends DiffBodyProps {
   onExpandContext: (gap: DiffContextGap, direction: ContextDirection) => void;
 }
 
-const DiffBody = ({ lines, annotationSourceKey, language, viewMode = "unified", comments, filePath, workspaceRoot, conversationId, annotationMode, commentsEnabled = true, approvalComments, rawPatch, inline = false, fullContext }: DiffBodyProps) => {
+const DiffBody = memo(({ lines, annotationSourceKey, language, viewMode = "unified", comments, filePath, workspaceRoot, conversationId, annotationMode, commentsEnabled = true, approvalComments, rawPatch, inline = false, fullContext }: DiffBodyProps) => {
   const [contextExpansion, setContextExpansion] = useState<ContextExpansion>({});
-  const [bodyWidth, setBodyWidth] = useState(0);
+  const [wideBody, setWideBody] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const readingAnchor = useRef<{ index: string; offset: number } | null>(null);
   const selectedRange = useRef<{ start: string; startOffset: number; end: string; endOffset: number } | null>(null);
@@ -604,10 +560,10 @@ const DiffBody = ({ lines, annotationSourceKey, language, viewMode = "unified", 
     onApprovalRemove: position => useAppStore.getState().removeDiffLineComment(position),
   });
   useDiffRequestChanges(annotations.requestChanges);
-  const actualMode = viewMode === "auto" ? bodyWidth >= 800
+  const actualMode = viewMode === "auto" ? wideBody
     && originalLines.some(line => line.kind === "add") && originalLines.some(line => line.kind === "del") ? "split" : "unified" : viewMode;
   useLayoutEffect(() => {
-    const observer = new ResizeObserver(([entry]) => setBodyWidth(entry.contentRect.width));
+    const observer = new ResizeObserver(([entry]) => setWideBody(entry.contentRect.width >= 800));
     observer.observe(scrollRef.current!);
     return () => observer.disconnect();
   }, []);
@@ -706,7 +662,7 @@ const DiffBody = ({ lines, annotationSourceKey, language, viewMode = "unified", 
   }}>
     {actualMode === "split" ? <SplitDiffBody {...props} /> : <UnifiedDiffBody {...props} />}
   </div>;
-};
+});
 
 const UnifiedDiffBody = ({ lines, comments, filePath, workspaceRoot, annotations, wordSpans, colorized, inline, contextGaps, onExpandContext }: DiffReadingProps) => {
   const workingDirectory = useAppStore((s) => s.workingDirectory);
@@ -1070,10 +1026,7 @@ const DiffFileSection = ({ path, oldPath, additions, deletions, open, onToggle, 
   const { preferences } = useContext(DiffOpenPreferencesContext);
   const sectionRef = useRef<HTMLElement>(null);
   const navigation = useContext(ChangesNavigationContext);
-  const contentRef = useRef<HTMLDivElement>(null);
-  const [visited, setVisited] = useState(open);
-  useEffect(() => { if (open) setVisited(true); }, [open]);
-  useLayoutEffect(() => { contentRef.current!.inert = !open; }, [open]);
+  const disclosure = useProcessDisclosure(open, true);
   useLayoutEffect(() => {
     if (navigation?.jump?.path === path) sectionRef.current!.scrollIntoView({ block: "start" });
   }, [navigation?.jump, path]);
@@ -1099,8 +1052,8 @@ const DiffFileSection = ({ path, oldPath, additions, deletions, open, onToggle, 
       </button>
       {actions && <div className="mc-diff-file-section-actions">{actions}</div>}
     </div>
-    <div ref={contentRef} id={contentId} className="mc-diff-file-section-body" aria-hidden={!open}>
-      <div className="mc-diff-file-section-content">{visited && children}</div>
+    <div ref={disclosure.element} id={contentId} className="mc-diff-file-section-body" aria-hidden={!open}>
+      <div className="mc-diff-file-section-content">{disclosure.mounted && children}</div>
     </div>
   </section></DiffFileContextMenu>;
 };

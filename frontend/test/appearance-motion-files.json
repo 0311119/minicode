@@ -8,6 +8,7 @@
   "frontend/src.v2/chat/diff/ChangesFileNavigation.css",
   "frontend/src.v2/chat/InlineAgentPrompt.css",
   "frontend/src.v2/components/select-menu.css",
+  "frontend/src.v2/components/ProcessShimmer.css",
   "frontend/src.v2/components/Tooltip.css",
   "frontend/src.v2/composer/composer.css",
   "frontend/src.v2/overlays/ConnectionsTab.css",

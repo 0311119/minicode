@@ -1,14 +1,10 @@
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { RotateCw } from "lucide-react";
+import { RotateCw } from "../lib/icons";
 import { pushToast } from "./ToastContainer";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import {
-  secondaryActionStyle,
-  subTabBarStyle,
-  subTabStyle,
-  subTabCountStyle,
   emptyInlineStyle,
 } from "./settingsShared";
 import { fetchJsonWithStartupRetry, formatSettingsLoadError } from "./settingsLoad";
@@ -171,12 +167,12 @@ export const FeatureFlagsTab = ({ active = true, searchTarget }: { active?: bool
   const busy = loading || Boolean(savingName);
 
   return (
-    <>
-      <div className="feature-flag-groups" style={subTabBarStyle}>
+    <div className="settings-group" style={{ gap: 16 }}>
+      <div className="feature-flag-groups settings-integration-tabs" role="group" aria-label={tr("实验功能")}>
         {GROUPS.map((item) => (
-          <button key={item} type="button" onClick={() => setGroup(item)} style={subTabStyle(group === item)}>
+          <button key={item} type="button" aria-pressed={group === item} onClick={() => setGroup(item)}>
             {GROUP_LABELS[item] === "MCP" || GROUP_LABELS[item] === "SDK" ? GROUP_LABELS[item] : tr(GROUP_LABELS[item] as TranslationKey)}
-            <span style={subTabCountStyle}>{counts[item]}</span>
+            <span>{counts[item]}</span>
           </button>
         ))}
       </div>
@@ -185,25 +181,27 @@ export const FeatureFlagsTab = ({ active = true, searchTarget }: { active?: bool
         <div style={loadErrorStyle}>
           <span>{tr("功能开关加载失败。")}</span>
           <code style={loadErrorCodeStyle}>{loadError}</code>
-          <button type="button" onClick={() => void refresh({ showToast: true })} disabled={busy} style={retryButtonStyle}>{tr("重试")}</button>
+          <button type="button" className="settings-action-button" onClick={() => void refresh({ showToast: true })} disabled={busy} style={retryButtonStyle}>{tr("重试")}</button>
         </div>
       )}
 
-      <div className="feature-flag-list" style={flagListStyle}>
+      <div className="settings-card feature-flag-list" style={flagCardStyle}>
         {visibleFlags.map((flag) => {
           const draft = drafts[flag.name] ?? overrideToDraft(flag.override);
           const lockedByEnv = flag.source === "env";
           const lockedByPolicy = flag.source === "managed";
           const locked = lockedByEnv || lockedByPolicy;
+          const description = flagLabels[flag.name] ? tr(flagLabels[flag.name].description) : undefined;
           return (
-            <div key={flag.name} className="feature-flag-row" style={flagRowStyle} title={flagLabels[flag.name] ? tr(flagLabels[flag.name].description) : undefined}>
-              <div style={{ minWidth: 0 }}>
-                <span style={flagNameStyle}>{flagTitle(flag, tr)}</span>
+            <div key={flag.name} className="settings-row settings-row-compact feature-flag-row" title={description}>
+              <div className="settings-row-copy">
+                <div className="settings-row-title">{flagTitle(flag, tr)}</div>
+                {description && <div className="settings-row-description">{description}</div>}
               </div>
 
-              <div className="feature-flag-control" style={controlWrapStyle}>
+              <div className="settings-row-control feature-flag-control">
                 <SelectMenu
-                  className="settings-select"
+                  className="settings-select settings-select-regular"
                   align="end"
                   ariaLabel={tr("覆盖 {v0}", { v0: flagTitle(flag, tr) })}
                   title={lockedByPolicy ? tr("此值由管理员策略管理。") : lockedByEnv && flag.env_var ? tr("由 {v0} 管理", { v0: flag.env_var }) : tr("{v0} · 默认{v1}", { v0: flag.name, v1: flag.default ? tr("开启") : tr("关闭") })}
@@ -221,48 +219,30 @@ export const FeatureFlagsTab = ({ active = true, searchTarget }: { active?: bool
           );
         })}
         {loading && visibleFlags.length === 0 && (
-          <div style={emptyInlineStyle}>{tr("正在加载功能开关…")}</div>
+          <div style={{ ...emptyInlineStyle, padding: "12px 16px" }}>{tr("正在加载功能开关…")}</div>
         )}
         {!loading && visibleFlags.length === 0 && !loadError && (
-          <div style={emptyInlineStyle}>{tr("这个分组中没有功能开关。")}</div>
+          <div style={{ ...emptyInlineStyle, padding: "12px 16px" }}>{tr("这个分组中没有功能开关。")}</div>
         )}
       </div>
 
       <div style={{ display: "flex", justifyContent: "flex-end" }}>
-        <button className="feature-flag-refresh" aria-label={tr("刷新功能开关")} onClick={() => void refresh({ showToast: true })} disabled={busy} style={{ ...secondaryActionStyle, display: "inline-flex", alignItems: "center", gap: 7 }}>
-          <RotateCw size={14} className={loading ? "animate-spin" : undefined} />
-          {tr("刷新")}</button>
+        <button type="button" className="settings-action-button feature-flag-refresh" aria-label={tr("刷新功能开关")} onClick={() => void refresh({ showToast: true })} disabled={busy}>
+          <RotateCw size={14} className={loading ? "animate-spin" : undefined} aria-hidden="true" />
+          {tr("刷新")}
+        </button>
       </div>
-    </>
+    </div>
   );
 };
 
-const flagRowStyle: React.CSSProperties = {
-  display: "grid",
-  gridTemplateColumns: "minmax(0, 1fr) auto",
-  gap: 12,
-  alignItems: "center",
-  minHeight: 48,
-  padding: "7px 11px",
-  background: "var(--surface-base)",
-  borderBottom: "1px solid var(--border-subtle)",
-};
-
-const flagListStyle: React.CSSProperties = {
-  display: "grid",
+const flagCardStyle: React.CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
   border: "1px solid var(--border-subtle)",
-  borderRadius: "var(--radius-sm, 7px)",
+  borderRadius: 16,
+  background: "var(--surface-base)",
   overflow: "hidden",
-};
-
-const flagNameStyle: React.CSSProperties = {
-  minWidth: 0,
-  overflow: "hidden",
-  textOverflow: "ellipsis",
-  whiteSpace: "nowrap",
-  fontSize: "var(--mc-font-body)",
-  fontWeight: "var(--fw-bold)",
-  color: "var(--text-primary)",
 };
 
 const loadErrorStyle: React.CSSProperties = {
@@ -270,12 +250,13 @@ const loadErrorStyle: React.CSSProperties = {
   gridTemplateColumns: "minmax(0, 1fr) auto",
   alignItems: "center",
   gap: "6px 10px",
-  padding: "10px 12px",
+  padding: "10px 14px",
   border: "1px solid color-mix(in oklch, var(--state-danger) 35%, var(--border-subtle))",
-  borderRadius: "var(--radius-sm, 7px)",
+  borderRadius: 16,
   background: "var(--state-danger-soft)",
   color: "var(--state-danger)",
-  fontSize: "var(--mc-font-secondary)",
+  fontSize: "var(--text-xs)",
+  lineHeight: "16px",
 };
 
 const loadErrorCodeStyle: React.CSSProperties = {
@@ -288,16 +269,8 @@ const loadErrorCodeStyle: React.CSSProperties = {
 };
 
 const retryButtonStyle: React.CSSProperties = {
-  ...secondaryActionStyle,
   gridColumn: "2",
   gridRow: "1 / span 2",
-  height: 30,
-};
-
-const controlWrapStyle: React.CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  gap: 8,
 };
 
 const savingStyle: React.CSSProperties = {

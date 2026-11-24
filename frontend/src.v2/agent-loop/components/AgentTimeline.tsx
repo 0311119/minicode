@@ -5,6 +5,7 @@ import { PencilLine, TerminalSquare } from "../../lib/icons";
 import { AgentAvatar } from "../../components/AgentAvatar";
 import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
 import { agentsForReferences, projectAgentViews } from "../../lib/agent-view-model";
+import { collaborationAgentDisplayName } from "../../chat/cells/collaborationAgentDisplayName";
 import type { CollaborationCellState } from "../../chat/cells/cellTypes";
 import { useAppStore } from "../../stores";
 import type { AgentLoopProcessCell } from "../projection/project-turn";
@@ -30,7 +31,7 @@ import { useProcessDisclosure } from "./useProcessDisclosure";
 import { useActivitySummary } from "./useActivitySummary";
 import { useI18n, type Translate, type TranslationKey, type Locale } from "../../i18n";
 
-type TimelineGroupKind = "work" | "thinking" | "narration" | "context" | "notice" | "subagent_completion";
+type TimelineGroupKind = "work" | "thinking" | "narration" | "context" | "notice" | "subagent_completion" | "collaboration";
 type TimelineGroup = {
   key: string;
   kind: TimelineGroupKind;
@@ -45,8 +46,8 @@ const timelineGroupKind = (cell: AgentLoopProcessCell): TimelineGroupKind => {
   if (cell.kind === "thinking") {
     return isProcessNarration(cell) ? "narration" : "thinking";
   }
-  if (cell.kind === "collaboration" && cell.action === "completed" && cell.entries.length > 0) {
-    return "subagent_completion";
+  if (cell.kind === "collaboration") {
+    return cell.action === "completed" && cell.entries.length > 0 ? "subagent_completion" : "collaboration";
   }
   if (cell.kind === "guardian_review" && cell.review.status !== "in_progress" || cell.kind === "guardian_warning") return "notice";
   if (cell.kind === "context_compaction") return "context";
@@ -75,8 +76,8 @@ const groupTimelineCells = (cells: AgentLoopProcessCell[]): TimelineGroup[] => {
         ? cell.kind === "collaboration" && previous.cells[0]?.kind === "collaboration" && previous.cells[0].status === cell.status
         : kind !== "work"
           || (segment !== undefined && previous.segment === segment
-            && cell.kind !== "collaboration" && (cell.kind === "guardian_review" || workLabel(cell) !== undefined)
-            && previous.cells[0].kind !== "collaboration" && (previous.cells[0].kind === "guardian_review" || workLabel(previous.cells[0]) !== undefined))
+            && (cell.kind === "guardian_review" || workLabel(cell) !== undefined)
+            && (previous.cells[0].kind === "guardian_review" || workLabel(previous.cells[0]) !== undefined))
     );
     if (joinsPrevious) {
       previous.cells.push(cell);
@@ -161,12 +162,12 @@ const timelineGroupTitle = (group: TimelineGroup, t: Translate, locale: Locale):
   const summaryOrder: WorkLabel[] = ["Edit", "Read", "Run", "WebSearch", "Fetch", "Browse"];
   labels.sort((left, right) => summaryOrder.indexOf(left) - summaryOrder.indexOf(right));
   const captions = labels.map((label, index) => {
-    const [action, first, following] = WORK_COPY[label];
     const operations = group.cells.filter((cell) => {
       const kind = workLabel(cell);
       return kind === label || label === "Read" && (kind === "List" || kind === "Search");
     });
     const statuses = operations.map((cell) => "status" in cell ? cell.status : "done");
+    const [action, first, following] = WORK_COPY[label];
     const review = operations.map(reviewingAction).find(Boolean);
     if (review) return guardianActionSummary(review, t);
     const patchFiles = operations.flatMap(cell => cell.kind === "activity" ? cell.guardianPatchFiles ?? [] : []);
@@ -316,8 +317,6 @@ function CollapsibleThinkingCell({ cell, renderCell }: { cell: Extract<AgentLoop
   );
 }
 
-const OPAQUE_SUBAGENT_IDENTITY = /^(?:(?:subagent|agent|thread|call|session|run)[-_:][\w-]+|[a-f0-9]{8,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
-
 function completionSuffixForStatus(status: CollaborationCellState["status"], count: number, t: Translate, locale: Locale): string {
   if (locale === "en-US") {
     if (status === "failed") return " finished with errors";
@@ -365,14 +364,7 @@ const SubagentCompletionGroup = memo(function SubagentCompletionGroup({
   };
   const items = dedupedEntries.map((entry) => {
     const agent = agentFor(entry.agentId);
-    const namedLabel = entry.agentLabel && !OPAQUE_SUBAGENT_IDENTITY.test(entry.agentLabel) && !["Agent", "子智能体", "子任务"].includes(entry.agentLabel)
-      ? entry.agentLabel : "";
-    const title = agent?.title && agent.title !== "子任务" ? agent.title : "";
-    const identityName = entry.agentIdentity?.split("/").filter(Boolean).at(-1);
-    const namedIdentity = identityName && !OPAQUE_SUBAGENT_IDENTITY.test(identityName) ? identityName : "";
-    const namedId = !entry.agentRecipientConfirmed && !OPAQUE_SUBAGENT_IDENTITY.test(entry.agentId)
-      ? entry.agentId.split("/").filter(Boolean).at(-1) : "";
-    const label = entry.agentId ? title || namedLabel || namedIdentity || namedId || t("子智能体") : "";
+    const label = collaborationAgentDisplayName(entry, agent?.title, t("子智能体"));
     const canOpen = Boolean(entry.agentId.trim() && (agent || (entry.agentStatus && !ownerElsewhere)) && activeConversationId);
     const open = () => {
       const store = useAppStore.getState();
