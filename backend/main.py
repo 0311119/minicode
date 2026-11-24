@@ -630,3 +630,34 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             connection_generation=connection_generation,
         )
 
+
+@app.websocket("/ws/app-server")
+async def app_server_websocket_endpoint(websocket: WebSocket) -> None:
+    """Codex JSON-RPC 2.0 app-server WebSocket endpoint."""
+    if not _is_websocket_authorized(websocket) or not _websocket_origin_allowed(websocket):
+        await websocket.accept(subprotocol=_websocket_accept_subprotocol(websocket))
+        await websocket.close(code=1008)
+        return
+
+    from backend.app_server.protocol import FastAPIWebSocketTransport, JsonRpcSession
+    from backend.app_server.service import AppServerService
+    from backend.conversations.repository import ConversationRepository
+    from backend.workspace.state import get_explicit_active_workspace_root
+
+    await websocket.accept(subprotocol=_websocket_accept_subprotocol(websocket))
+    bootstrap = _state.bootstrap
+    repository = (
+        getattr(bootstrap, "conversation_repo", None)
+        or (getattr(_state.ws_manager, "conversation_repo", None) if _state.ws_manager is not None else None)
+        or ConversationRepository()
+    )
+    service = AppServerService(
+        repository=repository,
+        mcp_manager=getattr(bootstrap, "mcp_manager", None) if bootstrap is not None else None,
+        runtime_skill_roots=getattr(bootstrap, "runtime_skill_roots", None) if bootstrap is not None else None,
+        default_workspace=get_explicit_active_workspace_root(),
+    )
+    session = JsonRpcSession(FastAPIWebSocketTransport(websocket), on_disconnect=service.shutdown)
+    service.bind(session)
+    await session.serve_forever()
+
