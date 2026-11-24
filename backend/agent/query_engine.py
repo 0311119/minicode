@@ -1092,6 +1092,7 @@ class QueryEngine:
                 skill_manager=skill_manager,
                 execution_journal=run_context.execution_journal,
                 connected_mcp_servers=run_context.connected_mcp_servers,
+                mcp_manager=run_context.mcp_manager,
                 checkpoint_base_dir=run_context.agent_runtime.state_root,
             )
             if recovery.restored or metadata.get("_turn_admission_restored"):

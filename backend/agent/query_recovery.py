@@ -57,6 +57,7 @@ def prepare_query_recovery(
     skill_manager: Any | None = None,
     execution_journal: ExecutionJournal | None = None,
     connected_mcp_servers: tuple[str, ...] = (),
+    mcp_manager: Any | None = None,
     checkpoint_base_dir: Path | None = None,
 ) -> QueryRecoveryResult:
     """Restore one incomplete checkpoint without taking over run identity.
