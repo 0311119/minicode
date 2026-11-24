@@ -513,6 +513,10 @@ class TurnIterationRuntime:
                         dict(item) for item in boundary_input.attachments
                     ]
                 try:
+                    submitted_input = (boundary_input.consumed_steer.original_command.data
+                        if boundary_input.consumed_steer is not None else self.metadata)
+                    if "_app_turn_input" in submitted_input:
+                        self.state.prompt_context["app_turn_input"] = submitted_input["_app_turn_input"]
                     goal_steering = bool(self.metadata.get("_goal_continuation")) and boundary_input.consumed_steer is None
                     if goal_steering:
                         admitted_message = await self.context.start_turn(boundary_input.content, self.state, input_role="developer")

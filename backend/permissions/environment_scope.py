@@ -10,6 +10,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from functools import cache
+import os
+from pathlib import Path
 import re
 from typing import Any
 
@@ -273,7 +275,12 @@ def executor_permission_profile(profile: PermissionProfile) -> dict[str, Any]:
         for entry in filesystem.entries:
             selector = entry.path
             if selector.kind == "path":
-                path = {"type": "path", "path": file_uri(str(selector.value))}
+                # Local SandboxPolicy owns native Path values; captured
+                # executor profiles already own URI strings.
+                value = selector.value
+                uri = (ExecutorPath.from_native(str(value), convention="windows" if os.name == "nt" else "posix").uri
+                    if isinstance(value, Path) else file_uri(str(value)))
+                path = {"type": "path", "path": uri}
             elif selector.kind == "glob_pattern":
                 path = {"type": "glob_pattern", "pattern": str(selector.value)}
             else:

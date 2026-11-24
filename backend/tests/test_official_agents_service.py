@@ -217,7 +217,8 @@ async def test_antigravity_real_code_child_and_session_validation(tmp_path, monk
     native = NativeClient()
     service, connection_id = await create_service(tmp_path, monkeypatch, "antigravity", native)
     await service.update(connection_id, {"binary_path": str(executable)})
-    started = await service.start(connection_id, "login")
+    started = await service.connect("antigravity")
+    assert started["connection"]["id"] == connection_id
     operation_id = started["connection"]["operation"]["id"]
     async with asyncio.timeout(5):
         while not service.get_connection(connection_id)["connection"].get("operation", {}).get("requires_code"):
@@ -487,6 +488,216 @@ async def test_renaming_during_login_keeps_the_native_authorization_owner(tmp_pa
     assert ready["state"] == "ready"
     assert not any(method == "account/login/cancel" for method, _ in native.calls)
     await service.close()
+
+
+@pytest.mark.asyncio
+async def test_provider_connect_creates_one_native_login_without_manual_configuration_or_refresh(tmp_path, monkeypatch):
+    native = NativeClient(signed_in=False)
+    service = OfficialAgentsService(state_dir=tmp_path / "state", client_factory=factory_for(native))
+    monkeypatch.setattr(service, "_resolve_binary", lambda _row: sys.executable)
+    try:
+        first, second = await asyncio.gather(service.connect("codex"), service.connect("codex"))
+        connection_id = first["connection"]["id"]
+        operation_id = first["connection"]["operation"]["id"]
+        assert second["connection"]["id"] == connection_id
+        assert second["connection"]["operation"]["id"] == operation_id
+        assert len(service.list_connections()["connections"]) == 1
+        async with asyncio.timeout(5):
+            while not service.get_connection(connection_id)["connection"]["operation"].get("authorization_url"):
+                await asyncio.sleep(0)
+        task = service._tasks[connection_id]
+        repeated = (await service.connect("codex"))["connection"]
+        assert repeated["operation"]["id"] == operation_id
+        assert repeated["operation"]["native_login_id"] == "native-login"
+        assert service._tasks[connection_id] is task
+        assert [method for method, _ in native.calls] == ["account/read", "account/login/start"]
+        with pytest.raises(OfficialAgentError, match="已失效"):
+            await service.cancel(connection_id, "unrelated-operation")
+        assert not task.done()
+        native.signed_in = True
+        native.notifications.put_nowait({"method": "account/login/completed", "params": {"loginId": "native-login", "success": True}})
+        ready = await settle(service, connection_id)
+        assert ready["state"] == "ready" and ready["auth"]["status"] == "signed_in"
+        assert ready["models"][0]["id"] == "model-real"
+        calls = list(native.calls)
+        reused = (await service.connect("codex"))["connection"]
+        assert reused["id"] == connection_id and reused["operation"]["id"] == operation_id
+        await service.update(connection_id, {"enabled": False})
+        reenabled = (await service.connect("codex"))["connection"]
+        assert reenabled["id"] == connection_id and reenabled["state"] == "ready"
+        assert native.calls == calls
+        assert len(service.list_connections()["connections"]) == 1
+        assert "fixture@example.test" not in service.config_path.read_text()
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_cancel_targets_the_reused_native_login(tmp_path, monkeypatch):
+    native = NativeClient(signed_in=False)
+    service, connection_id = await create_service(tmp_path, monkeypatch, client=native)
+    try:
+        started = await service.connect("codex")
+        async with asyncio.timeout(5):
+            while not service.get_connection(connection_id)["connection"]["operation"].get("native_login_id"):
+                await asyncio.sleep(0)
+        repeated = await service.connect("codex")
+        assert repeated["connection"]["operation"]["id"] == started["connection"]["operation"]["id"]
+        await service.cancel(connection_id, repeated["connection"]["operation"]["id"])
+        assert native.calls.count(("account/login/cancel", {"loginId": "native-login"})) == 1
+        assert service.get_connection(connection_id)["connection"]["operation"]["status"] == "cancelled"
+        assert not service._operation_clients and native.closed
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_rest_reuses_native_account_and_rejects_unconfigured_or_invented_providers(tmp_path, monkeypatch):
+    import httpx
+    from backend.api import routes_official_agents
+
+    native = NativeClient()
+    service = OfficialAgentsService(state_dir=tmp_path / "state", client_factory=factory_for(native))
+    monkeypatch.setattr(service, "_resolve_binary", lambda _row: sys.executable)
+    monkeypatch.setattr(routes_official_agents, "get_official_agents_service", lambda: service)
+    app = FastAPI()
+    app.include_router(routes_official_agents.router)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture.test") as http:
+            for payload, status in (({"provider": "invented"}, 400), ({"provider": "acp"}, 409),
+                ({"provider": "codex", "token": "not-saved"}, 422), ({"provider": ""}, 422)):
+                assert (await http.post("/api/official-agents/connect", json=payload)).status_code == status
+            assert not service.list_connections()["connections"]
+            response = await http.post("/api/official-agents/connect", json={"provider": "codex"})
+            assert response.status_code == 200, response.text
+            connection_id = response.json()["connection"]["id"]
+            ready = await settle(service, connection_id)
+            assert ready["state"] == "ready"
+            repeated = await http.post("/api/official-agents/connect", json={"provider": "codex"})
+            assert repeated.json()["connection"]["id"] == connection_id
+            assert repeated.json()["connection"]["state"] == "ready"
+            assert [method for method, _ in native.calls] == ["account/read", "model/list"]
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_missing_installation_reuses_its_connection_and_never_claims_login(tmp_path, monkeypatch):
+    native = NativeClient()
+    service = OfficialAgentsService(state_dir=tmp_path / "state", client_factory=factory_for(native))
+    monkeypatch.setattr(service, "_resolve_binary", lambda _row: None)
+    try:
+        first = await service.connect("codex")
+        connection_id = first["connection"]["id"]
+        missing = await settle(service, connection_id)
+        assert missing["state"] == "not_installed" and not missing["can_run"]
+        assert missing["auth"]["status"] == "unknown" and missing["runtime"]["installation_url"]
+        second = await service.connect("codex")
+        assert second["connection"]["id"] == connection_id
+        await settle(service, connection_id)
+        assert len(service.list_connections()["connections"]) == 1
+        assert native.calls == []
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_discovers_fresh_acp_authentication_without_a_prior_probe(tmp_path, monkeypatch):
+    from backend.official_agents.transport import AgentProtocolError
+
+    class FreshAcp(NativeClient):
+        async def request(self, method, params=None, timeout=30):
+            if method == "authenticate":
+                self.calls.append((method, params))
+                self.signed_in = True
+                return {}
+            if method == "session/new" and not self.signed_in:
+                raise AgentProtocolError("Authentication required", code=-32000)
+            return await super().request(method, params, timeout)
+
+    native = FreshAcp(signed_in=False)
+    native.initialize_result["authMethods"] = [{"id": "native-browser", "name": "Native browser"}]
+    service, connection_id = await create_service(tmp_path, monkeypatch, "acp", native)
+    try:
+        assert service.get_connection(connection_id)["connection"]["state"] == "unverified"
+        await service.connect("acp")
+        ready = await settle(service, connection_id)
+        assert ready["state"] == "ready"
+        # ACP proves a usable native session, not an account identity it never exposes.
+        assert ready["auth"]["status"] == "unknown"
+        assert ready["models"][0]["id"] == "account-model"
+        assert native.calls[0] == ("authenticate", {"methodId": "native-browser"})
+        assert service.get_connection_config(connection_id)["auth_method_id"] == "native-browser"
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("methods", [
+    [{"id": "terminal", "name": "Terminal", "type": "terminal", "args": ["login", "space arg"]},
+     {"id": "key", "name": "Native key", "type": "env_var", "vars": [{"name": "FIXTURE_KEY"}], "link": "https://fixture.test/keys"}],
+    [{"id": "key", "name": "Native key", "type": "env_var", "vars": [{"name": "FIXTURE_KEY"}], "link": "https://fixture.test/keys"}],
+    [{"id": "first", "name": "First browser"}, {"id": "second", "name": "Second browser"}],
+])
+async def test_connect_returns_native_actions_without_inventing_login_success(tmp_path, monkeypatch, methods):
+    from backend.official_agents.transport import AgentProtocolError
+
+    class ActionAcp(NativeClient):
+        async def request(self, method, params=None, timeout=30):
+            if method == "session/new":
+                self.calls.append((method, params))
+                raise AgentProtocolError("Authentication required", code=-32000)
+            return await super().request(method, params, timeout)
+
+    native = ActionAcp(signed_in=False)
+    native.initialize_result["authMethods"] = methods
+    service, connection_id = await create_service(tmp_path, monkeypatch, "acp", native)
+    try:
+        await service.connect("acp")
+        action = await settle(service, connection_id)
+        assert action["operation"]["status"] == "requires_action"
+        assert action["operation"]["authorization_url"] is None
+        assert action["state"] == "signed_out" and not action["can_run"]
+        assert not any(method == "authenticate" for method, _ in native.calls)
+        discovered = action["auth"]["methods"]
+        assert [method["id"] for method in discovered] == [method["id"] for method in methods]
+        if methods[0].get("type") == "terminal":
+            assert discovered[0]["command"].endswith("login 'space arg'")
+            assert discovered[1]["env_var_names"] == ["FIXTURE_KEY"]
+        elif methods[0].get("type") == "env_var":
+            assert "环境变量" in action["operation"]["message"]
+            assert discovered[0]["link"] == "https://fixture.test/keys"
+        else:
+            assert "选择" in action["operation"]["message"]
+        assert "FIXTURE_KEY" not in service.config_path.read_text()
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_provider_connect_probes_and_returns_its_real_login_command(tmp_path, monkeypatch):
+    from backend.official_agents.transport import AgentProtocolError
+
+    class SignedOutKiro(NativeClient):
+        async def request(self, method, params=None, timeout=30):
+            if method == "session/new":
+                self.calls.append((method, params))
+                raise AgentProtocolError("Authentication required", code=-32000)
+            return await super().request(method, params, timeout)
+
+    native = SignedOutKiro(signed_in=False)
+    service = OfficialAgentsService(state_dir=tmp_path / "state", client_factory=factory_for(native))
+    monkeypatch.setattr(service, "_resolve_binary", lambda _row: sys.executable)
+    try:
+        result = await service.connect("kiro")
+        action = await settle(service, result["connection"]["id"])
+        assert action["operation"]["status"] == "requires_action"
+        assert action["auth"]["login_command"] == "kiro-cli login"
+        assert "kiro-cli login" in action["operation"]["message"]
+        assert action["state"] == "signed_out" and not action["can_run"]
+        assert [method for method, _ in native.calls] == ["session/new"]
+    finally:
+        await service.close()
 
 
 @pytest.mark.asyncio

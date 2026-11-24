@@ -18,6 +18,7 @@ from backend.security.sensitive_files import _is_dangerous_path
 from backend.sandbox.policy import AdditionalPermissionProfile, FileSystemAccessMode, FileSystemPath, FileSystemPermissions, FileSystemSandboxEntry
 from backend.workspace.executor_service import ExecutorWorkspaceService
 from backend.workspace.executor_paths import ExecutorPath
+from backend.workspace.executor_local_fs import LocalExecutorFileSystem
 from backend.environments.errors import ExecutorError
 from backend.workspace.executor_tool_io import executor_candidate_files
 from backend.workspace.models import (WorkspaceFileResponse, WorkspaceTreeEntry, WorkspaceTreeResponse,
@@ -86,20 +87,35 @@ class ExecutorEditorService(ExecutorWorkspaceService):
         path, _metadata = await self._allowed_path(value, write=write, inventory=inventory)
         return path
 
+    async def select_git_read_root(self, value):
+        # Native Git metadata reads select a directory on the original host.
+        # The captured execution cwd and enforcing permission scope stay intact.
+        self.cwd = self.resolve(value or ".")
+        await self.allowed(self.cwd)
+        return self.cwd
+
     async def _allowed_path(self, value, *, write=False, inventory=False):
-        path = self.resolve_workspace_path(value)
-        access = self.scope.resolve_access(path)
-        if not (access.can_write if write else access.can_read):
-            raise HTTPException(403, f"Executor {'write' if write else 'read'} permission denied: {path.uri}")
-        lexical = path
+        lexical = self._admit_lexical_path(value, write=write)
+        path = lexical
         metadata = await self.metadata(path)
         existing = metadata
         while existing is None and path != self.cwd:
             path = path.parent
             existing = await self.metadata(path)
-        canonical = self.resolve(await self.filesystem.canonicalize(path.uri, sandbox=self.sandbox))
-        if path != lexical:
-            canonical = canonical.joinpath(lexical.relative_to(path).as_posix())
+        self._admit_canonical_path(lexical, path,
+            self.resolve(await self.filesystem.canonicalize(path.uri, sandbox=self.sandbox)), inventory=inventory)
+        return lexical, metadata
+
+    def _admit_lexical_path(self, value, *, write=False):
+        path = self.resolve_workspace_path(value)
+        access = self.scope.resolve_access(path)
+        if not (access.can_write if write else access.can_read):
+            raise HTTPException(403, f"Executor {'write' if write else 'read'} permission denied: {path.uri}")
+        return path
+
+    def _admit_canonical_path(self, lexical, ancestor, canonical, *, inventory=False):
+        if ancestor != lexical:
+            canonical = canonical.joinpath(lexical.relative_to(ancestor).as_posix())
         registered = lexical == canonical == self._registered_editor_file
         if not canonical.is_relative_to(self.cwd) and not registered:
             raise HTTPException(400, "Path is outside workspace root.")
@@ -107,7 +123,6 @@ class ExecutorEditorService(ExecutorWorkspaceService):
         if not inventory and not registered and (lexical != launch or canonical != launch):
             if _is_dangerous_path(lexical.relative_to(self.cwd)) or _is_dangerous_path(canonical.relative_to(self.cwd)):
                 raise HTTPException(403, "Refusing to access protected path.")
-        return lexical, metadata
 
     @staticmethod
     def visible(path):
@@ -168,18 +183,33 @@ class ExecutorEditorService(ExecutorWorkspaceService):
         return self.file_payload(path, content, info)
 
     async def read_indexed_text(self, value):
-        path, info = await self._allowed_path(value)
+        path = self._admit_lexical_path(value)
+        if isinstance(self.filesystem, LocalExecutorFileSystem) and self.filesystem.reads_are_direct(self.sandbox):
+
+            def admit(info, ancestor, canonical):
+                self._admit_canonical_path(path, ancestor, self.resolve(canonical))
+                self._admit_text_metadata(value, info)
+
+            content, info = await self.filesystem.read_admitted_bytes(path, root=self.cwd, sandbox=self.sandbox,
+                limit=WORKSPACE_MAX_FILE_BYTES, admit=admit)
+        else:
+            path, info = await self._allowed_path(path)
+            self._admit_text_metadata(value, info)
+            content = await self.read_bytes(path, limit=WORKSPACE_MAX_FILE_BYTES)
+        try:
+            decoded = content.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise HTTPException(400, "Only UTF-8 text files are supported.") from error
+        return path, decoded, info
+
+    @staticmethod
+    def _admit_text_metadata(value, info):
         if info is None:
             raise HTTPException(404, f"Path not found: {value}")
         if not info["isFile"]:
             raise HTTPException(400, "Path must point to a file.")
         if info["size"] > WORKSPACE_MAX_FILE_BYTES:
             raise HTTPException(413, f"File is too large. Max supported size is {WORKSPACE_MAX_FILE_BYTES} bytes.")
-        try:
-            content = (await self.read_bytes(path, limit=WORKSPACE_MAX_FILE_BYTES)).decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise HTTPException(400, "Only UTF-8 text files are supported.") from error
-        return path, content, info
 
     def file_payload(self, path, content, info):
         return WorkspaceFileResponse(workspace_root=self.workspace_root_value, path=self.display(path), name=path.name,
@@ -374,7 +404,7 @@ class ExecutorEditorService(ExecutorWorkspaceService):
         from backend.services.workspace_api_service import parse_workspace_git_status
         from backend.permissions.review import generate_unified_diff
 
-        root = await self.allowed(path or ".")
+        root = await self.select_git_read_root(path)
         async def run(*args, allowed=(0,)):
             result = await run_executor_git_metadata(self, args, cwd=root, timeout=30)
             if result.returncode not in allowed:

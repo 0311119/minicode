@@ -392,12 +392,14 @@ async def test_real_query_installs_then_uses_the_new_skill_and_mcp_in_its_next_s
 
 @pytest.mark.asyncio
 async def test_hook_publication_during_an_existing_call_keeps_its_original_post_hook(install_scope):
+    from backend.agent.context import ContextBuilder
     from backend.agent.tool_execution import run_tool
     from backend.hooks.manager import HookResult
     from backend.llm.base import ToolCallEvent
     from backend.tools.base import BaseTool, ToolResult, ToolSchema
 
     context, _ = tool_context(install_scope)
+    context.run_context.context_builder = ContextBuilder(conversation_id=context.conversation_id, workspace_root=context.workspace_root)
     calls = []
     new = SimpleNamespace(run_pre_tool=AsyncMock(return_value=HookResult()), run_post_tool=AsyncMock(return_value=HookResult()))
     async def original_pre(*_, **__):

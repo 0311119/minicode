@@ -169,7 +169,7 @@ async def test_plugin_only_declared_provider_remains_manageable_while_plugin_is_
                 json=action(scope, snapshot, "set_enabled", enabled=enabled))
             assert changed.status_code == 200, changed.text
             snapshot = changed.json()
-            assert snapshot["available"] and snapshot["navigation_visible"]
+            assert snapshot["available"] is enabled and snapshot["navigation_visible"]
             assert snapshot["controls"][0]["installed"] and snapshot["controls"][0]["enabled"] is enabled
             assert bool(scope.manager.load_config()) is enabled
             assert not any(state.client for state in scope.manager._servers.values())
@@ -263,7 +263,7 @@ async def test_project_override_keeps_actual_disabled_state_and_prevents_ineffec
 
 
 @pytest.mark.asyncio
-async def test_no_original_provider_or_plugins_feature_does_not_retain_old_controls(control_scope):
+async def test_plugins_feature_hides_controls_but_an_unconfigured_provider_keeps_the_real_installable_catalog(control_scope):
     scope = control_scope
     register_catalog(scope.root)
     async with scope.client:
@@ -276,5 +276,6 @@ async def test_no_original_provider_or_plugins_feature_does_not_retain_old_contr
         scope.settings.write_text(json.dumps(settings))
         scope.manager._config_path.write_text('{"servers":{}}')
         missing = await read(scope)
-        assert missing["status"] == "not_configured" and missing["controls"] == []
-        assert not missing["navigation_visible"]
+        assert missing["status"] == "not_configured" and not missing["available"]
+        assert missing["navigation_visible"] and missing["provider_id"] is None
+        assert missing["selection_id"] is not None and missing["controls"][0]["can_install"]

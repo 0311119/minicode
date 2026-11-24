@@ -149,7 +149,8 @@ async def test_unverified_installed_contract_and_remote_never_read_or_modify_ano
     private.write_text('[computer_use.windows.always_allowed_app_ids]\n"private-app" = true\n')
     async with client:
         snapshot = (await client.get("/api/settings/computer-use", params=query)).json()
-        assert snapshot["available"] and not snapshot["navigation_visible"]
+        assert snapshot["available"] and snapshot["navigation_visible"]
+        assert snapshot["controls"][0]["plugin_id"] == "computer-use@minicode-bundled"
         assert snapshot["approved_apps"] is None and not snapshot["capabilities"]["persistent_approvals"]
         response = await client.post("/api/settings/computer-use/app-approvals/remove", json={**query,
             "provider_id": snapshot["provider_id"], "selection_id": snapshot["selection_id"], "app_id": "private-app"})
@@ -166,7 +167,8 @@ async def test_policy_disabled_unconfigured_and_corrupt_store_are_distinct(tmp_p
     client, query, _, choices = settings_client(monkeypatch, tmp_path, None)
     async with client:
         missing = (await client.get("/api/settings/computer-use", params=query)).json()
-        assert missing["status"] == "not_configured" and not missing["navigation_visible"]
+        assert missing["status"] == "not_configured" and missing["navigation_visible"]
+        assert missing["controls"][0]["can_install"] and not missing["available"]
         choices[:] = [replace(native_config(), enabled=False, disabled_reason="Blocked by MiniCode MCP policy")]
         denied = (await client.get("/api/settings/computer-use", params=query)).json()
         assert denied["status"] == "policy_denied" and denied["navigation_visible"]

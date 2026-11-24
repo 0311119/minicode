@@ -613,11 +613,20 @@ async def test_stop_cancels_the_actual_submitting_admission_before_a_delegated_s
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["not-ready", "error", "cancelled", "ready"])
 async def test_forwarded_regeneration_releases_execution_dispatcher_transition_on_every_exit(windows, monkeypatch, outcome):
+    from backend.agent.context import ContextBuilder
     from backend.agent.conversation_query_guard import conversation_query_guards
+    from backend.agent.state import AgentState
     manager, owner, follower, conversation, _, start, drain = windows
+    context = ContextBuilder(llm=owner.llm, conversation_id=conversation.id)
+    admitted = await context.start_turn("original input", AgentState(user_message="original input"))
+    context.record_admitted_user_input(admitted, text="original input", turn_id="actual-turn",
+        message_id="retry-user", acceptance_order=1)
+    context.record_turn_admission("retry-user", {"history_start": 0, "history_end": context.history_length})
+    committed = owner.conversation_repo.commit_turn_admission(conversation.id,
+        user_message={"id": "retry-user", "role": "user", "content": "original input"},
+        context_snapshot=context.export_snapshot(), expected_revision=conversation.revision)
+    assert committed is not None
     start()
-    owner.conversation_repo.append_transcript_message(conversation.id,
-        {"id": "retry-user", "role": "user", "content": "original input"})
     guards = conversation_query_guards()
     claim = guards.try_start(conversation.id, owner_id=f"ws:{owner.session_id}:actual-task")
     assert claim is not None
@@ -634,7 +643,6 @@ async def test_forwarded_regeneration_releases_execution_dispatcher_transition_o
             owner.run_manager.run_tasks.pop(conversation.id)
             owner.run_manager.run_task_ids.pop(conversation.id)
     monkeypatch.setattr(owner, "cancel_agent_runs", cancel_run)
-    monkeypatch.setattr(owner, "_prepare_retry_from_message", lambda **_kwargs: {"snapshot": {}})
     monkeypatch.setattr(owner, "start_agent_run", AsyncMock())
     command = UserCommand("user_message", {"client_command_id": "regenerate-follower", "conversation_id": conversation.id,
         "content": "replacement input", "retry_from_message_id": "retry-user", "assistant_message_id": "regenerated-answer"})

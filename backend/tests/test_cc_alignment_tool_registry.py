@@ -102,6 +102,7 @@ _NON_TOOL_DOC_TOKENS = frozenset(
         "tool_b",
         "tool_name",
         "next_cursor",  # Output byte cursor returned by command/monitor results.
+        "input_schema",  # WebMCP tool descriptor returned by webmcp_list_tools.
         # Result/runtime fields the model reads out of tool output rather than
         # passing in: code execution returns is_error and structured_content
         # (from MCP structuredContent), and the command tool reports its read

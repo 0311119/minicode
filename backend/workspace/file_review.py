@@ -5,6 +5,7 @@ from backend.diff.comparison import ComparisonUnavailable, branch_comparison, co
 from backend.diff.git_integration import (
     StructuredDiff, get_comparison_diff, get_staged_diff, get_uncommitted_diff,
     get_untracked_file_diffs, get_untracked_files, get_working_tree_diff, is_git_worktree,
+    merge_untracked_renames,
 )
 from backend.services.diff_service import diff_file_payload
 from fastapi import HTTPException
@@ -36,13 +37,17 @@ async def file_review_diff(root, service=None, *, source, base_branch=None, comm
                 result = await read_diff(str(root), service=service, hide_whitespace=hide_whitespace, binary=True)
         except ComparisonUnavailable as unavailable:
             status, reason = "expected", unavailable.reason
+        if service is not None:
+            result.files = [file for file in result.files if service.scope.resolve_access(service.cwd.joinpath(file.path).uri).can_read]
         if source not in {"staged", "commit"} and status == "success":
             untracked = await get_untracked_files(str(root), service=service)
             if source in {"uncommitted", "branch"}:
                 result.files = [file for file in result.files if file.path not in untracked or file.status == "U"]
-            result.files.extend(await get_untracked_file_diffs(str(root), untracked, service=service, binary=True))
-        if service is not None:
-            result.files = [file for file in result.files if service.scope.resolve_access(service.cwd.joinpath(file.path).uri).can_read]
+            if service is not None:
+                untracked = [path for path in untracked if service.scope.resolve_access(service.cwd.joinpath(path).uri).can_read]
+            if untracked:
+                additions = await get_untracked_file_diffs(str(root), untracked, service=service, binary=True)
+                result.files = merge_untracked_renames(result.files, additions)
     return {"is_git_repo": is_repo, "source": source, "status": status, "reason": reason, "comparison": comparison,
         "files": [diff_file_payload(file) for file in result.files], "diff": "".join(file.patch for file in result.files)}
 

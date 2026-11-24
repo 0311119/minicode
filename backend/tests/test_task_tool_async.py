@@ -2063,6 +2063,7 @@ async def _test_task_stop_cancels_background_subagent(monkeypatch, tmp_path):
     stop_result = await TaskStopTool().execute({"subagent_id": subagent_id}, context=ctx)
 
     assert stop_result.status == "cancelled"
+    assert stop_result.runtime_metadata["recipient_id"] == subagent_id
     assert seen_cancel_events
     assert seen_cancel_events[-1].is_set()
     await asyncio.wait_for(cancelled.wait(), timeout=1)

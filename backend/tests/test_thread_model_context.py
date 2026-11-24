@@ -52,8 +52,9 @@ async def test_retained_context_checks_durable_content_workspace_and_pending_bor
 
 @pytest.mark.asyncio
 async def test_real_ws_turns_reuse_context_and_external_replacement_forces_reload(tmp_path, monkeypatch):
-    session, conversation, adapter = session_for(tmp_path, monkeypatch)
-    thread = ConversationThreadRuntime(session.conversation_repo.store_instance_id(), conversation.id)
+    manager = WebSocketManager()
+    session, conversation, adapter = session_for(tmp_path, monkeypatch, ws_manager=manager)
+    thread = manager.execution_contexts.thread_runtime(session.conversation_repo.store_instance_id(), conversation.id)
     snapshots = []
     load = ContextBuilder.load_snapshot
 
@@ -89,15 +90,15 @@ async def test_real_ws_turns_reuse_context_and_external_replacement_forces_reloa
         assert any("external history replacement" in str(message.content) for message in adapter.requests[2])
         assert len(snapshots) == 2
     finally:
+        session.ws_manager = None
         await thread.close_environments()
         await session.session_lifecycle.shutdown(reason="thread-model-context")
 
 
 @pytest.mark.asyncio
 async def test_idle_context_is_taken_by_the_first_real_turn_without_loading_it_again(tmp_path, monkeypatch):
-    session, record, adapter = session_for(tmp_path, monkeypatch)
     manager = WebSocketManager()
-    session.ws_manager = manager
+    session, record, adapter = session_for(tmp_path, monkeypatch, ws_manager=manager)
     session.conversation_repo.save_context_snapshot(record.id, {"history": [{"role": "user", "content": "Restored original input"}]})
     loads = []
     load = ContextBuilder.load_snapshot
@@ -132,9 +133,8 @@ async def test_idle_context_is_taken_by_the_first_real_turn_without_loading_it_a
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["history", "workspace", "admission", "navigation", "shutdown"])
 async def test_idle_preparation_cannot_publish_across_an_owner_transition(tmp_path, monkeypatch, change):
-    session, record, _ = session_for(tmp_path, monkeypatch)
     manager = WebSocketManager()
-    session.ws_manager = manager
+    session, record, _ = session_for(tmp_path, monkeypatch, ws_manager=manager)
     workspace = Path(record.execution_cwd)
     entered, release = threading.Event(), threading.Event()
     load = ContextBuilder.load_snapshot
@@ -179,9 +179,8 @@ async def test_idle_preparation_cannot_publish_across_an_owner_transition(tmp_pa
 
 @pytest.mark.asyncio
 async def test_prewarm_shutdown_drains_the_history_worker_and_does_not_retain_a_speculative_thread(tmp_path, monkeypatch):
-    session, record, _ = session_for(tmp_path, monkeypatch)
     manager = WebSocketManager()
-    session.ws_manager = manager
+    session, record, _ = session_for(tmp_path, monkeypatch, ws_manager=manager)
     session.provider, session.selected_model = "custom", session.config.llm.model
     monkeypatch.setattr("backend.config.load_config", lambda **_: session.config)
     entered, release = threading.Event(), threading.Event()
@@ -206,9 +205,8 @@ async def test_prewarm_shutdown_drains_the_history_worker_and_does_not_retain_a_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["none", "history", "navigation", "cancel"])
 async def test_first_turn_takes_the_inflight_history_preparation_instead_of_decoding_twice(tmp_path, monkeypatch, change):
-    session, record, adapter = session_for(tmp_path, monkeypatch)
     manager = WebSocketManager()
-    session.ws_manager = manager
+    session, record, adapter = session_for(tmp_path, monkeypatch, ws_manager=manager)
     workspace = Path(record.execution_cwd)
     session.conversation_repo.save_context_snapshot(record.id, {"history": [{"role": "user", "content": "Original retained input"}]})
     entered, release = threading.Event(), threading.Event()

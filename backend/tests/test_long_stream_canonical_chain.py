@@ -108,10 +108,10 @@ class CapturedStop(HookManager):
 async def _run_image_query_through_main(directory, workspace, config, model, stop, artifacts, registry):
     """Use the real main runner for SDK image conversion and durable transcript.
 
-    The SDK intentionally emits image_chunk. Artifact creation and the preview
-    event belong to _run_agent_locked, so copying only text reducers is not an
-    image harness. This controlled host borrows the existing main-run fixture;
-    its query submission seam calls the actual SDK once, with main admission.
+    The SDK and desktop share QueryEngine's image_chunk contract. Artifact
+    creation and preview belong to _run_agent_locked, so copying only text
+    reducers is not an image harness. This controlled host borrows the existing
+    main-run fixture and keeps its actual engine and durable turn admission.
     """
     from backend.tests.test_agent_runner_done_fallback import _Session
     from backend.ws.command_handlers import SessionCommandHandlersMixin
@@ -145,18 +145,18 @@ async def _run_image_query_through_main(directory, workspace, config, model, sto
     captured = {}
     wire_streams = {session.active_conversation_id: create_stream_state(session.active_conversation_id, "assistant_image_main")}
 
-    async def submit(submission):
-        captured["state"] = submission.state
-        captured["context"] = submission.session.context_builder
-        runtime = submission.runtime
-        runtime.run_context.cancel_event = runtime.cancel_event
-        async for event in query(submission.user_message, llm=model, state=submission.state,
-                config=config, tool_registry=registry, artifact_store=artifacts, workspace_root=runtime.workspace_root,
-                context_builder=submission.session.context_builder, run_context=runtime.run_context,
-                permission_context=runtime.permission_context, max_iterations=3, metadata=runtime.metadata,
-                session_id=runtime.session_id, code_store=submission.session.code_store):
-            sdk_events.append(event)
-            yield event
+    from backend.agent.query_engine import QueryEngine
+
+    class CapturedQueryEngine(QueryEngine):
+        async def submit(self, submission):
+            captured["state"] = submission.state
+            captured["context"] = submission.session.context_builder
+            # The main host already owns the conversation claim. Use the real
+            # engine shared by the SDK and desktop, including its durable turn
+            # transaction, rather than recursively entering public sdk.query.
+            async for event in super().submit(submission):
+                sdk_events.append(event)
+                yield event
 
     async def send_payload(payload, *, log_context="", **kwargs):
         events.append(dict(payload))
@@ -169,7 +169,7 @@ async def _run_image_query_through_main(directory, workspace, config, model, sto
     async def send_event(event):
         await send_payload(event.to_ws_message(), log_context=event.type)
 
-    session.query_engine = SimpleNamespace(submit=submit)
+    session.query_engine = CapturedQueryEngine()
     session.send_event = send_event
     session.send_payload = send_payload
     run_context = RunContext(hook_manager=stop)
@@ -195,7 +195,14 @@ async def _run_image_query_through_main(directory, workspace, config, model, sto
             await artifacts.flush()
     cold = ConversationRepository(session.conversation_repo._base_dir).get_conversation(session.active_conversation_id)
     assert cold is not None
-    assistant = next(message for message in reversed(cold.transcript) if message["role"] == "assistant")
+    errors = [payload for payload in events if payload["type"] == "error"]
+    assert errors == []
+    assert [payload["status"] for payload in events if payload["type"] == "done"] == ["completed"]
+    assistant_messages = [message for message in cold.transcript if message["role"] == "assistant"]
+    assert len(assistant_messages) == 1
+    assistant = assistant_messages[0]
+    assert assistant["id"] == "assistant_image_main"
+    assert assistant["terminal_status"] == "completed"
     snapshot = SimpleNamespace(content=assistant["content"], blocks=assistant["blocks"])
     return {"state": captured["state"], "model": model, "context": captured["context"], "stop": stop,
         "snapshot": snapshot, "ws_blocks": get_stream_content_blocks(wire_streams[session.active_conversation_id]),
@@ -203,7 +210,7 @@ async def _run_image_query_through_main(directory, workspace, config, model, sto
         "sdk_events": sdk_events, "main_events": events,
         "measurements": {"wall_seconds": time.perf_counter() - wall, "process_cpu_seconds": time.process_time() - cpu,
             "upstream": "controlled adapter, no real provider/token billing",
-            "surface": "actual SDK query -> main runner image validation/store/preview/transcript -> WS/outbox -> cold store"}}
+            "surface": "actual QueryEngine shared with SDK -> main runner image validation/store/preview/transcript -> WS/outbox -> cold store"}}
 
 
 async def run_long_query(directory: Path, *, count: int, tail: str = "", image_only: bool = False, live: bool = True):

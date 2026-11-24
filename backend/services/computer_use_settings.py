@@ -1,7 +1,7 @@
 """Provider-aware settings for the current window's actual CUA selection."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import os
@@ -50,17 +50,20 @@ def _selection(manager, session_id, conversation_id, workspace_root):
                 receiving_known = True
     receiving_ids = tuple(sorted(receiving_ids))
     controls, revision = [], None
-    if (receiving_known and all(identity == "local" for identity in receiving_ids) and os.name == "nt"
-            and (selected is None or (selected.environment_id == "local"
-                and selected.env.get("MINICODE_CUA_PROVIDER") == "minicode-win32"))):
+    if (receiving_known and all(identity == "local" for identity in receiving_ids)
+            and (os.name == "nt" or sys.platform == "darwin")
+            and (selected is None or selected.environment_id == "local")):
         controls, revision, installed, stack = computer_use_plugin_controls(owner["workspace_root"], selected.plugin_id if selected else None)
         if selected is None and installed is not None and mcp is not None:
             from backend.mcp.cua_repl import plugin_cua_declaration
             try:
-                selected = plugin_cua_declaration(mcp, installed, config_stack=stack)
+                declared = plugin_cua_declaration(mcp, installed, config_stack=stack)
+                if declared is not None:
+                    selected = replace(declared, enabled=declared.enabled and installed["enabled"])
             except ValueError as error:
                 raise HTTPException(422, str(error)) from error
-    selection_id = hashlib.sha256(json.dumps([owner, asdict(selected), receiving_ids, receiving_known, revision], sort_keys=True).encode()).hexdigest() if selected else None
+    selection_id = hashlib.sha256(json.dumps([owner, asdict(selected) if selected else None,
+        receiving_ids, receiving_known, revision], sort_keys=True).encode()).hexdigest() if selected or controls else None
     return owner, selected, selection_id, receiving_ids, receiving_known, controls
 
 
@@ -117,10 +120,9 @@ def _payload(owner, selected, selection_id, receiving_ids, receiving_known):
 def _settings_snapshot(manager, *, session_id, conversation_id=None, workspace_root=None):
     owner, selected, identity, receiving_ids, receiving_known, controls = _selection(manager, session_id, conversation_id, workspace_root)
     payload = _payload(owner, selected, identity, receiving_ids, receiving_known)
-    if payload["available"]:
-        payload["controls"] = controls
-        if controls:
-            payload["navigation_visible"] = True
+    payload["controls"] = controls
+    if controls:
+        payload["navigation_visible"] = True
     return payload
 
 

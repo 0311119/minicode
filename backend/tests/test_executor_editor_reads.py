@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+import os
+import threading
 
+from fastapi import HTTPException
 import pytest
 
 from backend.tests.test_executor_tool_admission import executor_host
@@ -17,6 +20,84 @@ def editor_context(host):
     return replace(host.context, turn_environment=attachment,
         permission=replace(host.context.permission, environment_scope=attachment.permission_scope),
         environment_id=attachment.permission_scope.environment_id)
+
+
+@pytest.mark.asyncio
+async def test_editor_reads_remain_fresh_and_preserve_real_admission_errors(executor_host, monkeypatch):
+    host = executor_host
+    file = host.workspace / "fresh.txt"
+    file.write_bytes("old 中文\r\n".encode())
+    (host.workspace / ".mcp.json").write_text("protected fixture", encoding="utf-8")
+    (host.workspace / "invalid.txt").write_bytes(b"\xff")
+    outside = host.workspace.parent / "outside.txt"
+    outside.write_text("outside fixture", encoding="utf-8")
+    async with ExecutorEditorService(editor_context(host)) as service:
+        first = await service.read_file("fresh.txt")
+        file.write_bytes("new 中文\r\n".encode())
+        second = await service.read_file("fresh.txt")
+        assert first.content == "old 中文\r\n" and second.content == "new 中文\r\n"
+        assert first.content_hash != second.content_hash
+        for path, status in ((outside.as_uri(), 400), (".mcp.json", 403), (".minicode/missing", 403),
+                             ("missing/file.txt", 404), ("invalid.txt", 400)):
+            with pytest.raises(HTTPException) as error:
+                await service.read_file(path)
+            assert error.value.status_code == status
+        monkeypatch.setattr("backend.workspace.executor_editor.WORKSPACE_MAX_FILE_BYTES", 4)
+        with pytest.raises(HTTPException) as error:
+            await service.read_file("fresh.txt")
+        assert error.value.status_code == 413
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executor_host", ["local"], indirect=True)
+async def test_cancelled_editor_native_scan_drains_all_eight_original_files(executor_host, monkeypatch):
+    from backend.workspace import executor_fs_helper as helper
+
+    host = executor_host
+    for index in range(40):
+        (host.workspace / f"{index:02}.ts").write_text("NEEDLE retained bytes\n", encoding="utf-8")
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    descriptors = []
+    started = set()
+    original_open, original_read = helper.open_regular, os.read
+
+    def opened(*args, **kwargs):
+        descriptor = original_open(*args, **kwargs)
+        descriptors.append(descriptor)
+        return descriptor
+
+    def read(descriptor, length):
+        if descriptor in descriptors:
+            started.add(descriptor)
+            if len(started) == 8:
+                loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10)
+        return original_read(descriptor, length)
+
+    monkeypatch.setattr(helper, "open_regular", opened)
+    monkeypatch.setattr(helper.os, "read", read)
+    async with ExecutorEditorService(editor_context(host)) as service:
+        task = asyncio.create_task(service.search_content(WorkspaceTextSearchRequest(query="NEEDLE")))
+        try:
+            await asyncio.wait_for(entered.wait(), 8)
+            assert len(service.filesystem.operations) == 8
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert len(descriptors) == 8
+            for descriptor in descriptors:
+                with pytest.raises(OSError):
+                    os.fstat(descriptor)
+            assert not service.filesystem.operations
+            assert (host.workspace / "00.ts").read_text() == "NEEDLE retained bytes\n"
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -88,6 +169,9 @@ async def test_scan_bounds_block_protocol_handles_and_drains_on_exit(executor_ho
     async with ExecutorEditorService(editor_context(host)) as service:
         filesystem = service.filesystem
         from backend.environments.filesystem import ExecutorFileSystem
+        # This spec exercises the block-protocol adapter. The native snapshot
+        # path has separate real-descriptor cancellation coverage above.
+        monkeypatch.setattr(filesystem, "reads_are_direct", lambda sandbox: False)
         monkeypatch.setattr(filesystem, "read_bytes", ExecutorFileSystem.read_bytes.__get__(filesystem))
         original_open = filesystem.open
         handles = []

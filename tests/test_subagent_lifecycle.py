@@ -14,6 +14,7 @@ from backend.artifact.store import ArtifactStore
 from backend.config import AgentSettings, PermissionSettings, TokenBudget
 from backend.hooks.manager import (
     HookEvent,
+    HookManager,
     HookResult,
 )
 from backend.llm.base import LLMAdapter, LLMMessage, StreamEvent, StreamEventType
@@ -52,12 +53,12 @@ class _TwoAnswerLLM(LLMAdapter):
         return "revised answer"
 
 
-class _OrdinaryChildHooks:
+class _OrdinaryChildHooks(HookManager):
     def __init__(self, runtime: AgentRuntime) -> None:
+        super().__init__()
         self.runtime = runtime
         self.stop_calls: list[tuple[str, str]] = []
         self.subagent_id = ""
-        self._session_started = False
 
     def has_hooks(self, event: HookEvent) -> bool:
         return event == HookEvent.SUBAGENT_STOP
@@ -69,9 +70,6 @@ class _OrdinaryChildHooks:
         # This recording fake has no mutable runtime binding; its shared call
         # log lets the parent test inspect the child's lifecycle decisions.
         return self
-
-    async def finalize_async_hooks(self) -> None:
-        return None
 
     async def run_task_created(self, **_: Any) -> HookResult:
         return HookResult()

@@ -4094,6 +4094,9 @@ class SessionAgentRunnerMixin:
             if (run_context.start_request is None
                     and self.conversation_repo.get_conversation_summary(target_conversation_id) is not None):
                 run_context.start_request = self.capture_agent_run_request(target_conversation_id)
+            conversation_store_id = await asyncio.to_thread(self.conversation_repo.store_instance_id)
+            run_context.environment_thread_runtime = self.execution_contexts.thread_runtime(
+                conversation_store_id, target_conversation_id)
             from backend.services.goal_runtime import GoalTurnAccounting
             if run_context.start_request is not None:
                 goal_config = run_context.start_request.config
@@ -4101,7 +4104,11 @@ class SessionAgentRunnerMixin:
                 goal_record = await to_thread_cancel_safe(self.conversation_repo.get_conversation_summary, target_conversation_id)
                 goal_config = load_config(cwd=self.session_lifecycle.workspace_root_for_conversation(goal_record), resolve_credentials=False)
             goals_enabled = goal_config.feature_flags.enabled("goals")
+            if not goals_enabled:
+                wall_clock = run_context.environment_thread_runtime.goal_wall_clock
+                wall_clock.clear_active(wall_clock.goal_id)
             run_context.goal_accounting = (GoalTurnAccounting(self.conversation_repo, target_conversation_id,
+                wall_clock=run_context.environment_thread_runtime.goal_wall_clock,
                 automatic=bool(run_metadata.get("_goal_continuation"))) if goals_enabled else None)
             if run_metadata.get("_goal_continuation") and not goals_enabled:
                 return
@@ -4357,9 +4364,8 @@ class SessionAgentRunnerMixin:
         from backend.api import _state
 
         run_context.mcp_app_runtime = _state.bootstrap.mcp_apps if _state.bootstrap is not None else None
-        if self.ws_manager is not None:
-            run_context.environment_thread_runtime = self.ws_manager.execution_contexts.thread_runtime(
-                conversation_store_id, conversation.id)
+        run_context.environment_thread_runtime = self.execution_contexts.thread_runtime(
+            conversation_store_id, conversation.id)
         journal_owner = execution_journal_owner(
             "conversation",
             conversation_store_id,
@@ -5209,7 +5215,11 @@ class SessionAgentRunnerMixin:
 
             host_input = (consumed_steer.original_command if consumed_steer is not None
                 else run_context.initial_scheduled_input)
+            admitted_input = consumed_steer.original_command.data if consumed_steer is not None else run_metadata
+            source_key = "_submitted_content" if consumed_steer is not None else "submitted_content"
             public_admitted_content = host_input.public_content if isinstance(host_input, ScheduledInputCommand) else admitted_content
+            if "_app_turn_input" in admitted_input:
+                public_admitted_content = admitted_input[source_key]
             admitted_client_command_id = str(
                 (
                     consumed_steer.original_command.data.get("client_command_id")
@@ -5222,9 +5232,7 @@ class SessionAgentRunnerMixin:
                 if consumed_steer is not None
                 else [dict(item) for item in normalized_attachments]
             )
-            admitted_input = consumed_steer.original_command.data if consumed_steer is not None else run_metadata
             input_metadata = {key: admitted_input[key] for key in USER_INPUT_METADATA_KEYS if key in admitted_input}
-            source_key = "_submitted_content" if consumed_steer is not None else "submitted_content"
             if source_key in admitted_input:
                 input_metadata["submitted_content"] = admitted_input[source_key]
             context_refs = list(persisted_context_refs)
@@ -5366,6 +5374,13 @@ class SessionAgentRunnerMixin:
                 run_trace.mark("admission.committed")
                 if committed is None:
                     raise RuntimeError("conversation disappeared during turn admission")
+                if consumed_steer is None and run_metadata.get("_retry_projection") is not None and thread_runtime is not None:
+                    from backend.ws.passive_context import reset_passive_context_key
+
+                    reset_passive_context_key(thread_runtime)
+                    if run_context.passive_context_key_to_commit is not None:
+                        thread_runtime.last_injected_passive_context_key = run_context.passive_context_key_to_commit
+                        thread_runtime.passive_context_compaction_count = run_context_builder._compaction_count
                 if reset_with_input and state_store.startup_reset_fields.get(conversation.id) is admission_ui_fields:
                     state_store.startup_reset_fields.pop(conversation.id)
                 if pending_ui is not None and state_store.pending.get(conversation.id) is pending_ui:
@@ -5518,6 +5533,48 @@ class SessionAgentRunnerMixin:
 
         run_metadata["report_turn_admission"] = _report_turn_admission
         run_metadata["publish_turn_admission"] = _publish_turn_admission
+
+        from backend.conversations.visualization_passive_context import read_visualization_passive_context
+        from backend.ws.passive_context import inject_visualization_passive_context, reset_passive_context_key
+
+        receiving_repository = self.conversation_repo
+
+        def _assert_passive_context_owner() -> None:
+            if not _owns_query_claim() or self.conversation_repo is not receiving_repository:
+                raise RuntimeError("The original visualization turn owner is no longer current")
+            if (thread_runtime is not None and self.execution_contexts.thread_runtime_for(
+                    thread_runtime.store_identity, conversation.id) is not thread_runtime):
+                raise RuntimeError("The original visualization thread runtime is no longer current")
+
+        async def _inject_passive_context(state: Any) -> None:
+            if internal_turn or run_metadata.get("_turn_admission_restored"):
+                return
+            if run_metadata.get("resume_from_checkpoint"):
+                if thread_runtime is not None:
+                    reset_passive_context_key(thread_runtime)
+                return
+            _assert_passive_context_owner()
+            if run_metadata.get("_queued_user_message_dispatch"):
+                context = await to_thread_cancel_safe(read_visualization_passive_context, receiving_repository,
+                    host_id=run_metadata.get("execution_host_id", "local"), thread_id=conversation.id,
+                    attachments=run_metadata.get("mcp_app_model_context_attachments"))
+            else:
+                context = run_metadata.get("passive_context")
+            app_turn_input = run_metadata.get("_app_turn_input")
+            if app_turn_input is not None:
+                state.prompt_context["app_turn_input"] = app_turn_input
+            response_items = app_turn_input["responseItems"] if app_turn_input is not None else []
+            rewind = run_metadata.get("_retry_projection") is not None
+            injected = await inject_visualization_passive_context(repository=receiving_repository,
+                thread_runtime=thread_runtime, context_builder=run_context_builder, state=state,
+                context=context, journal=execution_journal,
+                projection_lock=self._conversation_projection_lock(conversation.id),
+                assert_current=_assert_passive_context_owner, run_id=str(run_metadata["run_id"]), rewind=rewind,
+                response_items=response_items)
+            if injected and rewind and context is not None:
+                run_context.passive_context_key_to_commit = context["key"]
+
+        run_context.inject_passive_context = _inject_passive_context
 
         # Attach workspace context to agent state so ContextBuilder can inject it
         from backend.agent.state import AgentState
@@ -6109,6 +6166,8 @@ class SessionAgentRunnerMixin:
                     if isinstance(admission_future, asyncio.Future) and not admission_future.done():
                         admission_future.set_result(None)
                 if event.type == "context_compacted":
+                    if thread_runtime is not None:
+                        reset_passive_context_key(thread_runtime)
                     summary_text = str(event.data.get("summary", "")).strip()
                     await _commit_automatic_compaction(
                         self.conversation_repo,

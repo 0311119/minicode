@@ -794,6 +794,8 @@ async def bootstrap_agent_loop(
     if agent_session is not None:
         network_service.bind_review_source(lambda: agent_session.context_builder._tool_execution_context
             if agent_session.active_turn else None)
+    if run_context.inject_passive_context is not None:
+        await run_context.inject_passive_context(state)
     trace.mark("bootstrap.preflight.start")
     preflight = await prepare_turn_input(
         user_message,

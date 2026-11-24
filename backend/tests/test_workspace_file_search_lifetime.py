@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -56,7 +57,8 @@ def captured_context(environment, workspace):
     roots = (workspace.as_uri(),)
     config = EnvironmentConfig(permission_profile=PermissionProfile.disabled(), workspace_roots=roots, sandbox_mode="danger-full-access")
     selection = TurnEnvironmentSelection(environment.id, roots[0], roots, EnvironmentConfigState.ready(config))
-    attachment = TurnEnvironment(selection, "Thread", EnvironmentLease(environment), {"platformOs": sys.platform})
+    attachment = TurnEnvironment(selection, "Thread", EnvironmentLease(environment), {"platformOs": sys.platform},
+        source_selection=replace(selection, config=EnvironmentConfigState.from_thread()))
     context = ToolExecutionContext(
         permission=PermissionContext(mode="bypass", conversation_id="search-conversation", workspace_root=workspace,
             environment_scope=attachment.permission_scope),

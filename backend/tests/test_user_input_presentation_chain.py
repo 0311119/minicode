@@ -47,7 +47,7 @@ class Answer(LLMAdapter):
         return "fixture summary"
 
 
-def session_for(tmp_path, monkeypatch):
+def session_for(tmp_path, monkeypatch, *, ws_manager=None):
     # Dispatch only admits inputs whose bound workspace is trusted; fixtures bind raw temp dirs.
     monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda _root: True)
     adapter = Answer()
@@ -59,7 +59,7 @@ def session_for(tmp_path, monkeypatch):
     session = WebSocketSession(session_id="input-display", websocket=Socket(), llm=adapter,
         artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts"), tool_registry=ToolRegistry(),
         permission_checker=PermissionChecker(config.permissions, workspace_root=workspace), config=config,
-        mcp_manager=None)
+        mcp_manager=None, ws_manager=ws_manager)
     session.conversation_repo = ConversationRepository(tmp_path / "conversations")
     conversation = session.conversation_repo.create_conversation(execution_cwd=str(workspace))
     session.active_conversation_id = conversation.id

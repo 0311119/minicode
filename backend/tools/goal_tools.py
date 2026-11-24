@@ -58,7 +58,8 @@ class GoalTool(BaseTool):
         if owner is None or owner.conversation_repository is None or not context.conversation_id:
             return self._error_result("Goal tools require a persistent conversation")
         if owner.goal_accounting is None:
-            owner.goal_accounting = GoalTurnAccounting(owner.conversation_repository, context.conversation_id)
+            owner.goal_accounting = GoalTurnAccounting(owner.conversation_repository, context.conversation_id,
+                wall_clock=owner.environment_thread_runtime.goal_wall_clock)
         accounting = owner.goal_accounting
         repository = owner.conversation_repository
         if self.name == "create_goal":

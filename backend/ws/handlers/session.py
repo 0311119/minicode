@@ -192,6 +192,13 @@ async def handle_session_restore(session: "WebSocketSession", data: dict[str, An
                         if (owner != session.active_conversation_id or generation != session.conversation_runtime._hydration_generation
                                 or not session.session_lifecycle.foreground_navigation_is_current()):
                             return
+                        if manager is not None:
+                            from backend.ws.passive_context import reset_passive_context_key
+
+                            thread_runtime = manager.execution_contexts.thread_runtime_for(
+                                session.conversation_repo.store_instance_id(), owner)
+                            if thread_runtime is not None:
+                                reset_passive_context_key(thread_runtime)
                         session.permission_context = session.permission_context_for_conversation(conversation, source="session.restore")
                         session.refresh_llm_selection()
                         await session.send_payload(

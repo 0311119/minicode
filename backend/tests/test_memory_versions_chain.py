@@ -37,7 +37,7 @@ SUMMARY = "v1\n## User Profile\nVerified task context.\n## User preferences\nNo 
 @pytest.fixture
 def memory_root(monkeypatch):
     with TemporaryDirectory(prefix="mc-memory-v2-") as directory:
-        root = Path(directory) / "data"
+        root = Path(directory).resolve() / "data"
         root.mkdir()
         monkeypatch.setattr("backend.memory.file_memory.DATA_ROOT", root)
         monkeypatch.setattr("backend.memory.file_memory.MEMORY_DIR", root / "memory")

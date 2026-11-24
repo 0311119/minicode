@@ -15,7 +15,7 @@ from backend.extensions import ExtensionLoader
 from backend.llm.base import ToolCallEvent, UsageInfo
 from backend.permissions.context import PermissionContext, ToolExecutionContext
 from backend.services.conversation_goal_service import normalize_goal_request, prepare_goal_action
-from backend.services.goal_runtime import GoalTurnAccounting, new_goal
+from backend.services.goal_runtime import GoalTurnAccounting, GoalWallClockAccounting, new_goal
 from backend.tools.base import BaseTool, ToolCallBlocked, ToolCallCompleted, ToolCallFailed, ToolResult, ToolSchema
 from backend.tools.code_execution import ToolExecTool
 from backend.tools.registry import ToolRegistry
@@ -42,15 +42,15 @@ class _OutcomeTool(BaseTool):
 
 @pytest.fixture
 def ledger(tmp_path, monkeypatch):
-    monkeypatch.setattr("backend.services.goal_runtime.time.time", lambda: 100.0)
+    monkeypatch.setattr("backend.services.goal_runtime.monotonic", lambda: 100.0)
     repository = ConversationRepository(tmp_path / "conversations")
     conversation = repository.create_conversation()
     repository.update_goal(conversation.id, new_goal("Finish with actual progress", token_budget=1000))
-    return repository, conversation.id
+    return repository, conversation.id, GoalWallClockAccounting()
 
 
-def _turn(repository, conversation_id, *, automatic=False):
-    accounting = GoalTurnAccounting(repository, conversation_id, automatic=automatic)
+def _turn(repository, conversation_id, wall_clock, *, automatic=False):
+    accounting = GoalTurnAccounting(repository, conversation_id, wall_clock=wall_clock, automatic=automatic)
     context = ToolExecutionContext(permission=PermissionContext(), conversation_id=conversation_id,
         run_context=RunContext(conversation_repository=repository, goal_accounting=accounting))
     return accounting, context
@@ -68,11 +68,11 @@ async def _exec_parser_error(registry, context):
 
 @pytest.mark.asyncio
 async def test_exec_handler_failures_count_once_per_turn_and_text_does_not_reset_them(ledger):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     registry = ToolRegistry()
     registry.register(ToolExecTool())
     for expected in (1, 2, 3):
-        accounting, context = _turn(repository, conversation_id)
+        accounting, context = _turn(repository, conversation_id, wall_clock)
         await _exec_parser_error(registry, context)
         await _exec_parser_error(registry, context)
         goal = accounting.finish(status="completed")
@@ -80,7 +80,7 @@ async def test_exec_handler_failures_count_once_per_turn_and_text_does_not_reset
         assert goal["status"] == ("blocked" if expected == 3 else "active")
         assert accounting.finish(status="completed") is None
         if expected < 3:
-            text_turn, _context = _turn(repository, conversation_id)
+            text_turn, _context = _turn(repository, conversation_id, wall_clock)
             text_turn.record_item(AgentEvent.agent_message_completed("Actual explanatory text").data["item"])
             assert text_turn.finish(status="completed")["_execution_failures"] == expected
 
@@ -88,13 +88,13 @@ async def test_exec_handler_failures_count_once_per_turn_and_text_does_not_reset
 @pytest.mark.parametrize("case", ["validation", "missing", "identity_block", "returned_error", "other_handler", "same_name_handler", "cancelled"])
 @pytest.mark.asyncio
 async def test_non_exec_unavailability_outcomes_preserve_audit_without_counting_failures(ledger, case):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "_execution_failures": 2, "_empty_turns": 2})
     registry = ToolRegistry()
     registry.register(_OutcomeTool("tool_exec", raises=True) if case == "same_name_handler" else ToolExecTool())
     registry.register(_OutcomeTool("other", raises=True))
     for _ in range(3):
-        accounting, context = _turn(repository, conversation_id, automatic=True)
+        accounting, context = _turn(repository, conversation_id, wall_clock, automatic=True)
         if case == "cancelled":
             context.cancel_event = asyncio.Event()
             context.cancel_event.set()
@@ -119,9 +119,9 @@ async def test_non_exec_unavailability_outcomes_preserve_audit_without_counting_
 
 @pytest.mark.asyncio
 async def test_success_resets_immediately_and_post_tool_use_cannot_undo_it(ledger):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "_execution_failures": 2})
-    accounting, context = _turn(repository, conversation_id)
+    accounting, context = _turn(repository, conversation_id, wall_clock)
     observed = []
     def factory(api):
         def after(event, _context):
@@ -143,9 +143,9 @@ async def test_success_resets_immediately_and_post_tool_use_cannot_undo_it(ledge
 
 @pytest.mark.asyncio
 async def test_pre_tool_use_block_has_a_real_output_activity_without_running_handler(ledger):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "_execution_failures": 2, "_empty_turns": 2})
-    accounting, context = _turn(repository, conversation_id, automatic=True)
+    accounting, context = _turn(repository, conversation_id, wall_clock, automatic=True)
     def factory(api):
         api.on("tool_call", lambda _event, _context: {"block": True, "reason": "Actual pre-tool policy block"})
     context.run_context.lifecycle_runtime = (await ExtensionLoader(cwd=".").load_factory(factory)).runner
@@ -168,9 +168,9 @@ async def test_pre_tool_use_block_has_a_real_output_activity_without_running_han
 
 @pytest.mark.asyncio
 async def test_cancelling_a_started_exec_drains_the_handler_without_an_execution_failure(ledger):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "_execution_failures": 2})
-    accounting, context = _turn(repository, conversation_id, automatic=True)
+    accounting, context = _turn(repository, conversation_id, wall_clock, automatic=True)
     started, stopped, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     class Runtime:
         async def execute(self, _code, _context, *, yield_time_ms):
@@ -202,7 +202,7 @@ async def test_real_javascript_script_failure_is_a_normal_failed_output(tmp_path
     repository = ConversationRepository(tmp_path / "conversations")
     conversation = repository.create_conversation()
     repository.update_goal(conversation.id, {**new_goal("Run the explicit script"), "_execution_failures": 2})
-    accounting = GoalTurnAccounting(repository, conversation.id)
+    accounting = GoalTurnAccounting(repository, conversation.id, wall_clock=GoalWallClockAccounting())
     model = ScriptModel('throw new Error("actual-script-failure");')
     _state, _builder, _journal, events, _owner = await run_model(tmp_path, model, goal_accounting=accounting)
     report = model.reports[-1]
@@ -215,9 +215,9 @@ async def test_real_javascript_script_failure_is_a_normal_failed_output(tmp_path
 
 @pytest.mark.asyncio
 async def test_descendant_usage_is_charged_but_its_tool_outcomes_do_not_modify_root_audits(ledger):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "_execution_failures": 2, "_empty_turns": 2})
-    accounting, context = _turn(repository, conversation_id)
+    accounting, context = _turn(repository, conversation_id, wall_clock)
     context.run_context.is_subagent = True
     registry = ToolRegistry()
     registry.register(ToolExecTool())
@@ -241,9 +241,9 @@ async def test_descendant_usage_is_charged_but_its_tool_outcomes_do_not_modify_r
     ({"type": "file_change", "status": "failed"}, True),
 ])
 def test_empty_audit_uses_actual_items_and_nonempty_reasoning_summaries(ledger, item, active):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "_empty_turns": 2})
-    accounting, _context = _turn(repository, conversation_id, automatic=True)
+    accounting, _context = _turn(repository, conversation_id, wall_clock, automatic=True)
     accounting.record_item(item)
     accounting.record_item(AgentEvent.agent_message_completed("").data["item"])
     goal = accounting.finish(status="completed")
@@ -252,19 +252,19 @@ def test_empty_audit_uses_actual_items_and_nonempty_reasoning_summaries(ledger, 
 
 
 def test_a_turn_without_a_completed_final_item_does_not_fabricate_an_empty_response(ledger):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "_empty_turns": 2})
-    accounting, _context = _turn(repository, conversation_id, automatic=True)
+    accounting, _context = _turn(repository, conversation_id, wall_clock, automatic=True)
     goal = accounting.finish(status="completed")
     assert goal["status"] == "active" and goal["_empty_turns"] == 0
 
 
 def test_admitted_budget_limited_turn_accounts_usage_without_charging_the_idle_interval(ledger, monkeypatch):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "status": "budget_limited",
         "token_budget": 10, "tokens_used": 15, "time_used_seconds": 7,
-        "_accounted_at": 20.0, "_continuation_pending": False})
-    accounting, _context = _turn(repository, conversation_id)
+        "_continuation_pending": False})
+    accounting, _context = _turn(repository, conversation_id, wall_clock)
     root, child = UsageInfo(), UsageInfo()
     accounting.register_usage("root", root)
     accounting.register_usage("child", child)
@@ -272,7 +272,7 @@ def test_admitted_budget_limited_turn_accounts_usage_without_charging_the_idle_i
     assert accounting.account()["time_used_seconds"] == 7
     assert repository.get_conversation_summary(conversation_id).revision == revision
     root.output_tokens, child.output_tokens = 3, 2
-    monkeypatch.setattr("backend.services.goal_runtime.time.time", lambda: 103.9)
+    monkeypatch.setattr("backend.services.goal_runtime.monotonic", lambda: 103.9)
     goal = accounting.account()
     assert goal["status"] == "budget_limited" and goal["tokens_used"] == 20
     assert goal["time_used_seconds"] == 10 and not goal["_continuation_pending"]
@@ -282,9 +282,9 @@ def test_admitted_budget_limited_turn_accounts_usage_without_charging_the_idle_i
 
 
 def test_budget_limited_turn_charges_tail_root_and_child_usage_without_revision_churn(ledger):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "token_budget": 10})
-    accounting, _context = _turn(repository, conversation_id)
+    accounting, _context = _turn(repository, conversation_id, wall_clock)
     root, child = UsageInfo(), UsageInfo()
     accounting.register_usage("root", root)
     accounting.register_usage("child", child)
@@ -312,7 +312,7 @@ def _external(repository, conversation_id, accounting, data):
     accounting.prepare_external_update()
     previous = repository.get_conversation_summary(conversation_id).goal
     action = prepare_goal_action(request, conversation_id=conversation_id, current_goal=previous,
-        source="frontend.ui", tracked_goal_id=accounting.goal_id, execution_failure_goal_id=accounting.execution_failure_goal_id)
+        source="frontend.ui", execution_failure_goal_id=accounting.execution_failure_goal_id)
     record = repository.update_goal(conversation_id, action.next_goal)
     accounting.apply_external_update(record.goal, previous)
     return record.goal
@@ -320,9 +320,9 @@ def _external(repository, conversation_id, accounting, data):
 
 @pytest.mark.asyncio
 async def test_same_epoch_edits_preserve_usage_and_execution_audit_but_pause_resume_resets_them(ledger):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "_execution_failures": 2})
-    accounting, context = _turn(repository, conversation_id, automatic=True)
+    accounting, context = _turn(repository, conversation_id, wall_clock, automatic=True)
     registry = ToolRegistry()
     registry.register(ToolExecTool())
     usage = UsageInfo(input_tokens=100)
@@ -346,9 +346,9 @@ async def test_same_epoch_edits_preserve_usage_and_execution_audit_but_pause_res
 
 
 def test_external_budget_cutoff_clears_owner_only_when_progress_was_actually_flushed(ledger):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "token_budget": 10, "_execution_failures": 2})
-    accounting, _context = _turn(repository, conversation_id)
+    accounting, _context = _turn(repository, conversation_id, wall_clock)
     usage = UsageInfo()
     accounting.register_usage("root", usage)
     usage.output_tokens = 10
@@ -357,7 +357,7 @@ def test_external_budget_cutoff_clears_owner_only_when_progress_was_actually_flu
     assert not accounting.goal_id and accounting.execution_failure_goal_id == exhausted["id"]
 
     repository.update_goal(conversation_id, {**exhausted, "status": "active", "token_budget": 20})
-    accounting, _context = _turn(repository, conversation_id)
+    accounting, _context = _turn(repository, conversation_id, wall_clock)
     accounting.register_usage("root", usage)
     exhausted_again = _external(repository, conversation_id, accounting, {"token_budget": 10})
     assert exhausted_again["status"] == "budget_limited" and accounting.goal_id == exhausted_again["id"]
@@ -369,9 +369,9 @@ def test_external_budget_cutoff_clears_owner_only_when_progress_was_actually_flu
 
 @pytest.mark.parametrize("flush_before_raise", [False, True])
 def test_raising_an_inflight_budget_preserves_its_execution_epoch(ledger, flush_before_raise):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "token_budget": 10, "_execution_failures": 2})
-    accounting, _context = _turn(repository, conversation_id)
+    accounting, _context = _turn(repository, conversation_id, wall_clock)
     usage = UsageInfo()
     accounting.register_usage("root", usage)
     usage.output_tokens = 10
@@ -391,9 +391,9 @@ def test_raising_an_inflight_budget_preserves_its_execution_epoch(ledger, flush_
 
 @pytest.mark.parametrize("reason,status", [("usage_limit", "usage_limited"), ("api_error", "budget_limited")])
 def test_budget_stop_keeps_native_usage_limit_precedence(ledger, reason, status):
-    repository, conversation_id = ledger
+    repository, conversation_id, wall_clock = ledger
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "token_budget": 10})
-    accounting, _context = _turn(repository, conversation_id)
+    accounting, _context = _turn(repository, conversation_id, wall_clock)
     usage = UsageInfo()
     accounting.register_usage("root", usage)
     usage.output_tokens = 10
@@ -405,8 +405,8 @@ def test_budget_stop_keeps_native_usage_limit_precedence(ledger, reason, status)
 
 
 def test_replaced_epoch_resets_baseline_and_never_steers_from_the_previous_objective(ledger):
-    repository, conversation_id = ledger
-    accounting, _context = _turn(repository, conversation_id)
+    repository, conversation_id, wall_clock = ledger
+    accounting, _context = _turn(repository, conversation_id, wall_clock)
     usage = UsageInfo()
     accounting.register_usage("root", usage)
     usage.output_tokens = 10

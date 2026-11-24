@@ -389,6 +389,9 @@ class _Session(SessionAgentRunnerMixin, SessionApprovalRuntimeMixin):
         # tests inspect them from worker threads, where a manager-owned
         # asyncio lock cannot be resolved.
         self.ws_manager = None
+        from backend.ws.execution_context import ConversationExecutionRegistry
+
+        self.execution_contexts = ConversationExecutionRegistry()
         self._conversation_projection_locks: dict[str, Any] = {}
         self._conversation_lifecycle_lock = asyncio.Lock()
 

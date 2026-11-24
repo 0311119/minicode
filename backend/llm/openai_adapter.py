@@ -5822,13 +5822,13 @@ class OpenAIAdapter(LLMAdapter):
                 continue
             elif role == "developer":
                 item = {"role": "developer", "content": _message_content_text(msg.content)}
-                if msg.content_metadata:
+                if msg.content_kind or msg.content_metadata:
+                    metadata: dict[str, Any] = {"content_item_kinds": [msg.content_kind]}
+                    if msg.content_metadata:
+                        metadata["content_item_metadata"] = [deepcopy(msg.content_metadata)]
                     item = {"type": "message", "role": "developer",
                         "content": [{"type": "input_text", "text": _message_content_text(msg.content)}],
-                        "internal_chat_message_metadata_passthrough": {
-                            "content_item_kinds": [msg.content_kind],
-                            "content_item_metadata": [deepcopy(msg.content_metadata)],
-                        }}
+                        "internal_chat_message_metadata_passthrough": metadata}
                 result.append(item)
             elif role == "user":
                 if msg.input_origin == "agent" and msg.provider_items:

@@ -1,3 +1,4 @@
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,7 +49,10 @@ def test_literal_search_is_visible_to_direct_and_code_mode_callers():
     assert 'fixed_strings=true' in build_tool_runtime_guidance([{'function': {'name': 'grep_files'}}])
 
 
-@pytest.fixture(params=['ripgrep', 'python'])
+@pytest.fixture(params=[
+    pytest.param('ripgrep', marks=pytest.mark.skipif(shutil.which('rg') is None, reason='ripgrep is not installed')),
+    'python',
+])
 def search_backend(request, monkeypatch):
     monkeypatch.setattr(search_tools, '_HAS_RIPGREP', request.param == 'ripgrep')
     return request.param

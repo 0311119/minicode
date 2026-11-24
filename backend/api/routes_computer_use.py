@@ -2,7 +2,6 @@
 from fastapi import APIRouter, Body, Response
 from pydantic import BaseModel, ConfigDict
 from typing import Annotated, Literal
-from typing import Literal
 
 from backend.api import _state
 from backend.async_cleanup import to_thread_cancel_safe
@@ -25,7 +24,7 @@ class RemoveAppApproval(BaseModel):
     session_id: str
     conversation_id: str | None = None
     workspace_root: str | None = None
-    provider_id: Literal["minicode-win32", "installed-source"]
+    provider_id: Literal["minicode-win32", "minicode-macos", "minicode-native", "installed-source"]
     selection_id: str
     app_id: str
 
@@ -41,7 +40,7 @@ class PluginControlOwner(BaseModel):
     session_id: str
     conversation_id: str | None = None
     workspace_root: str | None = None
-    provider_id: str
+    provider_id: str | None
     selection_id: str
     control_id: Literal["any-app"]
 

@@ -66,8 +66,6 @@ def normalize_agent_task_name(raw: Any, *, required: bool) -> str:
         if required:
             raise ValueError("task_name is required")
         return ""
-    if len(value) > 80:
-        raise ValueError("task_name must be at most 80 characters")
     if value in {".", ".."} or any(character in value for character in "/\\"):
         raise ValueError("task_name must be one canonical path segment")
     if any(ord(character) < 32 for character in value):

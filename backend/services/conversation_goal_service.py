@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import time
 from typing import Any, Literal
 
 from backend.conversations.models import utc_now_iso
@@ -102,7 +101,6 @@ def prepare_goal_action(
     conversation_id: str,
     current_goal: dict[str, Any],
     source: str,
-    tracked_goal_id: str = "",
     execution_failure_goal_id: str = "",
 ) -> GoalAction:
     def outcome(message: str, goal: dict[str, Any], *, level: str = "info") -> CommandOutcome:
@@ -144,8 +142,5 @@ def prepare_goal_action(
         and current_goal.get("id") == execution_failure_goal_id)
     if not preserve_execution:
         next_goal["_execution_failures"] = 0
-    if status == "active" and previous_status != "active" and current_goal.get("id") != tracked_goal_id:
-        next_goal["_accounted_at"] = time.time()
-
     message = f"Goal {status}." if request.action in {"pause", "resume"} else "Updated the conversation goal."
     return GoalAction(True, next_goal, "active", outcome(message, next_goal))

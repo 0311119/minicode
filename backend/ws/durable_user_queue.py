@@ -1413,7 +1413,8 @@ class DurableUserMessageQueue:
         if index < 0:
             return None
         data = dict(queue[index].data)
-        for key in (*USER_INPUT_METADATA_KEYS, "attachments", "skills", "plugins"):
+        for key in (*USER_INPUT_METADATA_KEYS, "attachments", "skills", "plugins", "passive_context",
+                    "untrusted_app_message", "mcp_app_model_context_attachments", "_app_turn_input"):
             data.pop(key, None)
         data.update(payload)
         data["_submitted_content"] = payload["content"]

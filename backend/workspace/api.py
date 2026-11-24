@@ -3,12 +3,13 @@ from __future__ import annotations
 from backend.async_cleanup import to_thread_cancel_safe
 
 import asyncio
-from contextlib import suppress
+from contextlib import aclosing, asynccontextmanager, suppress
+import json
 from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from .models import (
@@ -50,6 +51,8 @@ from backend.services.workspace_api_service import (
 from .service import WorkspaceService
 from .executor_editor import ExecutorEditorService
 from .text_search import WorkspaceTextSearchRequest, search_workspace_text
+from .file_content_search import WorkspaceFileContentSearchRequest, file_search_directory, resolve_file_search_roots, stream_file_content_search
+from .file_search_ripgrep import RemoteRipgrep
 from .editor_language import EditorLanguageRequest, EditorLanguageLifecycleOperation, editor_language_request, editor_language_lifecycle
 from .editor_ai import EditorCompletionRequest, editor_completion_response
 from .delivery import GitDeliveryRequest, git_delivery_action, git_delivery_status
@@ -58,7 +61,14 @@ from .environment_setup import EnvironmentSetupRequest, environment_setup_respon
 
 
 def create_workspace_router() -> APIRouter:
-    router = APIRouter(prefix="/api/workspace", tags=["workspace"])
+    remote_ripgrep = RemoteRipgrep()
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            await remote_ripgrep.aclose()
+    router = APIRouter(prefix="/api/workspace", tags=["workspace"], lifespan=lifespan)
 
     def _service(workspace_root: str) -> WorkspaceService:
         from backend.workspace.trust import is_workspace_trusted
@@ -77,7 +87,10 @@ def create_workspace_router() -> APIRouter:
         """git 端点优先使用调用方显式传入的目录，避免全局工作区切换的竞态。"""
         service = _service(workspace_root)
         owner_root = service.workspace_root_path()
-        return resolve_workspace_git_root(path, owner_root), owner_root
+        root = resolve_workspace_git_root(path, owner_root)
+        if root != owner_root:
+            _service(str(root))
+        return root, owner_root
 
     def _editor_file_api(request: Request) -> bool:
         return (request.method == "GET" and request.url.path.endswith("/file")
@@ -118,7 +131,10 @@ def create_workspace_router() -> APIRouter:
         params = request.query_params
         session_id, conversation_id = params.get("session_id", ""), params.get("conversation_id", "")
         root = params.get("workspace_root") or params.get("execution_cwd", "")
-        browser = request.url.path.rsplit("/", 1)[-1].startswith("browser-")
+        method = request.url.path.rsplit("/", 1)[-1]
+        browser = method.startswith("browser-")
+        browser_root = params.get("browser_root") if request.method == "GET" and method in {
+            "browser-tree", "browser-file", "browser-search", "browser-preview", "browser-raw"} else None
         if not session_id and not conversation_id:
             configured = _state.bootstrap.environment_manager if _state.bootstrap is not None else None
             if root.startswith("file:") or params.get("environment_id") or configured is not None and configured.default_environment_id != "local":
@@ -153,7 +169,7 @@ def create_workspace_router() -> APIRouter:
                             raise HTTPException(409, "Workspace execution owner is stale.")
                         service = WorkspaceService(get_workspace_root=lambda: Path(root).expanduser().resolve())
                     else:
-                        service = _browser_service(session_id, conversation_id, root) if browser else _service(root)
+                        service = _browser_service(session_id, conversation_id, root, browser_root) if browser else _service(root)
                     yield service
                     return
                 scope = context.permission.environment_scope
@@ -162,12 +178,15 @@ def create_workspace_router() -> APIRouter:
                 if not bound_matches:
                     raise HTTPException(409, "Workspace execution owner is stale.")
                 editor_root = None
+                if browser_root is not None:
+                    editor_root = ExecutorPath.resolve(browser_root, cwd_uri=scope.cwd_uri,
+                        platform_os=scope.platform_os, user_home_uri=scope.user_home_uri)
                 if not context.turn_environment.is_remote:
                     from backend.workspace.trust import is_workspace_trusted
                     local_root = ExecutorPath.parse(scope.cwd_uri).to_local_path()
                     if not is_workspace_trusted(local_root):
                         raise HTTPException(403, "Workspace folder is not trusted.")
-                    if browser and not conversation.workspace_root and not conversation.worktree_path and conversation.projectless_browser_root:
+                    if editor_root is None and browser and not conversation.workspace_root and not conversation.worktree_path and conversation.projectless_browser_root:
                         editor_root = ExecutorPath.parse(_browser_service(session_id, conversation_id, root).workspace_root_path().as_uri())
                 service = ExecutorEditorService(context, application_config=session.config, editor_root=editor_root)
                 try:
@@ -212,7 +231,7 @@ def create_workspace_router() -> APIRouter:
         # suggestions in the background; to_thread is the minimal equivalent).
         return await _call(service, "list_tree", path)
 
-    def _browser_service(session_id: str, conversation_id: str, execution_cwd: str) -> WorkspaceService:
+    def _browser_service(session_id: str, conversation_id: str, execution_cwd: str, selected_root: str | None = None) -> WorkspaceService:
         from backend.api import _state
 
         session = _state.ws_manager.get_session(session_id)
@@ -229,6 +248,13 @@ def create_workspace_router() -> APIRouter:
         if actual_directory != Path(execution_cwd).expanduser().resolve():
             raise HTTPException(status_code=409, detail="File browser execution owner is stale.")
         execution_service = _service(str(actual_directory))
+        if selected_root is not None:
+            from .executor_paths import ExecutorPath
+            selected = ExecutorPath.resolve(selected_root, cwd_uri=actual_directory.as_uri(), platform_os=None).to_local_path()
+            declared = conversation.projectless_browser_root if not conversation.workspace_root and not conversation.worktree_path else None
+            if declared and selected.resolve() == Path(declared).expanduser().resolve():
+                return WorkspaceService(get_workspace_root=lambda: selected)
+            return _service(str(selected))
         if conversation.workspace_root or conversation.worktree_path or not conversation.projectless_browser_root:
             return execution_service
         browser_root = Path(conversation.projectless_browser_root).expanduser().resolve()
@@ -339,6 +365,29 @@ def create_workspace_router() -> APIRouter:
         if path:
             service = _service(str(service.resolve_workspace_path(path)))
         return await asyncio.to_thread(search_workspace_text, service, request)
+
+    @router.post("/file-content-search")
+    @router.post("/browser-file-content-search")
+    async def workspace_file_content_search_api(
+        request: WorkspaceFileContentSearchRequest,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> StreamingResponse:
+        roots = await resolve_file_search_roots(service, request.roots)
+        async def events():
+            async with aclosing(stream_file_content_search(service, request, roots, remote_ripgrep)) as search:
+                async for event in search:
+                    yield json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+        return StreamingResponse(events(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache"})
+
+    @router.get("/file-search-directory")
+    @router.get("/browser-file-search-directory")
+    async def workspace_file_search_directory_api(
+        workspace_root: str = Query(..., min_length=1),
+        path: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict:
+        return await file_search_directory(service, path)
 
     @router.post("/language")
     async def workspace_language_api(
@@ -604,7 +653,7 @@ def create_workspace_router() -> APIRouter:
     async def git_branches_api(workspace_root: str = Query(..., min_length=1), path: str = Query(""), base_branch: str | None = Query(None), service=Depends(_request_service)) -> dict:
         from .file_review import file_review_options
         if isinstance(service, ExecutorEditorService):
-            service.cwd = await service.allowed(path or ".")
+            await service.select_git_read_root(path)
             return {**await file_review_options(service.workspace_root_value, service, base_branch=base_branch), **service.identity()}
         root, _ = await asyncio.to_thread(_resolve_git_root, path, workspace_root)
         return await file_review_options(root, base_branch=base_branch)
@@ -629,7 +678,7 @@ def create_workspace_router() -> APIRouter:
             if source == "commit" and not commit_sha:
                 raise HTTPException(422, "Commit review requires commit_sha")
             if isinstance(service, ExecutorEditorService):
-                service.cwd = await service.allowed(path or ".")
+                await service.select_git_read_root(path)
                 if for_apply:
                     return {"diff": await review_patch(service.workspace_root_value, source, service=service,
                         base_branch=base_branch, commit_sha=commit_sha), **service.identity()}
@@ -665,7 +714,7 @@ def create_workspace_router() -> APIRouter:
         from urllib.parse import quote
 
         if isinstance(service, ExecutorEditorService):
-            service.cwd = await service.allowed(path or ".")
+            await service.select_git_read_root(path)
             target = await service.allowed(file)
             root = service.workspace_root_value
             identity = service.identity(target)
@@ -673,6 +722,7 @@ def create_workspace_router() -> APIRouter:
                 side=side, base_branch=base_branch, commit_sha=commit_sha)
         else:
             root, _ = await asyncio.to_thread(_resolve_git_root, path, workspace_root)
+            service = _service(str(root))
             service.ensure_not_sensitive_file(service.resolve_workspace_path(str(root / file), follow_final_symlink=False))
             identity = {}
             name, contents = await file_review_contents(root, file=file, source=source,

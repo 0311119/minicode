@@ -18,6 +18,11 @@ class ConnectionInput(BaseModel):
     arguments: list[str] | None = None
 
 
+class ConnectInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider: str = Field(min_length=1, max_length=100)
+
+
 class LoginMethod(BaseModel):
     model_config = ConfigDict(extra="forbid")
     method_id: str | None = Field(default=None, max_length=128)
@@ -53,6 +58,11 @@ def list_official_agents(response: Response):
 @router.post("")
 async def create_official_agent(request: ConnectionInput):
     return await _call("create", request.model_dump(exclude_unset=True))
+
+
+@router.post("/connect")
+async def connect_official_agent(request: ConnectInput):
+    return await _call("connect", request.provider)
 
 
 @router.get("/registry")

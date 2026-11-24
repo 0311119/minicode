@@ -1660,6 +1660,7 @@ class SessionCommandDispatcher:
             if self._client_command_id(command) and not command.data.get("_client_queue_key"):
                 command.data["_client_queue_key"] = self._session.run_manager.durable_client_commands.path.stem
             content = str(command.data.get("content", ""))
+            editing_user_message = command.data.get("turn_trigger") == "edit_user_message"
             requested_conversation_id = str(
                 command.data.get("conversation_id") or ""
             ).strip()
@@ -1670,6 +1671,7 @@ class SessionCommandDispatcher:
                 if target is None and not implicit_new:
                     if command.data.get("retry_from_message_id"):
                         await self._reject_user_message(command, requested_conversation_id,
+                            "Conversation state not found." if editing_user_message else
                             "The conversation no longer exists; regeneration has not been admitted.")
                     else:
                         await emit_conversation_not_found(self._session, requested_conversation_id)
@@ -1702,6 +1704,23 @@ class SessionCommandDispatcher:
                     reason="input_metadata_rejected", message_id=str(command.data.get("assistant_message_id") or ""))
                 return
             command.data.update(input_metadata)
+            from backend.conversations.visualization_passive_context import build_untrusted_app_turn_input, normalize_turn_context
+
+            try:
+                turn_context = normalize_turn_context(command.data)
+            except ValueError as exc:
+                await self._reject_user_message(command, target_conversation_id, str(exc), reason="turn_context_rejected")
+                await self._seal_unstarted_user_message(target_conversation_id,
+                    reason="turn_context_rejected", message_id=str(command.data.get("assistant_message_id") or ""))
+                return
+            command.data.update(turn_context)
+            app_turn_input = await to_thread_cancel_safe(build_untrusted_app_turn_input, turn_context,
+                prompt=str(command.data.get("_submitted_content", content)))
+            if app_turn_input is not None:
+                command.data.setdefault("_submitted_content", content)
+                input_metadata.setdefault("display_content", command.data["_submitted_content"])
+                command.data.update(input_metadata)
+                content = app_turn_input["input"]["text"]
 
             from backend.conversations.models import normalize_conversation_agent_mode
             requested_agent_mode = (
@@ -1805,7 +1824,12 @@ class SessionCommandDispatcher:
                 message_metadata["input_origin"] = user_input_origin_from_trigger(command.turn_trigger)
                 message_metadata["_source_responses_metadata"] = {"turn_trigger": command.turn_trigger}
                 message_metadata["_host_scheduled_input"] = command
+            elif editing_user_message:
+                message_metadata["_source_responses_metadata"] = {"turn_trigger": "edit_user_message"}
             message_metadata.update(input_metadata)
+            message_metadata.update(turn_context)
+            if app_turn_input is not None:
+                message_metadata["_app_turn_input"] = app_turn_input
             if command.data.get("_client_queue_key"):
                 message_metadata["_client_queue_key"] = command.data["_client_queue_key"]
             if "_guardian_acceptance_order" in command.data:
@@ -1977,6 +2001,13 @@ class SessionCommandDispatcher:
                 if rejection is not None:
                     await self._reject_steer(command, rejection)
                     return
+                if app_turn_input is not None and app_turn_input["responseItems"]:
+                    await self._reject_steer(command, {
+                        "conversation_id": target_conversation_id, "expected_turn_id": expected_turn_id,
+                        "active_turn_id": expected_turn_id, "reason": "app_context_requires_idle_turn",
+                        "error_code": "app_context_requires_idle_turn", "admitted": False, "queued": False,
+                    }, message="App context must wait until the current turn finishes")
+                    return
 
             if "_submitted_content" in command.data:
                 message_metadata["submitted_content"] = command.data["_submitted_content"]
@@ -2098,12 +2129,13 @@ class SessionCommandDispatcher:
                 queued_dispatch = bool(command.data.pop("_queued_user_message_dispatch", False))
                 message_metadata["_queued_user_message_dispatch"] = queued_dispatch
                 if retry_from_message_id:
-                    # Reserve cancellation, private rewind and native admission as
-                    # one transition. Accepted history and follow-ups stay durable
-                    # until the replacement input is committed.
+                    # Editing requires an idle owner; regeneration can drain its
+                    # own query. Both reserve rewind and replacement admission
+                    # without changing accepted history before the commit.
                     current = self._session.conversation_repo.get_conversation(target_conversation_id)
                     if current is None:
                         await self._reject_user_message(command, target_conversation_id,
+                            "Conversation state not found." if editing_user_message else
                             "The conversation no longer exists; regeneration has not been admitted.")
                         return
                     retry_exists = any(
@@ -2114,6 +2146,7 @@ class SessionCommandDispatcher:
                     )
                     if not retry_exists:
                         await self._reject_user_message(command, target_conversation_id,
+                            "Turn not found for edit." if editing_user_message else
                             f"Cannot regenerate from message '{retry_from_message_id}'")
                         return
                     task_id = self._session.run_manager.run_task_ids.get(target_conversation_id, "")
@@ -2121,14 +2154,16 @@ class SessionCommandDispatcher:
                     transition = query_guards.try_transition(
                         target_conversation_id,
                         owner_id=f"regenerate:{self._session.session_id}:{self._client_command_id(command)}",
-                        replacing_owner_id=f"ws:{self._session.session_id}:{task_id}" if task_id else "",
+                        replacing_owner_id="" if editing_user_message else
+                            f"ws:{self._session.session_id}:{task_id}" if task_id else "",
                     )
                     if transition is None:
                         await self._reject_user_message(command, target_conversation_id,
+                            "Cannot edit a message while a turn is in progress." if editing_user_message else
                             "Another run is active on this conversation; stop it before regenerating.")
                         return
                     self._regeneration_transitions[asyncio.current_task()] = transition
-                    if self._session.running_agent_task_for(target_conversation_id):
+                    if not editing_user_message and self._session.running_agent_task_for(target_conversation_id):
                         await self._session.cancel_agent_runs(
                             conversation_id=target_conversation_id,
                             reason="user_regenerated",
@@ -2136,12 +2171,24 @@ class SessionCommandDispatcher:
                     current = self._session.conversation_repo.get_conversation(target_conversation_id)
                     if current is None:
                         await self._reject_user_message(command, target_conversation_id,
+                            "Conversation state not found." if editing_user_message else
                             "The conversation no longer exists; regeneration has not been admitted.")
                         return
                     if not query_guards.transition_ready(transition):
                         await self._reject_user_message(command, target_conversation_id,
+                            "Cannot edit a message while a turn is in progress." if editing_user_message else
                             "The previous run is still cleaning up; regeneration has not been admitted.")
                         return
+                    if editing_user_message:
+                        latest_user_message_id = next((
+                            str(message.get("id") or "").strip()
+                            for message in reversed(current.transcript or [])
+                            if isinstance(message, dict) and str(message.get("role") or "").strip() == "user"
+                        ), "")
+                        if latest_user_message_id != retry_from_message_id:
+                            await self._reject_user_message(command, target_conversation_id,
+                                "Only the most recent message can be edited.")
+                            return
                     prepared = self._session._prepare_retry_from_message(
                         conversation=current,
                         retry_from_message_id=retry_from_message_id,
@@ -2150,8 +2197,22 @@ class SessionCommandDispatcher:
                     message_metadata["retry_from_message_id"] = retry_from_message_id
                     if prepared is None:
                         await self._reject_user_message(command, target_conversation_id,
+                            "Turn not found for edit." if editing_user_message else
                             f"Cannot regenerate from message '{retry_from_message_id}'")
                         return
+                    if app_turn_input is None:
+                        from backend.conversations.untrusted_app_input import restore_retry_app_turn_input
+
+                        submitted_content = str(command.data.get("_submitted_content", content))
+                        app_turn_input = restore_retry_app_turn_input(current, retry_from_message_id,
+                            submitted_content=submitted_content)
+                        if app_turn_input is not None:
+                            command.data.setdefault("_submitted_content", submitted_content)
+                            input_metadata.setdefault("display_content", submitted_content)
+                            message_metadata.update(input_metadata)
+                            message_metadata["submitted_content"] = submitted_content
+                            message_metadata["_app_turn_input"] = app_turn_input
+                            content = app_turn_input["input"]["text"]
                     message_metadata["_retry_projection"] = prepared
                 running_for_target = self._session.running_agent_task_for(target_conversation_id)
                 if steer_requested:
@@ -2190,7 +2251,10 @@ class SessionCommandDispatcher:
                             **{key: message_metadata[key] for key in (
                                 "_permission_mode_selection_revision", "_workspace_binding_selection_revision",
                             ) if key in message_metadata},
-                            "content": content,
+                            "content": command.data["_submitted_content"]
+                                if app_turn_input is not None and not steer_requested else content,
+                            **({"_app_turn_input": app_turn_input}
+                               if app_turn_input is not None and steer_requested else {}),
                             "conversation_id": target_conversation_id,
                             "_guardian_acceptance_order": guardian_order,
                             **({"assistant_message_id": assistant_message_id} if assistant_message_id else {}),

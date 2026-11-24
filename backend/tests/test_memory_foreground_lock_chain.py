@@ -20,7 +20,7 @@ def short_memory_state(monkeypatch):
     # Git's Windows object paths otherwise exceed MAX_PATH under the test
     # runner's descriptive per-case directory before reaching the lock probe.
     with TemporaryDirectory(prefix="minicode-memory-") as directory:
-        data_root = Path(directory) / "data"
+        data_root = Path(directory).resolve() / "data"
         monkeypatch.setattr("backend.memory.file_memory.DATA_ROOT", data_root)
         monkeypatch.setattr("backend.memory.file_memory.MEMORY_DIR", data_root / "memory")
         yield

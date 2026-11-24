@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 from contextlib import aclosing
 from dataclasses import asdict
@@ -14,18 +15,22 @@ from backend.agent.loop_session import AgentLoopSessionContext
 from backend.agent.query_engine import AgentSession, QueryEngine, QuerySubmission
 from backend.agent.query_journal import QueryJournalRecorder
 from backend.agent.run_context import RunContext
+from backend.agent.runtime import AgentRuntime
 from backend.agent.state import AgentState, ToolCallRecord
 from backend.agent.message import AgentEvent
 from backend.agent.tool_batch_execution import execute_tool_batch
 from backend.agent.turn_state import AgentTurnState
 from backend.agent import worktree
 from backend.artifact.store import ArtifactStore
+from backend.api.models import ToolCallRecord as ApiToolCallRecord
 from backend.config import AgentSettings, PermissionSettings, TokenBudget
 from backend.llm.base import LLMAdapter, StreamEvent, StreamEventType, ToolCallEvent
 from backend.permissions.checker import PermissionChecker
 from backend.permissions.context import PermissionContext, ToolExecutionContext
 from backend.tools.base import BaseTool, PermissionLevel, ToolResult, ToolSchema
+from backend.tools.agent_control_plane import AgentControlPlane
 from backend.tools.registry import ToolRegistry
+from backend.tools.subagent_control_tools import TaskStopTool
 
 
 class OutputTool(BaseTool):
@@ -38,6 +43,53 @@ class OutputTool(BaseTool):
         return ToolSchema(self.name, self.description, {"type": "object", "properties": {}})
     async def execute(self, args, context=None):
         return ToolResult("ACTUAL_OBSERVATION")
+
+
+@pytest.mark.parametrize("target_kind", ["id", "path"])
+def test_task_stop_receipt_keeps_resolved_child_across_live_journal_and_rest(tmp_path, target_kind):
+    async def run():
+        runtime = AgentRuntime(metrics_file=tmp_path / "metrics.jsonl", swarm_store_dir=tmp_path / "swarm", enable_lease_heartbeat=False)
+        try:
+            runtime.start_run(run_id="receipt-parent-run", conversation_id="receipt-parent")
+            child = runtime.start_subagent(subagent_id="receipt-child", parent_run_id="receipt-parent-run",
+                agent_type="general-purpose", agent_path_segment="review", background=True)
+            runtime.complete_subagent(child.subagent_id, "completed", agent_path=child.agent_path, mailbox_epoch=child.mailbox_epoch)
+            registry = ToolRegistry()
+            registry.register(TaskStopTool())
+            checker = PermissionChecker(PermissionSettings(), tmp_path)
+            context = ToolExecutionContext(permission=PermissionContext(mode="bypass"), workspace_root=tmp_path,
+                permission_checker=checker, conversation_id="receipt-parent", metadata={"run_id": "receipt-parent-run"},
+                run_context=RunContext(agent_runtime=runtime))
+            target = child.subagent_id if target_kind == "id" else AgentControlPlane(context).public_tree_path(child.subagent_id)
+            call = ToolCallEvent(id="actual-stop-call", name="task_stop", arguments={"subagent_id": target})
+            builder = ContextBuilder(conversation_id="receipt-parent", workspace_root=tmp_path)
+            builder.append_assistant_tool_calls([call])
+            state = AgentState(user_message="inspect the finished child", iterations=1)
+            journal = ExecutionJournal("receipt-parent-run", base_dir=tmp_path / "journal")
+            recorder = QueryJournalRecorder(journal=journal, metadata={"run_id": "receipt-parent-run"}, state=state,
+                context_builder=builder, turn_kernel=None, conversation_id="receipt-parent")
+            results = []
+            async with aclosing(execute_tool_batch([call], ctx=builder, state=state, tool_registry=registry,
+                permission_checker=checker, approval_handler=None, skill_manager=None,
+                permission_context=context.permission, tool_ctx=context)) as events:
+                async for event in events:
+                    recorder.record_event(event)
+                    if event.type == "tool_result":
+                        results.append(event.data)
+            assert len(results) == 1
+            assert results[0]["recipient_id"] == child.subagent_id
+            assert state.tool_calls[0].recipient_id == child.subagent_id
+            restored_event = next(event.payload for event in journal.read_events() if event.event_type == "tool_result")
+            assert restored_event["recipient_id"] == child.subagent_id
+            rest_record = json.loads(ApiToolCallRecord.from_internal(state.tool_calls[0]).model_dump_json())
+            assert rest_record["recipient_id"] == child.subagent_id
+            assert rest_record["recipient_ids"] == []
+            assert runtime.get_subagent(child.subagent_id).status == "completed"
+            if target_kind == "path":
+                assert target != child.subagent_id
+        finally:
+            runtime.close(release_lease=True)
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("parallel", [False, True])

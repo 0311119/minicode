@@ -162,6 +162,8 @@ class TurnEnvironmentSelection:
     cwd: str
     workspace_roots: tuple[str, ...]
     config: EnvironmentConfigState
+    runtime_workspace_roots: tuple[str, ...] = ()
+    unavailable_runtime_workspace_roots: tuple[str, ...] = ()
 
     @classmethod
     def from_request(cls, request: TurnEnvironmentRequest) -> TurnEnvironmentSelection:
@@ -244,8 +246,12 @@ def _input_selection(selection: TurnEnvironmentSelection,
     return replace(selection, config=EnvironmentConfigState.from_thread()) if origin == "Thread" else selection
 
 
-def _normalize(selection: TurnEnvironmentSelection, defaults: ThreadEnvironmentDefaults
+def _normalize(selection: TurnEnvironmentSelection, defaults: ThreadEnvironmentDefaults, *,
+        runtime_workspace_roots: tuple[str, ...] = (),
+        unavailable_runtime_workspace_roots: tuple[str, ...] = ()
         ) -> tuple[TurnEnvironmentSelection, EnvironmentConfigOrigin]:
+    selection = replace(selection, runtime_workspace_roots=runtime_workspace_roots,
+        unavailable_runtime_workspace_roots=unavailable_runtime_workspace_roots)
     if selection.config.kind == "FromThread":
         return selection, "Thread"
     return selection, "Owner"
@@ -261,6 +267,7 @@ class _ConfigurationResult:
 class _ResolvedEnvironment:
     config: EnvironmentConfig
     peer_info: dict[str, Any]
+    source_config: EnvironmentConfigInput
 
 
 ConfigResolver = Callable[[TurnEnvironmentSelection, EnvironmentConfigInput,
@@ -286,6 +293,7 @@ class TurnEnvironment:
     config_origin: EnvironmentConfigOrigin
     lease: EnvironmentLease
     peer_info: dict[str, Any]
+    source_selection: TurnEnvironmentSelection
 
     @property
     def environment(self) -> ExecutionEnvironment:
@@ -307,9 +315,12 @@ class TurnEnvironment:
     @property
     def permission_scope(self) -> EnvironmentPermissionScope:
         config = self.config
+        workspace_roots = config.workspace_roots
+        if config.sandbox_mode in {"workspace-write", "danger-full-access"}:
+            workspace_roots = tuple(dict.fromkeys((*workspace_roots, *self.selection.runtime_workspace_roots)))
         return EnvironmentPermissionScope(
             environment_id=self.selection.environment_id, permission_profile=config.permission_profile,
-            cwd_uri=self.selection.cwd, workspace_root_uris=config.workspace_roots,
+            cwd_uri=self.selection.cwd, workspace_root_uris=workspace_roots,
             platform_os=self.peer_info.get("platformOs"),
             user_home_uri=self.peer_info.get("userHomeDir"),
             temporary_directory_uris=(tuple(self.peer_info["temporaryDirectories"])
@@ -320,7 +331,7 @@ class TurnEnvironment:
         )
 
     def input_selection(self) -> TurnEnvironmentSelection:
-        return _input_selection(self.selection, self.config_origin)
+        return self.source_selection
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,8 +384,11 @@ def _state(captured: _CapturedEnvironment | FailedTurnEnvironment) -> TurnEnviro
     resolved = captured.resolution.result()
     config = (replace(resolved.config, selected_capability_roots=captured.registration_roots)
         if captured.config_origin == "Thread" else resolved.config)
+    source_selection = (_input_selection(selection, captured.config_origin)
+        if captured.config_origin == "Thread" else replace(selection,
+            config=EnvironmentConfigState.ready(resolved.source_config)))
     return TurnEnvironment(replace(selection, config=EnvironmentConfigState.ready(config)),
-        captured.config_origin, captured.lease, deepcopy(resolved.peer_info))
+        captured.config_origin, captured.lease, deepcopy(resolved.peer_info), source_selection)
 
 
 class _SnapshotResources:
@@ -406,21 +420,29 @@ class TurnEnvironmentSnapshot:
     """One capture and its readiness views; ``clone`` creates another borrower."""
 
     def __init__(self, captured: tuple[_CapturedEnvironment | FailedTurnEnvironment, ...] = (), *,
-            resources: _SnapshotResources | None = None, selected_capability_roots: tuple[dict[str, Any], ...] = ()):
+            resources: _SnapshotResources | None = None, selected_capability_roots: tuple[dict[str, Any], ...] = (),
+            runtime_workspace_roots: tuple[str, ...] = (),
+            unavailable_runtime_workspace_roots: tuple[str, ...] = ()):
         self._captured = captured
         self._resources = resources if resources is not None else _SnapshotResources(captured)
         self.environments = tuple(_state(item) for item in captured)
         self.selected_capability_roots = deepcopy(selected_capability_roots)
+        self.runtime_workspace_roots = runtime_workspace_roots
+        self.unavailable_runtime_workspace_roots = unavailable_runtime_workspace_roots
 
     def refresh_readiness(self) -> TurnEnvironmentSnapshot:
         return TurnEnvironmentSnapshot(self._captured, resources=self._resources,
-            selected_capability_roots=self.selected_capability_roots)
+            selected_capability_roots=self.selected_capability_roots,
+            runtime_workspace_roots=self.runtime_workspace_roots,
+            unavailable_runtime_workspace_roots=self.unavailable_runtime_workspace_roots)
 
     def clone(self) -> TurnEnvironmentSnapshot:
         captured = tuple(item.clone() if isinstance(item, _CapturedEnvironment) else item for item in self._captured)
         manager_lease = self._resources.manager_lease.clone() if self._resources.manager_lease is not None else None
         return TurnEnvironmentSnapshot(captured, resources=_SnapshotResources(captured, manager_lease),
-            selected_capability_roots=self.selected_capability_roots)
+            selected_capability_roots=self.selected_capability_roots,
+            runtime_workspace_roots=self.runtime_workspace_roots,
+            unavailable_runtime_workspace_roots=self.unavailable_runtime_workspace_roots)
 
     def turn_environments(self) -> tuple[TurnEnvironment, ...]:
         return tuple(item for item in self.environments if isinstance(item, TurnEnvironment))
@@ -561,22 +583,32 @@ class ThreadEnvironments:
         if requested.config.kind == "Ready":
             requested = replace(requested, config=EnvironmentConfigState.ready(
                 replace(requested.config.value, workspace_roots=workspace_roots)))
+        local = isinstance(attachment.environment, LocalEnvironment)
         owner = cls(manager, defaults, resolve_config=resolve_config,
-            selected_capability_roots=attachment.config.selected_capability_roots)
-        selection, origin = _normalize(requested, defaults)
+            selected_capability_roots=attachment.config.selected_capability_roots,
+            runtime_workspace_roots=attachment.selection.runtime_workspace_roots if local else (),
+            unavailable_runtime_workspace_roots=(
+                attachment.selection.unavailable_runtime_workspace_roots if local else ()))
+        selection, origin = _normalize(requested, defaults,
+            runtime_workspace_roots=owner.runtime_workspace_roots,
+            unavailable_runtime_workspace_roots=owner.unavailable_runtime_workspace_roots)
         owner._bindings = (owner._start(selection, origin, attachment.lease.clone(), cached_info=attachment.peer_info),)
         return owner
 
     def __init__(self, manager: EnvironmentManager, defaults: ThreadEnvironmentDefaults, *,
             resolve_config: ConfigResolver, inherited: TurnEnvironmentSnapshot | None = None,
             non_blocking_snapshots: bool = False, manager_lease: EnvironmentManagerLease | None = None,
-            selected_capability_roots: tuple[dict[str, Any], ...] = ()):
+            selected_capability_roots: tuple[dict[str, Any], ...] = (),
+            runtime_workspace_roots: tuple[str, ...] = (),
+            unavailable_runtime_workspace_roots: tuple[str, ...] = ()):
         self.manager = manager
         self.defaults = defaults
         self.resolve_config = resolve_config
         self.non_blocking_snapshots = non_blocking_snapshots
         self.manager_lease = manager_lease
         self.selected_capability_roots = deepcopy(selected_capability_roots)
+        self.runtime_workspace_roots = runtime_workspace_roots
+        self.unavailable_runtime_workspace_roots = unavailable_runtime_workspace_roots
         self._bindings: tuple[_ThreadBinding, ...] = ()
         self.project_source_cwd: str | None = None
         self._follow_tasks: set[asyncio.Task[None]] = set()
@@ -588,11 +620,19 @@ class ThreadEnvironments:
             if self.manager_lease is None and inherited._resources.manager_lease is not None:
                 self.manager_lease = inherited._resources.manager_lease.clone()
             self.selected_capability_roots = deepcopy(inherited.selected_capability_roots)
+            self.runtime_workspace_roots = inherited.runtime_workspace_roots
+            self.unavailable_runtime_workspace_roots = inherited.unavailable_runtime_workspace_roots
             bindings = []
             for captured, state in zip(inherited._captured, inherited.environments):
                 if isinstance(state, FailedTurnEnvironment):
                     continue
-                selection, origin = _normalize(_input_selection(state.selection, captured.config_origin), defaults)
+                source = (state.input_selection() if isinstance(state, TurnEnvironment)
+                    else _input_selection(state.selection, captured.config_origin))
+                local = isinstance(captured.lease.environment, LocalEnvironment)
+                selection, origin = _normalize(source, defaults,
+                    runtime_workspace_roots=self.runtime_workspace_roots if local else (),
+                    unavailable_runtime_workspace_roots=(
+                        self.unavailable_runtime_workspace_roots if local else ()))
                 cached_info = state.peer_info if isinstance(state, TurnEnvironment) else None
                 binding = self._start(selection, origin, captured.lease.clone(), cached_info=cached_info,
                     owner_config_result=captured.owner_config_result)
@@ -668,7 +708,7 @@ class ThreadEnvironments:
                     logger.warning("Failed to resolve shell for environment `%s`: unknown environment shell `%s`",
                         selection.environment_id, info["shell"]["name"])
                 resolved_config = await resolve_config(_input_selection(selection, origin), config, environment, info)
-                return _ResolvedEnvironment(resolved_config, deepcopy(info))
+                return _ResolvedEnvironment(resolved_config, deepcopy(info), config)
             finally:
                 await resolver_lease.aclose()
 
@@ -711,10 +751,16 @@ class ThreadEnvironments:
         next_bindings = []
         completions = []
         for requested in selected:
-            selection, origin = _normalize(requested, self.defaults)
-            old = next((item for item in previous if item.selection.same_attachment(selection)), None)
+            old = next((item for item in previous if item.selection.same_attachment(requested)), None)
             failed = old is not None and (old.selection.config.kind == "Failed" or
                 (old.resolution.done() and (old.resolution.cancelled() or old.resolution.exception() is not None)))
+            environment = (old.lease.environment if old is not None and not failed
+                else self.manager.get_environment(requested.environment_id))
+            local = isinstance(environment, LocalEnvironment)
+            selection, origin = _normalize(requested, self.defaults,
+                runtime_workspace_roots=self.runtime_workspace_roots if local else (),
+                unavailable_runtime_workspace_roots=(
+                    self.unavailable_runtime_workspace_roots if local else ()))
             thread_config = self.defaults.for_selection(selection) if origin == "Thread" else None
             if (old is not None and not failed and old.selection == selection and old.config_origin == origin
                     and old.thread_config == thread_config):
@@ -766,6 +812,12 @@ class ThreadEnvironments:
         if future is not None and not future.done():
             future.set_result(_ConfigurationResult(error="environment configuration was canceled"))
 
+    async def set_runtime_workspace_roots(self, roots: tuple[str, ...],
+            unavailable_roots: tuple[str, ...]) -> None:
+        self.runtime_workspace_roots = roots
+        self.unavailable_runtime_workspace_roots = unavailable_roots
+        await self.update_selections(self.selections())
+
     async def set_active_thread_defaults(self, defaults: ThreadEnvironmentDefaults) -> None:
         self.defaults = defaults
         await self.update_selections(self.selections())
@@ -796,7 +848,9 @@ class ThreadEnvironments:
         manager_lease = (self.manager_lease.clone() if self.manager_lease is not None
             and any(isinstance(item, _CapturedEnvironment) for item in captured) else None)
         return TurnEnvironmentSnapshot(captured, resources=_SnapshotResources(captured, manager_lease),
-            selected_capability_roots=self.selected_capability_roots)
+            selected_capability_roots=self.selected_capability_roots,
+            runtime_workspace_roots=self.runtime_workspace_roots,
+            unavailable_runtime_workspace_roots=self.unavailable_runtime_workspace_roots)
 
     async def snapshot(self) -> TurnEnvironmentSnapshot:
         captured = self.snapshot_now()
@@ -822,7 +876,9 @@ class ThreadEnvironments:
                     await captured._resources.manager_lease.aclose()
                     captured._resources.manager_lease = None
             return TurnEnvironmentSnapshot(entries, resources=captured._resources,
-                selected_capability_roots=captured.selected_capability_roots)
+                selected_capability_roots=captured.selected_capability_roots,
+                runtime_workspace_roots=captured.runtime_workspace_roots,
+                unavailable_runtime_workspace_roots=captured.unavailable_runtime_workspace_roots)
         except BaseException:
             await captured.aclose()
             raise

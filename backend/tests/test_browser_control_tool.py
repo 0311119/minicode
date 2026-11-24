@@ -4,7 +4,11 @@ import asyncio
 import base64
 from pathlib import Path
 
+import httpx
 import pytest
+
+from backend.agent.run_context import RunContext
+from backend.tests.browser_tool_fixture import browser_capture_result, execute_captured_browser
 
 from backend.tools.base import PermissionLevel
 from backend.tools.browser_control_tool import BrowserControlTool
@@ -158,26 +162,32 @@ def test_browser_control_prefers_authenticated_embedded_browser_bridge(monkeypat
 
         async def post(self, url: str, *, headers: dict, json: dict):
             calls.append((url, headers, json))
+            if url.endswith("/v1/capture"):
+                return httpx.Response(200, json=browser_capture_result(json))
             return _Response()
 
     monkeypatch.setenv("MINICODE_EMBEDDED_BROWSER_ENDPOINT", "http://127.0.0.1:43123")
     monkeypatch.setenv("MINICODE_EMBEDDED_BROWSER_TOKEN", "bridge-token")
     monkeypatch.setattr("backend.tools.browser_control_tool.httpx.AsyncClient", _Client)
 
-    result = asyncio.run(BrowserControlTool().execute(
+    result = asyncio.run(execute_captured_browser(
         {"action": "list_targets"},
         ToolExecutionContext(
             permission=PermissionContext(),
             conversation_id="conv-browser-owner",
             metadata={"window_instance_id": "fixture-window"},
             window_binding_token="fixture-binding",
+            turn_id="fixture-turn", run_context=RunContext(),
         ),
     ))
 
     assert not result.is_error
     assert "browser_tab_1 [page] MiniCode Browser" in result.content
-    assert len(calls) == 1
-    url, headers, payload = calls[0]
+    assert len(calls) == 2
+    assert calls[0][0] == "http://127.0.0.1:43123/v1/capture"
+    url, headers, payload = calls[1]
+    assert payload["browser_request_capture"]["body"] == browser_capture_result(calls[0][2])["capture"]["body"]
+    assert payload["agent_control_id"] == calls[0][2]["agent_control_id"]
     assert url == "http://127.0.0.1:43123/v1/command"
     assert headers == {"authorization": "Bearer bridge-token"}
     assert payload["action"] == "list_targets"
@@ -218,18 +228,22 @@ def test_embedded_discovery_reports_browser_control_capability_before_admitting_
 
         async def post(self, url, *, headers, json):
             requests.append(("POST", url, headers))
+            if url.endswith("/v1/capture"):
+                return httpx.Response(200, json=browser_capture_result(json))
             return Response({"ok": True, "targets": []})
 
     monkeypatch.setenv("MINICODE_EMBEDDED_BROWSER_ENDPOINT", "http://127.0.0.1:43123")
     monkeypatch.setenv("MINICODE_EMBEDDED_BROWSER_TOKEN", "fixture-token")
     monkeypatch.setattr("backend.tools.browser_control_tool.httpx.AsyncClient", Client)
-    result = asyncio.run(BrowserControlTool().execute({"action": "discover"}, ToolExecutionContext(
+    result = asyncio.run(execute_captured_browser({"action": "discover"}, ToolExecutionContext(
         permission=PermissionContext(), conversation_id="discovery-owner",
         metadata={"window_instance_id": "fixture-window"}, window_binding_token="fixture-binding",
+            turn_id="fixture-turn", run_context=RunContext(),
     )))
     assert not result.is_error
-    assert requests[0] == ("GET", "http://127.0.0.1:43123/v1/health", {"authorization": "Bearer fixture-token"})
-    assert len(requests) == (2 if enabled else 1)
+    assert requests[0] == ("POST", "http://127.0.0.1:43123/v1/capture", {"authorization": "Bearer fixture-token"})
+    assert requests[1] == ("GET", "http://127.0.0.1:43123/v1/health", {"authorization": "Bearer fixture-token"})
+    assert len(requests) == (3 if enabled else 2)
     assert ("control: enabled" if enabled else "control: disabled") in result.content
     if not enabled:
         assert "Targets:" not in result.content
@@ -329,6 +343,8 @@ def test_embedded_screenshot_persists_owner_scoped_typed_image_artifact(monkeypa
             return None
 
         async def post(self, url: str, *, headers: dict, json: dict):
+            if url.endswith("/v1/capture"):
+                return httpx.Response(200, json=browser_capture_result(json))
             return _Response()
 
     class _Store:
@@ -340,7 +356,7 @@ def test_embedded_screenshot_persists_owner_scoped_typed_image_artifact(monkeypa
     monkeypatch.setenv("MINICODE_EMBEDDED_BROWSER_TOKEN", "bridge-token")
     monkeypatch.setattr("backend.tools.browser_control_tool.httpx.AsyncClient", _Client)
 
-    result = asyncio.run(BrowserControlTool().execute(
+    result = asyncio.run(execute_captured_browser(
         {"action": "screenshot"},
         ToolExecutionContext(
             permission=PermissionContext(),
@@ -349,6 +365,7 @@ def test_embedded_screenshot_persists_owner_scoped_typed_image_artifact(monkeypa
             artifact_store=_Store(),
             metadata={"window_instance_id": "fixture-window"},
             window_binding_token="fixture-binding",
+            turn_id="fixture-turn", run_context=RunContext(),
         ),
     ))
 
@@ -447,6 +464,8 @@ def test_embedded_screenshot_reports_the_actual_image_mime_type(
             return None
 
         async def post(self, url: str, *, headers: dict, json: dict):
+            if url.endswith("/v1/capture"):
+                return httpx.Response(200, json=browser_capture_result(json))
             return _Response()
 
     class _Store:
@@ -457,7 +476,7 @@ def test_embedded_screenshot_reports_the_actual_image_mime_type(
     monkeypatch.setenv("MINICODE_EMBEDDED_BROWSER_TOKEN", "bridge-token")
     monkeypatch.setattr("backend.tools.browser_control_tool.httpx.AsyncClient", _Client)
 
-    result = asyncio.run(BrowserControlTool().execute(
+    result = asyncio.run(execute_captured_browser(
         {"action": "screenshot"},
         ToolExecutionContext(
             permission=PermissionContext(),
@@ -466,6 +485,7 @@ def test_embedded_screenshot_reports_the_actual_image_mime_type(
             artifact_store=_Store(),
             metadata={"window_instance_id": "fixture-window"},
             window_binding_token="fixture-binding",
+            turn_id="fixture-turn", run_context=RunContext(),
         ),
     ))
 

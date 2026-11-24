@@ -1,9 +1,9 @@
 """Persisted goals, charged from the real provider usage and existing turn owner."""
 from __future__ import annotations
 
-import time
 from html import escape
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from backend.conversations.models import utc_now_iso
@@ -14,7 +14,7 @@ def new_goal(objective, *, token_budget=None, source="model"):
     now = utc_now_iso()
     return {"id": uuid4().hex, "text": objective, "status": "active", "token_budget": token_budget,
         "tokens_used": 0, "time_used_seconds": 0, "created_at": now, "updated_at": now,
-        "source": source, "_accounted_at": time.time(), "_continuation_pending": True,
+        "source": source, "_continuation_pending": True,
         "_empty_turns": 0, "_execution_failures": 0}
 
 
@@ -27,16 +27,81 @@ def goal_response(goal, conversation_id):
         "remaining_tokens": max(0, budget - goal.get("tokens_used", 0)) if budget is not None else None}
 
 
-def account_elapsed(goal):
-    now = time.time()
-    seconds = max(0, int(now - goal.get("_accounted_at", now)))
-    goal["time_used_seconds"] = goal.get("time_used_seconds", 0) + seconds
-    goal["_accounted_at"] = goal.get("_accounted_at", now) + seconds
-
-
 def apply_budget(goal):
     if goal.get("token_budget") is not None and goal.get("tokens_used", 0) >= goal["token_budget"]:
         goal.update(status="budget_limited", _continuation_pending=False)
+
+
+def _account_goal_usage(repository, conversation_id, *, goal_id, seconds, tokens, mode):
+    statuses = {
+        "active_only": {"active", "budget_limited"},
+        "active_or_complete": {"active", "budget_limited", "complete"},
+        "active_or_stopped": {"active", "paused", "blocked", "usage_limited", "budget_limited"},
+    }[mode]
+    eligible = False
+
+    def mutate(goal):
+        nonlocal eligible
+        eligible = goal.get("status") in statuses
+        if not eligible or seconds == 0 and tokens == 0:
+            return goal
+        goal["time_used_seconds"] = goal.get("time_used_seconds", 0) + seconds
+        goal["tokens_used"] = goal.get("tokens_used", 0) + tokens
+        goal["updated_at"] = utc_now_iso()
+        if mode == "active_or_stopped" or goal["status"] == "active":
+            apply_budget(goal)
+        return goal
+
+    record = repository.mutate_goal(conversation_id, mutate, expected_goal_id=goal_id)
+    return record if eligible else None
+
+
+class GoalWallClockAccounting:
+    """Loaded-thread clock; persisted usage contains only whole elapsed seconds."""
+
+    def __init__(self):
+        self.goal_id = ""
+        self._accounted_at = monotonic()
+
+    def mark_active(self, goal_id):
+        if self.goal_id != goal_id:
+            self.goal_id = goal_id
+            self._accounted_at = monotonic()
+
+    def clear_active(self, goal_id):
+        if self.goal_id == goal_id:
+            self.goal_id = ""
+            self._accounted_at = monotonic()
+
+    def restore(self, goal):
+        if goal.get("status") == "active":
+            self.mark_active(goal["id"])
+        else:
+            self.clear_active(self.goal_id)
+
+    def elapsed_seconds(self, goal_id):
+        return int(monotonic() - self._accounted_at) if self.goal_id == goal_id else 0
+
+    def mark_accounted(self, goal_id, seconds):
+        if self.goal_id == goal_id:
+            self._accounted_at += seconds
+
+    def account_idle(self, repository, conversation_id):
+        goal_id = self.goal_id
+        if not goal_id:
+            return None
+        seconds = self.elapsed_seconds(goal_id)
+        if seconds == 0:
+            return None
+        record = _account_goal_usage(repository, conversation_id, goal_id=goal_id,
+            seconds=seconds, tokens=0, mode="active_only")
+        if record is None:
+            self.clear_active(goal_id)
+            return None
+        self.mark_accounted(goal_id, seconds)
+        if record.goal["status"] != "active":
+            self.clear_active(goal_id)
+        return record
 
 
 def _render_goal_prompt(goal, template_name, *, unbounded_remaining):
@@ -58,9 +123,10 @@ def objective_updated_prompt(goal):
 
 
 class GoalTurnAccounting:
-    def __init__(self, repository, conversation_id, *, automatic=False):
+    def __init__(self, repository, conversation_id, *, wall_clock, automatic=False):
         self.repository = repository
         self.conversation_id = conversation_id
+        self.wall_clock = wall_clock
         self.automatic = automatic
         self.goal_id = ""
         self.usage = {}
@@ -75,16 +141,15 @@ class GoalTurnAccounting:
         self.pending_user_updates = []
         self.revision = None
         record = repository.get_conversation_summary(conversation_id)
-        if record is not None and record.goal.get("status") in {"active", "budget_limited"}:
-            self.goal_id = record.goal["id"]
+        if record is not None and record.goal and record.goal.get("status") in {"active", "budget_limited"}:
+            self.goal_id = record.goal.get("id", "")
             if record.goal.get("_execution_failures", 0):
                 self.execution_failure_goal_id = self.goal_id
             def start_turn(goal):
                 goal["_continuation_pending"] = False
-                if goal["status"] == "budget_limited":
-                    goal["_accounted_at"] = time.time()
                 return goal
             repository.mutate_goal(conversation_id, start_turn, expected_goal_id=self.goal_id)
+            self.wall_clock.mark_active(self.goal_id)
 
     def register_usage(self, run_id, usage):
         self.usage[run_id] = usage
@@ -99,8 +164,10 @@ class GoalTurnAccounting:
             self.accounted = {run_id: usage.billable_tokens for run_id, usage in self.usage.items()}
         if self.execution_failure_goal_id != goal["id"]:
             self.execution_failure_goal_id = goal["id"] if goal.get("_execution_failures", 0) else ""
+        self.wall_clock.mark_active(goal["id"])
 
     def _clear_accounting_owner(self):
+        self.wall_clock.clear_active(self.goal_id)
         self.goal_id = ""
         self.accounted = {run_id: usage.billable_tokens for run_id, usage in self.usage.items()}
 
@@ -186,31 +253,18 @@ class GoalTurnAccounting:
     def account(self, *, clear_budget_limited=False, mode="active_only"):
         if not self.goal_id:
             return None
-        statuses = {
-            "active_only": {"active", "budget_limited"},
-            "active_or_complete": {"active", "budget_limited", "complete"},
-            "active_or_stopped": {"active", "paused", "blocked", "usage_limited", "budget_limited"},
-        }[mode]
         totals = {run_id: usage.billable_tokens for run_id, usage in self.usage.items()}
         delta = max(0, sum(total - self.accounted.get(run_id, 0) for run_id, total in totals.items()))
-        changed = False
-        def mutate(goal):
-            nonlocal changed
-            previous_time = goal.get("time_used_seconds", 0)
-            account_elapsed(goal)
-            if delta == 0 and goal["time_used_seconds"] == previous_time:
-                return
-            goal["tokens_used"] = goal.get("tokens_used", 0) + delta
-            goal["updated_at"] = utc_now_iso()
-            if mode == "active_or_stopped" or goal["status"] == "active":
-                apply_budget(goal)
-            changed = True
-        record = self._mutate_tracked_goal(mutate, statuses=statuses)
+        seconds = self.wall_clock.elapsed_seconds(self.goal_id)
+        record = _account_goal_usage(self.repository, self.conversation_id, goal_id=self.goal_id,
+            seconds=seconds, tokens=delta, mode=mode)
         if record is None:
             self.clear_active()
             return None
+        self.revision = record.revision
         self.accounted = totals
-        if changed and record.goal["status"] != "active" and (
+        self.wall_clock.mark_accounted(self.goal_id, seconds)
+        if (seconds or delta) and record.goal["status"] != "active" and (
             record.goal["status"] != "budget_limited" or clear_budget_limited
         ):
             self._clear_accounting_owner()

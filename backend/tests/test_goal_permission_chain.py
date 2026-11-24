@@ -17,6 +17,7 @@ from backend.tools.collaboration_tools import SpawnAgentTool
 from backend.tools.goal_tools import GoalTool
 from backend.tools.registry import ToolRegistry
 from backend.tools.swarm_tools import FollowupTaskTool, SourceSendMessageTool
+from backend.ws.execution_context import ConversationExecutionRegistry
 
 
 async def run_goal_calls(repository, conversation_id, calls, *, denied=(), mode="confirm"):
@@ -26,7 +27,8 @@ async def run_goal_calls(repository, conversation_id, calls, *, denied=(), mode=
         registry.register(GoalTool(name, config))
     checker = PermissionChecker(PermissionSettings())
     permission = checker.build_context(mode=mode, tool_deny_rules=list(denied))
-    owner = RunContext(conversation_repository=repository)
+    thread_runtime = ConversationExecutionRegistry().thread_runtime(repository.store_instance_id(), conversation_id)
+    owner = RunContext(conversation_repository=repository, environment_thread_runtime=thread_runtime)
     goal_events = []
     async def emit(kind, payload):
         if kind == "goal.updated":

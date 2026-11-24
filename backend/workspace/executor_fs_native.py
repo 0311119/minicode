@@ -11,6 +11,17 @@ import os
 from pathlib import Path
 import stat
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    # These ABI bindings are immutable, like Source's imported Windows APIs.
+    # Every small-file read otherwise recreates the DLL/function wrappers.
+    _create_regular_file = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    _create_regular_file.restype = wintypes.HANDLE
+    _create_regular_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+
 
 @contextmanager
 def parent_fd(path: Path):
@@ -95,16 +106,10 @@ def open_regular(path: Path, mode: str, *, follow: bool = True) -> int:
             access = 0x120089 if mode == "read" else 0x80 | 0x2
             descriptor = _nt_open(path, access, 1 if mode == "read" else 3, 0x40)
         else:
-            import ctypes
-            from ctypes import wintypes
             import msvcrt
 
-            create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
-            create.restype = wintypes.HANDLE
-            create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-            handle = create(str(path), 0x80000000 if mode == "read" else 0x40000000, 7, None,
-                            3 if mode == "read" else 2, 0x00100000 | 0x00010000, None)
+            handle = _create_regular_file(str(path), 0x80000000 if mode == "read" else 0x40000000, 7, None,
+                                          3 if mode == "read" else 2, 0x00100000 | 0x00010000, None)
             if handle == ctypes.c_void_p(-1).value:
                 raise ctypes.WinError(ctypes.get_last_error())
             descriptor = msvcrt.open_osfhandle(handle, os.O_BINARY | (os.O_RDONLY if mode == "read" else os.O_WRONLY))

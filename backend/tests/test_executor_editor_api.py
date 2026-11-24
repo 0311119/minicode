@@ -163,14 +163,14 @@ async def test_http_search_disconnect_drains_the_original_captured_scan(editor_s
     server = editor_server
     for number in range(20):
         (server.host.workspace / f"scan-{number:02}.ts").write_text("NEEDLE\n", encoding="utf-8")
-    original = ExecutorEditorService.read_bytes
+    original = ExecutorEditorService.read_indexed_text
     entered, released = [], []
     batch = asyncio.Event()
     drained = asyncio.Event()
     blocked = asyncio.Event()
 
-    async def read_bytes(service, path, **kwargs):
-        result = await original(service, path, **kwargs)
+    async def read_text(service, path):
+        result = await original(service, path)
         entered.append((service.environment, path.uri))
         if len(entered) == 8:
             batch.set()
@@ -182,7 +182,7 @@ async def test_http_search_disconnect_drains_the_original_captured_scan(editor_s
             if len(released) == 8:
                 drained.set()
 
-    monkeypatch.setattr(ExecutorEditorService, "read_bytes", read_bytes)
+    monkeypatch.setattr(ExecutorEditorService, "read_indexed_text", read_text)
     request = asyncio.create_task(server.client.post("/api/workspace/search-content", params=server.params, json={"query": "NEEDLE"}))
     try:
         await asyncio.wait_for(batch.wait(), 10)
@@ -304,7 +304,7 @@ async def test_http_worktree_nested_paths_identify_checkout_without_retargeting_
             original_metadata = executor_git.run_executor_git_metadata
 
             async def metadata(captured, args, **kwargs):
-                calls.append((captured.cwd, kwargs["cwd"]))
+                calls.append((captured.context.permission.environment_scope, captured.cwd, kwargs["cwd"]))
                 return await original_metadata(captured, args, **kwargs)
 
             monkeypatch.setattr(executor_git, "run_executor_git_metadata", metadata)
@@ -316,12 +316,13 @@ async def test_http_worktree_nested_paths_identify_checkout_without_retargeting_
                 assert result["is_git_repo"] and result["is_worktree"] == (checkout == "linked")
                 assert result["current_path"] == display
                 assert result["current_branch"] == ("main" if checkout == "main" else "owned-linked")
-                assert result["path_uri"] == service.cwd.uri
+                assert result["path_uri"] == nested.uri
                 current = [entry for entry in result["worktrees"] if entry["is_current"]]
                 assert len(current) == 1 and current[0]["path_uri"] == selected.uri
                 assert current[0]["is_main"] == (checkout == "main") and not current[0]["can_remove"]
                 assert result["worktree_count"] == 2
-            assert calls and all(cwd == service.cwd and requested == nested for cwd, requested in calls)
+            assert calls and all(scope == context.permission.environment_scope and cwd == nested and requested == nested
+                for scope, cwd, requested in calls)
             assert await service.read_bytes(selected.joinpath("nested 用户 % #/tracked.txt")) == b"actual checkout content\n"
     assert (server.view / "same.txt").read_text() == "controller must remain untouched\n"
 

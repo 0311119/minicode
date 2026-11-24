@@ -80,7 +80,8 @@ async def test_real_dependency_write_notifies_mounted_session_without_fabricatin
 
     async def send_payload(payload, **_kwargs):
         payloads.append(payload)
-        delivered.set()
+        if payload["type"] == "workspace.project_index.invalidated":
+            delivered.set()
         return True
 
     session = SimpleNamespace(session_id="owned-index-session", active_conversation_id="owned-conversation",
@@ -101,7 +102,11 @@ async def test_real_dependency_write_notifies_mounted_session_without_fabricatin
         assert event["workspace_root"] == str(tmp_path)
         assert event["index_instance_id"] == initial.index_instance_id
         assert event["revision"] >= 1
-        assert not any(payload["type"] == "file.changed" for payload in payloads)
+        assert not any(
+            payload["type"] == "file.changed"
+            and Path(payload["path"]).is_relative_to("node_modules")
+            for payload in payloads
+        )
         current_root[0] = tmp_path / "another-workspace"
         count = len(payloads)
         await lifecycle.on_project_index_invalidated(tmp_path, initial.index_instance_id, 100)

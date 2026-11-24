@@ -157,43 +157,31 @@ def _walk(root: Path, options: dict, cancelled) -> dict:
         _cancelled(cancelled)
         directory, depth, directory_uri = queue.popleft()
         try:
-            with os.scandir(directory) as scan:
-                entries = []
-                for entry in scan:
-                    _cancelled(cancelled)
-                    name = (entry.name.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le", errors="replace")
-                            if os.name == "nt" else os.fsencode(entry.name).decode("utf-8", errors="replace"))
-                    entries.append((name, entry))
-            entries.sort(key=lambda item: item[0])
+            entries = _directory(directory, cancelled)
         except OSError as error:
+            _cancelled(cancelled)
             if not append("errors", directory, message=str(error)):
                 return outcome
             continue
-        for name, entry in entries:
+        _cancelled(cancelled)
+        entries.sort(key=lambda item: item["fileName"])
+        for entry in entries:
             _cancelled(cancelled)
-            try:
-                value = entry.stat(follow_symlinks=False)
-                symlink = _is_link(value)
-                if symlink:
-                    value = entry.stat(follow_symlinks=True)
-            except OSError:
-                # As in read_directory, omit broken or inaccessible entries.
-                continue
+            name = entry["fileName"]
             if entry_count == entry_limit:
                 outcome["truncated"] = True
                 return outcome
             entry_count += 1
             path = directory / name
-            if name != entry.name:
-                try:
-                    value = path.lstat()
-                    symlink = _is_link(value)
-                    if symlink:
-                        value = path.stat()
-                except OSError as error:
-                    if not append("errors", path, message=str(error)):
-                        return outcome
-                    continue
+            try:
+                value = path.lstat()
+                symlink = _is_link(value)
+                if symlink:
+                    value = path.stat()
+            except OSError as error:
+                if not append("errors", path, message=str(error)):
+                    return outcome
+                continue
             is_directory = stat.S_ISDIR(value.st_mode)
             if symlink and (not follow or not is_directory):
                 continue

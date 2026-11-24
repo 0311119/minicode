@@ -8,6 +8,7 @@ from backend.diff.git_integration import (
     get_untracked_file_diffs,
     get_untracked_files,
     get_working_tree_diff,
+    merge_untracked_renames,
     _read_git,
 )
 
@@ -33,5 +34,6 @@ async def review_patch(workspace_root: str, source: str, *, service=None,
         if source in {"branch", "uncommitted"}:
             paths = {prefix + path for path in untracked}
             files = [file for file in files if file.path not in paths or file.status == "U"]
-        files = [*files, *await get_untracked_file_diffs(workspace_root, untracked, service=service, binary=True, path_prefix=prefix)]
+        additions = await get_untracked_file_diffs(workspace_root, untracked, service=service, binary=True, path_prefix=prefix)
+        files = merge_untracked_renames(files, additions)
     return "".join(file.patch if file.patch.endswith("\n") else file.patch + "\n" for file in files)

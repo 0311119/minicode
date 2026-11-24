@@ -64,7 +64,7 @@ async def test_guardian_reviews_the_frozen_executor_command(tmp_path):
     lease = environment.borrow()
     try:
         attachment = TurnEnvironment(selection, "Thread", lease,
-            {"platformOs": "linux", "shell": {"name": "bash", "path": "/bin/bash"}, "temporaryDirectories": []})
+            {"platformOs": "linux", "shell": {"name": "bash", "path": "/bin/bash"}, "temporaryDirectories": []}, source_selection=replace(selection, config=EnvironmentConfigState.from_thread()))
         run = RunContext(exec_policy_owner=_NeedsApproval())
         model = SimpleNamespace(config=SimpleNamespace(feature_flags=FeatureFlags({"exec_permission_approvals": True})))
         permission = PermissionContext(workspace_root=tmp_path, environment_scope=attachment.permission_scope)

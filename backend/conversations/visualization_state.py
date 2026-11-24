@@ -1,0 +1,185 @@
+"""The desktop visualization's two thread-owned persisted state records."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+from pydantic import JsonValue, TypeAdapter, ValidationError
+
+from backend.atomic_io import atomic_write_text, file_mutation_locks
+
+
+_json_value = TypeAdapter(JsonValue)
+_drive = re.compile(r"^[A-Za-z]:[\\/]")
+_unc = re.compile(r"^\\\\[^\\]+\\[^\\]+|^//[^/]+/[^/]+")
+
+
+def is_absolute_visualization_path(path: str) -> bool:
+    return path.startswith("/") and not path.startswith("//") or bool(_drive.match(path) or _unc.match(path))
+
+
+def canonical_widget_path(path: str) -> str:
+    """DBCl.XHz is the ZIaK.XH path identity, rather than a path hash."""
+    path = re.sub(r"^\\\\\?\\UNC\\", r"\\\\", path, flags=re.I)
+    path = re.sub(r"^\\\\\?\\(?=[A-Za-z]:[\\/])", "", path)
+    path = path.replace("\\", "/")
+    windows_path = path[1:] if re.match(r"^/[a-z]:/", path, re.I) else path
+    wsl = re.match(r"^//(?:wsl\$|wsl\.localhost)/([^/]+)(?:/(.*))?$", path, re.I)
+    if wsl is not None:
+        native = "/" + (wsl[2] or "")
+        canonical = ("win32:" + native.lower() if re.match(r"^/mnt/[a-z](?:/|$)", native, re.I)
+            else "wsl:" + wsl[1].lower() + ":" + native)
+    elif _drive.match(windows_path) or _unc.match(windows_path):
+        windows_path = windows_path.lower()
+        drive = re.match(r"^/?([a-z]):(?:/(.*))?$", windows_path)
+        canonical = ("win32:/mnt/" + drive[1] + ("/" + drive[2] if drive[2] else "")
+            if drive is not None else "win32:" + windows_path)
+    else:
+        canonical = path
+    return canonical if canonical == "/" else canonical.rstrip("/")
+
+
+def state_key(host_id: str, thread_id: str, *, interaction: bool = False) -> str:
+    prefix = "visualization-interaction-state-v1" if interaction else "visualization-state-v3"
+    return prefix + ":" + json.dumps([host_id, thread_id], ensure_ascii=False, separators=(",", ":"))
+
+
+def _json_text(value: Any, *, pretty: bool = False) -> str:
+    text = json.dumps(value, ensure_ascii=False, allow_nan=False,
+        indent=2 if pretty else None, separators=None if pretty else (",", ":"))
+    # JSON.stringify escapes unpaired UTF-16 surrogates while keeping Unicode.
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def normalize_widget_state(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {"ok": False, "reason": "invalid_state"}
+    try:
+        parsed = _json_value.validate_python(value, strict=True)
+        state = {"modelContent": parsed.get("modelContent"), "privateContent": parsed.get("privateContent")}
+        if "imageIds" in parsed:
+            images = parsed["imageIds"]
+            if not isinstance(images, list) or any(not isinstance(image, str) for image in images):
+                return {"ok": False, "reason": "invalid_state"}
+            state["imageIds"] = images
+        state.update((key, item) for key, item in parsed.items() if key not in state)
+        if len(_json_text(state).encode("utf-8")) > 16384:
+            return {"ok": False, "reason": "state_too_large"}
+    except (ValidationError, TypeError, ValueError):
+        return {"ok": False, "reason": "invalid_state"}
+    if state.get("imageIds"):
+        return {"ok": False, "reason": "images_unsupported"}
+    return {"ok": True, "state": state}
+
+
+def normalize_interaction_state(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {"ok": True, "state": {"modelContent": None}}
+    if not isinstance(value, dict):
+        return {"ok": False, "reason": "invalid_state"}
+    try:
+        parsed = _json_value.validate_python(value, strict=True)
+        text = _json_text(parsed, pretty=True)
+        if len(text.encode("utf-16-le", errors="surrogatepass")) // 2 > 32768:
+            return {"ok": False, "reason": "invalid_state"}
+    except (ValidationError, TypeError, ValueError):
+        return {"ok": False, "reason": "invalid_state"}
+    return {"ok": True, "state": {"modelContent": parsed}}
+
+
+class VisualizationStateStore:
+    """Persist D6SK records without changing chat history or read receipts.
+
+    The receiving repository supplies the durable store identity. Both native
+    keys live in a separate resource file so clone/delete can retain their
+    existing conversation lifecycle fence without creating a second owner.
+    """
+
+    def __init__(self, repository):
+        self.repository = repository
+        self.root = repository.storage_root / ".visualization-state"
+
+    def _path(self, thread_id: str) -> Path:
+        return self.root / (self.repository._safe_id(thread_id) + ".json")
+
+    @staticmethod
+    def _read(path: Path) -> dict[str, Any]:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _records(value: dict[str, Any], key: str) -> dict[str, Any]:
+        records = value.get(key)
+        return records if isinstance(records, dict) else {}
+
+    def load(self, host_id: str, thread_id: str, widget_path: str) -> dict[str, Any] | None:
+        path = self._path(thread_id)
+        with file_mutation_locks([path]):
+            value = self._read(path)
+        row = self._records(value, state_key(host_id, thread_id)).get(canonical_widget_path(widget_path))
+        if (not isinstance(row, dict) or any(not isinstance(row.get(key), str) for key in ("hostId", "threadId", "path"))
+                or "state" not in row):
+            return None
+        normalized = normalize_widget_state(row.get("state"))
+        return normalized["state"] if normalized["ok"] else None
+
+    def records(self, host_id: str, thread_id: str) -> dict[str, dict[str, Any]]:
+        """The renderer projects native untrusted-input items from these maps."""
+        path = self._path(thread_id)
+        with file_mutation_locks([path]):
+            value = self._read(path)
+        result = {}
+        for interaction in (False, True):
+            records = self._records(value, state_key(host_id, thread_id, interaction=interaction))
+            valid = {}
+            for widget_id, row in list(records.items())[-100:]:
+                if (not isinstance(row, dict) or row.get("hostId") != host_id or row.get("threadId") != thread_id
+                        or not isinstance(row.get("path"), str) or not is_absolute_visualization_path(row["path"])
+                        or canonical_widget_path(row["path"]) != widget_id):
+                    continue
+                if interaction:
+                    if not isinstance(row.get("state"), dict) or "modelContent" not in row["state"]:
+                        continue
+                    normalized = normalize_interaction_state(row["state"]["modelContent"])
+                else:
+                    normalized = normalize_widget_state(row.get("state"))
+                if normalized["ok"]:
+                    valid[widget_id] = {"hostId": host_id, "threadId": thread_id,
+                        "path": row["path"], "state": {"modelContent": normalized["state"]["modelContent"]}}
+            result["interaction" if interaction else "state"] = valid
+        return result
+
+    def save(self, host_id: str, thread_id: str, widget_path: str, state: Any, *, interaction: bool = False) -> dict[str, Any]:
+        normalized = normalize_interaction_state(state) if interaction else normalize_widget_state(state)
+        if not normalized["ok"]:
+            return normalized
+        try:
+            path = self._path(thread_id)
+            with file_mutation_locks([path]):
+                value = self._read(path)
+                key = state_key(host_id, thread_id, interaction=interaction)
+                records = self._records(value, key)
+                widget_id = canonical_widget_path(widget_path)
+                if interaction and normalized["state"]["modelContent"] is None and records.get(widget_id) is None:
+                    return {"ok": True}
+                # waIq.m deletes then reinserts an updated entry before evicting
+                # the oldest keys. The two native maps have independent caps.
+                records.pop(widget_id, None)
+                records[widget_id] = {"hostId": host_id, "threadId": thread_id,
+                    "path": widget_path, "state": normalized["state"]}
+                value[key] = dict(list(records.items())[-100:])
+                atomic_write_text(path, _json_text(value) + "\n")
+            return {"ok": True}
+        except Exception:
+            # D6SK.b returns this exact mutation result on storage failure.
+            return {"ok": False, "reason": "storage_unavailable"}
+
+    def delete(self, thread_id: str) -> None:
+        path = self._path(thread_id)
+        with file_mutation_locks([path]):
+            path.unlink(missing_ok=True)

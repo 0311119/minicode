@@ -1,24 +1,31 @@
 """Source V2 peer input across real child turns, mailboxes and cold history."""
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
+from contextlib import aclosing
 from dataclasses import replace
 import json
 
+import httpx
 import pytest
 
 from backend.agent.context import ContextBuilder
 from backend.agent.guardian.host import parent_window_transcript
+from backend.agent.loop_session import AgentLoopSessionContext
 from backend.agent.mailbox_delivery import inject_subagent_mailbox_updates
+from backend.agent.query_engine import AgentSession, QueryEngine, QuerySubmission
 from backend.agent.run_context import RunContext
 from backend.agent.runtime import AgentRuntime
 from backend.agent.state import AgentState
 from backend.agent.tool_execution import run_tool_with_timeout
 from backend.llm.base import LLMAdapter, LLMMessage, StreamEvent, StreamEventType, ToolCallEvent
+from backend.llm.openai_adapter import OpenAIAdapter
 from backend.permissions.checker import PermissionChecker
 from backend.permissions.context import PermissionContext, ToolExecutionContext
 from backend.tests.test_source_v2_configuration_chain import v2_case
 from backend.tools.swarm_tools import SourceSendMessageTool
+from backend.tools.schema import code_mode_tool_name
 from backend.tools.toolsets import ACTIVE_TOOLSET_POLICY_METADATA_KEY
 
 
@@ -96,6 +103,137 @@ async def test_native_queue_messages_reach_child_and_virtual_parent_once(tmp_pat
         assert "encrypted_content" not in down_record.public_dict()
     finally:
         await runtime.aclose(release_lease=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold", [False, True])
+async def test_actual_v2_code_mode_peer_input_reaches_responses_http_after_independent_fork(tmp_path, monkeypatch, cold):
+    config, registry, snapshot, policy = v2_case(tmp_path, non_code_mode_only=False)
+    config = replace(config, llm=replace(config.llm, wire_api="responses", base_url="https://fixture.invalid/v1",
+        proxy_mode="direct", reasoning_effort="off", reasoning_effort_levels=("off",)),
+        agent=replace(config.agent, max_iterations=4, max_turn_seconds=20, stream_max_attempts=0))
+    nested = replace(policy, nested_surface=True, code_mode_only=False)
+    bindings = {name: code_mode_tool_name(registry.get_tool_schema(name, toolset_policy=nested))
+        for name in ("spawn_agent", "send_message", "followup_task")}
+    initial, queued, followup = "  initial native task\n", "  queued native detail\n", "  next native task\n"
+    inherited = "Earlier root input must remain private to the root."
+    captured, child_requests = [], []
+    operation = {"code": "", "issued": False}
+
+    async def respond(request):
+        assert request.url.path == "/v1/responses"
+        body = json.loads(request.content)
+        captured.append(body)
+        peer = [item for item in body["input"] if item.get("type") == "agent_message"
+            and item["recipient"] == "/root/worker"]
+        if peer:
+            child_requests.append(body)
+            output = [{"type": "message", "role": "assistant", "id": f"child-answer-{len(child_requests)}",
+                "status": "completed", "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "Child completed.", "annotations": []}]}]
+        elif not operation["issued"]:
+            operation["issued"] = True
+            output = [{"type": "function_call", "id": f"code-item-{len(captured)}",
+                "call_id": f"code-call-{len(captured)}", "name": "tool_exec", "status": "completed",
+                "arguments": json.dumps({"code": operation["code"], "yield_time_ms": 10000})}]
+        else:
+            output = [{"type": "message", "role": "assistant", "id": f"parent-answer-{len(captured)}",
+                "status": "completed", "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "Parent operation completed.", "annotations": []}]}]
+        terminal = {"type": "response.completed", "response": {"id": f"response-{len(captured)}",
+            "status": "completed", "output": output, "usage": {"input_tokens": 10, "output_tokens": 5}}}
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+            content=("data: " + json.dumps(terminal) + "\n\ndata: [DONE]\n\n").encode(), request=request)
+
+    runtime = AgentRuntime(metrics_file=tmp_path / "metrics.jsonl", swarm_store_dir=tmp_path / "swarm",
+        enable_lease_heartbeat=False)
+    checker = PermissionChecker(config.permissions, workspace_root=tmp_path)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        owned_adapters = []
+
+        class CapturedOpenAIAdapter(OpenAIAdapter):
+            def __init__(self, settings, **kwargs):
+                super().__init__(settings, http_client=http, **kwargs)
+                owned_adapters.append(self)
+
+        monkeypatch.setattr("backend.services.llm_adapter_factory.OpenAIAdapter", CapturedOpenAIAdapter)
+        adapter = OpenAIAdapter(config.llm, http_client=http)
+        snapshot = replace(snapshot, config=config, llm=adapter, thinking_level="off")
+        builder = ContextBuilder(llm=adapter, token_budget=config.token_budget, workspace_root=tmp_path,
+            conversation_id="conversation")
+        builder.append_user(inherited)
+        session = AgentSession(llm=adapter, tool_registry=registry,
+            artifact_store=registry.get_tool("task")._artifact_store, permission_checker=checker,
+            agent_settings=config.agent, token_budget=config.token_budget, context_builder=builder)
+
+        async def call(name, args):
+            operation.update(code=f"text(await tools.{bindings[name]}({json.dumps(args)}));", issued=False)
+            state = AgentState(user_message=f"Run the actual {name} operation.", conversation_id="conversation",
+                workspace_root=tmp_path)
+            run = RunContext(agent_runtime=runtime, model_execution=snapshot, multi_agent_version="v2")
+            submission = QuerySubmission(user_message=state.user_message, session=session, state=state,
+                runtime=AgentLoopSessionContext(session_id="session", workspace_root=tmp_path,
+                    permission_context=checker.build_context(mode="bypass"), run_context=run,
+                    metadata={ACTIVE_TOOLSET_POLICY_METADATA_KEY: policy,
+                        "user_message_id": f"user-{name}", "assistant_message_id": f"answer-{name}"}))
+            async with asyncio.timeout(20), aclosing(QueryEngine().submit(submission)) as stream:
+                events = [event async for event in stream]
+            assert state.terminal_status == "completed", events
+            leaf, = [record for record in state.tool_calls if record.tool_name == name]
+            assert leaf.call_source["kind"] == "code_mode"
+            assert leaf.call_source["cell_id"].startswith("cell_")
+            assert leaf.status == "success", leaf.tool_output
+
+        try:
+            await call("spawn_agent", {"task_name": "worker", "message": initial, "fork_turns": "none"})
+            child, = runtime.list_runs(conversation_id="conversation", include_subagents=True,
+                include_swarm=False)["subagents"]
+            child_id = child["subagent_id"]
+            await runtime.wait_for_subagent_execution(child_id)
+            first = _native_item("/root", "/root/worker", initial, trigger=True, encrypted=False)
+            assert len(child_requests) == 1
+            assert [item for item in child_requests[0]["input"] if item.get("type") == "agent_message"] == [first]
+            record = runtime.get_subagent(child_id)
+            assert record.input_prompt == ""
+            assert record.resume_config["agent_input_messages"] == [{"content": "", "provider_items": [first]}]
+            original_epoch = record.mailbox_epoch
+            await call("send_message", {"target": "/root/worker", "message": queued})
+            assert len(child_requests) == 1
+            if cold:
+                assert await runtime.aclose(release_lease=True)
+                runtime = AgentRuntime(metrics_file=tmp_path / "metrics.jsonl", swarm_store_dir=tmp_path / "swarm",
+                    enable_lease_heartbeat=False)
+                assert runtime.subagent_session(child_id) is None
+            await call("followup_task", {"target": "/root/worker", "message": followup})
+            scheduler = runtime._subagent_mailbox_turns.get(child_id)
+            if scheduler is not None:
+                await scheduler[0]
+            await runtime.wait_for_subagent_execution(child_id)
+            assert len(child_requests) == 2
+            assert len(owned_adapters) == 2
+            assert owned_adapters[0] is not owned_adapters[1]
+            assert all(child_adapter is not adapter for child_adapter in owned_adapters)
+            expected = [first, _native_item("/root", "/root/worker", queued, encrypted=False),
+                _native_item("/root", "/root/worker", followup, trigger=True, encrypted=False)]
+            assert [item for item in child_requests[1]["input"] if item.get("type") == "agent_message"] == expected
+            assert runtime.get_subagent(child_id).mailbox_epoch == original_epoch + 1
+            child_builder = runtime.subagent_session(child_id).context_builder
+            carriers = [message for message in child_builder._history if message.input_origin == "agent"]
+            assert len(carriers) == 3
+            assert all(message.content == "" and not message.is_user_input and message.accepted_input is None
+                for message in carriers)
+            for body in child_requests:
+                assert inherited not in json.dumps(body["input"])
+                assert not any(item.get("role") == "user" and any(value in json.dumps(item)
+                    for value in (initial, queued, followup)) for item in body["input"])
+                assert not any(part["type"] == "encrypted_content" for item in body["input"]
+                    if item.get("type") == "agent_message" for part in item["content"])
+            assert runtime.claim_swarm_messages(participant_id=child_id, mailbox_epoch=original_epoch + 1,
+                conversation_id="conversation") == []
+        finally:
+            await session.aclose()
+            await runtime.aclose(release_lease=True)
+            await adapter.aclose()
 
 
 @pytest.mark.asyncio

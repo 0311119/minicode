@@ -292,13 +292,13 @@ async def _budget_events(f):
 @pytest.mark.asyncio
 async def test_late_background_usage_reaches_the_existing_goal_after_foreground_finish(fixture, tmp_path):
     from backend.conversations.repository import ConversationRepository
-    from backend.services.goal_runtime import GoalTurnAccounting, new_goal
+    from backend.services.goal_runtime import GoalTurnAccounting, GoalWallClockAccounting, new_goal
 
     f = fixture
     repo = ConversationRepository(tmp_path / "goal-conversations")
     record = repo.create_conversation()
     repo.mutate_goal(record.id, lambda _: new_goal("actual local goal"))
-    f.run.goal_accounting = GoalTurnAccounting(repo, record.id)
+    f.run.goal_accounting = GoalTurnAccounting(repo, record.id, wall_clock=GoalWallClockAccounting())
     launch(f)
     await asyncio.wait_for(f.endpoint.started.wait(), 5)
     f.run.goal_accounting.finish(status="completed")

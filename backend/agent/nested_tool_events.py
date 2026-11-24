@@ -20,7 +20,8 @@ async def publish_tool_event(run_context, event, source):
     item = event.data.get("item", {})
     async_user_message = event.type in {"item.started", "item.completed"} and item.get("type") == "agent_message" and item.get("delivery") == "async"
     if event.type in {"done", "error", "agent.run.started", "agent.run.completed", "agent.terminal.intent",
-                      "item.started", "item.completed", "agent_message.delta", "text_chunk", "thinking", "thinking_delta", "context_compacted"} and not async_user_message:
+                      "item.started", "item.completed", "agent_message.delta", "text_chunk", "thinking", "thinking_delta",
+                      "context_usage", "context_compacted"} and not async_user_message:
         if run_context.execution_journal is not None:
             await to_thread_cancel_safe(run_context.execution_journal.append_lifecycle,
                 "nested_tool_event", {"event_type": event.type, **event.data})

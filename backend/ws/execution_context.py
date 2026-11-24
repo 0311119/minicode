@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from backend.agent.async_compaction import AsyncCompaction
+from backend.services.goal_runtime import GoalWallClockAccounting
 
 if TYPE_CHECKING:
     from backend.memory.settings import MemorySettings, MemoryVersion
@@ -118,7 +119,11 @@ class ConversationThreadRuntime:
     model_config: Any | None = None
     realtime_runtime: Any | None = None
     async_compaction: AsyncCompaction = field(default_factory=AsyncCompaction)
+    goal_wall_clock: GoalWallClockAccounting = field(default_factory=GoalWallClockAccounting)
+    last_injected_passive_context_key: str | None = None
+    passive_context_compaction_count: int | None = None
     _turn_borrowers: dict[asyncio.Task[Any], set[asyncio.Task[Any]]] = field(default_factory=dict, repr=False)
+    _active_turn_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False)
 
     def capture_memory_settings(self, settings: MemorySettings) -> MemorySettings:
         from dataclasses import replace
@@ -163,17 +168,22 @@ class ConversationThreadRuntime:
 
     def retain_turn(self, task: asyncio.Task[Any], cleanup_tasks: set[asyncio.Task[Any]]) -> None:
         self._turn_borrowers[task] = cleanup_tasks
+        self._active_turn_tasks.add(task)
+
+    def release_turn(self, task: asyncio.Task[Any]) -> None:
+        self._active_turn_tasks.discard(task)
 
     def pending_tasks(self) -> frozenset[asyncio.Task[Any]]:
         pending = set()
         for task, cleanup in tuple(self._turn_borrowers.items()):
             active = {borrower for borrower in cleanup if not borrower.done()}
-            if not task.done():
+            if task in self._active_turn_tasks and not task.done():
                 active.add(task)
             if active:
                 pending.update(active)
             else:
                 self._turn_borrowers.pop(task)
+                self._active_turn_tasks.discard(task)
         return frozenset(pending)
 
     async def close_environments(self) -> None:
@@ -344,6 +354,9 @@ class ConversationExecutionRegistry:
         if runtime.model_config is None:
             from backend.agent.model_execution import capture_model_config
             runtime.model_config = capture_model_config(session.config)
+        record = session.conversation_repo.get_conversation_summary(conversation_id)
+        if record is not None and session.config.feature_flags.enabled("goals"):
+            runtime.goal_wall_clock.restore(record.goal)
         context = ConversationExecutionContext(conversation_id, self.retain_host(session), ThreadUnloadingState.create(
             has_subscribers=has_subscribers, is_active=is_active, now=now, delay=unload_delay), runtime)
         self._conversations[conversation_id] = context
@@ -372,6 +385,7 @@ class ConversationExecutionRegistry:
             return False
         if runtime.thread_environments is not None or runtime.pending_tasks():
             raise RuntimeError("Thread environment runtime still owns live resources")
+        runtime.goal_wall_clock.clear_active(runtime.goal_wall_clock.goal_id)
         self._thread_runtimes.pop(key)
         return True
 

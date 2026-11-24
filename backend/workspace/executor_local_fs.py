@@ -27,7 +27,8 @@ from backend.sandbox.policy import (
 )
 from backend.workspace.executor_local_policy import local_path, local_sandbox_policy, requires_filesystem_sandbox
 
-from .executor_fs_helper import MAX_RESPONSE_BYTES, execute
+from .executor_fs_helper import MAX_RESPONSE_BYTES, _cancelled, _read_file, execute
+from .executor_paths import ExecutorPath
 
 
 _HELPER = Path(__file__).with_name("executor_fs_helper.py")
@@ -221,8 +222,11 @@ class LocalExecutorFileSystem:
         self._prepared_sandbox: tuple[dict, bool, bool] | None = None
 
     async def _direct(self, request: dict, handles: dict | None = None):
+        return await self._direct_call(lambda cancelled: execute(request, handles if handles is not None else {}, cancelled))
+
+    async def _direct_call(self, operation):
         cancelled = threading.Event()
-        task = asyncio.create_task(asyncio.to_thread(execute, request, handles if handles is not None else {}, cancelled))
+        task = asyncio.create_task(asyncio.to_thread(operation, cancelled))
         self.operations[task] = cancelled
         try:
             return await asyncio.shield(task)
@@ -262,6 +266,39 @@ class LocalExecutorFileSystem:
             return await helper.request(request)
         finally:
             await helper.aclose()
+
+    def reads_are_direct(self, sandbox: dict | None) -> bool:
+        return not self._prepare("getMetadata", sandbox)[1]
+
+    async def read_admitted_bytes(self, path: ExecutorPath, *, root: ExecutorPath, sandbox: dict | None,
+                                  limit: int, admit):
+        # The editor uses the same metadata/canonical/admission/read sequence
+        # in one owned native job. Restricted reads and Source transports keep
+        # their actual sandbox/RPC route; no filesystem result is cached.
+        request, _ = self._prepare("getMetadata", sandbox, path=path, followSymlinks=True)
+
+        def snapshot(cancelled):
+            def metadata_for(native):
+                try:
+                    return execute({"operation": "getMetadata", "path": native,
+                                    "followSymlinks": True}, {}, cancelled)
+                except FileNotFoundError:
+                    return None
+
+            native_ancestor = request["path"]
+            info = metadata_for(native_ancestor)
+            ancestor, existing = path, info
+            while existing is None and ancestor != root:
+                ancestor = ancestor.parent
+                native_ancestor = str(local_path(ancestor))
+                existing = metadata_for(native_ancestor)
+            canonical = execute({"operation": "canonicalize", "path": native_ancestor}, {}, cancelled)["path"]
+            admit(info, ancestor, canonical)
+            _cancelled(cancelled)
+            content = _read_file(Path(request["path"]), True, cancelled, limit)
+            return content, info
+
+        return await self._direct_call(snapshot)
 
     async def read_file(self, path: str, *, sandbox: dict | None, follow_symlinks: bool = True) -> bytes:
         result = await self._request("readFile", sandbox, path=path, followSymlinks=follow_symlinks)

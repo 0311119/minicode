@@ -13,15 +13,17 @@ from backend.permissions.context import PermissionContext, ToolExecutionContext
 from backend.services.goal_runtime import GoalTurnAccounting, new_goal
 from backend.tools.goal_tools import GoalTool
 from backend.tools.registry import ToolRegistry
+from backend.ws.execution_context import ConversationThreadRuntime
 
 
 def tool_owner(tmp_path, monkeypatch):
-    monkeypatch.setattr("backend.services.goal_runtime.time.time", lambda: 100.0)
+    monkeypatch.setattr("backend.services.goal_runtime.monotonic", lambda: 100.0)
     repository = ConversationRepository(tmp_path / "conversations")
     conversation = repository.create_conversation()
     repository.update_goal(conversation.id, {**new_goal("Actual saved objective", token_budget=10),
         "tokens_used": 4, "time_used_seconds": 7})
-    accounting = GoalTurnAccounting(repository, conversation.id)
+    thread = ConversationThreadRuntime(repository.store_instance_id(), conversation.id)
+    accounting = GoalTurnAccounting(repository, conversation.id, wall_clock=thread.goal_wall_clock)
     usage = UsageInfo()
     accounting.register_usage("actual-root-run", usage)
     events = []
@@ -30,7 +32,8 @@ def tool_owner(tmp_path, monkeypatch):
         events.append((kind, payload))
 
     context = ToolExecutionContext(permission=PermissionContext(), conversation_id=conversation.id,
-        run_context=RunContext(conversation_repository=repository, goal_accounting=accounting), emit_event=emit)
+        run_context=RunContext(conversation_repository=repository, goal_accounting=accounting,
+            environment_thread_runtime=thread), emit_event=emit)
     registry = ToolRegistry()
     config = AppConfig(llm=LLMSettings(api_key="offline"))
     for name in ("get_goal", "create_goal", "update_goal"):
@@ -48,7 +51,7 @@ async def test_update_goal_accounts_the_requested_source_mode_and_releases_the_t
     initial_tokens = 10 if initial_status == "budget_limited" else 4
     repository.mutate_goal(conversation_id, lambda goal: {**goal, "status": initial_status, "tokens_used": initial_tokens})
     usage.output_tokens = 2
-    monkeypatch.setattr("backend.services.goal_runtime.time.time", lambda: 102.7)
+    monkeypatch.setattr("backend.services.goal_runtime.monotonic", lambda: 102.7)
     result = await registry.execute("update_goal", {"status": requested_status}, context=context)
     assert not result.is_error
     response = json.loads(result.content)
@@ -67,7 +70,7 @@ async def test_update_goal_accounts_the_requested_source_mode_and_releases_the_t
     if requested_status == "complete":
         assert response["completion_budget_report"] == {"tokens_used": expected_tokens, "token_budget": 10}
     usage.output_tokens += 50
-    monkeypatch.setattr("backend.services.goal_runtime.time.time", lambda: 140.0)
+    monkeypatch.setattr("backend.services.goal_runtime.monotonic", lambda: 140.0)
     assert accounting.account() is None
     assert repository.get_conversation_summary(conversation_id).goal == record.goal
 
@@ -90,7 +93,7 @@ async def test_get_goal_returns_the_saved_snapshot_without_a_handler_mutation(tm
     repository, conversation_id, accounting, usage, events, context, registry = tool_owner(tmp_path, monkeypatch)
     before = repository.get_conversation_summary(conversation_id)
     usage.output_tokens = 2
-    monkeypatch.setattr("backend.services.goal_runtime.time.time", lambda: 103.9)
+    monkeypatch.setattr("backend.services.goal_runtime.monotonic", lambda: 103.9)
     result = await registry.execute("get_goal", {}, context=context)
     response = json.loads(result.content)
     assert response["goal"]["tokens_used"] == 4 and response["goal"]["time_used_seconds"] == 7
@@ -105,7 +108,7 @@ async def test_rejected_create_does_not_charge_the_previous_goal_inside_the_hand
     repository, conversation_id, accounting, usage, events, context, registry = tool_owner(tmp_path, monkeypatch)
     before = repository.get_conversation_summary(conversation_id)
     usage.output_tokens = 2
-    monkeypatch.setattr("backend.services.goal_runtime.time.time", lambda: 103.9)
+    monkeypatch.setattr("backend.services.goal_runtime.monotonic", lambda: 103.9)
     result = await registry.execute("create_goal", {"objective": "Another objective"}, context=context)
     assert result.is_error and "unfinished goal" in result.content.lower()
     after = repository.get_conversation_summary(conversation_id)

@@ -644,6 +644,15 @@ async def handle_conversation_create(
         return True
     workspace_root = request.workspace_root
     execution_cwd = request.execution_cwd
+    official_requested = "official_connection_id" in data or "official_model" in data
+    if official_requested and (request.conversation_type != "main"
+        or workspace_root.startswith("file:") or execution_cwd.startswith("file:")):
+        from backend.ws.command_results import emit_command_error
+
+        await emit_command_error(session, command, "官方智能体需要在本机工作目录中新建对话。", data={
+            "conversation_id": request.conversation_id or "", "created": False, "activated": False,
+        })
+        return True
     source_fields, copied_plan_path = {}, None
     if request.conversation_type == "side_chat" and request.source_conversation_id:
         from backend.ws.command_results import emit_command_error
@@ -735,7 +744,15 @@ async def handle_conversation_create(
             ),
         )
         creation_fields.update(source_fields)
-        created = session.conversation_repo.create_conversation(**creation_fields)
+        if official_requested:
+            from backend.services.official_agents_service import get_official_agents_service
+
+            created = await get_official_agents_service().create_bound_conversation(
+                session.conversation_repo, data.get("official_connection_id", ""), data.get("official_model", ""),
+                **creation_fields,
+            )
+        else:
+            created = session.conversation_repo.create_conversation(**creation_fields)
     except ValueError as exc:
         from backend.agent.plans import cleanup_plan_file
         from backend.ws.command_results import emit_command_error
@@ -743,7 +760,10 @@ async def handle_conversation_create(
         cleanup_plan_file(copied_plan_path)
         if remote_activation is not None:
             await remote_activation.aclose()
-        await emit_command_error(session, command, exc, data={"conversation_id": request.conversation_id or ""})
+        await emit_command_error(session, command, exc, data={
+            "conversation_id": request.conversation_id or "",
+            **({"created": False, "activated": False} if official_requested else {}),
+        })
         return True
     except Exception:
         from backend.agent.plans import cleanup_plan_file
@@ -3735,26 +3755,37 @@ async def handle_conversation_goal_set(session: "WebSocketSession", data: dict[s
     # The permit also fences automatic admission. Validate before preparing
     # accounting, then read the actual owner and persist intent before writing.
     async with session._conversation_projection_lock(conversation_id):
+        target = session.conversation_repo.get_conversation_summary(conversation_id)
+        if target is None:
+            await session.emit_command_result("goal", f"Conversation '{conversation_id}' not found.", level="error")
+            return True
         run_context = session.run_manager.context_for(conversation_id)
+        store_identity = session.conversation_repo.store_instance_id()
+        thread_runtime = session.execution_contexts.thread_runtime(store_identity, conversation_id)
+        wall_clock = thread_runtime.goal_wall_clock
         accounting = None
         if run_context is not None:
             from backend.services.goal_runtime import GoalTurnAccounting
+            run_context.environment_thread_runtime = thread_runtime
             if run_context.goal_accounting is None:
-                run_context.goal_accounting = GoalTurnAccounting(session.conversation_repo, conversation_id)
+                run_context.goal_accounting = GoalTurnAccounting(session.conversation_repo, conversation_id,
+                    wall_clock=wall_clock)
             accounting = run_context.goal_accounting
             if request.action == "show":
                 accounting.account()
             else:
                 accounting.prepare_external_update()
+        else:
+            wall_clock.restore(target.goal)
+            wall_clock.account_idle(session.conversation_repo, conversation_id)
         target = session.conversation_repo.get_conversation_summary(conversation_id)
         if target is None:
             await session.emit_command_result("goal", f"Conversation '{conversation_id}' not found.", level="error")
             return True
         current_goal = dict(target.goal)
-        tracked_goal_id = accounting.goal_id if accounting is not None else ""
         execution_failure_goal_id = accounting.execution_failure_goal_id if accounting is not None else ""
         action = prepare_goal_action(request, conversation_id=conversation_id,
-            current_goal=current_goal, source=source, tracked_goal_id=tracked_goal_id,
+            current_goal=current_goal, source=source,
             execution_failure_goal_id=execution_failure_goal_id)
         updated = target
         if action.should_update:
@@ -3774,7 +3805,7 @@ async def handle_conversation_goal_set(session: "WebSocketSession", data: dict[s
                 nonlocal action, previous_goal
                 previous_goal = dict(current)
                 action = prepare_goal_action(request, conversation_id=conversation_id,
-                    current_goal=current, source=source, tracked_goal_id=tracked_goal_id,
+                    current_goal=current, source=source,
                     execution_failure_goal_id=execution_failure_goal_id)
                 return action.next_goal
 
@@ -3787,6 +3818,8 @@ async def handle_conversation_goal_set(session: "WebSocketSession", data: dict[s
                 return True
             if accounting is not None:
                 accounting.apply_external_update(updated.goal, previous_goal)
+            else:
+                wall_clock.restore(updated.goal)
 
     projection_errors: list[str] = []
     if action.should_update:

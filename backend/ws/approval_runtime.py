@@ -977,7 +977,7 @@ class SessionApprovalRuntimeMixin:
         return client_diff
 
     def build_approval_request_payload(self, event: AgentEvent) -> dict[str, Any]:
-        request_id = str(event.data.get("tool_call_id", "")).strip()
+        request_id = str(event.data.get("request_id") or event.data.get("tool_call_id", "")).strip()
         conversation_id = str(event.data.get("conversation_id") or "").strip()
         original_args = self._clone_json_dict(dict(event.data.get("args") or {}))
         # Scratch space for the fields the control request is assembled from;

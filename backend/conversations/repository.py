@@ -572,6 +572,20 @@ class ConversationRepository:
             projected = project_public_transcript_message({"id": message_id, "role": "assistant", "metadata": {"turn_diff": payload}})
             return {"conversation_id": conversation_id, "message_id": message_id, **projected["metadata"]["turn_diff"]}
 
+    def set_visualization_directory_uri(self, conversation_id: str, directory_uri: str) -> ConversationRecord | None:
+        with self._store_lock(conversation_id):
+            record = self._load_record_for_mutation(conversation_id, copy_history=False)
+            if record is None:
+                return None
+            if record.visualization_directory_uri == directory_uri:
+                return record
+            record.visualization_directory_uri = directory_uri
+            # Application-owned root identity is metadata, not a new chat message.
+            # Preserve activity timestamps, content/read state and unsaved user data.
+            self._commit_metadata(record, content_changed=False)
+            self._cache_record(record)
+            return record
+
     def clone_conversation(
         self,
         conversation_id: str,
@@ -632,6 +646,7 @@ class ConversationRepository:
             clone.workspace_binding_revision = 0
             clone.created_at = utc_now_iso()
             clone.updated_at = clone.created_at
+            clone.visualization_directory_uri = ""
             clone.title = (title or f"{source.title} · 副本").strip()[:120] or "New chat"
             clone.archived = False
             clone.archived_at = ""
@@ -666,17 +681,20 @@ class ConversationRepository:
             # cannot leave a half-created conversation that points at the
             # source owner's mutable plan.
             from backend.agent.plans import cleanup_plan_file, copy_plan_for_fork
+            from backend.conversations.turn_environment_state import TurnEnvironmentState
 
             from backend.official_agents.session_store import OfficialSessionStore
             official_sessions = OfficialSessionStore(self)
 
             copied_plan_path = None
+            turn_params = TurnEnvironmentState(self)
             try:
                 _new_slug, copied_plan_path = copy_plan_for_fork(
                     source.context_snapshot,
                     clone.context_snapshot,
                     clone.execution_cwd or source.execution_cwd or None,
                 )
+                turn_params.clone(source.id, clone.id)
                 official_sessions.clone(source.id, clone.id)
                 self._commit_record(clone)
             except Exception:
@@ -684,6 +702,7 @@ class ConversationRepository:
                     self.delete_conversation(clone.id, lifecycle_lock=clone_lock)
                 official_sessions.delete(clone.id)
                 cleanup_plan_file(copied_plan_path)
+                turn_params.delete(clone.id)
                 raise
             self._cache_record(clone)
             if not attach_to_source:
@@ -943,6 +962,12 @@ class ConversationRepository:
                 manifest.get("metadata", {}).get("creation_command_id", "") if manifest is not None
                 else loaded.creation_command_id if loaded is not None else ""
             )
+            from backend.conversations.visualization_resources import LocalVisualizationResource
+
+            resource = LocalVisualizationResource(conversation_id,
+                manifest.get("metadata", {}).get("created_at", "") if manifest is not None else loaded.created_at,
+                manifest.get("metadata", {}).get("visualization_directory_uri", "")
+                if manifest is not None else loaded.visualization_directory_uri) if manifest is not None or loaded is not None else None
             last_generation = max(
                 [*known_generations, self._manifest_revision(manifest or {}), int(getattr(loaded, "revision", 0) or 0)],
                 default=0,
@@ -1014,6 +1039,23 @@ class ConversationRepository:
                 OfficialSessionStore(self).delete(conversation_id)
             except OSError:
                 logger.warning("Failed to remove official agent binding for %s", conversation_id, exc_info=True)
+            from backend.conversations.turn_environment_state import TurnEnvironmentState
+            from backend.conversations.visualization_resources import is_visualization_not_found, remove_local_visualization_directory
+            from backend.conversations.visualization_state import VisualizationStateStore
+
+            # Metadata deletion already committed. Each resource cleanup has
+            # the original lifecycle fence, as native main's artifact cleanup.
+            cleanups = [lambda: TurnEnvironmentState(self).delete(conversation_id),
+                lambda: VisualizationStateStore(self).delete(conversation_id)]
+            if resource is not None:
+                cleanups.append(lambda: remove_local_visualization_directory(resource))
+            for cleanup in cleanups:
+                try:
+                    cleanup()
+                except Exception as error:
+                    if not is_visualization_not_found(error):
+                        logger.warning("Failed to remove visualization resources for deleted thread %s: %s",
+                            conversation_id, error, exc_info=True)
             return True
 
     def append_transcript_message(
@@ -1278,7 +1320,7 @@ class ConversationRepository:
             changed = False
             for tool in records:
                 if tool["id"] == tool_call_id:
-                    tool["delegations"] = merge_delegation_facts(tool.get("delegations", []), project_public_tool_call({"delegations": [delegation]})["delegations"])
+                    tool["delegations"] = merge_delegation_facts(tool.get("delegations", []), project_public_tool_call({"delegations": [delegation]}).get("delegations") or [delegation])
                     changed = True
             if not changed:
                 return False

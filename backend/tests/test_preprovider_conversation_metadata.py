@@ -11,7 +11,7 @@ from backend.agent.execution_journal import execution_journal_owner
 from backend.agent.message import UserCommand
 from backend.agent.runtime import default_runtime
 from backend.conversations.repository import ConversationRepository
-from backend.services.goal_runtime import GoalTurnAccounting, new_goal
+from backend.services.goal_runtime import GoalTurnAccounting, GoalWallClockAccounting, new_goal
 from backend.tests.test_user_input_presentation_chain import session_for
 
 
@@ -200,16 +200,17 @@ def test_goal_start_reads_current_metadata_without_history_and_retains_mutation(
     repo.update_goal(conversation.id, first_goal)
     full = Mock(side_effect=AssertionError("Goal startup only needs durable metadata"))
     monkeypatch.setattr(repo, "get_conversation", full)
-    first = GoalTurnAccounting(repo, conversation.id)
+    wall_clock = GoalWallClockAccounting()
+    first = GoalTurnAccounting(repo, conversation.id, wall_clock=wall_clock)
     assert first.goal_id == first_goal["id"]
     assert repo.get_conversation_summary(conversation.id).goal["_continuation_pending"] is False
     second_goal = new_goal("Replacement explicit goal")
     repo.update_goal(conversation.id, second_goal)
-    second = GoalTurnAccounting(repo, conversation.id)
+    second = GoalTurnAccounting(repo, conversation.id, wall_clock=wall_clock)
     assert second.goal_id == second_goal["id"] and first.goal_id == first_goal["id"]
     paused = {**second_goal, "status": "paused"}
     repo.update_goal(conversation.id, paused)
     before = repo.get_conversation_summary(conversation.id)
-    assert GoalTurnAccounting(repo, conversation.id).goal_id == ""
+    assert GoalTurnAccounting(repo, conversation.id, wall_clock=wall_clock).goal_id == ""
     assert repo.get_conversation_summary(conversation.id).revision == before.revision
     full.assert_not_called()

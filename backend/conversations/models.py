@@ -185,6 +185,7 @@ class ConversationSummary:
     workspace_binding_revision: int = 0
     projectless_output_dir: str = ""
     projectless_browser_root: str = ""
+    visualization_directory_uri: str = ""
     git_branch: str = ""
     worktree_path: str = ""
     git_isolated: bool = False
@@ -253,6 +254,7 @@ class ConversationSummary:
             workspace_binding_revision=_normalize_revision(payload.get("workspace_binding_revision")),
             projectless_output_dir=str(payload.get("projectless_output_dir") or ""),
             projectless_browser_root=str(payload.get("projectless_browser_root") or ""),
+            visualization_directory_uri=str(payload.get("visualization_directory_uri") or ""),
             git_branch=str(payload.get("git_branch") or ""),
             worktree_path=str(payload.get("worktree_path") or ""),
             git_isolated=bool(payload.get("git_isolated") or False),
@@ -315,6 +317,7 @@ class ConversationRecord:
     workspace_binding_revision: int = 0
     projectless_output_dir: str = ""
     projectless_browser_root: str = ""
+    visualization_directory_uri: str = ""
     git_branch: str = ""
     worktree_path: str = ""
     git_isolated: bool = False
@@ -365,6 +368,7 @@ class ConversationRecord:
             workspace_binding_revision=self.workspace_binding_revision,
             projectless_output_dir=self.projectless_output_dir,
             projectless_browser_root=self.projectless_browser_root,
+            visualization_directory_uri=self.visualization_directory_uri,
             git_branch=self.git_branch,
             worktree_path=self.worktree_path,
             git_isolated=self.git_isolated,
@@ -456,6 +460,7 @@ class ConversationRecord:
             workspace_binding_revision=_normalize_revision(payload.get("workspace_binding_revision")),
             projectless_output_dir=str(payload.get("projectless_output_dir") or ""),
             projectless_browser_root=str(payload.get("projectless_browser_root") or ""),
+            visualization_directory_uri=str(payload.get("visualization_directory_uri") or ""),
             git_branch=str(payload.get("git_branch") or ""),
             worktree_path=str(payload.get("worktree_path") or ""),
             git_isolated=bool(payload.get("git_isolated") or False),

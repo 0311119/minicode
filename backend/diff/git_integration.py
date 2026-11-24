@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections import Counter, defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from dataclasses import dataclass, field
@@ -54,7 +55,7 @@ _BINARY_RE = re.compile(r"^Binary files", re.MULTILINE)
 _INDEX_RE = re.compile(r"^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-9]{6})?$", re.MULTILINE)
 
 
-def _parse_diff_output(output: str, *, hide_whitespace: bool = False) -> StructuredDiff:
+def _parse_diff_output(output: str, *, hide_whitespace: bool = False, summary_only: bool = False) -> StructuredDiff:
     if not output:
         return StructuredDiff()
 
@@ -84,7 +85,7 @@ def _parse_diff_output(output: str, *, hide_whitespace: bool = False) -> Structu
             if not path:
                 path = next(records)
             binary = added == "-" or deleted == "-"
-            stats[(path, old_path)] = (0 if binary else int(added), 0 if binary else int(deleted), binary)
+            stats[(path, None if old_path == "/dev/null" else old_path)] = (0 if binary else int(added), 0 if binary else int(deleted), binary)
 
     if hide_whitespace:
         # Source worker $4 keeps A/U records and otherwise uses the filtered
@@ -95,10 +96,10 @@ def _parse_diff_output(output: str, *, hide_whitespace: bool = False) -> Structu
     # An unmerged record has no patch of its own. --ours may follow it with
     # a normal modification record; type changes have two patches (old/new).
     patch_text = raw
-    patches = {path: f"* Unmerged path {path}\n" for path in unmerged}
+    patches = {} if summary_only else {path: f"* Unmerged path {path}\n" for path in unmerged}
     for marker in patches.values():
         patch_text = patch_text.replace(marker, "")
-    patch_paths = [
+    patch_paths = [] if summary_only else [
         path
         for path, info in changes.items()
         for _ in range(2 if info["status"] == "T" else int(info["status"] != "U"))
@@ -111,7 +112,7 @@ def _parse_diff_output(output: str, *, hide_whitespace: bool = False) -> Structu
     files: list[FileDiff] = []
     for path in changes:
         info = changes[path]
-        chunk = patches[path]
+        chunk = "" if summary_only else patches[path]
         is_binary = bool(_BINARY_RE.search(chunk))
         additions = 0
         deletions = 0
@@ -135,7 +136,7 @@ def _parse_diff_output(output: str, *, hide_whitespace: bool = False) -> Structu
         if numbers is not None:
             additions, deletions, is_binary = numbers
         indexes = _INDEX_RE.findall(chunk)
-        if info["new_mode"] != "000000" and info["new_oid"] is None:
+        if not summary_only and info["new_mode"] != "000000" and info["new_oid"] is None:
             info["new_oid"] = indexes[-1][1] if indexes else info["old_oid"]
         if path in unmerged:
             info["status"] = "U"
@@ -275,48 +276,54 @@ async def is_git_worktree(workspace_root: str, *, service=None) -> bool:
     return result.strip() == "true"
 
 
-async def get_working_tree_diff(workspace_root: str, *, service=None, hide_whitespace=False, binary=False, relative=True) -> StructuredDiff:
+def _patch_flags(binary: bool, summary_only: bool) -> tuple[str, ...]:
+    if summary_only:
+        return ()
+    return ("--patch", "--full-index", "--binary") if binary else ("--patch", "--full-index")
+
+
+async def get_working_tree_diff(workspace_root: str, *, service=None, hide_whitespace=False, binary=False, relative=True, summary_only=False) -> StructuredDiff:
     # Combined conflict diffs suppress patches when --raw is present. Compare
     # unresolved files with the index's stage 2 to retain their working content.
     flags = await _diff_filter_flags(workspace_root, service=service)
     raw = await _read_git(
         workspace_root, *_GIT_DIFF_CONFIG_FLAGS, *flags, "diff", "--ours", *(["--relative"] if relative else []), "--raw", "--no-abbrev", "--numstat", "-z",
-        "--patch", "--full-index", *(["--binary"] if binary else []), "--find-renames", *(["--ignore-all-space"] if hide_whitespace else []), "--no-color",
+        *_patch_flags(binary, summary_only), "--find-renames", *(["--ignore-all-space"] if hide_whitespace else []), "--no-color",
         "--submodule=short", *_GIT_DIFF_SAFETY_FLAGS, "--", ".", service=service,
     )
-    return _parse_diff_output(raw, hide_whitespace=hide_whitespace)
+    return _parse_diff_output(raw, hide_whitespace=hide_whitespace, summary_only=summary_only)
 
 
-async def get_staged_diff(workspace_root: str, *, service=None, hide_whitespace=False, binary=False, relative=True) -> StructuredDiff:
+async def get_staged_diff(workspace_root: str, *, service=None, hide_whitespace=False, binary=False, relative=True, summary_only=False) -> StructuredDiff:
     flags = await _diff_filter_flags(workspace_root, service=service)
     raw = await _read_git(
         workspace_root, *_GIT_DIFF_CONFIG_FLAGS, *flags, "diff", "--cached", *(["--relative"] if relative else []), "--raw", "--no-abbrev", "--numstat", "-z",
-        "--patch", "--full-index", *(["--binary"] if binary else []), "--find-renames", *(["--ignore-all-space"] if hide_whitespace else []), "--no-color",
+        *_patch_flags(binary, summary_only), "--find-renames", *(["--ignore-all-space"] if hide_whitespace else []), "--no-color",
         "--submodule=short", *_GIT_DIFF_SAFETY_FLAGS, "--", ".", service=service,
     )
-    return _parse_diff_output(raw, hide_whitespace=hide_whitespace)
+    return _parse_diff_output(raw, hide_whitespace=hide_whitespace, summary_only=summary_only)
 
 
-async def get_uncommitted_diff(workspace_root: str, *, service=None, hide_whitespace=False, binary=False, relative=True) -> StructuredDiff:
+async def get_uncommitted_diff(workspace_root: str, *, service=None, hide_whitespace=False, binary=False, relative=True, summary_only=False) -> StructuredDiff:
     # Source L4/I4 compares this source with HEAD (or its empty tree before
     # the first commit), independently from the index->disk unstaged source.
     head = await _read_git(workspace_root, "rev-parse", "--verify", "--quiet", "HEAD",
         service=service, allowed_exit_codes=(0, 1))
     baseline = "HEAD" if head.strip() else "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     return await get_comparison_diff(workspace_root, [baseline], service=service,
-        hide_whitespace=hide_whitespace, worktree=True, include_unmerged=True, binary=binary, relative=relative)
+        hide_whitespace=hide_whitespace, worktree=True, include_unmerged=True, binary=binary, relative=relative, summary_only=summary_only)
 
 
 async def get_comparison_diff(workspace_root: str, comparison: list[str], *, service=None,
-                              hide_whitespace=False, worktree=False, include_unmerged=False, binary=False, relative=True) -> StructuredDiff:
-    baseline = comparison[0]
+                              hide_whitespace=False, worktree=False, include_unmerged=False, binary=False, relative=True,
+                              summary_only=False) -> StructuredDiff:
     flags = await _diff_filter_flags(workspace_root, service=service)
     common = [*_GIT_DIFF_CONFIG_FLAGS, *flags, "diff"]
-    options = [*(["--relative"] if relative else []), "--raw", "--no-abbrev", "--numstat", "-z", "--patch", "--full-index", *(["--binary"] if binary else []),
+    options = [*(["--relative"] if relative else []), "--raw", "--no-abbrev", "--numstat", "-z", *_patch_flags(binary, summary_only),
         "--find-renames", *(["--ignore-all-space"] if hide_whitespace else []), "--no-color",
         "--submodule=short", *_GIT_DIFF_SAFETY_FLAGS]
     raw = await _read_git(workspace_root, *common, *comparison, *options, "--", ".", service=service)
-    result = _parse_diff_output(raw, hide_whitespace=hide_whitespace)
+    result = _parse_diff_output(raw, hide_whitespace=hide_whitespace, summary_only=summary_only)
 
     # Source fOe/Z4 retains an actual staged rename even when a complete
     # rewrite falls below Git's automatic HEAD->disk rename threshold. It
@@ -334,13 +341,14 @@ async def get_comparison_diff(workspace_root: str, comparison: list[str], *, ser
                 new_path = next(records)
                 if code[0] == "R" and old_path in changed and new_path in changed:
                     renames.append((old_path, new_path))
+        prefix = (await _read_git(workspace_root, "rev-parse", "--show-prefix", service=service)).removesuffix("\n") if renames and not relative else ""
         for old_path, new_path in renames:
             old, new = changed[old_path], changed[new_path]
             compared = _parse_diff_output(await _read_git(workspace_root, *common, *options,
-                f"{baseline}:{old_path}", new_path, service=service, allowed_exit_codes=(0, 1)),
-                hide_whitespace=hide_whitespace)
+                old.old_oid, "./" + new_path.removeprefix(prefix), service=service, allowed_exit_codes=(0, 1)),
+                hide_whitespace=hide_whitespace, summary_only=summary_only)
             replacement = replace(new, old_path=old_path, status="R", old_mode=old.old_mode, old_oid=old.old_oid,
-                patch=_rename_patch(compared.raw, old_path, new_path), additions=compared.total_additions,
+                patch="" if summary_only else _rename_patch(compared.raw, old_path, new_path), additions=compared.total_additions,
                 deletions=compared.total_deletions, is_binary=any(file.is_binary for file in compared.files))
             result.files = [replacement if file is new else file for file in result.files if file is not old or old.status != "D"]
 
@@ -353,24 +361,49 @@ async def get_comparison_diff(workspace_root: str, comparison: list[str], *, ser
         if path in by_path:
             by_path[path].status = "U"
         else:
-            result.files.append(FileDiff(path=path, patch=f"* Unmerged path {path}\n", status="U"))
+            result.files.append(FileDiff(path=path, patch="" if summary_only else f"* Unmerged path {path}\n", status="U"))
     result.total_additions = sum(file.additions for file in result.files)
     result.total_deletions = sum(file.deletions for file in result.files)
     return result
 
 
-def _rename_patch(patch: str, old_path: str, new_path: str) -> str:
+def _rename_patch(patch: str, old_path: str, new_path: str, *, old_mode: str = "", new_mode: str = "") -> str:
     old, new = _quote_patch_path(f"a/{old_path}"), _quote_patch_path(f"b/{new_path}")
     renamed = f"rename from {_quote_patch_path(old_path)}\nrename to {_quote_patch_path(new_path)}"
     header = f"diff --git {old} {new}"
     if not patch:
-        return f"{header}\nsimilarity index 100%\n{renamed}\n"
+        modes = f"old mode {old_mode}\nnew mode {new_mode}\n" if old_mode != new_mode else ""
+        return f"{header}\n{modes}similarity index 100%\n{renamed}\n"
     patch = _DIFF_HEADER_RE.sub(lambda _: f"{header}\nsimilarity index 0%\n{renamed}", patch, count=1)
     patch = re.sub(r"^--- .*$", lambda _: f"--- {old}", patch, count=1, flags=re.MULTILINE)
     return re.sub(r"^\+\+\+ .*$", lambda _: f"+++ {new}", patch, count=1, flags=re.MULTILINE)
 
 
-async def get_untracked_file_diffs(workspace_root: str, paths: list[str], *, service=None, binary=False, path_prefix="") -> list[FileDiff]:
+def merge_untracked_renames(files: list[FileDiff], untracked: list[FileDiff]) -> list[FileDiff]:
+    # Git's tracked diff and the untracked inventory contain opposite halves
+    # of a filesystem move. Join unique exact blob matches of the same type.
+    deleted_by_content = defaultdict(list)
+    for file in files:
+        if file.status == "D":
+            deleted_by_content[file.old_oid, file.old_mode[:3]].append(file)
+
+    untracked_content = [(file.new_oid, file.new_mode[:3]) for file in untracked]
+    counts = Counter(untracked_content)
+    renamed_sources = set()
+    additions = []
+    for file, identity in zip(untracked, untracked_content, strict=True):
+        deleted = deleted_by_content.get(identity, ())
+        if len(deleted) == counts[identity] == 1:
+            old = deleted[0]
+            renamed_sources.add(old.path)
+            patch = _rename_patch("", old.path, file.path, old_mode=old.old_mode, new_mode=file.new_mode)
+            file = replace(file, patch=patch, status="R", old_path=old.path, old_oid=old.old_oid,
+                old_mode=old.old_mode, additions=0, deletions=0)
+        additions.append(file)
+    return [file for file in files if file.path not in renamed_sources] + additions
+
+
+async def get_untracked_file_diffs(workspace_root: str, paths: list[str], *, service=None, binary=False, path_prefix="", summary_only=False) -> list[FileDiff]:
     flags = await _diff_filter_flags(workspace_root, service=service)
     files = []
     for path in paths:
@@ -384,12 +417,13 @@ async def get_untracked_file_diffs(workspace_root: str, paths: list[str], *, ser
             patch = (f"diff --git {old_path} {new_path}\nnew file mode 160000\n"
                 f"index 0000000..{oid[:7]}\n--- /dev/null\n+++ {new_path}\n"
                 f"@@ -0,0 +1 @@\n+Subproject commit {oid}\n")
-            files.append(FileDiff(path=path, patch=patch, additions=1, status="A", new_mode="160000", new_oid=oid))
+            files.append(FileDiff(path=path, patch="" if summary_only else patch, additions=1, status="A", new_mode="160000", new_oid=oid))
             continue
+        metadata_only = summary_only and not path.endswith("/")
         raw = await _read_git(workspace_root, *_GIT_DIFF_CONFIG_FLAGS, *flags, "diff", "--no-index", "--raw", "--no-abbrev",
-            "--numstat", "-z", "--patch", "--full-index", *(["--binary"] if binary else []), "--no-color", *_GIT_DIFF_SAFETY_FLAGS,
+            "--numstat", "-z", *_patch_flags(binary, metadata_only), "--no-color", *_GIT_DIFF_SAFETY_FLAGS,
             "--", "/dev/null", path, service=service, allowed_exit_codes=(0, 1))
-        files.extend(_parse_diff_output(raw).files)
+        files.extend(_parse_diff_output(raw, summary_only=metadata_only).files)
     if path_prefix:
         files = [_prefix_added_file(file, path_prefix) for file in files]
     return files

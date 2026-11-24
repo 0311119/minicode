@@ -41,7 +41,7 @@ def test_source_version_parser_requires_bounded_utf8_and_u16_components(raw, exp
 async def test_disabled_or_non_single_powershell_does_not_launch_a_probe(monkeypatch, enabled, kind, count):
     probe = AsyncMock(side_effect=AssertionError("Ineligible environment must not probe a host executable"))
     monkeypatch.setattr("backend.agent.shell_version.powershell_version", probe)
-    environment = TurnEnvironment(None, "Thread", SimpleNamespace(environment=object()), {"shell": {"name": kind, "path": "owned-shell"}})
+    environment = TurnEnvironment(None, "Thread", SimpleNamespace(environment=object()), {"shell": {"name": kind, "path": "owned-shell"}}, source_selection=None)
     assert await shell_version_for_environment(SimpleNamespace(environments=(environment,) * count), enabled=enabled) is None
     probe.assert_not_awaited()
 
@@ -50,7 +50,7 @@ async def test_disabled_or_non_single_powershell_does_not_launch_a_probe(monkeyp
 async def test_remote_environment_never_probes_its_shell_path_on_controller(monkeypatch):
     from backend.environments.manager import Environment
     environment = TurnEnvironment(None, "Thread", SimpleNamespace(environment=object.__new__(Environment)),
-        {"shell": {"name": "powershell", "path": "C:/remote/pwsh.exe"}})
+        {"shell": {"name": "powershell", "path": "C:/remote/pwsh.exe"}}, source_selection=None)
     probe = AsyncMock(side_effect=AssertionError("Remote path cannot launch locally"))
     monkeypatch.setattr("backend.agent.shell_version.powershell_version", probe)
     assert await shell_version_for_environment(SimpleNamespace(environments=(environment,)), enabled=True) is None

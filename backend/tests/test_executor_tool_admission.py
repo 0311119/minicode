@@ -79,9 +79,16 @@ async def executor_host(request, tmp_path):
         else:
             codex_home = tmp_path / "owned-source-home"
             codex_home.mkdir()
+            peer_env = {"CODEX_HOME": str(codex_home)}
+            if os.name == "nt":
+                # The user's Store PowerShell activation alias cannot start
+                # under Source's restricted token. Give only this test peer a
+                # PATH that discovers the installed system PowerShell instead.
+                peer_env["PATH"] = os.pathsep.join(part for part in os.environ["PATH"].split(os.pathsep)
+                    if "windowsapps" not in {piece.casefold() for piece in Path(part).parts})
             configure(config_dir, [{"id": "target", "program": os.environ["MINICODE_SOURCE_EXECUTOR"],
                 "args": ["exec-server", "--listen", "stdio", "--concurrent-requests", "4"],
-                "cwd": str(host.workspace), "env": {"CODEX_HOME": str(codex_home)}}], default="target")
+                "cwd": str(host.workspace), "env": peer_env}], default="target")
             manager = EnvironmentManager(config_dir)
             environment_id = "target"
         cleanup.push_async_callback(manager.close)

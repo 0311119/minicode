@@ -70,7 +70,7 @@ exclude = ["frontend*", "desktop*", "node_modules*", "data*"]
 "backend.services" = ["*.md"]
 "backend.memory" = ["templates/*.md"]
 "backend.mcp" = ["*.js", "*.mjs", "*.json"]
-"backend.plugins" = ["public-catalog.json", "PUBLIC_CATALOG_NOTICE.md", "bundled/.minicode-plugin/*.json", "bundled/*/.minicode-plugin/*.json", "bundled/*/assets/*", "bundled/*/skills/**/*"]
+"backend.plugins" = ["public-catalog.json", "api-public-catalog.json", "PUBLIC_CATALOG_NOTICE.md", "bundled/.minicode-plugin/*.json", "bundled/*/.minicode-plugin/*.json", "bundled/*/assets/*", "bundled/*/skills/**/*"]
 "backend.tests" = ["fixtures/source_media/*"]
 "skills" = ["*/SKILL.md", "*/agents/*.yaml", "*/assets/*", "*/references/*", "*/scripts/*.py", "*/LICENSE.txt", "*/NOTICE", "UPSTREAM-*", "upstream-assets.json"]
 

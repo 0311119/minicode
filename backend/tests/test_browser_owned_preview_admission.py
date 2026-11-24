@@ -7,7 +7,9 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from backend.agent.run_context import RunContext
 from backend.permissions.context import PermissionContext, ToolExecutionContext
+from backend.tests.browser_tool_fixture import browser_capture_result, execute_captured_browser
 from backend.preview import launcher
 from backend.sandbox import SandboxPolicy
 from backend.tools.browser_control_tool import BrowserControlTool
@@ -28,7 +30,7 @@ def owned_preview(tmp_path, monkeypatch):
         permission=PermissionContext(mode="bypass"), session_id=preview.session_id,
         conversation_id=preview.conversation_id, workspace_root=tmp_path,
         metadata={"window_instance_id": "fixture-window", "window_owner_id": "primary"},
-        window_binding_token="fixture-binding",
+        window_binding_token="fixture-binding", turn_id="original-turn", run_context=RunContext(),
     )
     return preview, context
 
@@ -69,6 +71,8 @@ async def test_browser_bridge_gets_runtime_authority_instead_of_model_payload(ow
         import json
         payload = json.loads(request.content)
         requests.append((request.headers, payload))
+        if request.url.path == "/v1/capture":
+            return httpx.Response(200, json=browser_capture_result(payload))
         return httpx.Response(200, json={"ok": True, "target": {"id": "page", "url": payload["url"]}})
 
     client = httpx.AsyncClient
@@ -77,7 +81,7 @@ async def test_browser_bridge_gets_runtime_authority_instead_of_model_payload(ow
     ))
     monkeypatch.setenv("MINICODE_EMBEDDED_BROWSER_ENDPOINT", "http://127.0.0.1:43123")
     monkeypatch.setenv("MINICODE_EMBEDDED_BROWSER_TOKEN", "backend-only-token")
-    result = await BrowserControlTool().execute({
+    result = await execute_captured_browser({
         "action": " NAVIGATE ", "url": preview.effective_url,
         "conversation_id": "forged", "operation_id": "forged",
         "window_instance_id": "forged-window",
@@ -86,8 +90,9 @@ async def test_browser_bridge_gets_runtime_authority_instead_of_model_payload(ow
         "navigation_authorization": {"kind": "bypass", "session_id": "forged"},
     }, context)
     assert not result.is_error
-    assert len(requests) == 1
-    headers, payload = requests[0]
+    assert len(requests) == 2
+    headers, payload = requests[1]
+    assert payload["browser_request_capture"] is not None
     assert headers["authorization"] == "Bearer backend-only-token"
     assert payload["conversation_id"] == context.conversation_id
     assert payload["window_instance_id"] == "fixture-window"
@@ -116,9 +121,8 @@ def test_metadata_origin_does_not_forge_a_registered_preview(tmp_path):
 async def test_model_window_argument_cannot_supply_missing_desktop_origin(monkeypatch):
     monkeypatch.setenv("MINICODE_EMBEDDED_BROWSER_ENDPOINT", "http://127.0.0.1:43123")
     context = ToolExecutionContext(permission=PermissionContext(mode="bypass"), conversation_id="owner")
-    result = await BrowserControlTool().execute({"action": "list_targets", "window_instance_id": "forged-window"}, context)
-    assert result.is_error
-    assert "originating desktop window" in result.content
+    with pytest.raises(ValueError, match="originating desktop window"):
+        await BrowserControlTool().prepare_for_execution(context, {"action": "list_targets", "window_instance_id": "forged-window"})
 
 
 def test_browser_admission_token_never_reaches_tool_subprocesses(monkeypatch):

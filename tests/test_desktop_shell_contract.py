@@ -24,7 +24,14 @@ def test_desktop_main_supports_single_instance_and_runtime_handlers() -> None:
     assert 'item.id = "minicode-shortcut-" + action' in main_source
     assert 'getMenuItemById("minicode-shortcut-" + action)' in main_source
     assert 'if (!item.enabled) return false' in main_source
-    assert "minicode:menu:quick-chat" not in main_source
+    # The native newProjectlessTask command is an admitted hidden accelerator.
+    standalone_chat = next(line for line in main_source.splitlines()
+                           if 'send("minicode:menu:quick-chat")' in line)
+    assert "hidden(" in standalone_chat
+    assert "CommandOrControl+Alt+O" in standalone_chat
+    shortcuts_source = Path("frontend/src.v2/hooks/useKeyboardShortcuts.ts").read_text(encoding="utf-8")
+    assert 'match("newProjectlessTask")' in shortcuts_source
+    assert 'startConversationDraft({ appMode: "cowork", bindWorkspace: false })' in shortcuts_source
     assert "minicode:menu:extensions-marketplace" not in main_source
     assert "minicode:menu:toggle-context" not in main_source
 

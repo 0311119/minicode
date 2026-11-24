@@ -100,13 +100,14 @@ class GuardianAction:
             payload = {"tool": "request_permissions", "turn_id": context.turn_id, "permissions": args["permissions"]}
             if args.get("reason") is not None:
                 payload["reason"] = args["reason"]
-        elif name.startswith("mcp__") and mcp_metadata is not None:
-            payload = {"tool": "mcp_tool_call", **mcp_metadata, "arguments": dict(args)}
+        elif mcp_metadata is not None and (name.startswith("mcp__") or name == "browser_control" and args["action"] == "webmcp_invoke_tool"):
+            payload = {"tool": "mcp_tool_call", **mcp_metadata,
+                "arguments": args["input"] if name == "browser_control" else dict(args)}
         else:
             raise ValueError(f"No Source Guardian action contract for {name}")
         return cls.freeze(payload, call_id=request.tool_call_id, turn_id=context.turn_id,
             request_digest=request.digest, policy_identity=request.policy_identity,
-            environment_id=None if name.startswith("mcp__") else context.environment_id)
+            environment_id=None if mcp_metadata is not None else context.environment_id)
 
     @classmethod
     def from_terminal_input(cls, terminal_action, context):

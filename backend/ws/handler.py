@@ -309,6 +309,9 @@ class WebSocketSession(
         self.window_owner_id = window_owner_id
         self._window_binding_token = window_binding_token
         self.ws_manager = ws_manager
+        from backend.ws.execution_context import ConversationExecutionRegistry
+
+        self.execution_contexts = ws_manager.execution_contexts if ws_manager is not None else ConversationExecutionRegistry()
         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
         self.event_outbox = EventOutbox(
             session_id=session_id,
@@ -1511,10 +1514,13 @@ class WebSocketSession(
                             # The same dispatch owner handles user and automatic input.
                             # Recheck new user arrivals before admitting automatic work.
                             current = self.conversation_repo.get_conversation(conversation_id)
-                            if self.run_manager.queued_user_messages(conversation_id) or current.goal.get("id") != goal["id"] or current.goal.get("status") != "active":
+                            # Handle potential KeyError 'id' if goal is missing or incomplete
+                            goal_id = goal.get("id")
+                            current_goal = current.goal if current and current.goal else {}
+                            if self.run_manager.queued_user_messages(conversation_id) or current_goal.get("id") != goal_id or current_goal.get("status") != "active":
                                 return
                             await self.start_agent_run(continuation_prompt(current.goal), conversation_id=conversation_id,
-                                metadata={"_goal_continuation": goal["id"]})
+                                metadata={"_goal_continuation": goal_id})
                         finally:
                             self.run_manager.finish_queue_dispatch(conversation_id)
                             if not self.running_agent_task_for(conversation_id):

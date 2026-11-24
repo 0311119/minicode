@@ -13,11 +13,19 @@ def _bundled(path: str) -> str:
     return (_RESOURCES / path).read_bytes().decode("utf-8")
 
 
-def permission_instructions(context) -> str:
+def approval_reviewer_for_context(context) -> str:
     model = context.model_execution
     stack = model.config.config_layer_stack
     settings = stack.effective_config() if stack is not None else {}
     requirements = stack.requirements if stack is not None else None
+    if context.permission.strict_auto_review or (requirements is not None and (
+            requirements.auto_review_required_for_model(model.model) or not requirements.can_select_user_reviewer())):
+        return "auto_review"
+    return settings.get("approvals_reviewer", "user")
+
+
+def permission_instructions(context) -> str:
+    model = context.model_execution
     messages = model.model_info.model_messages if model.model_info is not None else None
     messages = messages or {}
     from backend.permissions.environment_scope import permission_scope_for_context
@@ -46,10 +54,7 @@ def permission_instructions(context) -> str:
         sandbox = "No usable execution environment is available. Wait for an environment to become available before using this tool."
     policy = context.permission.approval_policy_value()
     kind = context.permission.approval_policy
-    reviewer = settings.get("approvals_reviewer", "user")
-    if context.permission.strict_auto_review or (requirements is not None and (
-            requirements.auto_review_required_for_model(model.model) or not requirements.can_select_user_reviewer())):
-        reviewer = "auto_review"
+    reviewer = approval_reviewer_for_context(context)
     approval_key = {"on-request": "on_request_auto_review" if reviewer == "auto_review" else "on_request",
         "never": "never", "untrusted": "unless_trusted", "granular": "granular"}[kind]
     catalog = (messages.get("approvals") or {}).get(approval_key)

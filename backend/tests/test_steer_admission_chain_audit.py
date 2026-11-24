@@ -196,13 +196,13 @@ async def test_admission_and_journal_use_the_admitted_inputs_identity(tmp_path, 
             manager.enqueue_user_message_as_steer(conversation.id, original, expected_turn_id="run-main")
             manager.turn_input_queue(conversation.id).pop_steer()
         await namespace["_report_turn_admission"](boundary_input=boundary)
+        item_events = [event for event in events if event.type in {"item.started", "item.completed"}]
+        assert [event.type for event in item_events] == ["item.started", "item.completed"]
+        assert item_events[0].data == item_events[1].data
+        assert item_events[0].data["message_id"] == "assistant-input"
+        assert item_events[0].data["turn_id"] == "run-main"
+        assert item_events[0].data["item"]["message"] == saved.transcript[-1]
         if steered:
-            item_events = [event for event in events if event.type in {"item.started", "item.completed"}]
-            assert [event.type for event in item_events] == ["item.started", "item.completed"]
-            assert item_events[0].data == item_events[1].data
-            assert item_events[0].data["message_id"] == "assistant-input"
-            assert item_events[0].data["turn_id"] == "run-main"
-            assert item_events[0].data["item"]["message"] == saved.transcript[-1]
             turn_state.append_thinking("after admission", {"source": "harness"})
             apply_stream_event({conversation.id: stream_state}, conversation.id, "thinking", {
                 "message_id": "assistant-input", "turn_id": "run-main",
@@ -213,6 +213,8 @@ async def test_admission_and_journal_use_the_admitted_inputs_identity(tmp_path, 
             assert get_stream_content_blocks(stream_state) == ordered
             pages = frozen_stream_pages(conversation.id, stream_state)
             assert [block for page in pages for block in page.data["content_blocks"]] == ordered
+        else:
+            assert not any(block["type"] == "user_input" for block in get_stream_content_blocks(stream_state))
         if steered:
             assert manager.acknowledge_turn_input(conversation.id, original)
         await namespace["_publish_turn_admission"](boundary_input=boundary)

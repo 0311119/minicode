@@ -63,7 +63,8 @@ def test_terminal_goal_delivery_uses_latest_revision_and_preserves_projection_re
     session = _PayloadSession(tmp_path, events)
     repository = session.conversation_repo
     repository.update_goal(session.active_conversation_id, new_goal("Explicit user goal"))
-    accounting = GoalTurnAccounting(repository, session.active_conversation_id)
+    thread = session.execution_contexts.thread_runtime(repository.store_instance_id(), session.active_conversation_id)
+    accounting = GoalTurnAccounting(repository, session.active_conversation_id, wall_clock=thread.goal_wall_clock)
     owner = RunContext(conversation_repository=repository, goal_accounting=accounting)
 
     async def runner(**kwargs):
@@ -131,7 +132,8 @@ def test_automatic_goal_audit_uses_actual_items_and_summary_events(tmp_path, mon
     session = _PayloadSession(tmp_path, events)
     repository = session.conversation_repo
     repository.update_goal(session.active_conversation_id, {**new_goal("Explicit automatic goal"), "_empty_turns": 2})
-    accounting = GoalTurnAccounting(repository, session.active_conversation_id, automatic=True)
+    thread = session.execution_contexts.thread_runtime(repository.store_instance_id(), session.active_conversation_id)
+    accounting = GoalTurnAccounting(repository, session.active_conversation_id, wall_clock=thread.goal_wall_clock, automatic=True)
     owner = RunContext(conversation_repository=repository, goal_accounting=accounting)
 
     async def runner(**kwargs):
@@ -176,7 +178,8 @@ def test_goal_audit_preserves_actual_provider_failure_and_cancelled_terminal(tmp
     session = _PayloadSession(tmp_path, events)
     repository = session.conversation_repo
     repository.update_goal(session.active_conversation_id, {**new_goal("Explicit interrupted goal"), "_empty_turns": 2})
-    accounting = GoalTurnAccounting(repository, session.active_conversation_id, automatic=True)
+    thread = session.execution_contexts.thread_runtime(repository.store_instance_id(), session.active_conversation_id)
+    accounting = GoalTurnAccounting(repository, session.active_conversation_id, wall_clock=thread.goal_wall_clock, automatic=True)
     owner = RunContext(conversation_repository=repository, goal_accounting=accounting)
 
     async def runner(**kwargs):
@@ -210,7 +213,8 @@ def test_goal_delivery_failure_cannot_reclassify_a_committed_terminal_as_a_proje
     events = []
     session = _PayloadSession(tmp_path, events)
     session.conversation_repo.update_goal(session.active_conversation_id, new_goal("Explicit goal with transport failure"))
-    accounting = GoalTurnAccounting(session.conversation_repo, session.active_conversation_id)
+    thread = session.execution_contexts.thread_runtime(session.conversation_repo.store_instance_id(), session.active_conversation_id)
+    accounting = GoalTurnAccounting(session.conversation_repo, session.active_conversation_id, wall_clock=thread.goal_wall_clock)
     owner = RunContext(conversation_repository=session.conversation_repo, goal_accounting=accounting)
     original = session.event_outbox.send_payload
     async def send(payload, *, connection_generation=None, log_context, envelope=True, wait_for_delivery=True):

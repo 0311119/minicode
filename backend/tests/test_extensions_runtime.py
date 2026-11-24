@@ -1017,3 +1017,169 @@ def test_python_package_extension_preserves_relative_imports(tmp_path: Path) -> 
     )
     assert result.errors == []
     assert result.runtime.flag_values["relative"] == "relative-ok"
+
+_EXTENSION_NATIVE_DISPLAY = "host display summary"
+_EXTENSION_CHANGED_TEXT = ' {\n  "extension" : "中文"\n} \n tail\t '
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_kind", ["text", "items", "empty"])
+@pytest.mark.parametrize(
+    "case,expected_content,keep_native,expected_error",
+    [
+        ("changed_return", _EXTENSION_CHANGED_TEXT, False, False),
+        ("changed_empty", "", False, False),
+        ("same_normalized", _EXTENSION_NATIVE_DISPLAY, True, False),
+        ("error_only", _EXTENSION_NATIVE_DISPLAY, True, True),
+        ("clear_error_only", _EXTENSION_NATIVE_DISPLAY, True, False),
+        ("details_inplace", _EXTENSION_NATIVE_DISPLAY, True, False),
+        ("content_inplace", _EXTENSION_CHANGED_TEXT, False, False),
+        ("post_feedback", _EXTENSION_CHANGED_TEXT, False, False),
+        ("post_block", _EXTENSION_CHANGED_TEXT, False, False),
+    ],
+)
+async def test_extension_native_result_mutation_keeps_receipt_and_cold_responses(
+    tmp_path, native_kind, case, expected_content, keep_native, expected_error,
+):
+    import json
+
+    from backend.agent.execution_journal import ExecutionJournal
+    from backend.agent.message import AgentEvent
+    from backend.agent.query_journal import QueryJournalRecorder
+    from backend.agent.tool_execution import run_tool_with_timeout, store_result
+    from backend.config import LLMSettings
+    from backend.hooks.manager import HookManager
+    from backend.llm.openai_adapter import OpenAIAdapter
+    from backend.tests.test_codex_hook_wire_alignment import _command
+
+    native_text = ' { "agent" : "中文", "state": "original" } \n'
+    original_native = {"text": native_text, "items": [{"type": "input_text", "text": native_text}],
+                       "empty": ""}[native_kind]
+    expected_native = original_native if keep_native else expected_content
+    original_error = case == "clear_error_only"
+    observed = []
+    changed_blocks = [{"type": "text", "text": ' {\n  "extension" : "中文"\n} '},
+                      {"type": "text", "text": " tail\t "}]
+
+    def factory(api):
+        def after(event, _ctx):
+            observed.append(("after", event.tool_name, event.content, event.is_error))
+            if case in {"changed_return", "post_feedback", "post_block"}:
+                return {"content": changed_blocks}
+            if case == "changed_empty":
+                return {"content": []}
+            if case == "same_normalized":
+                return {"content": [{"type": "text", "text": _EXTENSION_NATIVE_DISPLAY}]}
+            if case == "error_only":
+                return {"is_error": True}
+            if case == "clear_error_only":
+                return {"is_error": False}
+            if case == "details_inplace":
+                event.details = {"extension": "detail changed without content"}
+                return None
+            if case == "content_inplace":
+                event.content = changed_blocks
+                return None
+            raise AssertionError(case)
+
+        api.on("tool_result", after)
+
+    loaded = await ExtensionLoader(cwd=tmp_path).load_factory(factory)
+    assert loaded.errors == [] and loaded.runner is not None
+
+    def execute(args, _context):
+        observed.append(("execute", dict(args)))
+        return ToolResult(content=_EXTENSION_NATIVE_DISPLAY, native_tool_output=original_native,
+            is_error=original_error, status="failed" if original_error else "success",
+            error_kind="host_error" if original_error else None,
+            user_summary="original error" if original_error else None,
+            developer_detail="original detail" if original_error else None,
+            projection="error" if original_error else None,
+            model_observation="original observation" if original_error else None,
+            provider_error_type="original type" if original_error else None)
+
+    registry = CapabilityRegistry()
+    registry.register(_HostTool(execute))
+    standard_post = case in {"post_feedback", "post_block"}
+    feedback = "Native PostToolUse feedback"
+    hooks = HookManager()
+    hook_input_path = tmp_path / "actual_post_input.json"
+    if standard_post:
+        output = ({"decision": "block", "reason": feedback} if case == "post_block" else
+                  {"continue": False, "stopReason": feedback})
+        script = tmp_path / "post_hook.py"
+        script.write_text("import json, sys\nfrom pathlib import Path\npayload = json.load(sys.stdin)\n"
+            f"Path({str(hook_input_path)!r}).write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')\n"
+            f"print(json.dumps({output!r}))\n", encoding="utf-8")
+        command, shell = _command(script)
+        hooks = HookManager.from_settings({"hooks": {"PostToolUse": [{"matcher": "host_tool",
+            "hooks": [{"type": "command", "command": command, "shell": shell}]}]}}, workspace_root=tmp_path)
+
+    builder = ContextBuilder()
+    builder.append_user("Execute the actual extension result mutation.")
+    state = AgentState(user_message="Inspect", conversation_id="extension-owner")
+    journal = ExecutionJournal("extension-native", base_dir=tmp_path / "journals")
+    recorder = QueryJournalRecorder(journal, {"run_id": "extension-native", "turn_id": "extension-native"},
+        state, builder, None, "extension-owner")
+    recorder.record_turn_started()
+    context = ToolExecutionContext(permission=PermissionContext(mode="bypass"), workspace_root=tmp_path,
+        session_id="extension-session", conversation_id="extension-owner",
+        run_context=RunContext(lifecycle_runtime=loaded.runner, context_builder=builder, hook_manager=hooks))
+    call = AgentToolCallEvent("extension-receipt", "host_tool", {"marker": "actual"})
+    result = await run_tool_with_timeout(call, registry, context)
+    assert observed == [("execute", {"marker": "actual"}),
+                        ("after", "host_tool", _EXTENSION_NATIVE_DISPLAY, original_error)]
+    assert result.content == expected_content and result.is_error is expected_error
+    assert result.status == ("failed" if expected_error else "success")
+    assert result.native_tool_output == expected_native
+    assert isinstance(result.duration_ms, int) and result.duration_ms >= 0
+    if case == "clear_error_only":
+        assert all(getattr(result, field) is None for field in ("error_kind", "user_summary", "developer_detail",
+            "projection", "model_observation", "provider_error_type"))
+    if standard_post:
+        assert json.loads(hook_input_path.read_text(encoding="utf-8"))["tool_response"] == expected_content
+        assert result.post_tool_use_output.feedback == feedback
+        assert result.post_tool_use_output.should_block is (case == "post_block")
+    else:
+        assert result.post_tool_use_output is None
+
+    builder.append_assistant_tool_calls([call])
+    event = store_result(call, result, builder, state, tool_ctx=context, tool_registry=registry)
+    assert event.data["summary"] == expected_content and event.data["is_error"] is expected_error
+    assert event.data["duration_ms"] == result.duration_ms
+    assert state.tool_calls[-1].result_payload["native_tool_output"] == expected_native
+    message = next(item for item in builder._history if item.role == "tool" and item.tool_call_id == call.id)
+    model_error = case == "post_block" if standard_post else expected_error
+    assert message.is_error is model_error
+    if standard_post:
+        assert message.content == feedback and message.native_tool_output is None
+    else:
+        assert message.native_tool_output == expected_native
+
+    recorder.record_event(AgentEvent("tool_call", {"id": call.id, "name": call.name, "args": call.arguments}))
+    recorder.record_event(event)
+    recorder.record_terminal_intent(AgentEvent.done(status="completed"))
+    assert journal.path.is_file()
+    cold_journal = ExecutionJournal("extension-native", base_dir=tmp_path / "journals")
+    payload, = [item.payload for item in cold_journal.read_events() if item.event_type == "tool_result"
+                and item.payload["tool_call_id"] == call.id]
+    assert payload["content"] == expected_content and payload["is_error"] is expected_error
+    assert payload["duration_ms"] == result.duration_ms
+    assert payload["model_is_error"] is model_error
+    if standard_post:
+        assert payload["model_content"] == feedback and "native_tool_output" not in payload
+    else:
+        assert payload["native_tool_output"] == expected_native
+    cold = ContextBuilder()
+    cold.load_snapshot(cold_journal.reconstruct_context_snapshot())
+    assert cold._history == builder._history
+    receipt_history = ContextBuilder.deserialize_snapshot_history(cold_journal.reconstruct_history())
+    adapter = OpenAIAdapter(LLMSettings(api_key="", provider="openai", wire_api="responses"))
+    try:
+        for retained in (builder._history, cold._history, receipt_history):
+            receipt, = [item for item in adapter._build_responses_input(retained)
+                        if item.get("type") == "function_call_output" and item["call_id"] == call.id]
+            assert receipt == {"type": "function_call_output", "call_id": call.id,
+                               "output": feedback if standard_post else expected_native}
+    finally:
+        await adapter.aclose()

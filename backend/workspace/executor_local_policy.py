@@ -15,8 +15,8 @@ from backend.sandbox.policy import (
 from backend.workspace.executor_paths import ExecutorPath
 
 
-def local_path(uri: str) -> Path:
-    return ExecutorPath.parse(uri).to_local_path()
+def local_path(uri: str | ExecutorPath) -> Path:
+    return (uri if isinstance(uri, ExecutorPath) else ExecutorPath.parse(uri)).to_local_path()
 
 
 def _context_paths(sandbox: dict) -> tuple[str, tuple[str, ...]]:

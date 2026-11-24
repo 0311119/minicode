@@ -17,7 +17,7 @@ from backend.conversations.repository import ConversationRepository
 from backend.conversations.public_projection import project_public_transcript_message
 from backend.llm.base import UsageInfo
 from backend.permissions.context import PermissionContext, ToolExecutionContext
-from backend.services.goal_runtime import GoalTurnAccounting, new_goal
+from backend.services.goal_runtime import GoalTurnAccounting, GoalWallClockAccounting, new_goal
 from backend.services.conversation_goal_service import normalize_goal_request, prepare_goal_action
 from backend.tools.agent_user_tools import RequestUserInputAsyncTool
 from backend.tools.collaboration_tools import ListAgentsTool, wait_for_coordination
@@ -32,7 +32,7 @@ def test_goal_tools_preserve_non_cached_root_and_child_usage_when_completed_afte
         repository = ConversationRepository(tmp_path / "conversations")
         conversation = repository.create_conversation()
         config = AppConfig(llm=LLMSettings(api_key="offline"))
-        accounting = GoalTurnAccounting(repository, conversation.id)
+        accounting = GoalTurnAccounting(repository, conversation.id, wall_clock=GoalWallClockAccounting())
         owner = RunContext(conversation_repository=repository, goal_accounting=accounting)
         context = ToolExecutionContext(permission=PermissionContext(), conversation_id=conversation.id, run_context=owner)
         create = GoalTool("create_goal", config)
@@ -68,7 +68,7 @@ def test_goal_empty_audit_requires_three_actual_empty_final_items(tmp_path):
     conversation = repository.create_conversation()
     repository.update_goal(conversation.id, new_goal("Goal with a real blocker"))
     for turn in range(3):
-        accounting = GoalTurnAccounting(repository, conversation.id, automatic=True)
+        accounting = GoalTurnAccounting(repository, conversation.id, wall_clock=GoalWallClockAccounting(), automatic=True)
         accounting.record_item(AgentEvent.agent_message_completed("").data["item"])
         goal = accounting.finish(status="completed")
         assert goal["status"] == ("blocked" if turn == 2 else "active")
@@ -193,7 +193,7 @@ def test_goal_external_edit_steers_current_context_and_pause_stops_goal_work_wit
     conversation = repository.create_conversation()
     original = new_goal("Original objective", token_budget=100)
     repository.update_goal(conversation.id, original)
-    accounting = GoalTurnAccounting(repository, conversation.id)
+    accounting = GoalTurnAccounting(repository, conversation.id, wall_clock=GoalWallClockAccounting())
     usage = UsageInfo(input_tokens=20)
     accounting.register_usage("root", usage)
     usage.output_tokens = 5

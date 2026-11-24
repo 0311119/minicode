@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import json
 import os
@@ -104,6 +105,7 @@ class OfficialAgentsService:
         self._code_waiters: dict[str, asyncio.Future] = {}
         self._consent_waiters: dict[str, tuple[str, asyncio.Future]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._connect_locks: dict[str, asyncio.Lock] = {}
         self._sessions: dict[str, set[Callable]] = {}
         self._closed = False
         self._registry = None
@@ -245,6 +247,92 @@ class OfficialAgentsService:
             self._write([*rows, row])
         return self.get_connection(row["id"])
 
+    async def connect(self, provider: str) -> dict:
+        provider = _text(provider, "智能体类型", limit=100)
+        from backend.official_agents.runtime import supports_execution
+        if provider not in PROVIDERS or not supports_execution(provider):
+            raise OfficialAgentError("不支持的官方智能体类型。")
+        # A provider button owns one connection choice. Concurrent clicks must
+        # not allocate separate native profiles or restart a pending login.
+        async with self._connect_locks.setdefault(provider, asyncio.Lock()):
+            if self._closed:
+                raise OfficialAgentError("官方智能体连接服务已关闭。", 409)
+            rows = [row for row in self._read() if row["provider"] == provider]
+            def priority(row):
+                task = self._tasks.get(row["id"])
+                return (bool(task is not None and not task.done()),
+                    self._snapshot(row)["can_run"], row["enabled"])
+            if rows:
+                connection_id = max(rows, key=priority)["id"]
+            else:
+                if provider == "acp":
+                    raise OfficialAgentError("请先配置所需 ACP 智能体的原生启动命令。", 409)
+                connection_id = (await self.create({"provider": provider}))["connection"]["id"]
+            if not self.get_connection_config(connection_id)["enabled"]:
+                await self.update(connection_id, {"enabled": True})
+            async with self._lock(connection_id):
+                connection = self.get_connection(connection_id)["connection"]
+                pending = self._tasks.get(connection_id)
+                if connection["can_run"] or pending is not None and not pending.done():
+                    return {"connection": connection}
+                kind = "login" if PROVIDERS[provider].get("login_mode") in {"browser", "native"} else "refresh"
+                return self._start_operation(connection_id, kind, connect=True)
+
+    async def create_bound_conversation(self, repository, connection_id: str, model: str, **fields):
+        """Materialize an official draft under the account mutation owner."""
+        connection_id = _text(connection_id, "官方智能体连接", limit=128)
+        model = _text(model, "官方智能体模型", limit=2048)
+        if not connection_id:
+            raise OfficialAgentError("请选择可用的官方智能体账号。")
+        from backend.async_cleanup import to_thread_cancel_safe
+        from backend.official_agents.session_store import OfficialSessionStore
+        from backend.workspace.trust import is_workspace_trusted
+
+        async with self._lock(connection_id):
+            connection = self.get_connection(connection_id)["connection"]
+            if self._closed or connection["state"] != "ready" or not connection["can_run"]:
+                raise OfficialAgentError("官方智能体账号不可用，请在模型与账号中完成登录。", 409)
+            if model and model not in {entry["id"] for entry in connection.get("models", [])}:
+                raise OfficialAgentError("所选模型不再可用，请重新选择官方智能体模型。", 422)
+            cwd = fields.get("execution_cwd") or fields.get("workspace_root") or ""
+            if cwd:
+                if cwd.startswith("file:") or not Path(cwd).is_dir():
+                    raise OfficialAgentError("官方智能体需要可用的本机工作目录。", 422)
+                if not is_workspace_trusted(Path(cwd)):
+                    raise OfficialAgentError("请先打开并信任此工作目录，再使用官方智能体。", 403)
+            elif not fields.get("projectless_base"):
+                raise OfficialAgentError("请选择工作目录后再发送官方智能体对话。", 422)
+            # Official runtimes own model choice and memory. Do not persist an
+            # API override from the window that happened to contain this draft.
+            fields = {**fields, "model_selection": None, "memory_mode": "disabled"}
+
+            def materialize():
+                with repository._store_lock():
+                    command_id = fields.get("creation_command_id") or ""
+                    known_ids = [fields.get("conversation_id") or ""]
+                    if command_id:
+                        known_ids.append("conv_" + hashlib.sha256(command_id.encode("utf-8")).hexdigest()[:24])
+                    existing_ids = {owner for owner in known_ids if owner and repository.get_conversation_summary(owner) is not None}
+                    created = repository.create_conversation(**fields)
+                    store = OfficialSessionStore(repository)
+                    if created.id in existing_ids:
+                        binding = store.get(created.id)
+                        if (binding is None or binding["connection_id"] != connection_id
+                            or binding["provider"] != connection["provider"] or binding["model"] != model):
+                            raise OfficialAgentError("此创建请求已属于另一个账号或 API 对话，请重新发送。", 409)
+                        return created
+                    try:
+                        store.bind(created.id, connection_id=connection_id, provider=connection["provider"],
+                            label=connection["name"], model=model)
+                    except BaseException:
+                        # Only this newly allocated, empty owner may be rolled
+                        # back. A replay must never delete an existing thread.
+                        repository.delete_conversation(created.id)
+                        raise
+                    return created
+
+            return await to_thread_cancel_safe(materialize)
+
     async def update(self, connection_id: str, payload: dict) -> dict:
         async with self._lock(connection_id):
             current = self.get_connection_config(connection_id)
@@ -368,6 +456,35 @@ class OfficialAgentsService:
         if operation.get("id") == operation_id:
             self._publish(connection_id, operation={**operation, **changes})
 
+    def _start_operation(self, connection_id: str, kind: str, method_id: str | None = None, *, connect=False) -> dict:
+        operation_id = uuid.uuid4().hex
+        self._publish(connection_id, error=None, probe_succeeded=False, operation={"id": operation_id, "type": kind,
+            "status": "pending", "started_at": int(time.time() * 1000)})
+        task = asyncio.create_task(self._perform(connection_id, operation_id, kind, method_id, connect=connect),
+            name=f"official-agent-{kind}:{connection_id}")
+        self._tasks[connection_id] = task
+        return self.get_connection(connection_id)
+
+    def _finish_operation(self, connection_id: str, operation_id: str, *, connect=False) -> None:
+        self._publish(connection_id, probe_succeeded=True)
+        connection = self.get_connection(connection_id)["connection"]
+        changes = {"status": "completed", "authorization_url": None, "requires_code": False, "requires_consent": False}
+        if connect and not connection["can_run"]:
+            methods = connection["auth"].get("methods", [])
+            login_command = connection["auth"].get("login_command")
+            if connection["provider"] != "acp" and login_command:
+                message = f"请在本机终端运行 {login_command}，完成后刷新连接。"
+            elif any(method["type"] == "agent" for method in methods):
+                message = "请选择此智能体实际提供的登录方式继续登录。"
+            elif any(method["type"] == "terminal" for method in methods):
+                message = "请在本机终端按此智能体提供的命令完成登录，完成后刷新连接。"
+            elif any(method["type"] == "env_var" for method in methods):
+                message = "请按此智能体的原生凭据说明设置所需环境变量，完成后刷新连接。"
+            else:
+                message = "此智能体尚未确认登录，请按官方说明完成登录后刷新连接。"
+            changes.update(status="requires_action", message=message)
+        self._operation(connection_id, operation_id, **changes)
+
     async def start(self, connection_id: str, kind: str, method_id: str | None = None) -> dict:
         if kind not in {"refresh", "login"}:
             raise OfficialAgentError("不支持的连接操作。")
@@ -389,14 +506,9 @@ class OfficialAgentsService:
             pending = self._tasks.get(connection_id)
             if pending is not None and not pending.done():
                 raise OfficialAgentError("该连接已有正在进行的操作。", 409)
-            operation_id = uuid.uuid4().hex
-            self._publish(connection_id, error=None, probe_succeeded=False, operation={"id": operation_id, "type": kind,
-                "status": "pending", "started_at": int(time.time() * 1000)})
-            task = asyncio.create_task(self._perform(connection_id, operation_id, kind, method_id), name=f"official-agent-{kind}:{connection_id}")
-            self._tasks[connection_id] = task
-            return self.get_connection(connection_id)
+            return self._start_operation(connection_id, kind, method_id)
 
-    async def _perform(self, connection_id: str, operation_id: str, kind: str, method_id: str | None = None) -> None:
+    async def _perform(self, connection_id: str, operation_id: str, kind: str, method_id: str | None = None, *, connect=False) -> None:
         try:
             row = self.get_connection_config(connection_id)
             binary = self._resolve_binary(row)
@@ -413,8 +525,7 @@ class OfficialAgentsService:
                                 message="在浏览器中完成 Cursor 登录。")
                         await start_cursor_login(self.connection_launch_spec(connection_id), on_url)
                     await self._dedicated_refresh(connection_id, row["provider"])
-                    self._publish(connection_id, probe_succeeded=True)
-                    self._operation(connection_id, operation_id, status="completed", authorization_url=None)
+                    self._finish_operation(connection_id, operation_id, connect=connect)
                     return
                 if row["provider"] == "antigravity" and kind == "login":
                     await self._antigravity_login(connection_id, operation_id)
@@ -422,19 +533,30 @@ class OfficialAgentsService:
                     self._operation_clients[connection_id] = client
                     self._capture_version(connection_id, client)
                     if row["provider"] == "codex":
-                        if kind == "login":
+                        if connect:
+                            await self._codex_refresh(connection_id, client)
+                        if kind == "login" and (not connect or self._snapshots[connection_id]["auth"]["status"] == "signed_out"):
                             await self._codex_login(connection_id, operation_id, client)
-                        await self._codex_refresh(connection_id, client)
+                            await self._codex_refresh(connection_id, client)
+                        elif not connect:
+                            await self._codex_refresh(connection_id, client)
                     elif row["provider"] == "antigravity":
                         await self._antigravity_refresh(connection_id, client)
                     else:
                         if row["provider"] == "acp":
                             self._capture_auth_methods(connection_id, client)
                             if kind == "login":
+                                if connect:
+                                    usable = [method for method in self._snapshots[connection_id]["auth_methods"] if method["type"] == "agent"]
+                                    preferred = next((method for method in usable if method["id"] == row.get("auth_method_id")), None)
+                                    method_id = preferred["id"] if preferred else usable[0]["id"] if len(usable) == 1 else None
+                                    if method_id is None:
+                                        await self._other_refresh(connection_id, client)
+                                        self._finish_operation(connection_id, operation_id, connect=True)
+                                        return
                                 await self._acp_login(connection_id, operation_id, client, method_id)
                         await self._other_refresh(connection_id, client)
-            self._publish(connection_id, probe_succeeded=True)
-            self._operation(connection_id, operation_id, status="completed", authorization_url=None, requires_code=False, requires_consent=False)
+            self._finish_operation(connection_id, operation_id, connect=connect)
         except asyncio.CancelledError:
             self._operation(connection_id, operation_id, status="cancelled", authorization_url=None, requires_code=False, requires_consent=False)
             raise

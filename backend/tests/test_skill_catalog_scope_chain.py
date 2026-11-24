@@ -230,7 +230,11 @@ async def test_old_sandbox_probe_never_publishes_as_new_workspace(tmp_path, monk
     await lifecycle.send_runtime_capabilities(source="workspace.activate")
     release.set()
     await asyncio.wait_for(first, 8)
-    await asyncio.wait_for(lifecycle.sandbox_capability_task, 8)
+    probe_task = lifecycle.sandbox_capability_task
+    published = asyncio.Event()
+    probe_task.add_done_callback(lambda _task: published.set())
+    await asyncio.wait_for(probe_task, 8)
+    await asyncio.wait_for(published.wait(), 8)
     assert lifecycle.sandbox_capability_payload == {"probe_workspace": str(root_b)}
     assert not any(message["workspace_root"] == str(root_b) and message["probe"] == {"probe_workspace": str(root_a)} for message in messages)
 

@@ -130,6 +130,7 @@ def test_worktree_manager_create_and_remove_use_isolated_branch_commands(tmp_pat
         assert manager.create_worktree(target, branch="minicode/conv_123", new_branch=True) is True
         run.assert_called_with(
             ["git", "worktree", "add", "-b", "minicode/conv_123", str(target.resolve())],
+            stdin=subprocess.DEVNULL,
             cwd=repo.resolve(),
             env=ANY,
             capture_output=True,
@@ -137,7 +138,6 @@ def test_worktree_manager_create_and_remove_use_isolated_branch_commands(tmp_pat
             encoding="utf-8",
             check=True,
             timeout=ANY,
-            stdin=subprocess.DEVNULL,
         )
 
     with patch("backend.workspace.worktree.subprocess.run") as run, patch.object(
@@ -147,6 +147,7 @@ def test_worktree_manager_create_and_remove_use_isolated_branch_commands(tmp_pat
         assert manager.remove_worktree(target, force=True) is True
         run.assert_called_with(
             ["git", "worktree", "remove", "--force", str(target.resolve())],
+            stdin=subprocess.DEVNULL,
             cwd=repo.resolve(),
             env=ANY,
             capture_output=True,
@@ -154,7 +155,6 @@ def test_worktree_manager_create_and_remove_use_isolated_branch_commands(tmp_pat
             encoding="utf-8",
             check=True,
             timeout=ANY,
-            stdin=subprocess.DEVNULL,
         )
 
 

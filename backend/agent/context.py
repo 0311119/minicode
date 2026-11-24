@@ -89,6 +89,7 @@ MODEL_CONTEXT_SNAPSHOT_KEYS = frozenset({
     "consecutive_autocompact_failures", "context_ledger", "context_window_state",
     "inactive_context_windows", "history_notes_hint",
     "context_sampling_usage",
+    "reference_context_item", "turn_context_items",
 })
 
 
@@ -142,6 +143,8 @@ def clone_context_builder(builder: "ContextBuilder", *, copy_history: bool = Tru
         "_executor_read_file_hashes",
         "_executor_observed_files",
         "_turn_admissions",
+        "_reference_context_item",
+        "_turn_context_items",
         "_last_prompt_section_summary",
         "_tool_result_budget_seen_ids",
         "_tool_result_budget_replacements",
@@ -704,6 +707,8 @@ class ContextBuilder:
         self._executor_read_file_hashes: dict[str, str] = {}
         self._executor_observed_files: dict[str, dict[str, Any]] = {}
         self._turn_admissions: dict[str, dict[str, Any]] = {}
+        self._reference_context_item: dict[str, Any] | None = None
+        self._turn_context_items: list[dict[str, Any]] = []
         self._background_commands: Any | None = None
         self._prepared_prompt_parts: PromptParts | None = None
         self._prepared_prompt_state: AgentState | None = None
@@ -1032,6 +1037,18 @@ class ContextBuilder:
     def record_turn_admission(self, message_id: str, boundary: dict[str, Any]) -> None:
         self._turn_admissions[message_id] = dict(boundary)
 
+    def reference_context_item(self) -> dict[str, Any] | None:
+        return deepcopy(self._reference_context_item)
+
+    def _record_reference_context_item(self, state: AgentState) -> None:
+        from backend.agent.reference_context import capture_turn_context_item
+
+        item = capture_turn_context_item(self._tool_execution_context, state)
+        if item is None or item == self._reference_context_item:
+            return
+        self._turn_context_items.append({"history_end": self.history_length, "context": item})
+        self._reference_context_item = deepcopy(item)
+
     def record_admitted_user_input(self, message: LLMMessage, *, text: str, turn_id: str,
         message_id: str | None, acceptance_order: int) -> None:
         single_text = (message.accepted_input or {}).get("single_text", not (message.images or message.documents or message.attachment_refs))
@@ -1319,7 +1336,20 @@ class ContextBuilder:
         if not note_blocks:
             return ""
         return "## Inherited Memory\n" + "\n\n".join(note_blocks)
+    async def inject_passive_context(self, context: dict[str, Any], state: AgentState) -> None:
+        """Record paired client items without manufacturing a user turn."""
+        from backend.conversations.visualization_passive_context import passive_context_messages
 
+        if not context["items"]:
+            raise ValueError("items must not be empty")
+        await self._ensure_environment_project_instructions()
+        self._sync_realtime_world_state()
+        self._sync_model_catalog(state)
+        prompt_parts = self._build_prompt_parts(state, self._workspace_root_for_state(state))
+        for message in passive_context_messages(context):
+            self._history_store.append(message, raw_content=message.content)
+        self._prepared_prompt_parts = prompt_parts
+        self._prepared_prompt_state = state
 
     async def start_turn(self, user_message: str, state: AgentState, *, input_role: str = "user") -> LLMMessage | None:
         """Render and store one model-visible user turn."""
@@ -1332,11 +1362,13 @@ class ContextBuilder:
             workspace_root = self._workspace_root_for_state(state)
             prompt_parts = self._build_prompt_parts(state, workspace_root)
             admitted_message = self.append_agent_input_messages(agent_inputs)
+            self._record_reference_context_item(state)
             state.prompt_context.pop("agent_input_messages")
             self._prepared_prompt_parts = prompt_parts
             self._prepared_prompt_state = state
             return admitted_message
-        if not user_message.strip() and not state.attachments:
+        app_turn_input = state.prompt_context.pop("app_turn_input", None)
+        if not user_message.strip() and not state.attachments and app_turn_input is None:
             return
         invoked_paths = []
         skill_injections = self._consume_skill_injections(state, invoked_paths=invoked_paths)
@@ -1365,6 +1397,7 @@ class ContextBuilder:
             not user_turn_content.strip()
             and not attachment_plan.images
             and not attachment_plan.documents
+            and app_turn_input is None
         ):
             return
 
@@ -1385,18 +1418,28 @@ class ContextBuilder:
                 ),
                 raw_content=rendered_retrieval,
             )
+        app_images = []
+        app_input_items = []
+        if app_turn_input is not None:
+            app_input_items = app_turn_input.get("inputItems", [deepcopy(app_turn_input["input"]),
+                *({"type": "image", "url": image} for image in app_turn_input["images"])])
+            for image in app_turn_input["images"]:
+                header, data = image.split(",", 1)
+                app_images.append({"media_type": header[5:-7], "data": data})
         admitted_message = LLMMessage(
             role=input_role,
             content=user_turn_content,
-            images=attachment_plan.images,
+            images=[*attachment_plan.images, *app_images],
             documents=attachment_plan.documents,
             attachment_refs=self._snapshot_attachment_refs(state.attachments),
             runtime_context=runtime_context,
             is_user_input=input_role == "user",
-            accepted_input={"single_text": not bool(state.attachments)} if input_role == "user" else {},
+            accepted_input={"single_text": not bool(state.attachments) and app_turn_input is None} if input_role == "user" else {},
             invoked_user_owned_skill_paths=tuple(invoked_paths),
+            content_metadata={"turn_input_items": deepcopy(app_input_items)} if app_turn_input is not None else {},
         )
         self._history_store.append(admitted_message, raw_content=user_turn_content)
+        self._record_reference_context_item(state)
         self._compact_old_user_runtime_context_for_cache(
             keep_recent_user_turns=RUNTIME_CONTEXT_STRIP_KEEP_RECENT_USER_TURNS,
         )
@@ -1497,6 +1540,7 @@ class ContextBuilder:
 
         self._sync_model_catalog(active_state)
         messages = self._render_prompt_messages(active_state, workspace_root, prompt_parts)
+        self._record_reference_context_item(active_state)
         # Freeze the transcript used by this request; subsequent runtime updates append.
         self._history_frozen_count = max(self._history_frozen_count, len(self._history))
         return messages
@@ -3949,6 +3993,9 @@ class ContextBuilder:
         )
         cloned.extension_cursor = {}
         cloned._history = cloned._history[: max(0, message_index + 1)]
+        from backend.agent.reference_context import rewind_turn_context_items
+        cloned._turn_context_items, cloned._reference_context_item = rewind_turn_context_items(
+            cloned._turn_context_items, len(cloned._history))
         removed_admissions = sorted(((key, boundary) for key, boundary in cloned._turn_admissions.items()
             if boundary["history_end"] > len(cloned._history)), key=lambda item: item[1]["history_start"])
         if removed_admissions:
@@ -4207,6 +4254,9 @@ class ContextBuilder:
         self._context_sampling_usage = None
         self._history_store.rebuild_token_cache()
         initial_tokens = estimate_llm_context_tokens(self._render_prompt_messages(state, self._workspace_root_for_state(state))) + self._request_tool_schema_tokens
+        self._turn_context_items.clear()
+        self._reference_context_item = None
+        self._record_reference_context_item(state)
         self._context_window_state.last_response_total_tokens = initial_tokens
         self._context_window_state.last_usage_history_count = len(self._history)
         self._context_window_state.prefill_input_tokens = initial_tokens
@@ -4295,6 +4345,10 @@ class ContextBuilder:
         self._compaction_count += 1
         self._consecutive_autocompact_failures = 0
         self._history = history
+        # A summary alone cannot establish the initial-context baseline. The
+        # next receiving build records it after rendering the full context.
+        self._turn_context_items.clear()
+        self._reference_context_item = None
         window = next((window for message in reversed(history)
             for window in reversed(native_compaction_windows(message))), None)
         checkpoint = next((item for item in reversed(window["output"])
@@ -4500,6 +4554,8 @@ class ContextBuilder:
         self._environment_project_guidelines = ""
         self._environment_project_directory = None
         self._turn_admissions.clear()
+        self._turn_context_items.clear()
+        self._reference_context_item = None
         self._request_tool_schema_tokens = 0
         self._prepared_prompt_parts = None
         self._prepared_prompt_state = None
@@ -4695,6 +4751,9 @@ class ContextBuilder:
             removed_prefix=omitted_prefix_count if max_messages is not None or max_chars is not None else 0,
             inserted_prefix=0,
         )
+        from backend.agent.reference_context import rebase_turn_context_items
+        turn_context_items = rebase_turn_context_items(self._turn_context_items,
+            omitted_prefix_count if max_messages is not None or max_chars is not None else 0)
         from backend.agent.checkpoint import CONTEXT_SNAPSHOT_SCHEMA_VERSION
         extension_state = deepcopy(self.extension_state)
         if max_messages is not None or max_chars is not None:
@@ -4710,6 +4769,8 @@ class ContextBuilder:
             "history": sanitized_history,
             "history_frozen_count": frozen_count,
             **({"turn_admissions": admissions} if admissions else {}),
+            "reference_context_item": deepcopy(self._reference_context_item),
+            "turn_context_items": turn_context_items,
             "persistent_notes": deepcopy(self._persistent_notes),
             "extension_state": extension_state,
             "extension_cursor": deepcopy(self.extension_cursor),
@@ -5089,6 +5150,8 @@ class ContextBuilder:
         if int(snapshot.get("context_schema_version") or 1) not in (1, 2, 3, CONTEXT_SNAPSHOT_SCHEMA_VERSION):
             raise ValueError("Unsupported context snapshot schema version")
         self._turn_admissions = {str(key): dict(value) for key, value in snapshot.get("turn_admissions", {}).items()}
+        self._reference_context_item = deepcopy(snapshot.get("reference_context_item"))
+        self._turn_context_items = deepcopy(snapshot.get("turn_context_items", []))
         self.extension_state = deepcopy(snapshot.get("extension_state", {}))
         self.extension_cursor = dict(snapshot.get("extension_cursor", {}))
         self._history_frozen_metadata_present = "history_frozen_count" in snapshot

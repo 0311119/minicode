@@ -117,7 +117,8 @@ async def test_actual_raw_classifier_preserves_provider_failure_and_cancellation
 async def test_async_observer_sees_actual_post_hook_arguments_and_canonical_failed_result_finishes_that_call(tmp_path):
     observer = SimpleNamespace(on_tool_start=AsyncMock(), on_tool_finish=Mock())
     hook = SimpleNamespace(run_pre_tool=AsyncMock(return_value=HookResult(updated_input={"command": "echo changed"})))
-    owner = RunContext(hook_manager=hook, guardian_async_service=observer)
+    builder = ContextBuilder()
+    owner = RunContext(context_builder=builder, hook_manager=hook, guardian_async_service=observer)
     registry = ToolRegistry()
     tool_context = ToolExecutionContext(PermissionContext(mode="bypass"), workspace_root=tmp_path,
         run_context=owner, tool_registry=registry)
@@ -126,7 +127,6 @@ async def test_async_observer_sees_actual_post_hook_arguments_and_canonical_fail
     observer.on_tool_start.assert_awaited_once_with(call, tool_context, registry)
     assert call.arguments == {"command": "echo changed", "tty": True}
     state = AgentState(user_message="requested command")
-    builder = ContextBuilder()
     result = store_result(call, ToolResult("actual refusal", is_error=True, status="blocked"), builder, state,
         tool_ctx=tool_context, tool_registry=registry)
     observer.on_tool_finish.assert_called_once_with(call.id)
@@ -140,9 +140,9 @@ async def test_hook_refusal_does_not_create_an_async_start_for_a_tool_that_was_n
     observer = SimpleNamespace(on_tool_start=AsyncMock(), on_tool_finish=Mock())
     hook = SimpleNamespace(run_pre_tool=AsyncMock(return_value=HookResult(blocked=True, message="real hook refusal")))
     context = ToolExecutionContext(PermissionContext(mode="bypass"), workspace_root=tmp_path,
-        run_context=RunContext(hook_manager=hook, guardian_async_service=observer))
+        run_context=RunContext(context_builder=ContextBuilder(), hook_manager=hook, guardian_async_service=observer))
     result = await _apply_pre_tool_hook(ToolCallEvent(id="not-started", name="run_command", arguments={"command": "echo original"}), context)
-    assert result.is_error
+    assert result.is_error and "real hook refusal" in result.content
     observer.on_tool_start.assert_not_awaited()
 
 

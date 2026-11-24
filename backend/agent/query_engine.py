@@ -365,9 +365,11 @@ class QueryEngine:
         run_context.lifecycle_cleanup_receipts.clear()
         session.active_turn = True
         active_stream = self._submit_active(submission)
+        thread_runtime = run_context.environment_thread_runtime
+        turn_task = asyncio.current_task()
         try:
-            if run_context.environment_thread_runtime is not None:
-                run_context.environment_thread_runtime.retain_turn(asyncio.current_task(), run_context.lifecycle_cleanup_tasks)
+            if thread_runtime is not None:
+                thread_runtime.retain_turn(turn_task, run_context.lifecycle_cleanup_tasks)
             async for event in active_stream:
                 yield event
         finally:
@@ -378,6 +380,8 @@ class QueryEngine:
                     await run_context.close_environment_snapshots()
                 finally:
                     session.active_turn = False
+                    if thread_runtime is not None:
+                        thread_runtime.release_turn(turn_task)
 
     def _resolve_runner(self) -> Callable[..., AsyncIterator[AgentEvent]]:
         return self._runner or run_agent_loop

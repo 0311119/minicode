@@ -1919,6 +1919,10 @@ async def execute_serial(
             captured_mcp_tool = _tool_for_call(tc, tool_registry)
             if isinstance(captured_mcp_tool, MCPToolProxy):
                 approval_event.data["mcp_approval"] = captured_mcp_tool.approval_snapshot()
+            from backend.tools.browser_control_tool import BrowserControlTool
+            if isinstance(captured_mcp_tool, BrowserControlTool) and captured_mcp_tool.requires_strict_approval:
+                approval_event.data["mcp_approval"] = captured_mcp_tool.browser_site_tool_approval()
+                approval_event.data["strict_auto_review"] = True
             if (tool_ctx.permission.strict_auto_review or tool_ctx.permission_grants.strict_auto_review_enabled(tool_ctx.turn_id)) and tc.name in {"run_command", "apply_patch"}:
                 approval_event.data["strict_auto_review"] = True
             from backend.agent.guardian.tool_approval import review_tool_request

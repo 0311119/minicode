@@ -66,9 +66,8 @@ def test_history_clone_keeps_graph_identity_for_repeated_messages_and_cycles():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count", [4, 64])
 async def test_first_real_turn_reuses_completed_reader_parsing_and_token_accounting(tmp_path, monkeypatch, count):
-    session, record, adapter = session_for(tmp_path, monkeypatch)
     manager = WebSocketManager()
-    session.ws_manager = manager
+    session, record, adapter = session_for(tmp_path, monkeypatch, ws_manager=manager)
     snapshot = {"history": [{"role": "user" if index % 2 == 0 else "assistant",
         "content": f"reader history {index}"} for index in range(count)], "history_frozen_count": count}
     saved = session.conversation_repo.save_context_snapshot(record.id, snapshot)

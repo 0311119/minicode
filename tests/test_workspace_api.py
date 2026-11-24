@@ -187,19 +187,31 @@ def test_workspace_rename_rejects_parent_target_before_mutation(monkeypatch, tmp
     assert (workspace / "file.txt").read_text(encoding="utf-8") == "keep"
 
 
-def test_workspace_git_path_outside_active_workspace_is_rejected(monkeypatch, tmp_path) -> None:
+def test_workspace_git_status_uses_an_explicit_trusted_directory_outside_the_owner(monkeypatch, tmp_path) -> None:
+    from backend.workspace import api as workspace_api
+
     monkeypatch.setattr("backend.main.PROJECT_ROOT", tmp_path)
     outside = tmp_path.parent / f"{tmp_path.name}-outside-git"
     outside.mkdir()
+    status_calls = []
+    original_status = workspace_api.workspace_git_status_payload
 
+    def status(root, *, workspace_root):
+        status_calls.append((root, workspace_root))
+        return original_status(root, workspace_root=workspace_root)
+
+    monkeypatch.setattr(workspace_api, "workspace_git_status_payload", status)
     with TestClient(app) as client:
         response = client.get(
             "/api/workspace/git/status",
             params=_workspace_params(tmp_path, path=str(outside)),
         )
 
-    assert response.status_code == 400
-    assert "outside workspace" in response.json()["detail"].lower()
+    assert response.status_code == 200
+    assert response.json() == {
+        "is_git_repo": False, "branch": "", "modified": [], "staged": [], "untracked": [],
+    }
+    assert status_calls == [(outside.resolve(), tmp_path.resolve())]
 
 
 def test_workspace_dangerous_files_are_not_readable(monkeypatch, tmp_path) -> None:

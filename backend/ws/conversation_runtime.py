@@ -477,6 +477,9 @@ class ConversationRuntime:
         trimmed_transcript = transcript[:retry_index]
         snapshot = previous_snapshot
         snapshot["history"] = deepcopy(history[:history_start])
+        from backend.agent.reference_context import rewind_turn_context_items
+        snapshot["turn_context_items"], snapshot["reference_context_item"] = rewind_turn_context_items(
+            previous_snapshot.get("turn_context_items", []), history_start)
         from backend.agent.extension_history import rewind_extension_state
         snapshot["extension_state"] = rewind_extension_state(
             previous_snapshot.get("extension_state", {}), history_end=history_start, current_history_end=len(history),

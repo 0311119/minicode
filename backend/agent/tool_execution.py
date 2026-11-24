@@ -303,7 +303,17 @@ async def _authorize_final_tool_request(
                 error_kind="permission_required",
             )
 
+    from backend.tools.browser_control_tool import BrowserControlTool
     from backend.tools.worktree_tools import CreateWorktreeTool
+    if isinstance(tool, BrowserControlTool):
+        from backend.agent.loop_preflight import await_preflight
+        try:
+            tool = await await_preflight(tool.prepare_for_execution(tool_ctx, tc.arguments),
+                deadline=tool_ctx.deadline_monotonic, cancel_event=tool_ctx.cancel_event,
+                run_context=tool_ctx.run_context, llm=tool_ctx.llm)
+        except (ValueError, ConnectionError) as exc:
+            return FinalToolAuthorization(error=str(exc), error_kind="browser_context_unavailable")
+
     if isinstance(tool, CreateWorktreeTool):
         import subprocess
         from backend.agent.loop_preflight import PhaseDeadlineExceeded, await_preflight
@@ -317,19 +327,9 @@ async def _authorize_final_tool_request(
         except (ValueError, OSError, subprocess.TimeoutExpired, SandboxUnavailableError) as exc:
             return FinalToolAuthorization(error=str(exc), error_kind="worktree_context_unavailable")
 
-    from backend.tools.browser_control_tool import BrowserControlTool
-    if isinstance(tool, BrowserControlTool):
-        from backend.agent.loop_preflight import await_preflight
-        try:
-            tool = await await_preflight(tool.prepare_for_execution(tool_ctx, tc.arguments),
-                deadline=tool_ctx.deadline_monotonic, cancel_event=tool_ctx.cancel_event,
-                run_context=tool_ctx.run_context, llm=tool_ctx.llm)
-        except (ValueError, ConnectionError) as exc:
-            return FinalToolAuthorization(error=str(exc), error_kind="browser_context_unavailable")
-
     try:
         request = FinalExecutableToolRequest.freeze(tc, policy_identity=policy_identity, environment_identity=environment_identity)
-        if isinstance(tool, (MCPToolProxy, CreateWorktreeTool, BrowserControlTool)):
+        if isinstance(tool, (MCPToolProxy, BrowserControlTool, CreateWorktreeTool)):
             request = replace(request, prepared_tool=tool)
     except Exception as exc:
         return FinalToolAuthorization(
@@ -2087,10 +2087,17 @@ def tool_context_with_live_output(
     call_metadata = dict(tool_ctx.metadata)
     call_metadata[_STREAMED_TOOL_OUTPUT_IDS_KEY] = shared_streamed_ids
     call_metadata.pop("source_agent_message_encrypted", None)
-    if tc.native_namespace and tc.native_name in {"spawn_agent", "send_message", "followup_task"}:
+    native_message_tools = {"spawn_agent", "send_message", "followup_task"}
+    if tc.native_namespace and tc.native_name in native_message_tools:
         call_metadata["source_agent_message_encrypted"] = not (
             tc.native_namespace == "collaboration" and tc.encrypted_function_args == []
         )
+    if tc.name in native_message_tools and tool_ctx.source_for_call(tc.id).kind == "code_mode":
+        from backend.tools.toolset_runtime import resolve_context_toolset_policy
+
+        policy = resolve_context_toolset_policy(tool_ctx.permission, call_metadata)
+        if policy.coordination_options is not None:
+            call_metadata["source_agent_message_encrypted"] = False
     from backend.permissions.grants import permission_context_with_grants
 
     call_context = replace(

@@ -23,7 +23,7 @@ def release_prepared_model_context(session, conversation_id=None):
         return
     session._model_context_prewarm = None
     thread, retained = prepared
-    registry = session.ws_manager.execution_contexts
+    registry = session.execution_contexts
     if thread.model_context_preparation is retained:
         thread.model_context_preparation = None
         retained.cancel()
@@ -37,7 +37,7 @@ async def prepare_thread_model_context(session, conversation_id, workspace, conf
     """Load the idle thread's owned context before input admission needs it."""
     if session.ws_manager is None:
         return
-    registry = session.ws_manager.execution_contexts
+    registry = session.execution_contexts
     store_id = await asyncio.to_thread(session.conversation_repo.store_instance_id)
     thread = registry.thread_runtime(store_id, conversation_id)
     if thread.model_config is None:
@@ -131,7 +131,7 @@ def schedule_model_prewarm(session, conversation_id):
     previous_view = session._model_prewarm_view_owner
     session._model_prewarm_view_owner = conversation_id
     if previous_view and previous_view != conversation_id and previous_view not in session.run_manager.run_tasks:
-        loaded = session.ws_manager.execution_contexts.context_for(previous_view) if session.ws_manager is not None else None
+        loaded = session.execution_contexts.context_for(previous_view)
         if loaded is None:
             previous_task = session._model_prewarm_tasks.pop(previous_view, None)
             if previous_task is not None:

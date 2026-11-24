@@ -27,7 +27,9 @@ def goal_session(tmp_path, monkeypatch, *, maximum=None):
 
 
 def occupy_turn(session, conversation_id, *, accounting=None):
-    context = RunContext(conversation_repository=session.conversation_repo, goal_accounting=accounting)
+    thread = session.execution_contexts.thread_runtime(session.conversation_repo.store_instance_id(), conversation_id)
+    context = RunContext(conversation_repository=session.conversation_repo, goal_accounting=accounting,
+        environment_thread_runtime=thread)
     task = asyncio.create_task(asyncio.Event().wait())
     session.run_manager.register(conversation_id=conversation_id, task=task, task_id="goal-external-turn",
         cancel_event=asyncio.Event(), active_conversation_id=conversation_id, run_context=context)
@@ -70,7 +72,7 @@ def assert_committed_projection(session, conversation_id, receipt):
 async def test_rejected_goal_request_does_not_construct_accounting_charge_or_record_intent(tmp_path, monkeypatch, maximum, payload):
     session, conversation, adapter = goal_session(tmp_path, monkeypatch, maximum=maximum)
     original = {**new_goal("Retained active goal", token_budget=100), "tokens_used": 25,
-        "time_used_seconds": 30, "_accounted_at": time.time() - 10}
+        "time_used_seconds": 30}
     session.conversation_repo.update_goal(conversation.id, original)
     context = occupy_turn(session, conversation.id)
     before = session.conversation_repo.get_conversation(conversation.id)
@@ -166,13 +168,14 @@ async def test_new_goal_uses_configured_maximum_or_unbounded_null(tmp_path, monk
 @pytest.mark.parametrize("cutoff_in_prepare", [True, False], ids=["flushed-cutoff", "retained-usage-owner"])
 async def test_budget_resume_preserves_execution_audit_and_actual_usage_owner(tmp_path, monkeypatch, cutoff_in_prepare):
     session, conversation, _ = goal_session(tmp_path, monkeypatch)
-    initial_time = time.time()
+    initial_time = time.monotonic()
     clock = [initial_time]
-    monkeypatch.setattr("backend.services.goal_runtime.time.time", lambda: clock[0])
+    monkeypatch.setattr("backend.services.goal_runtime.monotonic", lambda: clock[0])
     original = {**new_goal("Resume the running goal", token_budget=100), "tokens_used": 95,
-        "_execution_failures": 2, "_accounted_at": initial_time - 0.25}
+        "_execution_failures": 2}
     session.conversation_repo.update_goal(conversation.id, original)
-    accounting = GoalTurnAccounting(session.conversation_repo, conversation.id)
+    thread = session.execution_contexts.thread_runtime(session.conversation_repo.store_instance_id(), conversation.id)
+    accounting = GoalTurnAccounting(session.conversation_repo, conversation.id, wall_clock=thread.goal_wall_clock)
     usage = UsageInfo(output_tokens=10)
     accounting.register_usage("root", usage)
     usage.output_tokens = 15
@@ -188,7 +191,7 @@ async def test_budget_resume_preserves_execution_audit_and_actual_usage_owner(tm
         assert record.goal["tokens_used"] == 100 and record.goal["time_used_seconds"] == 0
         assert record.goal["_execution_failures"] == 2
         assert accounting.execution_failure_goal_id == accounting.goal_id == original["id"]
-        assert record.goal["_accounted_at"] == (clock[0] if cutoff_in_prepare else original["_accounted_at"])
+        assert "_accounted_at" not in record.goal
         clock[0] += 0.5
         usage.output_tokens = 17
         progress = accounting.account()
@@ -208,7 +211,8 @@ async def test_partial_goal_write_preserves_usage_and_status_committed_after_use
     session, conversation, _ = goal_session(tmp_path, monkeypatch)
     original = {**new_goal("Original objective", token_budget=100), "tokens_used": 20, "_execution_failures": 2}
     session.conversation_repo.update_goal(conversation.id, original)
-    accounting = GoalTurnAccounting(session.conversation_repo, conversation.id)
+    thread = session.execution_contexts.thread_runtime(session.conversation_repo.store_instance_id(), conversation.id)
+    accounting = GoalTurnAccounting(session.conversation_repo, conversation.id, wall_clock=thread.goal_wall_clock)
     usage = UsageInfo(output_tokens=10)
     accounting.register_usage("root", usage)
     usage.output_tokens = 15

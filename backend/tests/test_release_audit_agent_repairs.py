@@ -109,6 +109,7 @@ async def test_actorless_sdk_context_cannot_observe_or_interrupt_by_conversation
     assert child.subagent_id not in listed.content
     assert inspected.is_error and inspected.status == "forbidden"
     assert interrupted.is_error and interrupted.status == "forbidden"
+    assert interrupted.runtime_metadata.get("recipient_id") is None
     assert runtime.get_subagent(child.subagent_id).status == "running"
 
 

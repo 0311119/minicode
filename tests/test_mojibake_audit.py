@@ -63,6 +63,9 @@ def test_tracked_source_has_no_common_mojibake_markers() -> None:
         source_path = Path(path)
         if not source_path.exists():
             continue
+        # Extensionless native executables (for example Mach-O runtimes) are binary data too.
+        if b"\0" in source_path.read_bytes()[:8192]:
+            continue
         content = source_path.read_text(encoding="utf-8", errors="ignore")
         if any(marker in content for marker in MOJIBAKE_MARKERS):
             offenders.append(path)

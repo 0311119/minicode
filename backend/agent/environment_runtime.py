@@ -12,6 +12,9 @@ from backend.agent.environment_selection import (
 )
 from backend.permissions.environment_scope import capture_environment_permission_profile
 from backend.runtime_env import ShellEnvironmentPolicy
+from backend.sandbox.policy import (FileSystemAccessMode, FileSystemPath,
+    FileSystemSandboxEntry, FileSystemSandboxKind, SandboxEnforcement)
+from backend.workspace.executor_paths import ExecutorPath
 from backend.async_cleanup import to_thread_cancel_safe
 
 
@@ -38,9 +41,28 @@ def thread_environment_defaults(permission, config_stack) -> ThreadEnvironmentDe
     return ThreadEnvironmentDefaults(draft, windows_type)
 
 
+def _with_runtime_workspace_roots(selection: TurnEnvironmentSelection,
+        config: EnvironmentConfig) -> EnvironmentConfig:
+    profile = config.permission_profile
+    if (config.sandbox_mode != "workspace-write"
+            or profile.enforcement is not SandboxEnforcement.MANAGED
+            or profile.file_system.kind is not FileSystemSandboxKind.RESTRICTED):
+        return config
+    unavailable = {ExecutorPath.parse(root) for root in selection.unavailable_runtime_workspace_roots}
+    entries = tuple(entry for entry in profile.file_system.entries
+        if not (entry.path.kind == "path" and entry.access is FileSystemAccessMode.WRITE
+            and ExecutorPath.parse(str(entry.path.value)) in unavailable))
+    writable = {ExecutorPath.parse(str(entry.path.value)) for entry in entries
+        if entry.path.kind == "path" and entry.access is FileSystemAccessMode.WRITE}
+    entries = (*entries, *(FileSystemSandboxEntry(FileSystemPath("path", root), FileSystemAccessMode.WRITE)
+        for root in selection.runtime_workspace_roots if ExecutorPath.parse(root) not in writable))
+    return replace(config, permission_profile=replace(profile,
+        file_system=replace(profile.file_system, entries=entries)))
+
+
 async def resolve_environment_config(selection, config, environment, info) -> EnvironmentConfig:
     if isinstance(config, EnvironmentConfig):
-        return config
+        return _with_runtime_workspace_roots(selection, config)
     profile = await capture_environment_permission_profile(config.permission, config.config_stack,
         selection.cwd, config.workspace_roots, info.get("platformOs"), environment.filesystem,
         user_home_uri=info.get("userHomeDir"),
@@ -51,15 +73,15 @@ async def resolve_environment_config(selection, config, environment, info) -> En
     shell_policy = config.shell_environment_policy
     if selection.environment_id == "local":
         from backend.services.local_environment_settings import worktree_shell_policy
-        from backend.workspace.executor_paths import ExecutorPath
 
         shell_policy = worktree_shell_policy(shell_policy, Path(ExecutorPath.parse(selection.cwd, platform_os=info.get("platformOs")).native))
-    return EnvironmentConfig(profile, config.workspace_roots, sandbox_mode=config.sandbox_mode,
+    resolved = EnvironmentConfig(profile, config.workspace_roots, sandbox_mode=config.sandbox_mode,
         allow_login_shell=config.allow_login_shell, shell_environment_policy=shell_policy,
         windows_sandbox_type=config.windows_sandbox_type, windows_sandbox_level=config.windows_sandbox_level,
         use_legacy_landlock=config.use_legacy_landlock, exec_policy=config.exec_policy,
         mcp_policy=config.mcp_policy, network_policy=config.network_policy,
         selected_capability_roots=config.selected_capability_roots)
+    return _with_runtime_workspace_roots(selection, resolved)
 
 
 async def prepare_thread_environments(*, manager, defaults, cwd_uri: str,
@@ -156,6 +178,18 @@ async def prepare_run_environments(run_context, *, agent_session, permission_con
         if run_context.inherited_turn_environments is not None:
             await run_context.inherited_turn_environments.aclose()
             run_context.inherited_turn_environments = None
+        if run_context.session_source == "desktop":
+            from backend.agent.visualization_roots import create_local_visualization_directory
+
+            host_capture = await owner.snapshot()
+            try:
+                local = host_capture.local()
+                roots, unavailable_roots = (
+                    await create_local_visualization_directory(run_context, conversation_id, local)
+                    if local is not None else ((), ()))
+                await owner.set_runtime_workspace_roots(roots, unavailable_roots)
+            finally:
+                await host_capture.aclose()
         return await run_context.capture_turn_environments()
 
 
@@ -167,6 +201,17 @@ async def refresh_run_environment_capabilities(run_context, *, permission_contex
     snapshot = await prepare_run_environments(run_context, agent_session=agent_session,
         permission_context=permission_context, config_stack=config_stack,
         workspace_root=workspace_root, conversation_id=conversation_id)
+    if run_context.session_source == "desktop":
+        from backend.agent.visualization_roots import _assert_current_turn
+        from backend.conversations.turn_environment_state import TurnEnvironmentState
+
+        repository = run_context.conversation_repository
+        with repository.conversation_lifecycle(conversation_id):
+            _assert_current_turn(run_context, conversation_id)
+            if repository.get_conversation_summary(conversation_id) is None:
+                raise asyncio.CancelledError("The admitted visualization thread no longer exists")
+            await to_thread_cancel_safe(TurnEnvironmentState(repository).save, conversation_id, turn_id, snapshot)
+            _assert_current_turn(run_context, conversation_id)
     from backend.mcp.environment_runtime import prepare_environment_capabilities
 
     previous = run_context.environment_capabilities
@@ -179,7 +224,6 @@ async def refresh_run_environment_capabilities(run_context, *, permission_contex
     host_skills = run_context.environment_host_skill_manager
     context = run_context.context_builder
     if run_context.plugin_capabilities_changed and host_skills is not None:
-        from backend.async_cleanup import to_thread_cancel_safe
         host_skills = await to_thread_cancel_safe(host_skills.snapshot, workspace_root,
             config_stack=run_context.plugin_capability_config, force_reload=True)
     elif previous is not None and previous.thread_id == conversation_id and previous.turn_id == turn_id:

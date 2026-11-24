@@ -8,6 +8,7 @@ from backend.ws.command_results import emit_command_error
 from backend.ws.conversation_stream import response_origin
 from backend.ws.durable_user_queue import DurableUserMessageQueue
 from backend.ws.utils import USER_INPUT_METADATA_KEYS, normalize_attachment_payloads, normalize_user_input_metadata
+from backend.conversations.visualization_passive_context import normalize_turn_context
 
 
 async def handle_skills_extra_roots_set(session, data: dict[str, Any]) -> bool:
@@ -38,7 +39,7 @@ def _queue_payload(session, conversation_id: str, data: dict[str, Any]) -> dict[
     if not isinstance(content, str):
         raise ValueError("content must be a string")
     payload = {"content": content, "attachments": normalize_attachment_payloads(data.get("attachments", [])),
-        **normalize_user_input_metadata(data)}
+        **normalize_user_input_metadata(data), **normalize_turn_context(data)}
     conversation = session.conversation_repo.get_conversation_summary(conversation_id)
     workspace = str(session.session_lifecycle.workspace_root_for_conversation(conversation) or "")
     unavailable = [item for item in payload["attachments"] if session.attachment_store.get_payload(item["artifact_id"],

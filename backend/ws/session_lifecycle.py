@@ -1606,6 +1606,12 @@ class SessionLifecycle:
         guardian = session.__dict__.get("_conversation_guardian_hosts", {}).pop(conversation_id, None)
         if guardian is not None:
             await guardian.aclose()
+        if session.ws_manager is None:
+            store_identity = await to_thread_cancel_safe(session.conversation_repo.store_instance_id)
+            thread = session.execution_contexts.thread_runtime_for(store_identity, conversation_id)
+            if thread is not None:
+                await thread.close_environments()
+                session.execution_contexts.release_thread_runtime(thread)
 
     async def shutdown(self, *, reason: str = "session_shutdown") -> None:
         """Cancel and drain every resource owned by this websocket session."""
@@ -1828,6 +1834,10 @@ class SessionLifecycle:
                 task.result()
             if pending:
                 raise RuntimeError(f"Session {self._session.session_id} still owns {len(pending)} closing model adapter(s)")
+        if self._session.ws_manager is None:
+            for thread in self._session.execution_contexts.thread_runtimes():
+                await thread.close_environments()
+                self._session.execution_contexts.release_thread_runtime(thread)
         try:
             await self._session.event_outbox.drain_delivery()
             await self._session.event_outbox.drain_persistence()

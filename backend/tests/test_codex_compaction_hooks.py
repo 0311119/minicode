@@ -108,7 +108,7 @@ async def test_real_command_hook_input_uses_bound_model_and_operation_owner(tmp_
 @pytest.mark.parametrize("token_budget", [False, True])
 @pytest.mark.parametrize("stage", ["before", "after"])
 async def test_automatic_stop_preserves_before_or_committed_window_and_emits_actual_warning(tmp_path, token_budget, stage):
-    class Hooks:
+    class Hooks(HookManager):
         def has_hooks(self, event): return True
         async def run_pre_compact(self, **kwargs):
             return HookResult(prevent_continuation=stage == "before", system_message="PRE_WARNING")
@@ -116,18 +116,22 @@ async def test_automatic_stop_preserves_before_or_committed_window_and_emits_act
             assert kwargs == {"trigger": "auto"}
             return HookResult(prevent_continuation=stage == "after", system_message="POST_WARNING")
     state = AgentState(user_message="existing work")
-    if token_budget:
-        context = window_builder(WindowModel([]), tmp_path)
-        context.append_user("old window")
-        context.bind_hook_manager(Hooks())
-        events = [event async for event in run_context_window_compaction(context, state)]
-        compacted = context._context_window_state.window_number
-    else:
-        context = _BudgetCtx(token_usage=900, after_compact_usage=500)
-        context.bind_hook_manager(Hooks())
-        from backend.config import TokenBudget
-        events = [event async for event in manage_context_budget(context, state, TokenBudget(total=1000, response_reserve=150), [])]
-        compacted = context.compact_calls
+    hooks = Hooks()
+    try:
+        if token_budget:
+            context = window_builder(WindowModel([]), tmp_path)
+            context.append_user("old window")
+            context.bind_hook_manager(hooks)
+            events = [event async for event in run_context_window_compaction(context, state)]
+            compacted = context._context_window_state.window_number
+        else:
+            context = _BudgetCtx(token_usage=900, after_compact_usage=500)
+            context.bind_hook_manager(hooks)
+            from backend.config import TokenBudget
+            events = [event async for event in manage_context_budget(context, state, TokenBudget(total=1000, response_reserve=150), [])]
+            compacted = context.compact_calls
+    finally:
+        await hooks.finalize_async_hooks()
     assert compacted == (0 if stage == "before" else 1)
     assert state.stopped_reason == "interrupted" and state.terminal_status == "cancelled"
     assert events[0].type == "system_notice" and events[0].data["content"] == "PRE_WARNING"

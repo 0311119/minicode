@@ -16,7 +16,8 @@ from backend.async_cleanup import to_thread_cancel_safe
 
 
 @asynccontextmanager
-async def capture_workspace_execution(session, conversation_id: str, *, environment_id: str | None = None):
+async def capture_workspace_execution(session, conversation_id: str, *, environment_id: str | None = None,
+        allow_archived: bool = False):
     """Borrow the receiving conversation's actual thread environment owner."""
     from backend.agent.environment_runtime import capture_conversation_environments
     from backend.agent.environment_selection import bind_tool_execution_environment, close_tool_execution_environment, select_turn_environment
@@ -34,7 +35,7 @@ async def capture_workspace_execution(session, conversation_id: str, *, environm
     conversation = await asyncio.to_thread(session.conversation_repo.get_conversation_summary, conversation_id)
     if conversation is not None and conversation.permission_mode == "plan":
         conversation = await asyncio.to_thread(session.conversation_repo.get_conversation, conversation_id)
-    if conversation is None or conversation.archived:
+    if conversation is None or conversation.archived and not allow_archived:
         raise HTTPException(404, "The target conversation is not available.")
     permission = session.permission_context_for_conversation(conversation, source="workspace.request")
     config_stack = session.config.config_layer_stack
@@ -230,20 +231,14 @@ def remove_recent_project_payload(path: str) -> dict[str, Any]:
     return {"removed": removed, "path": normalized_path}
 
 
-def resolve_workspace_git_root(path: str, fallback_root: Path) -> Path:
-    fallback_root = fallback_root.resolve()
-    candidate = str(path or "").strip()
-    if candidate:
-        resolved: Path | None = Path(candidate).expanduser()
-        try:
-            resolved = resolved.resolve()
-        except OSError:
-            resolved = None
-        if resolved is not None and resolved.is_dir():
-            if resolved != fallback_root and fallback_root not in resolved.parents:
-                raise HTTPException(status_code=400, detail="Git path is outside workspace root.")
-            return resolved
-    return fallback_root
+def resolve_workspace_git_root(path: str, workspace_root: Path) -> Path:
+    root = workspace_root.resolve()
+    if path:
+        candidate = Path(path).expanduser()
+        root = (candidate if candidate.is_absolute() else root / candidate).resolve()
+    if not root.is_dir():
+        raise HTTPException(status_code=409, detail="Git folder does not exist.")
+    return root
 
 
 def run_ui_git_metadata(root: Path, *args: str, timeout: float = 10) -> subprocess.CompletedProcess[str]:
