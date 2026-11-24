@@ -154,5 +154,6 @@
   "停止并归档 {count} 个聊天？": "Stop and archive {count} chats?",
   "归档会停止所有正在进行的工作。你可以稍后在设置中恢复已归档的聊天。": "Archiving will stop any ongoing work. You can restore the chats later in settings.",
   "已归档 {count} 个优先聊天": "Archived {count} priority chats",
-  "已归档 {successCount} 个优先聊天；{failedCount} 个无法归档": "Archived {successCount} priority chats; {failedCount} couldn't be archived"
+  "已归档 {successCount} 个优先聊天；{failedCount} 个无法归档": "Archived {successCount} priority chats; {failedCount} couldn't be archived",
+  "清除已读聊天": "Clear read chats"
 }

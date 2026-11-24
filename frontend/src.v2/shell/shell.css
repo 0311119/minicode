@@ -1696,5 +1696,6 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
 /* Codex bell badge reads the accent icon colour. */
 .mc-sidebar-left { --accent-icon: var(--accent-primary); }
 /* Activity title row: Codex keeps the activity view options at the trailing edge. */
-.mc-sidebar-project-heading.mc-sidebar-activity-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline-end: 4px; }
+.mc-sidebar-project-heading.mc-sidebar-activity-heading { display: flex; align-items: center; gap: 4px; padding-inline-end: 4px; }
+.mc-sidebar-activity-heading > .mc-sidebar-project-label { flex: 1; min-width: 0; }
 .mc-sidebar-activity-heading > .mc-sidebar-activity-options { --mc-icon-button-size: 24px; flex: none; }

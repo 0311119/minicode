@@ -36,6 +36,7 @@ import { projectExecutionRoot, projectOwnsWorkspace } from "../lib/project-regis
 import { ProjectMarkerIcon } from "../components/ProjectMarker";
 import { fromMarkdown, markdownNodeText } from "../lib/markdown";
 import { setConversationArchived } from "../chat/archiveConversation";
+import { EraserBadge } from "../lib/codex-source-icons";
 import { ActivityViewOptions, readActivityViewOptions, writeActivityViewOptions, type ActivityViewOptionsState } from "./ActivityViewOptions";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { useSidebarSections, type SidebarSection } from "../protocol/thread-metadata";
@@ -436,6 +437,17 @@ export const ConversationsTab = memo(function ConversationsTab({
       .slice(0, recentLimit).map((conversation) => ({ ...conversation, treeDepth: 0 }));
   }, [filtered, recentLimit, sidebarOrder, sidebarSortMode, sectionByThread]);
   const [activityOptions, setActivityOptions] = useState(readActivityViewOptions);
+  // Codex keeps an activity snapshot: chats that were priority stay there after being read
+  // until "清除已读聊天" (or reopening the view) drops the ones that no longer need attention.
+  const needsPriority = (conversation: { sessionStatus?: string; hasUnreadTurn?: boolean }) =>
+    conversation.sessionStatus !== "idle" || Boolean(conversation.hasUnreadTurn);
+  const livePriorityKey = activityView ? filtered.filter(needsPriority).map(conversation => conversation.id).join("\n") : "";
+  const [retainedPriority, setRetainedPriority] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    const live = livePriorityKey ? livePriorityKey.split("\n") : [];
+    if (!activityView) setRetainedPriority(previous => previous.size ? new Set() : previous);
+    else setRetainedPriority(previous => live.every(id => previous.has(id)) ? previous : new Set([...previous, ...live]));
+  }, [activityView, livePriorityKey]);
   const changeActivityOptions = useCallback((options: ActivityViewOptionsState) => {
     writeActivityViewOptions(options);
     setActivityOptions(options);
@@ -452,8 +464,8 @@ export const ConversationsTab = memo(function ConversationsTab({
     const yesterdayGroup: ActivityGroup = { key: "yesterday", label: tr("昨天"), items: [] };
     const earlierGroup: ActivityGroup = { key: "earlier", label: tr("更早"), items: [] };
     // Codex priority: unread, running or waiting for a reply.
-    const priority = (conversation: { sessionStatus?: string; hasUnreadTurn?: boolean }) => activityOptions.priority
-      && (conversation.sessionStatus !== "idle" || Boolean(conversation.hasUnreadTurn));
+    const priority = (conversation: { id: string; sessionStatus?: string; hasUnreadTurn?: boolean }) => activityOptions.priority
+      && (needsPriority(conversation) || retainedPriority.has(conversation.id));
     const ordered = filtered.filter(conversation => activityOptions.scheduled || conversation.threadSource !== "automation").sort((a, b) =>
       Number(priority(b)) - Number(priority(a))
       || new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
@@ -474,9 +486,10 @@ export const ConversationsTab = memo(function ConversationsTab({
       } else earlierGroup.items.push(item);
     }
     return [priorityGroup, pinnedGroup, todayGroup, yesterdayGroup, ...days.values(), earlierGroup].filter((group) => group.items.length > 0);
-  }, [activityView, filtered, recentLimit, tr, locale, activityOptions]);
+  }, [activityView, filtered, recentLimit, tr, locale, activityOptions, retainedPriority]);
   const activityUnread = activityGroups.flatMap(group => group.items).filter(conversation => conversation.hasUnreadTurn && conversation.readState);
   const activityPriority = activityGroups.find(group => group.key === "priority")?.items ?? [];
+  const hasReadPriority = activityPriority.some(conversation => !needsPriority(conversation));
   const archivePriorityChats = async () => {
     const count = activityPriority.length;
     const running = activityPriority.some(conversation => conversation.sessionStatus !== "idle");
@@ -882,6 +895,9 @@ export const ConversationsTab = memo(function ConversationsTab({
           canMarkAllRead={activityUnread.length > 0} canArchive={activityPriority.length > 0}
           onMarkAllRead={() => { for (const conversation of activityUnread) setReadState(conversation.id, false, conversation.readState!.revision); }}
           onArchive={() => { void archivePriorityChats(); }} />
+        {hasReadPriority && <button type="button" className="btn-ghost mc-icon-button mc-sidebar-activity-options" aria-label={tr("清除已读聊天")}
+          title={tr("清除已读聊天")} onClick={() => setRetainedPriority(new Set(livePriorityKey ? livePriorityKey.split("\n") : []))}>
+          <EraserBadge size={16} aria-hidden="true" /></button>}
       </div>}
       <div
         ref={listRef}

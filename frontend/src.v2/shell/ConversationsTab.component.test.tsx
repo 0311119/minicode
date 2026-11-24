@@ -653,6 +653,22 @@ describe('ConversationsTab project navigation', () => {
     localStorage.removeItem('minicode.sidebar.activityOptions')
   })
 
+  it('keeps read priority chats until the Codex clear read chats action', () => {
+    localStorage.removeItem('minicode.sidebar.activityOptions')
+    const today = new Date().toISOString()
+    useAppStore.setState({ conversationId: null, conversationStreaming: {}, conversations: [
+      { id: 'unread', title: 'Unread chat', updatedAt: today, hasUnreadTurn: true },
+    ] })
+    render(<ConversationsTab conversationId="" activityView onSetConfirmDialog={vi.fn()} />)
+    expect(within(screen.getByRole('region', { name: '优先事项' })).getByText('Unread chat')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '清除已读聊天' })).toBeNull()
+    act(() => useAppStore.setState({ conversations: [{ id: 'unread', title: 'Unread chat', updatedAt: today, hasUnreadTurn: false }] }))
+    expect(within(screen.getByRole('region', { name: '优先事项' })).getByText('Unread chat')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '清除已读聊天' }))
+    expect(screen.queryByRole('region', { name: '优先事项' })).toBeNull()
+    expect(within(screen.getByRole('region', { name: '今天' })).getByText('Unread chat')).toBeTruthy()
+  })
+
   it('marks activity chats read and archives priority chats after the Codex confirmation', async () => {
     localStorage.removeItem('minicode.sidebar.activityOptions')
     const outbox = await import('../protocol/ws-outbox')
