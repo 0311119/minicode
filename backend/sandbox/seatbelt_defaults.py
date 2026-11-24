@@ -1,5 +1,43 @@
 """Codex system runtime rules for the macOS ``:minimal`` profile."""
 
+MACOS_MACH_LOOKUP_DEFAULTS = r"""; Allow IPC to core directory, DNS, TLS, preferences, logging, and system agents.
+(allow mach-lookup
+  (global-name "com.apple.CoreServices.coreservicesd")
+  (global-name "com.apple.DiskArbitration.diskarbitrationd")
+  (global-name "com.apple.FSEvents")
+  (global-name "com.apple.PowerManagement.control")
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+  (global-name "com.apple.SystemConfiguration.configd")
+  (global-name "com.apple.analyticsd")
+  (global-name "com.apple.analyticsd.messagetracer")
+  (global-name "com.apple.appsleep")
+  (global-name "com.apple.audio.AudioComponentRegistrar")
+  (global-name "com.apple.audio.audiohald")
+  (global-name "com.apple.audio.systemsoundserver")
+  (global-name "com.apple.bsd.dirhelper")
+  (global-name "com.apple.cfprefsd.agent")
+  (global-name "com.apple.cfprefsd.daemon")
+  (global-name "com.apple.coreservices.launchservicesd")
+  (global-name "com.apple.diagnosticd")
+  (global-name "com.apple.distributed_notifications@Uv3")
+  (global-name "com.apple.dt.automationmode.reader")
+  (global-name "com.apple.espd")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.logd.events")
+  (global-name "com.apple.lsd.mapdb")
+  (global-name "com.apple.secinitd")
+  (global-name "com.apple.securityd.xpc")
+  (global-name "com.apple.system.DirectoryService.libinfo_v1")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.trustd")
+  (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.xpc.activity.unmanaged"))
+"""
+
 MACOS_READ_ONLY_PLATFORM_DEFAULTS = r"""; macOS platform defaults included when a split filesystem policy requests `:minimal`.
 
 ; Read access to standard system paths
@@ -109,29 +147,6 @@ MACOS_READ_ONLY_PLATFORM_DEFAULTS = r"""; macOS platform defaults included when 
 (allow iokit-open
   (iokit-registry-entry-class "RootDomainUserClient"))
 
-; macOS Standard library queries opendirectoryd at startup
-(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
-
-; Allow IPC to analytics, logging, trust, and other system agents.
-(allow mach-lookup
-  (global-name "com.apple.analyticsd")
-  (global-name "com.apple.analyticsd.messagetracer")
-  (global-name "com.apple.appsleep")
-  (global-name "com.apple.bsd.dirhelper")
-  (global-name "com.apple.diagnosticd")
-  (global-name "com.apple.dt.automationmode.reader")
-  (global-name "com.apple.espd")
-  (global-name "com.apple.logd")
-  (global-name "com.apple.logd.events")
-  (global-name "com.apple.secinitd")
-  (global-name "com.apple.system.DirectoryService.libinfo_v1")
-  (global-name "com.apple.system.logger")
-  (global-name "com.apple.system.notification_center")
-  (global-name "com.apple.system.opendirectoryd.membership")
-  (global-name "com.apple.trustd")
-  (global-name "com.apple.trustd.agent")
-  (global-name "com.apple.xpc.activity.unmanaged"))
-
 ; Allow IPC to the syslog socket for logging.
 (allow network-outbound (literal "/private/var/run/syslog"))
 
@@ -142,11 +157,6 @@ MACOS_READ_ONLY_PLATFORM_DEFAULTS = r"""; macOS platform defaults included when 
 ; Regulatory domain support.
 (allow file-read*
   (literal "/private/var/db/eligibilityd/eligibility.plist"))
-
-; Audio and power management services.
-(allow mach-lookup (global-name "com.apple.audio.audiohald"))
-(allow mach-lookup (global-name "com.apple.audio.AudioComponentRegistrar"))
-(allow mach-lookup (global-name "com.apple.PowerManagement.control"))
 
 ; Allow reading the minimum system runtime so exec works.
 (allow file-read-data (subpath "/bin"))

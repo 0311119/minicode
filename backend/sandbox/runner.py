@@ -35,7 +35,7 @@ from backend.sandbox.policy import (
     SandboxEnforcement,
     SandboxPolicy,
 )
-from backend.sandbox.seatbelt_defaults import MACOS_READ_ONLY_PLATFORM_DEFAULTS
+from backend.sandbox.seatbelt_defaults import MACOS_MACH_LOOKUP_DEFAULTS, MACOS_READ_ONLY_PLATFORM_DEFAULTS
 from backend.sandbox.result import SandboxResult
 from backend.subprocesses import (
     SubprocessOutputLimitError,
@@ -522,6 +522,13 @@ class SandboxRunner:
                     not resolved.full_disk_write, True,
                     deny_read_isolated=True, protected_paths_isolated=_protected_paths_fully_isolated(resolved),
                     reason=reason)
+            if sys.platform == "darwin":
+                if not shutil.which("sandbox-exec") or not _seatbelt_policy_supported(resolved):
+                    return SandboxCapability(False, "seatbelt", False, False,
+                        reason="macOS Seatbelt sandbox is unavailable for this managed network profile")
+                return SandboxCapability(True, "seatbelt",
+                    not resolved.full_disk_write, True,
+                    deny_read_isolated=True, protected_paths_isolated=_protected_paths_fully_isolated(resolved))
             if sys.platform != "win32":
                 return SandboxCapability(False, "unavailable", False, False,
                     reason="Local managed network routing is implemented only for the elevated Windows sandbox")
@@ -2301,7 +2308,7 @@ def _seatbelt_profile(
     rules.append("(allow process-fork)")
     rules.append('(allow file-write-data (require-all (path "/dev/null") (vnode-type CHARACTER-DEVICE)))')
     rules.append("(allow sysctl-read)")
-    rules.append("(allow mach-lookup)")
+    rules.append(MACOS_MACH_LOOKUP_DEFAULTS)
     if resolved.root_read_baseline:
         rules.append("(allow file-read*)")
     elif resolved.include_platform_defaults:
@@ -2331,9 +2338,42 @@ def _seatbelt_profile(
             patterns.add(canonical)
         for candidate in sorted(patterns):
             regex = _seatbelt_regex_for_unreadable_glob(candidate).replace('"', '\\"')
-            rules.append(f'(deny file-read* (regex #"{regex}"))')
-            rules.append(f'(deny file-write-unlink (regex #"{regex}"))')
-    if resolved.allow_network:
+            rules.append(f'(deny file-read* file-read-metadata file-write* (regex #"{regex}"))')
+    if resolved.enforce_managed_network:
+        from collections.abc import Mapping
+
+        network = resolved.managed_network if isinstance(resolved.managed_network, Mapping) else {}
+        seen_ports: set[int] = set()
+        for raw_port in network.get("loopbackPorts") or network.get("loopback_ports") or ():
+            if isinstance(raw_port, bool):
+                continue
+            try:
+                port = int(raw_port)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= port <= 65535 and port not in seen_ports:
+                seen_ports.add(port)
+                rules.append(f'(allow network-outbound (remote ip "localhost:{port}"))')
+        if bool(network.get("allowLocalBinding") or network.get("allow_local_binding")):
+            rules.append('(allow network-bind (local ip "localhost:*"))')
+            rules.append('(allow network-inbound (local ip "localhost:*"))')
+            rules.append('(allow network-outbound (remote ip "localhost:*"))')
+        if bool(network.get("dangerouslyAllowAllUnixSockets") or network.get("dangerously_allow_all_unix_sockets")):
+            rules.append("(allow network-outbound (remote unix-socket))")
+            rules.append("(allow network-inbound (local unix-socket))")
+            rules.append("(allow network-bind (local unix-socket))")
+        else:
+            seen_sockets: set[str] = set()
+            for raw_socket in network.get("allowUnixSockets") or network.get("allow_unix_sockets") or ():
+                socket_path = str(raw_socket or "").strip()
+                if not socket_path or "\x00" in socket_path or socket_path in seen_sockets:
+                    continue
+                seen_sockets.add(socket_path)
+                escaped_socket = literal(Path(socket_path))
+                rules.append(f'(allow network-outbound (remote unix-socket (path-literal "{escaped_socket}")))')
+                rules.append(f'(allow network-inbound (local unix-socket (path-literal "{escaped_socket}")))')
+                rules.append(f'(allow network-bind (local unix-socket (path-literal "{escaped_socket}")))')
+    elif resolved.allow_network:
         rules.append("(allow network*)")
     return "\n".join(rules)
 
