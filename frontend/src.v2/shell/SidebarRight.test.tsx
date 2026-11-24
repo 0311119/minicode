@@ -1879,10 +1879,10 @@ describe("SidebarRight activity", () => {
     render(<SidebarRight />);
     fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
     expect(screen.queryByRole("menu")).toBeNull();
-    expect(screen.getByRole("heading", { name: "打开" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Open" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "浏览器" }));
     expect(useAppStore.getState().rightStackTab).toBe("browser");
-    expect(screen.queryByRole("heading", { name: "打开" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Open" })).toBeNull();
     expect(screen.getByText("Diff panel")).toBeTruthy();
   });
 

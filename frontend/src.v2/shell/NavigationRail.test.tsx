@@ -44,7 +44,7 @@ it("routes every global rail destination without borrowing the owner, expanding 
   render(<NavigationRail />);
   const original = useAppStore.getState();
   const rail = screen.getByRole("navigation", { name: "应用导航" });
-  expect(within(rail).getAllByRole("button")).toHaveLength(6);
+  expect(within(rail).getAllByRole("button")).toHaveLength(5);
   expect(screen.queryByRole("button", { name: "代码", exact: true })).toBeNull();
   act(() => useAppStore.setState({ settingsOpen: true }));
   fireEvent.click(within(rail).getByRole("button", { name: "首页" }));
@@ -65,9 +65,10 @@ it("routes every global rail destination without borrowing the owner, expanding 
   act(() => useAppStore.setState({ skillsMarketplaceTab: "skills", skillsMarketplaceReturnTarget: "settings" }));
   fireEvent.click(within(rail).getByRole("button", { name: "插件" }));
   expect(useAppStore.getState()).toMatchObject({ skillsMarketplaceOpen: true, skillsMarketplaceTab: "plugins", skillsMarketplaceReturnTarget: "app" });
-  fireEvent.click(within(rail).getByRole("button", { name: "模型与账号" }));
+  fireEvent.click(within(rail).getByRole("button", { name: "探索" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "模型与账号" }));
   expect(useAppStore.getState()).toMatchObject({ modelsOpen: true, settingsOpen: false, skillsMarketplaceOpen: false });
-  expect(within(rail).getByRole("button", { name: "模型与账号" }).getAttribute("aria-current")).toBe("page");
+  expect(within(rail).getByRole("button", { name: "探索" }).getAttribute("aria-current")).toBe("page");
   fireEvent.click(within(rail).getByRole("button", { name: "探索" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "项目", exact: true }));
   expect(useAppStore.getState()).toMatchObject({ projectsOpen: true, skillsMarketplaceOpen: false, leftSidebarWidth: 0 });

@@ -630,7 +630,7 @@ describe("MainSlots", () => {
   });
 });
 
-it("retains the native overflow menu for a blank title and removes it when the title owns the menu", async () => {
+it("retains the separate native overflow menu when the conversation title changes", async () => {
   useAppStore.setState({ appMode: "cowork", conversationId: "blank-title", pendingConversationSwitchId: null,
     conversations: [{ id: "blank-title", title: "", updatedAt: "today" }], activeConversationDraftId: null,
     messages: [], panelSlots: [{ id: "chat", kind: "chat", focused: true }], rightPanelOpen: false,
@@ -641,6 +641,6 @@ it("retains the native overflow menu for a blank title and removes it when the t
   try {
     expect(await screen.findByRole("button", { name: "聊天操作" })).toBeTruthy();
     act(() => useAppStore.setState({ conversations: [{ id: "blank-title", title: "Named chat", updatedAt: "today" }] }));
-    expect(screen.queryByRole("button", { name: "聊天操作" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "聊天操作" })).toHaveLength(1);
   } finally { view.unmount(); host.remove(); }
 });

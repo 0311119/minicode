@@ -155,5 +155,13 @@
   "归档会停止所有正在进行的工作。你可以稍后在设置中恢复已归档的聊天。": "Archiving will stop any ongoing work. You can restore the chats later in settings.",
   "已归档 {count} 个优先聊天": "Archived {count} priority chats",
   "已归档 {successCount} 个优先聊天；{failedCount} 个无法归档": "Archived {successCount} priority chats; {failedCount} couldn't be archived",
-  "清除已读聊天": "Clear read chats"
+  "清除已读聊天": "Clear read chats",
+  "快捷方式": "Shortcuts",
+  "更多工具和快捷方式选项": "More tools and shortcut options",
+  "固定 {tool}": "Pin {tool}",
+  "取消固定 {tool}": "Unpin {tool}",
+  "移动 {shortcut}": "Move {shortcut}",
+  "在聊天中创建": "Created in chat",
+  "图像": "Image",
+  "打开底部终端": "Open bottom terminal"
 }

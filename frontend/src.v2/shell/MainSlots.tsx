@@ -118,7 +118,7 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
   const taskActions = !home && <>
     <Suspense fallback={null}>
       <LazyLocalEnvironmentActions />
-      {(!nativeTitlebar || !conversationTitle?.trim()) && <LazyChatActionsButton />}
+      <LazyChatActionsButton />
     </Suspense>
     {visibleSlots.some((slot) => slot.kind === "chat") && <Tip content={tr("切换摘要")} delayDuration={250}>
       <button type="button" className="btn-ghost mc-icon-button" aria-label={tr("切换摘要")}

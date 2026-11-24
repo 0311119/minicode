@@ -50,11 +50,11 @@ export function NavigationRail({ onExpandSidebar }: { onExpandSidebar?: () => vo
       <button type="button" title={tr("首页")} aria-label={tr("首页")} aria-current={railDestination === "home" ? "page" : undefined} onClick={() => visitNavigationRoot("home")}><HomeIcon size={20} /></button>
       <button type="button" title={tr("定时任务")} aria-label={tr("定时任务")} aria-current={railDestination === "automations" ? "page" : undefined} onClick={() => visitNavigationRoot("automations")}><AutomationsIcon size={20} /></button>
       <button type="button" title={tr("插件")} aria-label={tr("插件")} aria-current={railDestination === "plugins" ? "page" : undefined} onClick={() => visitNavigationRoot("plugins")}><PluginsIcon size={20} /></button>
-      <button type="button" title={tr("模型与账号")} aria-label={tr("模型与账号")} aria-current={railDestination === "models" ? "page" : undefined} onClick={() => visitNavigationRoot("models")}><Cpu size={20} /></button>
       <div className="mc-navigation-rail-more">
-        <button type="button" title={tr("探索")} aria-label={tr("探索")} aria-current={railDestination === "projects" ? "page" : undefined} aria-haspopup="menu" aria-expanded={Boolean(moreMenu)} onClick={(event) => { const bounds = event.currentTarget.getBoundingClientRect(); setSettingsMenu(null); setMoreMenu(moreMenu ? null : { x: bounds.right + 4, y: bounds.top }); }}><MoreHorizontal size={20} /></button>
+        <button type="button" title={tr("探索")} aria-label={tr("探索")} aria-current={railDestination === "projects" || railDestination === "models" ? "page" : undefined} aria-haspopup="menu" aria-expanded={Boolean(moreMenu)} onClick={(event) => { const bounds = event.currentTarget.getBoundingClientRect(); setSettingsMenu(null); setMoreMenu(moreMenu ? null : { x: bounds.right + 4, y: bounds.top }); }}><MoreHorizontal size={20} /></button>
         {moreMenu && <ContextMenu position={moreMenu} onClose={() => setMoreMenu(null)} items={[
           { label: tr("项目"), icon: <Folder size={15} />, onClick: () => visitNavigationRoot("projects") },
+          { label: tr("模型与账号"), icon: <Cpu size={16} />, onClick: () => visitNavigationRoot("models") },
         ]} />}
       </div>
     </div>

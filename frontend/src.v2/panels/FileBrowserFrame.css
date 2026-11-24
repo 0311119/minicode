@@ -11,7 +11,7 @@
   .mc-file-browser-toolbar > .mc-tip > .mc-file-browser-control-inline { display:inline-flex; }
   .mc-file-browser-toolbar > .mc-tip > .mc-file-browser-control-overflow { display:none; }
 }
-.mc-file-browser-toolbar > .mc-tip > .mc-file-browser-toggle { border-radius:var(--radius-row,10px); corner-shape:superellipse(1.5); background:transparent; }
+.mc-file-browser-toolbar > .mc-tip > .mc-file-browser-toggle { background:transparent; }
 .mc-file-browser-toolbar > .mc-tip > .mc-file-browser-toggle[aria-pressed=true] { color:var(--app-color-accent-blue,var(--accent-primary)); border:0; box-shadow:inset 0 0 0 .5px color-mix(in srgb,var(--app-color-accent-blue,var(--accent-primary)) 20%,transparent); background:color-mix(in srgb,var(--surface-base) 90%,var(--app-color-accent-blue,var(--accent-primary))); }
 .mc-file-browser-toolbar > .mc-tip > .mc-file-browser-toggle[aria-pressed=true]:hover { background:color-mix(in srgb,var(--surface-base) 85%,var(--app-color-accent-blue,var(--accent-primary))); }
 .mc-file-browser-toolbar > .mc-tip > button:focus-visible { outline:2px solid var(--accent-primary); outline-offset:2px; }

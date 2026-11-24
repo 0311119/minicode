@@ -283,6 +283,8 @@ html[data-theme="dark"] ::selection {
 .mc-header-thread-title[aria-expanded="true"] { background: var(--codex-background-secondary-soft-alpha); }
 .mc-header-thread-title:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 0; }
 .mc-header-thread-title:disabled { opacity: .4; }
+.mc-header-thread-title[data-static="true"] { gap: 16px; padding-inline: 7px 0; -webkit-app-region: drag; }
+.mc-header-thread-title[data-static="true"]:hover { background: transparent; }
 .mc-header-thread-title > .mc-tip { flex-shrink: 0; }
 .mc-header-thread-project { display: flex; align-items: center; flex-shrink: 0; }
 .mc-header-thread-title-text {

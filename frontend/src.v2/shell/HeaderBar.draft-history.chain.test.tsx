@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { HeaderBar } from "./HeaderBar";
+import { ChatActionsButton } from "./ChatActionsButton";
 import { useAppStore, waitComposerDraftRecovery } from "../stores";
 import { emptyComposerDraft, flushComposerDrafts } from "../stores/composer-drafts";
 import { handleSessionEvent } from "../chat/sessionEvents";
@@ -88,16 +89,16 @@ it("returns to an authored local draft and forwards to a real conversation throu
   expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
 });
 
-it("opens the native conversation menu from the whole title and restores keyboard focus", async () => {
+it("keeps the title static and opens the separate conversation menu with keyboard focus restoration", async () => {
   const { container } = render(
-    <HeaderBar nativeTitlebar showConversationTitle leftPanelAvailable leftPanelOpen rightPanelAvailable rightPanelOpen
-      onToggleLeftPanel={() => {}} onToggleRightPanel={() => {}} />,
+    <><HeaderBar nativeTitlebar showConversationTitle leftPanelAvailable leftPanelOpen rightPanelAvailable rightPanelOpen
+      onToggleLeftPanel={() => {}} onToggleRightPanel={() => {}} /><ChatActionsButton /></>,
   );
-  const trigger = screen.getByRole("button", { name: "A", exact: true });
-  expect(trigger.querySelector(".mc-header-thread-title-text")?.textContent).toBe("A");
-  expect(trigger.querySelector('.mc-header-thread-chevron svg')?.getAttribute("viewBox")).toBe("0 0 12 12");
+  expect(container.querySelector(".mc-header-thread-title-text")?.textContent).toBe("A");
+  expect(container.querySelector(".mc-header-thread-chevron")).toBeNull();
   expect(container.querySelectorAll(".mc-header-thread-title")).toHaveLength(1);
-  expect(screen.queryByRole("button", { name: "聊天操作" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "A", exact: true })).toBeNull();
+  const trigger = screen.getByRole("button", { name: "聊天操作" });
   trigger.focus();
   fireEvent.click(trigger);
   const menu = await screen.findByRole("menu");

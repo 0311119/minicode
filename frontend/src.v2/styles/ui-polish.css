@@ -93,6 +93,7 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
     .settings-search input,
     .skills-search input,
     .mc-sidebar-catalog-search input,
+    .mc-new-tab-search-field input,
     .plugin-marketplace-fields input
   ),
   select,

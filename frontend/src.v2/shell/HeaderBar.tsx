@@ -22,7 +22,7 @@ import { getMacTitlebarInset } from "../desktop/platform";
 import { useAppStore } from "../stores";
 import { getConnectionPresentation } from "./connectionPresentation";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
-import { ChatActionsButton } from "./ChatActionsButton";
+import { Folder as SourceFolder } from "../lib/codex-source-icons";
 import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import { pushToast } from "../overlays/ToastContainer";
 import { navigatePageHistory, usePageHistory } from "../lib/page-navigation";
@@ -191,9 +191,10 @@ export const HeaderBar = ({
           }}>{label}</button>)}
         </nav>}
         {nativeTitlebar && showConversationTitle && (conversationTitle || rightPanelOpen) && (
-          conversationTitle?.trim()
-            ? <ChatActionsButton title={conversationTitle} projectName={titleProjectName} />
-            : <span className="mc-header-thread-title">{tr("聊天")}</span>
+          <div className="mc-header-thread-title" data-static="true" title={conversationTitle?.trim() || tr("聊天")}>
+            {titleProjectName && <span className="mc-header-thread-project" title={titleProjectName} aria-hidden="true"><SourceFolder size={16} /></span>}
+            <span className="mc-header-thread-title-text">{conversationTitle?.trim() || tr("聊天")}</span>
+          </div>
         )}
         <span className="mc-header-project-accessible" aria-label={projectName} title={workingDirectory || "MiniCode"} />
         <div className="mc-header-drag-region" onDoubleClick={nativeTitlebar ? undefined : () => desktop()?.windowControls.maximize()} />

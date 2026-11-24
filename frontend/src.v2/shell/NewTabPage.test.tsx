@@ -24,8 +24,42 @@ it("ranks shortcuts by clicks from the last week and reports the choice", () => 
   ]));
   const onSelect = vi.fn();
   render(<NewTabPage actions={actions(false)} onSelect={onSelect} />);
-  expect(screen.getAllByRole("button").map(button => button.textContent)).toEqual(["浏览器", "聊天", "终端", "文件"]);
+  expect(Array.from(document.querySelectorAll(".mc-new-tab-grid > button")).map(button => button.textContent)).toEqual(["浏览器", "聊天", "终端", "文件"]);
   fireEvent.click(screen.getByRole("button", { name: "终端" }));
   expect(onSelect).toHaveBeenCalledExactlyOnceWith("terminal");
   expect(JSON.parse(localStorage.getItem("minicode.newTab.clicks")!).filter((click: { id: string }) => click.id === "terminal")).toHaveLength(1);
+});
+
+it("pins shortcuts from the Codex options menu and the customize mode, then resets", () => {
+  localStorage.removeItem("minicode.newTab.pins");
+  render(<NewTabPage actions={actions(false)} onSelect={vi.fn()} />);
+  const tiles = () => Array.from(document.querySelectorAll(".mc-new-tab-grid > button")).map(button => button.textContent);
+  fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
+  fireEvent.click(screen.getByRole("button", { name: "取消固定 浏览器" }));
+  expect(tiles()).toEqual(["聊天", "终端", "文件"]);
+  const stored = JSON.parse(localStorage.getItem("minicode.newTab.pins")!);
+  expect(stored.pins).toEqual(["sidechat", "terminal", "files"]);
+  expect(stored.order).toEqual(["sidechat", "terminal", "files", "browser", "diff"]);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Customize" }));
+  expect(screen.getByRole("heading", { name: "Customize" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("checkbox", { name: "变更" }));
+  expect(screen.getByRole("checkbox", { name: "变更" }).getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "完成" }));
+  expect(tiles()).toEqual(["聊天", "终端", "文件", "变更"]);
+  fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Reset to default" }));
+  expect(tiles()).toEqual(["聊天", "终端", "文件", "浏览器"]);
+  expect(localStorage.getItem("minicode.newTab.pins")).toBeNull();
+});
+
+it("lists files and images created in this chat and opens the chosen one", () => {
+  const onOpenArtifact = vi.fn();
+  render(<NewTabPage actions={actions(false)} onSelect={vi.fn()} onOpenArtifact={onOpenArtifact} artifacts={[
+    { artifactId: "image-1", title: "pelican.png", kind: "image", generated: true },
+    { artifactId: "file-1", title: "report.md", kind: "file" },
+  ]} />);
+  const section = screen.getByRole("heading", { name: "在聊天中创建" }).closest("section")!;
+  expect(section.textContent).toContain("生成的图像");
+  fireEvent.click(screen.getByRole("button", { name: /report\.md/ }));
+  expect(onOpenArtifact).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ artifactId: "file-1" }));
 });

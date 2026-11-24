@@ -22,7 +22,7 @@ import { createSourceIconFactory } from "../lib/source-icon";
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useAppStore } from "../stores";
-import { openNewBrowserTab } from "../chat/openWebInBrowser";
+import { openNewBrowserTab, openWebInBrowser } from "../chat/openWebInBrowser";
 import { draftWindowOwnerId } from "../stores/draft-window-owner";
 import { RIGHT_SIDEBAR_DEFAULT_WIDTH } from "../stores/shared-helpers";
 import { rightPanelDefaultWidth, rightPanelMaximumWidth, rightPanelWidthFromRatio } from "./right-panel-width";
@@ -32,7 +32,8 @@ import { fileIcon } from "../lib/file-icons";
 import { workspaceFileTabMenuItems } from "./WorkspaceFileTabs";
 import { ContextMenu } from "../components/ContextMenu";
 import { PanelTabStrip } from "./PanelTabStrip";
-import { NewTabPage, type NewTabAction } from "./NewTabPage";
+import { NewTabPage, type NewTabAction, type NewTabArtifact } from "./NewTabPage";
+import { openArtifactPreview } from "../chat/openAttachmentPreview";
 import { BrowserTab } from "../panels/BrowserTab";
 import { TerminalTab } from "../panels/TerminalTab";
 import type { BrowserPanelHandle, BrowserTabSummary } from "../panels/BrowserPanel";
@@ -577,19 +578,50 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   };
   // Codex new tab page: the chosen destination replaces the new tab in place.
   const newTabActions: NewTabAction[] = [
-    { id: "sidechat", title: tr("聊天"), icon: <MessageCirclePlus {...sidebarIconProps} /> },
-    { id: "diff", title: tr("变更"), isDefaultShortcut: Boolean(diffReview || gitChangeCount), icon: <FileDiff {...sidebarIconProps} /> },
-    { id: "terminal", title: tr("终端"), icon: <TerminalSquare {...sidebarIconProps} /> },
-    { id: "files", title: tr("文件"), icon: <OpenFile {...sidebarIconProps} /> },
+    { id: "sidechat", title: tr("侧边聊天"), keyboardShortcut: formatShortcut(shortcutBindings.openSideChat), icon: <MessageCirclePlus {...sidebarIconProps} /> },
+    { id: "diff", title: tr("变更"), keyboardShortcut: formatShortcut(shortcutBindings.toggleDiff), isDefaultShortcut: Boolean(diffReview || gitChangeCount), icon: <FileDiff {...sidebarIconProps} /> },
+    { id: "terminal", title: tr("终端"), keyboardShortcut: formatShortcut(shortcutBindings.terminal), icon: <TerminalSquare {...sidebarIconProps} /> },
+    { id: "files", title: tr("文件"), keyboardShortcut: formatShortcut(shortcutBindings.globalSearch), icon: <OpenFile {...sidebarIconProps} /> },
     { id: "browser", title: tr("浏览器"), icon: <Globe2 {...sidebarIconProps} /> },
+    { id: "bottom-terminal", title: tr("打开底部终端"), menuOnly: true, keyboardShortcut: formatShortcut(shortcutBindings.bottomPanel), icon: <TerminalSquare {...sidebarIconProps} /> },
   ];
+  const chatMessages = useAppStore(s => s.messages);
+  // Codex "在聊天中创建": files and images produced in this chat, newest first.
+  const newTabArtifacts = useMemo<NewTabArtifact[]>(() => {
+    const seen = new Set<string>();
+    return chatMessages.flatMap(message => message.artifacts ?? []).reverse()
+      .filter(artifact => (artifact.kind === "image" || artifact.kind === "file") && !seen.has(artifact.artifactId) && Boolean(seen.add(artifact.artifactId)))
+      .slice(0, 6).map(artifact => ({ artifactId: artifact.artifactId, title: artifact.summary || artifact.artifactId, kind: artifact.kind,
+        mediaType: artifact.mediaType, url: artifact.url, generated: artifact.source === "image_generation" }));
+  }, [chatMessages]);
+  const openNewTabArtifact = (artifact: NewTabArtifact) => {
+    if (!openArtifactPreview({ artifactId: artifact.artifactId, name: artifact.title, kind: artifact.kind, mediaType: artifact.mediaType,
+      conversationId: conversationId || undefined })) return;
+    setOpenTabIds(current => current.filter(value => value !== "newtab"));
+  };
   const chooseNewTabAction = (id: string) => {
+    if (id === "bottom-terminal") {
+      const state = useAppStore.getState();
+      state.setRightPanelExpanded(false);
+      state.openBottomTab("terminal");
+      return;
+    }
     const tab = id as StackTab;
     setOpenTabIds(current => current.includes(tab) ? current.filter(value => value !== "newtab")
       : current.map(value => value === "newtab" ? tab : value));
     if (tab === "sidechat") useAppStore.getState().setRightStackTab("sidechat");
     setActiveTab(tab);
     if (tab === "browser") openNewBrowserTab();
+  };
+  const openNewTabFile = (file: { path: string; name: string }) => {
+    useAppStore.getState().openEditorFile(file.path, file.name, { exact: true });
+    setOpenTabIds(current => current.filter(value => value !== "newtab"));
+  };
+  const openNewTabUrl = (url: string) => {
+    if (!openWebInBrowser(url)) return;
+    setOpenTabIds(current => current.includes("browser") ? current.filter(value => value !== "newtab")
+      : current.map(value => value === "newtab" ? "browser" : value));
+    setActiveTab("browser");
   };
 
   const closeRightPanel = () => {
@@ -932,7 +964,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
               onTabClosed={(id, active) => nativeTabClosed("terminal", id, active)} onLastTabClosed={() => closeOpenTab("terminal")} />
           </Suspense>}
           {panelTab === "files" && <Suspense fallback={<PanelSkeleton kind="inspector" />}><LazyFilesPanel active={ownerVisible && activeTab === "files"} /></Suspense>}
-          {panelTab === "newtab" && <NewTabPage actions={newTabActions} onSelect={chooseNewTabAction} />}
+          {panelTab === "newtab" && <NewTabPage actions={newTabActions} onSelect={chooseNewTabAction} artifacts={newTabArtifacts} onOpenArtifact={openNewTabArtifact}
+            active={ownerVisible && activeTab === "newtab"} onOpenFile={openNewTabFile} onOpenUrl={openNewTabUrl} />}
           {panelTab === "goal" && goalsEnabled && <Suspense fallback={<PanelSkeleton kind="inspector" />}><LazyGoalPanel key={conversationId || ""}
             active={ownerVisible && activeTab === "goal"} onClose={closeGoalEditor} /></Suspense>}
           {panelTab === "tasks" && <ScrollablePanel><ActivityTab /></ScrollablePanel>}
