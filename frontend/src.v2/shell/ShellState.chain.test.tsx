@@ -118,10 +118,10 @@ describe("actual code-mode keyboard routes", () => {
 
   it("toggles the canonical diff surface without adding or removing main slots", () => {
     render(<Harness />);
-    key("D", true);
+    key("G", true);
     expect(useAppStore.getState()).toMatchObject({ rightPanelOpen: true, rightStackTab: "diff" });
     expect(useAppStore.getState().panelSlots.some((slot) => slot.kind === "editor")).toBe(true);
-    key("D", true);
+    key("G", true);
     expect(useAppStore.getState().rightPanelOpen).toBe(false);
   });
 

@@ -73,7 +73,7 @@ describe("shared panel tab presentation", () => {
     expect(row().style.minWidth).toBe("360px");
     pressClose("C");
     view.rerender(strip(["A"]));
-    await waitFor(() => expect(slot("A").style.width).toBe("240px"));
+    await waitFor(() => expect(slot("A").style.width).toBe("168px"));
     expect(locked()).toBe(true);
   });
 
