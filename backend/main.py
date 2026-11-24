@@ -207,10 +207,20 @@ async def lifespan(app: FastAPI):
     try:
         await bootstrap.startup()
         await start_import_sync()
+        warmup_task: asyncio.Task[None] | None = None
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            from backend.services.official_agents_service import get_official_agents_service
+            warmup_task = asyncio.create_task(
+                get_official_agents_service().warm_enabled_connections(),
+                name="official-agents-warmup",
+            )
         logger.info("MiniCode Backend startup complete")
         try:
             yield
         finally:
+            if warmup_task is not None and not warmup_task.done():
+                warmup_task.cancel()
+                await asyncio.gather(warmup_task, return_exceptions=True)
             await stop_import_sync()
             from backend.services.official_agents_service import close_official_agents_service
             await close_official_agents_service()

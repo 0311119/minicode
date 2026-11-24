@@ -34,7 +34,7 @@ it("shows the actual official account and keeps API profile saves in their own s
   mocks.fetch.mockImplementation(async (url: URL | string) => Response.json(String(url).includes("/official-agents/conversations/") ? selection : payload));
   render(<ModelsAccountsPage />);
   await screen.findByText("Work Codex · Native model");
-  expect(screen.getByText("API 默认用于新建 API 对话；当前对话继续使用上方的官方智能体账号。")).toBeTruthy();
+  expect(screen.getByText("保存配置仅更新 API 服务；已登录订阅账号与 API 模型可在输入框模型栏随时切换。")).toBeTruthy();
   fireEvent.click(await screen.findByRole("button", { name: "编辑 Local gateway" }));
   fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
   await waitFor(() => expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
@@ -52,7 +52,7 @@ it("does not label an unread account as an API conversation or apply settings to
   });
   render(<ModelsAccountsPage />);
   await screen.findByText("当前对话账号读取失败");
-  expect(screen.getByText("API 默认用于新建 API 对话；当前对话账号尚未确认，保存仅更新 API 配置。")).toBeTruthy();
+  expect(screen.getByText("当前对话账号尚未确认，保存仅更新 API 配置；已登录账号可在输入框模型栏切换。")).toBeTruthy();
   fireEvent.click(await screen.findByRole("button", { name: "编辑 Local gateway" }));
   fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
   await waitFor(() => expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));

@@ -20,7 +20,6 @@ import { clearDiffCommentScope, getDiffCommentScope, transferDiffComments } from
 import { draftBrowserOwnerId, readBrowserWorkbench, transferDraftBrowserWorkbench } from "./browser-workbench";
 import { transferDraftBrowserRequests } from "../chat/openWebInBrowser";
 import { releaseRetainedInputPreviews } from "../composer/retainedComposerInputs";
-import { readDefaultOfficialAccount, rememberDefaultOfficialAccount } from "../lib/new-conversation";
 
 const selectionRequests = new Map<string, { key: string; controller: AbortController; promise: Promise<boolean>;
   followInvalidation: (fresh: Promise<boolean>) => void }>();
@@ -47,57 +46,68 @@ export const isConversationDraftMaterializing = (
 
 export const newConversationDraftContext = (state: AppStore, workspaceRoot: string, bindWorkspace: boolean,
   options: ConversationDraftOptions = {}): ConversationDraftContext => {
-  const officialAccount = options.officialAccount === undefined ? readDefaultOfficialAccount() : options.officialAccount;
+  const officialAccount = options.officialAccount ?? undefined;
   return {
   id: uniqueMessageId("draft"), workspaceRoot, bindWorkspace, sidebarSectionId: options.sidebarSectionId,
   appMode: options.appMode ?? "cowork", permissionMode: state.permissionMode, permissionEdited: false,
   ...(officialAccount ? { officialAccount: { ...officialAccount } } : {}),
-  modelSelection: { mode: "default" }, selectionLoading: !officialAccount, selectionError: null,
+  modelSelection: { mode: "default" }, selectionLoading: true, selectionError: null,
   preferencesLoading: Boolean(desktop()),
   };
 };
 
-export const draftSelectionView = (context: ConversationDraftContext): Partial<AppStore> => context.officialAccount ? ({
-  permissionMode: context.permissionMode,
-  currentModel: context.officialAccount.model, currentProvider: context.officialAccount.provider,
-  currentProviderId: "", currentProviderBaseUrl: "", currentWireApi: "", effortLevel: "off", modelSelectionMode: "model",
-  defaultModelSelection: null, availableModels: [], availableModelOptions: [], availableModelLabels: {}, modelsSource: "",
-  slashCommands: [], runtimeCapabilities: null,
-}) : ({
-  ...modelSelectionPatch(context.modelProjection),
-  permissionMode: context.permissionMode,
-  ...(context.modelProjection ? { availableModels: context.modelProjection.available_models,
-    availableModelLabels: {}, modelsSource: context.modelProjection.models_source,
+export const draftSelectionView = (context: ConversationDraftContext): Partial<AppStore> => {
+  const base: Partial<AppStore> = context.modelProjection ? {
+    ...modelSelectionPatch(context.modelProjection),
+    permissionMode: context.permissionMode,
+    availableModels: context.modelProjection.available_models,
+    availableModelLabels: {},
+    modelsSource: context.modelProjection.models_source,
     slashCommands: normalizeSlashCommands(context.modelProjection.composer_commands),
-    runtimeCapabilities: { provider_capabilities: context.modelProjection,
-      feature_flags: context.modelProjection.feature_flags, composer_commands: context.modelProjection.composer_commands,
-      permission: { mode: context.permissionMode, available_modes: context.modelProjection.available_permission_modes } } } : {
-    currentModel: "", currentProvider: "", currentProviderId: "", currentProviderBaseUrl: "", currentWireApi: "", effortLevel: "off",
-    modelSelectionMode: context.modelSelection.mode, defaultModelSelection: null,
-    availableModels: [], availableModelOptions: [], availableModelLabels: {}, modelsSource: "", slashCommands: [], runtimeCapabilities: null,
-  }),
-});
+    runtimeCapabilities: {
+      provider_capabilities: context.modelProjection,
+      feature_flags: context.modelProjection.feature_flags,
+      composer_commands: context.modelProjection.composer_commands,
+      permission: { mode: context.permissionMode, available_modes: context.modelProjection.available_permission_modes },
+    },
+  } : {
+    currentModel: "",
+    currentProvider: "",
+    currentProviderId: "",
+    currentProviderBaseUrl: "",
+    currentWireApi: "",
+    effortLevel: "off",
+    modelSelectionMode: context.modelSelection.mode,
+    defaultModelSelection: null,
+    availableModels: [],
+    availableModelOptions: [],
+    availableModelLabels: {},
+    modelsSource: "",
+    slashCommands: [],
+    runtimeCapabilities: null,
+    permissionMode: context.permissionMode,
+  };
+  if (!context.officialAccount) return base;
+  return {
+    ...base,
+    currentModel: context.officialAccount.model,
+    currentProvider: context.officialAccount.provider,
+    currentProviderId: "",
+    currentProviderBaseUrl: "",
+    currentWireApi: "",
+    modelSelectionMode: "model",
+  };
+};
 
 export const refreshConversationDraftSelection = async (requestedId?: string, actualCwd?: string): Promise<boolean> => {
   const id = requestedId ?? useAppStore.getState().activeConversationDraftId;
   if (!id) return false;
   let context = useAppStore.getState().conversationDrafts[id];
   if (!context || context.adopted) return false;
-  if (context.officialAccount) {
-    useAppStore.setState(state => {
-      const latest = state.conversationDrafts[id];
-      if (!latest || latest.adopted || !latest.officialAccount) return state;
-      const next = { ...latest, selectionLoading: false, selectionError: null };
-      return { conversationDrafts: { ...state.conversationDrafts, [id]: next },
-        ...(state.activeConversationDraftId === id ? draftSelectionView(next) : {}) };
-    });
-    return true;
-  }
   if (!context.bindWorkspace && !context.conversationId && desktop()) {
     try { await loadConversationDraftPreferences(id); } catch { return false; }
     context = useAppStore.getState().conversationDrafts[id];
     if (!context || context.adopted) return false;
-    if (context.officialAccount) return true;
   }
   const configCwd = actualCwd ?? context.executionCwd ?? (context.bindWorkspace ? context.workspaceRoot : context.projectlessBase ?? "");
   const key = JSON.stringify([context.workspaceRoot, configCwd, context.modelSelection]);
@@ -172,10 +182,9 @@ export const editConversationDraftOfficialAccount = (account: OfficialDraftAccou
   const context = state.conversationDrafts[id];
   if (state.activeConversationDraftId !== id || !context || context.adopted || context.conversationId || context.materializing) return false;
   const officialAccount = account ? { ...account } : undefined;
-  const next = { ...context, officialAccount, selectionError: null, ...(officialAccount ? { selectionLoading: false } : {}) };
+  const next = { ...context, officialAccount, selectionError: null, ...(context.modelProjection ? { selectionLoading: false } : {}) };
   useAppStore.setState({ conversationDrafts: { ...state.conversationDrafts, [id]: next }, ...draftSelectionView(next) });
-  rememberDefaultOfficialAccount(account);
-  void invalidateConversationDraftSelection(id);
+  if (!context.modelProjection) void invalidateConversationDraftSelection(id);
   return true;
 };
 

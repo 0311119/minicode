@@ -30,7 +30,5 @@ export const currentNewConversationOptions = (state: AppStore): ConversationDraf
   const workspaceRoot = draft ? draft.bindWorkspace ? draft.workspaceRoot : ""
     : conversation ? project ? projectExecutionRoot(project) : conversation.worktreePath || conversation.workspaceRoot || ""
       : state.workingDirectory;
-  const officialAccount = readDefaultOfficialAccount();
-  return { appMode: "cowork", bindWorkspace: Boolean(workspaceRoot), workspaceRoot,
-    ...(officialAccount ? { officialAccount } : {}) };
+  return { appMode: "cowork", bindWorkspace: Boolean(workspaceRoot), workspaceRoot };
 };

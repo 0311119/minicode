@@ -18,7 +18,7 @@ export type OfficialAgentAuthMethod = {
   env_var_names?: string[];
   link?: string;
 };
-export type OfficialAgentModel = { id: string; name: string; description?: string; reasoning_efforts?: string[];
+export type OfficialAgentModel = { id: string; name: string; description?: string; reasoning_efforts?: string[]; default_reasoning_effort?: string;
   /** Opaque native options; not interpreted as reasoning capabilities. */
   parameters?: { id: string; displayName?: string; values: { value: string; displayName?: string }[] }[];
   variants?: { displayName: string; params: { id: string; value: string }[]; isDefault?: boolean; isMaxMode?: boolean }[];
@@ -63,7 +63,8 @@ export function notifyOfficialAccountsChanged() { window.dispatchEvent(new Event
 
 export function isOfficialAccountReady(connection: OfficialAgentConnection) {
   return connection.enabled && connection.can_run && (!connection.state || connection.state === "ready")
-    && connection.operation?.status !== "pending" && connection.auth.status !== "signed_out" && connection.auth.status !== "error";
+    && !(connection.operation?.type === "login" && connection.operation.status === "pending")
+    && connection.auth.status !== "signed_out" && connection.auth.status !== "error";
 }
 
 /** Account queries are independent of the selected chat or workspace. */

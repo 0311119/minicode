@@ -2,13 +2,11 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, RefreshCw, Trash2 } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
-import { workspaceRootsEqual } from "../lib/workspace-path";
-import { getWebSocket } from "../hooks/useWebSocket";
 import { type OfficialAgentConnectionState, notifyOfficialAgentsChanged } from "../hooks/useOfficialAgentSelection";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { openPreferredWebLink } from "../lib/open-preferred-target";
 import { SelectMenu } from "../components/SelectMenu";
-import { ModelBrandIcon } from "../components/ModelBrandIcon";
+import { OfficialAccountIcon } from "../components/OfficialAccountIcon";
 import { showConfirm } from "./DialogService";
 import { OfficialAgentRegistry } from "./OfficialAgentRegistry";
 import "./OfficialAgentsSettings.css";
@@ -36,7 +34,6 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
   const [providers, setProviders] = useState<Provider[]>([]);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [codes, setCodes] = useState<Record<string, string>>({});
-  const [selectedModels, setSelectedModels] = useState<Record<string, string>>({});
   const [editor, setEditor] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const detailsId = useId();
@@ -111,21 +108,6 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
       notifyOfficialAgentsChanged();
     }
   });
-  const useConnection = (connection: OfficialAgentConnection, model: string) => {
-    const owner = useAppStore.getState();
-    const sessionId = getWebSocket()?.sessionId;
-    if (!owner.isConnected || !sessionId) return;
-    return operate(connection.id, async (signal, current) => {
-      const result = await request<{ conversation_id: string }>(`/connections/${encodeURIComponent(connection.id)}/conversations`, {
-        method: "POST", signal, body: JSON.stringify({ workspace_root: owner.workingDirectory, model, session_id: sessionId }),
-      });
-      const latest = useAppStore.getState();
-      if (current() && getWebSocket()?.sessionId === sessionId && result.conversation_id && latest.conversationId === owner.conversationId
-        && latest.activeConversationDraftId === owner.activeConversationDraftId && workspaceRootsEqual(latest.workingDirectory, owner.workingDirectory)) {
-        latest.requestConversationSwitch(result.conversation_id);
-      }
-    });
-  };
   const link = async (url: string) => { try { await openPreferredWebLink(url); } catch (reason) { if (activeRef.current) setError(messageOf(reason)); } };
   const installed = (connection: OfficialAgentConnection) => {
     readOperation.current?.abort(); ++readVersion.current; setLoading(false);
@@ -144,7 +126,10 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
       }
       const result = await request<{ connection: OfficialAgentConnection }>(`/${encodeURIComponent(connection.id)}/login/${encodeURIComponent(operation.id)}/respond`,
         { method: "POST", signal, body: JSON.stringify({ interaction_id: operation.interaction_id, action }) });
-      if (current()) setConnections(rows => rows.map(row => row.id === connection.id ? result.connection : row));
+      if (current()) {
+        setConnections(rows => rows.map(row => row.id === connection.id ? result.connection : row));
+        notifyOfficialAgentsChanged();
+      }
     });
   };
   return <div className="official-agents-settings">
@@ -163,7 +148,7 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
       const provider = providers.find(item => item.id === connection.provider), providerName = provider?.name ?? connection.provider;
       const installationUrl = connection.runtime.installation_url || provider?.installation_url;
       const loginCommand = connection.auth.login_command || provider?.login_command;
-      const selectedModel = connection.models.some(model => model.id === selectedModels[connection.id]) ? selectedModels[connection.id] : connection.models[0]?.id ?? "";
+      const modelSummary = connection.models.length > 0 ? tr("{count} 个模型", { count: connection.models.length }) : "";
       const operationPending = operation?.status === "pending", locked = Boolean(busy) || operationPending;
       const authenticated = connection.auth.status === "signed_in";
       const state = connection.state ?? (!connection.enabled ? "disabled" : operationPending ? "checking"
@@ -175,17 +160,16 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
       const operationKey = operation ? `${connection.id}:${operation.id}` : "";
       const isExpanded = expanded[connection.id] === true;
       const panelId = `${detailsId}-${encodeURIComponent(connection.id)}`;
-      const modelName = connection.models.find(model => model.id === selectedModel)?.name || selectedModel || tr("默认模型");
       const connectionError = operation?.status === "error" ? operation.message || connection.error || connection.auth.message : connection.error || (connection.auth.status === "error" ? connection.auth.message : "");
       return <section key={connection.id} className="settings-group official-agent-card" aria-label={connection.name}>
         <div className="official-agent-summary">
           <button type="button" className="official-agent-disclosure" aria-label={connection.name} aria-expanded={isExpanded} aria-controls={panelId} disabled={busy === connection.id}
             onClick={() => setExpanded(rows => ({ ...rows, [connection.id]: !isExpanded }))}>
-            <ModelBrandIcon provider={providerName} entity="provider" size={16} />
+            <OfficialAccountIcon provider={providerName} name={connection.name} size={16} />
             <span className="official-agent-name">{connection.name}</span>
             {currentConnectionId === connection.id && <span className="official-agent-status">{tr("当前对话")}</span>}
             <span className="official-agent-status">{status}</span>
-            <span className="official-agent-selected-model">{modelName}</span>
+            {modelSummary && <span className="official-agent-selected-model">{modelSummary}</span>}
             <ChevronDown className="official-agent-chevron" size={16} aria-hidden="true" />
           </button>
           <button type="button" role="switch" className="settings-toggle" aria-label={tr("启用 {name}", { name: connection.name })} aria-checked={connection.enabled} data-active={connection.enabled} disabled={locked} onClick={() => void saveConnection(connection.id, endpoint, { enabled: !connection.enabled }, "PUT")}><span /></button>
@@ -208,8 +192,6 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
             {method.type === "terminal" && <><p>{tr("在终端运行以下命令，然后验证连接。")}</p><code>{method.command}</code></>}
             {method.type === "env_var" && <><p>{tr("配置以下环境变量，然后验证连接。")}</p><code>{method.env_var_names?.join(", ")}</code>{method.link && <button type="button" className="settings-action-button" onClick={() => void link(method.link!)}>{tr("配置说明")}</button>}</>}
           </div>)}
-          <div className="settings-row">{connection.models.length > 0 ? <SelectMenu ariaLabel={tr("选择 {name} 的模型", { name: connection.name })} value={selectedModel} className="settings-select" align="end" disabled={locked} onValueChange={model => setSelectedModels(previous => ({ ...previous, [connection.id]: model }))}>{connection.models.map(model => <option key={model.id} value={model.id}>{model.name || model.id}</option>)}</SelectMenu> : <span className="settings-row-description">{tr("默认模型")}</span>}
-            <button type="button" className="settings-action-button" disabled={locked || !connected || !getWebSocket()?.sessionId || !connection.enabled || !connection.can_run} onClick={() => void useConnection(connection, selectedModel)}>{tr("用于新对话")}</button></div>
           {editor === connection.id && <form className="official-agent-editor" onSubmit={event => { event.preventDefault(); void saveConnection(connection.id, endpoint, { name: draft.name, binary_path: draft.binary_path,
             ...(connection.provider === "acp" ? { arguments: draft.arguments.split(/\r?\n/).filter(value => value.length > 0) } : {}) }, "PUT", true); }}>
             <label><span>{tr("名称")}</span><input className="settings-input" aria-label={tr("账号名称")} value={draft.name} disabled={locked} onChange={event => setDrafts(previous => ({ ...previous, [connection.id]: { ...draft, name: event.target.value } }))} /></label>

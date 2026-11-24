@@ -131,7 +131,7 @@ it("shows the bound account separately from whether its connection is enabled", 
   render(<OfficialAgentsSettings active currentConnectionId="account-1" />); await expandAccount();
   expect(screen.getByText("当前对话")).toBeTruthy();
   expect(screen.getByText("已停用")).toBeTruthy();
-  expect(screen.getByRole("button", { name: "用于新对话" })).toHaveProperty("disabled", true);
+  expect(screen.queryByRole("button", { name: "用于新对话" })).toBeNull();
   expect(screen.getByRole("switch", { name: "启用 Work account" })).toHaveProperty("ariaChecked", "false");
 });
 
@@ -143,24 +143,6 @@ it("keeps unknown server failures visible without claiming sign-in success", asy
   expect(screen.queryByText("已登录")).toBeNull();
 });
 
-it.each([false, true])("starts a server-owned official conversation and fences a late response (deactivate=%s)", async deactivate => {
-  let finish!: (response: Response) => void;
-  const ready = { ...connection, can_run: true, models: [{ id: "official-model-id", name: "Official model" }] };
-  fixture.fetch.mockImplementation(async (_url, init) => init?.method === "POST" ? new Promise<Response>(resolve => { finish = resolve; }) : response({ providers, connections: [ready] }));
-  useAppStore.setState({ conversationId: "original-chat", activeConversationDraftId: null, workingDirectory: "/original-workspace", draft: "Retain until the new chat is acknowledged" });
-  const switchConversation = vi.spyOn(useAppStore.getState(), "requestConversationSwitch").mockImplementation(() => {});
-  const view = render(<OfficialAgentsSettings active />);
-  await expandAccount();
-  fireEvent.click(await screen.findByRole("button", { name: "用于新对话" }));
-  expect(writes()).toHaveLength(1);
-  expect(writes()[0][0].pathname).toBe("/api/official-agents/connections/account-1/conversations");
-  expect(JSON.parse(writes()[0][1].body)).toEqual({ workspace_root: "/original-workspace", model: "official-model-id", session_id: "official-session" });
-  if (deactivate) view.rerender(<OfficialAgentsSettings active={false} />);
-  await act(async () => finish(response({ conversation_id: "server-created-chat" })));
-  if (deactivate) expect(switchConversation).not.toHaveBeenCalled();
-  else expect(switchConversation).toHaveBeenCalledExactlyOnceWith("server-created-chat");
-});
-
 it("uses server run eligibility for terminal agents and never presents a browser login for them", async () => {
   fixture.fetch.mockResolvedValue(response({ providers: [{ ...providers[0], login_mode: "terminal", login_command: "fixture auth login" }],
     connections: [{ ...connection, can_run: false, models: [{ id: "listed-model", name: "Listed model" }] }] }));
@@ -168,32 +150,7 @@ it("uses server run eligibility for terminal agents and never presents a browser
   await expandAccount();
   await screen.findByText("fixture auth login");
   expect(screen.queryByRole("button", { name: "登录", exact: true })).toBeNull();
-  expect(screen.getByRole("button", { name: "用于新对话" })).toHaveProperty("disabled", true);
-});
-
-it("starts with the official default when the runtime is runnable without a model catalog", async () => {
-  fixture.fetch.mockImplementation(async (_url, init) => init?.method === "POST"
-    ? response({ conversation_id: "official-default-chat" })
-    : response({ providers, connections: [{ ...connection, can_run: true, models: [] }] }));
-  useAppStore.setState({ conversationId: "original-chat", activeConversationDraftId: null, workingDirectory: "/original-workspace" });
-  const switchConversation = vi.spyOn(useAppStore.getState(), "requestConversationSwitch").mockImplementation(() => {});
-  render(<OfficialAgentsSettings active />);
-  await expandAccount();
-  const start = await screen.findByRole("button", { name: "用于新对话" });
-  expect(start).toHaveProperty("disabled", false);
-  expect(within(screen.getByRole("button", { name: "Work account", exact: true })).getByText("默认模型")).toBeTruthy();
-  fireEvent.click(start);
-  await waitFor(() => expect(switchConversation).toHaveBeenCalledExactlyOnceWith("official-default-chat"));
-  expect(JSON.parse(writes()[0][1].body)).toEqual({ workspace_root: "/original-workspace", model: "", session_id: "official-session" });
-});
-
-it("requires the real websocket session before creating an official conversation", async () => {
-  fixture.socket.sessionId = undefined;
-  fixture.fetch.mockResolvedValue(response({ providers, connections: [{ ...connection, can_run: true, models: [{ id: "listed-model", name: "Listed model" }] }] }));
-  render(<OfficialAgentsSettings active />);
-  await expandAccount();
-  expect(await screen.findByRole("button", { name: "用于新对话" })).toHaveProperty("disabled", true);
-  expect(writes()).toHaveLength(0);
+  expect(screen.queryByRole("button", { name: "用于新对话" })).toBeNull();
 });
 
 it("polls a pending native operation only while the page is active", async () => {
@@ -241,21 +198,29 @@ it("uses declared native auth methods and keeps terminal and environment setup e
 });
 
 it.each([false, true])("sends URL consent only after an explicit successful browser open (failure=%s)", async failOpen => {
+  const changed = vi.fn();
+  window.addEventListener("official-agents:connections-changed", changed);
   const pending = { ...connection, operation: { id: "native-operation", type: "login", status: "pending",
     requires_consent: true, interaction_id: "interaction-one", authorization_url: "https://fixture.example/auth" } };
   fixture.fetch.mockImplementation(async (_url, init) => response(init?.method === "POST" ? { connection: pending }
     : { providers: [{ ...providers[0], login_mode: "native" }], connections: [pending] }));
   fixture.open.mockImplementation(async () => { if (failOpen) throw new Error("Browser could not open"); });
   render(<OfficialAgentsSettings active />); await screen.findByRole("button", { name: "打开并继续" });
+  changed.mockClear();
   expect(fixture.open).not.toHaveBeenCalled(); expect(writes()).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", { name: "打开并继续" }));
   await waitFor(() => expect(fixture.open).toHaveBeenCalledExactlyOnceWith("https://fixture.example/auth"));
-  if (failOpen) { await screen.findByText("Browser could not open"); expect(writes()).toHaveLength(0); }
-  else {
+  if (failOpen) {
+    await screen.findByText("Browser could not open");
+    expect(writes()).toHaveLength(0);
+    expect(changed).not.toHaveBeenCalled();
+  } else {
     await waitFor(() => expect(writes()).toHaveLength(1));
     expect(writes()[0][0].pathname).toBe("/api/official-agents/account-1/login/native-operation/respond");
     expect(JSON.parse(writes()[0][1].body)).toEqual({ interaction_id: "interaction-one", action: "accept" });
+    await waitFor(() => expect(changed).toHaveBeenCalled());
   }
+  window.removeEventListener("official-agents:connections-changed", changed);
 });
 
 
@@ -264,7 +229,7 @@ it("keeps account rows collapsed until requested and preserves edits across coll
   render(<OfficialAgentsSettings active />);
   const row = await screen.findByRole("button", { name: "Work account", exact: true });
   expect(row.getAttribute("aria-expanded")).toBe("false");
-  expect(within(row).getByText("Model One")).toBeTruthy();
+  expect(within(row).getByText("1 个模型")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "编辑", exact: true })).toBeNull();
   expect(writes()).toHaveLength(0);
   fireEvent.click(row);

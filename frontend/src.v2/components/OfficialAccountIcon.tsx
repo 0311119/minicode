@@ -1,4 +1,5 @@
 import type { CSSProperties } from "react";
+import "./BrandIcon.css";
 import codexIcon from "@lobehub/icons-static-svg/icons/codex.svg?url";
 import antigravityIcon from "@lobehub/icons-static-svg/icons/antigravity-color.svg?url";
 import claudeIcon from "@lobehub/icons-static-svg/icons/claude-color.svg?url";
@@ -19,8 +20,18 @@ export function OfficialAccountIcon({ provider, name, size = 16, className }: { 
   const brand = brands[provider];
   const style: CSSProperties = { width: size, height: size, flex: "0 0 auto", display: "inline-flex", alignItems: "center", justifyContent: "center" };
   return <span className={className} style={style} aria-hidden="true" data-official-account-brand={provider}>
-    {brand?.color ? <img src={brand.asset} alt="" width={size} height={size} style={{ objectFit: "contain" }} />
-      : brand ? <span style={{ width: size, height: size, background: "currentColor", mask: `url(${brand.asset}) center / contain no-repeat`, WebkitMask: `url(${brand.asset}) center / contain no-repeat` }} />
-      : <span style={{ fontSize: Math.max(10, size * 0.65), fontWeight: 600 }}>{(name || provider).slice(0, 2)}</span>}
+    {brand ? (
+      <img
+        src={brand.asset}
+        alt=""
+        width={size}
+        height={size}
+        className="brand-icon-image"
+        data-icon-kind={brand.color ? "color" : "mono"}
+        style={{ objectFit: "contain" }}
+      />
+    ) : (
+      <span style={{ fontSize: Math.max(10, size * 0.65), fontWeight: 600 }}>{(name || provider).slice(0, 2)}</span>
+    )}
   </span>;
 }

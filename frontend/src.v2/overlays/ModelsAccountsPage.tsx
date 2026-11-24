@@ -115,9 +115,9 @@ export const ModelsAccountsPage = memo(function ModelsAccountsPage() {
         </section>
         <section className="settings-group" aria-label={t("API 服务")}><h2 className="settings-group-title">{t("API 服务")}</h2>
         <p className="settings-section-description">{t(binding
-          ? "API 默认用于新建 API 对话；当前对话继续使用上方的官方智能体账号。"
-          : conversationId && (!official.selection || official.error) ? "API 默认用于新建 API 对话；当前对话账号尚未确认，保存仅更新 API 配置。"
-          : "设为 API 默认用于新建 API 对话；保存配置也会应用到当前 API 对话。")}</p>
+          ? "保存配置仅更新 API 服务；已登录订阅账号与 API 模型可在输入框模型栏随时切换。"
+          : conversationId && (!official.selection || official.error) ? "当前对话账号尚未确认，保存仅更新 API 配置；已登录账号可在输入框模型栏切换。"
+          : "设为默认 API 服务；保存配置会应用到当前 API 对话，授权的订阅模型可直接从输入框切换。")}</p>
         {loadState === "error" && <div className="settings-load-state" data-tone="danger" role="alert">
           {!payload && <span className="settings-load-state-icon" aria-hidden="true"><ServerOff /></span>}
           <div className="settings-load-state-copy"><strong>{t(payload ? "模型设置刷新失败，编辑草稿已保留" : "模型设置暂时不可用")}</strong>

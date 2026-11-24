@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { NavigationRail } from "./NavigationRail";
 import { useAppStore } from "../stores";
 import type { DesktopPetState } from "../desktop/runtime";
-import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
+import { DEFAULT_SHORTCUT_BINDINGS, formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { closeAutomations, getAutomationsPageState } from "../lib/automations-navigation";
 
 const fixture = vi.hoisted(() => {
@@ -117,7 +117,7 @@ it("shows the configured Settings shortcut and updates it while the profile is o
   useAppStore.setState({ shortcutBindings: { ...useAppStore.getState().shortcutBindings, settings: ["Ctrl+Alt+S"] } });
   render(<NavigationRail />); openProfile();
   const settings = screen.getByRole("menuitem", { name: /^设置/ });
-  expect(settings.textContent).toBe("设置Ctrl + Alt + S");
+  expect(settings.textContent).toBe(`设置${formatShortcutForDisplay(["Ctrl+Alt+S"])}`);
   expect(settings.querySelector('[data-menu-source-icon="settings"]')).toBeTruthy();
   act(() => useAppStore.setState({ shortcutBindings: { ...useAppStore.getState().shortcutBindings, settings: [] } }));
   expect(settings.textContent).toBe("设置");

@@ -18,11 +18,11 @@ import { useComposerPlugins } from "../composer/useComposerPlugins";
 import { MenuSourceIcon } from "../lib/menu-source-icons";
 import { BrandIcon } from "../components/BrandIcon";
 import { pluginAssetResourceUrlWithToken } from "../protocol/api";
-import { formatShortcut } from "../lib/keyboard-shortcuts";
+import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { currentNewConversationOptions } from "../lib/new-conversation";
 import { visitNavigationRoot } from "../lib/page-navigation";
 import { SidebarSearchIcon } from "./SidebarSearchIcon";
-import { AccountRailAvatar, AccountSubscriptionPanel } from "./AccountMenu";
+import { AccountRailAvatar, useAccountSubscriptionMenuItems } from "./AccountMenu";
 import "./ShellMenus.css";
 
 const ACTIVITY_VIEW_KEY = "minicode.sidebar.activityView";
@@ -49,6 +49,7 @@ export const SidebarLeft = ({
   const globalSearchEnabled = capabilityFeatureEnabled(runtimeCapabilities, "global_search", true);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState>(null);
   const [profileMenu, setProfileMenu] = useState<{ x: number; y: number } | null>(null);
+  const accountMenuItems = useAccountSubscriptionMenuItems(() => setProfileMenu(null));
   const [catalogQuery, setCatalogQuery] = useState<string | null>(null);
   const catalogSearchTrigger = useRef<HTMLButtonElement>(null);
   const catalogSearchInput = useRef<HTMLInputElement>(null);
@@ -167,10 +168,10 @@ export const SidebarLeft = ({
         }}><AccountRailAvatar size={18} /><span>MiniCode</span></button>
       </div>}
       {isOpen && !withGlobalRail && profileMenu && <ContextMenu position={profileMenu} anchor={profileTrigger.current!} returnFocusTo={profileTrigger.current!}
-        side="top" align="start" style={{ width: Math.max(276, sidebarRef.current!.getBoundingClientRect().width - 16) }} onClose={() => setProfileMenu(null)} items={[
-        { label: tr("订阅账号"), content: <AccountSubscriptionPanel onCloseMenu={() => setProfileMenu(null)} /> },
+        side="top" align="start" style={{ width: Math.max(228, sidebarRef.current!.getBoundingClientRect().width - 16) }} onClose={() => setProfileMenu(null)} items={[
+        ...accountMenuItems,
         { label: "", separator: true },
-        { label: tr("设置"), icon: <MenuSourceIcon kind="settings" />, shortcut: formatShortcut(settingsShortcut), onClick: () => navigate(() => { useAppStore.getState().setSettingsTab("general"); toggleSettings(); }) },
+        { label: tr("设置"), icon: <MenuSourceIcon kind="settings" />, shortcut: formatShortcutForDisplay(settingsShortcut), onClick: () => navigate(() => { useAppStore.getState().setSettingsTab("general"); toggleSettings(); }) },
         { label: "", separator: true },
         { label: tr("帮助"), icon: <MenuSourceIcon kind="help" />, alignToParentBottom: true, submenuClassName: "mc-profile-help-menu", submenu: [
           { label: tr("新增内容"), icon: <MenuSourceIcon kind="whats-new" />, onClick: () => { void openPreferredWebLink("https://developers.openai.com/codex/changelog"); } },

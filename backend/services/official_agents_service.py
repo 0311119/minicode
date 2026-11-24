@@ -160,7 +160,7 @@ class OfficialAgentsService:
             and auth.get("status") not in {"signed_out", "error"} and supports_execution(row["provider"]))
         if not row["enabled"]:
             state = "disabled"
-        elif operation.get("status") == "pending":
+        elif operation.get("status") == "pending" and not can_run:
             state = "checking"
         elif runtime is not None and not runtime.get("available"):
             state = "not_installed"
@@ -475,12 +475,34 @@ class OfficialAgentsService:
 
     def _start_operation(self, connection_id: str, kind: str, method_id: str | None = None, *, connect=False) -> dict:
         operation_id = uuid.uuid4().hex
-        self._publish(connection_id, error=None, probe_succeeded=False, operation={"id": operation_id, "type": kind,
+        previously_ready = bool(kind == "refresh" and self._snapshots.get(connection_id, {}).get("probe_succeeded"))
+        self._publish(connection_id, error=None, probe_succeeded=previously_ready, operation={"id": operation_id, "type": kind,
             "status": "pending", "started_at": int(time.time() * 1000)})
         task = asyncio.create_task(self._perform(connection_id, operation_id, kind, method_id, connect=connect),
             name=f"official-agent-{kind}:{connection_id}")
         self._tasks[connection_id] = task
         return self.get_connection(connection_id)
+
+    async def warm_enabled_connections(self) -> None:
+        """Background-probe enabled connections at startup so signed-in accounts do not stay unverified."""
+        if self._closed:
+            return
+        try:
+            rows = self._read()
+        except OfficialAgentError:
+            return
+        for row in rows:
+            if self._closed:
+                break
+            if not row.get("enabled"):
+                continue
+            connection_id = row["id"]
+            if connection_id in self._snapshots or connection_id in self._tasks:
+                continue
+            try:
+                await self.start(connection_id, "refresh")
+            except OfficialAgentError:
+                continue
 
     def _finish_operation(self, connection_id: str, operation_id: str, *, connect=False) -> None:
         self._publish(connection_id, probe_succeeded=True)
@@ -752,8 +774,10 @@ class OfficialAgentsService:
                     continue
                 seen.add(model_id)
                 efforts = [entry.get("reasoningEffort") for entry in model.get("supportedReasoningEfforts", []) if isinstance(entry, dict)]
+                default_effort = model.get("defaultReasoningEffort") or model.get("default_reasoning_effort")
                 models.append({"id": model_id, "name": model.get("displayName") or model_id,
-                    "description": model.get("description") or "", "reasoning_efforts": [e for e in efforts if isinstance(e, str)]})
+                    "description": model.get("description") or "", "reasoning_efforts": [e for e in efforts if isinstance(e, str)],
+                    **({"default_reasoning_effort": default_effort} if isinstance(default_effort, str) and default_effort else {})})
             next_cursor = response.get("nextCursor")
             if not next_cursor or next_cursor == cursor:
                 break

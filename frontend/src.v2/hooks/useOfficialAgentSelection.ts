@@ -3,7 +3,6 @@ import { useAppStore } from "../stores";
 import { getWebSocket } from "./useWebSocket";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { pushToast } from "../overlays/ToastContainer";
-import { rememberDefaultOfficialAccount } from "../lib/new-conversation";
 import type { TranslationKey } from "../i18n";
 
 export type OfficialAgentConnectionState = "disabled" | "checking" | "not_installed" | "signed_out" | "error" | "ready" | "unverified";
@@ -118,10 +117,7 @@ export function useOfficialAgentSelection(visible: boolean) {
 
   const unbind = useCallback(async () => {
     if (!current?.selection?.binding) return false;
-    return mutate("DELETE", undefined, () => {
-      rememberDefaultOfficialAccount(null);
-      notifyOfficialAgentsChanged();
-    });
+    return mutate("DELETE", undefined, notifyOfficialAgentsChanged);
   }, [current?.selection?.binding, mutate]);
 
   return { owner, active, selection: current?.selection, error: current?.error, busy, blocked, read, select, rebind, unbind };

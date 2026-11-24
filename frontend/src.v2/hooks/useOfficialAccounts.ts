@@ -19,6 +19,17 @@ type Snapshot = {
 };
 const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 const ownerKey = () => JSON.stringify([apiBase(), runtimeToken()]);
+const connectionsSignature = (connections: OfficialAgentConnection[]) => JSON.stringify(connections.map(connection => ({
+  id: connection.id,
+  provider: connection.provider,
+  name: connection.name,
+  enabled: connection.enabled,
+  can_run: connection.can_run,
+  state: connection.state,
+  authStatus: connection.auth.status,
+  operationStatus: connection.operation?.status ?? null,
+  models: (connection.models ?? []).map(model => [model.id, model.name, model.reasoning_efforts ?? [], model.default_reasoning_effort ?? null]),
+})));
 const pollDelay = 1500;
 const stores = new Map<string, OfficialAccountsStore>();
 
@@ -100,8 +111,10 @@ class OfficialAccountsStore {
         } else {
           const result = await requestOfficialAccounts<OfficialAgentAccounts>("", { signal: controller.signal }, this.base);
           if (controller.signal.aborted || this.readVersion !== version || !this.currentOwner()) return;
+          const nextConnections = result.connections ?? [];
+          const changed = connectionsSignature(this.snapshot.connections) !== connectionsSignature(nextConnections);
           this.publish({ providers: result.providers ?? [] });
-          this.updateConnections(result.connections ?? []);
+          this.updateConnections(nextConnections, changed);
         }
         this.loaded = true;
       } catch (error) {
