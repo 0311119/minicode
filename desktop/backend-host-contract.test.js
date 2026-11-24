@@ -45,6 +45,7 @@ test("a mismatched external backend reaches the existing startup recovery and re
   const context = { startupRetryInFlight:false, rollbackPreparationInProgress:false, desktopCleanupFailed:false, MANAGE_BACKEND:false, RUNTIME_TOKEN:"runtime-token", EMBEDDED_BROWSER_TOKEN:contract.token,
     petManager: null, petInitialization: null, generalMaintenance: null, path,
     popoutWindow: { initialize() { calls.push("popout"); } },
+    appshots: { async initialize() { calls.push("appshots"); } },
     taskPresence: { syncPreferences() { calls.push("tray"); trayPreferenceSyncs++; } },
     dialog: { showErrorBox(title, message) { assert.fail(`${title}: ${message}`); } },
     app: { isPackaged: false, getPath: () => "fixture-home" }, getAppRoot: () => "fixture-app",
@@ -69,6 +70,6 @@ test("a mismatched external backend reaches the existing startup recovery and re
   assert.deepEqual(calls, ["bridge", "ready", "peer-proof", "error-surface"]);
   fingerprint = contract.fingerprint;
   assert.equal(await startup("startup-retry"), true);
-  assert.deepEqual(calls.slice(4), ["bridge", "ready", "peer-proof", "window", "popout", "tray", "close-error"]);
+  assert.deepEqual(calls.slice(4), ["bridge", "ready", "peer-proof", "appshots", "window", "popout", "tray", "close-error"]);
   assert.equal(trayPreferenceSyncs, 1);
 });

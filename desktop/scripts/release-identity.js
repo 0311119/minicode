@@ -48,14 +48,16 @@ function recordFrontend(stage) {
     write(receiptPath, { ...receipt, output: frontendOutput() });
   }
 }
-function packageInputs() {
+function packageInputs(platform) {
   const pkg = JSON.parse(fs.readFileSync(path.join(desktop, "package.json"), "utf8"));
   const desktopFiles = pkg.build.files.filter(name => !name.includes("*") && !name.startsWith("!") && name !== "package.json");
   const inputPaths = [...desktopFiles.map(name => path.join(desktop, name)), path.join(desktop, "package.json"), path.join(desktop, "package-lock.json"),
     ...files(path.join(desktop, "scripts"), file => /\.(js|ps1|py)$/.test(file))];
+  if (platform === "darwin") inputPaths.push(...files(path.join(desktop, "native"), file => file.endsWith(".swift")));
   const payload = {}, resourceDirectories = [];
   for (const name of desktopFiles) payload["asar/" + name] = sha(fs.readFileSync(path.join(desktop, name)));
-  for (const resource of pkg.build.extraResources) {
+  const resources = [...pkg.build.extraResources, ...(platform === "darwin" ? pkg.build.mac.extraResources : [])];
+  for (const resource of resources) {
     if (resource.to === "release-identity.json") continue; // The manifest verifies its copied bytes after packaging.
     const source = path.resolve(desktop, resource.from);
     const isDirectory = fs.statSync(source).isDirectory();
@@ -77,7 +79,7 @@ async function beforePack(context) {
   equal(frontendInputs(), receipt.source, "Frontend source");
   equal(buildEnvironment(), receipt.environment, "Frontend build environment");
   equal(frontendOutput(), receipt.output, "Frontend output");
-  const captured = packageInputs();
+  const captured = packageInputs(context.electronPlatformName);
   const git = (...args) => execFileSync("git", args, { cwd: project });
   write(manifestPath, { schema: "minicode.release.identity", version: 1, ...captured,
     commit: git("rev-parse", "HEAD").toString().trim(), worktree_status_sha256: sha(git("status", "--porcelain=v1", "-z")),
@@ -88,7 +90,7 @@ async function afterPack(context) {
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   equal(frontendInputs(), manifest.frontend.source, "Frontend source during packaging");
   equal(frontendOutput(), manifest.frontend.output, "Frontend output during packaging");
-  const current = packageInputs();
+  const current = packageInputs(context.electronPlatformName);
   equal(current.inputs, manifest.inputs, "Complete source inventory during packaging");
   equal(current.payload, manifest.payload, "Complete resource inputs during packaging");
   const resources = context.electronPlatformName === "darwin"

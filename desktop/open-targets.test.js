@@ -283,20 +283,30 @@ test("actual IPC consumer persists workspace choice and broadcasts it, but expli
   assert.equal(broadcasts[1].payload.fileOpenTargetPerPath[f.workspace], "minicode");
   f.preferences.init(f.preferencesFile);
   assert.equal(f.preferences.preferredFileOpenTarget(f.workspace), "minicode");
-  // Source Open with persists actual editor targets only. A non-editor cannot
-  // become the preference even if an IPC caller supplies the explicit field.
+  // Source persists an explicit target, including the actual file manager.
   await open(event, f.workspace, undefined, { targetId: "fileManager", workspaceRoot: f.workspace,
     persistPreferredTargetPath: f.workspace });
-  assert.equal(f.preferences.preferredFileOpenTarget(f.workspace), "minicode");
-  assert.equal(broadcasts.length, 2);
+  assert.equal(f.preferences.preferredFileOpenTarget(f.workspace), "fileManager");
+  assert.equal(broadcasts.length, 3);
+  assert.equal(broadcasts[2].payload.fileOpenTarget, "fileManager");
+  assert.equal(broadcasts[2].payload.fileOpenTargetPerPath[f.workspace], "fileManager");
   // Primary/header opens carry only targetId and remain temporary for editors.
   await open(event, f.file, 4, { targetId: "vscode", workspaceRoot: f.workspace });
-  assert.equal(f.preferences.preferredFileOpenTarget(f.workspace), "minicode");
-  assert.equal(broadcasts.length, 2);
-  const result = await open(event, document, undefined, { workspaceRoot: f.workspace });
-  assert.equal(result.openInEditor, true);
-  assert.equal(f.openPaths.at(-1), f.workspace);
-  assert.equal(f.preferences.preferredFileOpenTarget(f.workspace), "minicode");
+  assert.equal(f.preferences.preferredFileOpenTarget(f.workspace), "fileManager");
+  assert.equal(broadcasts.length, 3);
+  const result = await open(event, document, undefined, { workspaceRoot: f.workspace, persistPreferredTargetPath: f.workspace });
+  assert.equal(result.openInEditor, false);
+  assert.equal(f.openPaths.at(-1), document);
+  assert.equal(f.preferences.preferredFileOpenTarget(f.workspace), "fileManager");
+  assert.equal(broadcasts.length, 3);
+  // Existing global preference also suppresses implicit persistence on a new path.
+  const otherWorkspace = path.join(f.root, "other-workspace");
+  fs.mkdirSync(otherWorkspace);
+  security.init({ initialRoots: [f.workspace, otherWorkspace], userOutputRoots: [] });
+  await open(event, otherWorkspace, undefined, { workspaceRoot: otherWorkspace, persistPreferredTargetPath: otherWorkspace });
+  assert.equal(f.preferences.preferredFileOpenTarget(otherWorkspace), "fileManager");
+  assert.equal(Object.hasOwn(f.preferences.getPreferences().fileOpenTargetPerPath, otherWorkspace), false);
+  assert.equal(broadcasts.length, 3);
 });
 
 test("macOS discovers actual system and user CLIs in source order and excludes the Antigravity Hub", async t => {

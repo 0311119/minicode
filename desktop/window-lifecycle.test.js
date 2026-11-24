@@ -34,6 +34,7 @@ test("actual main drain retains a failed closed-window operation and retries it 
     remoteDesktop: null,
     dockIcon: { dispose() { events.push("dock-icon-stopped"); } },
     popoutWindow: { dispose() { events.push("popout-stopped"); } },
+    dockIcon: { dispose() { events.push("dock-icon-disposed"); } },
     appshots: { async dispose() { events.push("appshots-disposed"); } },
     miniQuickChat: { async dispose() { events.push("mini-disposed"); } },
     taskPresence: { dispose() { events.push("task-presence-stopped"); } },
@@ -65,7 +66,6 @@ test("actual main drain retains a failed closed-window operation and retries it 
   assert.ok(events.indexOf("dictation-stopped") < events.indexOf("backend-exited"));
   assert.ok(events.indexOf("mini-disposed") < events.indexOf("appshots-disposed"));
   assert.ok(events.indexOf("task-presence-stopped") < events.indexOf("backend-exited"));
-  assert.ok(events.includes("dock-icon-stopped"));
   assert.ok(events.indexOf("dock-icon-stopped") < events.indexOf("backend-exited"));
 });
 

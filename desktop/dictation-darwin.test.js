@@ -1,0 +1,219 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { EventEmitter } = require("node:events");
+const { PassThrough, Writable } = require("node:stream");
+const { createDictationHotkeys, parseDictationShortcut, capturedMacShortcut, DictationGestures } = require("./dictation-hotkeys");
+const { createDictationSetupWindow } = require("./dictation-setup-window");
+
+const drain = () => new Promise(resolve => setImmediate(resolve));
+function clockFixture() {
+  let now = 1000, id = 0;
+  const pending = new Map();
+  return { now: () => now, timers: { setTimeout(fn, delay) { const token = ++id; pending.set(token, { fn, at: now + delay }); return token; }, clearTimeout: token => pending.delete(token) },
+    advance(ms) { now += ms; for (const [token, timer] of [...pending]) if (timer.at <= now) { pending.delete(token); timer.fn(); } } };
+}
+function fixture(t, { ready = true } = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-darwin-dictation-"));
+  t.after(() => fs.rmSync(directory, { recursive: true }));
+  const events = [], workers = [], registrations = new Map(), conflicts = new Set();
+  const clock = clockFixture();
+  let manager;
+  const window = { isDestroyed: () => false, isFocused: () => true, webContents: { id: 11,
+    send(channel, value) { events.push({ channel, value }); if (channel === "minicode:dictation:event" && value.action === "start") queueMicrotask(() => manager.started(11, value.token)); } } };
+  const permissions = { inputMonitoring: "granted", accessibility: true };
+  const state = { listenerStatus: "disabled", setup: false, suspended: false, microphone: "granted" };
+  const spawnWorker = () => {
+    const worker = new EventEmitter();
+    Object.assign(worker, { stdout: new PassThrough(), stderr: new PassThrough(), commands: [], delayed: [], delayNext: "", killed: false, insertResult: true,
+      kill() { this.killed = true; setImmediate(() => this.emit("exit", 1)); },
+      ready() { this.stdout.write(JSON.stringify({ kind: "ready", listenerStatus: "disabled" }) + "\n"); },
+      respond(command) {
+        let value = true;
+        if (command.op === "configure" && (command.hold || command.toggle) && (permissions.inputMonitoring !== "granted" || !permissions.accessibility)) {
+          state.listenerStatus = "permission-denied";
+          this.stdout.write(JSON.stringify({ id: command.id, ok: false, error: "fixture revoked macOS permissions", code: "permissions-required", listenerStatus: state.listenerStatus }) + "\n");
+          return;
+        }
+        if (command.op === "configure") state.listenerStatus = command.hold || command.toggle || state.setup ? "ready" : "disabled";
+        if (command.op === "permissions") value = { ...permissions, listenerStatus: state.listenerStatus };
+        else if (command.op === "configure") value = { listenerStatus: state.listenerStatus };
+        else if (command.op === "setup") state.setup = command.value;
+        else if (command.op === "suspend") state.suspended = command.value;
+        else if (command.op === "insert") value = this.insertResult;
+        this.stdout.write(JSON.stringify({ id: command.id, ok: true, value }) + "\n");
+        if (command.op === "shutdown") setImmediate(() => this.emit("exit", 0));
+      },
+    });
+    worker.stdin = new Writable({ write(chunk, _encoding, callback) {
+      const command = JSON.parse(String(chunk)); worker.commands.push(command);
+      if (worker.delayNext === command.op) { worker.delayNext = ""; worker.delayed.push(command); }
+      else worker.respond(command);
+      callback();
+    } });
+    workers.push(worker); if (ready) queueMicrotask(() => worker.ready()); return worker;
+  };
+  manager = createDictationHotkeys({ app: { isPackaged: false, getPath: () => directory }, platform: "darwin", helperPath: "/fixture/dictation-macos", ownerProcessId: 42,
+    globalShortcut: { register(accelerator, callback) { if (conflicts.has(accelerator)) return false; registrations.set(accelerator, callback); return true; }, unregister: accelerator => registrations.delete(accelerator) },
+    systemPreferences: { getMediaAccessStatus: () => state.microphone, askForMediaAccess: async () => false }, shell: { openExternal: async url => events.push({ permissionURL: url }) },
+    getMainWindows: () => [window], getFocusedMainWindow: () => window, getFocusedWebContents: () => window.webContents, spawnWorker, now: clock.now, timers: clock.timers,
+  });
+  t.after(async () => { await manager.dispose(); });
+  return { manager, window, state, permissions, workers, events, directory, registrations, conflicts, clock,
+    input(phase, target = { id: "actual-native-target", pid: 99 }) { workers.at(-1).stdout.write(JSON.stringify({ kind: "key", hotkey: "hold", phase, target }) + "\n"); },
+    actions: () => events.filter(event => event.channel === "minicode:dictation:event").map(event => event.value),
+  };
+}
+
+test("Darwin parses Fn, modifier chords and real physical-key capture", () => {
+  assert.deepEqual(parseDictationShortcut("Fn", "darwin"), { keyCode: 63, modifiers: 0, bare: true });
+  assert.deepEqual(parseDictationShortcut("Cmd+Shift+K", "darwin"), { keyCode: 40, modifiers: 12, bare: false });
+  assert.deepEqual(parseDictationShortcut("Fn+Space", "darwin"), { keyCode: 49, modifiers: 16, bare: false });
+  assert.equal(capturedMacShortcut({ keyCode: 63, modifiers: 8 }), "Cmd+Fn");
+  assert.equal(capturedMacShortcut({ keyCode: 51, modifiers: 0 }), "");
+  assert.equal(capturedMacShortcut({ cancelled: true }), null);
+  assert.throws(() => parseDictationShortcut("Cmd+Cmd+K", "darwin"));
+  assert.throws(() => capturedMacShortcut({ keyCode: 999, modifiers: 0 }), /unsupported/);
+});
+
+test("hold confirms at 100ms and only a second tap within 400ms starts hands-free", async () => {
+  const clock = clockFixture(), events = [];
+  let session;
+  const gestures = new DictationGestures({ getSession: () => session,
+    start: async ({ mode, generation }) => { session = { mode, generation, recording: true }; events.push(mode); return true; },
+    confirm: () => events.push("confirmed"), stop: () => { events.push("stopped"); session = undefined; }, cancel: () => { if (session) events.push("cancelled"); session = undefined; },
+  }, clock.timers, clock.now);
+  const first = gestures.press("hold", {}); clock.advance(99); await drain(); assert.deepEqual(events, ["hold"]);
+  clock.advance(1); await first; assert.deepEqual(events, ["hold", "confirmed"]); gestures.release("hold");
+  const quick = gestures.press("hold", {}); clock.advance(40); gestures.release("hold"); const tapAt = clock.now(); clock.advance(60); await quick;
+  clock.advance(399 - (clock.now() - tapAt)); await gestures.press("hold", {}); assert.equal(events.at(-1), "toggle"); gestures.release("hold"); gestures.cancel(); gestures.reset();
+  const another = gestures.press("hold", {}); clock.advance(40); gestures.release("hold"); const secondTapAt = clock.now(); clock.advance(60); await another;
+  clock.advance(401 - (clock.now() - secondTapAt)); const outside = gestures.press("hold", {}); assert.equal(events.at(-1), "hold"); gestures.cancel(); clock.advance(100); await outside;
+});
+
+test("a new ordinary shortcut conflict preserves the old native and Electron registration", async t => {
+  const f = fixture(t); await f.manager.get();
+  await f.manager.configure({ holdHotkey: "Cmd+K" });
+  const old = f.registrations.get("Command+K");
+  f.conflicts.add("Command+Space");
+  await assert.rejects(f.manager.configure({ holdHotkey: "Cmd+J", toggleHotkey: "Cmd+Space" }), { code: "shortcut-conflict" });
+  assert.equal(f.registrations.get("Command+K"), old); assert.equal(f.registrations.has("Command+J"), false);
+  assert.equal(f.workers[0].commands.filter(command => command.op === "configure").at(-1).hold.keyCode, 40);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.directory, "dictation-hotkeys.json"))), { holdHotkey: "Cmd+K", toggleHotkey: "" });
+});
+
+test("setup focus changes finish in order and release ordinary global bindings", async t => {
+  const f = fixture(t); await f.manager.get(); await f.manager.configure({ holdHotkey: "Cmd+K" });
+  f.workers[0].delayNext = "suspend";
+  const focusing = f.manager.setSetupFocused(true); await drain(); assert.equal(f.registrations.size, 0);
+  const blurring = f.manager.setSetupFocused(false);
+  f.workers[0].respond(f.workers[0].delayed.shift()); await Promise.all([focusing, blurring]);
+  assert.equal(f.state.setup, false); assert.equal(f.state.suspended, false); assert.equal(f.registrations.has("Command+K"), true);
+});
+
+test("a revoked permission releases a real global binding and rechecking restores it only after permission returns", async t => {
+  const f = fixture(t); await f.manager.get(); await f.manager.configure({ holdHotkey: "Cmd+K" });
+  f.permissions.accessibility = false; f.state.listenerStatus = "permission-denied";
+  await assert.rejects(f.manager.recheck(), /revoked macOS permissions/); assert.equal(f.registrations.size, 0);
+  assert.equal((await f.manager.get()).listenerStatus, "permission-denied");
+  f.permissions.accessibility = true; await f.manager.recheck(); assert.equal(f.registrations.has("Command+K"), true);
+});
+
+test("native sessions keep their renderer, target and cancellation token during transcription", async t => {
+  const f = fixture(t); await f.manager.get();
+  f.input("down"); await drain(); f.clock.advance(100); await drain(); f.input("up"); await drain();
+  assert.deepEqual(f.actions().map(event => event.action), ["start", "confirm", "stop"]);
+  const original = f.actions()[0];
+  assert.equal(await f.manager.insert(11, "stale-token", "wrong"), false);
+  assert.equal(await f.manager.insert(12, original.token, "wrong sender"), false);
+  assert.equal(await f.manager.insert(11, original.token, "actual transcript"), true);
+  assert.deepEqual(f.workers[0].commands.find(command => command.op === "insert").target, { id: "actual-native-target", pid: 99 });
+  f.workers[0].stdout.write(JSON.stringify({ kind: "escape" }) + "\n"); await drain();
+  assert.equal(f.actions().at(-1).action, "cancel");
+  assert.equal(await f.manager.insert(11, original.token, "late transcript"), false);
+});
+
+test("renderer acknowledgement times out as a real cancellation instead of a fabricated started session", async t => {
+  const f = fixture(t); await f.manager.get();
+  f.window.webContents.send = (channel, value) => f.events.push({ channel, value });
+  f.input("down"); await drain(); f.clock.advance(150); await drain();
+  assert.deepEqual(f.actions().map(event => event.action), ["start", "cancel"]);
+  assert.match((await f.manager.get()).error, /did not acknowledge/);
+});
+
+test("a timed-out worker is killed and its late output cannot mutate its replacement", async t => {
+  const f = fixture(t); await f.manager.get();
+  const old = f.workers[0]; old.delayNext = "permissions";
+  const query = assert.rejects(f.manager.getSetup(), /timed out/); await drain(); f.clock.advance(3000); await query;
+  assert.equal(old.killed, true); assert.equal((await f.manager.get()).available, true); assert.equal(f.workers.length, 2);
+  old.stdout.write(JSON.stringify({ kind: "listener", status: "permission-denied", error: "obsolete worker error" }) + "\n");
+  assert.equal((await f.manager.get()).error, "");
+});
+
+test("shutdown during initialization settles startup and waits for the actual worker exit", async t => {
+  const f = fixture(t, { ready: false });
+  const starting = f.manager.get(); const closing = f.manager.dispose();
+  f.workers[0].ready(); await Promise.all([starting, closing]);
+  assert.equal(f.workers[0].commands.some(command => command.op === "configure"), false);
+  assert.equal(f.workers[0].commands.at(-1).op, "shutdown"); assert.equal((await f.manager.get()).available, false);
+});
+
+test("permission denial opens its real macOS pane and does not manufacture a granted state", async t => {
+  const f = fixture(t); f.state.microphone = "denied";
+  const state = await f.manager.requestPermission("microphone");
+  assert.equal(state.microphone, "denied");
+  assert.ok(f.events.some(event => event.permissionURL === "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"));
+  assert.deepEqual(await f.manager.enable(), { success: false, reason: "permissions-required" });
+});
+
+test("setup uses an isolated window, hides on close and rebuilds a crashed renderer", async () => {
+  const windows = [], focused = [], released = [];
+  class Window extends EventEmitter {
+    constructor(options) { super(); this.options = options; this.dead = false; this.visible = false;
+      this.webContents = Object.assign(new EventEmitter(), { id: windows.length + 1, send() {}, setWindowOpenHandler: handler => { this.openHandler = handler; } }); windows.push(this); }
+    isDestroyed() { return this.dead; } isFocused() { return this.visible; }
+    setBounds(bounds) { this.bounds = bounds; } show() { this.visible = true; } focus() { this.emit("focus"); }
+    hide() { this.visible = false; this.emit("hide"); }
+    close() { this.emit("close", { preventDefault() {} }); }
+    async loadURL(url) { this.url = url; }
+    destroy() { this.dead = true; this.emit("closed"); }
+  }
+  const setup = createDictationSetupWindow({ BrowserWindow: Window,
+    screen: { getCursorScreenPoint: () => ({ x: 20, y: 30 }), getDisplayNearestPoint: () => ({ workArea: { x: 100, y: 40, width: 1000, height: 760 } }) },
+    hotkeys: { setSetupWindow() {}, setSetupFocused: async value => focused.push(value), releaseWindow: id => released.push(id) },
+    getFrontendTarget: () => ({ type: "url", value: "http://127.0.0.1:5173/" }), getLocale: () => "zh-CN", onError: error => { throw error; },
+  });
+  await Promise.all([setup.open(), setup.open()]);
+  assert.equal(windows.length, 1); const original = windows[0];
+  assert.deepEqual(original.bounds, { x: 300, y: 40, width: 600, height: 760 });
+  assert.equal(original.options.webPreferences.sandbox, true); assert.equal(original.options.webPreferences.contextIsolation, true);
+  assert.equal(original.options.webPreferences.nodeIntegration, false); assert.deepEqual(original.openHandler(), { action: "deny" });
+  assert.equal(original.url, "http://127.0.0.1:5173/dictation-setup.html");
+  setup.close(original.webContents); assert.equal(original.visible, false); await setup.open(); assert.equal(windows.length, 1);
+  original.webContents.emit("render-process-gone"); assert.equal(original.dead, true); assert.equal(setup.getWindowForSender(original.webContents), null);
+  await setup.open(); assert.equal(windows.length, 2); assert.equal(setup.getWindowForSender(windows[1].webContents), windows[1]);
+  assert.ok(released.includes(original.webContents.id)); assert.ok(focused.includes(false)); windows[1].destroy();
+});
+
+test("a renderer crash during setup loading keeps the original load error and destroys once", async () => {
+  let window, rejectLoad, destroyed = 0;
+  class Window extends EventEmitter {
+    constructor() { super(); window = this; this.dead = false; this.webContents = Object.assign(new EventEmitter(), { id: 17, setWindowOpenHandler() {}, send() {} }); }
+    isDestroyed() { return this.dead; } isFocused() { return false; }
+    loadURL() { return new Promise((_resolve, reject) => { rejectLoad = reject; }); }
+    destroy() { assert.equal(this.dead, false); this.dead = true; destroyed += 1; this.emit("closed"); }
+  }
+  const setup = createDictationSetupWindow({ BrowserWindow: Window,
+    screen: { getCursorScreenPoint: () => ({ x: 0, y: 0 }), getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1000, height: 900 } }) },
+    hotkeys: { setSetupWindow() {}, setSetupFocused: async () => {}, releaseWindow() {} },
+    getFrontendTarget: () => ({ type: "url", value: "http://127.0.0.1:5173/" }), getLocale: () => "zh-CN", onError: reason => { throw reason; },
+  });
+  const reason = new Error("fixture setup renderer failed while loading");
+  const opening = assert.rejects(setup.open(), error => error === reason);
+  window.webContents.emit("render-process-gone"); rejectLoad(reason); await opening;
+  assert.equal(destroyed, 1); assert.equal(setup.getWindowForSender(window.webContents), null);
+});

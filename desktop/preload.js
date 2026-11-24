@@ -1,5 +1,10 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
+// Native host relay, using the same-window target for the packaged file origin.
+ipcRenderer.on("minicode:visualization:host-init", (event, message) => {
+  window.postMessage(message, "/", event.ports);
+});
+
 const DEFAULT_BACKEND_HOST = process.env.MINICODE_BACKEND_HOST || "127.0.0.1";
 const DEFAULT_BACKEND_PORT = process.env.MINICODE_BACKEND_PORT || "8000";
 
@@ -91,10 +96,6 @@ const runtimeConfig = {
         return () => ipcRenderer.removeListener("minicode:appshots:captureEvent", listener);
       },
     },
-    personalizations: {
-      listHosts: () => ipcRenderer.invoke("minicode:personalizations:listHosts"),
-      request: (hostId, action, payload) => ipcRenderer.invoke("minicode:personalizations:request", hostId, action, payload),
-    },
     realtimeVoice: {
       claim: payload => ipcRenderer.invoke("minicode:realtimeVoice:claim", payload),
       update: payload => ipcRenderer.invoke("minicode:realtimeVoice:update", payload),
@@ -109,12 +110,19 @@ const runtimeConfig = {
     },
     dictation: {
       get: () => ipcRenderer.invoke("minicode:dictation:get"),
+      getPreferences: () => ipcRenderer.invoke("minicode:dictation:getPreferences"),
+      getSetup: () => ipcRenderer.invoke("minicode:dictation:getSetup"),
+      openSetup: () => ipcRenderer.invoke("minicode:dictation:openSetup"),
+      requestPermission: permission => ipcRenderer.invoke("minicode:dictation:requestPermission", permission),
+      enable: () => ipcRenderer.invoke("minicode:dictation:enable"),
       getLocalRuntime: () => ipcRenderer.invoke("minicode:dictation:getLocalRuntime"),
       openProviderSettings: () => ipcRenderer.invoke("minicode:dictation:openProviderSettings"),
       consumeProviderSettings: () => ipcRenderer.invoke("minicode:dictation:consumeProviderSettings"),
       migratePreferences: legacy => ipcRenderer.invoke("minicode:dictation:migratePreferences", legacy),
       configure: patch => ipcRenderer.invoke("minicode:dictation:configure", patch),
       suspend: value => ipcRenderer.invoke("minicode:dictation:suspend", value),
+      captureShortcut: value => ipcRenderer.invoke("minicode:dictation:captureShortcut", value),
+      started: token => ipcRenderer.invoke("minicode:dictation:started", token),
       insert: (token, text) => ipcRenderer.invoke("minicode:dictation:insert", token, text),
       complete: token => ipcRenderer.invoke("minicode:dictation:complete", token),
       onEvent: callback => {
@@ -127,11 +135,22 @@ const runtimeConfig = {
         ipcRenderer.on("minicode:dictation:state", listener);
         return () => ipcRenderer.removeListener("minicode:dictation:state", listener);
       },
+      onCapture: callback => {
+        const listener = (_event, value) => callback(value);
+        ipcRenderer.on("minicode:dictation:capture", listener);
+        return () => ipcRenderer.removeListener("minicode:dictation:capture", listener);
+      },
     },
     mcpAppSandbox: {
       prepare: frameUrl => ipcRenderer.invoke("minicode:mcpApp:prepare", frameUrl),
       release: id => ipcRenderer.invoke("minicode:mcpApp:release", id),
       clearData: () => ipcRenderer.invoke("minicode:mcpApp:clearData"),
+    },
+    visualizationSandbox: {
+      registration: () => ipcRenderer.invoke("minicode:visualization:registration"),
+      prepare: request => ipcRenderer.invoke("minicode:visualization:prepare", request),
+      release: id => ipcRenderer.invoke("minicode:visualization:release", id),
+      consumeUserGesture: request => ipcRenderer.invoke("minicode:visualization:consume-user-gesture", request),
     },
     browserPersonalData: {
       listPasswords: () => ipcRenderer.invoke("minicode:browserPersonalData:listPasswords"),
@@ -262,6 +281,8 @@ const runtimeConfig = {
     openPath: (target) => ipcRenderer.invoke("minicode:openPath", target),
     revealPath: (target) => ipcRenderer.invoke("minicode:revealPath", target),
     settings: {
+      listHosts: () => ipcRenderer.invoke("minicode:settings:listHosts"),
+      request: (hostId, action, payload) => ipcRenderer.invoke("minicode:settings:request", hostId, action, payload),
       openTarget: request => ipcRenderer.invoke("minicode:settings:openTarget", request),
     },
     skills: {
@@ -377,6 +398,7 @@ const runtimeConfig = {
       inspect: (payload) => ipcRenderer.invoke("minicode:embeddedBrowser:inspect", payload),
       getSettings: (payload) => ipcRenderer.invoke("minicode:embeddedBrowser:getSettings", payload),
       setSettings: (payload) => ipcRenderer.invoke("minicode:embeddedBrowser:setSettings", payload),
+      validateBrowserUseOrigin: (origin) => ipcRenderer.invoke("minicode:embeddedBrowser:validateBrowserUseOrigin", origin),
       onSettingsChanged: (callback) => {
         const listener = (_event, settings) => callback(settings);
         ipcRenderer.on("minicode:embeddedBrowser:settingsChanged", listener);
@@ -414,11 +436,14 @@ if (process.contextIsolated) {
   ipcRenderer.on("minicode:menu:redo-app-action", () => window.dispatchEvent(new Event("redo-app-action")));
   ipcRenderer.on("minicode:menu:image-preview-zoom", (_event, detail) => window.dispatchEvent(new CustomEvent("image-preview-zoom", { detail })));
   ipcRenderer.on("minicode:pets:refreshed", () => window.dispatchEvent(new Event("pets:refreshed")));
-  for (const event of ["new-project", "open-browser-tab", "focus-browser-address-bar", "toggle-file-tree", "toggle-bottom-panel", "toggle-pinned-summary", "toggle-side-panel", "find-in-thread", "find-next-in-thread", "find-previous-in-thread", "navigate-back", "navigate-forward", "previous-thread", "next-thread", "previous-tab", "next-tab", "open-shortcuts", "open-command-menu", "search-files", "search-chats", "rename-thread", "toggle-thread-pin", "archive-thread", "copy-deeplink", "copy-working-directory", "open-side-chat"]) {
+  for (const event of ["new-project", "open-browser-tab", "focus-browser-address-bar", "toggle-file-tree", "toggle-bottom-panel", "toggle-pinned-summary", "toggle-side-panel", "find-in-thread", "find-next-in-thread", "find-previous-in-thread", "navigate-back", "navigate-forward", "previous-thread", "next-thread", "previous-tab", "next-tab", "open-shortcuts", "open-command-menu", "search-files", "search-chats", "rename-thread", "toggle-thread-pin", "archive-thread", "copy-deeplink", "copy-working-directory", "open-side-chat", "copy-last-code-block", "delete-chat", "mark-thread-unread", "open-thread-in-new-window"]) {
     ipcRenderer.on(`minicode:menu:${event}`, () => window.dispatchEvent(new Event(event)));
   }
   ipcRenderer.on("minicode:menu:close-tab", (_event, detail) => {
-    window.dispatchEvent(new CustomEvent("close-tab", { detail }));
+    const closeEvent = typeof CustomEvent === "function"
+      ? new CustomEvent("close-tab", { detail })
+      : Object.assign(new Event("close-tab"), { detail });
+    window.dispatchEvent(closeEvent);
   });
   ipcRenderer.on("minicode:menu:toggle-sidebar", () => window.dispatchEvent(new Event("toggle-sidebar")));
   ipcRenderer.on("minicode:menu:toggle-context", () => window.dispatchEvent(new Event("toggle-context")));

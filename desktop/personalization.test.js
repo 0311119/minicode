@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
+const http = require("node:http");
 const { RemoteDesktop } = require("./remote-desktop");
 const { IPC_CAPABILITIES } = require("./security");
 
@@ -14,27 +15,27 @@ test("personalization lists only real connected hosts and keeps per-host tokens 
   const remote = new RemoteDesktop({ userData: directory, windowManager: { getMainWindows: () => [] } });
   const actualRuntime = { apiBaseUrl: "http://127.0.0.1:9911", runtimeToken: "private-connected-token" };
   const localRuntime = { apiBaseUrl: "http://127.0.0.1:9912", runtimeToken: "private-local-token" };
-  remote.hosts.hosts.set("remote-a", { closed: false, status: "connected", connection: { id: "remote-a", displayName: "Lab", kind: "ssh" }, runtime: () => actualRuntime });
+  remote.hosts.hosts.set("remote-a", { closed: false, status: "connected", connection: { id: "remote-a", displayName: "Lab", kind: "ssh", color: "blue" }, runtime: () => actualRuntime });
   remote.hosts.hosts.set("offline-b", { closed: false, status: "disconnected", connection: { id: "offline-b", displayName: "Offline", kind: "wsl" } });
   remote.hosts.connect = () => { throw new Error("Preferences must never connect or authenticate a host"); };
-  const hosts = remote.personalizationHosts();
-  assert.deepEqual(hosts, [{ id: "local", displayName: "Local", kind: "local" }, { id: "remote-a", displayName: "Lab", kind: "ssh" }]);
+  const hosts = remote.settingsHosts();
+  assert.deepEqual(hosts, [{ id: "local", displayName: "Local", kind: "local" }, { id: "remote-a", displayName: "Lab", kind: "ssh", color: "blue" }]);
   assert.equal(JSON.stringify(hosts).includes("private-"), false);
   const requests = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
     requests.push({ url: String(url), ...init });
     return Response.json({ feature_enabled: true, memories: { generate_memories: true, use_memories: true, disable_on_external_context: false } });
   });
-  const payload = await remote.personalizationRequest("remote-a", "update-memory", { enabled: true }, localRuntime);
-  await remote.personalizationRequest("local", "read-memory", undefined, localRuntime);
+  const payload = await remote.settingsRequest("remote-a", "update-memory", { enabled: true }, localRuntime);
+  await remote.settingsRequest("local", "read-memory", undefined, localRuntime);
   assert.equal(payload.feature_enabled, true);
   assert.equal(requests[0].url, "http://127.0.0.1:9911/api/settings/memory");
   assert.equal(requests[0].headers["X-MiniCode-Token"], "private-connected-token");
   assert.deepEqual(JSON.parse(requests[0].body), { enabled: true });
   assert.equal(requests[1].headers["X-MiniCode-Token"], "private-local-token");
   assert.equal(JSON.stringify(payload).includes("private-"), false);
-  await assert.rejects(remote.personalizationRequest("offline-b", "read-memory", undefined, localRuntime), /disconnected/);
-  await assert.rejects(remote.personalizationRequest("remote-a", "/api/llm/settings", undefined, localRuntime), /Unknown personalization/);
+  await assert.rejects(remote.settingsRequest("offline-b", "read-memory", undefined, localRuntime), /disconnected/);
+  await assert.rejects(remote.settingsRequest("remote-a", "/api/llm/settings", undefined, localRuntime), /Unknown settings/);
   assert.equal(requests.length, 2);
 });
 
@@ -50,11 +51,79 @@ test("preload forwards selected-host operations without replacing the window run
     require: name => name === "electron" ? electron : require(name), process: { ...process, contextIsolated: true, argv: ["electron"], env: {} },
     console, Buffer, URL, setTimeout, clearTimeout, crypto: require("node:crypto").webcrypto,
   });
-  await exposed.desktop.personalizations.listHosts();
-  await exposed.desktop.personalizations.request("remote-a", "update-instructions", { instructions: "owned draft" });
-  assert.deepEqual(invokes, [["minicode:personalizations:listHosts"], ["minicode:personalizations:request", "remote-a", "update-instructions", { instructions: "owned draft" }]]);
+  await exposed.desktop.settings.listHosts();
+  await exposed.desktop.settings.request("remote-a", "update-instructions", { instructions: "owned draft" });
+  assert.deepEqual(invokes, [["minicode:settings:listHosts"], ["minicode:settings:request", "remote-a", "update-instructions", { instructions: "owned draft" }]]);
   assert.equal(exposed.apiBaseUrl, owned.apiBaseUrl);
   assert.equal(exposed.runtimeToken, owned.runtimeToken);
-  assert.equal(IPC_CAPABILITIES.has("minicode:personalizations:listHosts"), true);
-  assert.equal(IPC_CAPABILITIES.has("minicode:personalizations:request"), true);
+  assert.equal(IPC_CAPABILITIES.has("minicode:settings:listHosts"), true);
+  assert.equal(IPC_CAPABILITIES.has("minicode:settings:request"), true);
+  assert.equal(exposed.desktop.personalizations, undefined);
+  assert.equal(IPC_CAPABILITIES.has("minicode:personalizations:request"), false);
+});
+
+test("settings config transport reads and writes the actual connected server with null cwd and its own version", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-settings-config-"));
+  t.after(() => fs.rmSync(directory, { recursive: true }));
+  const receipts = [], states = {
+    local: { path: "/local/profile/config.toml", version: "local-v1", web_search: "cached" },
+    remote: { path: "/remote/profile/config.toml", version: "remote-v1", web_search: "cached" },
+  };
+  async function serverRuntime(owner) {
+    const token = `${owner}-actual-private-token`;
+    const server = http.createServer((request, response) => {
+      const url = new URL(request.url, "http://config-fixture");
+      let body = "";
+      request.on("data", chunk => { body += chunk; });
+      request.on("end", () => {
+        const payload = body ? JSON.parse(body) : undefined;
+        receipts.push({ owner, url, method: request.method, token: request.headers["x-minicode-token"], payload });
+        response.setHeader("Content-Type", "application/json");
+        if (request.headers["x-minicode-token"] !== token) {
+          response.writeHead(401).end(JSON.stringify({ detail: "Wrong settings host token" }));
+          return;
+        }
+        if (url.pathname !== "/api/settings/agent-config") {
+          response.writeHead(404).end(JSON.stringify({ detail: "Unknown registered settings route" }));
+          return;
+        }
+        if (request.method === "PUT") {
+          if (payload.scope_id !== "user" || payload.expected_version !== states[owner].version) {
+            response.writeHead(409).end(JSON.stringify({ detail: "Connected config version changed" }));
+            return;
+          }
+          states[owner] = { ...states[owner], web_search: payload.web_search, version: `${owner}-v2` };
+        }
+        const state = states[owner];
+        response.end(JSON.stringify({ path: state.path, default_scope_id: "user", effective: { web_search: state.web_search },
+          scopes: [{ id: "user", path: state.path, version: state.version }],
+          ...request.method === "PUT" ? { write: { status: "applied", path: state.path, version: state.version } } : {} }));
+      });
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    return { apiBaseUrl: `http://127.0.0.1:${server.address().port}`, runtimeToken: token };
+  }
+  const localRuntime = await serverRuntime("local"), connectedRuntime = await serverRuntime("remote");
+  const remote = new RemoteDesktop({ userData: directory, windowManager: { getMainWindows: () => [] } });
+  remote.hosts.hosts.set("remote-a", { closed: false, status: "connected", connection: { id: "remote-a", displayName: "Connected Lab", kind: "ssh" }, runtime: () => connectedRuntime });
+  remote.hosts.hosts.set("offline-b", { closed: false, status: "disconnected", connection: { id: "offline-b", displayName: "Offline", kind: "wsl" } });
+  remote.hosts.connect = () => { throw new Error("Settings must not connect or authenticate a host"); };
+  const before = await remote.settingsRequest("remote-a", "read-config", { workspace_root: null }, localRuntime);
+  await remote.settingsRequest("local", "read-config", { workspace_root: "/actual local/工程" }, localRuntime);
+  const saved = await remote.settingsRequest("remote-a", "update-config", { workspace_root: null, scope_id: "user", expected_version: before.scopes[0].version, web_search: "live" }, localRuntime);
+  assert.deepEqual(receipts.map(receipt => [receipt.owner, receipt.method, receipt.url.searchParams.get("workspace_root")]), [
+    ["remote", "GET", null], ["local", "GET", "/actual local/工程"], ["remote", "PUT", null],
+  ]);
+  assert.equal(receipts[0].url.searchParams.has("workspace_root"), false);
+  assert.equal(receipts[0].token, connectedRuntime.runtimeToken);
+  assert.equal(receipts[1].token, localRuntime.runtimeToken);
+  assert.deepEqual(receipts[2].payload, { workspace_root: null, scope_id: "user", expected_version: "remote-v1", web_search: "live" });
+  assert.equal(saved.effective.web_search, "live");
+  assert.equal(states.local.web_search, "cached");
+  assert.equal(JSON.stringify(saved).includes("actual-private-token"), false);
+  await assert.rejects(remote.settingsRequest("offline-b", "read-config", { workspace_root: null }, localRuntime), /disconnected/);
+  assert.equal(receipts.length, 3);
+  await assert.rejects(remote.settingsRequest("remote-a", "update-config", { workspace_root: null, scope_id: "user", expected_version: "stale-version", web_search: "disabled" }, localRuntime), /Connected config version changed/);
+  assert.equal(states.remote.web_search, "live");
 });

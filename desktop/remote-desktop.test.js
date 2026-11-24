@@ -336,6 +336,8 @@ for (const transport of ["connected", "closed"]) {
       popoutWindow: { dispose() { events.push("popout-stopped"); } },
       taskPresence: { dispose() { events.push("task-presence-stopped"); } },
       dictationHotkeys: { async dispose() { events.push("dictation-stopped"); } },
+      appshots: { async dispose() { events.push("appshots-stopped"); } },
+      miniQuickChat: { async dispose() { events.push("mini-quick-chat-stopped"); } },
       generalMaintenance: null, petManager: null, petInitialization: null,
       appendDesktopLog: message => logs.push(message),
       windowManager: { clearWindowStateSaveTimer() {}, persistWindowState() {} },

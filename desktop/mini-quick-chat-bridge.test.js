@@ -114,7 +114,7 @@ test("the real HTTP binding contract admits the Mini session identity without gr
     for (const patch of [{ window_owner_id: "primary" }, { window_binding_token: "another-window" }, { window_instance_id: "unregistered-mini" }]) {
       assert.equal((await post("window-binding", { ...owner, ...patch })).status, 403);
     }
-    for (const route of ["command", "operation", "session-control", "voice-control"]) {
+    for (const route of ["capture", "command", "operation", "session-control", "voice-control"]) {
       const rejected = await post(route, { ...owner, conversation_id: "actual-task", action: "release", operation_id: "uncreated-operation" });
       assert.equal(rejected.status, 403, route);
       assert.match((await rejected.json()).error, /window binding is invalid/);

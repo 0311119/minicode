@@ -31,7 +31,7 @@ async function settingsFixture(t) {
   fs.mkdirSync(path.dirname(pluginHook), { recursive: true });
   for (const target of [settingsPath, profileHook, pluginHook, managedConfig]) fs.writeFileSync(target, "fixture");
   const hooks = new Map([["profile-key", profileHook], ["plugin-key", pluginHook]]);
-  const configs = new Map([["user", { path: profileHook }], ["managed", { path: managedConfig }],
+  const configs = new Map([["user", { path: profileHook, workspace_root: "" }], ["managed", { path: managedConfig, workspace_root: "" }],
     [projectScopeId, { path: projectConfig, workspace_root: projectRoot }]]);
   const importedFiles = new Map([["actual-import\0actual-item", { path: profileHook, workspace_root: "" }]]);
   security.init({ initialRoots: [workspace], readOnlyRoots: [], userOutputRoots: [] });
@@ -53,6 +53,15 @@ async function settingsFixture(t) {
       return;
     }
     const kind = url.searchParams.get("kind");
+    const requestedWorkspace = url.searchParams.get("workspace_root") || "";
+    if (kind === "workspace") {
+      if (requestedWorkspace && requestedWorkspace !== workspace) {
+        response.writeHead(403).end(JSON.stringify({ detail: "Workspace folder is not registered or trusted." }));
+        return;
+      }
+      response.end(JSON.stringify({ path: workspace }));
+      return;
+    }
     const target = kind === "config" ? url.searchParams.has("scope_id") ? configs.get(url.searchParams.get("scope_id")) : { path: settingsPath }
       : kind === "import-item" ? importedFiles.get(`${url.searchParams.get("import_id")}\0${url.searchParams.get("item_id")}`)
       : kind === "data" ? { path: dataPath } : hooks.has(url.searchParams.get("hook_key")) ? { path: hooks.get(url.searchParams.get("hook_key")) } : null;
@@ -69,7 +78,32 @@ async function settingsFixture(t) {
   const window = { webContents, isDestroyed: () => false };
   const record = { windowInstanceId: "settings-window" };
   const sender = { event: { sender: webContents, senderFrame: mainFrame } };
-  const runtimeOwners = [];
+  const runtimeOwners = [], backendRuntimeReads = [], createdWindows = [], focusedWindows = [];
+  const localRuntime = { apiBaseUrl, runtimeToken: "owned-runtime-token" };
+  const remoteDesktop = new RemoteDesktop({ userData: directory, windowManager: { getMainWindows: () => [window] } });
+  remoteDesktop.hosts.connect = () => { throw new Error("Settings opening must not connect or authenticate a host"); };
+  async function addRemote({ id = "connected-host", platform = "linux", file = "/home/lab/.minicode/audit.config.toml" } = {}) {
+    const remoteServer = http.createServer((request, response) => {
+      const url = new URL(request.url, "http://remote-fixture");
+      requests.push({ url, token: request.headers["x-minicode-token"], host: id });
+      response.setHeader("Content-Type", "application/json");
+      if (request.headers["x-minicode-token"] !== "actual-connected-host-token") {
+        response.writeHead(401).end(JSON.stringify({ detail: "Wrong remote runtime token" }));
+        return;
+      }
+      if (url.pathname !== "/api/settings/open-target" || url.searchParams.get("scope_id") !== "user") {
+        response.writeHead(404).end(JSON.stringify({ detail: "Remote configuration scope is no longer available." }));
+        return;
+      }
+      response.end(JSON.stringify({ path: file, workspace_root: "" }));
+    });
+    await new Promise(resolve => remoteServer.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise(resolve => remoteServer.close(resolve)));
+    const remoteRuntime = { apiBaseUrl: `http://127.0.0.1:${remoteServer.address().port}`, runtimeToken: "actual-connected-host-token",
+      remoteHost: { id, displayName: "Connected Lab", kind: "ssh", platform, home: platform === "win32" ? "C:\\Users\\Lab" : "/home/lab", generation: "actual-host-generation" } };
+    remoteDesktop.hosts.hosts.set(id, { closed: false, status: "connected", connection: { id, displayName: "Connected Lab", kind: "ssh" }, runtime: () => remoteRuntime });
+    return remoteRuntime;
+  }
   const moduleBox = { exports: {} };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "ipc-handlers.js"), "utf8"), {
     module: moduleBox, process, console, URL, fetch,
@@ -88,14 +122,17 @@ async function settingsFixture(t) {
   moduleBox.exports.init({
     getWindowForSender: contents => contents === webContents ? window : null,
     getWindowRecord: owner => { assert.equal(owner, window); return record; },
-    getRemoteDesktop: () => ({ invokes: RemoteDesktop.prototype.invokes }),
+    getRemoteDesktop: () => remoteDesktop,
+    getBackendRuntimeConfig: () => { backendRuntimeReads.push(localRuntime); return localRuntime; },
+    createNewWindow: async options => { createdWindows.push(options); return { id: "actual-target-window" }; },
+    focusMainWindow: target => { focusedWindows.push(target); },
     desktopPreferences: {
       preferredFileOpenTarget: owner => { preferredOwners.push(owner); return state.fileTarget; },
       fileOpenTarget: async id => [{ id: "cursor", kind: "editor" }, { id: "system", kind: "systemDefault" }].find(target => target.id === id),
     },
     getRuntimeConfig: owner => {
       runtimeOwners.push(owner);
-      return { apiBaseUrl, runtimeToken: "owned-runtime-token" };
+      return localRuntime;
     },
   });
   moduleBox.exports.registerIpcHandlers();
@@ -110,14 +147,14 @@ async function settingsFixture(t) {
   });
   return { directory, workspace, settingsPath, dataPath, profileHook, pluginHook, hooks, requests, opened,
     managedConfig, projectRoot, projectConfig, projectScopeId, configs, importedFiles, preferredOwners, preferredOpened,
-    state, sender, record, window, runtimeOwners, open: request => runtime.desktop.settings.openTarget(request) };
+    state, sender, record, window, runtimeOwners, backendRuntimeReads, remoteDesktop, addRemote, createdWindows, focusedWindows, open: request => runtime.desktop.settings.openTarget(request) };
 }
 
 test("real preload opens registered profile and installed settings without granting generic roots or accepting renderer paths", async t => {
   const fixture = await settingsFixture(t);
   const originalRoots = [...security.getTrustedWorkspaceRoots()];
   const cases = [
-    [{ kind: "config", workspaceRoot: fixture.workspace }, fixture.settingsPath],
+    [{ kind: "config", workspaceRoot: fixture.workspace }, fixture.profileHook],
     [{ kind: "config", scopeId: "user", workspaceRoot: fixture.workspace }, fixture.profileHook],
     [{ kind: "config", scopeId: "managed", workspaceRoot: fixture.workspace }, fixture.managedConfig],
     [{ kind: "data" }, fixture.dataPath],
@@ -134,13 +171,15 @@ test("real preload opens registered profile and installed settings without grant
     assert.equal(receipt.url.searchParams.get("workspace_root"), request.workspaceRoot ?? "");
     assert.equal(receipt.url.searchParams.get("kind"), request.kind);
     assert.equal(receipt.url.searchParams.get("hook_key"), request.hookKey ?? null);
-    assert.equal(receipt.url.searchParams.get("scope_id"), request.scopeId ?? null);
+    assert.equal(receipt.url.searchParams.get("scope_id"), request.kind === "config" ? request.scopeId ?? "user" : null);
     assert.equal(receipt.url.searchParams.has("path"), false);
     assert.equal(receipt.url.searchParams.has("runtimeToken"), false);
-    assert.equal(fixture.opened.at(-1), target);
+    assert.equal(request.kind === "config" ? fixture.preferredOpened.at(-1).path : fixture.opened.at(-1), target);
     assert.equal(security.isReadablePath(target), false);
   }
-  assert.deepEqual(fixture.runtimeOwners, cases.map(() => fixture.window));
+  assert.deepEqual(fixture.runtimeOwners, cases.filter(([request]) => request.kind !== "config").map(() => fixture.window));
+  assert.equal(fixture.backendRuntimeReads.length, cases.filter(([request]) => request.kind === "config").length);
+  assert.deepEqual(fixture.preferredOwners, [undefined, undefined, undefined]);
   assert.deepEqual([...security.getTrustedWorkspaceRoots()], originalRoots);
   assert.throws(() => security.assertTrustedPath(fixture.settingsPath), /outside the trusted workspace/);
 });
@@ -178,11 +217,11 @@ test("the real remote channel policy rejects local opening before any fetch or s
   assert.deepEqual(fixture.opened, []);
 });
 
-test("an OS shell error string is a rejection through the dedicated preload method", async t => {
+test("an OS shell error string rejects the registered data folder through the dedicated preload method", async t => {
   const fixture = await settingsFixture(t);
-  fixture.state.shellError = "Windows could not open the registered configuration";
-  await assert.rejects(fixture.open({ kind: "config" }), /Windows could not open the registered configuration/);
-  assert.deepEqual(fixture.opened, [fixture.settingsPath]);
+  fixture.state.shellError = "Windows could not open the registered data folder";
+  await assert.rejects(fixture.open({ kind: "data" }), /Windows could not open the registered data folder/);
+  assert.deepEqual(fixture.opened, [fixture.dataPath]);
 });
 
 test("an OS shell exception retains its actual error through the dedicated preload method", async t => {
@@ -215,13 +254,14 @@ test("a built-in project target returns only the registered file and owner for t
   const fixture = await settingsFixture(t);
   fixture.state.fileTarget = "minicode";
   const opened = await fixture.open({ kind: "config", scopeId: fixture.projectScopeId, workspaceRoot: fixture.workspace,
-    sessionId: "actual-editor-session", conversationId: "" });
+    editorWorkspaceRoot: fixture.workspace, sessionId: "actual-editor-session", conversationId: "" });
   assert.equal(opened.openInEditor, true);
   assert.equal(opened.path, fixture.projectConfig);
-  assert.equal(opened.workspaceRoot, fixture.projectRoot);
+  assert.equal(opened.workspaceRoot, fixture.workspace);
   assert.deepEqual(fixture.opened, []);
   assert.deepEqual(fixture.preferredOpened, []);
   assert.equal(security.isReadablePath(fixture.projectConfig), false);
+  assert.equal(fixture.requests[0].url.searchParams.get("editor_workspace_root"), fixture.workspace);
   assert.equal(fixture.requests[0].url.searchParams.get("session_id"), "actual-editor-session");
   assert.equal(fixture.requests[0].url.searchParams.get("conversation_id"), "");
 });
@@ -285,4 +325,99 @@ test("an imported built-in file returns the same registered editor receipt while
   await assert.rejects(fixture.open(request), /not registered in a successful import result/);
   assert.deepEqual(fixture.preferredOpened, []);
   assert.deepEqual(fixture.opened, []);
+});
+
+test("a global built-in config registers its separate editor owner while config discovery remains projectless", async t => {
+  const fixture = await settingsFixture(t);
+  fixture.state.fileTarget = "minicode";
+  const opened = await fixture.open({ kind: "config", hostId: "local", scopeId: "user", workspaceRoot: null,
+    editorWorkspaceRoot: fixture.workspace, sessionId: "actual-editor-session", conversationId: "" });
+  assert.equal(opened.openInEditor, true);
+  assert.equal(opened.path, fixture.profileHook);
+  assert.equal(opened.workspaceRoot, fixture.workspace);
+  const receipt = fixture.requests[0].url;
+  assert.equal(receipt.searchParams.has("workspace_root"), false);
+  assert.equal(receipt.searchParams.get("editor_workspace_root"), fixture.workspace);
+  assert.equal(receipt.searchParams.get("session_id"), "actual-editor-session");
+  assert.equal(receipt.searchParams.get("conversation_id"), "");
+  assert.deepEqual(fixture.preferredOwners, [undefined]);
+  assert.deepEqual(fixture.opened, []); assert.deepEqual(fixture.preferredOpened, []);
+  assert.equal(security.isReadablePath(fixture.profileHook), false);
+});
+
+for (const [platform, file] of [["linux", "/home/lab/.minicode/audit.config.toml"], ["win32", "C:\\Users\\Lab\\.minicode\\audit.config.toml"]]) {
+  test(`a cross-host ${platform} config uses the connected runtime and opens only a scope intent in its target window`, async t => {
+    const fixture = await settingsFixture(t);
+    const remoteRuntime = await fixture.addRemote({ platform, file });
+    const sourceConfig = fs.readFileSync(fixture.projectConfig, "utf8");
+    const roots = [...security.getTrustedWorkspaceRoots()];
+    const opened = await fixture.open({ kind: "config", hostId: "connected-host", scopeId: "user", workspaceRoot: null,
+      editorWorkspaceRoot: fixture.workspace, sessionId: "source-editor-session", conversationId: "source-chat",
+      apiBaseUrl: "http://forged.invalid", runtimeToken: "forged-token", path: fixture.projectConfig });
+    assert.equal(opened, true);
+    assert.equal(fixture.requests.length, 1);
+    const receipt = fixture.requests[0];
+    assert.equal(receipt.host, "connected-host");
+    assert.equal(receipt.token, remoteRuntime.runtimeToken);
+    assert.equal(receipt.url.searchParams.get("scope_id"), "user");
+    for (const name of ["workspace_root", "editor_workspace_root", "session_id", "conversation_id", "path", "runtimeToken"]) assert.equal(receipt.url.searchParams.has(name), false);
+    assert.deepEqual(JSON.parse(JSON.stringify(fixture.createdWindows)), [{ remoteHostId: "connected-host", runtime: remoteRuntime, initialSettingsTarget: { scopeId: "user" } }]);
+    assert.deepEqual(fixture.focusedWindows, [{ id: "actual-target-window" }]);
+    assert.deepEqual(fixture.preferredOwners, []); assert.deepEqual(fixture.preferredOpened, []); assert.deepEqual(fixture.opened, []);
+    assert.equal(fs.readFileSync(fixture.projectConfig, "utf8"), sourceConfig);
+    assert.deepEqual([...security.getTrustedWorkspaceRoots()], roots);
+  });
+}
+
+test("a same-host remote config returns the exact file to that window's own editor session", async t => {
+  const fixture = await settingsFixture(t);
+  await fixture.addRemote(); fixture.record.remoteHostId = "connected-host";
+  const owner = "/home/lab/actual-editor-workspace";
+  const opened = await fixture.open({ kind: "config", hostId: "connected-host", workspaceRoot: null, scopeId: "user",
+    editorWorkspaceRoot: owner, sessionId: "actual-remote-session", conversationId: "" });
+  assert.equal(opened.openInEditor, true);
+  assert.equal(opened.path, "/home/lab/.minicode/audit.config.toml");
+  assert.equal(opened.workspaceRoot, owner);
+  const receipt = fixture.requests[0].url;
+  assert.equal(receipt.searchParams.has("workspace_root"), false);
+  assert.equal(receipt.searchParams.get("editor_workspace_root"), owner);
+  assert.equal(receipt.searchParams.get("session_id"), "actual-remote-session");
+  assert.equal(receipt.searchParams.get("conversation_id"), "");
+  assert.deepEqual(fixture.createdWindows, []); assert.deepEqual(fixture.preferredOpened, []); assert.deepEqual(fixture.opened, []);
+});
+
+test("a disconnected settings host cannot fetch or open a config window and does not auto-connect", async t => {
+  const fixture = await settingsFixture(t);
+  fixture.remoteDesktop.hosts.hosts.set("offline-host", { closed: false, status: "disconnected", connection: { id: "offline-host", kind: "ssh" } });
+  await assert.rejects(fixture.open({ kind: "config", hostId: "offline-host", workspaceRoot: null, scopeId: "user" }), /settings host is disconnected/);
+  assert.deepEqual(fixture.requests, []); assert.deepEqual(fixture.createdWindows, []);
+  assert.deepEqual(fixture.preferredOpened, []); assert.deepEqual(fixture.opened, []);
+});
+
+test("workspace folder opening uses the authenticated registered boundary and local shell only", async t => {
+  const fixture = await settingsFixture(t);
+  const originalRoots = [...security.getTrustedWorkspaceRoots()];
+
+  assert.equal(await fixture.open({ kind: "workspace", workspaceRoot: fixture.workspace, path: fixture.settingsPath, runtimeToken: "forged" }), true);
+  assert.equal(fixture.opened.at(-1), fixture.workspace);
+  assert.equal(fixture.requests.at(-1).url.searchParams.get("kind"), "workspace");
+  assert.equal(fixture.requests.at(-1).url.searchParams.get("workspace_root"), fixture.workspace);
+  assert.equal(fixture.requests.at(-1).url.searchParams.has("path"), false);
+  assert.deepEqual(fixture.preferredOpened, []);
+
+  assert.equal(await fixture.open({ kind: "workspace" }), true);
+  assert.equal(fixture.opened.at(-1), fixture.workspace);
+  assert.equal(fixture.requests.at(-1).url.searchParams.get("workspace_root"), "");
+
+  await assert.rejects(fixture.open({ kind: "workspace", workspaceRoot: fixture.directory }), /Workspace folder is not registered or trusted/);
+  await assert.rejects(fixture.open({ kind: "workspace", workspaceRoot: null }), /A registered settings action is required/);
+  await assert.rejects(fixture.open({ kind: "workspace", hostId: "local" }), /A registered settings action is required/);
+
+  fixture.record.remoteHostId = "connected-host";
+  await assert.rejects(fixture.open({ kind: "workspace", workspaceRoot: fixture.workspace }), /Remote settings paths cannot be opened/);
+  fixture.record.remoteHostId = null;
+
+  fixture.state.shellError = "Explorer failed to open workspace folder";
+  await assert.rejects(fixture.open({ kind: "workspace", workspaceRoot: fixture.workspace }), /Explorer failed to open workspace folder/);
+  assert.deepEqual([...security.getTrustedWorkspaceRoots()], originalRoots);
 });

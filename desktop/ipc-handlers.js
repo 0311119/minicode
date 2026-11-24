@@ -13,6 +13,7 @@ const notificationSounds = require("./notification-sounds");
 const systemSettings = require("./system-settings");
 const systemFonts = require("./system-fonts");
 const { countFolderFiles } = require("./folder-file-count");
+const { parseOriginPattern } = require("./browser-use-permissions");
 
 const {
   isHttpUrl,
@@ -368,10 +369,10 @@ function registerIpcHandlers() {
   }));
   ipcMain.handle("minicode:appshots:cancelCapture", withMainSender("minicode:appshots:cancelCapture", (event, id) => ctx.appshots.cancelCapture(event.sender.id, id)));
 
-  ipcMain.handle("minicode:personalizations:listHosts", withMainSender("minicode:personalizations:listHosts", () =>
-    ctx.getRemoteDesktop().personalizationHosts()));
-  ipcMain.handle("minicode:personalizations:request", withMainSender("minicode:personalizations:request", (_event, hostId, action, payload) =>
-    ctx.getRemoteDesktop().personalizationRequest(hostId, action, payload, ctx.getBackendRuntimeConfig())));
+  ipcMain.handle("minicode:settings:listHosts", withMainSender("minicode:settings:listHosts", () =>
+    ctx.getRemoteDesktop().settingsHosts()));
+  ipcMain.handle("minicode:settings:request", withMainSender("minicode:settings:request", (_event, hostId, action, payload) =>
+    ctx.getRemoteDesktop().settingsRequest(hostId, action, payload, ctx.getBackendRuntimeConfig())));
 
   for (const action of ["claim", "update", "release", "ready", "reply"]) {
     const channel = `minicode:realtimeVoice:${action}`;
@@ -512,14 +513,34 @@ function registerIpcHandlers() {
     event.returnValue = result;
   }));
   ipcMain.handle("minicode:preferences:getDockIconPreviews", withMainSender("minicode:preferences:getDockIconPreviews", () => ctx.dockIcon.getPreviews()));
-  ipcMain.handle("minicode:dictation:get", withMainSender("minicode:dictation:get", () => ctx.dictationHotkeys.get()));
-  ipcMain.handle("minicode:dictation:getLocalRuntime", withMainSender("minicode:dictation:getLocalRuntime", () => {
+  const withDictationSender = (channel, handler) => (event, ...args) => {
+    const setup = ctx.dictationSetup?.getWindowForSender(event.sender);
+    if (!setup) return withMainSender(channel, handler)(event, ...args);
+    assertWindowSender(event, setup, channel);
+    assertIpcCapability(channel, { logger: appendDesktopLog });
+    return handler(event, ...args);
+  };
+  const withDictationSetupSender = (channel, handler) => (event, ...args) => {
+    assertWindowSender(event, ctx.dictationSetup?.getWindowForSender(event.sender), channel);
+    assertIpcCapability(channel, { logger: appendDesktopLog });
+    return handler(event, ...args);
+  };
+  ipcMain.handle("minicode:dictation:get", withDictationSender("minicode:dictation:get", () => ctx.dictationHotkeys.get()));
+  ipcMain.handle("minicode:dictation:getPreferences", withDictationSender("minicode:dictation:getPreferences", () => ctx.desktopPreferences.getDictationPreferences()));
+  ipcMain.handle("minicode:dictation:getSetup", withDictationSender("minicode:dictation:getSetup", () => ctx.dictationHotkeys.getSetup()));
+  ipcMain.handle("minicode:dictation:openSetup", withMainSender("minicode:dictation:openSetup", event => ctx.dictationHotkeys.openSetup(event.sender.id)));
+  ipcMain.handle("minicode:dictation:requestPermission", withDictationSender("minicode:dictation:requestPermission", (_event, permission) => ctx.dictationHotkeys.requestPermission(permission)));
+  ipcMain.handle("minicode:dictation:enable", withDictationSender("minicode:dictation:enable", () => ctx.dictationHotkeys.enable()));
+  ipcMain.handle("minicode:dictation:trialPress", withDictationSetupSender("minicode:dictation:trialPress", (event, value) => ctx.dictationHotkeys.trialPress(event.sender.id, value)));
+  ipcMain.handle("minicode:dictation:trialCancel", withDictationSetupSender("minicode:dictation:trialCancel", event => ctx.dictationHotkeys.trialCancel(event.sender.id)));
+  ipcMain.handle("minicode:dictation:closeSetup", withDictationSetupSender("minicode:dictation:closeSetup", event => ctx.dictationSetup.close(event.sender)));
+  ipcMain.handle("minicode:dictation:getLocalRuntime", withDictationSender("minicode:dictation:getLocalRuntime", () => {
     const { apiBaseUrl, runtimeToken, revision } = ctx.getBackendRuntimeConfig();
     return { apiBaseUrl, runtimeToken, revision };
   }));
-  ipcMain.handle("minicode:dictation:openProviderSettings", withMainSender("minicode:dictation:openProviderSettings", async event => {
+  ipcMain.handle("minicode:dictation:openProviderSettings", withDictationSender("minicode:dictation:openProviderSettings", async event => {
     const source = getWin(event);
-    let target = !getWindowRecord(source).remoteHostId ? source
+    let target = source && !getWindowRecord(source).remoteHostId ? source
       : ctx.getMainWindows().find(window => !getWindowRecord(window).remoteHostId);
     if (target) {
       getWindowRecord(target).pendingProviderSettings = true;
@@ -547,8 +568,13 @@ function registerIpcHandlers() {
     return ctx.dictationHotkeys.configure(patch);
   }));
   ipcMain.handle("minicode:dictation:suspend", withMainSender("minicode:dictation:suspend", (event, value) => ctx.dictationHotkeys.suspend(event.sender.id, value === true)));
-  ipcMain.handle("minicode:dictation:insert", withMainSender("minicode:dictation:insert", (event, token, text) => ctx.dictationHotkeys.insert(event.sender.id, token, text)));
-  ipcMain.handle("minicode:dictation:complete", withMainSender("minicode:dictation:complete", (event, token) => ctx.dictationHotkeys.complete(event.sender.id, token)));
+  ipcMain.handle("minicode:dictation:captureShortcut", withMainSender("minicode:dictation:captureShortcut", (event, value) => {
+    if (value && (!getWin(event).isFocused() || !event.sender.isFocused())) throw new Error("The shortcut field no longer owns the focused MiniCode window.");
+    return ctx.dictationHotkeys.captureShortcut(event.sender.id, value);
+  }));
+  ipcMain.handle("minicode:dictation:started", withDictationSender("minicode:dictation:started", (event, token) => ctx.dictationHotkeys.started(event.sender.id, token)));
+  ipcMain.handle("minicode:dictation:insert", withDictationSender("minicode:dictation:insert", (event, token, text) => ctx.dictationHotkeys.insert(event.sender.id, token, text)));
+  ipcMain.handle("minicode:dictation:complete", withDictationSender("minicode:dictation:complete", (event, token) => ctx.dictationHotkeys.complete(event.sender.id, token)));
   ipcMain.handle("minicode:preferences:getStartupStatus", withMainSender("minicode:preferences:getStartupStatus", () => systemSettings.getStartupStatus(app)));
   ipcMain.handle("minicode:preferences:openStartupSettings", withMainSender("minicode:preferences:openStartupSettings", () => systemSettings.openStartupSettings(shell)));
   ipcMain.handle("minicode:preferences:getOpenSourceLicenses", withMainSender("minicode:preferences:getOpenSourceLicenses", () => systemSettings.getOpenSourceLicenses(app)));
@@ -603,12 +629,18 @@ function registerIpcHandlers() {
   }));
   ipcMain.handle("minicode:mcpApp:release", withMainSender("minicode:mcpApp:release", (event, id) => ctx.getMcpAppSandbox().release(event.sender.id, id)));
   ipcMain.handle("minicode:mcpApp:clearData", withMainSender("minicode:mcpApp:clearData", () => ctx.getMcpAppSandbox().clearData()));
+  ipcMain.handle("minicode:visualization:registration", withMainSender("minicode:visualization:registration", () => ctx.getVisualizationSandbox().registration()));
+  ipcMain.handle("minicode:visualization:prepare", withMainSender("minicode:visualization:prepare", (event, request) => ctx.getVisualizationSandbox().prepare(event.sender.id, request)));
+  ipcMain.handle("minicode:visualization:release", withMainSender("minicode:visualization:release", (event, id) => ctx.getVisualizationSandbox().release(event.sender.id, id)));
+  ipcMain.handle("minicode:visualization:consume-user-gesture", withMainSender("minicode:visualization:consume-user-gesture", (event, request) => ctx.getVisualizationSandbox().consumeUserGesture(event.sender.id, request)));
   ipcMain.handle("minicode:embeddedBrowser:clearBrowsingData", withMainSender("minicode:embeddedBrowser:clearBrowsingData", (_event, dataTypes) => ctx.embeddedBrowserManager.clearBrowsingData(dataTypes)));
   ipcMain.handle("minicode:embeddedBrowser:capture", withMainSender("minicode:embeddedBrowser:capture", (event, payload) => ctx.embeddedBrowserManager.capture(browserPayload(event, payload))));
   ipcMain.handle("minicode:openPreferredPath", withMainSender("minicode:openPreferredPath", async (_event, target, line, options = {}) => {
     const resolved = assertReadablePath(target, "File open target");
     const workspaceRoot = options.workspaceRoot ? assertReadablePath(options.workspaceRoot, "File open workspace") : undefined;
     let targetId = options.targetId ?? ctx.desktopPreferences.preferredFileOpenTarget(workspaceRoot);
+    const shouldPersistPreferredTarget = options.persistPreferredTargetPath
+      && (options.targetId != null || ctx.desktopPreferences.preferredFileOpenTarget(options.persistPreferredTargetPath) == null);
     const persistPreferredTarget = async () => {
       const preferredPath = assertReadablePath(options.persistPreferredTargetPath, "Preferred file open workspace");
       ctx.desktopPreferences.setPreferredFileOpenTarget(preferredPath, targetId);
@@ -616,7 +648,7 @@ function registerIpcHandlers() {
       for (const window of ctx.getPreferenceWindows()) window.webContents.send("minicode:preferences:changed", snapshot);
     };
     if (targetId === "minicode") {
-      if (options.persistPreferredTargetPath) await persistPreferredTarget();
+      if (shouldPersistPreferredTarget) await persistPreferredTarget();
       return { openInEditor: true, path: resolved };
     }
     if (options.targetId == null) {
@@ -625,7 +657,7 @@ function registerIpcHandlers() {
     }
     const opener = await ctx.desktopPreferences.fileOpenTarget(targetId);
     if (!opener) throw new Error("The selected file application is no longer installed.");
-    if (options.persistPreferredTargetPath && opener.kind === "editor") await persistPreferredTarget();
+    if (shouldPersistPreferredTarget) await persistPreferredTarget();
     await openInTarget(opener, resolved, line, options.column);
     return { openInEditor: false, path: resolved };
   }));
@@ -762,8 +794,10 @@ function registerIpcHandlers() {
   }));
 
   ipcMain.handle("minicode:settings:openTarget", withMainSender("minicode:settings:openTarget", async (event, request) => {
-    if (!request || !["config", "hook", "data", "import-item"].includes(request.kind)
-      || (request.workspaceRoot !== undefined && typeof request.workspaceRoot !== "string")
+    if (!request || !["config", "hook", "data", "import-item", "workspace"].includes(request.kind)
+      || (request.workspaceRoot !== undefined && !(request.kind === "config" && request.workspaceRoot === null) && typeof request.workspaceRoot !== "string")
+      || (request.hostId !== undefined && (request.kind !== "config" || typeof request.hostId !== "string"))
+      || (request.editorWorkspaceRoot !== undefined && (request.kind !== "config" || typeof request.editorWorkspaceRoot !== "string"))
       || (request.scopeId !== undefined && (request.kind !== "config" || typeof request.scopeId !== "string"))
       || (request.sessionId !== undefined && typeof request.sessionId !== "string")
       || (request.conversationId !== undefined && typeof request.conversationId !== "string")
@@ -772,30 +806,49 @@ function registerIpcHandlers() {
       throw new TypeError("A registered settings action is required.");
     }
     const window = getWin(event);
-    if (getWindowRecord(window).remoteHostId) {
+    const record = getWindowRecord(window);
+    if (request.kind !== "config" && record.remoteHostId) {
       throw new Error("Remote settings paths cannot be opened by the local file manager.");
     }
-    const runtime = ctx.getRuntimeConfig(window);
+    const hostId = request.kind === "config" ? request.hostId ?? record.remoteHostId ?? "local" : "local";
+    const sameHost = hostId === (record.remoteHostId ?? "local");
+    const runtime = request.kind === "config" ? ctx.getRemoteDesktop().settingsRuntime(hostId, ctx.getBackendRuntimeConfig()) : ctx.getRuntimeConfig(window);
     const url = new URL("/api/settings/open-target", runtime.apiBaseUrl);
     url.searchParams.set("kind", request.kind);
-    url.searchParams.set("workspace_root", request.workspaceRoot ?? "");
-    if (request.kind === "config" && request.scopeId !== undefined) url.searchParams.set("scope_id", request.scopeId);
+    if (request.kind !== "config" || request.workspaceRoot != null) url.searchParams.set("workspace_root", request.workspaceRoot ?? "");
+    if (request.kind === "config") {
+      url.searchParams.set("scope_id", request.scopeId ?? "user");
+      if (sameHost && request.editorWorkspaceRoot !== undefined) url.searchParams.set("editor_workspace_root", request.editorWorkspaceRoot);
+    }
     if (request.kind === "import-item") {
       url.searchParams.set("import_id", request.importId);
       url.searchParams.set("item_id", request.itemId);
     }
-    if (["config", "import-item"].includes(request.kind) && request.sessionId !== undefined) url.searchParams.set("session_id", request.sessionId);
-    if (["config", "import-item"].includes(request.kind) && request.conversationId !== undefined) url.searchParams.set("conversation_id", request.conversationId);
+    if (["config", "import-item"].includes(request.kind) && sameHost && request.sessionId !== undefined) url.searchParams.set("session_id", request.sessionId);
+    if (["config", "import-item"].includes(request.kind) && sameHost && request.conversationId !== undefined) url.searchParams.set("conversation_id", request.conversationId);
     if (request.kind === "hook") url.searchParams.set("hook_key", request.hookKey);
     const response = await fetch(url, { headers: { "X-MiniCode-Token": runtime.runtimeToken }, cache: "no-store" });
     if (!response.ok) throw new Error((await response.json()).detail);
     const target = await response.json();
-    if (typeof target.path !== "string" || !path.isAbsolute(target.path)) {
+    const hostPath = (runtime.remoteHost?.platform ?? process.platform) === "win32" ? path.win32 : path.posix;
+    if (typeof target.path !== "string" || !hostPath.isAbsolute(target.path)) {
       throw new Error("The settings service did not return an absolute registered path.");
     }
-    if (target.workspace_root !== undefined) {
-      const targetId = ctx.desktopPreferences.preferredFileOpenTarget(target.workspace_root || undefined);
-      if (targetId === "minicode") return { openInEditor: true, path: target.path, workspaceRoot: target.workspace_root };
+    if (["config", "import-item"].includes(request.kind) && target.workspace_root !== undefined) {
+      const targetId = hostId === "local" ? ctx.desktopPreferences.preferredFileOpenTarget(target.workspace_root || undefined) : "minicode";
+      if (targetId === "minicode") {
+        if (sameHost) {
+          if (request.kind === "config" && request.editorWorkspaceRoot === undefined) throw new Error("An editor workspace owner is required.");
+          return { openInEditor: true, path: target.path, workspaceRoot: request.kind === "config" ? request.editorWorkspaceRoot : target.workspace_root };
+        }
+        const targetWindow = await ctx.createNewWindow({
+          remoteHostId: hostId === "local" ? null : hostId,
+          runtime: hostId === "local" ? null : runtime,
+          initialSettingsTarget: { scopeId: request.scopeId ?? "user" },
+        });
+        ctx.focusMainWindow(targetWindow);
+        return true;
+      }
       const opener = await ctx.desktopPreferences.fileOpenTarget(targetId);
       if (!opener) throw new Error("The selected file application is no longer installed.");
       await openInTarget(opener, target.path);
@@ -952,10 +1005,13 @@ function registerIpcHandlers() {
     }) ?? { ok: false, value: [] };
   }));
   ipcMain.handle("minicode:embeddedBrowser:getSettings", withMainSender("minicode:embeddedBrowser:getSettings", (_event, payload) => {
-    return embeddedBrowser?.getBrowserSettings(payload?.url) ?? { downloadPolicy: "block", origin: "", permissions: [] };
+    return embeddedBrowser.getBrowserSettings(payload.url);
   }));
   ipcMain.handle("minicode:embeddedBrowser:setSettings", withMainSender("minicode:embeddedBrowser:setSettings", (_event, payload) => {
-    return embeddedBrowser?.setBrowserSettings(payload) ?? { downloadPolicy: "block", origin: "", permissions: [] };
+    return embeddedBrowser.setBrowserSettings(payload);
+  }));
+  ipcMain.handle("minicode:embeddedBrowser:validateBrowserUseOrigin", withMainSender("minicode:embeddedBrowser:validateBrowserUseOrigin", (_event, origin) => {
+    return parseOriginPattern(origin)?.canonicalPattern ?? null;
   }));
   ipcMain.handle("minicode:embeddedBrowser:clearSiteData", withMainSender("minicode:embeddedBrowser:clearSiteData", async (_event, payload) => {
     return embeddedBrowser?.clearSiteData(browserPayload(_event, payload)) ?? false;

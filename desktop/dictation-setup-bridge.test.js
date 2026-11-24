@@ -1,0 +1,74 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+test("the isolated dictation preload carries its real owner and exposes only the setup contract", async () => {
+  const handlers = new Map(), listeners = new Map(), calls = [];
+  const main = { isDestroyed: () => false, webContents: { id: 11, mainFrame: {}, send: (channel, value) => calls.push([channel, value]) } };
+  const setup = { isDestroyed: () => false, webContents: { id: 27, mainFrame: {} } };
+  const event = { sender: setup.webContents, senderFrame: setup.webContents.mainFrame };
+  const mainEvent = { sender: main.webContents, senderFrame: main.webContents.mainFrame };
+  const record = { windowInstanceId: "retained-main-owner", remoteHostId: "", pendingProviderSettings: false };
+  const setupState = { supported: true, holdHotkey: "Fn", microphone: "denied", inputMonitoring: "granted", accessibility: false };
+  const hotkeys = { available: true, holdHotkey: "Fn", toggleHotkey: "", listenerStatus: "disabled", error: "" };
+  const preferences = { speechEnabled: true, speechProvider: "custom", speechModel: "local-asr", speechLanguage: "zh", microphoneId: "", dictationDictionary: ["完整词组,不拆开"] };
+  const localRuntime = { apiBaseUrl: "http://127.0.0.1:8000", wsBaseUrl: "ws://127.0.0.1:8000", runtimeToken: "fixture-local", revision: 4 };
+  const box = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "ipc-handlers.js"), "utf8"), {
+    module: box, process, console,
+    require: name => name === "electron" ? { ipcMain: { on() {}, handle: (channel, handler) => handlers.set(channel, handler) } } : require(name),
+  });
+  box.exports.init({ getWindowForSender: sender => sender === main.webContents ? main : null, getWindowRecord: () => record,
+    getMainWindows: () => [main], getBackendRuntimeConfig: () => localRuntime, focusMainWindow: window => calls.push(["focus", window.webContents.id]),
+    desktopPreferences: { getDictationPreferences: () => preferences },
+    dictationSetup: { getWindowForSender: sender => sender === setup.webContents ? setup : null, close: sender => calls.push(["close", sender.id]) },
+    dictationHotkeys: { get: async () => hotkeys, getSetup: async () => setupState, openSetup: async sender => calls.push(["openSetup", sender]),
+      requestPermission: async permission => { calls.push(["permission", permission]); return setupState; }, enable: async () => ({ success: false, reason: "permissions-required" }),
+      trialPress: async (sender, value) => calls.push(["trialPress", sender, value]), trialCancel: sender => calls.push(["trialCancel", sender]),
+      started: (sender, token) => { calls.push(["started", sender, token]); return true; },
+      insert: async (sender, token, text) => { calls.push(["insert", sender, token, text]); return false; }, complete: async (sender, token) => calls.push(["complete", sender, token]),
+    },
+  });
+  box.exports.registerIpcHandlers();
+  let runtime, exposedKey;
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "dictation-setup-preload.js"), "utf8"), {
+    process: { argv: ["--minicode-dictation-locale=zh-CN"] },
+    require: name => {
+      assert.equal(name, "electron");
+      return { contextBridge: { exposeInMainWorld: (key, value) => { exposedKey = key; runtime = value; } },
+        ipcRenderer: { invoke: async (channel, ...args) => handlers.get(channel)(event, ...args), on: (channel, listener) => listeners.set(channel, listener),
+          removeListener: (channel, listener) => { assert.equal(listeners.get(channel), listener); listeners.delete(channel); } } };
+    },
+  });
+  assert.equal(exposedKey, "__MINICODE_DICTATION_SETUP__"); assert.equal(runtime.locale, "zh-CN");
+  assert.deepEqual(Object.keys(runtime).sort(), ["locale", "get", "getSetup", "getPreferences", "getLocalRuntime", "openProviderSettings", "requestPermission", "enable", "trialPress", "trialCancel", "started", "insert", "complete", "close", "onEvent", "onState", "onError"].sort());
+  assert.equal(await runtime.get(), hotkeys); assert.equal(await runtime.getSetup(), setupState); assert.equal(await runtime.getPreferences(), preferences);
+  assert.deepEqual({ ...await runtime.getLocalRuntime() }, { apiBaseUrl: localRuntime.apiBaseUrl, runtimeToken: localRuntime.runtimeToken, revision: 4 });
+  assert.equal(await runtime.requestPermission("microphone"), setupState); assert.deepEqual(await runtime.enable(), { success: false, reason: "permissions-required" });
+  await runtime.trialPress(true); await runtime.trialPress(false); await runtime.trialCancel();
+  assert.equal(await runtime.started("actual-trial-token"), true); assert.equal(await runtime.insert("actual-trial-token", "retained Notes text"), false);
+  await runtime.complete("actual-trial-token"); await runtime.close(); await runtime.openProviderSettings();
+  assert.deepEqual(calls.slice(0, 8), [["permission", "microphone"], ["trialPress", 27, true], ["trialPress", 27, false], ["trialCancel", 27], ["started", 27, "actual-trial-token"], ["insert", 27, "actual-trial-token", "retained Notes text"], ["complete", 27, "actual-trial-token"], ["close", 27]]);
+  assert.equal(record.pendingProviderSettings, true); assert.deepEqual(calls.at(-1), ["focus", 11]);
+  const payloads = [["onEvent", "minicode:dictation:event", { action: "cancel", token: "actual-trial-token", targetKind: "trial" }],
+    ["onState", "minicode:dictation:state", hotkeys], ["onError", "minicode:dictation:setup-error", "actual setup error"]];
+  for (const [method, channel, payload] of payloads) {
+    let delivered; const stop = runtime[method](value => { delivered = value; });
+    listeners.get(channel)({}, payload); assert.equal(delivered, payload); stop(); assert.equal(listeners.has(channel), false);
+  }
+  for (const method of ["get", "getSetup", "getPreferences", "getLocalRuntime", "openProviderSettings", "requestPermission", "enable", "trialPress", "trialCancel", "started", "insert", "complete", "closeSetup"]) {
+    assert.throws(() => handlers.get("minicode:dictation:" + method)({ ...event, senderFrame: {} }), { code: "ERR_UNTRUSTED_IPC_SENDER" });
+    assert.throws(() => handlers.get("minicode:dictation:" + method)({ sender: { mainFrame: {} }, senderFrame: {} }), { code: "ERR_UNTRUSTED_IPC_SENDER" });
+  }
+  for (const method of ["openSetup", "configure", "captureShortcut", "suspend", "migratePreferences", "consumeProviderSettings"]) {
+    assert.throws(() => handlers.get("minicode:dictation:" + method)(event), { code: "ERR_UNTRUSTED_IPC_SENDER" });
+  }
+  for (const method of ["trialPress", "trialCancel", "closeSetup"]) {
+    assert.throws(() => handlers.get("minicode:dictation:" + method)(mainEvent), { code: "ERR_UNTRUSTED_IPC_SENDER" });
+  }
+  await handlers.get("minicode:dictation:openSetup")(mainEvent); assert.deepEqual(calls.at(-1), ["openSetup", 11]);
+});

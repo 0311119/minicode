@@ -291,10 +291,12 @@ if (process.env.MINICODE_BROWSER_CAPTURE_TEST_CHILD === "1") {
       process.stdout.write("[capture] native background request loaded once with original referrer, no invented opener and original active page\n");
       const downloadDirectory = path.join(app.getPath("userData"), "owned-downloads");
       fs.mkdirSync(downloadDirectory);
-      manager.setBrowserSettings({ downloadDirectory, downloadPolicy: "ask" });
-      const agentControl = { id: "capture-native-agent-owner", turnId: "capture-native-turn" };
+      manager.setBrowserSettings({ downloadDirectory, promptForDownloadLocation: true });
+      let agentControl = { id: "capture-native-agent-owner", turnId: "capture-native-turn" };
+      const executeAgent = (payload, control) => manager.executeControlCommand(payload, { ...control,
+        browserCapture: manager.captureControlRequest(payload, control) });
       const downloadUrl = new URL("/agent-download", url).href;
-      await manager.executeControlCommand({ action: "allow_download", target_id: target.id, conversation_id: "capture-owner",
+      await executeAgent({ action: "allow_download", target_id: target.id, conversation_id: "capture-owner",
         window_instance_id: "fixture-window", url: downloadUrl }, { agentControl });
       const downloadDone = new Promise((resolve, reject) => view.webContents.session.once("will-download", (event, item, contents) => {
         if (event.defaultPrevented) { reject(new Error("The exact native download URL was not admitted")); return; }
@@ -302,7 +304,7 @@ if (process.env.MINICODE_BROWSER_CAPTURE_TEST_CHILD === "1") {
         item.once("done", (_done, state) => resolve({ item, state }));
       }));
       process.stdout.write("[capture] exact native HTTP download authorized; starting original anchor\n");
-      const [, downloaded] = await Promise.all([manager.executeControlCommand({ action: "evaluate", target_id: target.id, conversation_id: "capture-owner", window_instance_id: "fixture-window",
+      const [, downloaded] = await Promise.all([executeAgent({ action: "evaluate", target_id: target.id, conversation_id: "capture-owner", window_instance_id: "fixture-window",
         expression: `(() => { const link=document.createElement('a'); link.href=${JSON.stringify(downloadUrl)}; link.download='original-download.txt'; document.body.append(link); link.click(); return true; })()` }, { agentControl }), downloadDone]);
       assert.equal(downloaded.state, "completed");
       assert.equal(fs.readFileSync(downloaded.item.getSavePath(), "utf8"), "original native download bytes");
@@ -310,21 +312,22 @@ if (process.env.MINICODE_BROWSER_CAPTURE_TEST_CHILD === "1") {
       assert.equal(ownedDownloads.value.length, 1); assert.equal(ownedDownloads.value[0].isUserInitiated, false);
       assert.equal(ownedDownloads.value[0].path, downloaded.item.getSavePath());
       process.stdout.write("[capture] original native DownloadItem completed with exact URL permission, bytes, save path and owner\n");
-      await manager.executeControlCommand({ action: "set_blob_download_origin", target_id: target.id, conversation_id: "capture-owner",
+      await executeAgent({ action: "set_blob_download_origin", target_id: target.id, conversation_id: "capture-owner",
         window_instance_id: "fixture-window", origin: new URL(url).origin }, { agentControl });
       const blobDone = new Promise((resolve, reject) => view.webContents.session.once("will-download", (event, item) => {
         if (event.defaultPrevented) { reject(new Error("The original main-frame blob event did not admit the native download")); return; }
         item.once("done", (_done, state) => resolve({ item, state }));
       }));
       process.stdout.write("[capture] original main-frame blob origin authorized; starting dynamic blob anchor\n");
-      const [, blob] = await Promise.all([manager.executeControlCommand({ action: "evaluate", target_id: target.id, conversation_id: "capture-owner", window_instance_id: "fixture-window",
+      const [, blob] = await Promise.all([executeAgent({ action: "evaluate", target_id: target.id, conversation_id: "capture-owner", window_instance_id: "fixture-window",
         expression: "(() => { const link=document.createElement('a'); link.href=URL.createObjectURL(new Blob(['original main-frame blob bytes'],{type:'text/plain'})); link.download='original-blob.txt'; document.body.append(link); link.click(); return true; })()" }, { agentControl }), blobDone]);
       assert.equal(blob.state, "completed"); assert.equal(fs.readFileSync(blob.item.getSavePath(), "utf8"), "original main-frame blob bytes");
       assert.equal(manager.releaseAgentControl({ conversation_id: "capture-owner", window_instance_id: "fixture-window", control: agentControl }), 1);
       assert.equal(view.webContents.debugger.isAttached(), false);
       process.stdout.write("[capture] original main-frame Page.downloadWillBegin produced and consumed the dynamic blob permission\n");
+      agentControl = { id: "capture-native-stream-owner", turnId: "capture-native-stream-turn" };
       const streamUrl = new URL("/stream-download", url).href;
-      await manager.executeControlCommand({ action: "allow_download", target_id: target.id, conversation_id: "capture-owner",
+      await executeAgent({ action: "allow_download", target_id: target.id, conversation_id: "capture-owner",
         window_instance_id: "fixture-window", url: streamUrl }, { agentControl });
       const streamStarted = new Promise((resolve, reject) => view.webContents.session.once("will-download", (event, item, contents) => {
         if (event.defaultPrevented) { reject(new Error("The original streaming download was not admitted")); return; }
@@ -334,7 +337,7 @@ if (process.env.MINICODE_BROWSER_CAPTURE_TEST_CHILD === "1") {
         resolve({ item, record, done });
       }));
       console.log("[capture] authorized controlled HTTP stream; waiting for its original DownloadItem");
-      const streamLaunch = manager.executeControlCommand({ action: "evaluate", target_id: target.id,
+      const streamLaunch = executeAgent({ action: "evaluate", target_id: target.id,
         conversation_id: "capture-owner", window_instance_id: "fixture-window",
         expression: `(() => { const link=document.createElement('a'); link.href=${JSON.stringify(streamUrl)}; link.download='original-stream.bin'; document.body.append(link); link.click(); return true; })()` }, { agentControl });
       const stream = await streamStarted;

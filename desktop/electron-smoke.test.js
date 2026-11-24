@@ -201,12 +201,20 @@ test("Electron app boots real BrowserWindow with preload runtime and guarded IPC
   const baseUrl = `http://127.0.0.1:${port}`;
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-electron-e2e-"));
   const entry = path.join(userDataDir, "owned-close-entry.cjs");
-  fs.writeFileSync(entry, `const { app } = require('electron');
+  fs.writeFileSync(entry, `const { app, BrowserWindow } = require('electron');
+const assert = require('node:assert/strict');
 app.once('browser-window-created', (_, window) => {
   window.once('closed', () => process.stdout.write('[smoke] native window closed\\n'));
 });
 app.once('will-quit', () => process.stdout.write('[smoke] normal Quit completed\\n'));
-
+if (process.platform === 'darwin') {
+  require('node:readline').createInterface({ input: process.stdin }).once('line', command => {
+    assert.equal(command, 'quit');
+    assert.equal(BrowserWindow.getAllWindows().length, 0);
+    process.stdout.write('[smoke] requested Quit after close\\n');
+    app.quit();
+  });
+}
 require(${JSON.stringify(path.join(__dirname, "main.js"))});
 `, "utf8");
   // The smoke app runs inside an isolated CI display. Linux Electron builds
@@ -230,7 +238,7 @@ require(${JSON.stringify(path.join(__dirname, "main.js"))});
       MINICODE_USER_DATA_DIR: userDataDir,
       MINICODE_DISABLE_HARDWARE_ACCELERATION: "1",
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });
   // `exit` does not prove the child's inherited stdout/stderr handles closed.
@@ -279,11 +287,16 @@ require(${JSON.stringify(path.join(__dirname, "main.js"))});
     assert.equal(requests.length, 1);
     const windowClose = await waitForClose(nativeClosed, 3000);
     assert.equal(windowClose.timedOut, false, "The renderer did not close its actual native window");
+    if (process.platform === "darwin") {
+      assert.equal(child.exitCode, null, "Closing the last macOS window must leave the app running until Quit");
+      child.stdin.end("quit\n");
+    }
     const exit = await waitForClose(childClosed, 3000);
     assert.equal(exit.timedOut, false, "Electron did not complete its normal desktop shutdown");
     assert.equal(exit.code, 0);
     assert.equal(exit.signal, null);
     assert.match(stdout, /\[smoke\] normal Quit completed/);
+    if (process.platform === "darwin") assert.match(stdout, /\[smoke\] requested Quit after close/);
     assert.deepEqual(releasedWindows, [{
       body: { action: "release_window", window_owner_id: payload.windowOwnerId, window_instance_id: payload.windowInstanceId },
       runtimeToken: "e2e-runtime-token-1234567890",

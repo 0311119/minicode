@@ -711,7 +711,16 @@ test("application-menu page commands require the presented owner and use Source 
   manager.activate(target.id, target.conversation_id, target.window_instance_id);
   assert.equal(manager.canReloadVisiblePage(ownerWindow, contents), false);
   assert.equal(manager.runMenuCommand(ownerWindow, contents, "open-find"), false);
+  const countBeforeBounds = events.filter(event => event.type === "pointer-down").length;
+  contents.emit("before-mouse-event", {}, { type: "mouseDown" });
+  assert.equal(events.filter(event => event.type === "pointer-down").length, countBeforeBounds);
   manager.setBounds({ ...target, x: 50, y: 100, width: 800, height: 600 });
+  contents.emit("before-mouse-event", {}, { type: "mouseUp" });
+  assert.equal(events.filter(event => event.type === "pointer-down").length, countBeforeBounds);
+  contents.emit("before-mouse-event", {}, { type: "mouseDown" });
+  assert.equal(events.at(-1).type, "pointer-down");
+  assert.equal(events.at(-1).id, target.id);
+  assert.equal(events.at(-1).conversationId, target.conversation_id);
   assert.equal(manager.canReloadVisiblePage(ownerWindow, contents), true);
   assert.equal(manager.canReloadVisiblePage({}, contents), false);
   assert.equal(changed.length, 1);
@@ -836,7 +845,7 @@ test("authenticated agent downloads consume only an exact one-time URL and expos
   const contents = h.views[0].webContents;
   const manual = attemptDownload(h, contents, "https://example.com/manual.txt");
   assert.equal(manual.prevented, false); assert.equal(h.manager.listDownloads()[0].isUserInitiated, true);
-  h.manager.setBrowserSettings({ downloadPolicy: "ask" });
+  h.manager.setBrowserSettings({ promptForDownloadLocation: true });
   bridge.init({ token: "download-backend-token", manager: h.manager });
   const endpoint = await bridge.start();
   const owner = { target_id: target.id, conversation_id: target.conversation_id, window_instance_id: "fixture-window",
@@ -1025,7 +1034,7 @@ test("download location persists and drives automatic saves, save prompts, folde
     return savedPath;
   };
   assert.equal(download(), path.join(directory, "report.txt"));
-  manager.setBrowserSettings({ downloadPolicy: "ask" });
+  manager.setBrowserSettings({ promptForDownloadLocation: true });
   assert.equal(download(), path.join(directory, "chosen.txt"));
   assert.equal(manager.listDownloads()[0].filename, "chosen.txt");
   assert.equal(promptedPath, path.join(directory, "report (1).txt"));
@@ -1034,7 +1043,7 @@ test("download location persists and drives automatic saves, save prompts, folde
   assert.equal(manager.listDownloads()[0].filename, "actual final name.txt");
   items.at(-1).emit("done", {}, "completed");
   assert.equal(manager.listDownloads()[0].filename, "actual final name.txt");
-  manager.setBrowserSettings({ downloadDirectory: null, downloadPolicy: "allow" });
+  manager.setBrowserSettings({ downloadDirectory: null, promptForDownloadLocation: false });
   assert.equal(manager.getBrowserSettings().downloadDirectory, null);
   assert.equal(await manager.runDownloadAction({ action: "open-folder" }), require("node:os").tmpdir());
 });
@@ -1171,20 +1180,20 @@ test("committed browser settings cross the actual preload subscription in both w
     getMainWindows: () => [first.hostWindow, second.hostWindow],
     lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }],
     browserHistory: { clear() {} } });
-  manager.setBrowserSettings({ downloadPolicy: "allow" });
+  manager.setBrowserSettings({ promptForDownloadLocation: false });
   manager.setBrowserSettings({ origin: "https://a.example/one", permission: "notifications", allowed: true });
   manager.setBrowserSettings({ origin: "https://b.example/two", permission: "geolocation", allowed: true });
   assert.deepEqual(firstChanges, secondChanges);
   const policyDefaults = { camera: "ask", microphone: "ask", geolocation: "ask", notifications: "ask", "clipboard-read": "ask", mediaKeySystem: "allow", sound: "allow", images: "allow", javascript: "allow", usb: "ask" };
-  assert.deepEqual(firstChanges.at(-1), { browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, downloadPolicy: "allow", downloadDirectory: null, browserUse: browserUseSettings(),
+  assert.deepEqual(firstChanges.at(-1), { browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, promptForDownloadLocation: false, downloadDirectory: null, browserUse: browserUseSettings(), extensions: { enabled: false },
     sitePermissions: { "https://a.example": ["notifications"], "https://b.example": ["geolocation"] },
     sitePolicy: { defaults: policyDefaults, devices: [], origins: { "https://a.example": { notifications: "allow" }, "https://b.example": { geolocation: "allow" } } } });
   const stored = JSON.parse(fs.readFileSync(path.join(root, "settings.json"), "utf8"));
-  assert.deepEqual(firstChanges.at(-1), { ...stored, browserUse: browserUseSettings() });
+  assert.deepEqual(firstChanges.at(-1), { ...stored, browserUse: browserUseSettings(), extensions: { enabled: false } });
   await manager.create({ id: "clear-a", url: "https://a.example/one", conversation_id: "settings-owner", window_instance_id: "fixture-window" });
   await manager.clearSiteData({ id: "clear-a", conversation_id: "settings-owner", window_instance_id: "fixture-window" });
   assert.equal(session.clearedOrigins[0], "https://a.example");
-  const remaining = { browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, downloadPolicy: "allow", downloadDirectory: null, browserUse: browserUseSettings(),
+  const remaining = { browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, promptForDownloadLocation: false, downloadDirectory: null, browserUse: browserUseSettings(), extensions: { enabled: false },
     sitePermissions: { "https://b.example": ["geolocation"] }, sitePolicy: { defaults: policyDefaults, devices: [], origins: { "https://b.example": { geolocation: "allow" } } } };
   assert.deepEqual(secondChanges.at(-1), remaining);
   stop();
@@ -1204,12 +1213,12 @@ test("a failed browser settings commit cannot emit a new selection to another wi
   renderer.browser.onSettingsChanged(value => changes.push(value));
   const { manager } = browserHarness();
   manager.init({ browserSettingsPath: path.join(root, "settings.json"), getMainWindows: () => [renderer.hostWindow] });
-  manager.setBrowserSettings({ downloadPolicy: "ask" });
+  manager.setBrowserSettings({ promptForDownloadLocation: true });
   t.mock.method(fs, "renameSync", () => { throw new Error("settings commit failed"); });
-  assert.throws(() => manager.setBrowserSettings({ downloadPolicy: "allow" }), /settings commit failed/);
+  assert.throws(() => manager.setBrowserSettings({ promptForDownloadLocation: false }), /settings commit failed/);
   assert.equal(changes.length, 1);
-  assert.equal(changes[0].downloadPolicy, "ask");
-  assert.equal(manager.getBrowserSettings("").downloadPolicy, "ask");
+  assert.equal(changes[0].promptForDownloadLocation, true);
+  assert.equal(manager.getBrowserSettings("").promptForDownloadLocation, true);
 });
 
 test("authenticated backend owned-preview navigation skips host approval while manual payload claims do not", async () => {

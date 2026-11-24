@@ -237,6 +237,25 @@ test("opening an existing conversation creates a distinct window and consumes it
   assert.throws(() => handlers.get("minicode:window:openConversation")({ ...source, senderFrame: {} }, "thread"), { code: "ERR_UNTRUSTED_IPC_SENDER" });
 });
 
+test("a settings target window owns its connected runtime and only its scope intent without changing the source route", async t => {
+  const { manager } = windowFixture(t);
+  const primary = await manager.createNewWindow({ conversationId: "source-chat" });
+  const source = manager.getWindowRecord(primary), sourceNavigation = source.initialNavigation;
+  const connectedRuntime = { apiBaseUrl: "http://127.0.0.1:9901", runtimeToken: "actual-connected-token",
+    remoteHost: { id: "ssh-settings", displayName: "Connected host", kind: "ssh", platform: "linux", home: "/home/host", generation: "actual-generation" } };
+  const target = await manager.createNewWindow({ remoteHostId: "ssh-settings", runtime: connectedRuntime,
+    initialSettingsTarget: { scopeId: "user" } });
+  const record = manager.getWindowRecord(target);
+  assert.notEqual(record.windowInstanceId, source.windowInstanceId);
+  assert.notEqual(record.windowOwnerId, source.windowOwnerId);
+  assert.equal(record.remoteHostId, "ssh-settings");
+  assert.equal(record.runtime, connectedRuntime);
+  assert.deepEqual(JSON.parse(JSON.stringify(record.initialNavigation)), { conversationId: null, settingsTarget: { scopeId: "user" } });
+  assert.equal(source.initialNavigation, sourceNavigation);
+  assert.equal(source.initialNavigation.conversationId, "source-chat");
+  assert.equal(manager.getWindowRecord(primary).remoteHostId, null);
+});
+
 test("native restored/maximize/unmaximize state follows its own renderer even while another window is focused", async (t) => {
   const { manager, profile } = windowFixture(t);
   fs.writeFileSync(path.join(profile, "window-state.json"), JSON.stringify({ isMaximized: true }));
@@ -542,4 +561,37 @@ test("backend runtime changes publish to each registered window and capture its 
     assert.equal(event.payload.windowInstanceId, manager.getWindowRecord(win).windowInstanceId);
     assert.equal(manager.getWindowRecord(win).runtime.runtimeToken, next.runtimeToken);
   }
+});
+
+
+test("fullscreen and real zoom project only to their window owner through the same IPC state", async (t) => {
+  const { manager } = windowFixture(t);
+  const primary = await manager.createMainWindow(), secondary = await manager.createNewWindow();
+  manager.focusMainWindow(primary);
+  const handlers = new Map();
+  const ipc = load("ipc-handlers.js", { electron: { ipcMain: {
+    on: (channel, handler) => handlers.set(channel, handler),
+    handle: (channel, handler) => handlers.set(channel, handler),
+  } } });
+  ipc.init({ getWindowForSender: manager.getWindowForSender, getWindowRecord: manager.getWindowRecord,
+    getWindowState: manager.getWindowState });
+  ipc.registerIpcHandlers();
+  const getState = win => handlers.get("minicode:window:state")({ sender: win.webContents, senderFrame: win.webContents.mainFrame });
+  const publications = win => win.sent.filter(event => event.channel === "minicode:window:state");
+  const primaryBefore = publications(primary).length;
+  assert.deepEqual({ ...getState(secondary) }, { isMaximized: false, isFocused: false, isFullScreen: false, zoomFactor: 1 });
+  secondary.setFullScreen(true);
+  assert.deepEqual({ ...publications(secondary).at(-1).payload }, { isMaximized: false, isFocused: false, isFullScreen: true, zoomFactor: 1 });
+  secondary.webContents.setZoomFactor(.8);
+  secondary.webContents.emit("zoom-changed", {}, "out");
+  assert.deepEqual({ ...publications(secondary).at(-1).payload }, { isMaximized: false, isFocused: false, isFullScreen: true, zoomFactor: .8 });
+  assert.deepEqual({ ...getState(secondary) }, { ...publications(secondary).at(-1).payload });
+  secondary.setFullScreen(false);
+  assert.deepEqual({ ...publications(secondary).at(-1).payload }, { isMaximized: false, isFocused: false, isFullScreen: false, zoomFactor: .8 });
+  assert.equal(publications(primary).length, primaryBefore);
+  assert.deepEqual({ ...getState(primary) }, { isMaximized: false, isFocused: true, isFullScreen: false, zoomFactor: 1 });
+  secondary.webContents.setZoomFactor(1.25);
+  manager.publishWindowState(secondary);
+  assert.deepEqual({ ...publications(secondary).at(-1).payload }, { isMaximized: false, isFocused: false, isFullScreen: false, zoomFactor: 1.25 });
+  assert.equal(publications(primary).length, primaryBefore);
 });

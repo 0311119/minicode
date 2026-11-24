@@ -11,13 +11,17 @@ const { createDictationHotkeys, parseDictationShortcut } = require("./dictation-
 function fixture(t, directory) {
   const root = directory ?? fs.mkdtempSync(path.join(os.tmpdir(), "minicode-dictation-"));
   if (!directory) t.after(() => { assert.equal(path.dirname(path.resolve(root)), path.resolve(os.tmpdir())); fs.rmSync(root, { recursive: true }); });
-  const workers = []; const events = []; const pendingTimers = new Map(); let clock = 1000; let timerId = 0;
+  const workers = []; const events = []; const pendingTimers = new Map(); let clock = 1000; let timerId = 0; let manager;
   const handle = Buffer.alloc(8); handle.writeBigUInt64LE(123n);
-  const window = { isDestroyed: () => false, getNativeWindowHandle: () => handle, webContents: { id: 7, send: (name, value) => events.push({ name, value }) } };
+  const window = { isDestroyed: () => false, getNativeWindowHandle: () => handle, webContents: { id: 7, send: (name, value) => {
+    events.push({ name, value });
+    if (name === "minicode:dictation:event" && value.action === "start") queueMicrotask(() => manager.started(7, value.token));
+  } } };
   const spawnCalls = [];
   const spawnWorker = (...args) => {
     spawnCalls.push(args);
     const worker = new EventEmitter(); worker.stdout = new PassThrough(); worker.stderr = new PassThrough(); worker.commands = [];
+    worker.kill = () => setImmediate(() => worker.emit("exit", 1));
     worker.stdin = new Writable({ write(chunk, _encoding, callback) {
       const command = JSON.parse(String(chunk)); worker.commands.push(command);
       const failed = command.op === "configure" && command.hold?.vk === 88;
@@ -30,20 +34,23 @@ function fixture(t, directory) {
     queueMicrotask(() => worker.stdout.write(JSON.stringify({ kind: "ready", doubleClickTime: 500 }) + "\n"));
     return worker;
   };
-  const manager = createDictationHotkeys({ app: { isPackaged: false, getPath: () => root }, getMainWindows: () => [window], getFocusedMainWindow: () => window, getFocusedWebContents: () => window.webContents,
-    spawnWorker, platform: "win32", now: () => clock, timers: { setTimeout: fn => { const id = ++timerId; pendingTimers.set(id, fn); return id; }, clearTimeout: id => pendingTimers.delete(id) } });
+  manager = createDictationHotkeys({ app: { isPackaged: false, getPath: () => root }, getMainWindows: () => [window], getFocusedMainWindow: () => window, getFocusedWebContents: () => window.webContents,
+    spawnWorker, platform: "win32", now: () => clock, timers: { setTimeout: (fn, delay) => { const id = ++timerId; pendingTimers.set(id, { fn, at: clock + delay }); return id; }, clearTimeout: id => pendingTimers.delete(id) } });
   const input = (phase, hotkey="hold", foreground="456") => workers[0].stdout.write(JSON.stringify({ kind: "key", phase, hotkey, target: { foreground, pid: 9, focus: "789" } }) + "\n");
   const actionEvents = () => events.filter(event => event.name === "minicode:dictation:event").map(event => event.value);
-  return { manager, root, workers, spawnCalls, input, actionEvents, pendingTimers, tick(ms) { clock += ms; }, flushTimers() { const timers = [...pendingTimers.values()]; pendingTimers.clear(); timers.forEach(fn => fn()); } };
+  return { manager, root, workers, spawnCalls, input, actionEvents, pendingTimers,
+    tick(ms) { clock += ms; for (const [id, timer] of [...pendingTimers]) if (timer.at <= clock) { pendingTimers.delete(id); timer.fn(); } },
+    drain: () => new Promise(resolve => setImmediate(resolve)),
+  };
 }
 
 test("parses actual Windows chords including bare modifiers and rejects unusable bindings", () => {
-  assert.deepEqual(parseDictationShortcut("Ctrl+Shift+Space"), { vk: 32, modifiers: 6, bare: false });
-  assert.deepEqual(parseDictationShortcut("Ctrl+Shift"), { vk: 16, modifiers: 2, bare: true });
-  assert.deepEqual(parseDictationShortcut("F12"), { vk: 123, modifiers: 0, bare: false });
-  assert.equal(parseDictationShortcut(""), null);
-  assert.throws(() => parseDictationShortcut("A"));
-  assert.throws(() => parseDictationShortcut("Ctrl+Ctrl+K"));
+  assert.deepEqual(parseDictationShortcut("Ctrl+Shift+Space", "win32"), { vk: 32, modifiers: 6, bare: false });
+  assert.deepEqual(parseDictationShortcut("Ctrl+Shift", "win32"), { vk: 16, modifiers: 2, bare: true });
+  assert.deepEqual(parseDictationShortcut("F12", "win32"), { vk: 123, modifiers: 0, bare: false });
+  assert.equal(parseDictationShortcut("", "win32"), null);
+  assert.throws(() => parseDictationShortcut("A", "win32"));
+  assert.throws(() => parseDictationShortcut("Ctrl+Ctrl+K", "win32"));
 });
 
 test("starts one hidden fixture worker and persists only successfully registered shortcuts", async t => {
@@ -70,21 +77,22 @@ test("starts one hidden fixture worker and persists only successfully registered
 
 test("real down/up event contract separates hold, hands-free double tap, single tap, and Escape", async t => {
   const f = fixture(t); await f.manager.get();
-  f.input("down"); f.tick(700); f.input("up");
-  assert.deepEqual(f.actionEvents().map(event => event.action), ["start", "stop"]);
+  f.input("down"); await f.drain(); f.tick(100); await f.drain(); f.input("up"); await f.drain();
+  assert.deepEqual(f.actionEvents().map(event => event.action), ["start", "confirm", "stop"]);
   const first = f.actionEvents()[0];
   await f.manager.complete(99, first.token);
-  f.input("down", "toggle");
-  assert.equal(f.actionEvents().length, 2);
+  f.input("down", "toggle"); f.input("up", "toggle"); await f.drain();
+  assert.equal(f.actionEvents().length, 3);
   await f.manager.complete(7, first.token);
-  f.input("down"); f.tick(60); f.input("up");
-  assert.equal(f.pendingTimers.size, 1);
-  f.tick(80); f.input("down"); f.input("up"); f.flushTimers();
-  assert.deepEqual(f.actionEvents().slice(2).map(event => event.action), ["start"]);
-  f.input("down");
-  assert.deepEqual(f.actionEvents().slice(2).map(event => event.action), ["start", "stop"]);
-  await f.manager.complete(7, f.actionEvents()[2].token);
-  f.input("down", "toggle"); f.input("up", "toggle");
+  f.input("down"); await f.drain(); f.tick(60); f.input("up"); await f.drain();
+  assert.deepEqual(f.actionEvents().slice(3).map(event => event.action), ["start", "cancel"]);
+  f.tick(80); f.input("down"); await f.drain(); f.input("up"); await f.drain();
+  assert.deepEqual(f.actionEvents().slice(5).map(event => event.action), ["start"]);
+  const handsFree = f.actionEvents().at(-1);
+  f.input("down"); f.input("up"); await f.drain();
+  assert.deepEqual(f.actionEvents().slice(5).map(event => event.action), ["start", "stop"]);
+  await f.manager.complete(7, handsFree.token);
+  f.input("down", "toggle"); await f.drain(); f.input("up", "toggle");
   assert.equal(f.actionEvents().at(-1).action, "start");
   f.workers[0].stdout.write(JSON.stringify({ kind: "escape" }) + "\n");
   assert.equal(f.actionEvents().at(-1).action, "cancel");
@@ -94,7 +102,7 @@ test("real down/up event contract separates hold, hands-free double tap, single 
 
 test("external insertion retains original native target and exact renderer token without stealing focus", async t => {
   const f = fixture(t); await f.manager.get();
-  f.input("down"); f.tick(600); f.input("up"); const first = f.actionEvents()[0];
+  f.input("down"); await f.drain(); f.tick(100); await f.drain(); f.input("up"); await f.drain(); const first = f.actionEvents()[0];
   assert.equal(first.targetKind, "external");
   assert.equal(await f.manager.insert(99, first.token, "wrong sender"), false);
   assert.equal(await f.manager.insert(7, "wrong-token", "wrong token"), false);
@@ -105,18 +113,19 @@ test("external insertion retains original native target and exact renderer token
   assert.equal(await f.manager.insert(7, first.token, "target changed"), false);
   await f.manager.complete(7, first.token);
   assert.equal(await f.manager.insert(7, first.token, "stale result"), false);
-  await f.manager.suspend(7, true); f.input("down");
-  assert.equal(f.actionEvents().length, 2);
-  await f.manager.suspend(7, false); f.input("down", "hold", "123");
+  const completedCount = f.actionEvents().length;
+  await f.manager.suspend(7, true); f.input("down"); await f.drain();
+  assert.equal(f.actionEvents().length, completedCount);
+  await f.manager.suspend(7, false); f.input("down", "hold", "123"); await f.drain();
   assert.equal(f.actionEvents().at(-1).targetKind, "composer");
   const appToken = f.actionEvents().at(-1).token;
-  f.tick(600); f.input("up", "hold", "123");
+  f.tick(100); await f.drain(); f.input("up", "hold", "123");
   f.workers[0].insertResult = true;
   assert.equal(await f.manager.insert(7, appToken, "original app input"), true);
   assert.deepEqual(f.workers[0].commands.filter(command => command.op === "insert").at(-1).target, { foreground: "123", pid: 9, focus: "789" });
   await f.manager.complete(7, appToken);
-  f.input("down", "hold", "123");
-  f.manager.releaseWindow(7);
+  f.input("down", "hold", "123"); await f.drain();
+  f.manager.releaseWindow(7); await f.drain();
   assert.equal(f.actionEvents().at(-1).action, "cancel");
   await f.manager.dispose();
 });

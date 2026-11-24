@@ -134,8 +134,8 @@ test("external FastAPI attests its native host and runs real WS, browser and LSP
   const html = path.join(root, "oracle.html");
   fs.writeFileSync(html, oraclePage(workspace), "utf8");
   const entry = path.join(root, "owned-close-entry.cjs"), nativeCloseFile = path.join(root, "native-close.json");
-  fs.writeFileSync(entry, `const { app } = require('electron');
-const fs = require('node:fs');
+  fs.writeFileSync(entry, `const { app, BrowserWindow } = require('electron');
+const assert = require('node:assert/strict'), fs = require('node:fs');
 app.once('browser-window-created', (_, window) => {
   const windowId = window.id;
   window.once('closed', () => {
@@ -144,7 +144,14 @@ app.once('browser-window-created', (_, window) => {
   });
 });
 app.once('will-quit', () => process.stdout.write('[external] normal Quit completed\\n'));
-
+if (process.platform === 'darwin') {
+  require('node:readline').createInterface({ input: process.stdin }).once('line', command => {
+    assert.equal(command, 'quit');
+    assert.equal(BrowserWindow.getAllWindows().length, 0);
+    process.stdout.write('[external] requested Quit after close\\n');
+    app.quit();
+  });
+}
 require(${JSON.stringify(path.join(__dirname, "main.js"))});
 `, "utf8");
   const projectRoot = path.resolve(__dirname, "..");
@@ -178,7 +185,7 @@ require(${JSON.stringify(path.join(__dirname, "main.js"))});
     electronArgs.push(entry);
     desktop = spawn(require("electron"), electronArgs, {cwd:__dirname, env:{...env, MINICODE_SKIP_BACKEND:"1", MINICODE_USER_DATA_DIR:profile,
       MINICODE_API_BASE_URL:origin, MINICODE_WS_BASE_URL:origin.replace("http:", "ws:"), MINICODE_FRONTEND_URL:origin + "/oracle",
-      MINICODE_BACKEND_STARTUP_TIMEOUT_MS:"15000", MINICODE_DISABLE_HARDWARE_ACCELERATION:"1"}, windowsHide:true, stdio:["ignore", "pipe", "pipe"]});
+      MINICODE_BACKEND_STARTUP_TIMEOUT_MS:"15000", MINICODE_DISABLE_HARDWARE_ACCELERATION:"1"}, windowsHide:true, stdio:["pipe", "pipe", "pipe"]});
     desktopOutput = captureOutput(desktop);
     const observed = await waitUntil(() => request("/oracle/report"), value => value.report !== null, "External native oracle did not report", 45000);
     process.stdout.write(`[external-native-evidence] ${JSON.stringify(observed)}\n`);
@@ -209,9 +216,17 @@ require(${JSON.stringify(path.join(__dirname, "main.js"))});
     const nativeClose = await waitUntil(() => fs.existsSync(nativeCloseFile) ? JSON.parse(fs.readFileSync(nativeCloseFile, "utf8")) : null,
       value => value?.closed === true, "The renderer did not close its actual native window", 10000);
     assert.ok(nativeClose.windowId > 0);
+    if (process.platform === "darwin") {
+      assert.equal(desktop.exitCode, null, "Closing the last macOS window must preserve the app until Quit");
+      const released = await waitUntil(() => request("/oracle/language-state"), value => value.clients.length === 0,
+        "The closed native window did not release its original language clients", 10000);
+      assert.deepEqual(released.clients, []);
+      desktop.stdin.end("quit\n");
+    }
     assert.deepEqual(await waitExit(desktop, 10000), {code:0, signal:null});
     assert.match(desktopOutput(), /\[external\] native window closed/);
     assert.match(desktopOutput(), /\[external\] normal Quit completed/);
+    if (process.platform === "darwin") assert.match(desktopOutput(), /\[external\] requested Quit after close/);
     assert.equal(backend.exitCode, null, "Closing the desktop must preserve its externally owned backend process");
     assert.deepEqual((await request("/oracle/language-state")).clients, []);
     assert.equal((await request("/readyz")).ready, true);

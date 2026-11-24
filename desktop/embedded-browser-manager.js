@@ -38,7 +38,6 @@ const activeViewIds = new Map();
 const pendingNavigations = new Map();
 const configuredSessions = new WeakSet();
 const entriesByWebContentsId = new Map();
-const DOWNLOAD_POLICIES = new Set(["block", "ask", "allow"]);
 const SITE_PERMISSIONS = new Set(["clipboard-read", "geolocation", "media", "notifications"]);
 const SITE_CATEGORIES = [
   { id: "camera", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"] },
@@ -56,7 +55,8 @@ const LEGACY_SITE_CATEGORIES = { media: ["camera", "microphone"], geolocation: [
 const sessionDeviceGrants = new Map();
 let browserSettingsPath = "";
 let browserSettingsLoaded = false;
-const DEFAULT_BROWSER_SETTINGS = { downloadPolicy: "allow", downloadDirectory: null, browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, sitePermissions: {} };
+const DEFAULT_BROWSER_SETTINGS = { downloadDirectory: null, promptForDownloadLocation: false,
+  browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, sitePermissions: {} };
 let browserSettings = { ...DEFAULT_BROWSER_SETTINGS };
 const browserUseSessionGrants = new Map();
 const browserAgentControlOwners = new Map();
@@ -232,7 +232,6 @@ function normalizeOrigin(value) {
 }
 
 function normalizeBrowserSettings(raw) {
-  const downloadPolicy = DOWNLOAD_POLICIES.has(raw?.downloadPolicy) ? raw.downloadPolicy : DEFAULT_BROWSER_SETTINGS.downloadPolicy;
   const sitePermissions = {};
   if (raw?.sitePermissions && typeof raw.sitePermissions === "object") {
     for (const [rawOrigin, rawPermissions] of Object.entries(raw.sitePermissions)) {
@@ -244,8 +243,9 @@ function normalizeBrowserSettings(raw) {
   }
   const browserUse = permissionDocument(raw);
   if (raw.browserUse == null && raw.downloadPolicy === "block") browserUse.defaultOriginPolicy.downloads = "deny";
-  return { downloadPolicy, downloadDirectory: raw.downloadDirectory ?? null, browserEnabled: raw.browserEnabled ?? true,
-    deviceToolbarAlwaysOnNewTabs: raw.deviceToolbarAlwaysOnNewTabs ?? false, sitePermissions, ...(raw.sitePolicy ? { sitePolicy: raw.sitePolicy } : {}), browserUse };
+  return { downloadDirectory: raw.downloadDirectory ?? null, promptForDownloadLocation: raw.promptForDownloadLocation ?? raw.downloadPolicy === "ask",
+    browserEnabled: raw.browserEnabled ?? true, deviceToolbarAlwaysOnNewTabs: raw.deviceToolbarAlwaysOnNewTabs ?? false,
+    sitePermissions, ...(raw.sitePolicy ? { sitePolicy: raw.sitePolicy } : {}), browserUse };
 }
 
 function readSitePolicy() {
@@ -334,14 +334,9 @@ function applyAudioPolicy(entry) {
 
 function loadBrowserSettings() {
   if (browserSettingsLoaded) return;
-  browserSettingsLoaded = true;
   const file = settingsPath();
-  if (!file || !fs.existsSync(file)) return;
-  try {
-    browserSettings = normalizeBrowserSettings(JSON.parse(fs.readFileSync(file, "utf8")));
-  } catch (error) {
-    appendDesktopLog(`[desktop] failed to load browser settings: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  if (file && fs.existsSync(file)) browserSettings = normalizeBrowserSettings(JSON.parse(fs.readFileSync(file, "utf8")));
+  browserSettingsLoaded = true;
 }
 
 function saveBrowserSettings(settings) {
@@ -349,7 +344,7 @@ function saveBrowserSettings(settings) {
   if (canonicalJson(permissionDocument(browserSettings)) !== canonicalJson(permissionDocument(settings))) browserUseSessionGrants.clear();
   browserSettings = settings;
   for (const window of getMainWindows()) {
-    window.webContents.send("minicode:embeddedBrowser:settingsChanged", { ...browserSettings, browserUse: browserUseState(permissionDocument(browserSettings)) });
+    window.webContents.send("minicode:embeddedBrowser:settingsChanged", { ...browserSettings, browserUse: browserUseState(permissionDocument(browserSettings)), extensions: { enabled: false } });
   }
 }
 
@@ -358,17 +353,13 @@ function getBrowserSettings(url = "") {
   const origin = normalizeOrigin(url);
   const policy = readSitePolicy();
   const allowed = origin ? Object.entries(LEGACY_SITE_CATEGORIES).filter(([, categories]) => categories.every(category => effectiveSiteSetting(origin, category, policy) === "allow")).map(([permission]) => permission).sort() : [];
-  return { downloadPolicy: browserSettings.downloadPolicy, downloadDirectory: browserSettings.downloadDirectory, browserEnabled: browserSettings.browserEnabled,
-    deviceToolbarAlwaysOnNewTabs: browserSettings.deviceToolbarAlwaysOnNewTabs, browserUse: browserUseState(permissionDocument(browserSettings)), origin, permissions: allowed };
+  return { downloadDirectory: browserSettings.downloadDirectory, browserEnabled: browserSettings.browserEnabled,
+    promptForDownloadLocation: browserSettings.promptForDownloadLocation,
+    deviceToolbarAlwaysOnNewTabs: browserSettings.deviceToolbarAlwaysOnNewTabs, browserUse: browserUseState(permissionDocument(browserSettings)), extensions: { enabled: false }, origin, permissions: allowed };
 }
 
 function setBrowserSettings(payload = {}) {
   loadBrowserSettings();
-  let policy;
-  if (payload.downloadPolicy != null) {
-    policy = String(payload.downloadPolicy);
-    if (!DOWNLOAD_POLICIES.has(policy)) throw new Error("Invalid browser download policy.");
-  }
   const origin = normalizeOrigin(payload.origin);
   const permission = String(payload.permission || "");
   if (payload.origin != null && String(payload.origin).trim() && !origin) {
@@ -379,13 +370,12 @@ function setBrowserSettings(payload = {}) {
     if (!SITE_PERMISSIONS.has(permission)) throw new Error("Unsupported browser site permission.");
   }
   const next = { ...browserSettings, sitePermissions: { ...browserSettings.sitePermissions } };
-  for (const key of ["browserEnabled", "deviceToolbarAlwaysOnNewTabs"]) {
+  for (const key of ["browserEnabled", "deviceToolbarAlwaysOnNewTabs", "promptForDownloadLocation"]) {
     if (payload[key] !== undefined) {
       if (typeof payload[key] !== "boolean") throw new Error(`${key} must be a boolean.`);
       next[key] = payload[key];
     }
   }
-  if (policy != null) next.downloadPolicy = policy;
   if (payload.downloadDirectory !== undefined) next.downloadDirectory = payload.downloadDirectory;
   if (payload.browserUse !== undefined) next.browserUse = updateBrowserUsePermissions(permissionDocument(browserSettings), payload.browserUse);
   if (origin && permission) {
@@ -906,11 +896,6 @@ function configureGuestSession(session) {
   session.setDevicePermissionHandler(usbPermissionAllowed);
   session.on("select-usb-device", (event, details, callback) => { void selectUsbDevice(event, details, callback); });
   session.on("will-download", (event, item, webContents) => {
-    const policy = browserSettings.downloadPolicy;
-    if (policy === "block") {
-      event.preventDefault();
-      return;
-    }
     const entry = webContents && entriesByWebContentsId.get(webContents.id);
     const grant = entry ? consumeAllowedDownload(entry, item.getURL()) : null;
     if (!entry || (entry.agentControls.size > 0 && !grant)) {
@@ -919,7 +904,7 @@ function configureGuestSession(session) {
     if (grant && browserUseDecision(permissionDocument(browserSettings), entry.view.webContents.getURL() || entry.url, "download") === "deny") {
       event.preventDefault(); item.cancel(); return;
     }
-    if (policy === "ask" && !grant) {
+    if (browserSettings.promptForDownloadLocation && !grant) {
       const options = {
         title: browserText("Save download file", "保存下载文件"),
         defaultPath: availableDownloadPath(item.getFilename()),
@@ -1418,6 +1403,9 @@ function attachViewEvents(entry) {
     emit(entry, "error", { error: decision.reason || "已阻止不安全的重定向。" });
   });
   webContents.on("did-start-loading", () => emit(entry, "loading"));
+  webContents.on("before-mouse-event", (_event, mouse) => {
+    if (mouse?.type === "mouseDown" && entry.presented) emit(entry, "pointer-down");
+  });
   webContents.on("before-input-event", (event, input) => {
     if (input.type !== "keyDown" || input.isComposing) return;
     const mac = platform === "darwin";

@@ -124,6 +124,10 @@ function initializeSidebarWidth(legacyWidth) {
   return { width: Number.isFinite(preferences.sidebarWidth) ? Math.max(240, Math.min(preferences.sidebarWidth, 520)) : 340 };
 }
 
+function getDictationPreferences() {
+  return Object.fromEntries(DICTATION_KEYS.map(key => [key, key === "dictationDictionary" ? [...preferences[key]] : preferences[key]]));
+}
+
 function setPreferences(patch) {
   for (const [key, value] of Object.entries(patch)) {
     if (key === "sidebarWidth" && Number.isFinite(value) && value >= 240 && value <= 520) continue;
@@ -278,4 +282,4 @@ function needsCloseConfirmation(source) {
     || preferences.confirmBeforeClose === "keyboardOnly" && source === "keyboard";
 }
 
-module.exports = { init, getPreferences, initializeSidebarWidth, setPreferences, migrateDictationPreferences, preferredFileOpenTarget, setPreferredFileOpenTarget, fileOpenTarget, fileOpenTargets, terminalShellTargets, resolveTerminalShell, shouldNotify, needsCloseConfirmation, DEFAULT_PREFERENCES };
+module.exports = { init, getPreferences, initializeSidebarWidth, getDictationPreferences, setPreferences, migrateDictationPreferences, preferredFileOpenTarget, setPreferredFileOpenTarget, fileOpenTarget, fileOpenTargets, terminalShellTargets, resolveTerminalShell, shouldNotify, needsCloseConfirmation, DEFAULT_PREFERENCES };

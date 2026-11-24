@@ -236,12 +236,17 @@ test("chat accelerators reach their owning renderer through the real hidden menu
   h.setBrowser(true);
   h.setFocusedWindow({ isDestroyed: () => false });
   for (const [action, event, accelerator] of [
+    ["newProjectlessTask", "quick-chat", "CommandOrControl+Alt+O"],
     ["renameThread", "rename-thread", "CommandOrControl+Alt+R"],
     ["toggleThreadPin", "toggle-thread-pin", "CommandOrControl+Alt+P"],
     ["archiveThread", "archive-thread", "CommandOrControl+Shift+A"],
     ["copyDeeplink", "copy-deeplink", "CommandOrControl+Alt+L"],
     ["copyWorkingDirectory", "copy-working-directory", "CommandOrControl+Shift+C"],
     ["openSideChat", "open-side-chat", "CommandOrControl+Alt+S"],
+    ["copyLastCodeBlock", "copy-last-code-block", "CommandOrControl+Shift+;"],
+    ["deleteChat", "delete-chat", undefined],
+    ["markThreadUnread", "mark-thread-unread", "CommandOrControl+Shift+U"],
+    ["openThreadInNewWindow", "open-thread-in-new-window", undefined],
   ]) {
     const item = submenu(h, "file").find(item => item.id === "minicode-shortcut-" + action);
     assert.equal(item.visible, false);
@@ -254,7 +259,7 @@ test("chat accelerators reach their owning renderer through the real hidden menu
     listeners.get(delivery.channel)({});
     assert.equal(dispatched.at(-1), event);
   }
-  assert.equal(dispatched.length, 6);
+  assert.equal(dispatched.length, 11);
   assert.equal(h.native.length, 0);
   h.setFocusedWindow(h.owner);
   h.setApplicationMenuState(h.owner, { accelerators: { renameThread: "CommandOrControl+Shift+Y" },
@@ -266,6 +271,17 @@ test("chat accelerators reach their owning renderer through the real hidden menu
   h.setApplicationMenuState(h.owner, { accelerators: { renameThread: null }, acceleratorBindings: { renameThread: [] },
     shortcutOverrides: ["renameThread"], shortcutRecording: false });
   assert.equal(submenu(h, "file").find(item => item.id === "minicode-shortcut-renameThread").accelerator, undefined);
+});
+
+test("Find Previous keeps the installed platform's fixed first chord", () => {
+  for (const [platform, accelerator] of [["win32", "Shift+F3"], ["darwin", "Command+Shift+G"]]) {
+    const h = applicationMenuHarness("en-US", platform);
+    const item = submenu(h, "view").find(item => item.id === "minicode-shortcut-findPrevious");
+    assert.equal(item.accelerator, accelerator);
+    assert.equal(item.visible, false);
+    assert.equal(h.executeApplicationMenuAction(h.owner, "findPrevious"), true);
+    assert.equal(h.events.at(-1).channel, "minicode:menu:find-previous-in-thread");
+  }
 });
 
 test("image previews receive all native zoom commands on their original menu owner", () => {
@@ -394,7 +410,6 @@ test("close shortcut propagates keyboard source across main, preload close-tab, 
     process: { env: {}, argv: [], contextIsolated: true, platform: "darwin", arch: "arm64" },
     window: { dispatchEvent: event => dispatched.push(event) },
     Event: class { constructor(type) { this.type = type; } },
-    CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
     console,
   });
 

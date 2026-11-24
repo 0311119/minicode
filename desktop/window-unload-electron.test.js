@@ -102,6 +102,7 @@ if (process.env.MINICODE_UNLOAD_TEST_CHILD === "1") {
       rollbackPreparationInProgress: false, desktopCleanupFailed: false,
       popoutWindow: { dispose() { popoutDisposed = true; process.stdout.write("[unload] Popout ownership disposed\n"); } },
       dockIcon: { dispose() {} }, taskPresence: { dispose() {}, releaseOwner() {} },
+      appshots: { async dispose() {}, releaseWindow() {} },
       dictationHotkeys: { async dispose() {}, releaseWindow() {} }, updater: { unregisterWindow() {} },
       petActionBridge: { release() {} }, pendingDeepLink: null,
       generalMaintenance: null, petManager: pets, petInitialization: null,

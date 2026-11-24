@@ -1,4 +1,4 @@
-const { app, BrowserWindow, crashReporter, dialog, globalShortcut, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, protocol, safeStorage, screen, session, shell, Tray, webContents } = require("electron");
+const { app, BrowserWindow, crashReporter, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, protocol, safeStorage, screen, session, shell, systemPreferences, Tray, webContents } = require("electron");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
@@ -27,12 +27,13 @@ const desktopPreferences = require("./preferences");
 const browserHistory = require("./browser-history");
 const { createBrowserProfileImporter } = require("./browser-profile-import");
 const { createBrowserPersonalData } = require("./browser-personal-data");
-const { registerMcpAppScheme, createMcpAppSandbox } = require("./mcp-app-sandbox");
+const { registerSandboxSchemes, createSandboxServices } = require("./sandbox-services");
 const { startGeneralMaintenance } = require("./general-maintenance");
 const notificationSounds = require("./notification-sounds");
 const { createPetManager } = require("./pet-manager");
 const { createPetActionBridge } = require("./pet-action-bridge");
 const { createDictationHotkeys } = require("./dictation-hotkeys");
+const { createDictationSetupWindow } = require("./dictation-setup-window");
 const { createAppshots } = require("./appshots");
 const { createMiniQuickChat } = require("./mini-quick-chat");
 const { createPopoutWindow } = require("./popout-window");
@@ -43,11 +44,17 @@ let remoteDesktop = null;
 let petManager = null;
 let petInitialization = null;
 let mcpAppSandbox = null;
+let sandboxServices = null;
 let generalMaintenance = null;
-registerMcpAppScheme(protocol);
+registerSandboxSchemes(protocol);
 const petActionBridge = createPetActionBridge(windowManager.getWindowByInstanceId);
-const dictationHotkeys = createDictationHotkeys({ app, getMainWindows: windowManager.getMainWindows,
-  getFocusedMainWindow: windowManager.getFocusedMainWindow, getFocusedWebContents: () => webContents.getFocusedWebContents() });
+const dictationHotkeys = createDictationHotkeys({ app, globalShortcut, systemPreferences, shell, getMainWindows: windowManager.getMainWindows,
+  getFocusedMainWindow: windowManager.getFocusedMainWindow, getFocusedWebContents: () => webContents.getFocusedWebContents(),
+  openSetupWindow: () => dictationSetup.open() });
+const dictationSetup = createDictationSetupWindow({ BrowserWindow, screen, hotkeys: dictationHotkeys,
+  getFrontendTarget: windowManager.getFrontendTarget,
+  getLocale: () => desktopPreferences.getPreferences().localeOverride ?? app.getLocale(),
+  onError: error => appendDesktopLog(`[dictation] ${error.message}`) });
 const popoutWindow = createPopoutWindow({ globalShortcut, preferences: desktopPreferences,
   createNewWindow: windowManager.createNewWindow, getFocusedMainWindow: windowManager.getFocusedMainWindow,
   getWindowMenuState: window => applicationMenuStates.get(window),
@@ -86,6 +93,7 @@ const appshots = createAppshots({ app, getMainWindows: windowManager.getMainWind
 appshots.onStateChanged(state => miniQuickChat.publishAppshotState(state));
 app.on("browser-window-focus", (_event, window) => {
   dictationHotkeys.noteFocusedWindow(window);
+  void dictationHotkeys.recheck().catch(error => appendDesktopLog(`[dictation] ${error.message}`));
   if (windowManager.getMainWindows().includes(window)) {
     popoutWindow.noteFocusedWindow(window);
     appshots.noteFocusedWindow(window);
@@ -848,8 +856,8 @@ function buildApplicationMenu(owner = windowManager.getFocusedMainWindow()) {
     if (browserCommand("close")) return;
     const source = menuEvent?.triggeredByAccelerator === true ? "keyboard" : "button";
     if (send("minicode:menu:close-tab", { source }) === false) {
-      const win = browserWindow && !browserWindow.isDestroyed() ? browserWindow : targetWindow();
-      if (win && !win.isDestroyed()) void windowManager.requestCloseWindow(win, source);
+      const win = browserWindow && !browserWindow.isDestroyed?.() ? browserWindow : targetWindow();
+      if (win && !win.isDestroyed?.()) void windowManager.requestCloseWindow?.(win, source);
     }
   };
   const canReloadBrowser = owner && embeddedBrowserManager.canReloadVisiblePage(owner, webContents.getFocusedWebContents());
@@ -885,12 +893,17 @@ function buildApplicationMenu(owner = windowManager.getFocusedMainWindow()) {
           click: () => send("minicode:menu:new-project"),
         },
         hidden("New Chat", "Ctrl+Shift+O", () => send("minicode:menu:new-chat")),
+        hidden(label("新建独立聊天", "New Standalone Chat"), "CommandOrControl+Alt+O", () => send("minicode:menu:quick-chat")),
         hidden(label("重命名聊天", "Rename Chat"), "CommandOrControl+Alt+R", () => send("minicode:menu:rename-thread")),
         hidden(label("切换聊天固定状态", "Toggle Chat Pin"), "CommandOrControl+Alt+P", () => send("minicode:menu:toggle-thread-pin")),
         hidden(label("归档聊天", "Archive Chat"), "CommandOrControl+Shift+A", () => send("minicode:menu:archive-thread")),
         hidden(label("复制深度链接", "Copy Deeplink"), "CommandOrControl+Alt+L", () => send("minicode:menu:copy-deeplink")),
         hidden(label("复制工作目录", "Copy Working Directory"), "CommandOrControl+Shift+C", () => send("minicode:menu:copy-working-directory")),
         hidden(label("侧边聊天", "Open Side Chat"), "CommandOrControl+Alt+S", () => send("minicode:menu:open-side-chat")),
+        hidden(label("复制最后一个代码块", "Copy Last Code Block"), "CommandOrControl+Shift+;", () => send("minicode:menu:copy-last-code-block")),
+        hidden(label("删除聊天", "Delete Chat"), undefined, () => send("minicode:menu:delete-chat")),
+        hidden(label("标记为未读", "Mark as Unread"), "CommandOrControl+Shift+U", () => send("minicode:menu:mark-thread-unread")),
+        hidden(label("在新窗口中打开", "Open in New Window"), undefined, () => send("minicode:menu:open-thread-in-new-window")),
         ...editorWorkspace ? [{ type: "separator" }] : [],
         {
           label: label("打开文件夹…", "Open Folder…"), accelerator: "Ctrl+O",
@@ -975,7 +988,7 @@ function buildApplicationMenu(owner = windowManager.getFocusedMainWindow()) {
           click: () => find("open-find", "minicode:menu:find-in-thread"),
         },
         hidden("Find Next", "Ctrl+G", () => find("find-next", "minicode:menu:find-next-in-thread")),
-        hidden("Find Previous", "Shift+F3", () => find("find-previous", "minicode:menu:find-previous-in-thread")),
+        hidden("Find Previous", process.platform === "darwin" ? "Command+Shift+G" : "Shift+F3", () => find("find-previous", "minicode:menu:find-previous-in-thread")),
         { type: "separator" },
         {
           label: label("返回", "Back"), accelerator: "Ctrl+[",
@@ -1072,6 +1085,9 @@ function buildApplicationMenu(owner = windowManager.getFocusedMainWindow()) {
     ["renameThread", ["重命名聊天", "Rename Chat"]], ["toggleThreadPin", ["切换聊天固定状态", "Toggle Chat Pin"]],
     ["archiveThread", ["归档聊天", "Archive Chat"]], ["copyDeeplink", ["复制深度链接", "Copy Deeplink"]],
     ["copyWorkingDirectory", ["复制工作目录", "Copy Working Directory"]], ["openSideChat", ["侧边聊天", "Open Side Chat"]],
+    ["newProjectlessTask", ["新建独立聊天", "New Standalone Chat"]], ["copyLastCodeBlock", ["复制最后一个代码块", "Copy Last Code Block"]],
+    ["deleteChat", ["删除聊天", "Delete Chat"]], ["markThreadUnread", ["标记为未读", "Mark as Unread"]],
+    ["openThreadInNewWindow", ["在新窗口中打开", "Open in New Window"]],
   ];
   const commandByLabel = new Map(commands.flatMap(([action, labels]) => labels.map(title => [title, action])));
   const assigned = new Set();
@@ -1280,12 +1296,15 @@ windowManager.init({
   frontendDevUrl: FRONTEND_DEV_URL,
   getAppRoot,
   onMainWindowCreated: (mainWindow, record) => {
-    mcpAppSandbox.attachOwner(mainWindow.webContents);
+    sandboxServices.attachOwner(mainWindow.webContents);
     record.dictationSenderId = mainWindow.webContents.id;
     if (!record.remoteHostId) record.runtime = getBackendRuntimeConfig();
     else installRendererCspHeaders(mainWindow.webContents.session);
     updater.registerWindow(record.windowInstanceId);
     mainWindow.on("focus", () => buildApplicationMenu(mainWindow));
+    mainWindow.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) dictationHotkeys.releaseWindow(record.dictationSenderId);
+    });
     mainWindow.webContents.on("did-navigate", () => {
       taskPresence.releaseOwner(record.dictationSenderId);
       realtimeVoiceManager.releaseWindow(record.windowInstanceId);
@@ -1349,9 +1368,11 @@ ipcHandlers.init({
   getPreferenceWindows: () => [...windowManager.getMainWindows(), ...windowManager.getAuxiliaryWindows()],
   realtimeVoiceManager,
   dictationHotkeys,
+  dictationSetup,
   getBackendRuntimeConfig,
   browserPersonalData,
   getMcpAppSandbox: () => mcpAppSandbox,
+  getVisualizationSandbox: () => sandboxServices.visualizations,
   getPetManager: async () => { await petInitialization; return petManager; },
   refreshPets: async () => {
     petInitialization = petManager.initialize();
@@ -1621,6 +1642,7 @@ app.on("window-all-closed", () => {
 });
 
 app.on("activate", async () => {
+  void dictationHotkeys.recheck().catch(error => appendDesktopLog(`[dictation] ${error.message}`));
   if (windowManager.getMainWindows().length === 0) {
     await attemptAppStartup("activate");
   }
@@ -1643,7 +1665,8 @@ app.on("child-process-gone", (_event, details) => {
 app.whenReady().then(async () => {
   app.setAppUserModelId("MiniCode.Desktop");
   dockIcon.initialize();
-  mcpAppSandbox = createMcpAppSandbox({ session });
+  sandboxServices = createSandboxServices({ session, ipcMain, logger: appendDesktopLog });
+  mcpAppSandbox = sandboxServices.mcpAppSandbox;
   installRendererCspHeaders();
   if (process.defaultApp && process.argv.length >= 2) {
     app.setAsDefaultProtocolClient("minicode", process.execPath, [path.resolve(process.argv[1])]);

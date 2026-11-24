@@ -275,7 +275,7 @@ function nextWindowOwnerId() {
 }
 
 async function createNewWindow({ conversationId = null, restoreLastConversation = false, remoteHostId = null, runtime = null, settingsTab,
-  windowOwnerId: requestedOwnerId, popout = false, initialWorkspaceRoot = "" } = {}) {
+  windowOwnerId: requestedOwnerId, popout = false, initialWorkspaceRoot = "", initialSettingsTarget } = {}) {
   const { app } = require("electron");
   const target = getFrontendTarget();
   const windowOwnerId = requestedOwnerId ?? nextWindowOwnerId();
@@ -316,7 +316,8 @@ async function createNewWindow({ conversationId = null, restoreLastConversation 
     },
   });
   const record = { window: mainWindow, webContents: mainWindow.webContents, windowOwnerId, windowInstanceId, windowBindingToken,
-    remoteHostId, runtime, initialNavigation: popout ? { conversationId, popout, workspaceRoot: initialWorkspaceRoot, restoreLastConversation }
+    remoteHostId, runtime, initialNavigation: initialSettingsTarget ? { conversationId: null, settingsTarget: initialSettingsTarget }
+      : popout ? { conversationId, popout, workspaceRoot: initialWorkspaceRoot, restoreLastConversation }
       : restoreLastConversation ? null : { conversationId },
     pendingProviderSettings: settingsTab === "provider",
     nativeCloseAttempt: false, requestedReload: null, unloadIntent: null };

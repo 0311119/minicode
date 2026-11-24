@@ -169,7 +169,7 @@ test("embedded browser settings normalize origins and supported permissions", ()
       "file:///C:/secret": ["notifications"],
     },
   }), {
-    downloadPolicy: "allow",
+    promptForDownloadLocation: false,
     downloadDirectory: null,
     browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false,
     sitePermissions: { "https://example.com": ["media"] }, browserUse: browserUseDocument(),
@@ -181,14 +181,14 @@ test("embedded browser settings persist per origin", () => {
   const settingsFile = path.join(root, "browser-settings.json");
   init({ browserSettingsPath: settingsFile });
 
-  setBrowserSettings({ downloadPolicy: "allow" });
+  setBrowserSettings({ promptForDownloadLocation: false });
   setBrowserSettings({ origin: "https://example.com/page", permission: "notifications", allowed: true });
 
   assert.deepEqual(getBrowserSettings("https://example.com/other"), {
-    downloadPolicy: "allow",
+    promptForDownloadLocation: false,
     downloadDirectory: null,
     browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false,
-    browserUse: browserUseSettings(),
+    browserUse: browserUseSettings(), extensions: { enabled: false },
     origin: "https://example.com",
     permissions: ["notifications"],
   });
@@ -202,16 +202,16 @@ test("browser settings publish only after the settings file is committed", (t) =
   const root = makeTestDirectory(path.join(os.tmpdir(), "minicode-browser-save-failure-"));
   const settingsFile = path.join(root, "browser-settings.json");
   init({ browserSettingsPath: settingsFile });
-  setBrowserSettings({ downloadPolicy: "ask" });
+  setBrowserSettings({ promptForDownloadLocation: true });
   setBrowserSettings({ origin: "https://example.com", permission: "notifications", allowed: true });
   const stored = fs.readFileSync(settingsFile, "utf8");
   t.mock.method(fs, "renameSync", () => { throw new Error("settings disk failure"); });
-  assert.throws(() => setBrowserSettings({ downloadPolicy: "allow" }), /settings disk failure/);
+  assert.throws(() => setBrowserSettings({ promptForDownloadLocation: false }), /settings disk failure/);
   assert.throws(() => setBrowserSettings({ origin: "https://example.com", permission: "media", allowed: true }), /settings disk failure/);
   assert.deepEqual(getBrowserSettings("https://example.com"), {
     browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false,
     downloadDirectory: null,
-    downloadPolicy: "ask", browserUse: browserUseSettings(),
+    promptForDownloadLocation: true, browserUse: browserUseSettings(), extensions: { enabled: false },
     origin: "https://example.com", permissions: ["notifications"],
   });
   assert.equal(fs.readFileSync(settingsFile, "utf8"), stored);

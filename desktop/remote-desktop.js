@@ -172,25 +172,32 @@ class RemoteDesktop {
 
   async close() { await Promise.all([...this.hosts.hosts.values()].map(host => this.closeHost(host))); }
 
-  personalizationHosts() {
+  settingsHosts() {
     return [{ id: "local", displayName: "Local", kind: "local" },
       ...[...this.hosts.hosts.values()].filter(host => !host.closed && host.status === "connected").map(host => ({
-        id: host.connection.id, displayName: host.connection.displayName, kind: host.connection.kind,
+        id: host.connection.id, displayName: host.connection.displayName, kind: host.connection.kind, color: host.connection.color,
       }))];
   }
 
-  async personalizationRequest(hostId, action, payload, localRuntime) {
+  settingsRuntime(hostId, localRuntime) {
+    const host = hostId === "local" ? null : this.hosts.hosts.get(hostId);
+    if (hostId !== "local" && (!host || host.closed || host.status !== "connected")) throw new Error("This settings host is disconnected");
+    return host ? host.runtime() : localRuntime;
+  }
+
+  async settingsRequest(hostId, action, payload, localRuntime) {
     const operations = {
       "read-memory": ["GET", "/api/settings/memory"], "update-memory": ["PUT", "/api/settings/memory"],
       "read-instructions": ["GET", "/api/settings/personalization"], "update-instructions": ["PUT", "/api/settings/personalization"],
       "reset-memory": ["POST", "/api/settings/memory/reset"],
+      "read-config": ["GET", "/api/settings/agent-config"], "update-config": ["PUT", "/api/settings/agent-config"],
     };
-    if (!Object.hasOwn(operations, action)) throw new Error("Unknown personalization operation");
-    const host = hostId === "local" ? null : this.hosts.hosts.get(hostId);
-    if (hostId !== "local" && (!host || host.closed || host.status !== "connected")) throw new Error("This personalization host is disconnected");
-    const runtime = host ? host.runtime() : localRuntime;
+    if (!Object.hasOwn(operations, action)) throw new Error("Unknown settings operation");
+    const runtime = this.settingsRuntime(hostId, localRuntime);
     const [method, path] = operations[action];
-    const response = await fetch(new URL(path, runtime.apiBaseUrl), { method,
+    const url = new URL(path, runtime.apiBaseUrl);
+    if (action === "read-config" && payload.workspace_root !== null) url.searchParams.set("workspace_root", payload.workspace_root);
+    const response = await fetch(url, { method,
       headers: { "X-MiniCode-Token": runtime.runtimeToken, "content-type": "application/json" },
       ...method !== "GET" ? { body: JSON.stringify(payload) } : {}, signal: AbortSignal.timeout(30_000), cache: "no-store" });
     if (!response.ok) {

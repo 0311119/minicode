@@ -11,6 +11,7 @@ if (process.env.MINICODE_MULTIWINDOW_TEST_CHILD === "1") {
   const manager = require("./window-manager"), browser = require("./embedded-browser-manager");
   const bridge = require("./embedded-browser-bridge"), terminal = require("./pty-manager"), ipc = require("./ipc-handlers");
   const desktopPreferences = require("./preferences");
+  const { captureBridgeCommand } = require("./tests/browser-use-fixtures");
   const profile = process.env.MINICODE_MULTIWINDOW_TEST_PROFILE;
   app.setPath("userData", profile);
   desktopPreferences.init(path.join(profile, "preferences.json"), { localeOverride: "zh-CN" });
@@ -73,9 +74,27 @@ if (process.env.MINICODE_MULTIWINDOW_TEST_CHILD === "1") {
       bridge.init({ manager: browser, getWindowRecordByInstanceId: manager.getWindowRecordByInstanceId, token: "oracle-backend-only" });
       const endpoint = await bridge.start();
       const capabilities = new Map();
-      const command = (instance, payload) => fetch(`${endpoint}/v1/command`, { method: "POST", headers: { authorization: "Bearer oracle-backend-only" },
-        body: JSON.stringify({ ...payload, conversation_id: "same-conversation", window_instance_id: instance, window_binding_token: capabilities.get(instance) }),
-      }).then((response) => response.json());
+      const capturedCommands = new Map();
+      const postCommand = async (payload) => {
+        const response = await fetch(`${endpoint}/v1/command`, { method: "POST", headers: { authorization: "Bearer oracle-backend-only", "content-type": "application/json" },
+          body: JSON.stringify(payload) });
+        return { status: response.status, result: await response.json() };
+      };
+      const command = async (instance, payload) => {
+        const captured = await captureBridgeCommand(endpoint, { ...payload, conversation_id: "same-conversation",
+          window_instance_id: instance, window_binding_token: capabilities.get(instance),
+          agent_control_id: `oracle-browser-control-${instance}`, agent_turn_id: "oracle-browser-turn",
+          operation_id: `oracle-browser-operation-${instance}` }, "oracle-backend-only");
+        capturedCommands.set(instance, captured);
+        const { status, result } = await postCommand(captured);
+        assert.equal(status, 200, JSON.stringify(result));
+        assert.equal(result.ok, true);
+        assert.equal(result.cleanup_receipt.resource_id, captured.operation_id);
+        assert.equal(result.cleanup_receipt.conversation_id, "same-conversation");
+        assert.equal(result.cleanup_receipt.completed, true);
+        assert.equal(result.cleanup_receipt.execution_outcome, "completed");
+        return result;
+      };
       process.stdout.write("[multiwindow] creating production menu windows\n");
       const primary = await manager.createMainWindow();
       menu.buildApplicationMenu(primary);
@@ -134,7 +153,8 @@ if (process.env.MINICODE_MULTIWINDOW_TEST_CHILD === "1") {
       assert.equal(terminal.listActiveSessions().length, 1);
       assert.equal(terminal.listActiveSessions()[0].session_id, termB.session_id);
       assert.equal(browser.listTargets("same-conversation", b.windowInstanceId)[0].title, "Secondary owned tab");
-      const rejected = await command(a.windowInstanceId, { action: "list_targets" });
+      const { status: rejectedStatus, result: rejected } = await postCommand(capturedCommands.get(a.windowInstanceId));
+      assert.equal(rejectedStatus, 403);
       assert.equal(rejected.ok, false); assert.match(rejected.error, /window binding/);
       const reopened = await manager.createNewWindow(); reopened.hide();
       const c = manager.getWindowRecord(reopened);

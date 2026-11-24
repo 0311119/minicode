@@ -101,7 +101,7 @@ async function localVoiceFixture(t, { local = true } = {}) {
   });
   const runtimeFor = window => manager.getWindowRecord(window).runtime ?? localRuntime;
   ipcBox.exports.init({ getWindowForSender: manager.getWindowForSender, getWindowRecord: manager.getWindowRecord,
-    getMainWindows: manager.getMainWindows, focusMainWindow: manager.focusMainWindow, getRuntimeConfig: runtimeFor,
+    getMainWindows: manager.getMainWindows, getPreferenceWindows: manager.getMainWindows, focusMainWindow: manager.focusMainWindow, getRuntimeConfig: runtimeFor,
     getBackendRuntimeConfig: () => localRuntime, createNewWindow: async options => { created.push(structuredClone(options)); return manager.createNewWindow(options); },
     getRemoteDesktop: () => ({ invokes: RemoteDesktop.prototype.invokes, invoke: () => assert.fail("Local voice must never invoke a remote transport") }),
     desktopPreferences: { ...preferences, fileOpenTargets: () => [], terminalShellTargets: () => [] },

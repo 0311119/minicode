@@ -134,16 +134,16 @@ function browserFixture() {
   return { browser, children };
 }
 
-test("rejected browser settings leave download authorization unchanged", () => {
+test("rejected browser settings leave download save preference and authorization unchanged", () => {
   const { browser } = browserFixture();
-  const before = browser.getBrowserSettings().downloadPolicy;
+  const before = browser.getBrowserSettings();
   for (const invalid of [
     { origin: "invalid" },
     { origin: "https://example.com", permission: "unknown" },
     { permission: "notifications" },
   ]) {
-    assert.throws(() => browser.setBrowserSettings({ downloadPolicy: "allow", ...invalid }));
-    assert.equal(browser.getBrowserSettings().downloadPolicy, before);
+    assert.throws(() => browser.setBrowserSettings({ promptForDownloadLocation: true, ...invalid }));
+    assert.deepEqual(browser.getBrowserSettings(), before);
   }
 });
 
@@ -194,9 +194,10 @@ test("discovery does not send redirected requests outside its endpoint", async (
   const cdp = require("./cdp-bridge");
   let hits = 0;
   const sink = http.createServer((_request, response) => { hits++; response.end("{}"); });
-  await new Promise((resolve) => sink.listen(0, "127.0.0.2", resolve));
+  await new Promise((resolve) => sink.listen(0, "127.0.0.1", resolve));
+  const sinkEndpoint = `http://127.0.0.1:${sink.address().port}`;
   const source = http.createServer((request, response) => {
-    response.writeHead(302, { Location: `http://127.0.0.2:${sink.address().port}${request.url}` });
+    response.writeHead(302, { Location: `${sinkEndpoint}${request.url}` });
     response.end();
   });
   await new Promise((resolve) => source.listen(0, "127.0.0.1", resolve));
@@ -233,4 +234,47 @@ test("Page.navigate errorText rejects before metadata or screenshot", async () =
     assert.equal(calls.includes("Page.captureScreenshot"), false);
     assert.equal(calls.includes("Runtime.evaluate"), false);
   } finally { global.fetch = originalFetch; global.WebSocket = originalSocket; }
+});
+
+test("minicode:window:close forwards validated keyboard close source instead of forcing button", async () => {
+  const vm = require("node:vm");
+  const handlers = new Map();
+  const requests = [];
+  const mainFrame = { url: "file:///minicode/index.html" };
+  const webContents = { mainFrame, getURL: () => mainFrame.url };
+  const win = { isDestroyed: () => false, webContents };
+  const moduleBox = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "ipc-handlers.js"), "utf8"), {
+    module: moduleBox,
+    process,
+    console,
+    require(name) {
+      if (name === "electron") {
+        return {
+          ipcMain: { on() {}, handle(channel, handler) { handlers.set(channel, handler); } },
+          dialog: {},
+          shell: {},
+          app: { getPath: () => "/tmp", isPackaged: false, getVersion: () => "0.0.0" },
+        };
+      }
+      return require(name);
+    },
+  });
+  moduleBox.exports.init({
+    getWindowForSender: (sender) => (sender === webContents ? win : null),
+    getWindowRecord: () => ({ windowInstanceId: "fixture-window" }),
+    requestCloseWindow: (target, source) => { requests.push([target, source]); return true; },
+  });
+  moduleBox.exports.registerIpcHandlers();
+  const closeHandler = handlers.get("minicode:window:close");
+  assert.equal(typeof closeHandler, "function");
+  const event = { sender: webContents, senderFrame: mainFrame };
+  assert.equal(await closeHandler(event, "keyboard"), true);
+  assert.equal(await closeHandler(event), true);
+  assert.equal(await closeHandler(event, "unexpected"), true);
+  assert.deepEqual(requests, [
+    [win, "keyboard"],
+    [win, "button"],
+    [win, "button"],
+  ]);
 });
