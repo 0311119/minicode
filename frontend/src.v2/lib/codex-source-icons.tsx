@@ -109,10 +109,15 @@ const artwork = {
   "magnifying-glass-lg-light-20": {
     "viewBox": "0 0 20 20",
     "body": "<path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M9.16129 2.37891C12.8651 2.37908 15.8673 5.38206 15.8673 9.08594C15.8673 10.7162 15.2847 12.2098 14.3175 13.3721L17.5597 16.6152C17.8194 16.8749 17.8194 17.296 17.5597 17.5557C17.3 17.8152 16.8789 17.8153 16.6193 17.5557L13.3683 14.3057C12.2177 15.2343 10.7551 15.7919 9.16129 15.792C5.4574 15.792 2.45443 12.7898 2.45425 9.08594C2.45425 5.38195 5.4573 2.37891 9.16129 2.37891ZM9.16129 3.70898C6.19183 3.70898 3.78433 6.11649 3.78433 9.08594C3.78451 12.0552 6.19194 14.4619 9.16129 14.4619C12.1305 14.4617 14.5371 12.0551 14.5373 9.08594C14.5373 6.1166 12.1306 3.70916 9.16129 3.70898Z\" fill=\"currentColor\"/>"
+  },
+  "loading-indicator-24": {
+    "viewBox": "0 0 24 24",
+    "body": "<path opacity=\"0.3\" d=\"M18 12C18 8.68629 15.3137 6 12 6C8.68629 6 6 8.68629 6 12C6 15.3137 8.68629 18 12 18C15.3137 18 18 15.3137 18 12ZM20 12C20 16.4183 16.4183 20 12 20C7.58172 20 4 16.4183 4 12C4 7.58172 7.58172 4 12 4C16.4183 4 20 7.58172 20 12Z\" fill=\"currentColor\"/><path d=\"M12 4C16.4183 4 20 7.58172 20 12C20 16.4183 16.4183 20 12 20C7.58172 20 4 16.4183 4 12H6C6 15.3137 8.68629 18 12 18C15.3137 18 18 15.3137 18 12C18 8.68629 15.3137 6 12 6V4Z\" fill=\"currentColor\"/>"
   }
 } as const;
 
 const sourceIcon = createSourceIconFactory(artwork);
+export const LoadingIndicator = sourceIcon(["loading-indicator-24"], false, false);
 export const List = sourceIcon(["list-circle-light-16", "list-circle-light-20"], false, false);
 
 export const Clock = sourceIcon(["clock-light-16", "clock-light-20"]);

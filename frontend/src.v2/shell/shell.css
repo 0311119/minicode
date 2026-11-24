@@ -1690,3 +1690,5 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
 #root .mc-sidebar-right-tab > .mc-sidebar-tab-icon { width: 16px !important; height: 16px !important; }
 /* Thread titles carry an inline foreground; navigation rows still use the 80% mix. */
 #root .mc-sidebar-left .session-row-hover .mc-sidebar-marquee { color: var(--mc-sidebar-nav-text) !important; }
+/* Codex running indicator: default loading icon in the secondary foreground. */
+#root .mc-sidebar-left .session-status-spinner { color: var(--text-secondary); }

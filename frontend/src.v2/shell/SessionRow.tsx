@@ -2,8 +2,9 @@ import { useI18n } from "../i18n";
 import { memo, useRef, useState } from "react";
 import type { Ref } from "react";
 import type { DraggableAttributes } from "@dnd-kit/core";
-import { Clock3, GitBranch, LoaderCircle, MoreHorizontal } from "lucide-react";
+import { Clock3, GitBranch, MoreHorizontal } from "lucide-react";
 import type { ConversationMeta } from "../stores/types";
+import { LoadingIndicator } from "../lib/codex-source-icons";
 import { ThreadPullRequestBadge, type LinkedPullRequest } from "./ThreadPullRequestBadge";
 import { IconAction, ConversationMenu, threadMenuIcon } from "./sidebarComponents";
 import { canOpenThreadWindow, openThreadWindow, threadWindowModifier } from "./threadWindowActions";
@@ -188,8 +189,8 @@ const SessionRowComponent = ({
 
       {!deleting && pullRequest && <ThreadPullRequestBadge pr={pullRequest} />}
       {!deleting && sessionStatus === "running" && (
-        <LoaderCircle
-          size={14}
+        <LoadingIndicator
+          size={16}
           className="session-status-spinner mc-session-status-icon"
           aria-label={tr("任务运行中")}
         />
