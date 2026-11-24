@@ -12,9 +12,11 @@ import {
 } from "../lib/icons";
 import { MenuSourceIcon } from "../lib/menu-source-icons";
 import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
-import { openPreferredWebLink } from "../lib/open-preferred-target";
+import { openAuthWebLink, openPreferredWebLink } from "../lib/open-preferred-target";
 import { visitNavigationRoot } from "../lib/page-navigation";
 import { OfficialAccountIcon } from "../components/OfficialAccountIcon";
+import { OfficialQuotaMeter } from "../components/OfficialQuotaMeter";
+import { formatQuotaInlineChip, useQuotaDisplayMode } from "../lib/official-quota";
 import { useOfficialAccounts } from "../hooks/useOfficialAccounts";
 import { useOfficialAgentSelection } from "../hooks/useOfficialAgentSelection";
 import { isOfficialAccountReady, type OfficialAgentConnection, type OfficialAgentProvider } from "../protocol/official-agents";
@@ -224,6 +226,7 @@ export function ProfileAccountMenu({
     installProviderRuntime,
     loginWithMethod,
     verify,
+    refreshQuota,
     logout,
     remove,
     submitCode,
@@ -242,6 +245,7 @@ export function ProfileAccountMenu({
   const [codes, setCodes] = useState<Record<string, string>>({});
   const [verifyingIds, setVerifyingIds] = useState<Record<string, boolean>>({});
   const [verifyFeedback, setVerifyFeedback] = useState<Record<string, VerifyFeedback>>({});
+  const [quotaMode] = useQuotaDisplayMode();
 
   const closeMenu = (restoreFocus = false) => {
     if (closingRef.current) return;
@@ -403,7 +407,7 @@ export function ProfileAccountMenu({
     visitNavigationRoot("models");
   };
 
-  const copyText = (text: string, messageKey: "已复制登录命令" | "已复制设备代码") => {
+  const copyText = (text: string, messageKey: "已复制登录命令" | "已复制设备代码" | "已复制授权链接") => {
     void navigator.clipboard?.writeText(text).then(() => {
       pushToast(t(messageKey), "success");
     }).catch(() => {});
@@ -611,6 +615,7 @@ export function ProfileAccountMenu({
           const isLoginPending = isPending && op?.type === "login";
           const isInstallPending = isPending && op?.type === "install";
           const notInstalled = connection?.state === "not_installed" || connection?.runtime?.available === false;
+          const quotaChip = ready && connection ? formatQuotaInlineChip(connection.quota, quotaMode, t) : null;
           const hasError = !ready && !notInstalled && !isPending
             && (connection?.state === "error" || connection?.auth.status === "error" || Boolean(connection?.error));
           const isDirectBrowserOAuth = !ready && !isPending && !notInstalled && !hasError
@@ -642,7 +647,15 @@ export function ProfileAccountMenu({
                 </span>
                 <span className="mc-account-menu-name-wrap">
                   <span className="mc-account-menu-name">{name}</span>
-                  {subtitle && <span className="mc-account-menu-sub">{subtitle}</span>}
+                  {(subtitle || quotaChip) && (
+                    <span className={quotaChip ? "mc-account-menu-sub mc-account-menu-sub--with-quota" : "mc-account-menu-sub"}>
+                      {subtitle && <span className="mc-account-menu-sub-text">{subtitle}</span>}
+                      {subtitle && quotaChip ? <span className="mc-account-menu-sub-sep" aria-hidden="true">·</span> : null}
+                      {quotaChip && (
+                        <span className="mc-account-menu-sub-quota" data-tone={quotaChip.tone}>{quotaChip.text}</span>
+                      )}
+                    </span>
+                  )}
                 </span>
               </span>
               <span className="mc-account-menu-trailing">
@@ -784,13 +797,18 @@ export function ProfileAccountMenu({
                   </button>
                 </div>
               ) : op.authorization_url ? (
-                <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row"
-                  onClick={() => void openPreferredWebLink(op.authorization_url!)}>
-                  <span className="mc-menu-content">
-                    <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><ExternalLink size={15} /></span>
-                    <span className="flex-fill truncate">{t("打开授权页面")}</span>
-                  </span>
-                </button>
+                <div className="mc-account-inline-actions">
+                  <button type="button" role="menuitem" className="mc-account-inline-btn is-primary"
+                    onClick={() => void openAuthWebLink(op.authorization_url!)}>
+                    <ExternalLink size={13} aria-hidden="true" />
+                    <span>{t("在浏览器打开授权页")}</span>
+                  </button>
+                  <button type="button" role="menuitem" className="mc-account-inline-btn"
+                    onClick={() => copyText(op.authorization_url!, "已复制授权链接")}>
+                    <Copy size={12} aria-hidden="true" />
+                    <span>{t("复制授权链接")}</span>
+                  </button>
+                </div>
               ) : null}
               {op.user_code && (
                 <div className="mc-account-code-box">
@@ -850,8 +868,30 @@ export function ProfileAccountMenu({
                   <span className="mc-account-detail-models">{t("{count} 个模型", { count: connection.models.length })}</span>
                 )}
               </div>
-              {connection.auth.label && <p className="mc-account-detail-identity">{connection.auth.label}</p>}
+              {(connection.auth.label || connection.quota?.plan || connection.auth.plan) && (
+                <p className="mc-account-detail-identity">
+                  <span className="mc-account-detail-identity-text" title={connection.auth.label || name}>
+                    {connection.auth.label || name}
+                  </span>
+                  {(connection.quota?.plan || connection.auth.plan) && (
+                    <span className="mc-account-plan-badge">{connection.quota?.plan || connection.auth.plan}</span>
+                  )}
+                </p>
+              )}
+              <OfficialQuotaMeter quota={connection.quota} variant="menu" />
               <p className="mc-account-detail-note">{t("可在输入框模型栏直接切换该账号的模型。")}</p>
+              {["codex", "antigravity", "claude", "cursor"].includes(providerId) && (
+                <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row"
+                  disabled={busy || busyConnectionIds.includes(`quota:${connection.id}`)}
+                  onClick={() => void refreshQuota(connection.id)}>
+                  <span className="mc-menu-content">
+                    <span aria-hidden="true" className="mc-menu-leading-icon shrink-0">
+                      <RefreshCw size={15} className={busyConnectionIds.includes(`quota:${connection.id}`) ? "mc-account-spin" : undefined} />
+                    </span>
+                    <span className="flex-fill truncate">{t(busyConnectionIds.includes(`quota:${connection.id}`) ? "正在刷新额度…" : "刷新额度")}</span>
+                  </span>
+                </button>
+              )}
               <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy || isVerifying}
                 onClick={() => void triggerVerify(connection)}>
                 <span className="mc-menu-content">

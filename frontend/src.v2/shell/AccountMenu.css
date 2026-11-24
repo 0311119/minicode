@@ -160,6 +160,41 @@
   color: var(--text-muted);
 }
 
+.mc-account-menu-sub--with-quota {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.mc-account-menu-sub-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-account-menu-sub-sep {
+  flex: 0 0 auto;
+}
+
+.mc-account-menu-sub-quota {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.mc-account-menu-sub-quota[data-tone="warning"] {
+  color: var(--color-text-warning);
+}
+
+.mc-account-menu-sub-quota[data-tone="danger"] {
+  color: var(--state-danger);
+}
+
 .mc-account-menu-trailing {
   display: inline-flex;
   align-items: center;
@@ -240,12 +275,32 @@
 .mc-account-detail-identity {
   margin: 0;
   padding: 0 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 12px;
   font-weight: var(--fw-medium);
   color: var(--text-primary);
+}
+
+.mc-account-detail-identity-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mc-account-plan-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in oklab, var(--text-primary) 4%, transparent);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: var(--fw-medium);
+  line-height: 1.4;
 }
 
 .mc-account-detail-note {

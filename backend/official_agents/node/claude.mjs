@@ -81,10 +81,28 @@ async function handle(request) {
       const noKey = !account.apiKeySource || account.apiKeySource === "none";
       const signedOut = account.tokenSource === "none" && noKey && !account.email && !account.subscriptionType;
       const authenticated = Boolean(account.email || account.subscriptionType || (account.tokenSource && account.tokenSource !== "none") || !noKey);
+      let usageRaw = null;
+      if (authenticated && typeof activeQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET === "function") {
+        let timer;
+        try {
+          usageRaw = await Promise.race([
+            activeQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }),
+            new Promise(resolve => { timer = setTimeout(() => resolve(null), 5000); }),
+          ]);
+        } catch {
+          usageRaw = null;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       const models = (initialized.models ?? []).map(model => ({ id: model.value, name: model.displayName ?? model.value,
         description: model.description ?? "", reasoning_efforts: model.supportedEffortLevels ?? [] }));
       write({ id: request.id, result: { auth: { status: signedOut ? "signed_out" : authenticated ? "signed_in" : "unknown",
-        ...(account.email ? { label: account.email } : {}) }, models } });
+        ...(account.email ? { label: account.email } : {}),
+        ...(account.subscriptionType ? { subscription_type: account.subscriptionType } : {}) },
+        models,
+        ...(usageRaw ? { usage_raw: usageRaw } : {}),
+        ...(account.subscriptionType ? { account_raw: { subscriptionType: account.subscriptionType } } : {}) } });
     } else {
       let final;
       for await (const message of activeQuery) {

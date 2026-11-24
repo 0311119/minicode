@@ -56,3 +56,22 @@ export async function openPreferredWebLink(url: string, conversationId?: string,
     return true;
   } catch (error) { pushToast(error instanceof Error ? error.message : String(error), "error"); return false; }
 }
+
+/** Open an official OAuth / provider consent page in the system's default browser. */
+export async function openAuthWebLink(url: string): Promise<boolean> {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error("不支持的授权链接协议。");
+    }
+    if (!isDesktop()) {
+      window.open(url, "_blank", "noopener,noreferrer");
+      return true;
+    }
+    await openExternal(url);
+    return true;
+  } catch (error) {
+    pushToast(error instanceof Error ? error.message : String(error), "error");
+    return false;
+  }
+}

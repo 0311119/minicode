@@ -123,6 +123,8 @@ class OfficialAgentsService:
         self.config_path = self.state_dir / "official-agents.json"
         self._client_factory = client_factory
         self._snapshots: dict[str, dict] = {}
+        self._quotas: dict[str, dict] = {}
+        self._quota_tasks: dict[str, asyncio.Task] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._operation_clients: dict[str, Any] = {}
         self._code_waiters: dict[str, asyncio.Future] = {}
@@ -193,15 +195,19 @@ class OfficialAgentsService:
             state = "error"
         else:
             state = "ready" if can_run else "unverified"
+        quota_entry = self._quotas.get(row["id"])
+        quota = quota_entry.get("quota") if isinstance(quota_entry, dict) else None
         return {
             **row,
             "state": state,
             "runtime": runtime or {"available": False, "version": None, "path": None,
                 "installation_url": PROVIDERS[row["provider"]]["installation_url"]},
             "auth": {**auth, **({"login_command": login_command} if login_command else {}),
+                **({"plan": quota["plan"]} if isinstance(quota, dict) and quota.get("plan") and not auth.get("plan") else {}),
                 **({"methods": cached["auth_methods"], "supports_logout": cached.get("auth_logout_supported", False)} if "auth_methods" in cached else {})},
             "models": cached.get("models", []),
             "can_run": can_run,
+            **({"quota": quota} if isinstance(quota, dict) else {}),
             **({"operation": cached["operation"]} if cached.get("operation") else {}),
             **({"error": cached["error"]} if cached.get("error") else {}),
         }
@@ -386,6 +392,9 @@ class OfficialAgentsService:
                 self._write([{**{k: v for k, v in row.items() if k not in {"registry_install", "auth_method_id"}}, **config} if row["id"] == connection_id else row for row in rows])
             if execution_changed:
                 self._snapshots.pop(connection_id, None)
+                await self._clear_quota_cache(connection_id)
+            elif disabling:
+                await self._clear_quota_cache(connection_id)
             return self.get_connection(connection_id)
 
     async def remove(self, connection_id: str) -> dict:
@@ -397,6 +406,7 @@ class OfficialAgentsService:
                 await self._invalidate_codex_pool(connection_id)
             with file_mutation_locks([self.config_path]):
                 self._write([row for row in self._read() if row["id"] != connection_id])
+            await self._clear_quota_cache(connection_id)
             self._snapshots.pop(connection_id, None)
             self._tasks.pop(connection_id, None)
         # Retain native profile and conversation history; removing a connection
@@ -501,6 +511,26 @@ class OfficialAgentsService:
 
     def _publish(self, connection_id: str, **changes) -> None:
         self._snapshots.setdefault(connection_id, {}).update(changes)
+        auth = changes.get("auth")
+        if isinstance(auth, dict) and auth.get("status") == "signed_out":
+            self._quotas.pop(connection_id, None)
+
+    def _set_quota(self, connection_id: str, quota: dict | None) -> None:
+        from backend.services.official_agent_quotas import QUOTA_CACHE_TTL_SECONDS, sanitize_quota
+        cleaned = sanitize_quota(quota)
+        if cleaned is None:
+            return
+        self._quotas[connection_id] = {
+            "quota": cleaned,
+            "fresh_until": time.monotonic() + QUOTA_CACHE_TTL_SECONDS,
+        }
+
+    async def _clear_quota_cache(self, connection_id: str) -> None:
+        self._quotas.pop(connection_id, None)
+        task = self._quota_tasks.pop(connection_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     def _operation(self, connection_id: str, operation_id: str, **changes) -> None:
         operation = self._snapshots.get(connection_id, {}).get("operation", {})
@@ -890,6 +920,12 @@ class OfficialAgentsService:
                 break
             cursor = next_cursor
         self._publish(connection_id, auth=auth, models=models, error=None)
+        try:
+            rate_limits = await client.request("account/rateLimits/read", {}, timeout=8)
+            from backend.services.official_agent_quotas import parse_codex_quota
+            self._set_quota(connection_id, parse_codex_quota(rate_limits, result))
+        except Exception:
+            pass
 
     async def _antigravity_refresh(self, connection_id: str, client: Any) -> None:
         initialized = getattr(client, "initialize_result", {}) or {}
@@ -901,6 +937,13 @@ class OfficialAgentsService:
         result = await client.request("session/new", {"cwd": self.connection_launch_spec(connection_id)["cwd"], "mcpServers": []})
         self._publish(connection_id, auth={"status": "signed_in", "label": "Google / Antigravity"},
             models=self._acp_models(result), error=None)
+        if self._client_factory is None:
+            try:
+                from backend.services.official_agent_quotas import fetch_antigravity_quota
+                quota = await fetch_antigravity_quota(self.connection_launch_spec(connection_id))
+                self._set_quota(connection_id, quota)
+            except Exception:
+                pass
 
     @staticmethod
     def _acp_models(result: dict) -> list[dict]:
@@ -954,6 +997,7 @@ class OfficialAgentsService:
                 **(cursor_model_options(model) if provider == "cursor" else {})}
                 for model in result.get("models", [])[:2000] if isinstance(model, dict) and model.get("id")]
             self._publish(connection_id, auth=public_auth, models=public_models, error=None)
+            self._ingest_probe_quota(connection_id, provider, result)
             return
         row = self.get_connection_config(connection_id)
         if PROVIDERS[row["provider"]]["protocol"] != "acp":
@@ -994,6 +1038,121 @@ class OfficialAgentsService:
         if result.get("version"):
             runtime = self._snapshots[connection_id]["runtime"]
             self._publish(connection_id, runtime={**runtime, "version": str(result["version"])[:100]})
+
+    def _ingest_probe_quota(self, connection_id: str, provider: str, result: dict) -> None:
+        if not isinstance(result, dict):
+            return
+        try:
+            if provider == "claude":
+                from backend.services.official_agent_quotas import parse_claude_quota
+                quota = parse_claude_quota(result.get("usage_raw"), result.get("account_raw"))
+                self._set_quota(connection_id, quota)
+            elif provider == "cursor":
+                from backend.services.official_agent_quotas import parse_cursor_quota
+                raw = result.get("quota_raw") or {}
+                if isinstance(raw, dict):
+                    quota = parse_cursor_quota(raw.get("usage"), raw.get("plan"))
+                    self._set_quota(connection_id, quota)
+        except Exception:
+            pass
+
+    async def _fetch_quota_for_connection(self, connection_id: str) -> None:
+        try:
+            row = self.get_connection_config(connection_id)
+        except OfficialAgentError:
+            return
+        if self._closed or not row.get("enabled"):
+            return
+        snapshot = self._snapshot(row)
+        if not snapshot.get("can_run") or (snapshot.get("auth") or {}).get("status") == "signed_out":
+            return
+        provider = row["provider"]
+        try:
+            spec = self.connection_launch_spec(connection_id)
+        except OfficialAgentError:
+            return
+        quota: dict | None = None
+        try:
+            if provider == "codex":
+                from backend.services.official_agent_quotas import parse_codex_quota
+                if self._client_factory is not None:
+                    async with self._client(connection_id) as client:
+                        acc = await client.request("account/read", {}, timeout=6)
+                        rl = await client.request("account/rateLimits/read", {}, timeout=8)
+                else:
+                    from backend.official_agents.codex_runtime import acquire_codex_session
+                    async with acquire_codex_session(spec) as lease:
+                        acc = await lease.client.request("account/read", {}, timeout=6)
+                        rl = await lease.client.request("account/rateLimits/read", {}, timeout=8)
+                if isinstance((acc or {}).get("account"), dict):
+                    quota = parse_codex_quota(rl, acc)
+            elif provider == "antigravity":
+                from backend.services.official_agent_quotas import fetch_antigravity_quota
+                quota = await fetch_antigravity_quota(spec)
+            elif provider == "claude":
+                from backend.official_agents.claude_runtime import probe_claude
+                from backend.services.official_agent_quotas import parse_claude_quota
+                res = await probe_claude(spec)
+                if (res.get("auth") or {}).get("status") == "signed_in":
+                    quota = parse_claude_quota(res.get("usage_raw"), res.get("account_raw"))
+            elif provider == "cursor":
+                from backend.official_agents.sdk_runtime import probe_cursor
+                from backend.services.official_agent_quotas import parse_cursor_quota
+                res = await probe_cursor(spec)
+                raw = res.get("quota_raw") or {}
+                if (res.get("auth") or {}).get("status") == "signed_in" and isinstance(raw, dict):
+                    quota = parse_cursor_quota(raw.get("usage"), raw.get("plan"))
+        except Exception:
+            return
+        try:
+            latest_row = self.get_connection_config(connection_id)
+        except OfficialAgentError:
+            return
+        if self._closed or not latest_row.get("enabled"):
+            return
+        if (self._snapshots.get(connection_id, {}).get("auth") or {}).get("status") == "signed_out":
+            return
+        self._set_quota(connection_id, quota)
+
+    async def refresh_quota(self, connection_id: str, force: bool = False) -> dict:
+        row = self.get_connection_config(connection_id)
+        if self._closed or not row.get("enabled"):
+            return self.get_connection(connection_id)
+        if not force:
+            entry = self._quotas.get(connection_id)
+            if isinstance(entry, dict) and time.monotonic() < float(entry.get("fresh_until", 0.0)):
+                return self.get_connection(connection_id)
+        task = self._quota_tasks.get(connection_id)
+        if task is None or task.done():
+            task = asyncio.create_task(
+                self._fetch_quota_for_connection(connection_id),
+                name=f"official-agent-quota:{connection_id}",
+            )
+            self._quota_tasks[connection_id] = task
+        try:
+            await asyncio.shield(task)
+        except Exception:
+            pass
+        finally:
+            if self._quota_tasks.get(connection_id) is task and task.done():
+                self._quota_tasks.pop(connection_id, None)
+        return self.get_connection(connection_id)
+
+    async def refresh_all_quotas(self, force: bool = False) -> dict:
+        if self._closed:
+            return self.list_connections()
+        rows = self._read()
+        ready_ids = [
+            row["id"] for row in rows
+            if row.get("enabled") and row["provider"] in {"codex", "antigravity", "claude", "cursor"}
+            and self._snapshot(row).get("can_run")
+        ]
+        if ready_ids:
+            await asyncio.gather(
+                *(self.refresh_quota(cid, force=force) for cid in ready_ids),
+                return_exceptions=True,
+            )
+        return self.list_connections()
 
     async def _antigravity_login(self, connection_id: str, operation_id: str) -> None:
         spec = self.connection_launch_spec(connection_id)
@@ -1113,6 +1272,7 @@ class OfficialAgentsService:
                 if row["provider"] == "cursor":
                     from backend.official_agents.sdk_runtime import logout_cursor
                     await logout_cursor(self.connection_launch_spec(connection_id))
+                    await self._clear_quota_cache(connection_id)
                     self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None, operation=None)
                     return self.get_connection(connection_id)
                 async with self._client(connection_id) as client:
@@ -1127,6 +1287,7 @@ class OfficialAgentsService:
                 raise
             except Exception as exc:
                 raise OfficialAgentError(_safe_message(exc), 502) from exc
+            await self._clear_quota_cache(connection_id)
             self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None, operation=None)
             return self.get_connection(connection_id)
 
@@ -1134,6 +1295,8 @@ class OfficialAgentsService:
         self._closed = True
         if self._registry is not None:
             await self._registry.close()
+        for connection_id in tuple(self._quota_tasks):
+            await self._clear_quota_cache(connection_id)
         for connection_id in tuple(self._tasks):
             await self._cancel_current(connection_id)
         for connection_id in tuple(self._sessions):

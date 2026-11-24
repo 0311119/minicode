@@ -2,9 +2,16 @@
 .official-agents-settings .settings-section-description { margin: 0; }
 .official-agents-empty { display: flex; align-items: center; min-height: 52px; padding: 12px 0; box-sizing: border-box; }
 .official-agents-empty > p { margin: 0; }
-.official-agents-toolbar, .official-agent-actions { display: flex; align-items: center; gap: 8px; }
+.official-agents-toolbar, .official-agent-actions { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
 .official-agents-toolbar { flex-shrink: 0; }
+.official-agents-toolbar :is(.settings-action-button, .settings-select) { flex-shrink: 0; white-space: nowrap; }
+.official-agents-mode-switch { flex-shrink: 0; display: inline-flex; align-items: center; padding: 2px; border: 1px solid var(--border-subtle); border-radius: 10px; background: color-mix(in oklab, var(--text-primary) 3%, transparent); }
+.official-agents-mode-btn { flex-shrink: 0; white-space: nowrap; min-height: 22px; padding: 0 8px; border: 0; border-radius: 8px; background: transparent; color: var(--text-secondary); font: inherit; font-size: 11px; font-weight: var(--fw-regular); line-height: 22px; cursor: pointer; }
+.official-agents-mode-btn[aria-pressed="true"] { background: var(--surface-base); color: var(--text-primary); font-weight: var(--fw-medium); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06); }
+.official-agents-settings .settings-icon-button[aria-pressed="true"] { color: var(--text-primary); background: color-mix(in oklab, var(--text-primary) 8%, transparent); }
 .official-agent-actions { flex-wrap: wrap; }
+.official-agent-plan-tag { flex-shrink: 0; padding: 1px 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-full); color: var(--text-secondary); font-size: 11px; font-weight: var(--fw-medium); line-height: 1.35; }
+.official-agent-card-quota { padding: 0 0 14px 24px; }
 .official-agents-list { display: flex; flex-direction: column; }
 .official-agent-card { margin: 0; border-bottom: 1px solid var(--border-subtle); }
 .official-agent-card:last-child { border-bottom: 0; }

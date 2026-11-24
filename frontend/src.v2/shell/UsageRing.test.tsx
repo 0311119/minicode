@@ -81,4 +81,32 @@ describe("UsageRing authoritative context projection", () => {
     act(() => useAppStore.setState({ reducedMotion: true }));
     expect(progress.style.transition).toBe("none");
   });
+
+  it("displays bound official subscription quota limits inside the tooltip and falls back when context usage is null", () => {
+    const quota = {
+      plan: "Plus",
+      fetched_at: "2026-11-24T16:00:00Z",
+      windows: [
+        { id: "five_hour", label: "5 小时限额", period: "five_hour" as const, used_percent: 20, resets_at: "2099-01-01T10:00:00Z" },
+        { id: "seven_day", label: "7 天限额", period: "seven_day" as const, used_percent: 75, resets_at: "2099-01-05T10:00:00Z" },
+      ],
+      reset_credits: { available_count: 1 },
+    };
+    const { rerender } = render(
+      <UsageRing contextUsage={{ used: 32_000, limit: 100_000 }} officialQuota={quota} officialAccountLabel="Codex" />,
+    );
+    const bubble = hoverUsage();
+    expect(bubble.textContent).toContain("Codex · 订阅额度 (Plus)");
+    expect(bubble.textContent).toContain("5 小时限额");
+    expect(bubble.textContent).toContain("剩 80%");
+    expect(bubble.textContent).toContain("7 天限额");
+    expect(bubble.textContent).toContain("剩 25%");
+    expect(bubble.textContent).toContain("重置卡 1 张");
+
+    rerender(<UsageRing contextUsage={null} officialQuota={quota} officialAccountLabel="Codex" />);
+    const indicator = screen.getByRole("img", { name: "订阅额度已用：20%" });
+    fireEvent.pointerEnter(indicator.parentElement!, { pointerType: "mouse" });
+    act(() => vi.advanceTimersByTime(150));
+    expect(document.querySelector(".mc-context-usage-tooltip")!.textContent).toContain("5 小时限额");
+  });
 });

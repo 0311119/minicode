@@ -7,7 +7,7 @@ import { OfficialAgentsSettings } from "./OfficialAgentsSettings";
 const fixture = vi.hoisted(() => ({ fetch: vi.fn(), open: vi.fn(), socket: { sessionId: "official-session" as string | undefined } }));
 vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(),
   apiBase: () => "http://official.test", authHeaders: () => ({}), fetchWithTimeout: fixture.fetch }));
-vi.mock("../lib/open-preferred-target", () => ({ openPreferredWebLink: fixture.open }));
+vi.mock("../lib/open-preferred-target", () => ({ openPreferredWebLink: fixture.open, openAuthWebLink: fixture.open }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => fixture.socket }));
 const providers = [{ id: "fixture-official", name: "Fixture Official", login_mode: "browser", installation_url: "https://official.example/install" }];
 const connection = { id: "account-1", provider: "fixture-official", name: "Work account", binary_path: "", enabled: true, can_run: false,
@@ -344,4 +344,70 @@ it("triggers managed runtime installation from not_installed state", async () =>
   fireEvent.click(row);
   fireEvent.click(screen.getByRole("button", { name: "一键安装运行时" }));
   await waitFor(() => expect(writes()[0][0].pathname).toBe("/api/official-agents/ag-2/install"));
+});
+
+it("renders official quotas, switches remaining/used mode, masks emails, and copies sign-in URL", async () => {
+  const codexProvider = { id: "codex", name: "Codex", login_mode: "browser" as const, channel_label: "codex CLI · 浏览器授权" };
+  const connWithQuota = {
+    ...connection,
+    id: "codex-q1",
+    provider: "codex",
+    name: "Codex",
+    state: "ready" as const,
+    can_run: true,
+    auth: { status: "signed_in" as const, label: "alice.dev@example.com", plan: "Pro 20x" },
+    models: [{ id: "gpt-6.2-sol", name: "6.2 Sol" }],
+    quota: {
+      plan: "Pro 20x",
+      fetched_at: "2026-11-24T16:00:00Z",
+      windows: [
+        { id: "five_hour", label: "5 小时限额", period: "five_hour" as const, used_percent: 25, resets_at: "2099-01-01T10:00:00Z" },
+        { id: "seven_day", label: "7 天限额", period: "seven_day" as const, used_percent: 60, resets_at: "2099-01-05T10:00:00Z" },
+      ],
+      reset_credits: { available_count: 2, next_expires_at: "2099-01-10T08:00:00Z" },
+    },
+  };
+  const pendingConn = {
+    ...connection,
+    id: "ag-login",
+    provider: "antigravity",
+    name: "Antigravity",
+    operation: { id: "op-l1", type: "login" as const, status: "pending" as const, authorization_url: "https://accounts.google.com/o/oauth2/auth?state=1" },
+  };
+  fixture.fetch.mockImplementation(async (url, init) => {
+    if (init?.method === "POST" && url.pathname === "/api/official-agents/quotas/refresh") {
+      return response({ providers: [codexProvider], connections: [connWithQuota, pendingConn] });
+    }
+    return response({ providers: [codexProvider], connections: [connWithQuota, pendingConn] });
+  });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+
+  render(<OfficialAgentsSettings active />);
+  await screen.findByText("Pro 20x");
+  expect(screen.getByText("剩 75%")).toBeTruthy();
+  expect(screen.getByText("剩 40%")).toBeTruthy();
+  expect(screen.getByText(/重置卡 2 张/)).toBeTruthy();
+
+  // Switch between Remaining / Used display modes
+  fireEvent.click(screen.getByRole("button", { name: "已用", exact: true }));
+  expect(screen.getByText("25%")).toBeTruthy();
+  expect(screen.getByText("60%")).toBeTruthy();
+
+  // Switch back to Remaining so shared storage returns to default, then check sign-in link copy & quota refresh
+  fireEvent.click(screen.getByRole("button", { name: "剩余", exact: true }));
+  expect(screen.getByText("剩 75%")).toBeTruthy();
+
+  // Toggle email privacy mask
+  fireEvent.click(screen.getByRole("button", { name: "隐藏邮箱" }));
+  expect(screen.getAllByText("al****ev@example.com").length).toBeGreaterThan(0);
+  expect(screen.queryByText("alice.dev@example.com")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "显示邮箱" }));
+  expect(screen.getAllByText("alice.dev@example.com").length).toBeGreaterThan(0);
+
+  // Copy sign-in link and trigger explicit quota refresh
+  fireEvent.click(screen.getByRole("button", { name: "复制授权链接" }));
+  expect(writeText).toHaveBeenCalledWith("https://accounts.google.com/o/oauth2/auth?state=1");
+  fireEvent.click(screen.getByRole("button", { name: "刷新额度" }));
+  await waitFor(() => expect(writes().some(([u]) => u.pathname === "/api/official-agents/quotas/refresh")).toBe(true));
 });

@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { apiBase, runtimeToken } from "../protocol/api";
-import { openPreferredWebLink } from "../lib/open-preferred-target";
+import { openAuthWebLink } from "../lib/open-preferred-target";
 import {
   officialAccountsChangedEvent, notifyOfficialAccountsChanged, requestOfficialAccounts,
   type OfficialAgentAccounts, type OfficialAgentConnection, type OfficialAgentModel, type OfficialAgentProvider,
@@ -27,6 +27,8 @@ const connectionsSignature = (connections: OfficialAgentConnection[]) => JSON.st
   can_run: connection.can_run,
   state: connection.state,
   authStatus: connection.auth.status,
+  plan: connection.auth.plan ?? null,
+  quota: connection.quota ?? null,
   operationStatus: connection.operation?.status ?? null,
   models: (connection.models ?? []).map(model => [model.id, model.name, model.reasoning_efforts ?? [], model.default_reasoning_effort ?? null]),
 })));
@@ -143,7 +145,7 @@ class OfficialAccountsStore {
     this.openedAuthorization.add(key);
     const url = operation.authorization_url;
     try {
-      const opened = await openPreferredWebLink(url);
+      const opened = await openAuthWebLink(url);
       if (!this.currentOwner() || this.snapshot.loginIntent?.id !== intent.id || this.snapshot.connections.find(row => row.id === intent.connectionId)?.operation?.id !== operation.id) return false;
       if (!opened) this.intentPatch(intent.id, { error: "无法打开登录页面，请重试。" });
       return opened;
@@ -231,6 +233,38 @@ class OfficialAccountsStore {
     return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/refresh`, undefined, "POST",
       this.snapshot.loginIntent?.connectionId === connectionId ? this.snapshot.loginIntent.id : undefined);
   };
+  refreshQuota = (connectionId: string) => {
+    this.publish({ error: "" });
+    return this.mutate(`quota:${connectionId}`, `/${encodeURIComponent(connectionId)}/quota/refresh`, undefined, "POST");
+  };
+  refreshAllQuotas = async (): Promise<void> => {
+    if (!this.currentOwner() || this.writes.has("quotas:all")) return;
+    const controller = new AbortController();
+    const promise = (async () => {
+      try {
+        const result = await requestOfficialAccounts<OfficialAgentAccounts>("/quotas/refresh", { method: "POST", signal: controller.signal }, this.base);
+        if (controller.signal.aborted || !this.currentOwner()) return undefined;
+        const nextConnections = result.connections ?? [];
+        const changed = connectionsSignature(this.snapshot.connections) !== connectionsSignature(nextConnections);
+        if (Array.isArray(result.providers) && result.providers.length > 0) {
+          this.publish({ providers: result.providers });
+        }
+        this.updateConnections(nextConnections, changed);
+        return nextConnections[0];
+      } catch (error) {
+        if (!controller.signal.aborted && this.currentOwner()) this.publish({ error: messageOf(error) });
+        return undefined;
+      } finally {
+        if (this.writes.get("quotas:all")?.controller === controller) {
+          this.writes.delete("quotas:all");
+          this.publish({ busyConnectionIds: [...this.writes.keys()] });
+        }
+      }
+    })();
+    this.writes.set("quotas:all", { controller, promise });
+    this.publish({ busyConnectionIds: [...this.writes.keys()] });
+    await promise;
+  };
   logout = (connectionId: string) => this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/logout`);
   remove = async (connectionId: string): Promise<boolean> => {
     if (this.writes.has(connectionId)) return false;
@@ -258,7 +292,7 @@ class OfficialAccountsStore {
     if (this.writes.has(connectionId) || operation?.id !== operationId || operation.status !== "pending" || !operation.requires_consent || operation.interaction_id !== interactionId) return;
     if (action === "accept") {
       if (!operation.authorization_url) return;
-      const opened = await openPreferredWebLink(operation.authorization_url);
+      const opened = await openAuthWebLink(operation.authorization_url);
       const latest = this.snapshot.connections.find(row => row.id === connectionId)?.operation;
       if (!opened || !this.currentOwner() || latest?.id !== operationId || latest.interaction_id !== interactionId || latest.status !== "pending") return;
       this.openedAuthorization.add(JSON.stringify([connectionId, operationId, operation.authorization_url]));
@@ -285,7 +319,8 @@ export function useOfficialAccounts(active: boolean) {
   return {
     ...snapshot, refresh: store.refresh, login: store.login, loginConnection: store.loginConnection, addAccount: store.addAccount,
     installRuntime: store.installRuntime, installProviderRuntime: store.installProviderRuntime,
-    startLogin: store.startLogin, verify: store.verify, logout: store.logout, remove: store.remove,
+    startLogin: store.startLogin, verify: store.verify, refreshQuota: store.refreshQuota, refreshAllQuotas: store.refreshAllQuotas,
+    logout: store.logout, remove: store.remove,
     loginWithMethod: store.loginWithMethod, submitCode: store.submitCode,
     respondLogin: store.respondLogin, cancelLogin: store.cancelLogin, dismissLogin: store.dismissLogin, retryOpenLogin: store.retryOpenLogin,
   };

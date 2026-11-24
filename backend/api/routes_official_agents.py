@@ -70,6 +70,11 @@ async def install_official_agent_provider(provider: str):
     return await _call("install_provider", provider)
 
 
+@router.post("/quotas/refresh")
+async def refresh_all_official_agent_quotas():
+    return await _call("refresh_all_quotas", True)
+
+
 @router.get("/registry")
 async def search_official_agent_registry(response: Response, query: str = Query(default="", max_length=200)):
     response.headers["Cache-Control"] = "no-store"
@@ -110,6 +115,11 @@ async def remove_official_agent(connection_id: str):
 @router.post("/{connection_id}/refresh")
 async def refresh_official_agent(connection_id: str):
     return await _call("start", connection_id, "refresh")
+
+
+@router.post("/{connection_id}/quota/refresh")
+async def refresh_official_agent_quota(connection_id: str):
+    return await _call("refresh_quota", connection_id, True)
 
 
 @router.post("/{connection_id}/install")

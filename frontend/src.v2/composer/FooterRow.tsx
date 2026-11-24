@@ -9,7 +9,8 @@ import { OfficialAccountIcon } from "../components/OfficialAccountIcon";
 import { useOfficialAccounts } from "../hooks/useOfficialAccounts";
 import { officialAgentUnavailableMessage, useOfficialAgentSelection } from "../hooks/useOfficialAgentSelection";
 import { getWebSocket } from "../hooks/useWebSocket";
-import { isOfficialAccountReady, type OfficialAgentConnection } from "../protocol/official-agents";
+import { isOfficialAccountReady, type OfficialAgentConnection, type OfficialAgentQuota } from "../protocol/official-agents";
+import { formatQuotaInlineChip, quotaWindowLabel, quotaDisplayPercent, useQuotaDisplayMode } from "../lib/official-quota";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { addPickedComposerAttachments, uploadComposerFiles, uploadComposerRemoteFiles } from "./uploads";
 import type { EffortLevel, PermissionMode } from "../stores/types";
@@ -70,6 +71,7 @@ const KNOWN_EFFORT_DESCRIPTIONS: Record<string, TranslationKey> = {
 
 export const FooterRow = memo(({ sendState, isStopping = false, submitting = false, onSend, onStop, compact = false, minimal = false }: Props) => {
   const { t: tr } = useI18n();
+  const [quotaMode] = useQuotaDisplayMode();
   const { preferences } = useDesktopPreferences();
   const permissionMode = useAppStore((s) => s.permissionMode);
   const agentMode = useAppStore((s) => s.agentMode);
@@ -710,7 +712,12 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
 
         <span className="composer-footer-spacer" aria-hidden="true" />
 
-        {!minimal && (!isDesktop() || preferences?.showContextWindowUsage) && <ContextUsageRing />}
+        {!minimal && (!isDesktop() || preferences?.showContextWindowUsage || Boolean(activeOfficialConnection?.quota?.windows?.length)) && (
+          <ContextUsageRing
+            officialQuota={activeOfficialConnection?.quota ?? null}
+            officialAccountLabel={activeOfficialConnection?.auth.label || activeOfficialConnection?.name}
+          />
+        )}
 
         <div ref={dropdownRef} className="composer-model-controls composer-model-picker" role="group" aria-label={tr("模型与推理强度")}>
           <button
@@ -864,6 +871,7 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
   onConfigure: () => void;
 }) {
   const { t: tr } = useI18n();
+  const [quotaMode] = useQuotaDisplayMode();
   const reducedMotion = useAppStore(state => state.reducedMotion);
   const menuRef = useRef<HTMLDivElement>(null);
   const simpleRef = useRef<HTMLDivElement>(null);
@@ -1033,6 +1041,14 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
                 const connModels = conn.models.length > 0 ? conn.models : [{ id: "", name: tr("默认模型"), reasoning_efforts: [] }];
                 const isConnActive = Boolean(activeOfficialBinding && activeOfficialBinding.connection_id === conn.id);
                 const accountIdentity = conn.auth.label && conn.auth.label !== conn.name ? conn.auth.label : "";
+                const quotaChip = formatQuotaInlineChip(conn.quota, quotaMode, tr);
+                const quotaTitle = conn.quota?.windows.map(win => {
+                  const val = quotaDisplayPercent(win.used_percent, quotaMode);
+                  return `${quotaWindowLabel(win, tr)}：${quotaMode === "remaining" ? tr("剩 {pct}%", { pct: val }) : tr("已用 {pct}%", { pct: val })}`;
+                }).join(" · ");
+                const statusLabel = isConnActive
+                  ? (quotaChip && quotaChip.tone !== "normal" ? `${tr("当前生效")} · ${quotaChip.text}` : tr("当前生效"))
+                  : (quotaChip ? quotaChip.text : "OK");
                 return <div key={conn.id} className="composer-model-official-group composer-model-group">
                   <div className="composer-model-group-header">
                     <span className="composer-model-group-label" title={accountIdentity ? `${conn.name} · ${accountIdentity}` : conn.name}>
@@ -1040,9 +1056,10 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
                       <span>{conn.name}</span>
                       {accountIdentity && <span className="composer-model-group-account">· {accountIdentity}</span>}
                     </span>
-                    <span className={isConnActive ? "composer-model-group-status is-active" : "composer-model-group-status is-ok"}>
+                    <span className={isConnActive ? "composer-model-group-status is-active" : "composer-model-group-status is-ok"}
+                      data-tone={quotaChip?.tone !== "normal" ? quotaChip?.tone : undefined} title={quotaTitle || undefined}>
                       <span className="composer-model-group-dot" aria-hidden="true" />
-                      <span>{isConnActive ? tr("当前生效") : "OK"}</span>
+                      <span>{statusLabel}</span>
                     </span>
                   </div>
                   {connModels.map(item => {
@@ -1121,6 +1138,7 @@ function EffortControl({ options, selected, active, onSelect, onConfirm, modelLa
   modelLabel: string;
 }) {
   const { t: tr } = useI18n();
+  const [quotaMode] = useQuotaDisplayMode();
   const reducedMotion = useAppStore((state) => state.reducedMotion);
   const selectedIndex = options.findIndex((option) => option.id === selected.id);
   const lastIndex = options.length - 1;
@@ -1413,7 +1431,13 @@ const normalizeCapabilityEffortLevels = (value: unknown): EffortLevel[] => {
   )) as EffortLevel[];
 };
 
-const ContextUsageRing = memo(() => {
+const ContextUsageRing = memo(({
+  officialQuota,
+  officialAccountLabel,
+}: {
+  officialQuota?: OfficialAgentQuota | null;
+  officialAccountLabel?: string;
+}) => {
   const contextUsage = useAppStore((s) => s.contextUsage);
   const conversationId = useAppStore((s) => s.conversationId);
   const currentModel = useAppStore((s) => s.currentModel);
@@ -1433,7 +1457,7 @@ const ContextUsageRing = memo(() => {
     });
   }, [appMode, conversationId, currentModel, ownerReady, hydration?.updatedAt]);
 
-  return <UsageRing contextUsage={contextUsage} />;
+  return <UsageRing contextUsage={contextUsage} officialQuota={officialQuota} officialAccountLabel={officialAccountLabel} />;
 });
 ContextUsageRing.displayName = "ContextUsageRing";
 
@@ -1556,6 +1580,7 @@ const dropdownItem: React.CSSProperties = {
 
 const SendIconBtn = memo(({ sendState, isStopping, onSend, disabledReason }: { sendState: SendButtonState; isStopping: boolean; onSend: () => void; disabledReason?: string }) => {
   const { t: tr } = useI18n();
+  const [quotaMode] = useQuotaDisplayMode();
   const disabled = sendState === "disabled";
   const loading = sendState === "sending" || sendState === "stop" && isStopping;
   const label = sendState === "stop"

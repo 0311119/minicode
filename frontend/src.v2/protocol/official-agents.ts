@@ -38,6 +38,26 @@ export type OfficialAgentOperation = {
   requires_consent?: boolean;
   interaction_id?: string;
 };
+export type OfficialAgentQuotaPeriod = "five_hour" | "seven_day" | "weekly" | "monthly" | "unknown";
+export type OfficialAgentQuotaWindow = {
+  id: string;
+  label: string;
+  period: OfficialAgentQuotaPeriod;
+  scope?: string;
+  used_percent: number;
+  resets_at?: string;
+};
+export type OfficialAgentResetCredits = {
+  available_count: number;
+  next_expires_at?: string;
+  expires_at?: string[];
+};
+export type OfficialAgentQuota = {
+  plan?: string;
+  fetched_at: string;
+  windows: OfficialAgentQuotaWindow[];
+  reset_credits?: OfficialAgentResetCredits;
+};
 export type OfficialAgentConnection = {
   id: string;
   provider: string;
@@ -51,12 +71,14 @@ export type OfficialAgentConnection = {
   auth: {
     status: "unknown" | "signed_out" | "signed_in" | "error";
     label?: string;
+    plan?: string;
     message?: string;
     login_command?: string;
     methods?: OfficialAgentAuthMethod[];
     supports_logout?: boolean;
   };
   models: OfficialAgentModel[];
+  quota?: OfficialAgentQuota | null;
   operation?: OfficialAgentOperation | null;
   error?: string | null;
 };

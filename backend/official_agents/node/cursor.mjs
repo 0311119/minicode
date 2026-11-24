@@ -1,14 +1,55 @@
 import { createRequire } from "node:module";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createProjection, fullAccess, terminalStatus, BridgeError } from "./bridge.mjs";
 
 const require = createRequire(import.meta.url);
 const loadSdk = () => require("@cursor/sdk"); // Official CJS loader preserves adjacent native chunks.
+const CURSOR_DASHBOARD_ENDPOINT = "https://api2.cursor.sh/aiserver.v1.DashboardService/";
 
 function credentialStore(input, sdk) {
   if (!input.spec.profile_path) throw new BridgeError("Cursor instance profile is required");
   return new sdk.FileCredentialStore(join(input.spec.profile_path, "cursor-auth.json"));
+}
+
+async function readConnectionAccessToken(input, credentials) {
+  if (typeof credentials?.accessToken === "string" && credentials.accessToken.trim()) {
+    return credentials.accessToken.trim();
+  }
+  try {
+    const raw = JSON.parse(await readFile(join(input.spec.profile_path, "cursor-auth.json"), "utf8"));
+    return typeof raw?.accessToken === "string" && raw.accessToken.trim() ? raw.accessToken.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchCursorQuotaRaw(accessToken) {
+  if (!accessToken) return null;
+  try {
+    const signal = AbortSignal.timeout(5000);
+    const post = async (method) => {
+      const response = await fetch(`${CURSOR_DASHBOARD_ENDPOINT}${method}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+        },
+        body: "{}",
+        signal,
+      });
+      return response.ok ? response.json() : null;
+    };
+    const [usage, plan] = await Promise.all([
+      post("GetCurrentPeriodUsage").catch(() => null),
+      post("GetPlanInfo").catch(() => null),
+    ]);
+    return usage ? { usage, plan } : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function probeCursor(input, sdk = loadSdk()) {
@@ -21,12 +62,18 @@ export async function probeCursor(input, sdk = loadSdk()) {
   }
   try {
     const options = apiKey ? { apiKey } : undefined;
-    const [user, models] = await Promise.all([sdk.Cursor.me(options), sdk.Cursor.models.list(options)]);
+    const accessToken = await readConnectionAccessToken(input, credentials);
+    const [user, models, quotaRaw] = await Promise.all([
+      sdk.Cursor.me(options),
+      sdk.Cursor.models.list(options),
+      fetchCursorQuotaRaw(accessToken),
+    ]);
     return {
       auth: { status: "signed_in", label: user.userEmail || status.email || "Cursor" },
       models: models.map((model) => ({ id: model.id, name: model.displayName || model.id, description: model.description,
         // These opaque catalog parameters have no standard reasoning semantic.
         parameters: model.parameters, variants: model.variants })),
+      ...(quotaRaw ? { quota_raw: quotaRaw } : {}),
       version: "1.4.2",
     };
   } catch (error) {

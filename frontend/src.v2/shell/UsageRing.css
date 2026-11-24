@@ -33,8 +33,31 @@
 .mc-context-usage-details {
   display: flex;
   flex-direction: column;
-  width: 152px;
+  width: max-content;
+  min-width: 156px;
+  max-width: 320px;
   gap: 2px;
+}
+
+.mc-context-usage-divider {
+  display: block;
+  height: 1px;
+  margin: 4px 0;
+  background: color-mix(in oklab, currentColor 14%, transparent);
+}
+
+.mc-context-usage-quota-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.mc-context-usage-quota-val {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
 }
 
 .mc-context-usage-muted {

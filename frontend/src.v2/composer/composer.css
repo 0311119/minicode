@@ -1118,10 +1118,25 @@
   font-weight: var(--fw-medium);
   line-height: 1.35;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .composer-model-group-status.is-active {
   background: color-mix(in oklab, var(--state-success) 16%, transparent);
   font-weight: var(--fw-semibold);
+}
+.composer-model-group-status[data-tone="warning"] {
+  background: color-mix(in oklab, var(--color-text-warning) 12%, transparent);
+  color: var(--color-text-warning);
+}
+.composer-model-group-status[data-tone="warning"] .composer-model-group-dot {
+  background: var(--color-text-warning);
+}
+.composer-model-group-status[data-tone="danger"] {
+  background: color-mix(in oklab, var(--state-danger) 12%, transparent);
+  color: var(--state-danger);
+}
+.composer-model-group-status[data-tone="danger"] .composer-model-group-dot {
+  background: var(--state-danger);
 }
 .composer-model-group-dot {
   width: 5px;

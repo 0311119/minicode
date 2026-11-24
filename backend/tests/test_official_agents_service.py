@@ -96,7 +96,11 @@ async def test_codex_refresh_uses_account_and_native_model_list(tmp_path, monkey
     assert result["connection"]["operation"]["status"] == "pending"
     assert result["connection"]["state"] == "checking"
     connection = await settle(service, connection_id)
-    assert native.calls == [("account/read", {}), ("model/list", {"cursor": None, "limit": 100})]
+    assert native.calls == [
+        ("account/read", {}),
+        ("model/list", {"cursor": None, "limit": 100}),
+        ("account/rateLimits/read", {}),
+    ]
     assert connection["auth"]["label"] == "fixture@example.test"
     assert connection["models"][0]["id"] == "model-real"
     assert connection["can_run"]
@@ -151,7 +155,7 @@ async def test_native_login_success_is_followed_by_real_account_and_models(tmp_p
     assert connection["operation"]["status"] == "completed"
     assert connection["operation"]["authorization_url"] is None
     assert connection["can_run"]
-    assert [method for method, _ in native.calls] == ["account/login/start", "account/read", "model/list"]
+    assert [method for method, _ in native.calls] == ["account/login/start", "account/read", "model/list", "account/rateLimits/read"]
     await service.close()
 
 
@@ -455,7 +459,7 @@ async def test_renaming_a_verified_account_preserves_runtime_models_and_active_s
     for field in ("runtime", "auth", "models", "operation"):
         assert renamed[field] == before[field]
     assert stopped == []
-    assert [method for method, _ in native.calls] == ["account/read", "model/list"]
+    assert [method for method, _ in native.calls] == ["account/read", "model/list", "account/rateLimits/read"]
     changed = (await service.update(connection_id, {"binary_path": str(tmp_path / "new-executable")}))["connection"]
     assert stopped == [True]
     assert changed["state"] == "unverified"
@@ -576,7 +580,7 @@ async def test_connect_rest_reuses_native_account_and_rejects_unconfigured_or_in
             repeated = await http.post("/api/official-agents/connect", json={"provider": "codex"})
             assert repeated.json()["connection"]["id"] == connection_id
             assert repeated.json()["connection"]["state"] == "ready"
-            assert [method for method, _ in native.calls] == ["account/read", "model/list"]
+            assert [method for method, _ in native.calls] == ["account/read", "model/list", "account/rateLimits/read"]
     finally:
         await service.close()
 
@@ -978,3 +982,164 @@ async def test_codex_runtime_retry_emits_progress_and_terminal_error_redacts_sec
         )
     assert "Proxy CONNECT aborted" in str(err.value)
     assert "secret-pass-12345678" not in str(err.value)
+
+
+def test_quota_parsers_codex_claude_antigravity_cursor():
+    from backend.services.official_agent_quotas import (
+        parse_antigravity_usage_payload,
+        parse_claude_quota,
+        parse_codex_quota,
+        parse_cursor_quota,
+    )
+
+    codex = parse_codex_quota(
+        {
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": {"usedPercent": 14, "windowDurationMins": 300, "resetsAt": 1795555499},
+                "secondary": {"usedPercent": 73, "windowDurationMins": 10080, "resetsAt": 1795750761},
+                "planType": "prolite",
+            },
+            "rateLimitsByLimitId": {
+                "gpt-5.3-spark": {
+                    "limitId": "gpt-5.3-spark",
+                    "primary": {"usedPercent": 99, "windowDurationMins": 300, "resetsAt": 1795555999},
+                }
+            },
+            "rateLimitResetCredits": {
+                "availableCount": 2,
+                "credits": [
+                    {"status": "available", "expiresAt": 1795900000},
+                    {"status": "used", "expiresAt": 1795800000},
+                    {"status": "available", "expiresAt": 1795850000},
+                ],
+            },
+        },
+        {"account": {"type": "chatgpt", "email": "u@example.com", "planType": "pro"}},
+    )
+    assert codex is not None
+    assert codex["plan"] == "Pro 20x"
+    assert [w["id"] for w in codex["windows"]] == ["five_hour", "seven_day"]
+    assert codex["windows"][0]["used_percent"] == 14
+    assert codex["windows"][1]["used_percent"] == 73
+    assert codex["reset_credits"]["available_count"] == 2
+    assert len(codex["reset_credits"]["expires_at"]) == 2
+    assert codex["reset_credits"]["next_expires_at"] == codex["reset_credits"]["expires_at"][0]
+
+    claude = parse_claude_quota(
+        {
+            "rate_limits_available": True,
+            "subscription_type": "max",
+            "rate_limits": {
+                "five_hour": {"utilization": 12.5, "resets_at": "2026-11-25T10:00:00Z"},
+                "seven_day": {"utilization": 40, "resets_at": "2026-11-30T00:00:00Z"},
+                "seven_day_sonnet": {"utilization": 5, "resets_at": "2026-11-30T00:00:00Z"},
+            },
+        }
+    )
+    assert claude is not None
+    assert claude["plan"] == "Max"
+    assert [w["id"] for w in claude["windows"]] == ["five_hour", "seven_day", "seven_day_sonnet"]
+
+    ag = parse_antigravity_usage_payload([
+        {
+            "type": "command_result",
+            "command_result": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [{
+                            "id": "gem",
+                            "window": "weekly",
+                            "remaining_fraction": 0.85,
+                            "reset_time": "2026-12-01T00:00:00Z",
+                        }],
+                    }]
+                },
+            },
+        }
+    ])
+    assert ag is not None
+    assert ag["windows"][0]["used_percent"] == 15
+    assert ag["windows"][0]["period"] == "weekly"
+
+    cursor = parse_cursor_quota(
+        {
+            "billingCycleEnd": 1796083200000,
+            "planUsage": {"autoPercentUsed": 22.4, "apiPercentUsed": 8.0},
+        },
+        {"planInfo": {"planName": "Pro"}},
+    )
+    assert cursor is not None
+    assert cursor["plan"] == "Pro"
+    assert [(w["id"], w["used_percent"]) for w in cursor["windows"]] == [("auto_monthly", 22.4), ("api_monthly", 8)]
+
+
+@pytest.mark.asyncio
+async def test_quota_cache_independent_of_models_and_cleared_on_logout_or_remove(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+    from backend.services.official_agents_service import OfficialAgentsService
+
+    monkeypatch.setattr(OfficialAgentsService, "_resolve_binary", lambda self, row: "/usr/bin/codex")
+    rate_calls = 0
+    used_value = 10
+
+    class FakeCodexClient:
+        initialize_result = {"agentInfo": {"version": "0.104.0"}}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def request(self, method, params=None, timeout=30):
+            nonlocal rate_calls
+            if method == "account/read":
+                return {"account": {"type": "chatgpt", "email": "q@example.com", "planType": "plus"}}
+            if method == "model/list":
+                return {"data": [{"model": "gpt-6.2-sol", "displayName": "6.2 Sol"}]}
+            if method == "account/rateLimits/read":
+                rate_calls += 1
+                return {
+                    "rateLimits": {
+                        "limitId": "codex",
+                        "primary": {"usedPercent": used_value, "windowDurationMins": 300, "resetsAt": 1795555499},
+                    }
+                }
+            if method == "account/logout":
+                return {}
+            return {}
+
+    @asynccontextmanager
+    async def client_factory(_spec):
+        yield FakeCodexClient()
+
+    svc = OfficialAgentsService(state_dir=tmp_path, client_factory=lambda spec: FakeCodexClient())
+    created = await svc.create({"provider": "codex", "name": "Codex Q"})
+    cid = created["connection"]["id"]
+    await svc.start(cid, "refresh")
+    await asyncio.wait_for(svc._tasks[cid], timeout=5)
+    conn = svc.get_connection(cid)["connection"]
+    assert rate_calls == 1
+    assert conn["quota"]["windows"][0]["used_percent"] == 10
+    assert len(conn["models"]) == 1
+
+    # Non-forced refresh hits 15s TTL cache without calling backend
+    used_value = 42
+    cached_conn = (await svc.refresh_quota(cid, force=False))["connection"]
+    assert rate_calls == 1
+    assert cached_conn["quota"]["windows"][0]["used_percent"] == 10
+    assert len(cached_conn["models"]) == 1
+
+    # Forced refresh updates quota while keeping models intact
+    fresh_conn = (await svc.refresh_quota(cid, force=True))["connection"]
+    assert rate_calls == 2
+    assert fresh_conn["quota"]["windows"][0]["used_percent"] == 42
+    assert len(fresh_conn["models"]) == 1
+
+    # Logout clears cached quota immediately
+    logged_out = (await svc.logout(cid))["connection"]
+    assert "quota" not in logged_out
+    await svc.close()
