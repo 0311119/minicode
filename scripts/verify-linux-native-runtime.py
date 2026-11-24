@@ -16,21 +16,27 @@ SOURCE_COMMITS = {
     "minicode-network": "970111f6cb62cc02fe36a82ea7d71b37a2889c97",
 }
 MAX_GLIBC = (2, 31)
+ELF_MACHINE_BY_TARGET = {
+    "x86_64-unknown-linux-gnu": 62,
+    "aarch64-unknown-linux-gnu": 183,
+}
 
 
-def verify(runtime: Path, reports: Path) -> dict:
+def verify(runtime: Path, reports: Path, *, expected_target: str | None = None) -> dict:
     reports.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((runtime / "runtime.json").read_text(encoding="utf-8"))
     engine = manifest["identity"]
     assert engine in SOURCE_COMMITS, engine
     source_commit = SOURCE_COMMITS[engine]
-    assert manifest["target"] == "x86_64-unknown-linux-gnu", manifest["target"]
+    target = expected_target or manifest.get("target")
+    assert target in ELF_MACHINE_BY_TARGET, manifest["target"]
+    assert manifest["target"] == target, manifest["target"]
     for name, expected in manifest["files"].items():
         assert hashlib.sha256((runtime / name).read_bytes()).hexdigest() == expected, name
     binary = runtime / engine
     with binary.open("rb") as executable:
         header = executable.read(20)
-    assert header[:6] == b"\x7fELF\x02\x01" and int.from_bytes(header[18:20], "little") == 62, binary
+    assert header[:6] == b"\x7fELF\x02\x01" and int.from_bytes(header[18:20], "little") == ELF_MACHINE_BY_TARGET[target], binary
     assert os.access(binary, os.X_OK), f"Native executable mode was lost: {binary}"
 
     def command(name: str, argv: list[str], payload: str | None = None) -> str:
@@ -60,7 +66,8 @@ def verify(runtime: Path, reports: Path) -> dict:
         identity = json.loads(command("identity", [str(binary)], '{"id":1,"method":"identity","params":{}}\n'))
         expected = {"id": 1, "result": {"identity": engine, "protocol": 1, "sourceCommit": source_commit}}
         assert manifest["sourceCommit"] == source_commit and manifest["linux_sandbox_routing_protocol"] == 1
-        command("linux-helper", [str(binary), "--sandbox-policy-cwd", "/", "--help"])
+        help_text = command("linux-helper", [str(binary), "--sandbox-policy-cwd", "/", "--help"])
+        assert "--use-legacy-landlock" in help_text, "Missing --use-legacy-landlock flag"
     assert identity == expected, identity
     result = {"runtime": str(runtime), "source_commit": source_commit, "target": manifest["target"],
               "binary_sha256": manifest["files"][engine], "identity": identity,
@@ -75,8 +82,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-directory", type=Path, required=True)
     parser.add_argument("--report-directory", type=Path, required=True)
+    parser.add_argument("--target", default=None)
     args = parser.parse_args()
-    print(json.dumps(verify(args.runtime_directory.resolve(), args.report_directory.resolve()), indent=2))
+    print(json.dumps(verify(args.runtime_directory.resolve(), args.report_directory.resolve(), expected_target=args.target), indent=2))
 
 
 if __name__ == "__main__":

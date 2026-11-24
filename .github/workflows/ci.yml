@@ -125,6 +125,111 @@ jobs:
           path: ${{ runner.temp }}/network-abi
           if-no-files-found: ignore
 
+  native-linux-arm64:
+    name: Build pinned Source runtimes (Linux arm64)
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ubuntu:20.04
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 30
+    steps:
+      - name: Prepare fixed Linux arm64 baseline
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git tar xz-utils build-essential binutils pkg-config libssl-dev cmake clang
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.31"
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: openai/codex
+          ref: 970111f6cb62cc02fe36a82ea7d71b37a2889c97
+          path: .tmp/codex-src
+          persist-credentials: false
+      - name: Install verified portable Python
+        run: bash scripts/prepare-ci-linux-python.sh
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+      - name: Fetch locked execution policy dependencies
+        working-directory: desktop/native-execpolicy
+        run: cargo fetch --locked
+      - name: Build and verify arm64 execpolicy runtime
+        run: >-
+          python3 desktop/scripts/prepare-execpolicy-runtime.py
+          --cargo "$(rustup which --toolchain 1.95.0 cargo)"
+          --output-directory backend/permissions/resources/execpolicy/aarch64-unknown-linux-gnu
+      - name: Verify arm64 execpolicy ELF ABI
+        run: >-
+          python3 scripts/verify-linux-native-runtime.py
+          --runtime-directory backend/permissions/resources/execpolicy/aarch64-unknown-linux-gnu
+          --report-directory "$RUNNER_TEMP/execpolicy-arm64-abi"
+          --target aarch64-unknown-linux-gnu
+      - name: Build and verify arm64 network/sandbox runtime
+        run: >-
+          python3 desktop/scripts/prepare-network-runtime.py
+          --cargo "$(rustup which --toolchain 1.99.1 cargo)"
+          --source-checkout .tmp/codex-src
+          --build-directory .tmp/native-network-build-arm64
+          --output-directory backend/network/resources/aarch64-unknown-linux-gnu
+      - name: Verify arm64 network ELF ABI
+        run: >-
+          python3 scripts/verify-linux-native-runtime.py
+          --runtime-directory backend/network/resources/aarch64-unknown-linux-gnu
+          --report-directory "$RUNNER_TEMP/network-arm64-abi"
+          --target aarch64-unknown-linux-gnu
+
+  native-macos:
+    name: Build pinned Source runtimes (macOS arm64 + x64)
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: openai/codex
+          ref: 970111f6cb62cc02fe36a82ea7d71b37a2889c97
+          path: .tmp/codex-src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Fetch locked execution policy dependencies
+        working-directory: desktop/native-execpolicy
+        run: cargo fetch --locked
+      - name: Build macOS arm64 and x64 native runtimes
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            python3 desktop/scripts/prepare-execpolicy-runtime.py \
+              --cargo "$(rustup which --toolchain 1.95.0 cargo)" \
+              --target "$target" \
+              --output-directory "backend/permissions/resources/execpolicy/$target"
+            python3 desktop/scripts/prepare-network-runtime.py \
+              --cargo "$(rustup which --toolchain 1.99.1 cargo)" \
+              --source-checkout .tmp/codex-src \
+              --build-directory ".tmp/native-network-build-$target" \
+              --target "$target" \
+              --output-directory "backend/network/resources/$target"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-macos-runtimes
+          path: |
+            backend/permissions/resources/execpolicy/*-apple-darwin
+            backend/network/resources/*-apple-darwin
+
   linux-wheel:
     name: Linux wheel cold installation (glibc 2.31)
     runs-on: ubuntu-24.04

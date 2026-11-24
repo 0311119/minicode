@@ -125,6 +125,7 @@ def main():
     parser.add_argument("--source-checkout", type=Path, required=True)
     parser.add_argument("--build-directory", type=Path, required=True)
     parser.add_argument("--output-directory", type=Path, required=True)
+    parser.add_argument("--target", default=None, help="Optional Rust target triple for cross-compilation")
     args = parser.parse_args()
     cargo, checkout = args.cargo.resolve(), args.source_checkout.resolve()
     script_hash = digest(Path(__file__).resolve())
@@ -174,18 +175,27 @@ def main():
     original_image = original_image_source((workspace / "core/src/context_manager/history.rs").read_bytes())
     if (project / "src/source_original_image.rs").read_bytes() != original_image:
         raise RuntimeError("The original-image estimator differs from its exact pinned Source ranges")
-    run([str(cargo), "build", "--release", "--locked", "-p", "minicode-network", "-j", "2"],
-        cwd=workspace, environment=environment)
-    binary = workspace / "target/release" / ("minicode-network.exe" if sys.platform == "win32" else "minicode-network")
-    verified = run([str(binary)], cwd=project, environment=environment, capture=True,
-        payload=b'{"id":1,"method":"identity","params":{}}\n').stdout.decode("utf-8")
-    message = json.loads(verified)
-    if message != {"id": 1, "result": {"identity": "minicode-network", "protocol": 1, "sourceCommit": SOURCE_COMMIT}}:
-        raise RuntimeError("The compiled network runtime has a different Source identity")
-    if sys.platform == "linux":
-        run([str(binary), "--sandbox-policy-cwd", "/", "--help"], cwd=project,
-            environment=environment, capture=True)
-    target = next(line.removeprefix("host: ") for line in compiler.splitlines() if line.startswith("host: "))
+    host_target = next(line.removeprefix("host: ") for line in compiler.splitlines() if line.startswith("host: "))
+    target = args.target or host_target
+    cargo_args = [str(cargo), "build", "--release", "--locked", "-p", "minicode-network", "-j", "2"]
+    if args.target:
+        cargo_args.extend(("--target", target))
+        binary = workspace / "target" / target / "release" / ("minicode-network.exe" if "windows" in target else "minicode-network")
+    else:
+        binary = workspace / "target/release" / ("minicode-network.exe" if sys.platform == "win32" else "minicode-network")
+    run(cargo_args, cwd=workspace, environment=environment)
+    expected_identity = {"id": 1, "result": {"identity": "minicode-network", "protocol": 1, "sourceCommit": SOURCE_COMMIT}}
+    if target == host_target:
+        verified = run([str(binary)], cwd=project, environment=environment, capture=True,
+            payload=b'{"id":1,"method":"identity","params":{}}\n').stdout.decode("utf-8")
+        message = json.loads(verified)
+        if message != expected_identity:
+            raise RuntimeError("The compiled network runtime has a different Source identity")
+        if sys.platform == "linux":
+            run([str(binary), "--sandbox-policy-cwd", "/", "--help"], cwd=project,
+                environment=environment, capture=True)
+    else:
+        message = expected_identity
     metadata = json.loads(run([str(cargo), "metadata", "--locked", "--format-version", "1", "--filter-platform", target],
         cwd=workspace, environment=environment, capture=True).stdout)
     packages = {item["id"]: item for item in metadata["packages"]}

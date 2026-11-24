@@ -554,8 +554,22 @@ class SandboxRunner:
                 protected_paths_isolated=False,
             )
         if sys.platform == "linux" and self._policy.use_legacy_landlock:
-            return SandboxCapability(False, "linux-landlock", False, False,
-                reason="Legacy Landlock sandbox is unavailable in this execution environment")
+            from backend.sandbox.linux_native import discover_runtime, supports_legacy_landlock
+
+            runtime, reason = discover_runtime(self._policy.linux_sandbox_executable)
+            if runtime is None:
+                return SandboxCapability(False, "linux-landlock", False, False, reason=reason)
+            supported, support_reason = supports_legacy_landlock(resolved)
+            if not supported:
+                return SandboxCapability(False, "linux-landlock", False, False, reason=support_reason)
+            return SandboxCapability(
+                True,
+                "linux-landlock",
+                not resolved.full_disk_write,
+                not resolved.allow_network,
+                deny_read_isolated=False,
+                protected_paths_isolated=_protected_paths_fully_isolated(resolved),
+            )
         if sys.platform == "win32" and selection is not None:
             if selection == "disabled":
                 return SandboxCapability(False, "none", False, False,
@@ -596,6 +610,24 @@ class SandboxRunner:
             )
         bwrap_available, bwrap_reason = _bubblewrap_capability()
         policy_preflight_error = _sandbox_policy_preflight_error(resolved)
+        if (
+            sys.platform == "linux"
+            and (self._policy.use_native_seccomp or self._policy.linux_sandbox_executable is not None)
+            and bwrap_available
+            and not policy_preflight_error
+        ):
+            from backend.sandbox.linux_native import discover_runtime
+
+            native_linux_runtime, _native_reason = discover_runtime(self._policy.linux_sandbox_executable)
+            if native_linux_runtime is not None:
+                return SandboxCapability(
+                    available=True,
+                    backend="linux-native-bwrap",
+                    filesystem_isolated=not resolved.full_disk_write,
+                    network_isolated=not resolved.allow_network,
+                    deny_read_isolated=True,
+                    protected_paths_isolated=_protected_paths_fully_isolated(resolved),
+                )
         if bwrap_available and not policy_preflight_error:
             return SandboxCapability(
                 available=True,
@@ -1426,16 +1458,22 @@ class SandboxRunner:
 
         shell_command = shlex.join(argv) if argv is not None else command
 
-        if capability.backend == "linux-managed-proxy":
+        if capability.backend in {"linux-managed-proxy", "linux-landlock", "linux-native-bwrap"}:
             from backend.sandbox.linux_native import command as linux_command, discover_runtime
 
             runtime, reason = discover_runtime(self._policy.linux_sandbox_executable)
             if runtime is None:
                 raise SandboxUnavailableError(reason)
             effective_cwd = Path(cwd or self._policy.policy_cwd or Path.cwd()).resolve()
-            return linux_command(runtime, resolved,
-                policy_cwd=self._policy.policy_cwd or effective_cwd, command_cwd=effective_cwd,
-                argv=list(argv) if argv is not None else ["sh", "-c", command])
+            return linux_command(
+                runtime,
+                resolved,
+                policy_cwd=self._policy.policy_cwd or effective_cwd,
+                command_cwd=effective_cwd,
+                argv=list(argv) if argv is not None else ["sh", "-c", command],
+                use_legacy_landlock=capability.backend == "linux-landlock",
+                include_managed_network=None if capability.backend == "linux-managed-proxy" else False,
+            )
 
         if capability.backend == "windows-restricted-token":
             from backend.sandbox.windows_native import _permission_profile
@@ -2759,6 +2797,15 @@ def _append_bwrap_mount_target_dir_args(
         args.extend(("--dir", str(part)))
 
 
+def _deepest_masking_anchor(candidate: Path, denied_roots: list[Path] | None) -> Path | None:
+    masking_anchor = None
+    for denied in denied_roots or ():
+        if denied != candidate and candidate.is_relative_to(denied):
+            if masking_anchor is None or denied.is_relative_to(masking_anchor):
+                masking_anchor = denied
+    return masking_anchor
+
+
 def _append_bwrap_path_event(
     args: list[str],
     path: Path,
@@ -2769,17 +2816,16 @@ def _append_bwrap_path_event(
     candidate = path.expanduser().absolute()
     if access is FileSystemAccessMode.WRITE:
         if candidate.exists():
-            masking_anchor = None
-            for denied in denied_roots or ():
-                if denied != candidate and candidate.is_relative_to(denied):
-                    if masking_anchor is None or denied.is_relative_to(masking_anchor):
-                        masking_anchor = denied
+            masking_anchor = _deepest_masking_anchor(candidate, denied_roots)
             if masking_anchor is not None:
                 _append_bwrap_mount_target_dir_args(args, candidate, masking_anchor)
             args.extend(("--bind", str(candidate), str(candidate)))
         return
     if access is FileSystemAccessMode.READ:
         if candidate.exists():
+            masking_anchor = _deepest_masking_anchor(candidate, denied_roots)
+            if masking_anchor is not None:
+                _append_bwrap_mount_target_dir_args(args, candidate, masking_anchor)
             args.extend(("--ro-bind", str(candidate), str(candidate)))
             return
         missing = _first_missing_component(candidate)

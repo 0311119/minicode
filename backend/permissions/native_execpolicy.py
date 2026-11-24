@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 from pathlib import Path
 import subprocess
@@ -14,14 +15,19 @@ SOURCE_COMMIT = "970111f6cb62cc02fe36a82ea7d71b37a2889c97"
 
 
 def packaged_execpolicy_directory() -> Path:
+    override = str(os.environ.get("MINICODE_EXECPOLICY_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
     # Select the binary for this interpreter without a Windows management query.
     machine = (sysconfig.get_platform().removeprefix("win-")
         if sys.platform == "win32" else platform.machine().lower())
     target = {
         ("win32", "amd64"): "x86_64-pc-windows-msvc",
         ("win32", "x86_64"): "x86_64-pc-windows-msvc",
+        ("win32", "arm64"): "aarch64-pc-windows-msvc",
         ("linux", "x86_64"): "x86_64-unknown-linux-gnu",
         ("linux", "aarch64"): "aarch64-unknown-linux-gnu",
+        ("linux", "arm64"): "aarch64-unknown-linux-gnu",
         ("darwin", "arm64"): "aarch64-apple-darwin",
         ("darwin", "x86_64"): "x86_64-apple-darwin",
     }[(sys.platform, machine)]

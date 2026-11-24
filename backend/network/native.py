@@ -21,6 +21,11 @@ NetworkDecider = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
 def packaged_network_directory() -> Path:
+    import os
+
+    override = str(os.environ.get("MINICODE_NETWORK_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
     return Path(__file__).with_name("resources") / packaged_execpolicy_directory().name
 
 

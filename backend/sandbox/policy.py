@@ -305,6 +305,7 @@ class SandboxPolicy:
     temporary_directories: tuple[Path, ...] | None = None
     windows_sandbox_selection: str | None = None
     use_legacy_landlock: bool = False
+    use_native_seccomp: bool = False
     captured_env: Mapping[str, str] | None = None
     enforce_managed_network: bool = False
     managed_network: Mapping[str, Any] | None = None
@@ -654,6 +655,24 @@ def sandbox_policy_for_permission_context(
     ))
 
 
+def _parse_read_only_access(raw: Any) -> tuple[bool, bool, tuple[str, ...]]:
+    """Decode Codex `read_only_access` into `(restricted, include_platform_defaults, readable_roots)`."""
+    if raw is None:
+        return False, False, ()
+    if isinstance(raw, str):
+        kind = raw.strip().lower().replace("_", "-")
+        if kind == "restricted":
+            return True, True, ()
+        return False, False, ()
+    if isinstance(raw, Mapping):
+        kind = str(raw.get("type") or raw.get("mode") or "full_access").strip().lower().replace("_", "-")
+        if kind == "restricted":
+            include_defaults = _mapping_bool(raw, "include_platform_defaults", default=True)
+            roots = _string_tuple(raw.get("readable_roots"))
+            return True, include_defaults, roots
+    return False, False, ()
+
+
 def sandbox_policy_from_config_snapshot(
     workspace_root: str | Path,
     *,
@@ -807,12 +826,30 @@ def sandbox_policy_from_config_snapshot(
                 *_permission_rule_paths(managed_permissions, "allow", "read_file"),
             ]
 
+    raw_read_only_access = (
+        managed.get("read_only_access")
+        or settings.get("read_only_access")
+        or managed_file_system.get("read_only_access")
+        or file_system.get("read_only_access")
+    )
+    read_restricted, read_platform_defaults, read_only_roots = _parse_read_only_access(raw_read_only_access)
     has_filesystem_restrictions = bool(
         allow_write_rules
         or deny_write_rules
         or deny_read_rules
         or allow_read_rules
         or hard_denies
+        or read_restricted
+    )
+    use_legacy_landlock = _mapping_bool(
+        managed,
+        "use_legacy_landlock",
+        default=_mapping_bool(settings, "use_legacy_landlock", default=False),
+    )
+    use_native_seccomp = _mapping_bool(
+        managed,
+        "use_native_seccomp",
+        default=_mapping_bool(settings, "use_native_seccomp", default=False),
     )
     common = {
         "workspace_root": workspace,
@@ -820,6 +857,8 @@ def sandbox_policy_from_config_snapshot(
         "preflight_required": sandbox_enabled and fail_if_unavailable,
         "allow_unsandboxed_commands": allow_unsandboxed,
         "auto_allow_commands_if_sandboxed": auto_allow_commands,
+        "use_legacy_landlock": use_legacy_landlock,
+        "use_native_seccomp": use_native_seccomp,
         "excluded_commands": _string_tuple(
             managed.get("excludedCommands", settings.get("excludedCommands"))
         ),
@@ -846,12 +885,22 @@ def sandbox_policy_from_config_snapshot(
             **common,
         )
 
-    entries: list[FileSystemSandboxEntry] = [
-        FileSystemSandboxEntry(
-            FileSystemPath.special(FileSystemSpecialPath.ROOT),
-            FileSystemAccessMode.READ,
+    entries: list[FileSystemSandboxEntry] = []
+    if read_restricted:
+        if read_platform_defaults:
+            entries.append(
+                FileSystemSandboxEntry(
+                    FileSystemPath.special(FileSystemSpecialPath.MINIMAL),
+                    FileSystemAccessMode.READ,
+                )
+            )
+    else:
+        entries.append(
+            FileSystemSandboxEntry(
+                FileSystemPath.special(FileSystemSpecialPath.ROOT),
+                FileSystemAccessMode.READ,
+            )
         )
-    ]
     if mode == "danger-full-access" and allow_unsandboxed:
         entries.append(
             FileSystemSandboxEntry(
@@ -909,7 +958,7 @@ def sandbox_policy_from_config_snapshot(
             FileSystemSandboxEntry(FileSystemPath.path(path), FileSystemAccessMode.READ)
         )
     for path in _expand_policy_paths(
-        constraints.get("readable_roots", ()), workspace, grant=True
+        (*constraints.get("readable_roots", ()), *read_only_roots), workspace, grant=True
     ):
         entries.append(
             FileSystemSandboxEntry(FileSystemPath.path(path), FileSystemAccessMode.READ)

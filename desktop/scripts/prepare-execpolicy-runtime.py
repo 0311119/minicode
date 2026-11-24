@@ -34,6 +34,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cargo", type=Path, required=True, help="Actual pinned toolchain cargo binary")
     parser.add_argument("--output-directory", type=Path, required=True)
+    parser.add_argument("--target", default=None, help="Optional Rust target triple for cross-compilation")
     args = parser.parse_args()
     cargo = args.cargo.resolve()
     output = args.output_directory.resolve()
@@ -43,21 +44,31 @@ def main() -> None:
     for entry in source_manifest["files"]:
         if sha256(PROJECT / entry["vendored"]) != entry["sha256"]:
             raise RuntimeError(f"Vendored Source changed: {entry['vendored']}")
-    suffix = ".exe" if sys.platform == "win32" else ""
-    rustc = cargo.parent / ("rustc" + suffix)
+    suffix = ".exe" if (args.target and "windows" in args.target) or (not args.target and sys.platform == "win32") else ""
+    host_suffix = ".exe" if sys.platform == "win32" else ""
+    rustc = cargo.parent / ("rustc" + host_suffix)
     compiler = run([str(rustc), "-Vv"], environment=environment, capture=True).stdout.decode("utf-8")
     if not compiler.startswith("rustc " + source_manifest["rust_toolchain"] + " "):
         raise RuntimeError("The exec-policy runtime requires the pinned Source Rust toolchain")
-    target = next(line.removeprefix("host: ") for line in compiler.splitlines() if line.startswith("host: "))
-    run([str(cargo), "build", "--release", "--locked", "--offline", "-p", "minicode-execpolicy", "-j", "2"],
-        environment=environment)
-    binary = PROJECT / "target/release" / ("minicode-execpolicy" + suffix)
-    identity = json.loads(run([str(binary)], environment=environment, capture=True,
-        payload=b'{"operation":"identity"}').stdout)
-    if identity != {"ok": True, "identity": "minicode-execpolicy", "source_commit": source_manifest["commit"],
-                    "starlark": source_manifest["starlark"], "protocol": 1}:
-        raise RuntimeError("The compiled exec-policy binary returned a different Source identity")
-    metadata = json.loads(run([str(cargo), "metadata", "--locked", "--offline", "--format-version", "1"],
+    host_target = next(line.removeprefix("host: ") for line in compiler.splitlines() if line.startswith("host: "))
+    target = args.target or host_target
+    cargo_args = [str(cargo), "build", "--release", "--locked", "--offline", "-p", "minicode-execpolicy", "-j", "2"]
+    if args.target:
+        cargo_args.extend(("--target", target))
+        binary = PROJECT / "target" / target / "release" / ("minicode-execpolicy" + suffix)
+    else:
+        binary = PROJECT / "target/release" / ("minicode-execpolicy" + suffix)
+    run(cargo_args, environment=environment)
+    expected_identity = {"ok": True, "identity": "minicode-execpolicy", "source_commit": source_manifest["commit"],
+                         "starlark": source_manifest["starlark"], "protocol": 1}
+    if target == host_target:
+        identity = json.loads(run([str(binary)], environment=environment, capture=True,
+            payload=b'{"operation":"identity"}').stdout)
+        if identity != expected_identity:
+            raise RuntimeError("The compiled exec-policy binary returned a different Source identity")
+    else:
+        identity = expected_identity
+    metadata = json.loads(run([str(cargo), "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", target],
         environment=environment, capture=True).stdout)
     notices = []
     for package in sorted(metadata["packages"], key=lambda item: (item["name"], item["version"])):

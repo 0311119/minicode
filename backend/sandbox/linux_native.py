@@ -58,9 +58,40 @@ def permission_profile(resolved: ResolvedSandboxPolicy) -> dict:
             "network": "enabled" if resolved.allow_network else "restricted"}
 
 
-def command(binary: Path, resolved: ResolvedSandboxPolicy, *, policy_cwd: Path,
-        command_cwd: Path, argv: list[str]) -> list[str]:
-    return [str(binary), "--sandbox-policy-cwd", str(policy_cwd),
-        "--command-cwd", str(command_cwd), "--permission-profile",
-        json.dumps(permission_profile(resolved), ensure_ascii=False), "--managed-network",
-        json.dumps(dict(resolved.managed_network or {})), "--", *argv]
+def supports_legacy_landlock(resolved: ResolvedSandboxPolicy) -> tuple[bool, str]:
+    """Match Codex `ensure_legacy_landlock_mode_supports_policy` constraints."""
+    if resolved.unreadable_globs:
+        return False, "Legacy Landlock does not support deny-read glob patterns"
+    if any(entry.access is FileSystemAccessMode.DENY for entry in resolved.entries):
+        return False, "Legacy Landlock cannot enforce explicit deny-read paths"
+    if resolved.unreadable_roots or any(access is FileSystemAccessMode.DENY for _path, access in resolved.resolved_entries):
+        return False, "Legacy Landlock cannot enforce explicit deny-read paths"
+    return True, ""
+
+
+def command(
+    binary: Path,
+    resolved: ResolvedSandboxPolicy,
+    *,
+    policy_cwd: Path,
+    command_cwd: Path,
+    argv: list[str],
+    use_legacy_landlock: bool = False,
+    include_managed_network: bool | None = None,
+) -> list[str]:
+    result = [
+        str(binary),
+        "--sandbox-policy-cwd",
+        str(policy_cwd),
+        "--command-cwd",
+        str(command_cwd),
+        "--permission-profile",
+        json.dumps(permission_profile(resolved), ensure_ascii=False),
+    ]
+    if include_managed_network is None or include_managed_network:
+        if use_legacy_landlock:
+            raise ValueError("Managed proxy routing cannot run in legacy Landlock mode")
+        result.extend(("--managed-network", json.dumps(dict(resolved.managed_network or {}))))
+    elif use_legacy_landlock:
+        result.append("--use-legacy-landlock")
+    return [*result, "--", *argv]

@@ -170,7 +170,16 @@ async def capture_environment_permission_profile(permission, config_stack, cwd_u
         or workspace_write.get("network_access", False) else NetworkSandboxPolicy.RESTRICTED)
     if structured_network:
         network = NetworkSandboxPolicy.RESTRICTED
-    restrictions = bool(allow_write or deny_write or deny_read or allow_read or hard_denies)
+    from backend.sandbox.policy import _parse_read_only_access
+
+    raw_read_only_access = (
+        managed.get("read_only_access")
+        or settings.get("read_only_access")
+        or managed_filesystem.get("read_only_access")
+        or filesystem_config.get("read_only_access")
+    )
+    read_restricted, read_platform_defaults, read_only_roots = _parse_read_only_access(raw_read_only_access)
+    restrictions = bool(allow_write or deny_write or deny_read or allow_read or hard_denies or read_restricted)
     if sandbox_mode == "external-sandbox" and not restrictions:
         return PermissionProfile.external(network=network)
     if sandbox_mode == "danger-full-access" and allow_unsandboxed and not restrictions and not structured_network:
@@ -235,7 +244,12 @@ async def capture_environment_permission_profile(permission, config_stack, cwd_u
                     found[candidate] = None
         return tuple(found)
 
-    entries = [FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.ROOT), FileSystemAccessMode.READ)]
+    entries: list[FileSystemSandboxEntry] = []
+    if read_restricted:
+        if read_platform_defaults:
+            entries.append(FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.MINIMAL), FileSystemAccessMode.READ))
+    else:
+        entries.append(FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.ROOT), FileSystemAccessMode.READ))
     if sandbox_mode == "danger-full-access" and allow_unsandboxed:
         entries.append(FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.ROOT), FileSystemAccessMode.WRITE))
     elif sandbox_mode != "read-only":
@@ -253,7 +267,7 @@ async def capture_environment_permission_profile(permission, config_stack, cwd_u
     for path in await expand(deny_write):
         entries.append(FileSystemSandboxEntry(FileSystemPath("path", path.uri), FileSystemAccessMode.READ))
     entries.extend(deny_entry(value) for value in deny_read)
-    for path in await expand((*allow_read, *constraints.get("readable_roots", ()))):
+    for path in await expand((*allow_read, *constraints.get("readable_roots", ()), *read_only_roots)):
         entries.append(FileSystemSandboxEntry(FileSystemPath("path", path.uri), FileSystemAccessMode.READ))
     entries.extend(deny_entry(value) for value in hard_denies)
     if sandbox_mode != "read-only":
