@@ -1,0 +1,19 @@
+{
+  "identity": "minicode-execpolicy",
+  "ok": true,
+  "protocol": 1,
+  "source_commit": "970111f6cb62cc02fe36a82ea7d71b37a2889c97",
+  "starlark": "0.14.2",
+  "target": "aarch64-apple-darwin",
+  "source": "https://github.com/openai/codex",
+  "rust_toolchain": "1.95.0",
+  "input_sha256": "1c7e644a64ef8d54031ccc972832688f45cbdce162fec9c7d3484d217cd9f9ad",
+  "cargo_lock_sha256": "eb6077c03261137ef7e9cb627ac447e23e3a8ffff5a905e412b7128e9bb668ce",
+  "files": {
+    "LICENSE.openai-codex": "aa5e89edcbbd01fc3fb188a527d8bdc0da5812305cab220c84348c14ea427288",
+    "NOTICE.openai-codex": "3c505dc54be731583470ef3584e5cb96d60df7add3e7e36294cf4dea8316a5cb",
+    "THIRD_PARTY_NOTICES.txt": "e30b47c80439fe1f4b431860443a6812586ae695b7147f6c4e53c23ec9b7519c",
+    "minicode-execpolicy": "4572af11bd84482c752244a3b82125cd2b77936b4e72c61aab1a960180d130fa",
+    "source-manifest.json": "b6b5e20cb28d6a5618a9019564cdb0d1ef11d7126cb25e4dc5d78e4f93eef0ba"
+  }
+}
