@@ -439,8 +439,10 @@ export const ConversationsTab = memo(function ConversationsTab({
       { key: "yesterday", label: tr("昨天"), items: [] },
       { key: "earlier", label: tr("更早"), items: [] },
     ];
+    // Codex priority: unread, running or waiting for a reply.
+    const priority = (conversation: { sessionStatus?: string; hasUnreadTurn?: boolean }) => conversation.sessionStatus !== "idle" || Boolean(conversation.hasUnreadTurn);
     const ordered = [...filtered].sort((a, b) =>
-      Number(b.sessionStatus !== "idle") - Number(a.sessionStatus !== "idle")
+      Number(priority(b)) - Number(priority(a))
       || new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     const weekday = new Intl.DateTimeFormat(locale, { weekday: "long" });
     const weekStart = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6).getTime();
@@ -448,12 +450,12 @@ export const ConversationsTab = memo(function ConversationsTab({
     for (const conversation of ordered.slice(0, recentLimit)) {
       const updated = new Date(conversation.updatedAt);
       const date = updated.toDateString();
-      if (conversation.sessionStatus === "idle" && date !== today.toDateString() && date !== yesterday.toDateString() && updated.getTime() >= weekStart) {
+      if (!priority(conversation) && date !== today.toDateString() && date !== yesterday.toDateString() && updated.getTime() >= weekStart) {
         if (!days.has(date)) days.set(date, { key: `day:${date}`, label: weekday.format(updated), items: [] });
         days.get(date)!.items.push({ ...conversation, treeDepth: 0 });
         continue;
       }
-      const group = conversation.sessionStatus !== "idle" ? 0
+      const group = priority(conversation) ? 0
         : date === today.toDateString() ? 1 : date === yesterday.toDateString() ? 2 : 3;
       groups[group].items.push({ ...conversation, treeDepth: 0 });
     }

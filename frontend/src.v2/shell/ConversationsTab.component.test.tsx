@@ -634,6 +634,7 @@ describe('ConversationsTab project navigation', () => {
       { id: 'running', title: 'Running earlier', updatedAt: localDate(1), sessionStatus: 'running' },
       { id: 'waiting', title: 'Waiting earlier', updatedAt: localDate(2), sessionStatus: 'waiting' },
       { id: 'today', title: 'Today task', updatedAt: localDate(5), summary: 'Recorded summary only' },
+      { id: 'unread', title: 'Unread task', updatedAt: localDate(5), hasUnreadTurn: true },
       { id: 'yesterday', title: 'Yesterday task', updatedAt: localDate(4) },
       { id: 'earlier', title: 'Earlier task', updatedAt: localDate(3) },
       { id: 'older', title: 'Older task', updatedAt: new Date(2026, 8, 20, 10).toISOString() },
@@ -643,6 +644,7 @@ describe('ConversationsTab project navigation', () => {
     const priority = screen.getByRole('region', { name: '优先事项' })
     expect(within(priority).getByText('Running earlier')).toBeTruthy()
     expect(within(priority).getByText('Waiting earlier')).toBeTruthy()
+    expect(within(priority).getByText('Unread task')).toBeTruthy()
     expect(within(priority).getByLabelText('等待回复')).toBeTruthy()
     expect(within(priority).getAllByLabelText('任务运行中')).toHaveLength(1)
     expect(within(screen.getByRole('region', { name: '今天' })).getByText('Today task')).toBeTruthy()
