@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { ContextMenu } from "../components/ContextMenu";
-import { Sliders } from "../lib/codex-source-icons";
+import { RotateCounterclockwise, Sliders } from "../lib/codex-source-icons";
 import { readLS, writeLS } from "../stores/shared-helpers";
 
 /** Codex activity view display choices (priority section on; pinned and scheduled off). */
@@ -46,11 +46,13 @@ export function ActivityViewOptions({ options, onChange, canMarkAllRead, canArch
       }}><Sliders size={16} aria-hidden="true" /></button>
     {position && <ContextMenu position={position} anchor={trigger.current!} align="start" ariaLabel={label}
       returnFocusTo={trigger.current!} onClose={() => setPosition(null)} items={[
-        { label: t("显示"), disabled: true },
+        // Codex section label "显示" carries the restore-defaults icon when the choices are customised.
+        { label: t("显示"), content: <span className="mc-activity-options-section"><span>{t("显示")}</span>
+          {customized && <button type="button" className="btn-ghost mc-icon-button" aria-label={t("恢复默认设置")} title={t("恢复默认设置")}
+            onClick={() => onChange(DEFAULT_ACTIVITY_VIEW_OPTIONS)}><RotateCounterclockwise size={16} aria-hidden="true" /></button>}</span> },
         { label: t("优先事项部分"), checkType: "checkbox", checked: options.priority, onClick: () => toggle("priority") },
         { label: t("已置顶"), checkType: "checkbox", checked: options.pinned, onClick: () => toggle("pinned") },
         { label: t("定时任务"), checkType: "checkbox", checked: options.scheduled, onClick: () => toggle("scheduled") },
-        ...(customized ? [{ label: t("恢复默认设置"), onClick: () => onChange(DEFAULT_ACTIVITY_VIEW_OPTIONS) }] : []),
         { label: "", separator: true },
         { label: t("全部标为已读"), disabled: !canMarkAllRead, onClick: onMarkAllRead },
         { label: t("归档聊天"), disabled: !canArchive, onClick: onArchive },

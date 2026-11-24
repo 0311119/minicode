@@ -647,7 +647,7 @@ describe('ConversationsTab project navigation', () => {
     expect(screen.queryByRole('region', { name: '优先事项' })).toBeNull()
     expect(within(screen.getByRole('region', { name: '今天' })).getByText('Running chat')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '活动视图选项' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: '恢复默认设置' }))
+    fireEvent.click(screen.getByRole('button', { name: '恢复默认设置' }))
     expect(within(screen.getByRole('region', { name: '优先事项' })).getByText('Running chat')).toBeTruthy()
     expect(JSON.parse(localStorage.getItem('minicode.sidebar.activityOptions')!)).toEqual({ priority: true, pinned: false, scheduled: false })
     localStorage.removeItem('minicode.sidebar.activityOptions')
