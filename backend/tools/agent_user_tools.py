@@ -26,6 +26,9 @@ class RequestUserInputTool(BaseTool):
     idempotent = False
     max_result_chars = None
 
+    def is_concurrency_safe(self, args: dict[str, Any] | None = None) -> bool:
+        return False
+
     def __init__(self, *, default_mode_enabled: bool = False) -> None:
         self.available_modes = ("plan", "default") if default_mode_enabled else ("plan",)
         modes = "Plan or Default mode" if default_mode_enabled else "Plan mode"

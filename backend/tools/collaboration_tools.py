@@ -128,7 +128,7 @@ class SpawnAgentTool(CollaborationTool):
         return ToolSchema(name=self.name, description=self.description, parameters={"type": "object",
             "properties": {"message": {"type": "string", "description": "Complete task instructions."},
                 "task_name": {"type": "string", "description": "Canonical child task name."},
-                "fork_turns": {"type": "string", "description": "all (default) or none. Positive integers are accepted as full history for compatibility."},
+                "fork_turns": {"type": "string", "description": "Parent history to inherit: all (default), none, or a positive integer string of recent turns."},
                 **{name: task[name] for name in ("agent_type", "model", "reasoning_effort")}},
             "required": ["task_name", "message"], "additionalProperties": False})
 
@@ -139,8 +139,6 @@ class SpawnAgentTool(CollaborationTool):
         except ValueError as exc:
             return self._error_result(str(exc))
         fork = normalize_agent_fork_turns(args.get("fork_turns"), default="all")
-        if fork != "none":
-            fork = "all"
         child_context = context
         prompt = args["message"]
         if "source_agent_message_encrypted" in context.metadata:

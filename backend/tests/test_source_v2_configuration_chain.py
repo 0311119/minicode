@@ -295,7 +295,7 @@ async def test_real_spawn_rejects_names_that_cannot_be_addressed(tmp_path, name)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hide", [True, False])
-@pytest.mark.parametrize("fork_turns", ["none", "1"])
+@pytest.mark.parametrize("fork_turns", ["none", "1", "all"])
 async def test_real_spawn_keeps_actual_agent_id_in_runtime_metadata_and_source_model_result(tmp_path, hide, fork_turns):
     from backend.agent.context import ContextBuilder
 
@@ -339,8 +339,8 @@ async def test_real_spawn_keeps_actual_agent_id_in_runtime_metadata_and_source_m
         assert runtime.get_subagent(agent_id).status == "completed"
         assert runtime.get_subagent(agent_id).nickname == record.nickname
         rendered = "\n".join(str(message.content) for message in requests[0])
-        assert ("Earlier instruction must remain available" in rendered) is (fork_turns == "1")
-        assert ("Current request" in rendered) is (fork_turns == "1")
+        assert ("Earlier instruction must remain available" in rendered) is (fork_turns == "all")
+        assert ("Current request" in rendered) is (fork_turns in {"1", "all"})
     finally:
         await runtime.aclose(release_lease=True)
 

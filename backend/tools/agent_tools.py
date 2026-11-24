@@ -478,11 +478,14 @@ class TaskTool(BaseTool):
             if coordination["max_children"] == 0:
                 return self._error_result("The configured agent thread limit leaves no child execution slots")
             require_runtime_from_context(context).configure_subagent_limit(context.conversation_id, coordination["max_children"], source_v2=coordination["version"] == "v2")
-            if coordination["version"] == "v1":
-                from backend.tools.agent_control_plane import AgentControlPlane
-                path = AgentControlPlane(context).actor_public_tree_path()
-                if len(path.strip("/").split("/")) - 1 >= coordination["max_depth"]:
-                    return self._error_result("Maximum agent nesting depth reached")
+            from backend.tools.agent_control_plane import AgentControlPlane
+
+            path = AgentControlPlane(
+                context,
+                source_v2=coordination["version"] == "v2",
+            ).actor_public_tree_path()
+            if len(path.strip("/").split("/")) - 1 >= coordination["max_depth"]:
+                return self._error_result("Maximum agent nesting depth reached")
         definitions = discover_agents(workspace_root, config=captured_config) if captured_config is not None else discover_agents(workspace_root)
         try:
             parallel = args.get("parallel_tasks")

@@ -9,6 +9,7 @@ from typing import Any
 from backend.agent.guardian.action import GuardianAction
 from backend.agent.guardian.contract import GUARDIAN_OUTPUT_CONTRACT, GuardianReviewError
 from backend.agent.guardian.retained import GuardianEvidenceSnapshot, role_lines
+from backend.agent.guardian.skills import render_trusted_skills
 from backend.agent.guardian.heartbeat import selected_transcript
 from backend.agent.guardian.node_repl import NodeReplEvidenceMode, MAX_RESULT_TOKENS
 from backend.agent.guardian.truncation import source_token_estimate, truncate_guardian_text
@@ -171,6 +172,8 @@ def build_guardian_prompt(snapshot: GuardianEvidenceSnapshot, action: GuardianAc
         prefix.extend(text if role in {"notice", "user_input"} else role_lines(role, text) for role, text in snapshot.root_messages)
         prefix.append(">>> ROOT CONVERSATION END\n")
     prefix.extend(snapshot.retained.render_retained_instructions())
+    if snapshot.trusted_skill_paths:
+        prefix.append(render_trusted_skills(snapshot.trusted_skill_paths) + "\n")
     answers = snapshot.retained.render_verified_answers()[0]
     if answers:
         prefix.extend((">>> TRUSTED USER ANSWERS START\n", *answers, ">>> TRUSTED USER ANSWERS END\n"))
