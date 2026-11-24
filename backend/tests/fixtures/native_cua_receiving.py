@@ -5,7 +5,7 @@ import sys
 import time
 from pathlib import Path
 
-from backend.mcp.native_cua_windows import NativeCuaSession
+from backend.mcp.native_cua_session import NativeCuaSession
 from backend.mcp.cua_approval_store import NativeAppApprovalStore
 
 
@@ -22,6 +22,15 @@ class FixtureDesktop:
     def identity(self, hwnd):
         assert hwnd == 11
         return dict(self.current_identity)
+
+    def summary(self, hwnd):
+        return {"title": self.title(hwnd), "bounds": self.bounds(hwnd)}
+
+    def state(self, hwnd, token):
+        return self.summary(hwnd)
+
+    def authorize(self, hwnd, token):
+        self.check_pin(hwnd, token)
 
     def pin(self, hwnd, token):
         self.pins.add((hwnd, token))
@@ -42,6 +51,10 @@ class FixtureDesktop:
     def capture(self, hwnd):
         self.operations.append(("fixture_capture", hwnd))
         return {"mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", "width": 1, "height": 1}
+
+    def capture_target(self, hwnd, token):
+        self.check_pin(hwnd, token)
+        return self.capture(hwnd)
 
     def input(self, hwnd, method, args, check_target):
         check_target()

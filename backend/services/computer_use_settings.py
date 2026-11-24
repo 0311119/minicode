@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 
 from fastapi import HTTPException
 
@@ -79,9 +81,9 @@ def _payload(owner, selected, selection_id, receiving_ids, receiving_known):
         return {**payload, "status": "unsupported", "reason": "The original receiving environment is not captured for this conversation"}
     if selected.environment_id != "local" or any(identity != "local" for identity in receiving_ids):
         return {**payload, "status": "unsupported", "reason": "Persistent app settings cannot manage a remote or mixed receiving store"}
-    if os.name != "nt":
-        return {**payload, "status": "unsupported", "reason": "The selected Computer Use provider requires a Windows receiving host"}
     if provider == "installed-source":
+        if os.name != "nt":
+            return {**payload, "status": "unsupported", "reason": "The selected installed Computer Use provider requires a Windows receiving host"}
         try:
             CuaRuntime.selected(selected)
         except (ValueError, OSError) as error:
@@ -90,9 +92,21 @@ def _payload(owner, selected, selection_id, receiving_ids, receiving_known):
         # current desktop UI version, and never touch the user's Codex home.
         return {**payload, "available": True, "status": "ready",
             "reason": "Persistent app approval management is unsupported for this selected installed runtime contract"}
+    from backend.mcp.native_cua_runtime import MACOS_PROVIDER, receiving_implementation
+    receiving_os = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else sys.platform
+    try:
+        implementation = receiving_implementation(provider, receiving_os)
+    except ValueError as error:
+        return {**payload, "status": "unsupported", "reason": str(error)}
     command = selected.command
     if not command or not (Path(command).is_file() or shutil.which(command)):
         return {**payload, "status": "unavailable", "reason": "The selected Computer Use Node executable is unavailable"}
+    if implementation == MACOS_PROVIDER:
+        from backend.mcp.native_cua_macos import probe_native_macos
+        try:
+            probe_native_macos()
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+            return {**payload, "status": "unavailable", "reason": str(error)}
     store = NativeAppApprovalStore(native_approval_home())
     return {**payload, "navigation_visible": True, "available": True, "status": "ready",
         "capabilities": {**payload["capabilities"], "persistent_approvals": True, "revoke_app_approval": True,

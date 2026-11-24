@@ -2,8 +2,13 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 
-export function createNativeCuaExtension({ send, python, pythonSource, apiModule, appAccess, approvalHome }) {
-  if (appAccess.windows?.exes?.length) throw new Error('MiniCode native CUA does not implement Windows publisher/signer rules');
+export function createNativeCuaExtension({ send, python, pythonSource, apiModule, appAccess, approvalHome, implementation, nativeHelper, enabledSurfaces }) {
+  const computerEnabled = enabledSurfaces.includes('computer'), browserEnabled = enabledSurfaces.includes('browser');
+  const receiving = computerEnabled ? { 'minicode-win32': { platform: 'win32', label: 'Windows' },
+    'minicode-macos': { platform: 'darwin', label: 'macOS' } }[implementation] : {};
+  if (!receiving) throw new Error('Unsupported native computer implementation: ' + implementation);
+  const { platform, label } = receiving;
+  if (platform === 'win32' && appAccess.windows?.exes?.length) throw new Error('MiniCode native CUA does not implement Windows publisher/signer rules');
   const approvals = new Map(), kernelTurns = new Map(), grants = new Set(), cleanupPins = new Map();
   const persistModes = approvalHome ? ['session', 'always'] : ['session'];
   const publicMethods = new Set(['list_windows', 'select_window', 'get_state', 'screenshot', 'click', 'move', 'type_text', 'keypress', 'scroll', 'focus']);
@@ -15,11 +20,12 @@ export function createNativeCuaExtension({ send, python, pythonSource, apiModule
     return owner;
   };
   const startHelper = () => {
+    if (!computerEnabled) throw new Error('Computer Use is not enabled in this CUA receiver');
     const cleanups = [...cleanupPins.values()];
     let readyResolve, readyReject;
     const entry = { child: null, pins: new Map(), pending: new Map(), stopReason: null,
       ready: new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; }) };
-    const child = entry.child = spawn(python, ['-u', '-X', 'utf8', '-c', pythonSource, JSON.stringify(cleanups), approvalHome || ''],
+    const child = entry.child = spawn(python, ['-u', '-X', 'utf8', '-c', pythonSource, JSON.stringify(cleanups), approvalHome || '', nativeHelper || ''],
       { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const errors = [];
     child.stderr.on('data', chunk => errors.push(chunk));
@@ -29,7 +35,7 @@ export function createNativeCuaExtension({ send, python, pythonSource, apiModule
       const error = new Error('Native CUA receiving helper closed: ' + JSON.stringify(receipt) + ': ' + Buffer.concat(errors).toString());
       send({ jsonrpc: '2.0', method: 'notifications/message', params: { level: code === 0 || entry.stopReason ? 'info' : 'error', logger: 'native_cua', data: receipt } });
       readyReject(error);
-      if (code !== 0) for (const pin of entry.pins.values()) cleanupPins.set(pin.target, pin);
+      if (code !== 0 && platform === 'win32') for (const pin of entry.pins.values()) cleanupPins.set(pin.target, pin);
       for (const waiter of entry.pending.values()) waiter.reject(error);
       entry.pending.clear();
       if (helper === entry) helper = undefined;
@@ -40,8 +46,13 @@ export function createNativeCuaExtension({ send, python, pythonSource, apiModule
     createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
       const reply = JSON.parse(line);
       if (reply.ready) {
-        if (reply.implementation !== 'minicode-win32' || reply.platform !== 'win32' || reply.cleanedTargetCount !== cleanups.length) {
-          readyReject(new Error('Receiving helper did not confirm the selected Windows implementation and original target cleanup'));
+        if (reply.implementation !== implementation || reply.platform !== platform || reply.cleanedTargetCount !== cleanups.length) {
+          readyReject(new Error('Receiving helper did not confirm the selected ' + label + ' implementation and original target cleanup'));
+          return;
+        }
+        if (platform === 'darwin' && (reply.native?.implementation !== implementation || reply.native?.platform !== platform
+            || reply.native?.parentPid !== child.pid || !Number.isInteger(reply.native?.pid) || reply.native.pid <= 0)) {
+          readyReject(new Error('Receiving helper did not confirm its original macOS native process'));
           return;
         }
         for (const pin of cleanups) cleanupPins.delete(pin.target);
@@ -109,10 +120,11 @@ export function createNativeCuaExtension({ send, python, pythonSource, apiModule
     } });
   });
   return {
-    name: 'MiniCode native Windows computer companion',
-    instructions: 'Independent Windows computer control through cua.getState() and cua.getApp({window_id}). Start with cua.getState() for the actual API documentation. No browser surface is supplied.',
-    workerData: { apiModule },
-    async initialize() { await receivingHelper(); },
+    name: computerEnabled ? 'MiniCode native ' + label + ' computer companion' : 'MiniCode Embedded Browser companion',
+    instructions: (computerEnabled ? 'Independent ' + label + ' computer control through cua.getState() and cua.getApp({window_id}). Start with cua.getState() for the actual API documentation.' : 'Start with cua.getState() for the actual Embedded Browser state and API documentation.')
+      + (browserEnabled ? ' Existing MiniCode Embedded Browser tabs are available through cua.getBrowser({id:"iab"}) and cua.getTab(id,{browser:"iab"}), with the actual host invocation and browser policy.' : ''),
+    workerData: { apiModule, implementation, enabledSurfaces },
+    async initialize() { if (computerEnabled) await receivingHelper(); },
     acceptResponse(message) {
       const waiter = approvals.get(message.id);
       if (!waiter || message.method) return false;
@@ -122,6 +134,7 @@ export function createNativeCuaExtension({ send, python, pythonSource, apiModule
       return true;
     },
     async request(message, signal) {
+      if (!computerEnabled) throw new Error('Computer Use is not enabled in this CUA receiver');
       if (!publicMethods.has(message.method)) throw new Error('Computer Use worker cannot invoke a private native control method');
       const owner = ownerFor(message.requestMeta);
       signal?.throwIfAborted();
@@ -131,7 +144,9 @@ export function createNativeCuaExtension({ send, python, pythonSource, apiModule
       const result = await native(message.method, message.args, owner);
       if (message.method === 'select_window') {
         const key = JSON.stringify([owner.session_id, result.app_id]);
-        const policy = appAccess.windows?.aumids?.[result.aumid] ?? appAccess.default_app_access;
+        const appRule = platform === 'darwin' ? appAccess.macos?.bundle_ids?.[result.bundle_id]
+          : appAccess.windows?.aumids?.[result.aumid];
+        const policy = appRule ?? appAccess.default_app_access;
         if (policy === 'deny') throw new Error('Computer Use access to this app is denied by the captured configuration');
         let scope = policy === 'allow' ? 'policy' : grants.has(key) ? 'session' : '';
         if (!scope && approvalHome && await native('lookup_app_approval', { app_id: result.app_id }, owner)) scope = 'always';
@@ -154,6 +169,7 @@ export function createNativeCuaExtension({ send, python, pythonSource, apiModule
         return { content: [], isError: false, structuredContent: { closed: true } };
       }
       if (name !== '__minicode_close_cua_turn') return undefined;
+      if (!computerEnabled) return { content: [], isError: false, structuredContent: { closed: true } };
       if (helper?.pending.size) {
         const active = [...helper.pending.values()].some(call => call.owner.session_id === args.sessionId && call.owner.turn_id === args.turnId);
         if (!active) return { content: [], isError: false, structuredContent: { closed: false } };
@@ -165,7 +181,7 @@ export function createNativeCuaExtension({ send, python, pythonSource, apiModule
     },
     async retireKernel(kernelId) {
       for (const waiter of [...approvals.values()]) if (waiter.kernelId === kernelId) waiter.cancel();
-      if (closed) { kernelTurns.delete(kernelId); return; }
+      if (closed || !computerEnabled) { kernelTurns.delete(kernelId); return; }
       if (helper?.pending.size) await stopHelper('original kernel cancelled');
       else for (const owner of (kernelTurns.get(kernelId) || new Map()).values()) await endTurn(owner);
       kernelTurns.delete(kernelId);
@@ -174,7 +190,7 @@ export function createNativeCuaExtension({ send, python, pythonSource, apiModule
       if (closed) return;
       closed = true;
       for (const waiter of [...approvals.values()]) waiter.cancel();
-      await stopHelper('receiving thread closed');
+      if (computerEnabled) await stopHelper('receiving thread closed');
       grants.clear();
       if (failure) throw failure;
     },

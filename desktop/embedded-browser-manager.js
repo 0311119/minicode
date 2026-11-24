@@ -9,6 +9,10 @@ const { randomUUID } = require("node:crypto");
 const { platform } = require("node:process");
 const { atomicWriteTextSync } = require("./utils");
 const { attachGuestAutofill } = require("./browser-autofill");
+const { permissionDocument, browserUseDecision, browserUseState, updateBrowserUsePermissions } = require("./browser-use-permissions");
+const { rawCdpSubjectUrls } = require("./browser-cdp-policy");
+const { webMcpExpression } = require("./browser-webmcp");
+const { canonicalJson, publicBrowserCommand } = require("./browser-command-capture");
 
 const DEFAULT_PARTITION = "persist:minicode-browser";
 const GUEST_WEB_PREFERENCES = {
@@ -54,6 +58,8 @@ let browserSettingsPath = "";
 let browserSettingsLoaded = false;
 const DEFAULT_BROWSER_SETTINGS = { downloadPolicy: "allow", downloadDirectory: null, browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, sitePermissions: {} };
 let browserSettings = { ...DEFAULT_BROWSER_SETTINGS };
+const browserUseSessionGrants = new Map();
+const browserAgentControlOwners = new Map();
 let browserHistory = null;
 let downloadRecords = null;
 const downloadItems = new Map();
@@ -100,18 +106,19 @@ function consumeAllowedDownload(entry, url) {
   return grant;
 }
 
-function closeDownloadDebugger(entry) {
-  const owner = entry.downloadDebugger;
+function closeBrowserDebugger(entry) {
+  entry.fileChoosers.clear();
+  const owner = entry.browserDebugger;
   if (!owner) return;
-  entry.downloadDebugger = null;
+  entry.browserDebugger = null;
   entry.blobDownload = null;
   owner.debugger.removeListener("message", owner.onMessage);
   owner.debugger.removeListener("detach", owner.onDetach);
   if (!entry.view.webContents.isDestroyed() && owner.debugger.isAttached()) owner.debugger.detach();
 }
 
-function downloadDebugger(entry) {
-  if (entry.downloadDebugger) return entry.downloadDebugger.debugger;
+function browserDebugger(entry) {
+  if (entry.browserDebugger) return entry.browserDebugger.debugger;
   const debuggerApi = entry.view.webContents.debugger;
   if (entry.view.webContents.isDevToolsOpened() || debuggerApi.isAttached()) throw new Error("The original browser page debugger is owned by another consumer.");
   debuggerApi.attach("1.3");
@@ -124,13 +131,14 @@ function downloadDebugger(entry) {
     entry.blobDownload = null;
     entry.allowedDownload = { url: params.url, grantedAtMs: Date.now(), control: pending.control };
   }, onDetach: () => {
-    if (entry.downloadDebugger !== owner) return;
-    entry.downloadDebugger = null;
+    if (entry.browserDebugger !== owner) return;
+    entry.browserDebugger = null;
     entry.blobDownload = null;
+    entry.fileChoosers.clear();
     debuggerApi.removeListener("message", owner.onMessage);
     debuggerApi.removeListener("detach", owner.onDetach);
   } };
-  entry.downloadDebugger = owner;
+  entry.browserDebugger = owner;
   debuggerApi.on("message", owner.onMessage);
   debuggerApi.on("detach", owner.onDetach);
   return debuggerApi;
@@ -138,6 +146,8 @@ function downloadDebugger(entry) {
 
 function releaseAgentControl({ conversation_id, window_instance_id, control }) {
   const conversationId = conversationIdFrom({ conversation_id });
+  const owner = browserAgentControlOwners.get(browserAgentControlKey(window_instance_id, conversationId, control.id));
+  if (owner?.turnId === control.turnId) owner.active = false;
   let released = 0;
   for (const entry of views.values()) {
     if (entry.windowInstanceId !== window_instance_id || entry.conversationId !== conversationId
@@ -147,7 +157,7 @@ function releaseAgentControl({ conversation_id, window_instance_id, control }) {
     if (entry.blobDownload?.control.id === control.id) entry.blobDownload = null;
     if (entry.agentControls.size === 0) {
       entry.manualNavigation = true;
-      closeDownloadDebugger(entry);
+      closeBrowserDebugger(entry);
     }
     released++;
   }
@@ -205,6 +215,7 @@ function init(deps = {}) {
     browserSettings = { ...DEFAULT_BROWSER_SETTINGS };
     downloadRecords = null;
     sessionDeviceGrants.clear();
+    browserUseSessionGrants.clear();
   }
 }
 
@@ -231,8 +242,10 @@ function normalizeBrowserSettings(raw) {
       if (permissions.length) sitePermissions[origin] = permissions;
     }
   }
+  const browserUse = permissionDocument(raw);
+  if (raw.browserUse == null && raw.downloadPolicy === "block") browserUse.defaultOriginPolicy.downloads = "deny";
   return { downloadPolicy, downloadDirectory: raw.downloadDirectory ?? null, browserEnabled: raw.browserEnabled ?? true,
-    deviceToolbarAlwaysOnNewTabs: raw.deviceToolbarAlwaysOnNewTabs ?? false, sitePermissions, ...(raw.sitePolicy ? { sitePolicy: raw.sitePolicy } : {}) };
+    deviceToolbarAlwaysOnNewTabs: raw.deviceToolbarAlwaysOnNewTabs ?? false, sitePermissions, ...(raw.sitePolicy ? { sitePolicy: raw.sitePolicy } : {}), browserUse };
 }
 
 function readSitePolicy() {
@@ -333,9 +346,10 @@ function loadBrowserSettings() {
 
 function saveBrowserSettings(settings) {
   atomicWriteTextSync(settingsPath(), `${JSON.stringify(settings, null, 2)}\n`);
+  if (canonicalJson(permissionDocument(browserSettings)) !== canonicalJson(permissionDocument(settings))) browserUseSessionGrants.clear();
   browserSettings = settings;
   for (const window of getMainWindows()) {
-    window.webContents.send("minicode:embeddedBrowser:settingsChanged", browserSettings);
+    window.webContents.send("minicode:embeddedBrowser:settingsChanged", { ...browserSettings, browserUse: browserUseState(permissionDocument(browserSettings)) });
   }
 }
 
@@ -345,7 +359,7 @@ function getBrowserSettings(url = "") {
   const policy = readSitePolicy();
   const allowed = origin ? Object.entries(LEGACY_SITE_CATEGORIES).filter(([, categories]) => categories.every(category => effectiveSiteSetting(origin, category, policy) === "allow")).map(([permission]) => permission).sort() : [];
   return { downloadPolicy: browserSettings.downloadPolicy, downloadDirectory: browserSettings.downloadDirectory, browserEnabled: browserSettings.browserEnabled,
-    deviceToolbarAlwaysOnNewTabs: browserSettings.deviceToolbarAlwaysOnNewTabs, origin, permissions: allowed };
+    deviceToolbarAlwaysOnNewTabs: browserSettings.deviceToolbarAlwaysOnNewTabs, browserUse: browserUseState(permissionDocument(browserSettings)), origin, permissions: allowed };
 }
 
 function setBrowserSettings(payload = {}) {
@@ -373,6 +387,7 @@ function setBrowserSettings(payload = {}) {
   }
   if (policy != null) next.downloadPolicy = policy;
   if (payload.downloadDirectory !== undefined) next.downloadDirectory = payload.downloadDirectory;
+  if (payload.browserUse !== undefined) next.browserUse = updateBrowserUsePermissions(permissionDocument(browserSettings), payload.browserUse);
   if (origin && permission) {
     const current = new Set(next.sitePermissions[origin] || []);
     if (payload.allowed) current.add(permission); else current.delete(permission);
@@ -802,6 +817,7 @@ function actualPeerNavigationError(entry, url, peerIp, proxyResolution = "DIRECT
 
 async function confirmNavigationUrl(value, conversationId = "", entry = null, control = {}) {
   const url = typeof value === "string" ? value.trim() : "";
+  await authorizeBrowserOrigin(url, conversationId, entry, control);
   const decision = await assessNavigationTargetForRequest(url, conversationId, entry, control);
   if (decision.allowed) {
     return {
@@ -900,6 +916,9 @@ function configureGuestSession(session) {
     if (!entry || (entry.agentControls.size > 0 && !grant)) {
       event.preventDefault(); item.cancel(); return;
     }
+    if (grant && browserUseDecision(permissionDocument(browserSettings), entry.view.webContents.getURL() || entry.url, "download") === "deny") {
+      event.preventDefault(); item.cancel(); return;
+    }
     if (policy === "ask" && !grant) {
       const options = {
         title: browserText("Save download file", "保存下载文件"),
@@ -971,8 +990,8 @@ function configureGuestSession(session) {
         return;
       }
       const request = pendingNavigations.get(entry.key);
-      const control = request?.control || {};
-      void confirmNavigationUrl(details.url, entry.conversationId, entry, control)
+      const control = request?.control || browserNavigationControl(entry);
+      const navigation = confirmNavigationUrl(details.url, entry.conversationId, entry, control)
         .then((navigation) => {
           control.signal?.throwIfAborted();
           if (views.get(entry.key) !== entry || entry.view.webContents.isDestroyed()
@@ -986,10 +1005,15 @@ function configureGuestSession(session) {
         })
         .catch((error) => {
           callback({ cancel: true });
+          if (control.agentControl) control.navigationErrors.push(error);
           emit(entry, "error", {
             error: error instanceof Error ? error.message : String(error),
           });
         });
+      if (control.agentControl) {
+        control.navigationRequests.add(navigation);
+        void navigation.finally(() => control.navigationRequests.delete(navigation));
+      }
     });
   }
   if (webRequest?.onResponseStarted) {
@@ -1075,8 +1099,11 @@ const scriptValue = (value) => JSON.stringify(value ?? null);
 
 async function evaluateInEntry(entry, expression, control = {}) {
   control.signal?.throwIfAborted();
+  control.assertOriginalDocument?.();
   control.onSubmitted?.();
-  return entry.view.webContents.executeJavaScript(expression, true);
+  const value = await entry.view.webContents.executeJavaScript(expression, true);
+  control.assertAfterDispatch?.();
+  return value;
 }
 
 function controlMaxChars(value) {
@@ -1340,6 +1367,14 @@ function capturePresentedPage(entry, control) {
 function attachViewEvents(entry) {
   const webContents = entry.view.webContents;
   attachGuestAutofill(entry, () => browserPersonalData, { Menu, dialog, text: browserText, appendDesktopLog });
+  webContents.on("did-start-navigation", details => {
+    entry.webMcpGeneration++;
+    entry.webMcpRegistrations.clear();
+    if (details.isMainFrame) {
+      entry.documentVersion++;
+      entry.fileChoosers.clear();
+    }
+  });
 
   webContents.setWindowOpenHandler(({ url, disposition, referrer, postBody }) => {
     const decision = assessNavigationTarget(url, entry.conversationId, entry);
@@ -1348,6 +1383,7 @@ function attachViewEvents(entry) {
         const child = createViewEntry({ id: randomUUID(), conversationId: entry.conversationId,
           windowInstanceId: entry.windowInstanceId, mainWindow: entry.window, url }, options);
         child.agentControls = new Map(entry.agentControls);
+        child.activeBrowserRequests = new Map(entry.activeBrowserRequests);
         child.manualNavigation = entry.manualNavigation;
         if (approvedPrivateOrigin(entry, url)) child.approvedPrivateOrigins.add(normalizeOrigin(url));
         emit(child, "page", { active: disposition !== "background-tab", insertToRightOfTabId: entry.id });
@@ -1462,7 +1498,7 @@ function attachViewEvents(entry) {
     appendDesktopLog(`[desktop] embedded browser renderer exited: ${details?.reason || "unknown"}`);
     emit(entry, "error", { error: "页面进程已退出，请刷新后重试。" });
   });
-  webContents.on("destroyed", () => { dismissGuestPermissions(entry); closeDownloadDebugger(entry); });
+  webContents.on("destroyed", () => { dismissGuestPermissions(entry); closeBrowserDebugger(entry); });
   webContents.on("console-message", ({ level, message, lineNumber: line, sourceId }) => {
     entry.consoleLogs.push({
       level,
@@ -1486,9 +1522,10 @@ function createViewEntry({ id, conversationId, windowInstanceId, mainWindow, url
   const entry = {
     id, key: viewKey(windowInstanceId, id), windowInstanceId, window: mainWindow,
     conversationId, view, url, title: "新标签页", faviconUrl: "", visitSource: "other",
-    consoleLogs: [], networkLogs: [], navigationVersion: 0, documentGrants: new Map(),
-    permissionRequests: new Set(), permissionPrompt: null, agentControls: new Map(), manualNavigation: false, allowedDownload: null,
-    blobDownload: null, downloadDebugger: null,
+    consoleLogs: [], networkLogs: [], navigationVersion: 0, documentVersion: 0, documentGrants: new Map(),
+    fileChoosers: new Map(), webMcpGeneration: 0, webMcpRegistrations: new Map(),
+    permissionRequests: new Set(), permissionPrompt: null, agentControls: new Map(), activeBrowserRequests: new Map(), manualNavigation: false, allowedDownload: null,
+    blobDownload: null, browserDebugger: null,
     approvedPrivateOrigins: new Set(),
     layoutBound: false, presented: false, captureWaiters: new Set(), captureInFlight: false,
   };
@@ -1507,6 +1544,7 @@ function createViewEntry({ id, conversationId, windowInstanceId, mainWindow, url
 
 async function create(payload = {}, control = {}) {
   control.signal?.throwIfAborted();
+  control.assertOriginalDocument?.();
   const { id, url } = payload;
   const conversationId = conversationIdFrom(payload);
   const windowInstanceId = payload.window_instance_id;
@@ -1528,11 +1566,13 @@ async function create(payload = {}, control = {}) {
     const navigation = await confirmNavigationUrl(url, conversationId, entry, control);
     control.signal?.throwIfAborted();
     assertCurrent();
+    control.assertOriginalDocument?.();
     const requestedUrl = navigation.url;
     // Approval/DNS can yield; only this still-owned request may publish a view.
     entry = views.get(key);
     if (!entry) {
       entry = createViewEntry({ id: requestedId, conversationId: request.conversationId, windowInstanceId, mainWindow, url: requestedUrl });
+      control.onTargetCreated?.(entry);
     }
     if (navigation.privateNetworkApproved) {
       entry.approvedPrivateOrigins.add(normalizeOrigin(requestedUrl));
@@ -1652,7 +1692,241 @@ async function capture(payload) {
   return { data: image.toPNG().toString("base64"), mimeType: "image/png", width, height, url: contents.getURL() };
 }
 
+function browserUseGrantKey(capture, subject) {
+  return JSON.stringify([capture.windowInstanceId, capture.conversationId, subject.resource,
+    subject.resource === "history" ? "history" : new URL(subject.url).origin]);
+}
+
+function browserAgentControlKey(windowInstanceId, conversationId, controlId) {
+  return JSON.stringify([windowInstanceId, conversationId, controlId]);
+}
+
+function browserNavigationControl(entry) {
+  if (entry.manualNavigation || entry.agentControls.size === 0) return {};
+  const active = [...entry.activeBrowserRequests.values()].filter(control => !control.signal?.aborted);
+  if (active.length === 1) return active[0];
+  return { agentControl: [...entry.agentControls.values()][0], navigationErrors: [], navigationRequests: new Set() };
+}
+
+function waitForBrowserNavigation(entry, control) {
+  const contents = entry.view.webContents;
+  control.signal?.throwIfAborted();
+  if (!contents.isLoading()) return;
+  return new Promise((resolve, reject) => {
+    const done = error => {
+      contents.removeListener("did-stop-loading", stopped);
+      contents.removeListener("destroyed", destroyed);
+      control.signal?.removeEventListener("abort", cancelled);
+      if (error) reject(error); else resolve();
+    };
+    const stopped = () => done();
+    const destroyed = () => done(new Error("The original Browser page closed during navigation."));
+    const cancelled = () => done(control.signal.reason);
+    contents.once("did-stop-loading", stopped);
+    contents.once("destroyed", destroyed);
+    control.signal?.addEventListener("abort", cancelled, { once: true });
+    if (!contents.isLoading()) stopped();
+  });
+}
+
+async function authorizeBrowserOrigin(url, conversationId, entry, control) {
+  if (!control.agentControl) return;
+  const capture = control.browserCapture || { conversationId, windowInstanceId: entry.windowInstanceId };
+  const subject = { url, origin: normalizeOrigin(url), resource: "origin", pageUrl: entry?.view.webContents.getURL() || url };
+  for (;;) {
+    control.signal?.throwIfAborted();
+    loadBrowserSettings();
+    if (!browserSettings.browserEnabled) throw new Error("Browser control is disabled in Browser settings.");
+    const latest = capturedBrowserDecision(permissionDocument(browserSettings), capture, subject);
+    if (latest === "deny") throw new Error(`Browser Use permissions block navigation to ${subject.origin || url}.`);
+    if (latest === "allow") return;
+    if (!control.requestBrowserApproval) throw new Error("No existing Browser Use permission grants access to this origin, and the original executing approval owner is unavailable.");
+    const page = entry ? browserPageSnapshot(entry) : null;
+    const accepted = await control.requestBrowserApproval(subject);
+    control.signal?.throwIfAborted();
+    if (entry && (views.get(entry.key) !== entry || canonicalJson(browserPageSnapshot(entry)) !== canonicalJson(page))) {
+      throw new Error("The original Browser page changed while origin approval was pending.");
+    }
+    if (capturedBrowserDecision(permissionDocument(browserSettings), capture, subject) === "deny") {
+      throw new Error(`Browser Use permissions block navigation to ${subject.origin || url}.`);
+    }
+    if (!accepted) throw new Error(`Browser Use access to ${subject.origin || url} was declined.`);
+    browserUseSessionGrants.set(browserUseGrantKey(capture, subject), true);
+  }
+}
+
+function clearBrowserOwnerPermissions(windowInstanceId, conversationId) {
+  for (const map of [browserUseSessionGrants, browserAgentControlOwners]) for (const key of map.keys()) {
+    const owner = JSON.parse(key);
+    if ((windowInstanceId == null || owner[0] === windowInstanceId) && (conversationId == null || owner[1] === conversationId)) map.delete(key);
+  }
+}
+
+function capturedBrowserDecision(document, capture, subject) {
+  const decision = browserUseDecision(document, subject.url, subject.resource);
+  return decision === "ask" && ["origin", "fullCdp"].includes(subject.resource)
+    && browserUseSessionGrants.has(browserUseGrantKey(capture, subject)) ? "allow" : decision;
+}
+
+function browserPageSnapshot(entry) {
+  return { id: entry.id, webContentsId: entry.view.webContents.id, url: entry.view.webContents.getURL(),
+    navigationVersion: entry.navigationVersion, documentVersion: entry.documentVersion,
+    frameToken: entry.view.webContents.mainFrame.frameToken };
+}
+
+function captureControlRequest(payload, control) {
+  loadBrowserSettings();
+  const conversationId = conversationIdFrom(payload);
+  const windowInstanceId = payload.window_instance_id;
+  requireWindow(windowInstanceId);
+  const command = publicBrowserCommand(payload);
+  const action = command.action;
+  const capture = { conversationId, windowInstanceId, command, agentControl: { ...control.agentControl },
+    target: null, subjects: [], workspaceNavigation: false, decision: "allow" };
+  const document = permissionDocument(browserSettings);
+  const ownerKey = browserAgentControlKey(windowInstanceId, conversationId, control.agentControl.id);
+  const owner = browserAgentControlOwners.get(ownerKey);
+  if (owner && (owner.turnId !== control.agentControl.turnId || !owner.active)) throw new Error("The original Browser control owner has retired.");
+  if (!owner) browserAgentControlOwners.set(ownerKey, { turnId: control.agentControl.turnId, active: true });
+  if (!browserSettings.browserEnabled && action !== "discover") throw new Error("Browser control is disabled in Browser settings.");
+  const addSubject = (url, resource) => {
+    const subject = { url, resource, origin: resource === "history" ? "" : normalizeOrigin(url), pageUrl: capture.target?.url || url };
+    subject.decision = capturedBrowserDecision(document, capture, subject);
+    capture.subjects.push(subject);
+  };
+  if (action === "history_search") addSubject("", "history");
+  else if (!["discover", "list_targets", "list_downloads"].includes(action)) {
+    const requestedId = typeof command.target_id === "string" ? command.target_id.trim() : "";
+    const hasPage = requestedId || Array.from(views.values()).some(entry => entry.conversationId === conversationId
+      && entry.windowInstanceId === windowInstanceId);
+    const entry = hasPage ? selectEntry(requestedId, conversationId, windowInstanceId) : null;
+    if (!entry && action !== "navigate") throw new Error("No embedded browser tab is available. Open the browser panel first.");
+    capture.target = entry ? browserPageSnapshot(entry) : { id: `agent_${randomUUID().replaceAll("-", "")}`, newTarget: true };
+    if (action === "navigate") {
+      const url = URL.parse(command.url);
+      capture.workspaceNavigation = !url || url.protocol === "file:";
+      if (capture.workspaceNavigation) {
+        capture.decision = document.defaultOriginPolicy.access === "deny" ? "deny"
+          : document.approvalMode === "neverAsk" ? "allow" : "ask";
+      } else addSubject(command.url, "origin");
+    } else {
+      addSubject(capture.target.url, "origin");
+      if (["allow_download", "set_blob_download_origin"].includes(action)) addSubject(capture.target.url, "download");
+      if (action === "upload_files") {
+        addSubject(capture.target.url, "upload");
+        const chooser = entry.fileChoosers.get(command.file_chooser_id);
+        if (!chooser || chooser.navigationVersion !== entry.navigationVersion || chooser.documentVersion !== entry.documentVersion) {
+          throw new Error("The original file chooser is no longer available. Call wait_for_file_chooser again.");
+        }
+        if (!chooser.isMultiple && command.file_paths.length > 1) throw new Error("The original file chooser does not accept multiple files.");
+        capture.fileChooser = { id: command.file_chooser_id, ...chooser };
+      }
+      if (action === "cdp") {
+        addSubject(capture.target.url, "fullCdp");
+        for (const url of rawCdpSubjectUrls(command.method, command.params)) addSubject(new URL(url, capture.target.url).href, "fullCdp");
+      }
+      if (["webmcp_list_tools", "webmcp_invoke_tool"].includes(action)) addSubject(capture.target.url, "webMcp");
+      if (action === "webmcp_invoke_tool") {
+        const registration = entry.webMcpRegistrations.get(command.registration_id);
+        if (!registration || registration.generation !== entry.webMcpGeneration || registration.pageUrl !== capture.target.url) {
+          throw new Error("The original WebMCP registration changed. Call webmcp_list_tools again.");
+        }
+        capture.siteTool = { ...registration.descriptor, frameToken: registration.frame.frameToken,
+          frameUrl: registration.frameUrl, generation: registration.generation, fingerprint: canonicalJson(registration.descriptor) };
+        if (capture.siteTool.origin !== normalizeOrigin(capture.target.url)) addSubject(capture.siteTool.origin, "webMcp");
+        capture.strictApproval = true;
+      }
+    }
+  }
+  if (capture.subjects.some(subject => subject.decision === "deny")) capture.decision = "deny";
+  else if (capture.strictApproval || capture.subjects.some(subject => subject.decision === "ask")) capture.decision = "ask";
+  return capture;
+}
+
+function admitCapturedBrowserRequest(payload, control) {
+  const capture = control.browserCapture;
+  if (!capture) throw new Error("Browser agent control requires the original captured request before approval.");
+  const owner = browserAgentControlOwners.get(browserAgentControlKey(capture.windowInstanceId, capture.conversationId, capture.agentControl.id));
+  if (!owner?.active || owner.turnId !== capture.agentControl.turnId) throw new Error("The original Browser control owner has retired.");
+  let createdEntry = null, createdPage = null;
+  const selectCapturedEntry = () => {
+    if (!capture.target) return null;
+    const entry = views.get(viewKey(capture.windowInstanceId, capture.target.id));
+    if (capture.target.newTarget && !entry) return null;
+    if (capture.target.newTarget && entry !== createdEntry) throw new Error("The original reserved Browser target already exists.");
+    if (!entry || entry.windowInstanceId !== capture.windowInstanceId || entry.conversationId !== capture.conversationId
+      || entry.view.webContents.isDestroyed() || !capture.target.newTarget && entry.view.webContents.id !== capture.target.webContentsId) {
+      throw new Error("The original Browser page is no longer available.");
+    }
+    return entry;
+  };
+  const assertPermissions = () => {
+    loadBrowserSettings();
+    if (!browserSettings.browserEnabled) throw new Error("Browser control is disabled in Browser settings.");
+    requireWindow(capture.windowInstanceId);
+    if (capture.decision === "deny") throw new Error("Browser Use permissions block this action.");
+    const document = permissionDocument(browserSettings);
+    const subjects = capture.workspaceNavigation ? [...capture.subjects, { url: payload.url, resource: "origin", decision: capture.decision }] : capture.subjects;
+    for (const subject of subjects) {
+      const latest = capturedBrowserDecision(document, capture, subject);
+      if (latest === "deny") throw new Error(`Browser Use permissions block ${subject.resource} for ${subject.url || "browser history"}.`);
+      if (subject.decision === "allow" && latest === "ask") throw new Error("Browser Use permissions changed while this request was pending. Submit the action again for approval.");
+    }
+  };
+  const assertOriginalDocument = () => {
+    assertPermissions();
+    const entry = selectCapturedEntry();
+    if (capture.target?.newTarget) {
+      if (entry && canonicalJson(browserPageSnapshot(entry)) !== canonicalJson(createdPage)) {
+        throw new Error("The original new Browser page changed before navigation was submitted.");
+      }
+    } else if (entry && canonicalJson(browserPageSnapshot(entry)) !== canonicalJson(capture.target)) {
+      throw new Error("The original Browser page changed while this request was pending. Submit the action again.");
+    }
+    return entry;
+  };
+  assertOriginalDocument();
+  if (capture.workspaceNavigation && (!control.navigationAuthorization || control.navigationAuthorization.url !== payload.url)) {
+    throw new Error("Workspace HTML navigation requires the original owned preview authorization.");
+  }
+  const approvedSubjects = capture.subjects;
+  for (const subject of approvedSubjects) if (subject.decision === "ask" && ["origin", "fullCdp"].includes(subject.resource)) {
+    browserUseSessionGrants.set(browserUseGrantKey(capture, subject), true);
+  }
+  const allowsNavigation = ["navigate", "click", "press_key", "evaluate", "cdp", "webmcp_invoke_tool"].includes(payload.action);
+  return { ...control, assertPermissions, assertOriginalDocument, navigationRequests: new Set(), navigationErrors: [],
+    assertAfterDispatch: allowsNavigation ? () => { assertPermissions(); selectCapturedEntry(); } : assertOriginalDocument,
+    onTargetCreated(entry) { createdEntry = entry; createdPage = browserPageSnapshot(entry); },
+    capturedTargetId: capture.target?.id };
+}
+
 async function executeControlCommand(payload = {}, control = {}) {
+  if (control.agentControl) control = admitCapturedBrowserRequest(payload, control);
+  const registered = new Set();
+  const register = entry => {
+    if (!entry || !control.agentControl) return;
+    entry.activeBrowserRequests.set(payload.operation_id, control);
+    registered.add(entry);
+  };
+  const onTargetCreated = control.onTargetCreated;
+  control.onTargetCreated = entry => { onTargetCreated?.(entry); register(entry); };
+  if (control.browserCapture?.target && !control.browserCapture.target.newTarget) register(views.get(viewKey(payload.window_instance_id, control.browserCapture.target.id)));
+  try {
+    const result = await dispatchControlCommand(payload, control);
+    if (control.agentControl && ["navigate", "click", "press_key", "evaluate", "cdp", "webmcp_invoke_tool"].includes(payload.action)) {
+      const ownedPages = new Set([...registered, ...[...views.values()].filter(entry => entry.activeBrowserRequests.get(payload.operation_id) === control)]);
+      await Promise.all([...ownedPages].map(entry => waitForBrowserNavigation(entry, control)));
+    }
+    if (control.navigationRequests) await Promise.all([...control.navigationRequests]);
+    if (control.navigationErrors?.length) throw control.navigationErrors[0];
+    control.assertAfterDispatch?.();
+    return result;
+  } finally {
+    for (const entry of [...views.values(), ...registered]) if (entry.activeBrowserRequests.get(payload.operation_id) === control) entry.activeBrowserRequests.delete(payload.operation_id);
+  }
+}
+
+async function dispatchControlCommand(payload = {}, control = {}) {
   loadBrowserSettings();
   if (!browserSettings.browserEnabled) throw new Error("Browser control is disabled in Browser settings.");
   control.signal?.throwIfAborted();
@@ -1668,30 +1942,122 @@ async function executeControlCommand(payload = {}, control = {}) {
     return { ok: true, action, value: listDownloads().filter(record => record.conversationId === conversationId
       && record.windowInstanceId === windowInstanceId && record.isUserInitiated === false) };
   }
+  if (action === "history_search") return { ok: true, action, value: browserHistory.search({ text: payload.query ?? "", source: payload.source ?? "all" }) };
 
   if (action === "navigate") {
     const url = typeof payload.url === "string" ? payload.url.trim() : "";
-    const requestedTargetId = typeof payload.target_id === "string" ? payload.target_id.trim() : "";
-    let entry;
-    let alreadyNavigated = false;
-    try {
-      entry = selectEntry(requestedTargetId, conversationId, windowInstanceId);
-    } catch (error) {
-      if (requestedTargetId) throw error;
-      const agentTabId = `agent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-      await navigate({ id: agentTabId, url, conversation_id: conversationId, window_instance_id: windowInstanceId }, control);
-      entry = selectEntry(agentTabId, conversationId, windowInstanceId);
-      alreadyNavigated = true;
-    }
-    if (!alreadyNavigated) await navigate({ id: entry.id, url, conversation_id: conversationId, window_instance_id: windowInstanceId }, control);
+    const requestedTargetId = control.capturedTargetId ?? (typeof payload.target_id === "string" ? payload.target_id.trim() : "");
+    const newTarget = control.browserCapture?.target.newTarget || !requestedTargetId
+      && !Array.from(views.values()).some(entry => entry.conversationId === conversationId && entry.windowInstanceId === windowInstanceId);
+    const targetId = newTarget ? requestedTargetId || `agent_${randomUUID().replaceAll("-", "")}`
+      : selectEntry(requestedTargetId, conversationId, windowInstanceId).id;
+    await navigate({ id: targetId, url, conversation_id: conversationId, window_instance_id: windowInstanceId }, control);
+    const entry = selectEntry(targetId, conversationId, windowInstanceId);
     if (control.requestPresentation) emit(entry, "presentation-requested");
     const waitMs = Math.max(0, Math.min(Number(payload.wait_ms) || 0, 5000));
     if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
     return { ok: true, action, target: targetState(entry) };
   }
-  const entry = selectEntry(payload.target_id, conversationId, windowInstanceId);
+  const entry = selectEntry(control.capturedTargetId ?? payload.target_id, conversationId, windowInstanceId);
   claimAgentControl(entry, control);
   const webContents = entry.view.webContents;
+  if (action === "wait_for_file_chooser") {
+    const debuggerApi = browserDebugger(entry);
+    await debuggerApi.sendCommand("Page.enable", {});
+    control.signal?.throwIfAborted();
+    control.assertOriginalDocument?.();
+    let onMessage, onDetach, aborted, timer;
+    const chooser = new Promise((resolve, reject) => {
+      onMessage = (_event, method, params, sessionId) => {
+        if (method !== "Page.fileChooserOpened" || sessionId || !Number.isInteger(params.backendNodeId)) return;
+        resolve(params);
+      };
+      onDetach = () => reject(new Error("The original file chooser debugger detached."));
+      aborted = () => reject(control.signal.reason);
+      debuggerApi.on("message", onMessage);
+      debuggerApi.once("detach", onDetach);
+      control.signal?.addEventListener("abort", aborted, { once: true });
+      timer = setTimeout(() => reject(new Error("Timed out waiting for the original file chooser.")), payload.timeout_ms ?? 5000);
+    });
+    const activate = (async () => {
+        await debuggerApi.sendCommand("Page.setInterceptFileChooserDialog", { enabled: true });
+        control.signal?.throwIfAborted();
+        control.assertOriginalDocument?.();
+        if (payload.selector) {
+          const result = await evaluateInEntry(entry, `(() => { const input = document.querySelector(${scriptValue(payload.selector)}); if (!input) return false; input.click(); return true; })()`, control);
+          if (!result) throw new Error(`Element not found: ${payload.selector}`);
+        }
+      })();
+    try {
+      const [opened] = await Promise.all([chooser, activate]);
+      control.assertOriginalDocument?.();
+      const id = randomUUID();
+      entry.fileChoosers.set(id, { backendNodeId: opened.backendNodeId, isMultiple: opened.mode === "selectMultiple",
+        navigationVersion: entry.navigationVersion, documentVersion: entry.documentVersion });
+      return { ok: true, action, target: targetState(entry), value: { file_chooser_id: id, is_multiple: opened.mode === "selectMultiple" } };
+    } finally {
+      clearTimeout(timer);
+      debuggerApi.removeListener("message", onMessage);
+      debuggerApi.removeListener("detach", onDetach);
+      control.signal?.removeEventListener("abort", aborted);
+      try { await activate; }
+      finally { if (debuggerApi.isAttached()) await debuggerApi.sendCommand("Page.setInterceptFileChooserDialog", { enabled: false }); }
+    }
+  }
+  if (action === "upload_files") {
+    const chooser = entry.fileChoosers.get(payload.file_chooser_id);
+    if (!chooser || canonicalJson({ id: payload.file_chooser_id, ...chooser }) !== canonicalJson(control.browserCapture.fileChooser)) {
+      throw new Error("The original file chooser changed while approval was pending.");
+    }
+    control.assertOriginalDocument();
+    const debuggerApi = browserDebugger(entry);
+    submit();
+    await debuggerApi.sendCommand("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: payload.controller_file_paths });
+    entry.fileChoosers.delete(payload.file_chooser_id);
+    return { ok: true, action, target: targetState(entry), value: { uploaded: payload.file_paths.length } };
+  }
+  if (action === "cdp") {
+    const affected = rawCdpSubjectUrls(payload.method, payload.params);
+    for (const url of affected) {
+      await confirmNavigationUrl(new URL(url, webContents.getURL()).href, conversationId, entry, control);
+      control.assertOriginalDocument();
+    }
+    const debuggerApi = browserDebugger(entry);
+    control.assertOriginalDocument();
+    submit();
+    const value = await debuggerApi.sendCommand(payload.method, payload.params ?? {});
+    return { ok: true, action, target: targetState(entry), value };
+  }
+  if (action === "webmcp_list_tools") {
+    const generation = entry.webMcpGeneration, pageUrl = webContents.getURL();
+    const registrations = new Map();
+    for (const frame of webContents.mainFrame.framesInSubtree) {
+      if (browserUseDecision(permissionDocument(browserSettings), frame.url, "webMcp") === "deny") continue;
+      const frameUrl = frame.url;
+      const tools = await frame.executeJavaScript(webMcpExpression({ action: "list", frameUrl, pageUrl, generation }));
+      control.assertOriginalDocument?.();
+      if (frame.isDestroyed() || frame.detached || frame.url !== frameUrl || entry.webMcpGeneration !== generation) {
+        throw new Error("The original WebMCP frame changed. Call webmcp_list_tools again.");
+      }
+      for (const descriptor of tools) if (browserUseDecision(permissionDocument(browserSettings), descriptor.origin, "webMcp") !== "deny") {
+        registrations.set(descriptor.registration_id, { descriptor, frame, frameUrl, generation, pageUrl });
+      }
+    }
+    entry.webMcpRegistrations = registrations;
+    return { ok: true, action, target: targetState(entry), value: { tools: [...registrations.values()].map(item => item.descriptor) } };
+  }
+  if (action === "webmcp_invoke_tool") {
+    const registration = entry.webMcpRegistrations.get(payload.registration_id), captured = control.browserCapture.siteTool;
+    if (!registration || registration.generation !== entry.webMcpGeneration || registration.frame.frameToken !== captured.frameToken
+      || canonicalJson(registration.descriptor) !== captured.fingerprint || registration.frame.url !== captured.frameUrl) {
+      throw new Error("The original WebMCP registration changed. Call webmcp_list_tools again.");
+    }
+    control.assertOriginalDocument();
+    submit();
+    const value = await registration.frame.executeJavaScript(webMcpExpression({ action: "invoke", frameUrl: registration.frameUrl,
+      generation: registration.generation, registrationId: payload.registration_id, input: payload.input, timeoutMs: payload.timeout_ms }));
+    return { ok: true, action, target: targetState(entry), value };
+  }
   if (action === "allow_download") {
     if (!control.agentControl) throw new Error("Download authorization requires the original authenticated agent control.");
     const url = payload.url;
@@ -1726,7 +2092,7 @@ async function executeControlCommand(payload = {}, control = {}) {
     }
     const frame = webContents.mainFrame;
     const navigationVersion = entry.navigationVersion;
-    const debuggerApi = downloadDebugger(entry);
+    const debuggerApi = browserDebugger(entry);
     await debuggerApi.sendCommand("Page.enable", {});
     const { frameTree } = await debuggerApi.sendCommand("Page.getFrameTree", {});
     control.signal?.throwIfAborted();
@@ -1918,7 +2284,7 @@ function closeEntry(entry) {
   dismissGuestPermissions(entry);
   entry.agentControls.clear();
   entry.allowedDownload = null;
-  closeDownloadDebugger(entry);
+  closeBrowserDebugger(entry);
   for (const complete of Array.from(entry.captureWaiters)) {
     complete(null, new Error("Browser tab closed before screenshot presentation completed."));
   }
@@ -1967,6 +2333,7 @@ function close(payload = {}) {
 function closeConversation(conversationId, windowInstanceId) {
   const owner = requireConversationId(conversationId);
   requireWindow(windowInstanceId);
+  clearBrowserOwnerPermissions(windowInstanceId, owner);
   for (const [id, request] of pendingNavigations) {
     if (request.conversationId === owner && request.windowInstanceId === windowInstanceId) pendingNavigations.delete(id);
   }
@@ -1998,12 +2365,14 @@ function transferOwner(fromOwner, toOwner, windowInstanceId) {
 }
 
 function disposeAll() {
+  clearBrowserOwnerPermissions();
   pendingNavigations.clear();
   for (const entry of Array.from(views.values())) closeEntry(entry);
   activeViewIds.clear();
 }
 
 function releaseWindow(windowInstanceId) {
+  clearBrowserOwnerPermissions(windowInstanceId);
   for (const [key, request] of pendingNavigations) {
     if (request.windowInstanceId === windowInstanceId) pendingNavigations.delete(key);
   }
@@ -2015,6 +2384,7 @@ function releaseWindow(windowInstanceId) {
 
 module.exports = {
   init,
+  captureControlRequest,
   create,
   activate,
   setBounds,

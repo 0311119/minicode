@@ -393,7 +393,7 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
         projected["mcpSource"] = {
             "server": mcp_source["server"], "tool": mcp_source["tool"],
             "result_meta": {key: deepcopy(mcp_source["result_meta"][key]) for key in
-                ("openai/resourceActivities", "openai/toolSource") if key in mcp_source["result_meta"]},
+                ("openai/resourceActivities", "openai/toolSource", "codex/toolSurface") if key in mcp_source["result_meta"]},
         }
         if isinstance(mcp_source.get("plugin_id"), str):
             projected["mcpSource"]["plugin_id"] = mcp_source["plugin_id"]

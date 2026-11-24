@@ -141,6 +141,10 @@ class _EmptyTurnSnapshot:
     def turn_environments(self):
         return ()
 
+    def primary(self):
+        # No attached host means native CUA selection keeps the configured server.
+        return None
+
     def captured_environments(self):
         return {}
 

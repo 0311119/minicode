@@ -5,6 +5,9 @@ import asyncio
 import pytest
 
 import backend.tools.browser_control_tool as browser
+import backend.tools.embedded_browser_service as embedded_browser
+from backend.agent.run_context import RunContext
+from backend.tests.browser_tool_fixture import browser_capture_result, execute_captured_browser
 from backend.permissions.context import PermissionContext, ToolExecutionContext
 from backend.tools.browser_support import _CDPSession, browser_deadline, browser_submission
 
@@ -109,6 +112,9 @@ async def test_embedded_interrupt_retains_remote_owner_until_observed_completion
 
         async def post(self, url, *, headers, json):
             calls.append((url, json, self.timeout))
+            if url.endswith("/capture"):
+                import httpx
+                return httpx.Response(200, json=browser_capture_result(json))
             if url.endswith("/command"):
                 started.set()
                 await asyncio.Event().wait()
@@ -119,10 +125,11 @@ async def test_embedded_interrupt_retains_remote_owner_until_observed_completion
 
     monkeypatch.setenv("MINICODE_EMBEDDED_BROWSER_ENDPOINT", "http://127.0.0.1:43123")
     monkeypatch.setattr(browser.httpx, "AsyncClient", Client)
-    monkeypatch.setattr(browser, "BROWSER_OPERATION_SECONDS", 0.02 if interrupt == "timeout" else 30)
+    monkeypatch.setattr(embedded_browser, "BROWSER_OPERATION_SECONDS", 0.02 if interrupt == "timeout" else 30)
     context = ToolExecutionContext(permission=PermissionContext(), conversation_id="owner", tool_call_id="browser-call",
-        metadata={"window_instance_id": "fixture-window"}, window_binding_token="fixture-binding")
-    task = asyncio.create_task(browser.BrowserControlTool().execute({"action": "evaluate", "expression": "fixture"}, context))
+        metadata={"window_instance_id": "fixture-window"}, window_binding_token="fixture-binding",
+        turn_id="original-turn", run_context=RunContext())
+    task = asyncio.create_task(execute_captured_browser({"action": "evaluate", "expression": "fixture"}, context))
     await started.wait()
     try:
         if interrupt == "cancelled":
@@ -136,8 +143,10 @@ async def test_embedded_interrupt_retains_remote_owner_until_observed_completion
             receipt = result.cleanup_receipt
         assert receipt["pending"] == 1 and not receipt["completed"]
         assert context.pending_cleanup_tasks
-        submitted_id = calls[0][1]["operation_id"]
-        assert all(call[1]["operation_id"] == submitted_id for call in calls)
+        assert calls[0][0].endswith("/capture")
+        operation_calls = [call for call in calls if not call[0].endswith("/capture")]
+        submitted_id = operation_calls[0][1]["operation_id"]
+        assert all(call[1]["operation_id"] == submitted_id for call in operation_calls)
         assert all(call[1]["window_instance_id"] == "fixture-window" for call in calls)
         assert all(call[1]["window_binding_token"] == "fixture-binding" for call in calls)
         assert calls[0][2] is not None

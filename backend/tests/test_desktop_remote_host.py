@@ -57,13 +57,20 @@ class _Attachment:
                     lower = {key.lower(): value for key, value in headers.items()}
                     if len(content) != int(lower.get("content-length", "0")):
                         continue
-                    assert lower["authorization"] == "Bearer " + self.ready["bridge_token"]
-                    assert head.split(b"\r\n")[0] == b"POST /v1/window-binding HTTP/1.1"
-                    binding = json.loads(content)
-                    expected = self.windows.get(binding["window_instance_id"])
-                    accepted = expected == binding
-                    payload = json.dumps({"ok": accepted}).encode()
-                    response = (f"HTTP/1.1 {'200 OK' if accepted else '403 Forbidden'}\r\nContent-Type: application/json\r\n"
+                    request_line = head.split(b"\r\n")[0]
+                    if request_line == b"GET /v1/health HTTP/1.1":
+                        # Native CUA selection probes the embedded browser over the same bridge.
+                        payload = json.dumps({"browserEnabled": False}).encode()
+                        status = "200 OK"
+                    else:
+                        assert lower["authorization"] == "Bearer " + self.ready["bridge_token"]
+                        assert request_line == b"POST /v1/window-binding HTTP/1.1"
+                        binding = json.loads(content)
+                        expected = self.windows.get(binding["window_instance_id"])
+                        accepted = expected == binding
+                        payload = json.dumps({"ok": accepted}).encode()
+                        status = "200 OK" if accepted else "403 Forbidden"
+                    response = (f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
                         f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode() + payload
                     await self.send({"type": "data", "id": frame["id"], "data": base64.b64encode(response).decode()})
                     await self.send({"type": "end", "id": frame["id"]})

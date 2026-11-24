@@ -4,6 +4,7 @@ const crypto = require("node:crypto");
 const http = require("node:http");
 const { TextDecoder } = require("node:util");
 const { bridgeBindTarget } = require("./backend-host-contract");
+const { createBrowserCaptureSigner } = require("./browser-command-capture");
 
 let manager = null;
 let voiceManager = null;
@@ -19,8 +20,10 @@ let configuredEndpoint = "";
 const inFlight = new Set();
 const operations = new Map();
 const remoteHosts = new Map();
+let captureSigner = createBrowserCaptureSigner();
 
 function init(deps = {}) {
+  captureSigner = createBrowserCaptureSigner();
   manager = deps.manager || null;
   voiceManager = deps.voiceManager || null;
   if (typeof deps.getWindowRecordByInstanceId === "function") getWindowRecordByInstanceId = deps.getWindowRecordByInstanceId;
@@ -97,18 +100,81 @@ function operationReceipt(operation) {
 function createOperation(id, owner, windowInstanceId, windowBindingToken) {
   const operation = { id, owner, windowInstanceId, windowBindingToken, controller: new AbortController(), started: false,
     remoteHostId: getWindowRecordByInstanceId(windowInstanceId)?.remoteHostId || null,
-    submitted: false, settled: false, status: "queued", reason: "", promise: null };
+    submitted: false, settled: false, status: "queued", reason: "", promise: null,
+    approvals: new Map(), waiters: new Set(), timer: null, remainingMs: 0, deadlineMs: 0, result: null };
   operations.set(id, operation);
   return operation;
 }
 
 function cancelOperation(operation, reason) {
+  // Completion and the first cancellation own the receipt. A remaining timer
+  // must not relabel a window close or a user stop as a later timeout.
+  if (operation.settled || operation.controller.signal.aborted) return;
+  clearTimeout(operation.timer);
+  operation.timer = null;
   operation.reason = reason;
   operation.controller.abort(new Error(`Browser operation ${reason}.`));
   if (!operation.started) {
     operation.settled = true;
     operation.status = reason;
   }
+  notifyOperation(operation);
+}
+
+function notifyOperation(operation) {
+  for (const resolve of operation.waiters) resolve();
+  operation.waiters.clear();
+}
+
+function startOperationTimer(operation) {
+  operation.deadlineMs = Date.now() + operation.remainingMs;
+  operation.timer = setTimeout(() => cancelOperation(operation, "timeout"), operation.remainingMs);
+}
+
+async function requestBrowserApproval(operation, subject) {
+  operation.controller.signal.throwIfAborted();
+  if (operation.settled) throw new Error("The original executing Browser approval owner has completed.");
+  if (operation.approvals.size === 0) {
+    operation.remainingMs = Math.max(1, operation.deadlineMs - Date.now());
+    clearTimeout(operation.timer);
+    operation.timer = null;
+  }
+  const id = crypto.randomUUID();
+  let rejectRequest;
+  const decision = new Promise((resolve, reject) => {
+    rejectRequest = reject;
+    operation.approvals.set(id, { id, subject, resolve });
+  });
+  const cancelled = () => rejectRequest(operation.controller.signal.reason);
+  operation.controller.signal.addEventListener("abort", cancelled, { once: true });
+  notifyOperation(operation);
+  try { return await decision; }
+  finally {
+    operation.controller.signal.removeEventListener("abort", cancelled);
+    operation.approvals.delete(id);
+    if (operation.approvals.size === 0 && !operation.controller.signal.aborted && !operation.settled) startOperationTimer(operation);
+  }
+}
+
+function operationResponse(operation) {
+  const receipt = operationReceipt(operation);
+  if (operation.controller.signal.aborted && !operation.settled) return { ok: false, status: operation.reason,
+    error: `Browser operation ${operation.reason}; submitted page actions may still complete.`, cleanup_receipt: receipt };
+  if (operation.settled) return { ...(operation.result || { ok: true }), cleanup_receipt: receipt };
+  const approval = operation.approvals.values().next().value;
+  return { ok: true, status: "approval_required", browser_approval: { id: approval.id, subject: approval.subject }, cleanup_receipt: receipt };
+}
+
+async function waitForOperation(operation, response) {
+  const disconnected = () => { if (!response.writableEnded) cancelOperation(operation, "cancelled"); };
+  response.once("close", disconnected);
+  try {
+    if (response.destroyed) disconnected();
+    while (!operation.settled && operation.approvals.size === 0 && !operation.controller.signal.aborted) {
+      await new Promise(resolve => operation.waiters.add(resolve));
+    }
+    return operationResponse(operation);
+  } finally { response.off("close", disconnected); }
 }
 
 function ownedOperation(payload) {
@@ -153,7 +219,7 @@ function backendAgentControl(payload, operationId) {
   return { id, turnId };
 }
 
-async function executeOwnedCommand(payload, response) {
+async function executeOwnedCommand(payload, response, remoteHostId) {
   const id = payload.operation_id || crypto.randomUUID();
   const existing = ownedOperation({ ...payload, operation_id: id });
   if (existing) return { ok: false, status: existing.status,
@@ -163,8 +229,16 @@ async function executeOwnedCommand(payload, response) {
   // option. Renderer/manual navigation payloads never become authority.
   const navigationAuthorization = backendNavigationAuthorization(payload);
   const agentControl = backendAgentControl(payload, id);
+  const browserCapture = captureSigner.verify(payload.browser_request_capture, payload, remoteHostId);
   const operation = createOperation(id, payload.conversation_id, payload.window_instance_id, payload.window_binding_token);
   operation.agentControl = agentControl;
+  const timeoutMs = payload.operation_timeout_ms ?? 30000;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 30000) {
+    cancelOperation(operation, "cancelled");
+    throw new Error("operation_timeout_ms must be between 1 and 30000.");
+  }
+  operation.remainingMs = timeoutMs;
+  startOperationTimer(operation);
   operation.promise = Promise.resolve().then(async () => {
     operation.controller.signal.throwIfAborted();
     operation.started = true;
@@ -173,47 +247,27 @@ async function executeOwnedCommand(payload, response) {
       signal: operation.controller.signal,
       navigationAuthorization,
       agentControl,
+      browserCapture,
+      requestBrowserApproval: subject => requestBrowserApproval(operation, subject),
       requestPresentation: true,
       onSubmitted() { operation.submitted = true; },
     });
   }).then((result) => {
     operation.status = result?.ok === false ? "failed" : "completed";
+    operation.result = result;
     return result;
   }, (error) => {
     operation.status = operation.controller.signal.aborted ? operation.reason : "failed";
-    return { ok: false, status: operation.status, error: error instanceof Error ? error.message : String(error) };
+    operation.result = { ok: false, status: operation.status, error: error instanceof Error ? error.message : String(error) };
+    return operation.result;
   }).finally(() => {
+    clearTimeout(operation.timer);
     operation.settled = true;
+    notifyOperation(operation);
     operation.promise = null;
     if (!accepting) operations.delete(id);
   });
-  const timeoutMs = payload.operation_timeout_ms ?? 30000;
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 30000) {
-    cancelOperation(operation, "cancelled");
-    throw new Error("operation_timeout_ms must be between 1 and 30000.");
-  }
-  const timer = setTimeout(() => cancelOperation(operation, "timeout"), timeoutMs);
-  if (response.destroyed) cancelOperation(operation, "cancelled");
-  const disconnected = () => { if (!response.writableEnded) cancelOperation(operation, "cancelled"); };
-  response.once("close", disconnected);
-  const signal = operation.controller.signal;
-  let aborted;
-  const interrupted = new Promise((resolve) => {
-    aborted = () => resolve({ ok: false, status: operation.reason,
-      error: `Browser operation ${operation.reason}; submitted page actions may still complete.`,
-      cleanup_receipt: operationReceipt(operation) });
-    signal.addEventListener("abort", aborted, { once: true });
-    if (signal.aborted) aborted();
-  });
-  try {
-    const result = await Promise.race([operation.promise, interrupted]);
-    return { ...result, cleanup_receipt: operationReceipt(operation) };
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener("abort", aborted);
-    response.off("close", disconnected);
-    if (operation.settled) operation.promise = null;
-  }
+  return waitForOperation(operation, response);
 }
 
 async function handleRequest(request, response) {
@@ -226,7 +280,7 @@ async function handleRequest(request, response) {
   if (request.method === "GET" && request.url === "/v1/health") {
     return sendJson(response, 200, { ok: true, browser: "MiniCode Embedded Browser", browserEnabled: manager.getBrowserSettings("").browserEnabled });
   }
-  if (request.method !== "POST" || !["/v1/command", "/v1/operation", "/v1/window-binding", "/v1/session-control", "/v1/voice-control"].includes(request.url)) {
+  if (request.method !== "POST" || !["/v1/capture", "/v1/command", "/v1/operation", "/v1/window-binding", "/v1/session-control", "/v1/voice-control"].includes(request.url)) {
     return sendJson(response, 404, { ok: false, error: "Not found" });
   }
   try {
@@ -280,16 +334,16 @@ async function handleRequest(request, response) {
       if (payload.action === "cancel") {
         operation ||= createOperation(payload.operation_id, payload.conversation_id, payload.window_instance_id, payload.window_binding_token);
         cancelOperation(operation, payload.reason === "timeout" ? "timeout" : "cancelled");
+      } else if (payload.action === "approval") {
+        const approval = operation?.approvals.get(payload.browser_approval_id);
+        if (!approval || typeof payload.accepted !== "boolean") throw new Error("The original Browser origin approval is no longer pending.");
+        operation.approvals.delete(approval.id);
+        approval.resolve(payload.accepted);
       } else if (!["status", "wait"].includes(payload.action)) {
         throw new Error("Unsupported browser operation control.");
       }
       if (!operation) return sendJson(response, 404, { ok: false, error: "Browser operation not found." });
-      if (payload.action === "wait" && operation.promise && !response.destroyed) {
-        let disconnected;
-        const closed = new Promise((resolve) => { disconnected = resolve; response.once("close", resolve); });
-        try { await Promise.race([operation.promise, closed]); }
-        finally { response.off("close", disconnected); }
-      }
+      if (["wait", "approval"].includes(payload.action)) return sendJson(response, 200, await waitForOperation(operation, response));
       return sendJson(response, 200, { ok: true, cleanup_receipt: operationReceipt(operation) });
     }
     if (remote && ["navigate", "allow_download"].includes(payload.action) && /^https?:/i.test(payload.url || "")) {
@@ -299,7 +353,12 @@ async function handleRequest(request, response) {
         ...(authorization ? { navigation_authorization: { ...authorization,
           url: await host.mapUrl(authorization.url), preview_url: await host.mapUrl(authorization.preview_url) } } : {}) };
     }
-    const result = await executeOwnedCommand(payload, response);
+    if (request.url === "/v1/capture") {
+      const captured = manager.captureControlRequest(payload, { agentControl: backendAgentControl(payload) });
+      const capture = captureSigner.issue({ ...captured, remoteHostId, windowBindingToken: payload.window_binding_token });
+      return sendJson(response, 200, { ok: true, capture, decision: captured.decision, siteTool: captured.siteTool });
+    }
+    const result = await executeOwnedCommand(payload, response, remoteHostId);
     return sendJson(response, result?.ok === false ? 400 : 200, result || { ok: true });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

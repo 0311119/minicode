@@ -638,6 +638,7 @@ class ThinkingDeltaData(TypedDict, total=False):
 
 
 class ToolCallData(TypedDict, total=False):
+    mcp_source: dict[str, Any]
     mcp_app_resource_uri: str
     mcp_app_ui: dict[str, Any]
     id: str

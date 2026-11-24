@@ -5,6 +5,14 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const testDirectories = [];
+function makeTestDirectory(prefix) {
+  const directory = fs.mkdtempSync(prefix);
+  testDirectories.push(directory);
+  return directory;
+}
+test.after(() => { for (const directory of testDirectories) fs.rmSync(directory, { recursive: true, force: true }); });
+const { browserUseDocument, browserUseSettings } = require("./tests/browser-use-fixtures");
 const {
   availableDownloadPathIn,
   assertNavigationUrl,
@@ -164,12 +172,12 @@ test("embedded browser settings normalize origins and supported permissions", ()
     downloadPolicy: "allow",
     downloadDirectory: null,
     browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false,
-    sitePermissions: { "https://example.com": ["media"] },
+    sitePermissions: { "https://example.com": ["media"] }, browserUse: browserUseDocument(),
   });
 });
 
 test("embedded browser settings persist per origin", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-browser-settings-"));
+  const root = makeTestDirectory(path.join(os.tmpdir(), "minicode-browser-settings-"));
   const settingsFile = path.join(root, "browser-settings.json");
   init({ browserSettingsPath: settingsFile });
 
@@ -180,6 +188,7 @@ test("embedded browser settings persist per origin", () => {
     downloadPolicy: "allow",
     downloadDirectory: null,
     browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false,
+    browserUse: browserUseSettings(),
     origin: "https://example.com",
     permissions: ["notifications"],
   });
@@ -190,7 +199,7 @@ test("embedded browser settings persist per origin", () => {
 });
 
 test("browser settings publish only after the settings file is committed", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-browser-save-failure-"));
+  const root = makeTestDirectory(path.join(os.tmpdir(), "minicode-browser-save-failure-"));
   const settingsFile = path.join(root, "browser-settings.json");
   init({ browserSettingsPath: settingsFile });
   setBrowserSettings({ downloadPolicy: "ask" });
@@ -202,13 +211,14 @@ test("browser settings publish only after the settings file is committed", (t) =
   assert.deepEqual(getBrowserSettings("https://example.com"), {
     browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false,
     downloadDirectory: null,
-    downloadPolicy: "ask", origin: "https://example.com", permissions: ["notifications"],
+    downloadPolicy: "ask", browserUse: browserUseSettings(),
+    origin: "https://example.com", permissions: ["notifications"],
   });
   assert.equal(fs.readFileSync(settingsFile, "utf8"), stored);
 });
 
 test("allowed downloads never overwrite an existing filename", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-browser-download-"));
+  const root = makeTestDirectory(path.join(os.tmpdir(), "minicode-browser-download-"));
   fs.writeFileSync(path.join(root, "report.pdf"), "one");
   fs.writeFileSync(path.join(root, "report (1).pdf"), "two");
 

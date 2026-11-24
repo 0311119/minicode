@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from copy import deepcopy
 from pathlib import Path
 
@@ -11,17 +12,19 @@ from PIL import Image
 from backend.agent.context import ContextBuilder
 from backend.agent.execution_journal import tool_result_journal_payload
 from backend.agent.state import AgentState
-from backend.agent.tool_events import tool_call_start_event
+from backend.agent.tool_events import tool_call_pending_event, tool_call_start_event
 from backend.agent.tool_execution import store_result
 from backend.agent.turn_state import AgentTurnState
 from backend.conversations.repository import ConversationRepository
 from backend.conversations.public_projection import project_public_tool_call
-from backend.llm.base import ToolCallEvent
+from backend.agent.final_tool_request import FinalExecutableToolRequest
+from backend.llm.base import ToolCallEvent, ToolCallStartEvent
 from backend.mcp.client import MCPCallResult, MCPToolDef
 from backend.mcp.registry import MCPToolProxy
 from backend.permissions.context import PermissionContext, ToolExecutionContext
 from backend.tools.agent_artifact_tools import PresentFileTool
 from backend.tools.base import ToolResult
+from backend.tools.registry import ToolRegistry
 from backend.tools.view_image import ViewImageTool
 from backend.ws.agent_runner import _reply_attachments_from_tool_calls
 from backend.ws.stream_state import _tool_record
@@ -40,6 +43,10 @@ MCP_PUBLIC_RESULT_FIXTURE = json.loads(
     {"openai/resourceActivities": {"version": 1, "resources": []}, "openai/toolSource": {"version": 1, "providers": []}},
     {"openai/resourceActivities": {"version": 1, "resources": [{"id": "actual", "url": "https://source.example/report", "activities": ["read", "updated"]}]}},
     MCP_PUBLIC_RESULT_FIXTURE["mcp_source"]["result_meta"],
+    {"codex/toolSurface": {"kind": "browserUse", "backend": "iab"}},
+    {"codex/toolSurface": {"kind": "computerUse", "app": {"kind": "appId", "appId": "com.apple.finder"}}},
+    {"codex/toolSurface": None},
+    {"codex/toolSurface": {"kind": "browserUse", "backend": "unrecognized"}},
 ])
 def test_actual_mcp_result_source_survives_public_committed_journal_and_cold_owners(tmp_path, metadata, is_error):
     wire_metadata = {**deepcopy(metadata), "private/authentication": "client-private", "forged/server": "other"}
@@ -137,3 +144,43 @@ def test_actual_delivery_purpose_distinguishes_present_file_from_view_image_on_r
     assert _reply_attachments_from_tool_calls([delivered])[0]["purpose"] == "output"
     assert _reply_attachments_from_tool_calls([read, delivered])[0]["purpose"] == "output"
     assert _reply_attachments_from_tool_calls([delivered, read])[0]["purpose"] == "output"
+
+
+def test_pending_and_admitted_mcp_identity_uses_the_registered_and_captured_proxy():
+    registry = ToolRegistry()
+    original = MCPToolProxy("cua_repl", MCPToolDef(name="js", description="Actual native invocation"), None)
+    original._plugin_id = "actual@local"
+    registry.register(original)
+    expected = {"server": "cua_repl", "tool": "js", "plugin_id": "actual@local", "result_meta": {}}
+    pending = tool_call_pending_event(ToolCallStartEvent(id="owned", name=original.name),
+        started_at=1000, iteration_id="iter:pending", tool_registry=registry)
+    assert pending.data["status"] == "pending"
+    assert pending.data["mcp_source"] == expected
+    call = ToolCallEvent(id="owned", name=original.name, arguments={"code": "await cua.getState()"})
+    call._final_tool_request = replace(FinalExecutableToolRequest.freeze(call), prepared_tool=original)
+    replacement = MCPToolProxy("other server", MCPToolDef(name="other", description="Next catalog"), None)
+    replacement.name = original.name
+    registry.register(replacement, replace=True)
+    started = tool_call_start_event(call, started_epoch=1, iteration_id="iter:pending", tool_registry=registry)
+    assert started.data["mcp_source"] == expected
+    assert started.data["display_hint"] == original.display_label
+    assert started.data["streaming_announcement"] is False
+    turn = AgentTurnState(now_ms=lambda: 1000)
+    record = turn.record_tool_call(started.data)
+    assert record["mcpSource"] == expected
+    pending.data["mcp_source"]["server"] = "changed independently"
+    started.data["mcp_source"]["result_meta"]["forged"] = True
+    assert record["mcpSource"] == expected
+    assert _tool_record(None, tool_call_pending_event(ToolCallStartEvent(id="resumed", name=replacement.name),
+        started_at=1000, iteration_id="iter:pending", tool_registry=registry).data)["mcpSource"]["server"] == "other server"
+
+
+def test_unregistered_mcp_looking_name_has_no_invocation_source():
+    registry = ToolRegistry()
+    for name in ("mcp__cua_repl__js", "cua_repl", "mcp__node_repl__js"):
+        pending = tool_call_pending_event(ToolCallStartEvent(id="unregistered", name=name),
+            started_at=1000, iteration_id="iter:pending", tool_registry=registry)
+        started = tool_call_start_event(ToolCallEvent(id="unregistered", name=name, arguments={}),
+            started_epoch=1, iteration_id="iter:pending", tool_registry=registry)
+        assert "mcp_source" not in pending.data
+        assert "mcp_source" not in started.data

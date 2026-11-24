@@ -245,6 +245,7 @@ class TurnIterationRuntime:
         base_policy = self.active_toolset_policy_factory(
             permission_context=self.tool_context.permission,
         )
+        requested_policy = base_policy
         active_policy = effective_toolset_policy(
             realtime_service=active_realtime_service(self.tool_context),
             model_execution=snapshot,
@@ -314,6 +315,13 @@ class TurnIterationRuntime:
         mcp_manager = run_context.mcp_manager
         if not active_policy.code_mode_only and (mcp_manager is None or not mcp_manager.has_enabled_servers()):
             active_policy = active_policy.with_disabled_tools({"list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"})
+        permission_decisions: dict[str, Any] = {}
+        from backend.mcp.cua_selection import cua_owns_default_browser_catalog
+
+        if cua_owns_default_browser_catalog(self.tool_registry, requested_policy=requested_policy,
+                active_policy=active_policy, permission_checker=self.permission_checker,
+                permission_context=self.tool_context.permission, permission_decisions=permission_decisions):
+            active_policy = active_policy.with_disabled_tools({"browser_control"})
         # The execution boundary reads the policy from metadata as well as
         # the schema builder.  Publish the *final* policy after deferred tools
         # have been activated; writing the pre-activation value here would let
@@ -330,7 +338,6 @@ class TurnIterationRuntime:
         )
         # Both projections describe one synchronous preparation boundary.
         # Reuse its permission decisions without retaining them across steps.
-        permission_decisions: dict[str, Any] = {}
         if (schema_key != self._base_schema_key
                 or self.tool_context.permission is not self._base_schema_permission):
             self._base_schemas = self.tool_registry.get_schemas(

@@ -984,9 +984,9 @@ class MCPServerManager:
                             plugin_server_name=str(name),
                             resolve_placeholders=not agent_plugin,
                         )
-                        from backend.mcp.cua_repl import is_computer_cua_declaration
+                        from backend.mcp.cua_repl import is_cua_declaration
 
-                        if is_computer_cua_declaration(str(name), config.env):
+                        if is_cua_declaration(str(name), config.env):
                             config = replace(config, name="cua_repl", plugin_id=plugin_id,
                                 plugin_server_name=str(name), config_path=str(manifest_path))
                         configs.append(config)

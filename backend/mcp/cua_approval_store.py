@@ -32,7 +32,9 @@ class NativeAppApprovalStore:
 
     def grant(self, identity):
         record = {"app_id": identity["app_id"], "display_name": identity["name"],
-            "icon_data_url": identity.get("icon_data_url"), "executable": identity["executable"], "aumid": identity["aumid"]}
+            "icon_data_url": identity.get("icon_data_url"), "executable": identity["executable"], "aumid": identity.get("aumid")}
+        if "bundle_id" in identity:
+            record["bundle_id"] = identity["bundle_id"]
         with file_mutation_locks([self.path]):
             document = self._read()
             document["apps"][record["app_id"]] = record

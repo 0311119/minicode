@@ -9,7 +9,7 @@ from backend.agent.state import AgentState
 from backend.agent.tool_projection import projection_for_tool
 from backend.agent.tool_runtime import tool_is_idempotent, tool_side_effect_kind
 from backend.agent.tool_stream_tracker import StreamingToolStatus, StreamingToolTracker
-from backend.agent.final_tool_request import canonical_tool_request_digest
+from backend.agent.final_tool_request import canonical_tool_request_digest, executable_tool_for_call
 from backend.agent.command_actions import command_actions_for_tool
 from backend.llm.base import ToolCallEvent, ToolCallStartEvent
 from backend.tools.base import ToolResult
@@ -70,7 +70,8 @@ def tool_call_pending_event(
         phase="tool",
     )
     event.data["streaming_announcement"] = True
-    _append_registered_app_metadata(event, start.name, tool_registry)
+    tool = tool_registry.get_tool(start.name) if tool_registry is not None else None
+    _append_registered_mcp_metadata(event, tool)
     return event
 
 
@@ -241,7 +242,7 @@ def tool_call_start_event(
         command_actions=command_actions_for_tool(tc.name, tc.arguments, workspace_root),
     )
     event.data["streaming_announcement"] = False
-    _append_registered_app_metadata(event, tc.name, tool_registry)
+    _append_registered_mcp_metadata(event, executable_tool_for_call(tc, tool_registry))
     request = getattr(tc, "_final_tool_request", None)
     if request is not None and request.exec_policy is not None:
         presentation = getattr(tc, "_command_presentation", None)
@@ -267,9 +268,11 @@ def tool_call_start_event(
     return event
 
 
-def _append_registered_app_metadata(event: AgentEvent, tool_name: str, registry: ToolRegistry | None) -> None:
+def _append_registered_mcp_metadata(event: AgentEvent, tool: Any) -> None:
     from backend.mcp.registry import MCPToolProxy
 
-    tool = registry.get_tool(tool_name) if registry is not None else None
-    if isinstance(tool, MCPToolProxy) and tool.app_declaration is not None:
-        event.data.update(tool.app_declaration.public_fields())
+    if isinstance(tool, MCPToolProxy):
+        event.data["mcp_source"] = tool.invocation_source()
+        event.data["display_hint"] = tool.display_label
+        if tool.app_declaration is not None:
+            event.data.update(tool.app_declaration.public_fields())

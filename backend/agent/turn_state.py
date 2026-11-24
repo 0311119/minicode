@@ -374,6 +374,7 @@ class AgentTurnState:
                 record[target_key] = str(data.get(source_key) or '')
         existing = self._find_tool_call_record(tool_id, data)
         for source_key, target_key in (
+            ('mcp_source', 'mcpSource'),
             ('streaming_announcement', 'streamingAnnouncement'),
             ('command_presentation', 'commandPresentation'),
             ('execution_started_at', 'executionStartedAt'),

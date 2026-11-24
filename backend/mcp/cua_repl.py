@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
+import anyio
 from mcp.client.stdio import get_default_environment
 
 from backend.mcp.node_repl import NodeReplCompanions, NodeReplMCPClient, _Companion, _env_policy
@@ -25,15 +26,24 @@ SOURCE_PREFIX = "builtin:cua_repl:"
 _HOST_SCRIPT = Path(__file__).with_name("computer_use_host.mjs")
 
 
+def is_cua_declaration(name, env) -> bool:
+    from backend.mcp.native_cua_runtime import NATIVE_PROVIDERS
+
+    surfaces = {value.strip() for value in env.get("CUA_REPL_ENABLED_SURFACES", "").split(",")}
+    configured = name == "cua_repl" and bool(surfaces & {"computer", "browser"})
+    provider = env.get("MINICODE_CUA_PROVIDER", "installed-source")
+    if configured and provider not in ("installed-source", *NATIVE_PROVIDERS):
+        raise ValueError("Unknown MINICODE_CUA_PROVIDER; select installed-source, minicode-win32, minicode-macos or minicode-native explicitly")
+    return configured and (provider in NATIVE_PROVIDERS or "computer" in surfaces)
+
+
 def is_computer_cua_declaration(name, env) -> bool:
-    configured = name == "cua_repl" and "computer" in env.get("CUA_REPL_ENABLED_SURFACES", "").split(",")
-    if configured and env.get("MINICODE_CUA_PROVIDER", "installed-source") not in {"installed-source", "minicode-win32"}:
-        raise ValueError("Unknown MINICODE_CUA_PROVIDER; select installed-source or minicode-win32 explicitly")
-    return configured
+    return is_cua_declaration(name, env) and "computer" in {
+        value.strip() for value in env.get("CUA_REPL_ENABLED_SURFACES", "").split(",")}
 
 
 def is_configured_cua(config) -> bool:
-    return is_computer_cua_declaration(config.name, config.env)
+    return is_cua_declaration(config.name, config.env)
 
 
 def plugin_cua_declaration(manager, plugin, *, config_stack=None):
@@ -191,9 +201,15 @@ class CuaReplMCPClient(NodeReplMCPClient):
             requires_read_only_tools=False):
         from backend.mcp.native_cua_runtime import is_native_cua
         self.native = is_native_cua(config)
+        self._invocation_lock = asyncio.Lock()
         self.runtime = None if self.native else CuaRuntime.selected(config)
-        from backend.mcp.cua_approval_store import native_approval_home
-        self.home = native_approval_home() if self.native else agent_runtime_root() / "computer-use"
+        self.computer_enabled = "computer" in {value.strip()
+            for value in config.env.get("CUA_REPL_ENABLED_SURFACES", "").split(",")}
+        if self.native and self.computer_enabled:
+            from backend.mcp.cua_approval_store import native_approval_home
+            self.home = native_approval_home()
+        else:
+            self.home = None if self.native else agent_runtime_root() / "computer-use"
         self.host = None
         super().__init__(config, attachment, network, on_disconnect=on_disconnect,
             on_tools_changed=on_tools_changed, feature_flags=feature_flags,
@@ -202,6 +218,18 @@ class CuaReplMCPClient(NodeReplMCPClient):
 
     def _tool_request_timeout_seconds(self, params):
         return super()._tool_request_timeout_seconds(params) + 300
+
+    def _executor_cua_host_request_handler(self):
+        return self._request_cua_browser_host if self.native else None
+
+    async def _request_cua_browser_host(self, params, cancellation):
+        if params["service"] != "browser" or params["method"] not in {"setup", "execute"}:
+            raise ValueError("The CUA receiver requested an unsupported host service or method")
+        owner = self._session._request_owners.get(params["relatedRequestId"])
+        if owner is None or "_cua_browser_invocation" not in owner:
+            raise ValueError("Browser CUA requires its original active MCP tools/call owner")
+        return await owner["_cua_browser_invocation"].request(params["method"], params["params"],
+            cancellation=cancellation)
 
     async def close_thread(self):
         try:
@@ -244,7 +272,41 @@ class CuaReplMCPClient(NodeReplMCPClient):
         if owner.get("conversation_id") and owner.get("turn_id"):
             meta["x-codex-turn-metadata"] = {"session_id": owner["conversation_id"],
                 "thread_id": owner["conversation_id"], "turn_id": owner["turn_id"]}
-        return await super().call_tool(tool_name, arguments, request_owner=request_owner, request_meta=meta)
+        browser = owner.get("_cua_browser_invocation") if self.native and tool_name == "js" else None
+        locked = False
+        cancel_task = None
+        try:
+            if self.native and tool_name == "js":
+                cancel_event = owner.get("cancel_event")
+                if isinstance(cancel_event, asyncio.Event):
+                    invocation = asyncio.current_task()
+
+                    async def cancel_invocation():
+                        await cancel_event.wait()
+                        invocation.cancel()
+
+                    cancel_task = asyncio.create_task(cancel_invocation())
+                # The supervisor queues evaluation, while the invocation also
+                # owns host delivery and retained desktop observers. Hold this
+                # scope through finish before another JS enters the SDK.
+                await self._invocation_lock.acquire()
+                locked = True
+            if browser is not None:
+                await browser.wait_for_prior_cleanup()
+            return await super().call_tool(tool_name, arguments, request_owner=request_owner, request_meta=meta)
+        finally:
+            if cancel_task is not None:
+                cancel_task.cancel()
+            try:
+                if browser is not None:
+                    with anyio.CancelScope(shield=True):
+                        await browser.finish()
+            finally:
+                if locked:
+                    self._invocation_lock.release()
+                if cancel_task is not None:
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.gather(cancel_task, return_exceptions=True)
 
 
 class CuaReplCompanions(NodeReplCompanions):
@@ -330,7 +392,7 @@ async def register_cua_companion(run_context, agent_session, *, execution):
     owner = owner_host.cua_repl_companions
     from backend.mcp.native_cua_runtime import is_native_cua
     app_access = None
-    if is_native_cua(selected):
+    if is_native_cua(selected) and "computer" in selected.env["CUA_REPL_ENABLED_SURFACES"].split(","):
         stack = execution.config.config_layer_stack
         app_access = stack.effective_config().get("computer_use", {}) if stack is not None else {}
     config = await owner.admit(attachment, run_context.network_step.policy_for(attachment), selected,

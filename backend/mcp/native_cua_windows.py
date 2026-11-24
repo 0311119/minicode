@@ -13,6 +13,8 @@ import json
 import os
 import sys
 
+from backend.mcp.native_cua_session import NativeCuaSession
+
 
 class MOUSEINPUT(C.Structure):
     _fields_ = [("dx", C.c_int32), ("dy", C.c_int32), ("mouseData", C.c_uint32),
@@ -141,6 +143,15 @@ class WindowsDesktop:
             raise C.WinError(C.get_last_error())
         return {"x": rect.left, "y": rect.top, "width": rect.right - rect.left, "height": rect.bottom - rect.top}
 
+    def summary(self, hwnd):
+        return {"title": self.title(hwnd), "bounds": self.bounds(hwnd)}
+
+    def state(self, hwnd, token):
+        return self.summary(hwnd)
+
+    def authorize(self, hwnd, token):
+        self.check_pin(hwnd, token)
+
     def pin(self, hwnd, token):
         if not self.user.SetPropW(hwnd, "MiniCode.Cua." + token, 1):
             raise C.WinError(C.get_last_error())
@@ -191,6 +202,10 @@ class WindowsDesktop:
                 self.gdi.DeleteDC(memory)
         finally:
             self.user.ReleaseDC(hwnd, source)
+
+    def capture_target(self, hwnd, token):
+        self.check_pin(hwnd, token)
+        return self.capture(hwnd)
 
     def focus(self, hwnd):
         self.user.SetForegroundWindow(hwnd)
@@ -247,70 +262,6 @@ class WindowsDesktop:
         if events:
             self.send(hwnd, events, check_target)
 
-
-class NativeCuaSession:
-    def __init__(self, desktop, approval_store=None):
-        self.desktop, self.targets, self.approval_store = desktop, {}, approval_store
-
-    def dispatch(self, method, args, owner):
-        key = (owner["session_id"], owner["turn_id"])
-        if not all(key):
-            raise ValueError("Native CUA requires its original thread and turn")
-        if method == "list_windows":
-            return self.desktop.windows()
-        if method == "lookup_app_approval":
-            return self.approval_store.get(args["app_id"]) if self.approval_store is not None else None
-        if method == "select_window":
-            hwnd = int(args["window_id"])
-            identity = self.desktop.identity(hwnd)
-            token = args["target"]
-            self.desktop.pin(hwnd, token)
-            self.targets[token] = {"hwnd": hwnd, "identity": identity, "owner": key, "approved": False, "approval_scope": ""}
-            return {**identity, "target": token, "window_id": str(hwnd), "title": self.desktop.title(hwnd),
-                "bounds": self.desktop.bounds(hwnd)}
-        if method == "end_turn":
-            targets = [token for token, value in self.targets.items() if value["owner"] == key]
-            for token in targets:
-                self.desktop.unpin(self.targets[token]["hwnd"], token)
-                del self.targets[token]
-            return bool(targets)
-        target = self.targets[args["target"]]
-        if target["owner"] != key:
-            raise PermissionError("The window target belongs to another thread or turn")
-        def check_target():
-            self.desktop.check_pin(target["hwnd"], args["target"])
-            if self.desktop.identity(target["hwnd"]) != target["identity"]:
-                raise RuntimeError("The original window or process identity has changed")
-            if target["approval_scope"] == "always" and self.approval_store.get(target["identity"]["app_id"]) is None:
-                target["approved"] = False
-                raise PermissionError("Permanent Computer Use app approval was revoked")
-        check_target()
-        if method == "grant_app_approval":
-            if self.approval_store is None:
-                raise RuntimeError("This receiving provider has no persistent app approval store")
-            return self.approval_store.grant(target["identity"])
-        if method == "authorize":
-            scope = args.get("scope", "session")
-            if scope == "always" and (self.approval_store is None or self.approval_store.get(target["identity"]["app_id"]) is None):
-                raise PermissionError("The selected app has no persistent approval")
-            target["approved"] = True
-            target["approval_scope"] = scope
-            return None
-        if not target["approved"]:
-            raise PermissionError("The selected app has not been approved")
-        if method == "get_state":
-            return {"title": self.desktop.title(target["hwnd"]), "bounds": self.desktop.bounds(target["hwnd"])}
-        if method == "screenshot":
-            image = self.desktop.capture(target["hwnd"])
-            check_target()
-            return image
-        self.desktop.input(target["hwnd"], method, args, check_target)
-        return None
-
-    def close(self):
-        for token, value in self.targets.items():
-            self.desktop.unpin(value["hwnd"], token)
-        self.targets.clear()
 
 
 def main():

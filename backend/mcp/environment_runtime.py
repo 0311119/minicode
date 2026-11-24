@@ -274,6 +274,7 @@ async def prepare_environment_capabilities(*, turn_environments, host_skill_mana
     from backend.mcp.manager import MCPServerManager
     from backend.mcp.node_repl import SOURCE_PREFIX as NODE_COMPANION_SOURCE
     from backend.mcp.cua_repl import SOURCE_PREFIX as CUA_COMPANION_SOURCE, is_configured_cua
+    from backend.mcp.cua_selection import select_cua_config
     from backend.skills.environment_catalog import ExecutorCapabilityRoot, ExecutorSkillCatalog, discover_executor_roots
     from backend.skills.manager import SkillManager
 
@@ -347,12 +348,11 @@ async def prepare_environment_capabilities(*, turn_environments, host_skill_mana
         prepared.owns_mcp_manager = True
         # Dynamic kernels are admitted only after this step captures its
         # model/network scope and receiving owner; they are not host config.
-        source_stack = None
-        if source is not None:
-            from backend.config import load_config_layer_stack
+        from backend.config import load_config_layer_stack
 
-            source_stack = load_config_layer_stack(cwd=source.workspace_root, requirements_path=source._requirements_path,
-                managed_settings_dir=source._managed_settings_dir)
+        config_owner = source if source is not None else manager
+        source_stack = load_config_layer_stack(cwd=config_owner.workspace_root, requirements_path=config_owner._requirements_path,
+            managed_settings_dir=config_owner._managed_settings_dir)
         configs = {config.name: deepcopy(config) for config in source.load_config(config_stack=source_stack)
             if not config.source.startswith((NODE_COMPANION_SOURCE, CUA_COMPANION_SOURCE))} if source is not None else {}
         warnings = [*resolution_warnings, *catalog.warnings]
@@ -373,21 +373,24 @@ async def prepare_environment_capabilities(*, turn_environments, host_skill_mana
                         continue
                     registered.add(config.name)
                     configs[config.name] = config
-        if source is not None:
-            from backend.mcp.policy import load_mcp_policy
+        from backend.mcp.policy import load_mcp_policy
 
-            # Use the same captured policy layers for host config and the
-            # receiving catalog. The next step captures its own fresh stack.
-            policy = load_mcp_policy(managed_settings_dir=source._managed_settings_dir, config_stack=source_stack)
-            configs = {config.name: config for config in manager._apply_mcp_policies(list(configs.values()), policy=policy)}
+        # Use the same captured policy layers for host config, automatic CUA
+        # selection and the receiving catalog. The next step captures anew.
+        policy = load_mcp_policy(managed_settings_dir=manager._managed_settings_dir, config_stack=source_stack)
+        configs = {config.name: config for config in manager._apply_mcp_policies(list(configs.values()), policy=policy)}
         if mcp_disabled:
             configs.clear()
+        else:
+            selected_cua = await select_cua_config(configs, runtime=runtime, policy=policy, warnings=warnings)
+            if selected_cua is not None:
+                configs[selected_cua.name] = selected_cua
         manager._runtime_configs = tuple(configs.values())
         if connection_pool is not None:
             connection_pool.reconcile({config.name for config in configs.values() if config.enabled})
         cua_configs = [config for config in configs.values() if is_configured_cua(config)]
         if len(cua_configs) > 1:
-            raise ValueError("A receiving thread must select exactly one CUA computer runtime")
+            raise ValueError("A receiving thread must select exactly one CUA runtime")
         if cua_configs:
             runtime.cua_repl_config = cua_configs[0]
             manager._runtime_configs = tuple(config for config in configs.values() if config is not cua_configs[0])

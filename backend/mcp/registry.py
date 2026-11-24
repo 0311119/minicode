@@ -222,6 +222,17 @@ class MCPToolProxy(BaseTool):
     def server_name(self) -> str:
         return self._server_name
 
+    def invocation_source(self) -> dict[str, Any]:
+        """The registered invocation identity, before any MCP result exists."""
+        source: dict[str, Any] = {
+            "server": self._server_name,
+            "tool": self._tool_def.name,
+            "result_meta": {},
+        }
+        if self._plugin_id is not None:
+            source["plugin_id"] = self._plugin_id
+        return source
+
     @property
     def environment_id(self) -> str:
         return self._approval_config.environment_id if self._approval_config is not None else "local"
@@ -494,6 +505,7 @@ class MCPToolProxy(BaseTool):
         app_runtime = (context.run_context.mcp_app_runtime if context is not None and context.run_context is not None else None)
         app_source = (app_runtime.retain_source(self, client)
             if self.app_declaration is not None and self._manager is not None and app_runtime is not None else None)
+        browser_invocation = None
 
         try:
             request_owner = None
@@ -507,6 +519,8 @@ class MCPToolProxy(BaseTool):
                         or ""
                     ),
                     "conversation_id": str(getattr(context, "conversation_id", "") or ""),
+                    "tool_call_id": str(getattr(context, "tool_call_id", "") or ""),
+                    "turn_id": str(getattr(context, "turn_id", "") or metadata.get("turn_id") or ""),
                     "task_id": str(getattr(context, "task_id", "") or ""),
                     "run_id": str(metadata.get("run_id") or ""),
                     "conversation_run_generation": metadata.get(
@@ -542,24 +556,34 @@ class MCPToolProxy(BaseTool):
                     ),
                     "mcp_permission_scope": self._permission_scope,
                 }
-                request_owner.update({key: metadata[key] for key in ("message_id", "turn_id") if key in metadata})
+                request_owner.update({key: metadata[key] for key in ("message_id",) if key in metadata})
             if self._approval_config is not None:
                 from backend.mcp.manager import _mcp_tool_timeout_seconds
                 request_owner = {**(request_owner or {}), "mcp_tool_timeout_sec": _mcp_tool_timeout_seconds(self._approval_config)}
+            from backend.mcp.cua_browser_invocation import cua_browser_invocation
+
+            browser_invocation = cua_browser_invocation(self, client, context, args)
+            if browser_invocation is not None:
+                request_owner = {**(request_owner or {}), "_cua_browser_invocation": browser_invocation}
             call_started = time.monotonic()
             result: MCPCallResult = await client.call_tool(
                 self._tool_def.name,
                 args,
                 request_owner=request_owner,
             )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             if app_source is not None:
                 await app_source.aclose()
+            if browser_invocation is not None:
+                exc.cleanup_receipt = copy.deepcopy(browser_invocation.cleanup_receipt)
             raise
         except Exception as exc:
             if app_source is not None:
                 await app_source.aclose()
-            return self._error_result(f"MCP tool '{self._tool_def.name}' failed: {exc}")
+            error = self._error_result(f"MCP tool '{self._tool_def.name}' failed: {exc}")
+            if browser_invocation is not None:
+                error.cleanup_receipt = copy.deepcopy(browser_invocation.cleanup_receipt)
+            return error
 
         wall_time = time.monotonic() - call_started
         if result.is_error and app_source is not None:
@@ -624,17 +648,15 @@ class MCPToolProxy(BaseTool):
         if app_source is not None:
             app_receipt = app_runtime.capture(self, app_source, args, result, context, request_owner)
 
-        source = {
-            "server": self._server_name,
-            "tool": self._tool_def.name,
-            "result_meta": {
-                key: copy.deepcopy(result.meta[key])
-                for key in ("openai/resourceActivities", "openai/toolSource")
-                if key in result.meta
-            },
+        result_meta = copy.deepcopy(result.meta)
+        if browser_invocation is not None:
+            result_meta.update(copy.deepcopy(browser_invocation.result_meta))
+        source = self.invocation_source()
+        source["result_meta"] = {
+            key: copy.deepcopy(result_meta[key])
+            for key in ("openai/resourceActivities", "openai/toolSource", "codex/toolSurface")
+            if key in result_meta
         }
-        if self._plugin_id is not None:
-            source["plugin_id"] = self._plugin_id
 
         # Raw CallToolResult is retained for Code Mode. ContextBuilder admits
         # a separate model body with the issuing Source truncation policy.
@@ -653,10 +675,11 @@ class MCPToolProxy(BaseTool):
             artifact_media_type=first_artifact["media_type"] if first_artifact else None,
             artifact_bytes=first_artifact["bytes"] if first_artifact else None,
             status="failed" if result.is_error else "success",
+            cleanup_receipt=copy.deepcopy(browser_invocation.cleanup_receipt) if browser_invocation is not None else {},
             runtime_metadata={
                 "mcp_accepted_result_identity": MCPAcceptedResultIdentity(self._server_name, self._tool_def.name),
                 "mcp_source": source,
-                "mcp": {"structuredContent": result.structured_content, "_meta": result.meta},
+                "mcp": {"structuredContent": result.structured_content, "_meta": result_meta},
                 "mcp_output_token_limit": self._output_token_limit,
                 "mcp_wall_time_seconds": wall_time,
                 "mcp_resource_artifacts": resource_artifacts,

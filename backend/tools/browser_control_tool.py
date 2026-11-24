@@ -3,15 +3,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from copy import copy
 import json
 import os
-from uuid import uuid4
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
-from backend.async_cleanup import retain_cleanup_task
 from backend.permissions.context import ToolExecutionContext
 from backend.tools.base import (
     TOOL_SIDE_EFFECT_EXTERNAL,
@@ -24,7 +23,12 @@ from backend.tools.base import (
     truncate_tool_result,
 )
 from backend.tools.contracts import ToolSpec
-from backend.tools.browser_execution import EmbeddedBrowserExecution
+from backend.tools.embedded_browser_service import (
+    BROWSER_ACTIONS, BROWSER_PRIVATE_READ_ACTIONS, BROWSER_READ_ACTIONS,
+    BROWSER_WRITE_ACTIONS, CapturedEmbeddedBrowserRequest, EmbeddedBrowserService,
+    _browser_operation_timeout, embedded_browser_owner, public_embedded_arguments,
+    uncertain_browser_receipt, validate_browser_input,
+)
 
 from backend.tools.browser_support import (
     _DOM_SNAPSHOT_JS,
@@ -42,7 +46,6 @@ from backend.tools.browser_support import (
     _json_list,
     _max_chars,
     _navigation_policy_error,
-    _owned_preview_navigation_authorization,
     _normalize_endpoint,
     _resolved_navigation_url,
     _runtime_evaluate,
@@ -61,7 +64,6 @@ from backend.tools.browser_support import (
     browser_submission,
     browser_remaining_seconds,
 )
-
 
 _SCREENSHOT_MEDIA_TYPES = frozenset({
     "image/png",
@@ -170,32 +172,16 @@ class BrowserControlTool(BaseTool):
     activity_kind = "browser"
     display_label = "Browser"
     max_result_chars = None
+    workspace_path_fields = ("file_paths",)
+    requires_execution_environment = True
+    _prepared_request: CapturedEmbeddedBrowserRequest | None = None
+    _prepared_browser_service: EmbeddedBrowserService | None = None
+    _site_tool_json = ""
 
-    _READ_ACTIONS = {
-        "discover",
-        "list_targets",
-        "screenshot",
-        "get_url",
-        "get_text",
-        "get_html",
-        "get_dom",
-        "wait_for_element",
-        "get_console_logs",
-        "get_network_logs",
-        "list_downloads",
-    }
-    _PRIVATE_READ_ACTIONS = {
-        "screenshot",
-        "get_text",
-        "get_html",
-        "get_dom",
-        "wait_for_element",
-        "get_console_logs",
-        "get_network_logs",
-        "list_downloads",
-    }
-    _WRITE_ACTIONS = {"navigate", "click", "type", "press_key", "scroll", "evaluate", "allow_download", "set_blob_download_origin"}
-    _ACTIONS = _READ_ACTIONS | _WRITE_ACTIONS
+    _READ_ACTIONS = BROWSER_READ_ACTIONS
+    _PRIVATE_READ_ACTIONS = BROWSER_PRIVATE_READ_ACTIONS
+    _WRITE_ACTIONS = BROWSER_WRITE_ACTIONS
+    _ACTIONS = BROWSER_ACTIONS
     _MAX_TARGETS = 30
     _MAX_RESULT_CHARS = 20_000
 
@@ -320,84 +306,31 @@ class BrowserControlTool(BaseTool):
                         "type": "boolean",
                         "description": "Clear the selected element before type when a selector is provided.",
                     },
+                    "file_chooser_id": {"type": "string", "description": "For upload_files: the original chooser id returned by wait_for_file_chooser on this tab."},
+                    "file_paths": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                        "description": "For upload_files: files in the selected local execution environment. The original filesystem and sandbox authorize each file before the native chooser receives it."},
+                    "method": {"type": "string", "description": "For embedded-only cdp: a supported public Chrome DevTools Protocol method. Requires Full CDP access in Browser settings; raw navigation, file upload and browser-global methods are unavailable."},
+                    "params": {"type": "object", "description": "For cdp: the method's exact parameters."},
+                    "query": {"type": "string", "description": "For history_search: text to match against real embedded-browser history."},
+                    "source": {"type": "string", "enum": ["all", "agent", "other"], "description": "For history_search: the source of visits to include."},
+                    "registration_id": {"type": "string", "description": "For webmcp_invoke_tool: the exact original registration_id from webmcp_list_tools on this page."},
+                    "input": {"description": "For webmcp_invoke_tool: JSON input matching the discovered tool's input_schema."},
                 },
                 "required": ["action"],
             },
         )
 
     def validate_input(self, args: dict[str, Any] | None = None) -> str:
-        payload = args or {}
-        action = str(payload.get("action") or "").strip().lower()
-        if action not in self._ACTIONS:
-            return f"action must be one of: {', '.join(sorted(self._ACTIONS))}"
-        endpoint_error = _endpoint_error(str(payload.get("cdp_endpoint") or DEFAULT_CDP_ENDPOINT))
-        if endpoint_error:
-            return endpoint_error
-
-        wait_error = _validate_int_range(payload, "wait_ms", 0, 5000)
-        if wait_error:
-            return wait_error
-        timeout_error = _validate_int_range(payload, "timeout_ms", 0, 30000)
-        if timeout_error:
-            return timeout_error
-        max_chars_error = _validate_int_range(payload, "max_chars", 1, 200000)
-        if max_chars_error:
-            return max_chars_error
-
-        if action == "navigate":
-            raw_url = str(payload.get("url") or "").strip()
-            if not raw_url:
-                return "Missing url for navigate"
-            parsed = urlparse(raw_url)
-            # A workspace HTML target (``file://`` URL or a plain path) is a
-            # valid navigation request: ``execute`` serves it over loopback
-            # first. Only a genuinely unusable scheme is rejected here.
-            if parsed.scheme not in {"http", "https"} and not _is_workspace_html_target(raw_url):
-                return (
-                    "navigate url must use http or https, or name a workspace HTML file "
-                    "(that file is served over loopback automatically)."
-                )
-        elif action == "allow_download":
-            if not str(payload.get("target_id") or "").strip():
-                return "allow_download requires the original embedded target_id"
-            url = str(payload.get("url") or "")
-            if not url or urlparse(url).scheme not in {"http", "https", "blob"}:
-                return "allow_download requires an exact HTTP, HTTPS or blob URL"
-        elif action == "set_blob_download_origin":
-            if not str(payload.get("target_id") or "").strip():
-                return "set_blob_download_origin requires the original embedded target_id"
-            if payload.get("origin") is not None and (not isinstance(payload["origin"], str) or urlparse(payload["origin"]).scheme not in {"http", "https"}):
-                return "set_blob_download_origin requires the original HTTP or HTTPS origin"
-        elif action == "click":
-            selector = str(payload.get("selector") or "").strip()
-            has_xy = payload.get("x") not in (None, "") and payload.get("y") not in (None, "")
-            if not selector and not has_xy:
-                return "click requires selector or x/y coordinates"
-            if has_xy:
-                coord_error = _validate_float(payload, "x") or _validate_float(payload, "y")
-                if coord_error:
-                    return coord_error
-        elif action == "type":
-            if payload.get("text") is None:
-                return "Missing text for type"
-        elif action == "press_key":
-            if not str(payload.get("key") or "").strip():
-                return "Missing key for press_key"
-        elif action == "scroll":
-            for key in ("delta_x", "delta_y"):
-                if payload.get(key) not in (None, ""):
-                    coord_error = _validate_float(payload, key)
-                    if coord_error:
-                        return coord_error
-        elif action == "evaluate":
-            if not str(payload.get("expression") or "").strip():
-                return "Missing expression for evaluate"
-        elif action == "wait_for_element":
-            if not str(payload.get("selector") or "").strip():
-                return "Missing selector for wait_for_element"
-        return ""
+        return validate_browser_input(args)
 
     def check_permission(self, args: dict[str, Any] | None = None, context=None) -> PermissionLevel | None:
+        if self._prepared_request is not None:
+            decision = self._prepared_request.capture_values()["decision"]
+            # Browser permissions are distinct, resource-specific elicitation
+            # producers. The captured hard denial remains a tool refusal;
+            # origin/transfer/history prompts run through the original owner
+            # before page execution, independently of ordinary tool routing.
+            return PermissionLevel.ALWAYS_DENY if decision == "deny" else PermissionLevel.AUTO
         action = str((args or {}).get("action") or "").strip().lower()
         if action in self._WRITE_ACTIONS or action in self._PRIVATE_READ_ACTIONS:
             return PermissionLevel.CONFIRM
@@ -411,6 +344,46 @@ class BrowserControlTool(BaseTool):
         action = str((args or {}).get("action") or "").strip().lower()
         return TOOL_SIDE_EFFECT_EXTERNAL if action in self._WRITE_ACTIONS else TOOL_SIDE_EFFECT_NONE
 
+    @property
+    def requires_strict_approval(self) -> bool:
+        return bool(self._site_tool_json)
+
+    def browser_site_tool_approval(self) -> dict[str, Any]:
+        descriptor = json.loads(self._site_tool_json)
+        host = urlparse(descriptor["origin"]).netloc
+        name = descriptor["name"]
+        title = f"{descriptor['title']} ({name})" if descriptor.get("title") else name
+        annotations = descriptor.get("annotations") or {}
+        return {"server": "browser-use", "tool_name": f"webmcp:{quote(host, safe='')}:{quote(name, safe='')}",
+            "connector_id": "browser-use", "connector_name": "MiniCode Embedded Browser",
+            "tool_title": f"Invoke {title} on {host}", "tool_description": descriptor.get("description"),
+            "annotations": {"read_only_hint": annotations.get("readOnlyHint"),
+                "destructive_hint": annotations.get("destructiveHint"), "open_world_hint": annotations.get("openWorldHint")},
+            "origin": descriptor["origin"], "page_url": descriptor["pageUrl"],
+            "approval_mode": "prompt", "allow_session_remember": False, "allow_persistent_approval": False}
+
+    _embedded_owner = staticmethod(embedded_browser_owner)
+    _public_embedded_arguments = staticmethod(public_embedded_arguments)
+
+    async def prepare_for_execution(self, context, args: dict[str, Any]):
+        endpoint = str(os.environ.get("MINICODE_EMBEDDED_BROWSER_ENDPOINT") or "").strip()
+        if not endpoint or str(args.get("cdp_endpoint") or "").strip():
+            return self
+        from backend.agent.final_tool_request import canonical_tool_request_digest
+        digest = canonical_tool_request_digest(self.policy_identity, args)
+        if self._prepared_request is not None:
+            if self._prepared_request.arguments_digest != digest or self._prepared_browser_service.endpoint != endpoint:
+                raise ValueError("The original Browser command changed while approval was pending. Submit the action again.")
+            return self
+        service = EmbeddedBrowserService.configured()
+        captured = await service.capture(context, args, policy_identity=self.policy_identity)
+        prepared = copy(self)
+        prepared._prepared_request = captured
+        prepared._prepared_browser_service = service
+        site_tool = captured.capture_values().get("siteTool")
+        prepared._site_tool_json = json.dumps(site_tool, ensure_ascii=False) if site_tool is not None else ""
+        return prepared
+
     async def execute(
         self,
         args: dict[str, Any],
@@ -420,6 +393,24 @@ class BrowserControlTool(BaseTool):
         if validation:
             return self._error_result(validation)
         action = args["action"].strip().lower()
+        embedded_endpoint = str(os.environ.get("MINICODE_EMBEDDED_BROWSER_ENDPOINT") or "").strip()
+        uses_embedded = bool(self._prepared_request is not None or embedded_endpoint and not str(args.get("cdp_endpoint") or "").strip())
+        if uses_embedded:
+            from backend.agent.final_tool_request import canonical_tool_request_digest
+            if self._prepared_request is None or self._prepared_browser_service.endpoint != embedded_endpoint:
+                return self._error_result("Embedded browser execution requires its original captured request before approval")
+            if canonical_tool_request_digest(self.policy_identity, args) != self._prepared_request.arguments_digest:
+                return self._error_result("The original Browser arguments changed after approval")
+            try:
+                admitted = self._prepared_browser_service.admit(self._prepared_request,
+                    context.final_tool_request if context is not None else None, context,
+                    prepared_tool=self, owns_arguments=True)
+            except ValueError as error:
+                return self._error_result(str(error))
+            raw = await self._prepared_browser_service.execute(admitted)
+            result = self._embedded_result(action, self._prepared_request.argument_values(), raw, context)
+            result.cleanup_receipt = raw.get("cleanup_receipt", {})
+            return result
         timeout = BROWSER_OPERATION_SECONDS
         if action == "wait_for_element":
             timeout_ms = args.get("timeout_ms", 5000)
@@ -431,8 +422,10 @@ class BrowserControlTool(BaseTool):
         submission = {"submitted": False, "mutates": action in self._WRITE_ACTIONS}
         deadline_token = browser_deadline.set(deadline)
         submission_token = browser_submission.set(submission)
+        operation_timeout = asyncio.timeout_at(deadline)
+        timeout_token = _browser_operation_timeout.set(operation_timeout)
         try:
-            async with asyncio.timeout_at(deadline):
+            async with operation_timeout:
                 return await self._execute(args, context)
         except asyncio.CancelledError as exc:
             if submission["submitted"] and not hasattr(exc, "cleanup_receipt"):
@@ -450,16 +443,11 @@ class BrowserControlTool(BaseTool):
                 cleanup_receipt=receipt,
             )
         finally:
+            _browser_operation_timeout.reset(timeout_token)
             browser_submission.reset(submission_token)
             browser_deadline.reset(deadline_token)
 
-    @staticmethod
-    def _uncertain_receipt(operation_id: str, reason: str) -> dict[str, Any]:
-        return {
-            "resource_kind": "browser", "resource_id": operation_id, "reason": reason,
-            "requested": True, "acknowledged": False, "completed": False, "pending": 1,
-            "manual_recovery_required": True, "retry_safe": False, "execution_outcome": "uncertain",
-        }
+    _uncertain_receipt = staticmethod(uncertain_browser_receipt)
 
     async def _execute(
         self,
@@ -467,6 +455,8 @@ class BrowserControlTool(BaseTool):
         context: ToolExecutionContext | None = None,
     ) -> ToolResult:
         action = str(args.get("action") or "").strip().lower()
+        if action in {"history_search", "wait_for_file_chooser", "upload_files", "cdp", "webmcp_list_tools", "webmcp_invoke_tool"}:
+            return self._error_result(f"{action} requires the configured embedded browser")
         if action == "navigate":
             # A workspace HTML file (or a file:// URL pointing at one) is a
             # legitimate navigation intent, not a policy violation. Serve it
@@ -502,9 +492,6 @@ class BrowserControlTool(BaseTool):
                 )
         endpoint = _normalize_endpoint(str(args.get("cdp_endpoint") or DEFAULT_CDP_ENDPOINT))
         try:
-            embedded_endpoint = str(os.environ.get("MINICODE_EMBEDDED_BROWSER_ENDPOINT") or "").strip()
-            if embedded_endpoint and not str(args.get("cdp_endpoint") or "").strip():
-                return await self._execute_embedded(embedded_endpoint, action, args, context)
             if action == "discover":
                 version, targets = await self._discover(endpoint)
                 return ToolResult(
@@ -560,89 +547,18 @@ class BrowserControlTool(BaseTool):
 
         return self._error_result(f"Unsupported action: {action}")
 
-    async def _execute_embedded(
-        self,
-        endpoint: str,
-        action: str,
-        args: dict[str, Any],
-        context: ToolExecutionContext | None,
-    ) -> ToolResult:
-        run_context = context.run_context if context is not None else None
-        execution = None
-        if run_context is not None:
-            if run_context.browser_execution is None:
-                run_context.browser_execution = EmbeddedBrowserExecution(context.turn_id)
-            execution = run_context.browser_execution
-        if action in {"allow_download", "set_blob_download_origin"} and execution is None:
-            return self._error_result("Embedded download authorization requires its original agent turn owner")
-        operation = self._execute_embedded_request(endpoint, action, args, context, execution)
-        return await execution.run(operation) if execution is not None else await operation
-
-    async def _execute_embedded_request(self, endpoint, action, args, context, execution) -> ToolResult:
-        token = str(os.environ.get("MINICODE_EMBEDDED_BROWSER_TOKEN") or "")
-        conversation_id = str(getattr(context, "conversation_id", "") or "").strip()
-        if not conversation_id:
-            return self._error_result("Embedded browser commands require a conversation owner")
-        metadata = context.metadata if context is not None else {}
-        window_instance_id = str(metadata.get("window_instance_id") or "").strip()
-        window_binding_token = context.window_binding_token if context is not None else ""
-        if not window_instance_id or not window_binding_token:
-            return self._error_result("Embedded browser commands require an originating desktop window")
-        payload = {key: value for key, value in args.items() if key not in {
-            "cdp_endpoint", "navigation_authorization", "window_owner_id", "window_instance_id", "window_binding_token", "agent_control_id", "agent_turn_id",
-        }}
-        payload["action"] = action
-        payload["conversation_id"] = conversation_id
-        payload["window_instance_id"] = window_instance_id
-        payload["window_binding_token"] = window_binding_token
-        if "window_owner_id" in metadata:
-            payload["window_owner_id"] = metadata["window_owner_id"]
-        operation_id = "browser_" + uuid4().hex
-        payload["operation_id"] = operation_id
-        if execution is not None:
-            payload["agent_control_id"] = execution.control_id
-            payload["agent_turn_id"] = execution.turn_id
-        if action == "navigate":
-            authorization = _owned_preview_navigation_authorization(str(args["url"]), context)
-            if authorization is not None:
-                payload["navigation_authorization"] = {**authorization, "operation_id": operation_id}
-        payload["operation_timeout_ms"] = max(1, int(browser_remaining_seconds() * 1000))
-        headers = {"authorization": f"Bearer {token}"}
-        if execution is not None:
-            execution.bind(endpoint, headers, {"conversation_id": conversation_id, "window_instance_id": window_instance_id,
-                "window_binding_token": window_binding_token, "operation_id": operation_id})
-        async with httpx.AsyncClient(timeout=browser_remaining_seconds(), follow_redirects=False, trust_env=False) as client:
-            if action == "discover":
-                health = await client.get(f"{endpoint.rstrip('/')}/v1/health", headers=headers)
-                health.raise_for_status()
-                capabilities = health.json()
-                if capabilities["browserEnabled"] is False:
-                    return ToolResult(
-                        content="Browser: MiniCode Embedded Browser\nBuilt-in browser control: disabled in Browser settings. Do not control it until the user enables it.",
-                        result_kind=self.result_kind,
-                        display_summary="内置浏览器控制已停用",
-                    )
-            try:
-                response = await client.post(f"{endpoint.rstrip('/')}/v1/command", headers=headers, json=payload)
-            except (asyncio.CancelledError, httpx.TimeoutException) as exc:
-                reason = "timeout" if asyncio.get_running_loop().time() >= browser_deadline.get() else "cancelled"
-                receipt = await self._cancel_embedded_operation(endpoint, headers, operation_id, conversation_id, window_instance_id, window_binding_token, context, reason, execution)
-                if isinstance(exc, asyncio.CancelledError):
-                    exc.cleanup_receipt = receipt
-                    raise
-                return ToolResult(
-                    content="Embedded browser operation timed out; inspect its recorded outcome before retrying.",
-                    is_error=True, status="timeout", result_kind=self.result_kind, cleanup_receipt=receipt,
-                )
-        result = _json_dict(response.json())
-        if response.status_code >= 400 or result.get("ok") is False:
-            receipt = result.get("cleanup_receipt") or {}
-            if receipt.get("pending"):
-                self._retain_embedded_operation(endpoint, headers, operation_id, conversation_id, window_instance_id, window_binding_token, receipt, context, execution)
+    def _embedded_result(self, action, args, result, context) -> ToolResult:
+        if action == "discover" and result.get("browserEnabled") is False:
             return ToolResult(
-                content=str(result.get("error") or f"Embedded browser command failed: HTTP {response.status_code}"),
-                is_error=True, status=result.get("status") or "failed", result_kind=self.result_kind,
-                cleanup_receipt=receipt,
+                content="Browser: MiniCode Embedded Browser\nBuilt-in browser control: disabled in Browser settings. Do not control it until the user enables it.",
+                result_kind=self.result_kind, display_summary="内置浏览器控制已停用",
+            )
+        if result.get("ok") is False:
+            return ToolResult(
+                content=str(result["error"]), is_error=True, status=result.get("status") or "failed",
+                result_kind=self.result_kind, cleanup_receipt=result.get("cleanup_receipt", {}),
+                **{key: result[key] for key in ("error_kind", "user_summary", "developer_detail",
+                    "recoverable", "projection", "model_observation") if key in result},
             )
 
         targets = _json_list(result.get("targets"))
@@ -728,60 +644,18 @@ class BrowserControlTool(BaseTool):
             "get_network_logs": "浏览器网络记录",
             "scroll": "浏览器滚动",
             "evaluate": "浏览器执行结果",
+            "history_search": "浏览器历史记录",
+            "wait_for_file_chooser": "浏览器文件选择器",
+            "upload_files": "浏览器上传文件",
+            "cdp": "浏览器 CDP 结果",
+            "webmcp_list_tools": "网站工具",
+            "webmcp_invoke_tool": "网站工具调用结果",
         }
         return ToolResult(
             content=truncate_tool_result(content, _max_chars(args, self._MAX_RESULT_CHARS)),
             result_kind=self.result_kind,
             display_summary=labels.get(action, "浏览器操作完成"),
         )
-
-    async def _cancel_embedded_operation(self, endpoint, headers, operation_id, conversation_id, window_instance_id, window_binding_token, context, reason, execution=None):
-        receipt = self._uncertain_receipt(operation_id, reason)
-        try:
-            async with asyncio.timeout(1), httpx.AsyncClient(timeout=1, follow_redirects=False, trust_env=False) as client:
-                response = await client.post(f"{endpoint.rstrip('/')}/v1/operation", headers=headers,
-                    json={"action": "cancel", "operation_id": operation_id, "conversation_id": conversation_id,
-                          "window_instance_id": window_instance_id, "window_binding_token": window_binding_token, "reason": reason})
-                response.raise_for_status()
-                receipt = response.json()["cleanup_receipt"]
-        except (httpx.HTTPError, TimeoutError):
-            # The remote command may still be running; a failed cancellation
-            # exchange cannot establish that the browser stopped executing it.
-            pass
-        if receipt.get("pending"):
-            self._retain_embedded_operation(endpoint, headers, operation_id, conversation_id, window_instance_id, window_binding_token, receipt, context, execution)
-        return receipt
-
-    def _retain_embedded_operation(self, endpoint, headers, operation_id, conversation_id, window_instance_id, window_binding_token, receipt, context, execution=None):
-        if context is None:
-            return
-        call_id = context.tool_call_id or self.name
-        context.cleanup_receipts.setdefault(call_id, {}).update(
-            completed=False, pending=1, retry_safe=False, resource_cleanup=receipt,
-        )
-
-        async def settle():
-            try:
-                async with httpx.AsyncClient(timeout=None, follow_redirects=False, trust_env=False) as client:
-                    response = await client.post(f"{endpoint.rstrip('/')}/v1/operation", headers=headers,
-                        json={"action": "wait", "operation_id": operation_id, "conversation_id": conversation_id,
-                              "window_instance_id": window_instance_id, "window_binding_token": window_binding_token})
-                    response.raise_for_status()
-                    observed = response.json()["cleanup_receipt"]
-            except httpx.HTTPError as exc:
-                receipt["observation_error"] = str(exc)
-                context.cleanup_receipts[call_id]["resource_cleanup"] = receipt
-                return
-            receipt.update(observed)
-            context.cleanup_receipts[call_id].update(
-                completed=receipt["completed"], pending=receipt["pending"],
-                resource_cleanup=receipt, cleanup_completed_after_deadline=receipt["completed"],
-            )
-
-        task = asyncio.create_task(settle())
-        retain_cleanup_task(task, context.pending_cleanup_tasks)
-        if execution is not None:
-            execution.retain(task, operation_id, receipt)
 
     async def _discover(self, endpoint: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         async with httpx.AsyncClient(timeout=browser_remaining_seconds(), follow_redirects=False, trust_env=False) as client:

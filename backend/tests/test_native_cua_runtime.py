@@ -141,7 +141,7 @@ def test_explicit_native_selection_uses_receiving_python_and_never_installed_run
         native_cua_config(replace(selected, env={"MINICODE_CUA_PROVIDER": PROVIDER, "CUA_REPL_ENABLED_SURFACES": "computer"}), attachment, {})
     with pytest.raises(ValueError, match="absolute Python path"):
         native_cua_config(replace(selected, env={**selected.env, "MINICODE_CUA_PYTHON": "python"}), attachment, {})
-    with pytest.raises(ValueError, match="no macOS/Linux adapter"):
+    with pytest.raises(ValueError, match="Windows receiving environment"):
         native_cua_config(selected, SimpleNamespace(is_remote=True, peer_info={"platformOs": "linux"}), {})
     with pytest.raises(ValueError, match="Unknown MINICODE_CUA_PROVIDER"):
         is_configured_cua(replace(selected, env={**selected.env, "MINICODE_CUA_PROVIDER": "unknown"}))
@@ -165,7 +165,8 @@ async def test_packaged_local_companion_initializes_and_reads_windows_without_in
 
 
 @asynccontextmanager
-async def native_companion(tmp_path, monkeypatch, *, choice, app_access=None, blocked=False, production=False):
+async def native_companion(tmp_path, monkeypatch, *, choice, app_access=None, blocked=False, production=False,
+        provider=PROVIDER, receiving_os="windows", receiver_source=None):
     from backend.agent.environment_selection import EnvironmentConfig, EnvironmentConfigState, ThreadEnvironmentDefaults, ThreadEnvironments, TurnEnvironmentRequest, TurnEnvironmentSelection
     from backend.environments import EnvironmentManager
     from backend.mcp.environment_runtime import MCPEnvironmentRuntime
@@ -187,17 +188,20 @@ async def native_companion(tmp_path, monkeypatch, *, choice, app_access=None, bl
     runtime.cua_repl_companions = owner
     fixture = Path(__file__).parent / "fixtures/native_cua_receiving.py"
     source = "import sys;sys.path.insert(0," + repr(str(Path(__file__).parents[2])) + ")\n" + fixture.read_text(encoding="utf-8")
+    if receiver_source is not None:
+        source = receiver_source
     real_builder = build_native_bootstrap
     if not production:
         monkeypatch.setattr(module, "build_native_bootstrap", lambda **kwargs: real_builder(**kwargs, native_source=source))
     log = tmp_path / "native-fixture.jsonl"
     selected = MCPServerConfig("cua_repl", command=shutil.which("node"), env={
-        "MINICODE_CUA_PROVIDER": PROVIDER, "CUA_REPL_ENABLED_SURFACES": "computer", "MINICODE_CUA_FIXTURE_LOG": str(log)})
+        "MINICODE_CUA_PROVIDER": provider, "CUA_REPL_ENABLED_SURFACES": "computer", "MINICODE_CUA_FIXTURE_LOG": str(log)})
     if blocked:
         selected = replace(selected, env={**selected.env, "MINICODE_CUA_FIXTURE_BLOCK": "1"})
     attachment = snapshot.primary()
-    # This is a protocol fixture, not a claim of native Windows execution on CI Linux.
-    attachment = replace(attachment, peer_info={**attachment.peer_info, "platformOs": "windows"})
+    # The OS boundary is explicit for controlled protocol fixtures. Production
+    # cases select the same OS as their actual receiving interpreter.
+    attachment = replace(attachment, peer_info={**attachment.peer_info, "platformOs": receiving_os})
     registered = await owner.admit(attachment, None, selected, app_access=app_access)
     approvals = []
     async def approve(params):

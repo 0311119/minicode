@@ -14,6 +14,7 @@ from backend.agent.state import AgentState
 from backend.llm.base import ToolCallEvent
 from backend.permissions.context import PermissionContext, ToolExecutionContext
 from backend.tests.test_code_cell_thread_lifetime import setup
+from backend.tests.browser_tool_fixture import browser_capture_result, execute_captured_browser
 from backend.tools.base import BaseTool, PermissionLevel, ToolResult, ToolSchema
 from backend.tools.browser_control_tool import BrowserControlTool
 
@@ -54,6 +55,8 @@ async def test_blob_origin_registration_and_clear_use_the_captured_agent_scope(t
     async def receive(request):
         payload = json.loads(request.content)
         requests.append((request.url.path, payload))
+        if request.url.path == "/v1/capture":
+            return httpx.Response(200, json=browser_capture_result(payload))
         if request.url.path == "/v1/session-control":
             return httpx.Response(200, json={"ok": True, "released": 1})
         return httpx.Response(200, json={"ok": True, "target": {"id": "original-page"}, "value": payload["origin"]})
@@ -62,12 +65,13 @@ async def test_blob_origin_registration_and_clear_use_the_captured_agent_scope(t
     owner = RunContext()
     context = context_for(tmp_path, owner)
     tool = BrowserControlTool()
-    result = await tool.execute({"action": "set_blob_download_origin", "target_id": "original-page", "origin": "https://example.com"}, context)
+    result = await execute_captured_browser({"action": "set_blob_download_origin", "target_id": "original-page", "origin": "https://example.com"}, context, tool=tool)
     assert not result.is_error and "registered: https://example.com" in result.content
-    cleared = await tool.execute({"action": "set_blob_download_origin", "target_id": "original-page", "origin": None}, context)
+    cleared = await execute_captured_browser({"action": "set_blob_download_origin", "target_id": "original-page", "origin": None}, context, tool=tool)
     assert not cleared.is_error and "cleared" in cleared.content
     await owner.close_environment_snapshots()
-    assert requests[0][1]["agent_control_id"] == requests[1][1]["agent_control_id"] == requests[2][1]["agent_control_id"]
+    assert [path for path, _payload in requests] == ["/v1/capture", "/v1/command", "/v1/capture", "/v1/command", "/v1/session-control"]
+    assert len({payload["agent_control_id"] for _path, payload in requests}) == 1
     assert requests[0][1]["agent_turn_id"] == "original-turn"
 
 
@@ -78,6 +82,8 @@ async def test_download_control_identity_comes_from_the_original_turn_and_releas
     async def receive(request):
         payload = json.loads(request.content)
         requests.append((request.url.path, request.headers["authorization"], payload))
+        if request.url.path == "/v1/capture":
+            return httpx.Response(200, json=browser_capture_result(payload))
         if request.url.path == "/v1/session-control":
             return httpx.Response(200, json={"ok": True, "released": 1})
         return httpx.Response(200, json={"ok": True, "target": {"id": "original-page", "url": "https://example.com/"},
@@ -87,35 +93,43 @@ async def test_download_control_identity_comes_from_the_original_turn_and_releas
     owner = RunContext()
     context = context_for(tmp_path, owner)
     tool = BrowserControlTool()
-    result = await tool.execute({"action": "allow_download", "target_id": "original-page", "url": "https://example.com/file?exact=1",
+    result = await execute_captured_browser({"action": "allow_download", "target_id": "original-page", "url": "https://example.com/file?exact=1",
         "agent_control_id": "forged-control", "agent_turn_id": "forged-turn", "conversation_id": "forged-conversation",
-        "window_instance_id": "forged-window", "window_binding_token": "forged-binding"}, context)
+        "window_instance_id": "forged-window", "window_binding_token": "forged-binding"}, context, tool=tool)
     assert not result.is_error and "10 seconds" in result.content
-    first = requests[0][2]
+    assert [path for path, _auth, _payload in requests] == ["/v1/capture", "/v1/command"]
+    first = requests[1][2]
     assert first["agent_control_id"].startswith("browser_control_") and first["agent_control_id"] != "forged-control"
     assert first["agent_turn_id"] == "original-turn" and first["conversation_id"] == "original-conversation"
     assert first["window_instance_id"] == "original-window" and first["window_binding_token"] == "original-binding"
-    listed = await tool.execute({"action": "list_downloads"}, context)
+    listed = await execute_captured_browser({"action": "list_downloads"}, context, tool=tool)
     assert not listed.is_error and "original.txt" in listed.content
-    assert requests[1][2]["agent_control_id"] == first["agent_control_id"]
-    assert requests[1][2]["operation_id"] != first["operation_id"]
+    assert [path for path, _auth, _payload in requests] == ["/v1/capture", "/v1/command", "/v1/capture", "/v1/command"]
+    second = requests[-1][2]
+    assert second["agent_control_id"] == first["agent_control_id"]
+    assert second["operation_id"] != first["operation_id"]
     await owner.close_environment_snapshots()
     assert owner.browser_execution is None
     assert requests[-1] == ("/v1/session-control", "Bearer captured-backend-token", {
         "action": "release", "agent_control_id": first["agent_control_id"], "agent_turn_id": "original-turn",
         "conversation_id": "original-conversation", "window_instance_id": "original-window", "window_binding_token": "original-binding",
-        "operation_id": requests[1][2]["operation_id"]})
+        "operation_id": second["operation_id"]})
 
 
 @pytest.mark.asyncio
 async def test_actual_pending_native_operation_keeps_download_control_until_its_original_completion(tmp_path, monkeypatch):
     finish = asyncio.Event()
     requests = []
-    pending = {"completed": False, "pending": 1, "resource_kind": "browser", "resource_id": "original-call", "execution_outcome": "uncertain"}
+    pending = {"completed": False, "pending": 1, "resource_kind": "browser", "resource_id": "",
+        "execution_outcome": "uncertain", "retry_safe": False}
 
     async def receive(request):
         payload = json.loads(request.content)
         requests.append((request.url.path, payload))
+        if request.url.path == "/v1/capture":
+            return httpx.Response(200, json=browser_capture_result(payload))
+        if request.url.path == "/v1/command":
+            pending["resource_id"] = payload["operation_id"]
         if request.url.path == "/v1/session-control":
             return httpx.Response(200, json={"ok": True, "released": 1})
         if request.url.path == "/v1/operation":
@@ -127,7 +141,7 @@ async def test_actual_pending_native_operation_keeps_download_control_until_its_
     owner = RunContext()
     context = context_for(tmp_path, owner)
     context.tool_call_id = "original-call"
-    result = await BrowserControlTool().execute({"action": "evaluate", "target_id": "original-page", "expression": "document.body.textContent"}, context)
+    result = await execute_captured_browser({"action": "evaluate", "target_id": "original-page", "expression": "document.body.textContent"}, context)
     assert result.is_error and result.cleanup_receipt["pending"] == 1
     execution = owner.browser_execution
     assert execution.pending and context.pending_cleanup_tasks
@@ -146,13 +160,15 @@ async def test_actual_pending_native_operation_keeps_download_control_until_its_
 async def test_download_control_release_failure_remains_an_actual_lifecycle_failure(tmp_path, monkeypatch):
     async def receive(request):
         payload = json.loads(request.content)
+        if request.url.path == "/v1/capture":
+            return httpx.Response(200, json=browser_capture_result(payload))
         if request.url.path == "/v1/session-control":
             return httpx.Response(503, json={"ok": False, "error": "Original browser host is unavailable"})
         return httpx.Response(200, json={"ok": True, "target": {"id": "page"}, "value": payload["url"]})
 
     bridge_transport(monkeypatch, receive)
     owner = RunContext()
-    result = await BrowserControlTool().execute({"action": "allow_download", "target_id": "page", "url": "https://example.com/file"}, context_for(tmp_path, owner))
+    result = await execute_captured_browser({"action": "allow_download", "target_id": "page", "url": "https://example.com/file"}, context_for(tmp_path, owner))
     assert not result.is_error
     with pytest.raises(ExceptionGroup) as failure:
         await owner.close_environment_snapshots()
@@ -162,10 +178,16 @@ async def test_download_control_release_failure_remains_an_actual_lifecycle_fail
 @pytest.mark.asyncio
 async def test_a_failed_native_completion_observation_does_not_release_unknown_running_browser_control(tmp_path, monkeypatch):
     requests = []
-    pending = {"completed": False, "pending": 1, "resource_kind": "browser", "resource_id": "original-call", "execution_outcome": "uncertain"}
+    pending = {"completed": False, "pending": 1, "resource_kind": "browser", "resource_id": "",
+        "execution_outcome": "uncertain", "retry_safe": False}
 
     async def receive(request):
+        payload = json.loads(request.content)
         requests.append(request.url.path)
+        if request.url.path == "/v1/capture":
+            return httpx.Response(200, json=browser_capture_result(payload))
+        if request.url.path == "/v1/command":
+            pending["resource_id"] = payload["operation_id"]
         if request.url.path == "/v1/operation":
             raise httpx.ConnectError("Original native host connection was lost", request=request)
         return httpx.Response(400, json={"ok": False, "status": "timeout", "error": "Original operation is pending", "cleanup_receipt": dict(pending)})
@@ -174,13 +196,17 @@ async def test_a_failed_native_completion_observation_does_not_release_unknown_r
     owner = RunContext()
     context = context_for(tmp_path, owner)
     context.tool_call_id = "original-call"
-    result = await BrowserControlTool().execute({"action": "evaluate", "target_id": "original-page", "expression": "document.body.textContent"}, context)
+    result = await execute_captured_browser({"action": "evaluate", "target_id": "original-page", "expression": "document.body.textContent"}, context)
     await asyncio.gather(*tuple(context.pending_cleanup_tasks))
     assert result.cleanup_receipt["pending"] == 1 and not result.cleanup_receipt["completed"]
     assert "connection was lost" in result.cleanup_receipt["observation_error"]
     with pytest.raises(ExceptionGroup) as failure:
         await owner.close_environment_snapshots()
-    assert any("cleanup is not confirmed" in str(error) for error in failure.value.exceptions)
+    def leaves(error):
+        if isinstance(error, BaseExceptionGroup):
+            return [leaf for child in error.exceptions for leaf in leaves(child)]
+        return [error]
+    assert any("cleanup is not confirmed" in str(error) for error in leaves(failure.value))
     assert "/v1/session-control" not in requests
 
 
@@ -205,6 +231,8 @@ async def test_a_real_retained_code_cell_can_first_claim_browser_control_after_f
     async def receive(request):
         payload = json.loads(request.content)
         requests.append((request.url.path, payload))
+        if request.url.path == "/v1/capture":
+            return httpx.Response(200, json=browser_capture_result(payload))
         if request.url.path == "/v1/session-control":
             return httpx.Response(200, json={"ok": True, "released": 1})
         return httpx.Response(200, json={"ok": True, "target": {"id": "original-page"}, "value": payload["url"]})
@@ -235,10 +263,10 @@ async def test_a_real_retained_code_cell_can_first_claim_browser_control_after_f
         await asyncio.wait_for(cell.task, 5)
         await asyncio.wait_for(retirement, 5)
         assert cell.status == "completed"
-        assert [path for path, _payload in requests] == ["/v1/command", "/v1/session-control"]
+        assert [path for path, _payload in requests] == ["/v1/capture", "/v1/command", "/v1/session-control"]
         started_turn = next(event.data["turn_id"] for event in events if event.type == "agent.run.started")
-        assert requests[0][1]["agent_turn_id"] == requests[1][1]["agent_turn_id"] == started_turn
-        assert requests[0][1]["agent_control_id"] == requests[1][1]["agent_control_id"]
+        assert {payload["agent_turn_id"] for _path, payload in requests} == {started_turn}
+        assert len({payload["agent_control_id"] for _path, payload in requests}) == 1
         assert owner.browser_execution is None
     finally:
         gate.set()

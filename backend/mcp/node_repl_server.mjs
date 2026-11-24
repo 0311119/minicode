@@ -106,12 +106,12 @@ if (workerData.extension) {
     nativeCalls.delete(reply.id);
     if (reply.error) waiter.reject(new Error(reply.error)); else waiter.resolve(reply.result);
   });
-  globals.cua = createCuaApi((method, args) => new Promise((resolve, reject) => {
+  globals.cua = createCuaApi((method, args, service = 'computer') => new Promise((resolve, reject) => {
     const call = executions.getStore(), id = ++nativeSequence;
     if (!call || call.completed) throw new Error('Computer Use requires its original active js execution');
     nativeCalls.set(id, { resolve, reject });
-    parentPort.postMessage({ kind: 'native_request', id, method, args, executionId: call.id, requestId: call.requestId });
-  }), nodeRepl);
+    parentPort.postMessage({ kind: 'native_request', id, service, method, args, executionId: call.id, requestId: call.requestId });
+  }), nodeRepl, workerData.extension.implementation, workerData.extension.enabledSurfaces);
 }
 // Inspector stores an execution-context ID, not a strong reference to this
 // object. Keep the VM alive for the worker's lifetime, including idle periods.
@@ -148,7 +148,8 @@ parentPort.postMessage({ kind: 'ready' });
 
 const moduleDirs = [];
 let worker, resetting, generation = 0, sequence = 0, queue = Promise.resolve();
-const pending = new Map(), requests = new Map();
+const pending = new Map(), requests = new Map(), hostRequests = new Map();
+let hostSequence = 0, hostChannelClosed = false;
 const debuggerSession = new Session(); debuggerSession.connect();
 const kernels = new Map(), workerSessions = new Map(), commands = new Map();
 let commandSequence = 0;
@@ -163,6 +164,43 @@ function deferred() {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
+}
+
+function requestBrowserHost(current, message, execution) {
+  const id = 'minicode-cua-host-' + (++hostSequence);
+  const params = { service: 'browser', method: message.method, params: message.args,
+    relatedRequestId: execution.requestId, executionId: message.executionId, kernelId: current.id };
+  hostRequests.set(id, { id, params, kernel: current, execution, nativeId: message.id, finished: deferred(), cancelReason: null });
+  send({ jsonrpc: '2.0', id, method: 'minicode/cua/host_request', params });
+}
+function acceptHostResponse(message) {
+  const call = hostRequests.get(message.id);
+  if (!call || message.method) return false;
+  hostRequests.delete(message.id);
+  if (!call.kernel.closed) {
+    const active = pending.get(call.params.executionId) === call.execution;
+    const error = call.cancelReason || message.error?.message || (!active ? 'Browser request no longer has its original active execution' : null);
+    call.kernel.kernel.postMessage({ kind: 'native_reply', id: call.nativeId,
+      ...(error ? { error } : { result: message.result }) });
+  }
+  call.finished.resolve();
+  return true;
+}
+async function cancelBrowserHostRequests(current, reason, executionId) {
+  const calls = [...hostRequests.values()].filter(call => call.kernel === current
+    && (executionId === undefined || call.params.executionId === executionId));
+  for (const call of calls) if (!call.cancelReason) {
+    call.cancelReason = reason;
+    send({ jsonrpc: '2.0', method: 'minicode/cua/host_cancel', params: { requestId: call.id,
+      relatedRequestId: call.params.relatedRequestId, executionId: call.params.executionId, kernelId: current.id } });
+  }
+  await Promise.all(calls.map(call => call.finished.promise));
+}
+async function retireKernelResources(current, reason) {
+  return await (current.retirement ||= (async () => {
+    await cancelBrowserHostRequests(current, reason);
+    await extension?.retireKernel(current.id);
+  })());
 }
 
 debuggerSession.on('NodeWorker.attachedToWorker', ({params}) => {
@@ -191,12 +229,11 @@ debuggerSession.on('NodeWorker.receivedMessageFromWorker', ({params}) => {
 });
 await new Promise((resolve, reject) => debuggerSession.post('NodeWorker.enable', { waitForDebuggerOnStart: false },
   error => error ? reject(error) : resolve()));
-async function postInspector(current, method, params = {}) {
-  const sessionId = await current.attached.promise;
-  return await new Promise((resolve, reject) => {
+function postInspector(current, method, params = {}) {
+  return new Promise((resolve, reject) => {
     const id = ++commandSequence;
     commands.set(id, { kernel: current, resolve, reject });
-    debuggerSession.post('NodeWorker.sendMessageToWorker', { sessionId, message: JSON.stringify({ id, method, params }) }, error => {
+    debuggerSession.post('NodeWorker.sendMessageToWorker', { sessionId: current.sessionId, message: JSON.stringify({ id, method, params }) }, error => {
       if (error) { commands.delete(id); reject(error); }
     });
   });
@@ -209,16 +246,31 @@ function createKernel() {
   if (process.allowedNodeEnvironmentFlags.has('--experimental-async-context-frame')) execArgv.push('--experimental-async-context-frame');
   const kernel = new Worker(workerSource, { eval: true, execArgv, workerData: { moduleDirs, extension: extension?.workerData }, stdout: true, stderr: true });
   const current = { kernel, id: String(kernel.threadId), bootstrap: deferred(), attached: deferred(),
-    context: deferred(), exited: deferred(), failure: null };
+    context: deferred(), exited: deferred(), failure: null, closed: false };
   kernels.set(current.id, current);
   if (workerSessions.has(current.id)) current.attached.resolve(workerSessions.get(current.id));
-  const enabled = Promise.all([current.bootstrap.promise, current.attached.promise]).then(() => postInspector(current, 'Runtime.enable'));
+  const enabled = Promise.all([current.bootstrap.promise, current.attached.promise]).then(([,sessionId]) => {
+    current.sessionId = sessionId;
+    return postInspector(current, 'Runtime.enable');
+  });
   current.ready = Promise.all([enabled, current.context.promise]).then(([,context]) => context);
   kernel.on('message', message => {
     if (message.kind === 'native_request') {
       const execution = pending.get(message.executionId);
       if (!extension || !execution || execution.kernel !== current || execution.requestId !== message.requestId) {
         kernel.postMessage({ kind: 'native_reply', id: message.id, error: 'Computer Use request has no matching active parent execution' });
+        return;
+      }
+      if (message.service === 'browser') {
+        if (!extension.workerData.enabledSurfaces.includes('browser') || !['setup', 'execute'].includes(message.method) || hostChannelClosed) {
+          kernel.postMessage({ kind: 'native_reply', id: message.id, error: 'This CUA receiver has no matching browser host service' });
+          return;
+        }
+        requestBrowserHost(current, message, execution);
+        return;
+      }
+      if (message.service !== 'computer') {
+        kernel.postMessage({ kind: 'native_reply', id: message.id, error: 'This CUA receiver has no matching native service' });
         return;
       }
       extension.request({ ...message, kernelId: current.id, requestId: execution.requestId,
@@ -253,35 +305,51 @@ function createKernel() {
       });
     }
     if (message.kind === 'complete' || message.kind === 'finished') {
-      pending.delete(message.id);
-      const error = message.kind === 'complete' ? message.error : call.error;
-      call.resolve({ content: [...call.content, ...(error ? [text(error)] : [])], isError: Boolean(error) });
+      const finish = () => {
+        if (pending.get(message.id) !== call) return;
+        pending.delete(message.id);
+        const error = message.kind === 'complete' ? message.error : call.error;
+        call.resolve({ content: [...call.content, ...(error ? [text(error)] : [])], isError: Boolean(error) });
+      };
+      if ([...hostRequests.values()].some(host => host.kernel === current && host.params.executionId === message.id)) {
+        cancelBrowserHostRequests(current, 'JavaScript execution completed before awaiting its browser request', message.id).then(finish, error => {
+          if (pending.get(message.id) === call) { pending.delete(message.id); call.reject(error); }
+        });
+      } else finish();
     }
   });
   kernel.on('error', error => { current.failure = error; logError(error); });
   kernel.once('exit', code => {
+    current.closed = true;
     const error = current.failure || new Error('Node kernel exited before execution completed (code ' + code + ')');
     current.bootstrap.reject(error);
     current.attached.reject(error);
     current.context.reject(error);
     for (const [id, command] of commands) if (command.kernel === current) { commands.delete(id); command.reject(error); }
-    for (const [id, call] of pending) if (call.kernel === current) { pending.delete(id); call.reject(error); }
-    if (worker === current) worker = undefined;
     workerSessions.delete(current.id);
     kernels.delete(current.id);
     current.exited.resolve(code);
+    const finish = failure => {
+      for (const [id, call] of pending) if (call.kernel === current) { pending.delete(id); call.reject(failure); }
+      if (worker === current) worker = undefined;
+    };
+    void retireKernelResources(current, 'The original CUA kernel exited').then(() => finish(error), failure => {
+      logError(failure); finish(failure);
+    });
   });
   kernel.stdout.on('data', chunk => send({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info', data: chunk.toString() } }));
   kernel.stderr.on('data', chunk => send({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'warning', data: chunk.toString() } }));
   return current;
 }
 async function interruptKernel(previous) {
-  await previous.ready;
-  await postInspector(previous, 'Runtime.terminateExecution');
-  await postInspector(previous, 'Runtime.disable');
-  // Both Inspector replies precede the Worker's own exit turn. Reset completes
-  // only after the native Worker exit event, before another kernel is admitted.
-  previous.kernel.postMessage({ kind: 'retire' });
+  if (!previous.closed) {
+    await previous.ready;
+    await postInspector(previous, 'Runtime.terminateExecution');
+    await postInspector(previous, 'Runtime.disable');
+    // Both Inspector replies precede the Worker's own exit turn. Reset completes
+    // only after the native Worker exit event, before another kernel is admitted.
+    previous.kernel.postMessage({ kind: 'retire' });
+  }
   const code = await previous.exited.promise;
   if (previous.failure || code !== 0) throw previous.failure || new Error('Node kernel retirement exited with code ' + code);
 }
@@ -292,7 +360,7 @@ async function resetKernel(reason) {
   const interrupted = [...pending.values()]; pending.clear();
   resetting = (async () => {
     try {
-      if (previous) await extension?.retireKernel(previous.id);
+      if (previous) await retireKernelResources(previous, reason);
       if (previous) await interruptKernel(previous);
       for (const call of interrupted) call.resolve({ content: [...call.content, text(reason)], isError: true });
     } catch (error) { for (const call of interrupted) call.reject(error); throw error; }
@@ -303,6 +371,11 @@ async function execute(request, signal, expectedGeneration) {
   const params = request.params.arguments || {}, timeout = params.timeout_ms ?? 30000;
   if (typeof params.code !== 'string' || !Number.isSafeInteger(timeout) || timeout <= 0) return errorResult('js requires code and a positive integer timeout_ms');
   if (resetting) await resetting;
+  if (worker?.closed) {
+    const previous = worker;
+    await retireKernelResources(previous, 'The original CUA kernel exited');
+    if (worker === previous) worker = undefined;
+  }
   if (expectedGeneration !== generation) return errorResult('Kernel was reset before this queued execution.');
   if (signal.aborted) return errorResult('JavaScript execution cancelled before start');
   const current = worker ||= createKernel(), id = ++sequence;
@@ -359,5 +432,15 @@ async function handle(request) {
   if (!cancelled) send({ jsonrpc: '2.0', id: request.id, result });
 }
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-lines.on('line', line => { const request = JSON.parse(line); if (!extension?.acceptResponse(request)) void handle(request); });
-lines.on('close', () => { void resetKernel('Node companion closed.').then(async () => { await extension?.close(); process.exit(0); }); });
+lines.on('line', line => {
+  const request = JSON.parse(line);
+  if (!acceptHostResponse(request) && !extension?.acceptResponse(request)) void handle(request);
+});
+lines.on('close', () => {
+  hostChannelClosed = true;
+  // The executor transport now owns cancellation/cleanup. No reply can arrive
+  // after its input channel closes, so release only these channel waiters.
+  for (const call of hostRequests.values()) call.finished.resolve();
+  hostRequests.clear();
+  void resetKernel('Node companion closed.').then(async () => { await extension?.close(); process.exit(0); });
+});

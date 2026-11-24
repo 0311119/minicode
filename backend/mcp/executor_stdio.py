@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from typing import Awaitable, Callable
 
 import anyio
 from mcp import types
@@ -13,6 +14,28 @@ from backend.environments import ExecutorEventsLagged, ExecutorProtocolError
 logger = logging.getLogger(__name__)
 MAX_STDOUT_LINE_BYTES = 8 * 1024 * 1024
 MAX_STDERR_LINE_BYTES = 1024 * 1024
+
+
+class CuaHostRequestCancellation:
+    """Cancellation and terminal delivery belong to the original dispatcher."""
+
+    def __init__(self, scope: anyio.CancelScope):
+        self._scope = scope
+        self._finished = anyio.Event()
+        self._failure: BaseException | None = None
+
+    def cancel(self) -> None:
+        if not self._finished.is_set():
+            self._scope.cancel()
+
+    async def wait_finished(self) -> None:
+        await self._finished.wait()
+        if self._failure is not None:
+            raise self._failure
+
+    def _complete(self, failure: BaseException | None) -> None:
+        self._failure = failure
+        self._finished.set()
 
 
 class _Lines:
@@ -117,8 +140,9 @@ class _ProcessReader:
 
 @asynccontextmanager
 async def executor_stdio_client(lease, argv: list[str], cwd_uri: str, *, env: dict[str, str], env_policy: dict,
-        sandbox: dict | None = None, process_options: dict | None = None):
-    """Placement is explicit; the existing MCP SDK still owns every protocol call."""
+        sandbox: dict | None = None, process_options: dict | None = None,
+        cua_host_request_handler: Callable[[dict, CuaHostRequestCancellation], Awaitable[dict]] | None = None):
+    """The SDK owns MCP calls; an admitted CUA receiver can request its host browser."""
     sdk_lease = lease.clone()
     process = None
     read_writer, read_stream = anyio.create_memory_object_stream[SessionMessage | Exception](0)
@@ -128,18 +152,67 @@ async def executor_stdio_client(lease, argv: list[str], cwd_uri: str, *, env: di
             env_policy=env_policy, tty=False, pipe_stdin=True, **(process_options or {}))
         reader = _ProcessReader(process, argv[0])
 
+        stdin_lock = anyio.Lock()
+        cua_requests = {}
+
+        async def write_message(message):
+            payload = message.model_dump_json(by_alias=True, exclude_none=True)
+            async with stdin_lock:
+                status = await process.write((payload + "\n").encode("utf-8"))
+            if status != "accepted":
+                raise ExecutorProtocolError(f"remote MCP process stdin write was {status}")
+
+        async def dispatch_cua(request, *, task_status=anyio.TASK_STATUS_IGNORED):
+            scope = anyio.CancelScope()
+            cancellation = CuaHostRequestCancellation(scope)
+            cua_requests[request.id] = (request.params, cancellation)
+            response = None
+            failure = None
+            try:
+                with scope:
+                    task_status.started()
+                    try:
+                        result = await cua_host_request_handler(request.params, cancellation)
+                        response = types.JSONRPCResponse(jsonrpc="2.0", id=request.id, result=result)
+                    except Exception as error:
+                        response = types.JSONRPCError(jsonrpc="2.0", id=request.id,
+                            error=types.ErrorData(code=-32000, message=str(error)))
+                if scope.cancel_called and response is None:
+                    response = types.JSONRPCError(jsonrpc="2.0", id=request.id,
+                        error=types.ErrorData(code=-32800, message="The original CUA host request was cancelled"))
+                # The cancellation response follows the handler's real exit,
+                # including cleanup, before the supervisor retires its kernel.
+                await write_message(response)
+            except BaseException as error:
+                failure = error
+                raise
+            finally:
+                cua_requests.pop(request.id, None)
+                cancellation._complete(failure)
+
         async def receive():
             async with read_writer:
                 async for message in reader.messages():
+                    rpc = message.message.root if isinstance(message, SessionMessage) else None
+                    if cua_host_request_handler is not None:
+                        if isinstance(rpc, types.JSONRPCRequest) and rpc.method == "minicode/cua/host_request":
+                            await group.start(dispatch_cua, rpc)
+                            continue
+                        if isinstance(rpc, types.JSONRPCNotification) and rpc.method == "minicode/cua/host_cancel":
+                            original = cua_requests.get(rpc.params["requestId"])
+                            if original is not None:
+                                params, cancellation = original
+                                if any(type(rpc.params[key]) is not type(params[key]) or rpc.params[key] != params[key]
+                                        for key in ("relatedRequestId", "executionId", "kernelId")):
+                                    raise ExecutorProtocolError("CUA cancellation does not match its original host request")
+                                cancellation.cancel()
+                            continue
                     await read_writer.send(message)
 
         async def send():
             async with write_reader:
                 async for message in write_reader:
-                    payload = message.message.model_dump_json(by_alias=True, exclude_none=True)
-                    status = await process.write((payload + "\n").encode("utf-8"))
-                    if status != "accepted":
-                        raise ExecutorProtocolError(f"remote MCP process stdin write was {status}")
+                    await write_message(message.message)
 
         async with anyio.create_task_group() as group:
             group.start_soon(receive)

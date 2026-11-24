@@ -82,6 +82,7 @@ async def test_wire_metadata_uses_real_conversation_and_turn_instead_of_external
     original = AsyncMock(return_value='original-result')
     monkeypatch.setattr(NodeReplMCPClient, 'call_tool', original)
     client = object.__new__(CuaReplMCPClient)
+    client.native = False
     cancel = asyncio.Event()
     owner = {'session_id': 'host-session', 'conversation_id': 'actual-thread', 'turn_id': 'actual-turn', 'cancel_event': cancel}
     result = await client.call_tool('js', {'code': 'cua.listWindows()'}, request_owner=owner,
@@ -217,3 +218,104 @@ async def test_original_host_readiness_and_natural_shutdown_use_source_package_b
     await original.aclose()
     assert original.process.returncode == 0
     assert all(reader.done() for reader in original.readers)
+
+
+@pytest.mark.asyncio
+async def test_native_browser_host_resolves_the_live_outer_mcp_request_only():
+    broker = SimpleNamespace(request=AsyncMock(return_value={"ok": True, "target": {"id": "original-tab"}}))
+    foreign = SimpleNamespace(request=AsyncMock())
+    client = object.__new__(CuaReplMCPClient)
+    client.native = True
+    client._session = SimpleNamespace(_request_owners={17: {"_cua_browser_invocation": broker}})
+    client._active_tool_request_owners = {99: {"_cua_browser_invocation": foreign}}
+    params = {"service": "browser", "method": "execute", "params": {"action": "get_dom", "target_id": "original-tab"},
+        "relatedRequestId": 17, "executionId": 4, "kernelId": "2", "conversation_id": "untrusted-argument"}
+    cancellation = object()
+    assert await client._request_cua_browser_host(params, cancellation) == {"ok": True, "target": {"id": "original-tab"}}
+    broker.request.assert_awaited_once_with("execute", params["params"], cancellation=cancellation)
+    foreign.request.assert_not_awaited()
+    for request_id in (99, "17", "foreign-request"):
+        with pytest.raises(ValueError, match="original active MCP tools/call owner"):
+            await client._request_cua_browser_host({**params, "relatedRequestId": request_id}, cancellation)
+    for changes in ({"service": "computer"}, {"method": "raw_cdp"}):
+        with pytest.raises(ValueError, match="unsupported host service or method"):
+            await client._request_cua_browser_host({**params, **changes}, cancellation)
+    client._session._request_owners.clear()
+    with pytest.raises(ValueError, match="original active MCP tools/call owner"):
+        await client._request_cua_browser_host(params, cancellation)
+    assert broker.request.await_count == 1
+
+
+def test_only_native_cua_transport_has_the_browser_host_dispatcher():
+    ordinary = object.__new__(NodeReplMCPClient)
+    assert ordinary._executor_cua_host_request_handler() is None
+    installed = object.__new__(CuaReplMCPClient)
+    installed.native = False
+    assert installed._executor_cua_host_request_handler() is None
+    native = object.__new__(CuaReplMCPClient)
+    native.native = True
+    assert native._executor_cua_host_request_handler() == native._request_cua_browser_host
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["result", "failure", "cancelled"])
+async def test_same_native_js_invocation_waits_for_its_browser_finish_on_every_exit(monkeypatch, outcome):
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def finish():
+        entered.set()
+        await release.wait()
+    broker = SimpleNamespace(finish=AsyncMock(side_effect=finish), wait_for_prior_cleanup=AsyncMock())
+    original = AsyncMock(return_value="original-mcp-result")
+    if outcome == "failure":
+        original.side_effect = RuntimeError("original-mcp-failure")
+    elif outcome == "cancelled":
+        original.side_effect = asyncio.CancelledError()
+    monkeypatch.setattr(NodeReplMCPClient, "call_tool", original)
+    client = object.__new__(CuaReplMCPClient)
+    client.native = True
+    client._invocation_lock = asyncio.Lock()
+    owner = {"conversation_id": "actual-thread", "turn_id": "actual-turn", "_cua_browser_invocation": broker}
+    running = asyncio.create_task(client.call_tool("js", {"code": "await cua.getBrowser({id:'iab'})"}, request_owner=owner))
+    await asyncio.wait_for(entered.wait(), 2)
+    assert not running.done()
+    release.set()
+    result, = await asyncio.gather(running, return_exceptions=True)
+    if outcome == "result":
+        assert result == "original-mcp-result"
+    elif outcome == "failure":
+        assert isinstance(result, RuntimeError) and str(result) == "original-mcp-failure"
+    else:
+        assert isinstance(result, asyncio.CancelledError)
+    broker.finish.assert_awaited_once()
+    broker.wait_for_prior_cleanup.assert_awaited_once()
+    assert original.await_args.kwargs["request_owner"] is owner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["minicode-native", "installed-source"])
+async def test_cua_mcp_source_retains_declared_omissions_and_official_strict_projection(tmp_path, provider):
+    from backend.mcp.client import MCPToolDef
+    from backend.mcp.registry import MCPToolProxy
+    from backend.tools.toolsets import ToolsetPolicy
+
+    config = replace(selected_runtime(tmp_path), source=SOURCE_PREFIX + "captured-source",
+        plugin_id="computer-use@fixture", plugin_server_name="cua_repl",
+        omit_tools_from=["direct", "deferred", "code_mode"])
+    if provider == "minicode-native":
+        config = replace(config, env={"MINICODE_CUA_PROVIDER": provider, "CUA_REPL_ENABLED_SURFACES": "computer,browser"})
+    assert is_configured_cua(config)
+    manager = MCPServerManager(config_path=tmp_path / "mcp.json", workspace_root=tmp_path, runtime_configs=(config,))
+    manager.load_config()
+    await manager._prepare_state(config)
+    proxy = MCPToolProxy("cua_repl", MCPToolDef(name="js", description="CUA source fixture",
+        input_schema={"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}),
+        None, manager=manager)
+    spec = proxy.get_spec()
+    assert spec.third_party is True and spec.namespace == "mcp__cua_repl"
+    assert spec.mcp_omit_tools_from == frozenset({"direct", "deferred", "code_mode"})
+    ordinary = ToolsetPolicy()
+    assert ordinary.project_tool_spec(spec).exposure == "hidden"
+    strict = replace(ordinary, strict_third_party=True, code_mode_only=True)
+    assert strict.project_tool_spec(spec).exposure == "deferred"
+    assert strict.is_code_mode_available(spec)
+    assert proxy.activity_kind == "mcpToolCall"

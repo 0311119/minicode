@@ -1475,6 +1475,18 @@ class PermissionChecker:
                     raise_floor(*floor)
             return apply_floor(PermissionLevel.AUTO, "mode", plan_rule)
 
+        from backend.tools.browser_control_tool import BrowserControlTool
+        if isinstance(tool, BrowserControlTool) and tool._prepared_request is not None:
+            if tool_level == PermissionLevel.ALWAYS_DENY:
+                return PermissionLevel.ALWAYS_DENY, "tool", f"{tool_name}.check_permission"
+            for floor in explicit_static_floor:
+                raise_floor(*floor)
+            if policy_override is not None and policy_override[0] in {PermissionLevel.CONFIRM, PermissionLevel.DIFF_REVIEW}:
+                raise_floor(*policy_override)
+            if tool.requires_strict_approval:
+                return apply_floor(PermissionLevel.CONFIRM, "tool", "strict_auto_review")
+            return apply_floor(tool_level, "tool", "browser_use_permissions")
+
         from backend.mcp.registry import MCPToolProxy
         from backend.tools.worktree_tools import CreateWorktreeTool
 

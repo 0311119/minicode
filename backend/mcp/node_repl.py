@@ -56,6 +56,9 @@ class NodeReplMCPClient(MCPClient):
     async def _sdk_transport_context(self):
         return self._executor_transport()
 
+    def _executor_cua_host_request_handler(self):
+        return None
+
     @asynccontextmanager
     async def _executor_transport(self):
         options = {"process_observer": self._capture_process}
@@ -73,7 +76,8 @@ class NodeReplMCPClient(MCPClient):
                     self.attachment.selection.cwd, env=self._env,
                     env_policy=_env_policy(self.attachment),
                     sandbox=self.scope.process_sandbox_context(enforce_managed_network=self.network is not None),
-                    process_options=options) as streams:
+                    process_options=options,
+                    cua_host_request_handler=self._executor_cua_host_request_handler()) as streams:
                 yield streams
         finally:
             if network_lease is not None:

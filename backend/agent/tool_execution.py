@@ -208,9 +208,9 @@ async def _authorize_final_tool_request(
 ) -> FinalToolAuthorization:
     """Validate and authorize the exact arguments that will be executed.
 
-    MCP readiness resolves before permission review. The evaluator receives a
-    detached argument copy, and hooks or user edits reauthorize the same
-    prepared call rather than substituting another live connection.
+    MCP readiness and Browser page capture resolve before permission review.
+    The evaluator receives a detached argument copy; review and execution
+    retain the original prepared connection or Browser document.
     """
 
     invalid_reason = invalid_tool_call_guard_reason(tc, tool_registry)
@@ -317,9 +317,19 @@ async def _authorize_final_tool_request(
         except (ValueError, OSError, subprocess.TimeoutExpired, SandboxUnavailableError) as exc:
             return FinalToolAuthorization(error=str(exc), error_kind="worktree_context_unavailable")
 
+    from backend.tools.browser_control_tool import BrowserControlTool
+    if isinstance(tool, BrowserControlTool):
+        from backend.agent.loop_preflight import await_preflight
+        try:
+            tool = await await_preflight(tool.prepare_for_execution(tool_ctx, tc.arguments),
+                deadline=tool_ctx.deadline_monotonic, cancel_event=tool_ctx.cancel_event,
+                run_context=tool_ctx.run_context, llm=tool_ctx.llm)
+        except (ValueError, ConnectionError) as exc:
+            return FinalToolAuthorization(error=str(exc), error_kind="browser_context_unavailable")
+
     try:
         request = FinalExecutableToolRequest.freeze(tc, policy_identity=policy_identity, environment_identity=environment_identity)
-        if isinstance(tool, (MCPToolProxy, CreateWorktreeTool)):
+        if isinstance(tool, (MCPToolProxy, CreateWorktreeTool, BrowserControlTool)):
             request = replace(request, prepared_tool=tool)
     except Exception as exc:
         return FinalToolAuthorization(
@@ -2412,7 +2422,7 @@ def store_result(
         result_event.data["mcp_source"] = {
             "server": mcp_identity.server, "tool": mcp_identity.tool,
             "result_meta": {key: deepcopy(mcp_source["result_meta"][key]) for key in
-                ("openai/resourceActivities", "openai/toolSource") if key in mcp_source["result_meta"]},
+                ("openai/resourceActivities", "openai/toolSource", "codex/toolSurface") if key in mcp_source["result_meta"]},
         }
         if isinstance(mcp_source.get("plugin_id"), str):
             result_event.data["mcp_source"]["plugin_id"] = mcp_source["plugin_id"]

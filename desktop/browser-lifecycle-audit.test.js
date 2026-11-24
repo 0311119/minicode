@@ -5,6 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { EventEmitter } = require("node:events");
 const bridge = require("./embedded-browser-bridge");
+const { browserUseSettings, captureBridgeCommand } = require("./tests/browser-use-fixtures");
 const testDirectories = [];
 function makeTestDirectory(prefix) {
   const directory = fs.mkdtempSync(prefix);
@@ -67,7 +68,7 @@ function browserHarness(dialog = {}, options = {}) {
         this.url = url; this.mainFrame.url = url;
       },
     });
-    contents.mainFrame = { url: "", detached: false, isDestroyed: () => false }; contents.mainFrame.top = contents.mainFrame;
+    contents.mainFrame = { url: "", frameToken: `fixture-frame-${contents.id}`, detached: false, isDestroyed: () => false }; contents.mainFrame.top = contents.mainFrame;
     return contents;
   }
   class View {
@@ -106,7 +107,9 @@ function browserHarness(dialog = {}, options = {}) {
     browserSettingsPath: path.join(makeTestDirectory(path.join(require("node:os").tmpdir(), "minicode-browser-audit-")), "settings.json"),
     lookupHostAddresses: () => new Promise((resolve) => { finishDns = resolve; startDns(); }),
   });
-  return { manager, views, events, logs, session, ownerWindow, createNativeContents, dnsStarted,
+  const executeCaptured = async (payload, control) => manager.executeControlCommand(payload, { ...control,
+    browserCapture: manager.captureControlRequest(payload, control) });
+  return { manager, views, events, logs, session, ownerWindow, createNativeContents, executeCaptured, dnsStarted,
     beforeRequest: (details, callback) => beforeRequest(details, callback),
     headersReceived: (details, callback) => headersReceived(details, callback),
     responseStarted: (details) => responseStarted(details),
@@ -226,7 +229,7 @@ test("Agent control retains its network policy until the last original control i
   await h.manager.create({ ...owner, url: "https://example.com/" }, { manualNavigation: true });
   const original = { id: "actual-control", turnId: "actual-turn" }, parallel = { id: "parallel-control", turnId: "parallel-turn" };
   for (const agentControl of [original, parallel]) {
-    await h.manager.executeControlCommand({ ...owner, target_id: owner.id, action: "get_url", manualNavigation: true, source: "manual" }, { agentControl });
+    await h.executeCaptured({ ...owner, target_id: owner.id, action: "get_url", manualNavigation: true, source: "manual" }, { agentControl });
   }
   const contents = h.views[0].webContents;
   let cancelled;
@@ -839,7 +842,8 @@ test("authenticated agent downloads consume only an exact one-time URL and expos
   const owner = { target_id: target.id, conversation_id: target.conversation_id, window_instance_id: "fixture-window",
     window_binding_token: "fixture-binding", agent_control_id: "actual-browser-turn", agent_turn_id: "original-turn" };
   const command = async payload => {
-    const response = await fetch(`${endpoint}/v1/command`, { method: "POST", headers: { authorization: "Bearer download-backend-token" }, body: JSON.stringify({ ...owner, ...payload }) });
+    const captured = await captureBridgeCommand(endpoint, { ...owner, ...payload }, "download-backend-token");
+    const response = await fetch(`${endpoint}/v1/command`, { method: "POST", headers: { authorization: "Bearer download-backend-token" }, body: JSON.stringify(captured) });
     const body = await response.json(); assert.equal(response.status, 200, JSON.stringify(body)); return body;
   };
   try {
@@ -869,7 +873,7 @@ test("agent download grants expire at the Source boundary and an old release can
   await h.manager.create({ ...target, url: "https://example.com/" });
   const contents = h.views[0].webContents;
   const first = { agentControl: { id: "first-resource-owner", turnId: "turn-first" } }, second = { agentControl: { id: "second-resource-owner", turnId: "turn-second" } };
-  const grant = (url, control = first) => h.manager.executeControlCommand({ ...target, target_id: target.id, action: "allow_download", url }, control);
+  const grant = (url, control = first) => h.executeCaptured({ ...target, target_id: target.id, action: "allow_download", url }, control);
   const url = "https://example.com/exact.txt";
   await grant(url); now += 10000;
   assert.equal(attemptDownload(h, contents, url).prevented, false);
@@ -892,7 +896,7 @@ test("known blob download grants stay exact and native child pages inherit contr
   await h.manager.create({ ...target, url: "https://example.com/" });
   const control = { agentControl: { id: "blob-resource-owner", turnId: "blob-turn" } };
   const url = "blob:https://example.com/exact-object-url";
-  await h.manager.executeControlCommand({ ...target, target_id: target.id, action: "allow_download", url }, control);
+  await h.executeCaptured({ ...target, target_id: target.id, action: "allow_download", url }, control);
   const parent = h.views[0].webContents;
   const originalChild = h.createNativeContents();
   const child = parent.windowOpenHandler({ url: "https://example.com/child" }).createWindow({ webContents: originalChild, webPreferences: {} });
@@ -900,7 +904,7 @@ test("known blob download grants stay exact and native child pages inherit contr
   assert.equal(attemptDownload(h, child, url).prevented, true);
   assert.equal(attemptDownload(h, parent, "blob:https://example.com/another-object").prevented, true);
   assert.equal(attemptDownload(h, parent, url).prevented, false);
-  await assert.rejects(h.manager.executeControlCommand({ ...target, target_id: target.id, action: "allow_download", url: "blob:https://other.example/object" }, control), /original page origin/);
+  await assert.rejects(h.executeCaptured({ ...target, target_id: target.id, action: "allow_download", url: "blob:https://other.example/object" }, control), /original page origin/);
   await assert.rejects(h.manager.executeControlCommand({ ...target, target_id: target.id, action: "allow_download", url }, {}), /authenticated agent control/);
   h.manager.disposeAll();
 });
@@ -922,7 +926,7 @@ test("unknown blob downloads require the actual original main-frame event before
   await h.manager.create({ ...target, url: "https://example.com/" });
   const contents = h.views[0].webContents, debuggerApi = blobDebugger(contents);
   const control = { agentControl: { id: "blob-main-frame-owner", turnId: "blob-turn" } };
-  const register = extra => h.manager.executeControlCommand({ ...target, action: "set_blob_download_origin", origin: "https://example.com", ...extra }, control);
+  const register = extra => h.executeCaptured({ ...target, action: "set_blob_download_origin", origin: "https://example.com", ...extra }, control);
   const event = (url, frameId = "actual-main-frame", sessionId) => debuggerApi.emit("message", {}, "Page.downloadWillBegin", { url, frameId }, sessionId);
   await register({});
   assert.deepEqual(debuggerApi.methods, ["Page.enable", "Page.getFrameTree"]);
@@ -938,7 +942,7 @@ test("unknown blob downloads require the actual original main-frame event before
   event(exact); assert.equal(attemptDownload(h, contents, exact).prevented, false);
   assert.equal(debuggerApi.attachCalls, 1, "the second request uses the existing entry-owned debugger");
   await register({});
-  await h.manager.executeControlCommand({ ...target, action: "allow_download", url: "https://example.com/exact.txt" }, control);
+  await h.executeCaptured({ ...target, action: "allow_download", url: "https://example.com/exact.txt" }, control);
   event(url); assert.equal(attemptDownload(h, contents, url).prevented, true);
   assert.equal(attemptDownload(h, contents, "https://example.com/exact.txt").prevented, false);
   assert.equal(h.manager.releaseAgentControl({ ...target, control: control.agentControl }), 1);
@@ -952,7 +956,7 @@ test("blob origin authorization never takes another debugger and follows only it
   await h.manager.create({ ...target, url: "https://example.com/" });
   const contents = h.views[0].webContents, debuggerApi = blobDebugger(contents);
   const first = { agentControl: { id: "first-blob-owner", turnId: "first-turn" } }, second = { agentControl: { id: "second-blob-owner", turnId: "second-turn" } };
-  const command = (control, origin = "https://example.com") => h.manager.executeControlCommand({ ...target, action: "set_blob_download_origin", origin }, control);
+  const command = (control, origin = "https://example.com") => h.executeCaptured({ ...target, action: "set_blob_download_origin", origin }, control);
   contents.isDevToolsOpened = () => true;
   await assert.rejects(command(first), /owned by another consumer/);
   contents.isDevToolsOpened = () => false; debuggerApi.attached = true;
@@ -987,10 +991,10 @@ test("missing original frame facts cannot authorize a blob and a late debugger r
   const contents = h.views[0].webContents, debuggerApi = blobDebugger(contents);
   const control = { agentControl: { id: "original-blob-owner", turnId: "original-turn" } };
   debuggerApi.sendCommand = async () => ({});
-  await assert.rejects(h.manager.executeControlCommand({ ...target, action: "set_blob_download_origin", origin: "https://example.com" }, control), /original browser main frame/);
+  await assert.rejects(h.executeCaptured({ ...target, action: "set_blob_download_origin", origin: "https://example.com" }, control), /original browser main frame/);
   let respond;
   debuggerApi.sendCommand = async method => method === "Page.getFrameTree" ? new Promise(resolve => { respond = resolve; }) : {};
-  const pending = h.manager.executeControlCommand({ ...target, action: "set_blob_download_origin", origin: "https://example.com" }, control);
+  const pending = h.executeCaptured({ ...target, action: "set_blob_download_origin", origin: "https://example.com" }, control);
   await new Promise(setImmediate);
   contents.emit("did-navigate", {}, "https://example.com/later");
   respond({ frameTree: { frame: { id: "actual-main-frame", url: "https://example.com/" } } });
@@ -1172,14 +1176,15 @@ test("committed browser settings cross the actual preload subscription in both w
   manager.setBrowserSettings({ origin: "https://b.example/two", permission: "geolocation", allowed: true });
   assert.deepEqual(firstChanges, secondChanges);
   const policyDefaults = { camera: "ask", microphone: "ask", geolocation: "ask", notifications: "ask", "clipboard-read": "ask", mediaKeySystem: "allow", sound: "allow", images: "allow", javascript: "allow", usb: "ask" };
-  assert.deepEqual(firstChanges.at(-1), { browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, downloadPolicy: "allow", downloadDirectory: null,
+  assert.deepEqual(firstChanges.at(-1), { browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, downloadPolicy: "allow", downloadDirectory: null, browserUse: browserUseSettings(),
     sitePermissions: { "https://a.example": ["notifications"], "https://b.example": ["geolocation"] },
     sitePolicy: { defaults: policyDefaults, devices: [], origins: { "https://a.example": { notifications: "allow" }, "https://b.example": { geolocation: "allow" } } } });
-  assert.deepEqual(firstChanges.at(-1), JSON.parse(fs.readFileSync(path.join(root, "settings.json"), "utf8")));
+  const stored = JSON.parse(fs.readFileSync(path.join(root, "settings.json"), "utf8"));
+  assert.deepEqual(firstChanges.at(-1), { ...stored, browserUse: browserUseSettings() });
   await manager.create({ id: "clear-a", url: "https://a.example/one", conversation_id: "settings-owner", window_instance_id: "fixture-window" });
   await manager.clearSiteData({ id: "clear-a", conversation_id: "settings-owner", window_instance_id: "fixture-window" });
   assert.equal(session.clearedOrigins[0], "https://a.example");
-  const remaining = { browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, downloadPolicy: "allow", downloadDirectory: null,
+  const remaining = { browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, downloadPolicy: "allow", downloadDirectory: null, browserUse: browserUseSettings(),
     sitePermissions: { "https://b.example": ["geolocation"] }, sitePolicy: { defaults: policyDefaults, devices: [], origins: { "https://b.example": { geolocation: "allow" } } } };
   assert.deepEqual(secondChanges.at(-1), remaining);
   stop();
@@ -1228,8 +1233,9 @@ test("authenticated backend owned-preview navigation skips host approval while m
     });
     assert.equal(rendererRequest.status, 401);
     assert.equal(views.length, 0);
+    const captured = await captureBridgeCommand(endpoint, payload, "backend-only-token");
     const response = await fetch(`${endpoint}/v1/command`, {
-      method: "POST", headers: { authorization: "Bearer backend-only-token" }, body: JSON.stringify(payload),
+      method: "POST", headers: { authorization: "Bearer backend-only-token" }, body: JSON.stringify(captured),
     });
     const result = await response.json();
     assert.equal(result.ok, true);
@@ -1252,7 +1258,8 @@ test("authenticated backend owned-preview navigation skips host approval while m
     beforeRequest({ id: 73, webContentsId: contents.id, resourceType: "mainFrame", url: other }, value => { redirectDecision = value; });
     await new Promise(setImmediate);
     assert.deepEqual(structuredClone(redirectDecision), { cancel: true });
-    assert.equal(prompts, 1);
+    assert.equal(prompts, 0);
+    assert.match(events.at(-1).error, /original executing approval owner is unavailable/);
     assert.equal(contents.getURL(), url);
     responseStarted({ webContentsId: contents.id, resourceType: "mainFrame", url: other, ip: "127.0.0.1" });
     await new Promise(setImmediate);
@@ -1260,9 +1267,9 @@ test("authenticated backend owned-preview navigation skips host approval while m
     assert.match(events.at(-1).error, /private peer/);
     await assert.rejects(manager.create({ id: "forged-manual", conversation_id: "manual-owner", url,
       navigation_authorization: { ...authorization, conversation_id: "manual-owner" }, window_instance_id: "fixture-window" }), /cancelled/);
-    assert.equal(prompts, 2);
+    assert.equal(prompts, 1);
     await assert.rejects(manager.create({ id: "other-private", conversation_id: owner, url: "http://192.168.1.20/admin", window_instance_id: "fixture-window" }), /cancelled/);
-    assert.equal(prompts, 3);
+    assert.equal(prompts, 2);
     assert.equal(views.length, 1);
   } finally { await bridge.stop(); manager.disposeAll(); }
 });
@@ -1276,9 +1283,13 @@ for (const interrupt of ["timeout", "cancelled"]) test(`late host confirmation c
   bridge.init({ token: "backend-only-token", manager });
   const endpoint = await bridge.start();
   const owner = { operation_id: `late-${interrupt}`, conversation_id: "owner" };
-  const post = (payload, suffix = "command") => fetch(`${endpoint}/v1/${suffix}`, {
-    method: "POST", headers: { authorization: "Bearer backend-only-token" }, body: JSON.stringify({ window_instance_id: "fixture-window", window_binding_token: "fixture-binding", ...payload }),
-  }).then((response) => response.json());
+  const post = async (payload, suffix = "command") => {
+    const owned = { window_instance_id: "fixture-window", window_binding_token: "fixture-binding", ...payload };
+    return fetch(`${endpoint}/v1/${suffix}`, {
+      method: "POST", headers: { authorization: "Bearer backend-only-token" },
+      body: JSON.stringify(suffix === "command" ? await captureBridgeCommand(endpoint, owned, "backend-only-token") : owned),
+    }).then((response) => response.json());
+  };
   try {
     const navigation = post({ ...owner, action: "navigate", url: "http://127.0.0.1:5173/",
       operation_timeout_ms: interrupt === "timeout" ? 20 : 30000 });
@@ -1623,4 +1634,81 @@ test("capture fixture deadline reaps its original child when termination produce
     assert.equal(fs.existsSync(h.profile), true);
     assert.ok(h.stderr.includes(`[capture] failed profile retained: ${h.profile}`));
   } finally { await h.cleanup(); }
+});
+
+
+for (const change of ["document", "permission", "retired-owner"]) test(`captured Browser admission rejects the original ${change} change before page execution`, async () => {
+  const h = browserHarness();
+  h.manager.init({ lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }] });
+  const target = { id: "captured-admission", target_id: "captured-admission", conversation_id: "owner", window_instance_id: "fixture-window" };
+  await h.manager.create({ ...target, url: "https://example.com/" });
+  const contents = h.views[0].webContents;
+  const control = { agentControl: { id: "captured-admission-owner", turnId: "original-turn" } };
+  const payload = { ...target, action: "evaluate", expression: "document.title" };
+  h.manager.setBrowserSettings({ browserUse: { operation: "default", resource: "origin", value: "allow" } });
+  const capture = h.manager.captureControlRequest(payload, control);
+  if (change === "document") contents.emit("did-navigate", {}, "https://example.com/next");
+  else if (change === "permission") h.manager.setBrowserSettings({ browserUse: { operation: "default", resource: "origin", value: "ask" } });
+  else h.manager.releaseAgentControl({ ...target, control: control.agentControl });
+  try {
+    await assert.rejects(h.manager.executeControlCommand(payload, { ...control, browserCapture: capture }),
+      change === "retired-owner" ? /original Browser control owner has retired/ : /original Browser page changed|permissions changed/);
+    assert.equal(contents.pickerCalls.length, 0);
+  } finally { h.manager.disposeAll(); }
+});
+
+test("raw CDP captures every affected origin and a real destination decline prevents native dispatch", async () => {
+  const h = browserHarness();
+  h.manager.init({ lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }] });
+  const target = { id: "raw-cdp", target_id: "raw-cdp", conversation_id: "owner", window_instance_id: "fixture-window" };
+  await h.manager.create({ ...target, url: "https://example.com/" });
+  const contents = h.views[0].webContents, debuggerApi = blobDebugger(contents);
+  const approvals = [];
+  const control = { agentControl: { id: "raw-cdp-owner", turnId: "original-turn" },
+    async requestBrowserApproval(subject) { approvals.push(subject); return false; } };
+  h.manager.setBrowserSettings({ browserUse: { operation: "preferences", fullCdpAccessEnabled: true } });
+  const payload = { ...target, action: "cdp", method: "Network.setCookie", params: { name: "original", value: "value", url: "https://other.example/" } };
+  const capture = h.manager.captureControlRequest(payload, control);
+  assert.deepEqual(structuredClone(capture.subjects).map(subject => [subject.resource, subject.url]), [
+    ["origin", "https://example.com/"], ["fullCdp", "https://example.com/"], ["fullCdp", "https://other.example/"],
+  ]);
+  try {
+    await assert.rejects(h.manager.executeControlCommand(payload, { ...control, browserCapture: capture }), /access to https:\/\/other.example was declined/);
+    assert.equal(approvals.length, 1); assert.equal(approvals[0].resource, "origin");
+    assert.deepEqual(debuggerApi.methods, []);
+    assert.throws(() => h.manager.captureControlRequest({ ...payload, method: "DOM.setFileInputFiles", params: {} }, control), /Use upload_files/);
+  } finally { h.manager.disposeAll(); }
+});
+
+test("the actual file chooser binds its original native node and upload consumes that same captured chooser", async () => {
+  const h = browserHarness();
+  h.manager.init({ lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }] });
+  const target = { id: "original-upload", target_id: "original-upload", conversation_id: "owner", window_instance_id: "fixture-window" };
+  await h.manager.create({ ...target, url: "https://example.com/" });
+  const contents = h.views[0].webContents, debuggerApi = blobDebugger(contents);
+  const nativeUploads = [];
+  debuggerApi.sendCommand = async (method, params) => {
+    debuggerApi.methods.push(method);
+    if (method === "Page.setInterceptFileChooserDialog" && params.enabled) {
+      debuggerApi.emit("message", {}, "Page.fileChooserOpened", { backendNodeId: 777, mode: "selectMultiple" }, "child-session");
+      debuggerApi.emit("message", {}, "Page.fileChooserOpened", { backendNodeId: 42, mode: "selectSingle" }, "");
+    }
+    if (method === "DOM.setFileInputFiles") nativeUploads.push(params);
+    return {};
+  };
+  const control = { agentControl: { id: "original-upload-owner", turnId: "original-turn" } };
+  try {
+    const opened = await h.executeCaptured({ ...target, action: "wait_for_file_chooser", timeout_ms: 200 }, control);
+    assert.equal(opened.value.is_multiple, false);
+    assert.equal(debuggerApi.listenerCount("message"), 1, "only the original debugger owner remains after the chooser wait");
+    const payload = { ...target, action: "upload_files", file_chooser_id: opened.value.file_chooser_id,
+      file_paths: ["original.txt"], controller_file_paths: ["/original/workspace/original.txt"] };
+    const capture = h.manager.captureControlRequest(payload, control);
+    assert.equal(capture.fileChooser.backendNodeId, 42);
+    assert.equal(capture.subjects.at(-1).resource, "upload");
+    const result = await h.manager.executeControlCommand(payload, { ...control, browserCapture: capture });
+    assert.equal(result.value.uploaded, 1);
+    assert.deepEqual(structuredClone(nativeUploads), [{ backendNodeId: 42, files: ["/original/workspace/original.txt"] }]);
+    assert.throws(() => h.manager.captureControlRequest(payload, control), /original file chooser is no longer available/);
+  } finally { h.manager.disposeAll(); }
 });
