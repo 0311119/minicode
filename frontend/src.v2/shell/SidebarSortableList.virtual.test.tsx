@@ -19,7 +19,8 @@ function Harness({ retainedIds = [], renamingId = null }: { retainedIds?: string
 beforeEach(() => {
   reorder.mockClear(); navigate.mockClear();
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function () {
-    return this.dataset.testid === "viewport" ? 300 : this.dataset.index !== undefined ? 30 : 0;
+    // Each sidebar slot is a 30px row plus the 1px nav-row gap.
+    return this.dataset.testid === "viewport" ? 300 : this.dataset.index !== undefined ? 31 : 0;
   });
   vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(280);
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
@@ -35,7 +36,7 @@ it("renders the viewport, keeps the full scroll extent, and navigates to later r
   render(<Harness />);
   const viewport = screen.getByTestId("viewport");
   const list = screen.getByRole("list", { name: "Threads" });
-  expect(list.style.height).toBe("3600px");
+  expect(list.style.height).toBe("3720px");
   expect(screen.getAllByRole("listitem").length).toBeLessThan(25);
   expect(screen.queryByRole("button", { name: "thread-80", exact: true })).toBeNull();
   fireEvent.scroll(viewport, { target: { scrollTop: 2400 } });
@@ -61,7 +62,7 @@ it("keeps layout stable when scrolling introduces fractional coordinate jitter",
   fireEvent.scroll(screen.getByTestId("viewport"), { target: { scrollTop: 2400.8 } });
   fireEvent.click(screen.getByRole("button", { name: "thread-80", exact: true }));
   expect(navigate).toHaveBeenCalledExactlyOnceWith("thread-80");
-  expect(screen.getByRole("list", { name: "Threads" }).style.height).toBe("3600px");
+  expect(screen.getByRole("list", { name: "Threads" }).style.height).toBe("3720px");
 });
 
 it("retains menu, rename and focused rows while scrolling and reorders using the complete list", async () => {

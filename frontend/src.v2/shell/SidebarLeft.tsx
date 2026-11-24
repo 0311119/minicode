@@ -2,8 +2,9 @@ import { useI18n } from "../i18n";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent, ReactNode } from "react";
 import { createPortal, flushSync } from "react-dom";
-import { BookOpenText, Check, ChevronDown, Clock3, Puzzle, Search, SquarePen } from "../lib/icons";
+import { Bell, BookOpenText, Check, ChevronDown, Clock3, Puzzle, Search, SquarePen } from "../lib/icons";
 import { useAppStore } from "../stores";
+import { readLS, writeLS } from "../stores/shared-helpers";
 import { LEFT_SIDEBAR_DEFAULT_WIDTH, LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_RAIL_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH, visibleLeftSidebarWidth } from "../stores/shared-helpers";
 import { ConfirmDialog, type ConfirmDialogState } from "./sidebarComponents";
 import { ConversationsTab } from "./ConversationsTab";
@@ -20,6 +21,8 @@ import { currentNewConversationOptions } from "../lib/new-conversation";
 import { visitNavigationRoot } from "../lib/page-navigation";
 import { SidebarSearchIcon } from "./SidebarSearchIcon";
 import "./ShellMenus.css";
+
+const ACTIVITY_VIEW_KEY = "minicode.sidebar.activityView";
 
 export const SidebarLeft = ({
   embedded = false,
@@ -48,6 +51,8 @@ export const SidebarLeft = ({
   const [profileMenu, setProfileMenu] = useState<{ x: number; y: number } | null>(null);
   const profileTrigger = useRef<HTMLButtonElement>(null);
   const [modeMenu, setModeMenu] = useState<{ x: number; y: number } | null>(null);
+  const [activityView, setActivityView] = useState(() => readLS(ACTIVITY_VIEW_KEY) === "true");
+  const toggleActivityView = () => setActivityView(active => { writeLS(ACTIVITY_VIEW_KEY, String(!active)); return !active; });
   const modeTrigger = useRef<HTMLButtonElement>(null);
   const isOpen = embedded || leftSidebarWidth > 0;
   useEffect(() => {
@@ -166,6 +171,8 @@ export const SidebarLeft = ({
         setModeMenu(modeMenu ? null : { x: bounds.left, y: bounds.bottom + 5 });
       }}>MiniCode<ChevronDown size={13} /></button>}</span>
       <div className="mc-sidebar-heading-actions">
+        {!skillsMarketplaceOpen && <button type="button" className="btn-ghost mc-icon-button" aria-label={activityView ? tr("关闭活动视图") : tr("查看活动")}
+          title={activityView ? tr("关闭活动视图") : tr("查看活动")} aria-pressed={activityView} onClick={toggleActivityView}><Bell size={16} /></button>}
         {globalSearchEnabled && <button type="button" className="btn-ghost mc-icon-button" aria-label={tr("搜索")} title={skillsMarketplaceOpen ? tr("搜索插件与技能") : tr("搜索任务与命令")} aria-haspopup={skillsMarketplaceOpen ? undefined : "dialog"} onClick={() => {
           if (skillsMarketplaceOpen) document.querySelector<HTMLInputElement>('.skills-workspace [role="tabpanel"]:not([hidden]) input[placeholder]')?.focus();
           else navigate(() => toggleCommandPalette());
@@ -188,6 +195,7 @@ export const SidebarLeft = ({
             onNavigate={navigateToContent}
             onSetConfirmDialog={setConfirmDialog}
             showRecent
+            activityView={activityView}
           />
       </div>
 

@@ -1653,3 +1653,33 @@ html[data-theme="dark"] [aria-label="Agent is waiting for input"] section {
     animation: none;
   }
 }
+
+/* Codex `.sidebar-navigation` / `.Navigation` geometry: 30px rows separated by the
+   1px nav-row gap, 8px after an expanded project and 80% navigation text. */
+.mc-sidebar-left {
+  --mc-sidebar-nav-text: color-mix(in oklab, var(--text-primary) 80%, transparent);
+}
+#root .mc-sidebar-left .mc-sidebar-primary-actions { padding: 0 0 4px; }
+.mc-sidebar-left .mc-pinned-slot { padding-bottom: 1px; }
+.mc-sidebar-left .mc-sidebar-sortable-list { margin-bottom: -1px; }
+.mc-sidebar-left .mc-workspace-group-body-inner { padding-bottom: 8px; }
+#root .mc-sidebar-left :is(.mc-sidebar-mode-toggle, .mc-sidebar-action, .mc-workspace-group-toggle, .session-row-hover),
+#root .mc-sidebar-left :is(.mc-sidebar-action, .mc-workspace-group-toggle, .session-row-hover):is(:hover, [data-active]) {
+  color: var(--mc-sidebar-nav-text) !important;
+}
+/* Codex navigation header: 28px ghost actions with the 6px toolbar gap and `pe-1`. */
+#root .mc-sidebar-left .mc-sidebar-heading { padding-inline: 8px 4px; }
+#root .mc-sidebar-left .mc-sidebar-heading-actions { gap: 6px; }
+#root .mc-sidebar-left .mc-sidebar-heading-actions > .mc-icon-button { --mc-icon-button-size: 28px; }
+.mc-sidebar-activity-empty { padding: 8px; color: var(--text-muted); font-size: var(--text-base); text-align: start; opacity: .5; user-select: none; }
+/* Navigation icons follow the navigation text, as in Codex `.Navigation`. */
+#root .mc-sidebar-left :is(.mc-sidebar-action-icon, .mc-workspace-folder-icon) { color: var(--mc-sidebar-nav-text); }
+/* The titlebar tab strip sits on the titlebar; only the tab itself is a surface. */
+[data-theme="light"] #root .mc-header-right-tabs > .mc-sidebar-right-header { background: transparent !important; }
+.mc-header-end > .mc-header-right-toggle[data-active="true"] { background: var(--codex-background-secondary-ghost-hover); }
+/* macOS: Codex's global thin standard scrollbars, which Chromium renders as overlay
+   scrollbars that only appear while scrolling. Zero specificity keeps hidden scrollers. */
+:where(html:has(.mc-desktop-shell[data-native-titlebar="true"])) * {
+  scrollbar-color: color-mix(in srgb, var(--text-primary) 30%, transparent) transparent;
+  scrollbar-width: thin;
+}

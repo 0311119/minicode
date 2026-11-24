@@ -9,7 +9,6 @@ import {
   SquarePen,
 } from "lucide-react";
 import { useAppStore } from "../stores";
-import { EmptyState } from "../components/EmptyState";
 import type { ConversationMeta } from "../stores/types";
 import type { ClientCommand, CommandResultEvent } from "../protocol/events";
 import { showConfirm, showPrompt } from "../overlays/DialogService";
@@ -43,7 +42,6 @@ import { handoffConversationWorktree } from "../lib/handoff-worktree";
 import { fetchConversationDirectory, publishDirectoryPage } from "../protocol/conversation-directory";
 import { setThreadReadState } from "../chat/threadReadState";
 import { toConversationMeta } from "../chat/sessionEvents";
-import { currentNewConversationOptions } from "../lib/new-conversation";
 
 // The menu invocation owns its reply even after the reader changes chats.
 const runMenuCommand = async (command: ClientCommand): Promise<CommandResultEvent | undefined> => {
@@ -434,7 +432,7 @@ export const ConversationsTab = memo(function ConversationsTab({
     const yesterday = new Date(today);
     yesterday.setDate(yesterday.getDate() - 1);
     const groups: { key: string; label: string; items: TreeConversation[] }[] = [
-      { key: "priority", label: tr("优先级"), items: [] },
+      { key: "priority", label: tr("优先事项"), items: [] },
       { key: "today", label: tr("今天"), items: [] },
       { key: "yesterday", label: tr("昨天"), items: [] },
       { key: "earlier", label: tr("更早"), items: [] },
@@ -876,15 +874,7 @@ export const ConversationsTab = memo(function ConversationsTab({
           }} onReorder={async (section, moved, before, visible) => (await sectionAction("/sections/reorder", {
             section_id: section?.id ?? null, moved_id: moved, before_id: before, visible_ids: visible,
           })) !== undefined} />}
-        {activityView && filtered.length === 0 && <EmptyState
-          icon={<SquarePen size={22} />}
-          title={tr("暂无任务活动")}
-          action={<button type="button" onClick={() => {
-            const state = useAppStore.getState();
-            startConversationDraft(currentNewConversationOptions(state));
-            onNavigate?.();
-          }}>{tr("新建任务")}</button>}
-        />}
+        {activityView && filtered.length === 0 && <div className="mc-sidebar-activity-empty">{tr("暂无需要关注的聊天")}</div>}
         {!activityView && (pinnedConversations.length > 0 || hasPinnedFiles) && <SidebarSectionFrame label={tr("已固定")} className="mc-sidebar-pinned"
           collapsed={pinnedCollapsed} onToggle={() => toggleGroup("builtin:pinned")}>
           <PinnedWorkspaceFiles />

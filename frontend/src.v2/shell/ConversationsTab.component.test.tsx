@@ -564,20 +564,12 @@ describe('ConversationsTab project navigation', () => {
     expect(useAppStore.getState().conversationId).toBe('conv-represented')
   })
 
-  it('uses the selected project for a new task from the empty activity page in cowork mode', () => {
-    const original = useAppStore.getState().startConversationDraft
-    const start = vi.fn(() => 'activity-draft')
-    const onNavigate = vi.fn()
+  it('shows the Codex empty activity state without inventing a new-task action', () => {
     useAppStore.setState({ appMode: 'cowork', conversationId: null, activeConversationDraftId: null,
-      conversations: [], recentWorkspaces: [], workingDirectory: '/work/selected', startConversationDraft: start })
-    try {
-      render(<ConversationsTab conversationId="" activityView onNavigate={onNavigate} onSetConfirmDialog={vi.fn()} />)
-      fireEvent.click(screen.getByRole('button', { name: '新建任务', exact: true }))
-      expect(start).toHaveBeenCalledExactlyOnceWith({ appMode: 'cowork', bindWorkspace: true, workspaceRoot: '/work/selected' })
-      expect(onNavigate).toHaveBeenCalledTimes(1)
-    } finally {
-      useAppStore.setState({ startConversationDraft: original })
-    }
+      conversations: [], recentWorkspaces: [], workingDirectory: '/work/selected' })
+    render(<ConversationsTab conversationId="" activityView onSetConfirmDialog={vi.fn()} />)
+    expect(screen.getByText('暂无需要关注的聊天')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '新建任务', exact: true })).toBeNull()
   })
 
   it('opens actual named project creation on an empty sidebar and closes compact navigation without selecting a folder', async () => {
@@ -647,7 +639,7 @@ describe('ConversationsTab project navigation', () => {
       { id: 'archived', title: 'Archived task', updatedAt: localDate(5), archived: true },
     ] })
     const { container } = render(<ConversationsTab conversationId="conv-represented" activityView onSetConfirmDialog={vi.fn()} />)
-    const priority = screen.getByRole('region', { name: '优先级' })
+    const priority = screen.getByRole('region', { name: '优先事项' })
     expect(within(priority).getByText('Running earlier')).toBeTruthy()
     expect(within(priority).getByText('Waiting earlier')).toBeTruthy()
     expect(within(priority).getByLabelText('等待回复')).toBeTruthy()

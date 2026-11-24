@@ -137,5 +137,9 @@
   "数字快捷键": "Number shortcuts",
   "选择数字快捷键优先切换聊天或标签页。": "Choose whether primary number shortcuts select chats or tabs.",
   "在默认浏览器中打开网页链接": "Open web link in default browser",
-  "按住指定按键并点击网页链接，即可在系统默认浏览器中打开。": "Hold the assigned keys while clicking a web link to open it in your default system browser."
+  "按住指定按键并点击网页链接，即可在系统默认浏览器中打开。": "Hold the assigned keys while clicking a web link to open it in your default system browser.",
+  "查看活动": "View activity",
+  "关闭活动视图": "Turn off activity view",
+  "优先事项": "Priority",
+  "暂无需要关注的聊天": "Nothing needs attention"
 }

@@ -60,7 +60,7 @@ export const SidebarSortableList = ({ identifiers: canonicalIds, scope, ariaLabe
   const virtual = virtualize && identifiers.length > 60;
   const getScrollElement = useCallback(() => listRef.current?.closest<HTMLDivElement>("[data-sidebar-scroll]") ?? null, []);
   const getItemKey = useCallback((index: number) => identifiers[index], [identifiers]);
-  const estimateSize = useCallback(() => 30, []);
+  const estimateSize = useCallback(() => 31, []);
   const kept = [...retainedIds, renamingId, activeId, focusedId];
   const virtualizer = useVirtualizer({
     enabled: virtual, count: virtual ? identifiers.length : 0, getScrollElement, getItemKey,

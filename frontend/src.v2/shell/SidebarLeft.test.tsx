@@ -437,7 +437,7 @@ describe("SidebarLeft session status", () => {
     expect(onNavigate).not.toHaveBeenCalled();
     expect(screen.getByRole("region", { name: "工作区 MiniCode" })).toBeTruthy();
     expect(screen.getByRole("region", { name: "最近" })).toBeTruthy();
-    expect(screen.queryByRole("region", { name: "优先级" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "优先事项" })).toBeNull();
   });
 
   it("marks the active session as waiting from restored runtime pending state", () => {
