@@ -3,7 +3,7 @@ import type { MouseEvent } from "react";
 import { ChevronRight, LoaderCircle } from "../../lib/icons";
 import { useI18n } from "../../i18n";
 import { useFileChangeRevision } from "../../hooks/useFileChangeRevision";
-import { fileIcon } from "../../lib/file-icons";
+import { FileTreeIcon } from "../../lib/file-tree-icons";
 import { workspacePathWithin } from "../../lib/workspace-path";
 import { readFileWorkspaceTree, workspaceFileAbsolutePath } from "../../protocol/file-workspace";
 import { workspaceRequestPath } from "../../protocol/workspace-request-path";
@@ -153,13 +153,14 @@ export function ConversationFilesTreeBody({ owner, connected, tree, entries = tr
           }
         }}
         onContextMenu={onContextMenu ? event => { event.preventDefault(); if (connected) onContextMenu(entry, event); } : undefined}
-        style={{ paddingLeft: 3 + depth * 11 }}>
+        // Codex trees: 8px level gap.
+        style={{ paddingLeft: 4 + depth * 8 }}>
         {depth > 0 && <span className="mc-file-tree-guides" aria-hidden="true">
-          {Array.from({ length: depth }, (_, level) => <span key={level} className="mc-file-tree-guide" style={{ left: 3 + level * 11 + 8 }} />)}
+          {Array.from({ length: depth }, (_, level) => <span key={level} className="mc-file-tree-guide" style={{ left: 4 + level * 8 + 8 }} />)}
         </span>}
         {entry.is_dir
           ? <ChevronRight size={16} aria-hidden="true" style={{ transform: open ? "rotate(90deg)" : undefined, transition: "transform var(--transition-fast)" }} />
-          : <span className="mc-file-tree-file-icon" aria-hidden="true">{fileIcon(entry.name, { size: 16 })}</span>}
+          : <span className="mc-file-tree-file-icon" aria-hidden="true"><FileTreeIcon name={entry.name} /></span>}
         <span className="mc-file-tree-label">{entry.name}</span>
         {tree.loading.has(entry.path) && <LoaderCircle size={14} className="animate-spin" aria-label={t("正在加载 {v0}", { v0: entry.name })} />}
         {status && <span className="mc-file-tree-change" aria-label={t(status === "added" ? "已添加" : status === "deleted" ? "已删除" : "已修改")}>
