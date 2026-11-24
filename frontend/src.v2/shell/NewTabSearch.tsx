@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { Search, Globe2, LoaderCircle } from "../lib/icons";
 import { FileTreeIcon } from "../lib/file-tree-icons";
-import { parseHttpUrl } from "../lib/network-target";
+import { normalizeBrowserInput, parseHttpUrl, parseLocalFileUrl } from "../lib/network-target";
 import { workspaceRootsEqual } from "../lib/workspace-path";
 import { useAppStore } from "../stores";
 import { fsSearchFiles, isDesktop } from "../desktop/runtime";
@@ -26,15 +26,17 @@ export function NewTabSearch({ active, onOpenFile, onOpenUrl }: {
   const [query, setQuery] = useState("");
   const [focused, setFocused] = useState(false);
   const [selection, setSelection] = useState(0);
-  const [response, setResponse] = useState<{ query: string; files: NewTabSearchFile[] }>({ query: "", files: [] });
+  const [response, setResponse] = useState<{ query: string; workspaceRoot: string; conversationId: string | null; files: NewTabSearchFile[] }>({ query: "", workspaceRoot: "", conversationId: null, files: [] });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const listId = useId();
   const requestedQuery = query.trim();
-  const explicitUrl = parseHttpUrl(requestedQuery);
-  const url = explicitUrl ?? (/^[^\s/]+\.[^\s/]+(?:\/\S*)?$/.test(requestedQuery) ? parseHttpUrl(`https://${requestedQuery}`) : null);
-  const files = requestedQuery ? response.query === requestedQuery ? response.files : []
+  const explicitUrl = parseHttpUrl(requestedQuery) ?? parseLocalFileUrl(requestedQuery);
+  const normalizedUrl = normalizeBrowserInput(requestedQuery);
+  const url = explicitUrl ?? (!normalizedUrl.startsWith("https://www.bing.com/search?q=") ? parseHttpUrl(normalizedUrl) : null);
+  const files = requestedQuery ? response.query === requestedQuery && response.conversationId === conversationId
+    && workspaceRootsEqual(response.workspaceRoot, workspaceRoot) ? response.files : []
     : [...editorTabs].sort((left, right) => (right.lastActivated ?? 0) - (left.lastActivated ?? 0))
       .slice(0, 8).map(tab => ({ path: tab.path, name: tab.path.split(/[\\/]/).pop() || tab.path }));
   const suggestions = [...files.map(file => ({ id: file.path, file, url: undefined as string | undefined })),
@@ -60,7 +62,7 @@ export function NewTabSearch({ active, onOpenFile, onOpenUrl }: {
         ? fsSearchFiles(workspaceRoot, requestedQuery, 8, "file", controller.signal)
         : searchWorkspaceFiles(workspaceRoot, requestedQuery, 8, "file", undefined, controller.signal);
       request.then(files => {
-        if (!cancelled && ownsSearch()) { setResponse({ query: requestedQuery, files }); setLoading(false); }
+        if (!cancelled && ownsSearch()) { setResponse({ query: requestedQuery, workspaceRoot, conversationId, files }); setLoading(false); }
       }).catch(reason => {
         if (!cancelled && ownsSearch()) {
           setError(reason instanceof Error ? reason.message : t("文件搜索失败，请重试。")); setLoading(false);

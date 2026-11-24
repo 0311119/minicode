@@ -410,7 +410,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
         <LeftSidebarResizeHandle {...resizeHandleProps} />
       </aside>
 
-      <section className="settings-center-main" data-settings-panel="" ref={contentRef} onScroll={(event) => { if (!(activeTab === "general" && licensesOpen)) pagePositions.current.set(activeTab, event.currentTarget.scrollTop); }} aria-labelledby="settings-page-title">
+      <section className="settings-center-main" data-settings-panel={activeTab} ref={contentRef} onScroll={(event) => { if (!(activeTab === "general" && licensesOpen)) pagePositions.current.set(activeTab, event.currentTarget.scrollTop); }} aria-labelledby="settings-page-title">
             {!(activeTab === "general" && licensesOpen) && <div className="settings-page-header"><header className="settings-page-heading">
               <div className="settings-page-heading-copy">
               <h1 id="settings-page-title">{activeTab === "storage" ? tr("存储空间") : activeTabMeta.label}</h1>

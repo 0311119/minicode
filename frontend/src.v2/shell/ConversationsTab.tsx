@@ -810,8 +810,9 @@ export const ConversationsTab = memo(function ConversationsTab({
     const cursor = projectKey === undefined ? directory?.nextCursor : directory?.projectCursors[projectKey];
     const ariaLabel = scope === "project" ? tr("项目中的聊天") : tr("最近聊天");
     if (items.length === 0 && !cursor && loadingDirectory !== (projectKey ?? "recent")) {
+      if (scope === "project") return null;
       return <div role="list" aria-label={ariaLabel}>
-        <div role="listitem" style={scope === "project" ? sidebarProjectEmptyRowStyle : sidebarEmptyRowStyle}>{tr("暂无聊天")}</div>
+        <div role="listitem" style={sidebarEmptyRowStyle}>{tr("暂无聊天")}</div>
       </div>;
     }
     const byId = new Map(items.map(item => [item.id, item]));
@@ -827,14 +828,16 @@ export const ConversationsTab = memo(function ConversationsTab({
         moved_conversation_id: movedId, before_conversation_id: beforeId, visible_conversation_ids: visibleIds,
       }))} />;
   };
+  const projectExpanded = (projectKey: string, group: WorkspaceConversationGroup) => !collapsedGroups.has(projectKey)
+    && Boolean(group.items.length || directory?.projectCursors[projectKey] || loadingDirectory === projectKey);
   const renderWorkspaceHeader = (projectKey: string, group: WorkspaceConversationGroup, binding?: SidebarDragBinding, overlay = false) => (
     <div className="mc-workspace-group-header" data-active={!(pendingConversationSwitchId || conversationId) && workspaceGroupIdentity(group.path) === workspaceGroupIdentity(workingDirectory) ? "true" : undefined}
       onContextMenu={overlay ? undefined : event => { event.preventDefault(); setWorkspaceMenu({ path: group.path, x: event.clientX, y: event.clientY }); }}>
       <button type="button" ref={binding?.dragActivatorRef} {...binding?.dragAttributes} aria-label={group.label}
-        aria-expanded={!collapsedGroups.has(projectKey)} onClick={() => toggleGroup(projectKey)}
+        aria-expanded={projectExpanded(projectKey, group)} onClick={() => toggleGroup(projectKey)}
         className="mc-workspace-group-toggle" style={taskSectionHeaderStyle}>
         <span className="mc-workspace-folder-icon" aria-hidden="true">{recentWorkspaces.find(project => project.path === group.path)?.appearance
-          ? <ProjectMarkerIcon appearance={recentWorkspaces.find(project => project.path === group.path)!.appearance} size={16} /> : collapsedGroups.has(projectKey)
+          ? <ProjectMarkerIcon appearance={recentWorkspaces.find(project => project.path === group.path)!.appearance} size={16} /> : !projectExpanded(projectKey, group)
           ? <Folder className="mc-workspace-folder-glyph" size={16} data-testid={`workspace-folder-closed-${projectKey}`} />
           : <FolderOpen className="mc-workspace-folder-glyph" size={16} data-testid={`workspace-folder-open-${projectKey}`} />}</span>
         <SidebarMarqueeText key={group.label} className="mc-workspace-label" title={group.path}>{group.label}</SidebarMarqueeText>
@@ -855,7 +858,7 @@ export const ConversationsTab = memo(function ConversationsTab({
   const renderWorkspaceGroup = (projectKey: string, group: WorkspaceConversationGroup, orderedConversations: TreeConversation[], binding?: SidebarDragBinding) => (
     <section aria-label={tr("工作区 {name}", { name: group.label })} style={taskSectionStyle}>
       {renderWorkspaceHeader(projectKey, group, binding)}
-      <WorkspaceGroupBody expanded={!collapsedGroups.has(projectKey)}>
+      <WorkspaceGroupBody expanded={projectExpanded(projectKey, group)}>
           {renderSortableThreads(expandedProjects.has(projectKey) ? orderedConversations : orderedConversations.slice(0, 5), "project", group.path)}
           {(orderedConversations.length > 5 || directory?.projectCursors[projectKey]) && <button type="button" className="mc-sidebar-more-recents mc-sidebar-more-project-sessions"
             disabled={loadingDirectory === projectKey} aria-expanded={expandedProjects.has(projectKey)}
@@ -1032,11 +1035,6 @@ const sidebarEmptyRowStyle: React.CSSProperties = {
   lineHeight: 1.5,
   color: "var(--text-muted)",
   opacity: 0.5,
-};
-
-const sidebarProjectEmptyRowStyle: React.CSSProperties = {
-  ...sidebarEmptyRowStyle,
-  padding: "4px 32px",
 };
 
 function WorkspaceGroupBody({ expanded, children }: { expanded: boolean; children: ReactNode }) {

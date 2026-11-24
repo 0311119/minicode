@@ -120,32 +120,56 @@
 .composer-add-status > button { border: 0; background: transparent; color: inherit; cursor: pointer; }
 
 .composer-attachment-strip {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 6px;
+  width: 100%;
   max-width: 100%;
   overflow-x: auto;
-  padding: 0 4px 8px;
+  padding: 4px;
   overscroll-behavior-inline: contain;
+  scrollbar-width: none;
 }
 
-.composer-attachment-strip > * {
+.composer-attachment-strip::-webkit-scrollbar { display: none; }
+
+.composer-attachment-row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: max-content;
+}
+
+.composer-attachment-row > * {
   flex-shrink: 0;
 }
 
 .composer-attachment-image {
   position: relative;
-  width: 64px;
-  height: 64px;
-  overflow: hidden;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  background: var(--workbench-tool);
+  width: 122px;
+  height: 122px;
+  overflow: visible;
+  border: 0;
+  border-radius: 16px;
+  background: var(--codex-surface-secondary);
+  user-select: none;
 }
 
-.composer-attachment-image[data-status="error"] {
-  border-color: var(--state-danger);
+/* 393731: object-cover thumbnail and an inset ring above the image. */
+.composer-attachment-image::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.composer-attachment-image:is(:hover, :focus-within)::after {
+  background: color-mix(in oklab, var(--text-primary) 5%, transparent);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.composer-attachment-image[data-status="error"]::after {
+  box-shadow: inset 0 0 0 1px var(--state-danger);
 }
 
 .composer-attachment-image-preview {
@@ -153,14 +177,18 @@
   height: 100%;
   padding: 0;
   border: 0;
+  overflow: hidden;
+  border-radius: inherit;
   background: transparent;
   cursor: zoom-in;
 }
 
 .composer-attachment-image-preview img {
+  display: block;
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: cover;
+  object-position: center;
 }
 
 .composer-attachment-image-upload {
@@ -171,6 +199,7 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
+  border-radius: inherit;
   background: var(--backdrop-overlay);
   color: var(--text-on-accent);
   font-size: var(--text-xs);
@@ -224,19 +253,22 @@
 
 .composer-attachment-image-remove {
   position: absolute;
-  top: 3px;
-  right: 3px;
+  top: -2px;
+  right: -2px;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   padding: 0;
   border: 0;
   border-radius: var(--radius-full);
-  background: var(--backdrop-strong);
-  color: var(--text-on-accent);
+  background: var(--text-primary);
+  color: var(--surface-base);
+  box-shadow: 0 0 0 2px var(--composer-background), var(--shadow-sm);
   opacity: 0;
+  pointer-events: none;
   cursor: pointer;
   transition: opacity var(--transition-fast);
 }
@@ -244,6 +276,16 @@
 .composer-attachment-image:hover .composer-attachment-image-remove,
 .composer-attachment-image:focus-within .composer-attachment-image-remove {
   opacity: 1;
+  pointer-events: auto;
+}
+
+.composer-attachment-image-remove:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+@media (hover: none) {
+  .composer-attachment-image-remove { opacity: 1; pointer-events: auto; }
 }
 
 .composer-attachment-file {
@@ -1070,6 +1112,10 @@
   font-weight: var(--fw-regular);
 }
 
+.composer-footer .composer-permission-picker .composer-permission-btn > svg {
+  display: none;
+}
+
 .composer-permission-picker {
   --composer-menu-width: 320px;
   --composer-menu-height: 360px;
@@ -1416,6 +1462,10 @@
 
   .composer-model-select > span {
     min-width: 0;
+  }
+
+  .composer-footer .composer-permission-picker .composer-permission-btn > svg:first-child {
+    display: block;
   }
 
   .composer-permission-btn > .composer-control-label,

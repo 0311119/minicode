@@ -71,7 +71,14 @@
   --workbench-tool: oklch(0.255 0 0);
   --workbench-hover: oklch(0.285 0 0);
   --workbench-active: oklch(0.315 0 0);
-  --composer-background: oklch(0.325 0 0);
+  --composer-background: var(--codex-background-control-opaque);
+  /* Installed Codex webview: desktop panel rhythm and composer elevation. */
+  --padding-panel-base: 20px;
+  --padding-panel: var(--padding-panel-base);
+  --thread-content-max-width: 48rem;
+  --elevation-composer: 0 0 0 1px #0000000a, 0 2px 8px 0 #0000000a, 0 4px 80px 8px #00000006;
+  --elevation-composer-dark: inset 0 0 1px 0 #fff3;
+  --composer-shadow: var(--elevation-composer-dark);
 
   /* Code surfaces and syntax follow the app theme, independently of prose. */
   --editor-background: #181818;
@@ -521,6 +528,12 @@
   --workbench-sidebar: var(--surface-sidebar);
   --workbench-tool: oklch(0.978 0 0);
   --composer-background: var(--surface-base);
+  --padding-panel-base: 20px;
+  --padding-panel: var(--padding-panel-base);
+  --thread-content-max-width: 48rem;
+  --elevation-composer: 0 0 0 1px #0000000a, 0 2px 8px 0 #0000000a, 0 4px 80px 8px #00000006;
+  --elevation-composer-dark: inset 0 0 1px 0 #fff3;
+  --composer-shadow: var(--elevation-composer);
   --workbench-hover: oklch(0.958 0 0);
   --workbench-active: oklch(0.937 0 0);
 

@@ -49,7 +49,7 @@ import {
   type BrowserHistoryVisit,
   type EmbeddedBrowserState,
 } from "../desktop/runtime";
-import { parseHttpUrl, parseLocalFileUrl } from "../lib/network-target";
+import { normalizeBrowserInput, parseHttpUrl, parseLocalFileUrl } from "../lib/network-target";
 import { previewUrlsShareOrigin } from "../lib/preview-projection";
 import { workspaceRootsEqual } from "../lib/workspace-path";
 import { BrandIcon } from "../components/BrandIcon";
@@ -212,18 +212,7 @@ function createTabId(): string {
   return `browser_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function normalizeBrowserInput(value: string): string {
-  const input = value.trim();
-  if (!input) return "";
-  if (/^(?:https?:\/\/|file:)/i.test(input)) return input;
-  if (/^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(input)) {
-    return `http://${input}`;
-  }
-  if (/^[\w.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(input)) {
-    return `https://${input}`;
-  }
-  return `https://www.bing.com/search?q=${encodeURIComponent(input)}`;
-}
+export { normalizeBrowserInput } from "../lib/network-target";
 
 const updateTabFromEvent = (tab: BrowserTab, event: EmbeddedBrowserState): BrowserTab => ({
   ...tab,

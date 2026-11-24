@@ -26,14 +26,16 @@ export const AttachmentStrip = ({ conversationId }: { conversationId?: string } 
   };
   if (attachments.length === 0) return null;
   return (
-    <div className="composer-attachment-strip">
-      {attachments.map((a) =>
-        (a.dataUrl || a.artifactId) && a.type.startsWith("image/") ? (
-          <ImageChip key={a.id} attachment={a} onRemove={() => remove(a)} />
-        ) : (
-          <FileChip key={a.id} attachment={a} onRemove={() => remove(a)} />
-        ),
-      )}
+    <div className="composer-attachment-strip" data-composer-attachments-scroll-container>
+      <div className="composer-attachment-row" data-composer-attachments-row>
+        {attachments.map((a) =>
+          (a.dataUrl || a.artifactId) && a.type.startsWith("image/") ? (
+            <ImageChip key={a.id} attachment={a} onRemove={() => remove(a)} />
+          ) : (
+            <FileChip key={a.id} attachment={a} onRemove={() => remove(a)} />
+          ),
+        )}
+      </div>
     </div>
   );
 };

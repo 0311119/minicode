@@ -607,7 +607,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   border: 0 !important;
   border-radius: var(--radius-composer) !important;
   background: var(--composer-background, var(--surface-base)) !important;
-  box-shadow: inset 0 0 0 1px var(--border-subtle) !important;
+  box-shadow: var(--composer-shadow) !important;
 }
 
 .composer-input-region {

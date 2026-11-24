@@ -52,3 +52,31 @@ it("passes a typed URL to the browser without a file request", () => {
   expect(onOpenUrl).toHaveBeenCalledExactlyOnceWith("https://example.test/path");
   expect(fixture.search).not.toHaveBeenCalled();
 });
+
+it.each([
+  ["localhost:43176/page", "http://localhost:43176/page"],
+  ["[::1]:43176/page", "http://[::1]:43176/page"],
+  ["example.test:8443/path", "https://example.test:8443/path"],
+  ["file:///tmp/reference.html", "file:///tmp/reference.html"],
+])("uses the browser address rules for %s", (value, expected) => {
+  const onOpenUrl = vi.fn();
+  render(<NewTabSearch active onOpenFile={vi.fn()} onOpenUrl={onOpenUrl} />);
+  const input = screen.getByRole("combobox");
+  fireEvent.focus(input); fireEvent.change(input, { target: { value } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onOpenUrl).toHaveBeenCalledExactlyOnceWith(expected);
+});
+
+it("does not reuse a previous workspace's cached results for the same query", async () => {
+  const onOpenFile = vi.fn();
+  render(<NewTabSearch active onOpenFile={onOpenFile} onOpenUrl={vi.fn()} />);
+  const input = screen.getByRole("combobox");
+  fireEvent.focus(input); fireEvent.change(input, { target: { value: "readme" } });
+  await screen.findByRole("option", { name: "README.md" });
+  fixture.search.mockImplementation(() => new Promise(() => {}));
+  act(() => useAppStore.setState({ conversationId: "owner-b", workingDirectory: "C:/workspace-b" }));
+  fireEvent.focus(input); fireEvent.change(input, { target: { value: "readme" } });
+  expect(screen.queryByRole("option", { name: "README.md" })).toBeNull();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(onOpenFile).not.toHaveBeenCalled();
+});

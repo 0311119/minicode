@@ -3,12 +3,10 @@ import { useI18n } from "../i18n";
 import {
   FileDiff,
   FileSearch,
-  OpenFile,
   Globe2,
   HeartPulse,
   Layers,
   MonitorPlay,
-  MessageCirclePlus,
   Plus,
   PanelRightOpen,
   PanelRightClose,
@@ -22,12 +20,14 @@ import { createSourceIconFactory } from "../lib/source-icon";
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useAppStore } from "../stores";
-import { openNewBrowserTab, openWebInBrowser } from "../chat/openWebInBrowser";
+import { openLocalFileInBrowser, openNewBrowserTab, openWebInBrowser } from "../chat/openWebInBrowser";
+import { parseLocalFileUrl } from "../lib/network-target";
+import { browserOwnerId } from "../stores/browser-workbench";
 import { draftWindowOwnerId } from "../stores/draft-window-owner";
 import { RIGHT_SIDEBAR_DEFAULT_WIDTH } from "../stores/shared-helpers";
 import { rightPanelDefaultWidth, rightPanelMaximumWidth, rightPanelWidthFromRatio } from "./right-panel-width";
 import type { RightStackTab } from "../stores/types";
-import { fileWorkspaceScope } from "../protocol/file-workspace";
+import { currentFileWorkspaceOwner, fileWorkspaceScope } from "../protocol/file-workspace";
 import { fileIcon } from "../lib/file-icons";
 import { workspaceFileTabMenuItems } from "./WorkspaceFileTabs";
 import { ContextMenu } from "../components/ContextMenu";
@@ -77,6 +77,14 @@ const sidebarIconProps = { size: 16, strokeWidth: 1.5 } as const;
 
 // Codex desktop right-panel artwork (dF4T wbR / aqqU / cciB).
 const rightPanelSourceIcon = createSourceIconFactory({
+  "folder-on-folder-light-16": {
+    viewBox: "0 0 16 16",
+    body: "<path d=\"M7.60791 1.47461C8.06198 1.47464 8.50506 1.61631 8.87549 1.87891L9.53662 2.34766C9.72953 2.48444 9.96128 2.55852 10.1978 2.55859H12.9995C14.2099 2.55859 15.1919 3.53958 15.1919 4.75V9C15.1919 10.2104 14.2099 11.1914 12.9995 11.1914H11.8589V11.667C11.8587 12.8773 10.8768 13.8584 9.6665 13.8584H3.00049C1.79017 13.8584 0.808271 12.8773 0.808105 11.667V6.33398C0.808105 5.12356 1.79006 4.1416 3.00049 4.1416H4.14111V3.66699C4.14111 2.45669 5.12324 1.47481 6.3335 1.47461H7.60791ZM3.00049 5.19238C2.36996 5.19238 1.85889 5.70346 1.85889 6.33398V11.667C1.85905 12.2974 2.37006 12.8086 3.00049 12.8086H9.6665C10.2969 12.8086 10.8079 12.2974 10.8081 11.667V7.41699C10.8081 6.78647 10.297 6.27539 9.6665 6.27539H6.86475C6.41064 6.27539 5.96763 6.1337 5.59717 5.87109L4.93506 5.40234C4.7421 5.26554 4.51144 5.19241 4.2749 5.19238H3.00049ZM6.3335 2.52539C5.70314 2.52559 5.19189 3.03659 5.19189 3.66699V4.34375C5.31402 4.4001 5.43168 4.46733 5.54248 4.5459L6.20361 5.01465C6.39659 5.15144 6.6282 5.22559 6.86475 5.22559H9.6665C10.8769 5.22559 11.8589 6.20657 11.8589 7.41699V10.1416H12.9995C13.63 10.1416 14.1411 9.63052 14.1411 9V4.75C14.1411 4.11947 13.63 3.6084 12.9995 3.6084H10.1978C9.74372 3.60832 9.30057 3.46671 8.93018 3.2041L8.26807 2.73535C8.07516 2.59866 7.84434 2.52542 7.60791 2.52539H6.3335Z\" fill-rule=\"evenodd\" clip-rule=\"evenodd\" fill=\"currentColor\"/>",
+  },
+  "plus-chat-bubble-right-light-16": {
+    viewBox: "0 0 16 16",
+    body: "<path d=\"M8 5.29883C8.28995 5.29883 8.52539 5.53427 8.52539 5.82422V7.47461H10.1758C10.4655 7.47487 10.7012 7.71021 10.7012 8C10.7012 8.28979 10.4655 8.52513 10.1758 8.52539H8.52539V10.1748C8.52539 10.4648 8.28995 10.7002 8 10.7002C7.71005 10.7002 7.47461 10.4648 7.47461 10.1748V8.52539H5.8252C5.53525 8.52539 5.2998 8.28995 5.2998 8C5.2998 7.71005 5.53525 7.47461 5.8252 7.47461H7.47461V5.82422C7.47461 5.53427 7.71005 5.29883 8 5.29883Z\" fill=\"currentColor\"/> <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M8 1.80762C11.575 1.80762 14.5254 4.55257 14.5254 8C14.5253 9.3817 13.9636 10.3597 13.4502 11.3633L13.8203 13.0381C13.9268 13.5182 13.4887 13.9417 13.0127 13.8184L11.2451 13.3594C10.2407 13.829 9.21523 14.1914 8 14.1914C4.42513 14.1914 1.4748 11.4473 1.47461 8C1.47461 4.55257 4.42502 1.80762 8 1.80762ZM8 2.8584C4.94756 2.8584 2.52539 5.18821 2.52539 8C2.52558 10.8116 4.94768 13.1416 8 13.1416C8.90842 13.1416 9.70752 12.8992 10.5576 12.5215L10.9248 12.3516L11.0332 12.3115C11.1067 12.2912 11.1833 12.2832 11.2598 12.2891L11.374 12.3086L12.6572 12.6406L12.3936 11.4541C12.3606 11.3057 12.3798 11.1502 12.4482 11.0146C13.0198 9.88293 13.4745 9.1334 13.4746 8C13.4746 5.18821 11.0524 2.8584 8 2.8584Z\" fill=\"currentColor\"/>",
+  },
   "robot-light-16": {
     viewBox: "0 0 16 16",
     body: '<path d="M7.99881 10.4473C10.4481 10.4473 12.534 11.9991 13.3299 14.1709C13.3516 14.2303 13.3619 14.2912 13.3619 14.351C13.3619 14.6419 13.126 14.8767 12.8373 14.8767C12.6231 14.8767 12.4216 14.7447 12.3435 14.5322C11.6944 12.7608 9.99349 11.4981 7.99881 11.498C6.00411 11.4981 4.30324 12.7608 3.65408 14.5322C3.57601 14.7447 3.37446 14.8767 3.16026 14.8767C2.87159 14.8767 2.63574 14.6419 2.63574 14.3511C2.63574 14.2912 2.64604 14.2303 2.66775 14.1709C3.46362 11.9991 5.54951 10.4473 7.99881 10.4473Z" fill="currentColor"/> <path d="M6.33279 4.14258C6.88496 4.14258 7.33261 4.59045 7.33279 5.14258C7.33279 5.69486 6.88508 6.14258 6.33279 6.14258C5.78051 6.14258 5.33279 5.69486 5.33279 5.14258C5.33297 4.59045 5.78062 4.14258 6.33279 4.14258Z" fill="currentColor"/> <path d="M9.66677 4.14258C10.2189 4.14258 10.6666 4.59045 10.6668 5.14258C10.6668 5.69486 10.2191 6.14258 9.66677 6.14258C9.11449 6.14258 8.66677 5.69486 8.66677 5.14258C8.66696 4.59045 9.1146 4.14258 9.66677 4.14258Z" fill="currentColor"/> <path fill-rule="evenodd" clip-rule="evenodd" d="M7.99978 1.12402C8.28973 1.12402 8.52517 1.35946 8.52517 1.64941V2.1416L11.6415 2.1416C11.8037 2.1416 11.954 2.142 12.0808 2.15234C12.513 2.18766 12.8619 2.39962 13.0623 2.79297C13.1425 2.95047 13.1697 3.10943 13.1814 3.25293C13.1918 3.37948 13.1922 3.52955 13.1922 3.69142L13.1922 4.44305C13.1922 5.16088 13.1918 5.73251 13.1541 6.19434C13.1151 6.67136 13.0337 7.07773 12.8445 7.44922C12.5385 8.04974 12.0495 8.53777 11.449 8.84375C11.0776 9.03294 10.672 9.11531 10.1951 9.1543C9.73359 9.192 9.16184 9.19238 8.44468 9.19238H7.55794C6.83997 9.19238 6.26831 9.19202 5.80642 9.1543C5.3293 9.11531 4.92309 9.03306 4.55154 8.84375C3.95107 8.53778 3.463 8.04968 3.15701 7.44922C2.9677 7.07768 2.88545 6.67143 2.84646 6.19434C2.80868 5.73174 2.80838 5.15896 2.80838 4.43945C2.80838 4.42762 2.80838 4.41575 2.80838 4.40384L2.80837 3.69147C2.80837 3.52958 2.80878 3.37949 2.81912 3.25293C2.85434 2.82197 3.06763 2.47129 3.45974 2.27148C3.61723 2.19133 3.77622 2.16407 3.9197 2.15234C4.04613 2.14201 4.19598 2.1416 4.35768 2.1416L7.47439 2.1416V1.64941C7.47439 1.35946 7.70983 1.12402 7.99978 1.12402ZM3.92972 3.20995C3.92972 3.20994 3.93226 3.20909 3.93631 3.20703C3.90967 3.22062 3.88738 3.24289 3.87381 3.26953C3.87588 3.26546 3.87673 3.26291 3.87674 3.26291C3.87674 3.26291 3.87674 3.26291 3.87674 3.26291C3.87674 3.26299 3.87067 3.28158 3.86599 3.33887C3.85919 3.42251 3.85916 3.53554 3.85916 3.72581C3.85916 3.72756 3.85916 3.72931 3.85916 3.73107C3.85916 3.73159 3.85916 3.7321 3.85916 3.73262C3.85916 3.73288 3.85916 3.73314 3.85916 3.7334V4.40039C3.85916 5.15571 3.85916 5.69107 3.89334 6.10938C3.92703 6.52133 3.99126 6.77385 4.09256 6.97266C4.29786 7.37547 4.62528 7.70291 5.0281 7.9082C5.22691 8.00949 5.4794 8.07374 5.89138 8.10742C6.3097 8.1416 6.84501 8.1416 7.60037 8.1416H8.40017C9.15557 8.1416 9.69082 8.1416 10.1092 8.10742C10.5213 8.07375 10.7736 8.0095 10.9724 7.9082C11.3754 7.70289 11.7036 7.3756 11.909 6.97266C12.0102 6.77387 12.0735 6.52125 12.1072 6.10938C12.1414 5.69107 12.1424 5.15571 12.1424 4.40039V3.7334C12.1424 3.53851 12.1414 3.42362 12.1345 3.33887C12.1299 3.28158 12.1238 3.26299 12.1238 3.26291V3.26291C12.1238 3.26291 12.1247 3.26546 12.1267 3.26953C12.1132 3.24295 12.0918 3.22062 12.0652 3.20703C12.0691 3.20901 12.0716 3.20984 12.0716 3.20986C12.0716 3.20986 12.0716 3.20986 12.0716 3.20986C12.0714 3.20986 12.0528 3.20389 11.9959 3.19922C11.9133 3.19247 11.8018 3.19238 11.6158 3.19238H4.40017C4.39996 3.19238 4.39975 3.19238 4.39953 3.19238C4.3991 3.19238 4.39868 3.19238 4.39825 3.19238C4.39583 3.19238 4.39343 3.19238 4.39104 3.19238C4.20164 3.19238 4.08907 3.19243 4.00564 3.19922C3.94839 3.2039 3.9298 3.20995 3.92972 3.20995C3.92972 3.20995 3.92972 3.20995 3.92972 3.20995Z" fill="currentColor"/>',
@@ -91,6 +99,9 @@ const rightPanelSourceIcon = createSourceIconFactory({
   },
 });
 
+// 896337 new-tab actions resolve bVeK.V37 / bVeK.oKy to this artwork.
+const NewTabFilesIcon = rightPanelSourceIcon(["folder-on-folder-light-16"]);
+const NewTabSideChatIcon = rightPanelSourceIcon(["plus-chat-bubble-right-light-16"]);
 const SubagentRobot = rightPanelSourceIcon(["robot-light-16"]);
 const ExpandPanelCorners = rightPanelSourceIcon(["chevron-up-right-chevron-down-left-sm-light-16"]);
 const RestorePanelCorners = rightPanelSourceIcon(["chevron-down-left-chevron-up-right-sm-light-16"]);
@@ -257,9 +268,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     { id: "preview", label: tr("预览"), badge: previewSurfaceArtifact ? tr("开") : undefined, icon: <MonitorPlay {...sidebarIconProps} /> },
     { id: "browser", label: tr("浏览器"), icon: <Globe2 {...sidebarIconProps} /> },
     { id: "terminal", label: tr("终端"), icon: <TerminalSquare {...sidebarIconProps} /> },
-    { id: "files", label: tr("打开文件"), icon: <OpenFile {...sidebarIconProps} /> },
+    { id: "files", label: tr("打开文件"), icon: <NewTabFilesIcon {...sidebarIconProps} /> },
     ...(goalsEnabled ? [{ id: "goal" as const, label: tr("编辑目标"), icon: <Target {...sidebarIconProps} /> }] : []),
-    { id: "sidechat", label: tr("侧边聊天"), icon: <MessageCirclePlus {...sidebarIconProps} /> },
+    { id: "sidechat", label: tr("侧边聊天"), icon: <NewTabSideChatIcon {...sidebarIconProps} /> },
     { id: "artifacts", label: tr("产物"), badge: activePreviewArtifact ? "1" : undefined, icon: <Layers {...sidebarIconProps} /> },
     { id: "subagents", label: tr("子智能体"), badge: runningSubagents ? String(runningSubagents) : undefined, icon: <SubagentRobot size={16} aria-hidden="true" /> },
     { id: "newtab", label: tr("新标签页"), icon: <Plus {...sidebarIconProps} /> },
@@ -578,10 +589,10 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   };
   // Codex new tab page: the chosen destination replaces the new tab in place.
   const newTabActions: NewTabAction[] = [
-    { id: "sidechat", title: tr("侧边聊天"), keyboardShortcut: formatShortcut(shortcutBindings.openSideChat), icon: <MessageCirclePlus {...sidebarIconProps} /> },
+    { id: "sidechat", title: tr("侧边聊天"), keyboardShortcut: formatShortcut(shortcutBindings.openSideChat), icon: <NewTabSideChatIcon {...sidebarIconProps} /> },
     { id: "diff", title: tr("变更"), keyboardShortcut: formatShortcut(shortcutBindings.toggleDiff), isDefaultShortcut: Boolean(diffReview || gitChangeCount), icon: <FileDiff {...sidebarIconProps} /> },
     { id: "terminal", title: tr("终端"), keyboardShortcut: formatShortcut(shortcutBindings.terminal), icon: <TerminalSquare {...sidebarIconProps} /> },
-    { id: "files", title: tr("文件"), keyboardShortcut: formatShortcut(shortcutBindings.globalSearch), icon: <OpenFile {...sidebarIconProps} /> },
+    { id: "files", title: tr("文件"), keyboardShortcut: formatShortcut(shortcutBindings.globalSearch), icon: <NewTabFilesIcon {...sidebarIconProps} /> },
     { id: "browser", title: tr("浏览器"), icon: <Globe2 {...sidebarIconProps} /> },
     { id: "bottom-terminal", title: tr("打开底部终端"), menuOnly: true, keyboardShortcut: formatShortcut(shortcutBindings.bottomPanel), icon: <TerminalSquare {...sidebarIconProps} /> },
   ];
@@ -614,11 +625,16 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     if (tab === "browser") openNewBrowserTab();
   };
   const openNewTabFile = (file: { path: string; name: string }) => {
-    useAppStore.getState().openEditorFile(file.path, file.name, { exact: true });
-    setOpenTabIds(current => current.filter(value => value !== "newtab"));
+    const state = useAppStore.getState();
+    const id = state.openWorkspaceFileTab(currentFileWorkspaceOwner(state), file.path, file.name);
+    const tab = `file:${id}` as StackTab;
+    setOpenTabIds(current => current.includes(tab) ? current.filter(value => value !== "newtab")
+      : current.map(value => value === "newtab" ? tab : value));
+    setActiveTab(tab);
   };
   const openNewTabUrl = (url: string) => {
-    if (!openWebInBrowser(url)) return;
+    const accepted = parseLocalFileUrl(url) ? openLocalFileInBrowser(url, browserOwnerId(useAppStore.getState())) : openWebInBrowser(url);
+    if (!accepted) return;
     setOpenTabIds(current => current.includes("browser") ? current.filter(value => value !== "newtab")
       : current.map(value => value === "newtab" ? "browser" : value));
     setActiveTab("browser");

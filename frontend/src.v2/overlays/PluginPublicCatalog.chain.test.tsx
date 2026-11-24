@@ -29,7 +29,7 @@ afterEach(() => { cleanup(); style.remove(); vi.unstubAllGlobals(); });
 it("shows actual names and logos in both the installed and public directory", async () => {
   const publicCatalog = JSON.parse(readFileSync(resolve(process.cwd(), "../backend/plugins/api-public-catalog.json"), "utf8"));
   const figma = publicCatalog.plugins.find((entry: { name: string }) => entry.name === "figma");
-  figma.installation = { available: false, reason: figma.runtime_blocker };
+  figma.installation = { available: false, reason: "This package is unavailable on the current platform" };
   const bundled = { name: "minicode-bundled", directory: "public", isBuiltIn: true, status: "ready", source: {}, plugins: [
     { id: "computer-use@minicode-bundled", name: "computer-use", path: "C:/bundled/computer-use", iconVariant: "logo",
       interface: { displayName: "Computer Use", shortDescription: "Work with Windows apps", category: "Developer Tools" } },
@@ -54,7 +54,7 @@ it("shows actual names and logos in both the installed and public directory", as
   expect(within(detail).getByText("MCP 服务器 · 1")).toBeTruthy();
   expect(within(detail).getByText("技能 · 12")).toBeTruthy();
   expect(within(detail).getByRole("button", { name: "安装插件", exact: true })).toHaveProperty("disabled", true);
-  expect(within(detail).getByText(/oauth_resource/)).toBeTruthy();
+  expect(within(detail).getByText(figma.installation.reason)).toBeTruthy();
 
   fireEvent.click(within(detail).getByRole("button", { name: "返回插件列表" }));
   fireEvent.click(screen.getByRole("button", { name: "Developer Tools" }));
