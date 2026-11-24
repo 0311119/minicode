@@ -623,6 +623,60 @@ describe('ConversationsTab project navigation', () => {
     expect(screen.queryByRole('region', { name: '普通任务' })).toBeNull()
   })
 
+  it('applies the Codex activity view display options', async () => {
+    localStorage.removeItem('minicode.sidebar.activityOptions')
+    const today = new Date().toISOString()
+    useAppStore.setState({ conversationId: null, conversationStreaming: { running: true }, conversations: [
+      { id: 'running', title: 'Running chat', updatedAt: today },
+      { id: 'pinned', title: 'Pinned chat', updatedAt: today, pinned: true },
+      { id: 'scheduled', title: 'Scheduled chat', updatedAt: today, threadSource: 'automation' },
+    ] })
+    render(<ConversationsTab conversationId="" activityView onSetConfirmDialog={vi.fn()} />)
+    const choose = (label: string) => {
+      fireEvent.click(screen.getByRole('button', { name: '活动视图选项' }))
+      fireEvent.click(screen.getByRole('menuitemcheckbox', { name: label }))
+    }
+    expect(within(screen.getByRole('region', { name: '优先事项' })).getByText('Running chat')).toBeTruthy()
+    expect(within(screen.getByRole('region', { name: '今天' })).getByText('Pinned chat')).toBeTruthy()
+    expect(screen.queryByText('Scheduled chat')).toBeNull()
+    choose('已置顶')
+    expect(within(screen.getByRole('region', { name: '已置顶' })).getByText('Pinned chat')).toBeTruthy()
+    choose('定时任务')
+    expect(within(screen.getByRole('region', { name: '今天' })).getByText('Scheduled chat')).toBeTruthy()
+    choose('优先事项部分')
+    expect(screen.queryByRole('region', { name: '优先事项' })).toBeNull()
+    expect(within(screen.getByRole('region', { name: '今天' })).getByText('Running chat')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '活动视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '恢复默认设置' }))
+    expect(within(screen.getByRole('region', { name: '优先事项' })).getByText('Running chat')).toBeTruthy()
+    expect(JSON.parse(localStorage.getItem('minicode.sidebar.activityOptions')!)).toEqual({ priority: true, pinned: false, scheduled: false })
+    localStorage.removeItem('minicode.sidebar.activityOptions')
+  })
+
+  it('marks activity chats read and archives priority chats after the Codex confirmation', async () => {
+    localStorage.removeItem('minicode.sidebar.activityOptions')
+    const outbox = await import('../protocol/ws-outbox')
+    const awaitResult = vi.mocked(outbox.sendClientCommandAwaitResult)
+    awaitResult.mockClear()
+    const today = new Date().toISOString()
+    useAppStore.setState({ conversationId: null, conversationStreaming: {}, conversations: [
+      { id: 'unread', title: 'Unread chat', updatedAt: today, hasUnreadTurn: true, readState: { revision: 'r1' } as never },
+      { id: 'read', title: 'Read chat', updatedAt: today },
+    ] })
+    render(<ConversationsTab conversationId="" activityView onSetConfirmDialog={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: '活动视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '全部标为已读' }))
+    await waitFor(() => expect(awaitResult).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'conversation.read_state.set', conversation_id: 'unread', has_unread_turn: false, expected_revision: 'r1',
+    }), 'conversation.read_state.set'))
+    showConfirmMock.mockResolvedValueOnce(true)
+    fireEvent.click(screen.getByRole('button', { name: '活动视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '归档聊天' }))
+    await waitFor(() => expect(awaitResult).toHaveBeenCalledWith(expect.objectContaining({ type: 'conversation.archive', conversation_id: 'unread' }), 'conversation.archive'))
+    expect(showConfirmMock).toHaveBeenLastCalledWith(expect.objectContaining({ title: '要归档 1 个优先聊天吗？', message: '最近的聊天不会被归档', confirmLabel: '归档' }))
+    expect(awaitResult).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'conversation.archive', conversation_id: 'read' }), 'conversation.archive')
+  })
+
   it('groups real activity by priority and local calendar dates with only recorded summaries', () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] })
     const now = new Date(2026, 9, 5, 12)

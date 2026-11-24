@@ -36,6 +36,7 @@ import { projectExecutionRoot, projectOwnsWorkspace } from "../lib/project-regis
 import { ProjectMarkerIcon } from "../components/ProjectMarker";
 import { fromMarkdown, markdownNodeText } from "../lib/markdown";
 import { setConversationArchived } from "../chat/archiveConversation";
+import { ActivityViewOptions, readActivityViewOptions, writeActivityViewOptions, type ActivityViewOptionsState } from "./ActivityViewOptions";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { useSidebarSections, type SidebarSection } from "../protocol/thread-metadata";
 import { SidebarSectionFrame, SidebarSections } from "./SidebarSections";
@@ -434,39 +435,61 @@ export const ConversationsTab = memo(function ConversationsTab({
     return (sidebarSortMode === "manual" ? orderSidebarItems(recent, sidebarOrder?.recent_thread_ids ?? [], item => item.id) : recent)
       .slice(0, recentLimit).map((conversation) => ({ ...conversation, treeDepth: 0 }));
   }, [filtered, recentLimit, sidebarOrder, sidebarSortMode, sectionByThread]);
+  const [activityOptions, setActivityOptions] = useState(readActivityViewOptions);
+  const changeActivityOptions = useCallback((options: ActivityViewOptionsState) => {
+    writeActivityViewOptions(options);
+    setActivityOptions(options);
+  }, []);
   const activityGroups = useMemo(() => {
     if (!activityView) return [];
     const today = new Date();
     const yesterday = new Date(today);
     yesterday.setDate(yesterday.getDate() - 1);
-    const groups: { key: string; label: string; items: TreeConversation[] }[] = [
-      { key: "priority", label: tr("优先事项"), items: [] },
-      { key: "today", label: tr("今天"), items: [] },
-      { key: "yesterday", label: tr("昨天"), items: [] },
-      { key: "earlier", label: tr("更早"), items: [] },
-    ];
+    type ActivityGroup = { key: string; label: string; items: TreeConversation[] };
+    const priorityGroup: ActivityGroup = { key: "priority", label: tr("优先事项"), items: [] };
+    const pinnedGroup: ActivityGroup = { key: "pinned", label: tr("已置顶"), items: [] };
+    const todayGroup: ActivityGroup = { key: "today", label: tr("今天"), items: [] };
+    const yesterdayGroup: ActivityGroup = { key: "yesterday", label: tr("昨天"), items: [] };
+    const earlierGroup: ActivityGroup = { key: "earlier", label: tr("更早"), items: [] };
     // Codex priority: unread, running or waiting for a reply.
-    const priority = (conversation: { sessionStatus?: string; hasUnreadTurn?: boolean }) => conversation.sessionStatus !== "idle" || Boolean(conversation.hasUnreadTurn);
-    const ordered = [...filtered].sort((a, b) =>
+    const priority = (conversation: { sessionStatus?: string; hasUnreadTurn?: boolean }) => activityOptions.priority
+      && (conversation.sessionStatus !== "idle" || Boolean(conversation.hasUnreadTurn));
+    const ordered = filtered.filter(conversation => activityOptions.scheduled || conversation.threadSource !== "automation").sort((a, b) =>
       Number(priority(b)) - Number(priority(a))
       || new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     const weekday = new Intl.DateTimeFormat(locale, { weekday: "long" });
     const weekStart = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6).getTime();
-    const days = new Map<string, { key: string; label: string; items: TreeConversation[] }>();
+    const days = new Map<string, ActivityGroup>();
     for (const conversation of ordered.slice(0, recentLimit)) {
+      const item = { ...conversation, treeDepth: 0 };
       const updated = new Date(conversation.updatedAt);
       const date = updated.toDateString();
-      if (!priority(conversation) && date !== today.toDateString() && date !== yesterday.toDateString() && updated.getTime() >= weekStart) {
+      if (priority(conversation)) priorityGroup.items.push(item);
+      else if (activityOptions.pinned && conversation.pinned) pinnedGroup.items.push(item);
+      else if (date === today.toDateString()) todayGroup.items.push(item);
+      else if (date === yesterday.toDateString()) yesterdayGroup.items.push(item);
+      else if (updated.getTime() >= weekStart) {
         if (!days.has(date)) days.set(date, { key: `day:${date}`, label: weekday.format(updated), items: [] });
-        days.get(date)!.items.push({ ...conversation, treeDepth: 0 });
-        continue;
-      }
-      const group = priority(conversation) ? 0
-        : date === today.toDateString() ? 1 : date === yesterday.toDateString() ? 2 : 3;
-      groups[group].items.push({ ...conversation, treeDepth: 0 });
+        days.get(date)!.items.push(item);
+      } else earlierGroup.items.push(item);
     }
-    return [...groups.slice(0, 3), ...days.values(), groups[3]].filter((group) => group.items.length > 0);
-  }, [activityView, filtered, recentLimit, tr, locale]);
+    return [priorityGroup, pinnedGroup, todayGroup, yesterdayGroup, ...days.values(), earlierGroup].filter((group) => group.items.length > 0);
+  }, [activityView, filtered, recentLimit, tr, locale, activityOptions]);
+  const activityUnread = activityGroups.flatMap(group => group.items).filter(conversation => conversation.hasUnreadTurn && conversation.readState);
+  const activityPriority = activityGroups.find(group => group.key === "priority")?.items ?? [];
+  const archivePriorityChats = async () => {
+    const count = activityPriority.length;
+    const running = activityPriority.some(conversation => conversation.sessionStatus !== "idle");
+    if (!count || !await showConfirm(running
+      ? { title: tr("停止并归档 {count} 个聊天？", { count }), message: tr("归档会停止所有正在进行的工作。你可以稍后在设置中恢复已归档的聊天。"),
+        confirmLabel: tr("停止并归档"), danger: true }
+      : { title: tr("要归档 {count} 个优先聊天吗？", { count }), message: tr("最近的聊天不会被归档"), confirmLabel: tr("归档") })) return;
+    const results = await Promise.all(activityPriority.map(conversation => setConversationArchived(conversation.id, true)
+      .then(result => wsOutbox.commandResultSucceeded(result), () => false)));
+    const archived = results.filter(Boolean).length;
+    if (archived === count) pushToast(tr("已归档 {count} 个优先聊天", { count: archived }), "success");
+    else pushToast(tr("已归档 {successCount} 个优先聊天；{failedCount} 个无法归档", { successCount: archived, failedCount: count - archived }), "warning");
+  };
   const conversationsById = useMemo(
     () => new Map(conversations.map((conversation) => [conversation.id, conversation])),
     [conversations],
@@ -853,7 +876,13 @@ export const ConversationsTab = memo(function ConversationsTab({
 
   return (
     <>
-      {activityView && <div className="mc-sidebar-project-heading"><span className="mc-sidebar-project-label">{tr("活动")}</span></div>}
+      {activityView && <div className="mc-sidebar-project-heading mc-sidebar-activity-heading">
+        <span className="mc-sidebar-project-label">{tr("活动")}</span>
+        <ActivityViewOptions options={activityOptions} onChange={changeActivityOptions}
+          canMarkAllRead={activityUnread.length > 0} canArchive={activityPriority.length > 0}
+          onMarkAllRead={() => { for (const conversation of activityUnread) setReadState(conversation.id, false, conversation.readState!.revision); }}
+          onArchive={() => { void archivePriorityChats(); }} />
+      </div>}
       <div
         ref={listRef}
         data-testid="conversation-list"

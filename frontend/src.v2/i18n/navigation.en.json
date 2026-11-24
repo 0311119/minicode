@@ -142,5 +142,17 @@
   "关闭活动视图": "Turn off activity view",
   "优先事项": "Priority",
   "暂无需要关注的聊天": "Nothing needs attention",
-  "查看活动，有聊天需要关注": "View activity, needs attention"
+  "查看活动，有聊天需要关注": "View activity, needs attention",
+  "活动视图选项": "Activity view options",
+  "显示": "Show",
+  "优先事项部分": "Priority section",
+  "已置顶": "Pinned",
+  "恢复默认设置": "Restore defaults",
+  "全部标为已读": "Mark all as read",
+  "最近的聊天不会被归档": "Recent chats won't be archived",
+  "要归档 {count} 个优先聊天吗？": "Archive {count} priority chats?",
+  "停止并归档 {count} 个聊天？": "Stop and archive {count} chats?",
+  "归档会停止所有正在进行的工作。你可以稍后在设置中恢复已归档的聊天。": "Archiving will stop any ongoing work. You can restore the chats later in settings.",
+  "已归档 {count} 个优先聊天": "Archived {count} priority chats",
+  "已归档 {successCount} 个优先聊天；{failedCount} 个无法归档": "Archived {successCount} priority chats; {failedCount} couldn't be archived"
 }
