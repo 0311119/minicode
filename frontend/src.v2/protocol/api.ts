@@ -661,3 +661,106 @@ export const uploadAttachment = async (
   }
   return (await res.json()) as UploadResponse;
 };
+
+export interface GoalImageAttachmentInput {
+  artifact_id?: string;
+  filename?: string;
+  media_type?: string;
+  data_url?: string;
+  url?: string;
+  contents_base64?: string;
+}
+
+export interface GoalPastedTextAttachmentInput {
+  artifact_id?: string;
+  filename?: string;
+  contents_base64?: string;
+  content?: string;
+}
+
+export interface GoalMaterializeRequest {
+  session_id: string;
+  conversation_id: string;
+  objective: string;
+  image_attachments: GoalImageAttachmentInput[];
+  pasted_text_attachments: GoalPastedTextAttachmentInput[];
+}
+
+export interface GoalMaterializeResponse {
+  objective: string;
+  attachment_directory: string | null;
+}
+
+export interface GoalResolveRequest {
+  session_id: string;
+  conversation_id: string;
+  objective: string;
+}
+
+export interface GoalResolveResponse {
+  objective: string;
+  materialized: boolean;
+  path: string | null;
+}
+
+export interface GoalCleanupRequest {
+  session_id: string;
+  conversation_id: string;
+  attachment_directory: string;
+}
+
+export const materializeGoalAttachments = async (
+  payload: GoalMaterializeRequest,
+): Promise<GoalMaterializeResponse> => {
+  const res = await fetchWithTimeout(
+    `${apiBase()}/api/goal-attachments/materialize`,
+    {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    },
+    { timeoutMessage: "准备目标附件超时，请重试。" },
+  );
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new ApiError(res.status, errorMessageFromResponseText(text, res.statusText));
+  }
+  return (await res.json()) as GoalMaterializeResponse;
+};
+
+export const resolveGoalObjectiveFile = async (
+  payload: GoalResolveRequest,
+): Promise<GoalResolveResponse> => {
+  const res = await fetchWithTimeout(
+    `${apiBase()}/api/goal-attachments/resolve`,
+    {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    },
+    { timeoutMessage: "读取目标正文超时，请重试。" },
+  );
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new ApiError(res.status, errorMessageFromResponseText(text, res.statusText));
+  }
+  return (await res.json()) as GoalResolveResponse;
+};
+
+export const cleanupGoalAttachmentDirectory = async (
+  payload: GoalCleanupRequest,
+): Promise<{ removed: boolean }> => {
+  const res = await fetchWithTimeout(
+    `${apiBase()}/api/goal-attachments/cleanup`,
+    {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new ApiError(res.status, errorMessageFromResponseText(text, res.statusText));
+  }
+  return (await res.json()) as { removed: boolean };
+};

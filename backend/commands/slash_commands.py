@@ -662,7 +662,6 @@ async def _handle_compact(
 async def _handle_goal(
     ws: "WebSocketSession", arg: str, attachments: Any
 ) -> tuple[bool, str]:
-    _ = attachments
     raw = str(arg or "").strip()
     conversation_id = _active_conversation_id(ws)
     if not conversation_id:
@@ -680,19 +679,93 @@ async def _handle_goal(
             action = first
             text = raw.split(maxsplit=1)[1].strip() if len(raw.split(maxsplit=1)) > 1 else ""
 
-    handled = await _dispatch_command(
-        ws,
-        "conversation.goal.set",
-        {
-            "conversation_id": conversation_id,
-            "action": action,
-            "text": text,
-            "source": "slash:/goal",
-        },
-    )
-    if not handled:
-        await _emit_command_unavailable(ws, "goal")
-    return True, ""
+    image_attachments: list[dict[str, Any]] = []
+    pasted_text_attachments: list[dict[str, Any]] = []
+    if action == "set" and isinstance(attachments, list):
+        for item in attachments:
+            if not isinstance(item, dict):
+                continue
+            artifact_id = str(item.get("artifact_id") or "").strip()
+            if not artifact_id:
+                continue
+            if item.get("input_source") == "pasted_text":
+                pasted_text_attachments.append({
+                    "artifact_id": artifact_id,
+                    "filename": str(item.get("file_name") or ""),
+                })
+            elif (
+                str(item.get("kind") or "").lower() == "image"
+                or str(item.get("media_type") or "").lower().startswith("image/")
+            ):
+                image_attachments.append({
+                    "artifact_id": artifact_id,
+                    "filename": str(item.get("file_name") or ""),
+                    "media_type": str(item.get("media_type") or ""),
+                })
+
+    attachment_directory: str | None = None
+    workspace_root = ""
+    if action == "set" and (len(text) > 4000 or image_attachments or pasted_text_attachments):
+        from backend.services.chat_api_service import ChatApiServiceError
+        from backend.services.goal_attachment_service import (
+            cleanup_goal_attachment_directory,
+            materialize_goal_draft,
+        )
+
+        target = ws.conversation_repo.get_conversation_summary(conversation_id)
+        if target is not None:
+            workspace_root = str(ws.session_lifecycle.workspace_root_for_conversation(target) or "")
+        attachment_store = getattr(ws, "attachment_store", None)
+        try:
+            materialized = materialize_goal_draft(
+                conversation_id=conversation_id,
+                workspace_root=workspace_root,
+                objective=text,
+                pasted_text_attachments=pasted_text_attachments,
+                image_attachments=image_attachments,
+                attachment_store=attachment_store,
+            )
+            text = materialized["objective"]
+            attachment_directory = materialized.get("attachment_directory")
+        except ChatApiServiceError as exc:
+            await ws.emit_command_result(
+                "goal",
+                exc.detail,
+                level="error",
+                data={"conversation_id": conversation_id},
+            )
+            return True, ""
+
+    committed = False
+    try:
+        handled = await _dispatch_command(
+            ws,
+            "conversation.goal.set",
+            {
+                "conversation_id": conversation_id,
+                "action": action,
+                "text": text,
+                "source": "slash:/goal",
+            },
+        )
+        if not handled:
+            await _emit_command_unavailable(ws, "goal")
+        elif attachment_directory is not None:
+            after = ws.conversation_repo.get_conversation_summary(conversation_id)
+            committed = bool(
+                after is not None
+                and dict(getattr(after, "goal", {}) or {}).get("text") == text
+            )
+        return True, ""
+    finally:
+        if attachment_directory is not None and not committed:
+            from backend.services.goal_attachment_service import cleanup_goal_attachment_directory
+
+            cleanup_goal_attachment_directory(
+                conversation_id=conversation_id,
+                workspace_root=workspace_root,
+                attachment_directory=attachment_directory,
+            )
 
 
 async def _handle_resume(

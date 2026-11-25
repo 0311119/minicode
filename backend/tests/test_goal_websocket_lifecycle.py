@@ -380,3 +380,287 @@ def test_archived_conversation_rejects_goal_activation_and_residual_continuation
         assert scheduled == [conversation_id]
 
     _run_session_scenario(session, scenario())
+
+
+def test_goal_attachments_and_long_objective_materialization_permissions_and_cold_restart(tmp_path: Path, monkeypatch):
+    import base64
+    from fastapi.testclient import TestClient
+
+    from backend.api import _state
+    from backend.attachments.store import AttachmentStore
+    from backend.conversations.repository import ConversationRepository
+    from backend.main import app
+    from backend.permissions.checker import PermissionChecker
+    from backend.permissions.context import PermissionContext
+    from backend.config import PermissionSettings
+    from backend.services.conversation_goal_service import GoalRequestError, normalize_goal_request
+    from backend.services.goal_runtime import continuation_prompt
+    from backend.tools.read_file import ReadFileTool
+    from backend.tools.view_image import ViewImageTool
+
+    goal_dir = tmp_path / "attachments"
+    monkeypatch.setattr("backend.services.goal_attachment_service.GOAL_ATTACHMENT_DATA_DIR", goal_dir)
+
+    repo = ConversationRepository(tmp_path / "conversations")
+    conv_ws = repo.create_conversation(conversation_id="conv-goal-ws", workspace_root=str(tmp_path))
+    conv_other = repo.create_conversation(conversation_id="conv-goal-other", workspace_root=str(tmp_path))
+    conv_projectless = repo.create_conversation(conversation_id="conv-goal-noproject", workspace_root="")
+
+    store = AttachmentStore(base_dir=tmp_path / "store")
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (2, 2), color=(255, 0, 0)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+    png_b64 = base64.b64encode(png_bytes).decode("ascii")
+    store.save(
+        artifact_id="att-png-1",
+        content="",
+        metadata={
+            "conversation_id": conv_ws.id,
+            "workspace_root": str(tmp_path),
+            "attachment": {"file_name": "diagram.png", "media_type": "image/png", "kind": "image"},
+        },
+        native_data=png_b64,
+    )
+    store.save(
+        artifact_id="att-paste-1",
+        content="Pasted long context body\nLine 2",
+        metadata={
+            "conversation_id": conv_ws.id,
+            "workspace_root": str(tmp_path),
+            "attachment": {"file_name": "pasted-1.txt", "media_type": "text/plain", "kind": "document"},
+        },
+    )
+    store.save(
+        artifact_id="att-projectless-png",
+        content="",
+        metadata={
+            "conversation_id": conv_projectless.id,
+            "workspace_root": "",
+            "attachment": {"file_name": "noproj.png", "media_type": "image/png", "kind": "image"},
+        },
+        native_data=png_b64,
+    )
+
+    fake_session = SimpleNamespace(
+        session_id="sess-goal-test",
+        conversation_repo=repo,
+        attachment_store=store,
+        session_lifecycle=SimpleNamespace(
+            workspace_root_for_conversation=lambda record: getattr(record, "workspace_root", "") or "",
+        ),
+    )
+    monkeypatch.setattr(_state.ws_manager, "get_session", lambda sid: fake_session if sid == "sess-goal-test" else None)
+
+    client = TestClient(app)
+
+    # 1. Exactly 4000 Unicode chars (including surrogate-pair emoji) stays inline with no dir created.
+    inline_emoji = "😀" * 4000
+    res_inline = client.post("/api/goal-attachments/materialize", json={
+        "session_id": "sess-goal-test",
+        "conversation_id": conv_ws.id,
+        "objective": inline_emoji,
+        "image_attachments": [],
+        "pasted_text_attachments": [],
+    })
+    assert res_inline.status_code == 200
+    assert res_inline.json() == {"objective": inline_emoji, "attachment_directory": None}
+
+    # 2. Backend protocol still enforces 4000-char ceiling for raw unmaterialized strings.
+    with pytest.raises(GoalRequestError, match="4000-character"):
+        normalize_goal_request({"action": "set", "text": "中" * 4001})
+
+    # 3. 4001 Unicode chars + PNG + pasted text materializes directory, files, and resolves back.
+    long_text = "😀" * 4001
+    res_mat = client.post("/api/goal-attachments/materialize", json={
+        "session_id": "sess-goal-test",
+        "conversation_id": conv_ws.id,
+        "objective": long_text,
+        "image_attachments": [{"artifact_id": "att-png-1", "filename": "diagram.png", "media_type": "image/png"}],
+        "pasted_text_attachments": [{"artifact_id": "att-paste-1", "filename": "pasted-1.txt"}],
+    })
+    assert res_mat.status_code == 200
+    mat_data = res_mat.json()
+    att_dir = Path(mat_data["attachment_directory"])
+    assert att_dir.is_dir()
+    assert len(mat_data["objective"]) <= 4000
+    assert mat_data["objective"].startswith("Read the Codex goal objective file at ")
+
+    image_file = att_dir / "image-1.png"
+    paste_file = att_dir / "pasted-text-1.txt"
+    obj_file = att_dir / "goal-objective.md"
+    assert image_file.read_bytes() == png_bytes
+    assert paste_file.read_text(encoding="utf-8") == "Pasted long context body\nLine 2"
+    obj_content = obj_file.read_text(encoding="utf-8")
+    assert long_text in obj_content
+    assert f"- [Image #1]: {image_file}" in obj_content
+    assert f"- pasted text file: {paste_file}. Read this file before continuing." in obj_content
+
+    res_resolve = client.post("/api/goal-attachments/resolve", json={
+        "session_id": "sess-goal-test",
+        "conversation_id": conv_ws.id,
+        "objective": mat_data["objective"],
+    })
+    assert res_resolve.status_code == 200
+    assert res_resolve.json()["materialized"] is True
+    assert res_resolve.json()["objective"] == obj_content
+
+    # Cross-conversation resolve must be rejected.
+    res_cross = client.post("/api/goal-attachments/resolve", json={
+        "session_id": "sess-goal-test",
+        "conversation_id": conv_other.id,
+        "objective": mat_data["objective"],
+    })
+    assert res_cross.status_code == 403
+
+    # Continuation prompt on automatic restart keeps referenced image / objective paths.
+    prompt = continuation_prompt(new_goal(mat_data["objective"]))
+    assert mat_data["objective"] in prompt
+
+    # 4. Tools & PermissionChecker allow owner read (confirm mode) and block other owner & manifest.
+    checker = PermissionChecker(PermissionSettings(), workspace_root=tmp_path)
+    owner_ctx = SimpleNamespace(
+        conversation_id=conv_ws.id,
+        workspace_root=tmp_path,
+        metadata={},
+        permission=PermissionContext(mode="confirm", workspace_root=tmp_path),
+        model_capabilities={"supports_image_inputs": True},
+    )
+    other_ctx = SimpleNamespace(
+        conversation_id=conv_other.id,
+        workspace_root=tmp_path,
+        metadata={},
+        permission=PermissionContext(mode="confirm", workspace_root=tmp_path),
+        model_capabilities={"supports_image_inputs": True},
+    )
+    assert checker.validate_file_operation(str(image_file), "read", context=owner_ctx.permission)[0] is False  # PermissionContext lacks conv id unless bound
+    owner_perm = PermissionContext(mode="confirm", conversation_id=conv_ws.id, workspace_root=tmp_path)
+    other_perm = PermissionContext(mode="confirm", conversation_id=conv_other.id, workspace_root=tmp_path)
+    owner_ctx.permission = owner_perm
+    other_ctx.permission = other_perm
+    assert checker.validate_file_operation(str(image_file), "read", context=owner_perm) == (True, "")
+    assert checker.validate_file_operation(str(obj_file), "read", context=owner_perm) == (True, "")
+    assert checker.validate_file_operation(str(att_dir / ".goal-owner.json"), "read", context=owner_perm)[0] is False
+    assert checker.validate_file_operation(str(image_file), "read", context=other_perm)[0] is False
+
+    from backend.artifact.store import ArtifactStore
+
+    read_tool = ReadFileTool(ArtifactStore(storage_dir=tmp_path / "reader-artifacts"))
+    view_tool = ViewImageTool()
+
+    async def verify_tools():
+        ok_md = await read_tool.execute({"file_path": str(obj_file)}, owner_ctx)
+        assert not ok_md.is_error and long_text in ok_md.content
+        ok_img = await view_tool.execute({"path": str(image_file)}, owner_ctx)
+        assert not ok_img.is_error and ok_img.images
+        denied_img = await view_tool.execute({"path": str(image_file)}, other_ctx)
+        assert denied_img.is_error
+        denied_manifest = await read_tool.execute({"file_path": str(att_dir / ".goal-owner.json")}, owner_ctx)
+        assert denied_manifest.is_error
+
+        # Projectless conversation also materializes and can view its own goal image.
+        res_np = client.post("/api/goal-attachments/materialize", json={
+            "session_id": "sess-goal-test",
+            "conversation_id": conv_projectless.id,
+            "objective": "No workspace goal",
+            "image_attachments": [{"artifact_id": "att-projectless-png", "filename": "noproj.png"}],
+            "pasted_text_attachments": [],
+        })
+        assert res_np.status_code == 200
+        np_dir = Path(res_np.json()["attachment_directory"])
+        np_ctx = SimpleNamespace(
+            conversation_id=conv_projectless.id,
+            workspace_root=None,
+            metadata={},
+            permission=PermissionContext(mode="confirm", conversation_id=conv_projectless.id, workspace_root=None),
+            model_capabilities={"supports_image_inputs": True},
+        )
+        ok_np_img = await view_tool.execute({"path": str(np_dir / "image-1.png")}, np_ctx)
+        assert not ok_np_img.is_error and ok_np_img.images
+
+    asyncio.run(verify_tools())
+
+    # 5. Cleanup blocks wrong owner and succeeds for true owner.
+    wrong_clean = client.post("/api/goal-attachments/cleanup", json={
+        "session_id": "sess-goal-test",
+        "conversation_id": conv_other.id,
+        "attachment_directory": str(att_dir),
+    })
+    assert wrong_clean.status_code == 200 and wrong_clean.json()["removed"] is False and att_dir.exists()
+
+    ok_clean = client.post("/api/goal-attachments/cleanup", json={
+        "session_id": "sess-goal-test",
+        "conversation_id": conv_ws.id,
+        "attachment_directory": str(att_dir),
+    })
+    assert ok_clean.status_code == 200 and ok_clean.json()["removed"] is True and not att_dir.exists()
+
+
+def test_slash_goal_materializes_attachments_and_cleans_up_on_rejection(tmp_path: Path, monkeypatch):
+    import base64
+    from backend.attachments.store import AttachmentStore
+    from backend.commands.slash_commands import _handle_goal
+    from backend.ws.handlers.conversation import handle_conversation_goal_set
+
+    goal_dir = tmp_path / "goal_att"
+    monkeypatch.setattr("backend.services.goal_attachment_service.GOAL_ATTACHMENT_DATA_DIR", goal_dir)
+
+    configure_runner(monkeypatch)
+    events = []
+    session = _PayloadSession(tmp_path, events)
+    session.config = replace(session.config, feature_flags=FeatureFlags(flags={"goals": True}))
+    monkeypatch.setattr("backend.config.load_config", lambda **_kwargs: session.config)
+    conversation = session.conversation_repo.create_conversation(title="Slash goal", workspace_root=str(tmp_path))
+    session.active_conversation_id = conversation.id
+
+    store = AttachmentStore(base_dir=tmp_path / "att_store")
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (2, 2), color=(0, 255, 0)).save(buf, format="PNG")
+    png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    store.save(
+        artifact_id="slash-img-1",
+        content="",
+        metadata={
+            "conversation_id": conversation.id,
+            "workspace_root": str(tmp_path),
+            "attachment": {"file_name": "shot.png", "media_type": "image/png", "kind": "image"},
+        },
+        native_data=png_b64,
+    )
+    session.attachment_store = store
+    session.session_lifecycle.workspace_root_for_conversation = lambda record: str(tmp_path)
+
+    async def _dispatch(cmd_type: str, data: dict):
+        if cmd_type == "conversation.goal.set":
+            return await handle_conversation_goal_set(session, data)
+        return False
+
+    session.command_registry = SimpleNamespace(dispatch=_dispatch)
+
+    async def scenario():
+        await _handle_goal(
+            session,
+            "Fix issue in screenshot",
+            [{"artifact_id": "slash-img-1", "file_name": "shot.png", "kind": "image", "media_type": "image/png"}],
+        )
+        saved = session.conversation_repo.get_conversation(conversation.id)
+        assert "Referenced image files:" in saved.goal["text"]
+        assert "image-1.png" in saved.goal["text"]
+        created_dirs = [p for p in goal_dir.iterdir() if p.is_dir()]
+        assert len(created_dirs) == 1
+
+        # If goal mutation fails afterwards (archived), new dir must be cleaned up.
+        session.conversation_repo.set_archived(conversation.id, True)
+        await _handle_goal(
+            session,
+            "Should clean up",
+            [{"artifact_id": "slash-img-1", "file_name": "shot.png", "kind": "image", "media_type": "image/png"}],
+        )
+        assert len([p for p in goal_dir.iterdir() if p.is_dir()]) == 1
+
+    _run_session_scenario(session, scenario())

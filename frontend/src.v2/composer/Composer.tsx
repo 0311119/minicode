@@ -56,7 +56,7 @@ import { claimSubmittedDraft } from "./submittedDraftClaim";
 import { emptyConversationWorkbenchState } from "../stores/ui-slice";
 import { emptyComposerDraft } from "../stores/composer-drafts";
 import { GoalBar } from "./GoalBar";
-import { enterComposerGoalMode, submitComposerGoal } from "./goal-state";
+import { enterComposerGoalMode, isGoalConsumableAttachment, isGoalSelectionReference, submitComposerGoal } from "./goal-state";
 import { hasRichComposerContent, inlineComposerReferences, type RichComposerDocument } from "./rich-composer-document";
 import { composerSkillReference, type ComposerReferenceInsertion, type InlineComposerReference } from "./composer-references";
 import { formatComposerAppshots, useAppshotComposer } from "../desktop/appshots";
@@ -257,7 +257,11 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     setReferenceInsertion(undefined);
   }, [editorKey]);
   const hasReadyAttachment = useAppStore((s) => s.attachments.some((a) => a.status === "ready"));
+  const hasReadyGoalAttachment = useAppStore((s) => s.attachments.some(
+    (a) => a.status === "ready" && isGoalConsumableAttachment(a),
+  ));
   const hasComposerAttachments = useAppStore((s) => s.attachments.length > 0);
+  const hasGoalSelectionRef = selectedMentions.some(isGoalSelectionReference);
   const reviewPermissionPending = useAppStore(s => Boolean(s.conversationId && s.pendingPermissionModeChanges[s.conversationId]));
   useEffect(() => { setReviewOwner(undefined); }, [conversationId, activeDraftId, workingDirectory, pendingConversationSwitchId]);
   useEffect(() => { setGuardianApprovalOwner(undefined); }, [conversationId, workingDirectory, pendingConversationSwitchId]);
@@ -355,8 +359,10 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
 
   const activeSlashCommand = selectedSlashCommand ?? getActiveRuntimeSlashCommand(draft);
   const sendState = submitting ? "sending" : deriveSendState({
-    hasContent: goalMode ? hasRichComposerContent(richDraft, draft) : hasRichComposerContent(richDraft, draft)
-      || selectedSkills.length > 0 || selectedMentions.length > 0 || hasReadyAttachment || Boolean(selectedSlashCommand) || commentState.comments.length > 0,
+    hasContent: goalMode
+      ? hasRichComposerContent(richDraft, draft) || hasReadyGoalAttachment || hasGoalSelectionRef
+      : hasRichComposerContent(richDraft, draft)
+        || selectedSkills.length > 0 || selectedMentions.length > 0 || hasReadyAttachment || Boolean(selectedSlashCommand) || commentState.comments.length > 0,
     isStreaming,
     isConnected,
     hasModel: activeSlashCommand === "/compact" || currentModel.trim().length > 0,

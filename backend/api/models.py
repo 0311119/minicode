@@ -317,3 +317,54 @@ class LLMModelsRefreshResponse(BaseModel):
     default_reasoning_effort: str = ""
     default_reasoning_summary: str = ""
     generated_at: float = Field(default_factory=time.time)
+
+
+class GoalImageAttachmentInput(BaseModel):
+    artifact_id: str | None = None
+    filename: str | None = None
+    media_type: str | None = None
+    data_url: str | None = None
+    url: str | None = None
+    contents_base64: str | None = None
+
+
+class GoalPastedTextAttachmentInput(BaseModel):
+    artifact_id: str | None = None
+    filename: str | None = None
+    contents_base64: str | None = None
+    content: str | None = None
+
+
+class GoalMaterializeRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+    conversation_id: str = Field(min_length=1)
+    objective: str = ""
+    image_attachments: list[GoalImageAttachmentInput] = Field(default_factory=list)
+    pasted_text_attachments: list[GoalPastedTextAttachmentInput] = Field(default_factory=list)
+
+
+class GoalMaterializeResponse(BaseModel):
+    objective: str
+    attachment_directory: str | None = None
+
+
+class GoalResolveRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+    conversation_id: str = Field(min_length=1)
+    objective: str = Field(min_length=1)
+
+
+class GoalResolveResponse(BaseModel):
+    objective: str
+    materialized: bool = False
+    path: str | None = None
+
+
+class GoalCleanupRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+    conversation_id: str = Field(min_length=1)
+    attachment_directory: str = Field(min_length=1)
+
+
+class GoalCleanupResponse(BaseModel):
+    removed: bool

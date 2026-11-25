@@ -142,12 +142,30 @@ def _resolve_path(
         workspace_root = Path(context.workspace_root).resolve()
 
     path = Path(path_str)
-    if path.is_absolute():
-        resolved = path.resolve()
-    elif workspace_root:
-        resolved = (workspace_root / path).resolve()
-    else:
-        resolved = path.resolve()
+    candidate = (workspace_root / path) if (not path.is_absolute() and workspace_root) else path
+    resolved = candidate.resolve()
+
+    from backend.services.goal_attachment_service import (
+        is_goal_attachment_path,
+        is_goal_attachment_storage_path,
+    )
+
+    if is_goal_attachment_storage_path(resolved):
+        conv_id = str(getattr(context, "conversation_id", "") or "")
+        ws_root = getattr(context, "workspace_root", None)
+        if (
+            allow_tool_result_root
+            and not candidate.expanduser().is_symlink()
+            and is_goal_attachment_path(
+                resolved,
+                conversation_id=conv_id,
+                workspace_root=ws_root,
+            )
+        ):
+            return resolved
+        raise PathTraversalError(
+            f"Goal attachment path requires matching conversation ownership: {path_str}"
+        )
 
     if workspace_root and not allow_workspace_escape:
         try:
@@ -159,11 +177,18 @@ def _resolve_path(
                 return resolved
             if allow_tool_result_root:
                 from backend.agent.tool_result_persistence import is_tool_result_path
+                from backend.services.goal_attachment_service import is_goal_attachment_path
 
+                conv_id = str(getattr(context, "conversation_id", "") or "")
+                ws_root = getattr(context, "workspace_root", None)
                 if is_tool_result_path(
                     resolved,
-                    conversation_id=str(getattr(context, "conversation_id", "") or ""),
-                    workspace_root=getattr(context, "workspace_root", None),
+                    conversation_id=conv_id,
+                    workspace_root=ws_root,
+                ) or is_goal_attachment_path(
+                    resolved,
+                    conversation_id=conv_id,
+                    workspace_root=ws_root,
                 ):
                     return resolved
             raise PathTraversalError(
@@ -183,11 +208,18 @@ def _resolve_path(
             return resolved
         if allow_tool_result_root:
             from backend.agent.tool_result_persistence import is_tool_result_path
+            from backend.services.goal_attachment_service import is_goal_attachment_path
 
+            conv_id = str(getattr(context, "conversation_id", "") or "")
+            ws_root = getattr(context, "workspace_root", None)
             if is_tool_result_path(
                 resolved,
-                conversation_id=str(getattr(context, "conversation_id", "") or ""),
-                workspace_root=getattr(context, "workspace_root", None),
+                conversation_id=conv_id,
+                workspace_root=ws_root,
+            ) or is_goal_attachment_path(
+                resolved,
+                conversation_id=conv_id,
+                workspace_root=ws_root,
             ):
                 return resolved
         if allow_declared_read_root and _is_declared_readable_path(resolved, context):

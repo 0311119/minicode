@@ -8,16 +8,17 @@ import { useAppStore } from "../stores";
 import { sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { showConfirm } from "../overlays/DialogService";
 import { pushToast } from "../overlays/ToastContainer";
-import { enterComposerGoalMode, prepareGoalEditor, readGoalEditor, submitComposerGoal, toggleGoalEditor, updateGoalEditor, updateThreadGoal } from "./goal-state";
+import { clearGoalEditorCacheForTests, enterComposerGoalMode, prepareGoalEditor, readGoalEditor, submitComposerGoal, toggleGoalEditor, updateGoalEditor, updateThreadGoal } from "./goal-state";
 import { translate } from "../i18n";
 import { emptyConversationWorkbenchState } from "../stores/ui-slice";
 import type { CommandResultEvent, ServerEvent } from "../protocol/events";
 import { handleSessionEvent } from "../chat/sessionEvents";
 
+const wsState = vi.hoisted(() => ({ current: null as { sessionId: string } | null }));
 vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: vi.fn(() => ({
   matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(),
 })) }));
-vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => null }));
+vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => wsState.current }));
 vi.mock("../protocol/ws-outbox", () => ({ sendClientCommand: vi.fn(() => true), sendClientCommandAwaitResult: vi.fn(),
   commandResultSucceeded: (result: CommandResultEvent) => result.level !== "error" }));
 vi.mock("../desktop/runtime", () => ({ isDesktop: () => false, desktop: () => null, runtime: () => null, openExternal: vi.fn() }));
@@ -44,6 +45,8 @@ const reply = (id: string, text: string, status = "active", revision = 10): Comm
     goal: text ? { text, status, id: `goal-${id}`, updated_at: new Date().toISOString() } : {} } });
 
 beforeEach(() => {
+  wsState.current = null;
+  clearGoalEditorCacheForTests();
   const rect = new DOMRect(0, 0, 600, 80);
   Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [rect] });
   Object.defineProperty(Range.prototype, "getBoundingClientRect", { configurable: true, value: () => rect });
@@ -498,4 +501,166 @@ it.each(["set", "clear"] as const)("late %s receipt cannot regress a newer real 
   expect(useAppStore.getState().activeGoal).toMatchObject({ id: "actual-newer-goal", text: "Newer committed objective", status: "blocked", tokensUsed: 73 });
   expect(useAppStore.getState().conversations[0]).toMatchObject({ revision: 12,
     goal: { id: "actual-newer-goal", text: "Newer committed objective", status: "blocked", tokensUsed: 73 } });
+});
+
+it("materializes goal images, pasted text, and selection refs, consumes only goal inputs, and requires replacement confirmation", async () => {
+  wsState.current = { sessionId: "session-goal-mat" };
+  const materializedDir = "/mock/attachments/550e8400-e29b-41d4-a716-446655440000";
+  const imagePath = `${materializedDir}/image-1.png`;
+  const pastedPath = `${materializedDir}/pasted-text-1.txt`;
+  const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    if (url.includes("/api/goal-attachments/materialize")) {
+      requests.push({ url, body });
+      return new Response(JSON.stringify({
+        objective: `${String(body.objective)}\n\nReferenced pasted text files:\n- pasted text file: ${pastedPath}. Read this file before continuing.\n\nReferenced image files:\n- [Image #1]: ${imagePath}`,
+        attachment_directory: materializedDir,
+      }), { status: 200 });
+    }
+    if (url.includes("/api/goal-attachments/cleanup")) {
+      requests.push({ url, body });
+      return new Response(JSON.stringify({ removed: true }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ plugins: [] }), { status: 200 });
+  }));
+
+  const image = { id: "img-1", name: "screen.png", type: "image/png", size: 53770, status: "ready" as const,
+    conversationId: owner, artifactId: "art-img-1", attachment: { artifact_id: "art-img-1", kind: "image", media_type: "image/png", file_name: "screen.png" } };
+  const pasted = { id: "paste-1", name: "pasted-1.txt", type: "text/plain", size: 500, status: "ready" as const,
+    conversationId: owner, artifactId: "art-paste-1", inputSource: "pasted_text" as const,
+    attachment: { artifact_id: "art-paste-1", kind: "document", media_type: "text/plain", file_name: "pasted-1.txt", input_source: "pasted_text" } };
+  const docKept = { id: "doc-kept", name: "notes.txt", type: "text/plain", size: 12, status: "ready" as const, conversationId: owner };
+  const fileRef = { kind: "file" as const, name: "app.ts", path: "src/app.ts", text: "const x = 1;" };
+  const mentionKept = { kind: "file" as const, name: "keep.ts", path: "src/keep.ts" };
+  const quote = { id: "goal-quote", role: "assistant" as const, content: "Preserved quote" };
+
+  useAppStore.setState({
+    goalMode: true,
+    activeGoal: null,
+    draft: "Fix screenshot [app](plugin://my-plugin)",
+    attachments: [image, pasted, docKept],
+    selectedMentions: [fileRef, mentionKept],
+    quotedMessage: quote,
+  });
+
+  await submitComposerGoal(tr);
+  expect(requests).toHaveLength(1);
+  expect(requests[0].url).toContain("/api/goal-attachments/materialize");
+  expect(requests[0].body.objective).toContain("Fix screenshot app");
+  expect(requests[0].body.objective).toContain("src/app.ts");
+  expect(requests[0].body.image_attachments).toEqual([{ artifact_id: "art-img-1", filename: "screen.png", media_type: "image/png" }]);
+  expect(requests[0].body.pasted_text_attachments).toEqual([{ artifact_id: "art-paste-1", filename: "pasted-1.txt" }]);
+  expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
+    type: "conversation.goal.set",
+    conversation_id: owner,
+    text: expect.stringContaining(`- [Image #1]: ${imagePath}`),
+  }), "goal");
+  expect(useAppStore.getState()).toMatchObject({
+    draft: "",
+    goalMode: false,
+    attachments: [docKept],
+    selectedMentions: [mentionKept],
+    quotedMessage: quote,
+  });
+
+  // Same text with a new image attachment must ask for replacement confirmation; canceling leaves state & dir untouched.
+  vi.mocked(showConfirm).mockResolvedValueOnce(false);
+  useAppStore.setState({
+    activeGoal: { text: "Same objective", status: "active" },
+    goalMode: true,
+    draft: "Same objective",
+    attachments: [image],
+  });
+  await submitComposerGoal(tr);
+  expect(showConfirm).toHaveBeenCalledWith(expect.objectContaining({ title: "替换当前目标？" }));
+  expect(useAppStore.getState()).toMatchObject({ goalMode: true, draft: "Same objective", attachments: [image] });
+
+  // Failed goal.set after materialization must clean up orphan directory and retain draft + image.
+  vi.mocked(showConfirm).mockResolvedValueOnce(true);
+  vi.mocked(sendClientCommandAwaitResult).mockResolvedValueOnce({
+    type: "command.result", command: "goal", level: "error", message: "Goal update failed", data: { conversation_id: owner, goal: {} },
+  });
+  await expect(submitComposerGoal(tr)).rejects.toThrow("Goal update failed");
+  expect(requests.at(-1)).toMatchObject({
+    url: expect.stringContaining("/api/goal-attachments/cleanup"),
+    body: { session_id: "session-goal-mat", conversation_id: owner, attachment_directory: materializedDir },
+  });
+  expect(useAppStore.getState()).toMatchObject({ goalMode: true, draft: "Same objective", attachments: [image] });
+});
+
+it("materializes >4000 unicode goals to file from GoalPanel (inline at 4000 emoji, file at 4001), resolves on cold reopen, and aborts across owner switch", async () => {
+  wsState.current = { sessionId: "session-goal-panel" };
+  const dir = "/mock/attachments/11111111-1111-4111-8111-111111111111";
+  const filePath = `${dir}/goal-objective.md`;
+  const reference = `Read the Codex goal objective file at ${filePath} before continuing.`;
+  let persistedFileContent = "";
+  const cleanupCalls: Record<string, unknown>[] = [];
+  const materializeCalls: Record<string, unknown>[] = [];
+  let resolveMaterialize!: (resp: Response) => void;
+  let holdMaterialize = false;
+
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    if (url.includes("/api/goal-attachments/materialize")) {
+      materializeCalls.push(body);
+      persistedFileContent = String(body.objective);
+      if (holdMaterialize) {
+        return await new Promise<Response>(resolve => { resolveMaterialize = resolve; });
+      }
+      return new Response(JSON.stringify({ objective: reference, attachment_directory: dir }), { status: 200 });
+    }
+    if (url.includes("/api/goal-attachments/resolve")) {
+      return new Response(JSON.stringify({ objective: persistedFileContent, materialized: true, path: filePath }), { status: 200 });
+    }
+    if (url.includes("/api/goal-attachments/cleanup")) {
+      cleanupCalls.push(body);
+      return new Response(JSON.stringify({ removed: true }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ plugins: [] }), { status: 200 });
+  }));
+
+  // 1. Exactly 4000 surrogate-pair emoji keeps inline save (zero materialize call).
+  const initialGoal = { text: "Short initial goal", status: "active" };
+  useAppStore.setState({ activeGoal: initialGoal });
+  prepareGoalEditor(owner, initialGoal);
+  const view = render(<GoalPanel active onClose={vi.fn()} />);
+  const emoji4000 = "😀".repeat(4000);
+  await fillGoalEditor(screen.getByRole("textbox", { name: "目标" }), emoji4000);
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(readGoalEditor(owner)?.savedObjective).toBe(emoji4000));
+  expect(materializeCalls).toHaveLength(0);
+
+  // 2. 4001 chars via Cmd/Ctrl+S materializes to goal-objective.md, saves short reference, and keeps full body.
+  const longGoal = "长".repeat(4001);
+  await fillGoalEditor(screen.getByRole("textbox", { name: "目标" }), longGoal);
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "目标" }), { key: "s", ctrlKey: true });
+  await waitFor(() => expect(readGoalEditor(owner)).toMatchObject({ savedObjective: longGoal, sourceObjective: reference, busy: null }));
+  expect(materializeCalls).toHaveLength(1);
+  expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
+    conversation_id: owner, text: reference, status: "active",
+  }), "goal");
+
+  // 3. Simulated cold restart with empty editor/cache resolves full 4001-char text from goal-objective.md.
+  view.unmount();
+  clearGoalEditorCacheForTests();
+  useAppStore.setState({ activeGoal: { text: reference, status: "active" } });
+  const reopened = render(<GoalPanel active onClose={vi.fn()} />);
+  await waitFor(() => expect(screen.getByRole("textbox", { name: "目标" }).textContent).toBe(longGoal));
+  expect((screen.getByRole("button", { name: "保存" }) as HTMLButtonElement).disabled).toBe(true);
+
+  // 4. Switching conversation while materialization is in-flight aborts goal.set and cleans up orphan dir.
+  holdMaterialize = true;
+  vi.mocked(sendClientCommandAwaitResult).mockClear();
+  const revisedLong = "新".repeat(4001);
+  await fillGoalEditor(screen.getByRole("textbox", { name: "目标" }), revisedLong);
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(materializeCalls).toHaveLength(2));
+  act(() => { useAppStore.setState({ conversationId: "other-conv", activeGoal: null }); });
+  resolveMaterialize(new Response(JSON.stringify({ objective: `${reference}-v2`, attachment_directory: dir }), { status: 200 }));
+  await waitFor(() => expect(cleanupCalls).toHaveLength(1));
+  expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+  reopened.unmount();
 });

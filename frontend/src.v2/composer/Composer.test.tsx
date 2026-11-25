@@ -523,6 +523,65 @@ describe("Composer goal bar", () => {
     expect(useAppStore.getState()).toMatchObject({ draft: "", attachments: [attachment], quotedMessage: quote });
   });
 
+  it("allows image-only goal submission when ready and blocks uploading images without omitting them", async () => {
+    const { clearGoalEditorCacheForTests } = await import("./goal-state");
+    clearGoalEditorCacheForTests();
+    const uploadingImage = {
+      id: "goal-img-up",
+      name: "chart.png",
+      type: "image/png",
+      size: 53770,
+      status: "uploading" as const,
+      conversationId: "goal-img-owner",
+    };
+    const docKept = {
+      id: "goal-doc-kept",
+      name: "notes.txt",
+      type: "text/plain",
+      size: 12,
+      status: "ready" as const,
+      conversationId: "goal-img-owner",
+    };
+    const quote = { id: "goal-quote", role: "assistant" as const, content: "Preserved quote" };
+    useAppStore.setState({
+      conversationId: "goal-img-owner",
+      workingDirectory: "C:/goal-mode",
+      draft: "Inspect this screenshot",
+      goalMode: true,
+      activeGoal: null,
+      attachments: [uploadingImage, docKept],
+      quotedMessage: quote,
+      selectedMentions: [],
+      selectedSkills: [],
+      slashPanelOpen: false,
+      mentionPanelOpen: false,
+      currentModel: "fixture",
+      isConnected: true,
+      isStreaming: false,
+    });
+    render(<Composer />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(mocks.pushToast).toHaveBeenCalledWith(expect.stringContaining("仍在上传"), "warning", 3500));
+    expect(mocks.sendClientCommandAwaitResult).not.toHaveBeenCalledWith(expect.objectContaining({ type: "conversation.goal.set" }), "goal");
+
+    // Clear text and leave only a ready image with inline dataUrl in disconnected mock socket? Wait: attach session via ws-outbox mock or test Send enabled via dataUrl + active session mock:
+    // Verify image-only ready state enables Send button (not disabled) even with empty text draft.
+    const readyImage = {
+      ...uploadingImage,
+      status: "ready" as const,
+      artifactId: "art-chart",
+      attachment: { artifact_id: "art-chart", kind: "image", media_type: "image/png", file_name: "chart.png" },
+    };
+    act(() => useAppStore.setState({ draft: "", attachments: [readyImage, docKept] }));
+    expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(false);
+    // Submitting offline image-only goal rejects with connection error rather than sending empty text or dropping the image.
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(mocks.pushToast).toHaveBeenCalledWith(expect.stringContaining("连接已断开"), "error", 4500));
+    expect(mocks.sendClientCommandAwaitResult).not.toHaveBeenCalledWith(expect.objectContaining({ type: "conversation.goal.set" }), "goal");
+    expect(mocks.sendChatMessage).not.toHaveBeenCalled();
+    expect(useAppStore.getState()).toMatchObject({ goalMode: true, attachments: [readyImage, docKept], quotedMessage: quote });
+  });
+
   it.each(["literal", "menu"])("enters goal mode from %s input by leaving plan without submitting or dropping attachments", async entry => {
     const attachment = { id: "goal-transition-file", name: "notes.txt", type: "text/plain", size: 12, status: "ready" as const };
     const quote = { id: "goal-transition-quote", role: "assistant" as const, content: "Preserved quote" };

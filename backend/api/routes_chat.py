@@ -27,7 +27,17 @@ from backend.services.chat_api_service import (
 )
 
 from . import _state
-from .models import ChatRequest, ChatResponse, UploadResponse
+from .models import (
+    ChatRequest,
+    ChatResponse,
+    GoalCleanupRequest,
+    GoalCleanupResponse,
+    GoalMaterializeRequest,
+    GoalMaterializeResponse,
+    GoalResolveRequest,
+    GoalResolveResponse,
+    UploadResponse,
+)
 from backend.services.tool_registry_factory import get_attachment_store as _get_attachment_store
 from backend.services.conversation_resources_service import (
     background_command_detail,
@@ -465,4 +475,91 @@ async def raw_generated_artifact(
         media_type=media_type,
         file_name=file_name,
     )
+
+
+def _goal_session_owner(
+    *,
+    session_id: str,
+    conversation_id: str,
+    reject_archived: bool,
+) -> tuple[Any, str, str]:
+    session = _state.ws_manager.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' is not connected.")
+    clean_id = str(conversation_id or "").strip()
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="conversation_id is required.")
+    conversation = session.conversation_repo.get_conversation_summary(clean_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="The target conversation is not available.")
+    if reject_archived and bool(getattr(conversation, "archived", False)):
+        raise HTTPException(status_code=409, detail="Archived conversations cannot update goals.")
+    workspace_root = str(
+        session.session_lifecycle.workspace_root_for_conversation(conversation) or ""
+    )
+    return session, clean_id, workspace_root
+
+
+@router.post("/api/goal-attachments/materialize", response_model=GoalMaterializeResponse)
+async def materialize_goal_attachments(request: GoalMaterializeRequest) -> GoalMaterializeResponse:
+    from backend.services.goal_attachment_service import materialize_goal_draft
+
+    session, conversation_id, workspace_root = _goal_session_owner(
+        session_id=request.session_id,
+        conversation_id=request.conversation_id,
+        reject_archived=True,
+    )
+    attachment_store = getattr(session, "attachment_store", None) or _get_attachment_store()
+    try:
+        payload = await run_in_threadpool(
+            materialize_goal_draft,
+            conversation_id=conversation_id,
+            workspace_root=workspace_root,
+            objective=request.objective,
+            pasted_text_attachments=[item.model_dump() for item in request.pasted_text_attachments],
+            image_attachments=[item.model_dump() for item in request.image_attachments],
+            attachment_store=attachment_store,
+        )
+    except ChatApiServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return GoalMaterializeResponse(**payload)
+
+
+@router.post("/api/goal-attachments/resolve", response_model=GoalResolveResponse)
+async def resolve_goal_attachments(request: GoalResolveRequest) -> GoalResolveResponse:
+    from backend.services.goal_attachment_service import resolve_goal_objective
+
+    _session, conversation_id, workspace_root = _goal_session_owner(
+        session_id=request.session_id,
+        conversation_id=request.conversation_id,
+        reject_archived=False,
+    )
+    try:
+        payload = await run_in_threadpool(
+            resolve_goal_objective,
+            conversation_id=conversation_id,
+            workspace_root=workspace_root,
+            objective=request.objective,
+        )
+    except ChatApiServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return GoalResolveResponse(**payload)
+
+
+@router.post("/api/goal-attachments/cleanup", response_model=GoalCleanupResponse)
+async def cleanup_goal_attachments(request: GoalCleanupRequest) -> GoalCleanupResponse:
+    from backend.services.goal_attachment_service import cleanup_goal_attachment_directory
+
+    _session, conversation_id, workspace_root = _goal_session_owner(
+        session_id=request.session_id,
+        conversation_id=request.conversation_id,
+        reject_archived=False,
+    )
+    removed = await run_in_threadpool(
+        cleanup_goal_attachment_directory,
+        conversation_id=conversation_id,
+        workspace_root=workspace_root,
+        attachment_directory=request.attachment_directory,
+    )
+    return GoalCleanupResponse(removed=removed)
 

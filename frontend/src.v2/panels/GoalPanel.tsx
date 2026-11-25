@@ -4,10 +4,21 @@ import { useAppStore } from "../stores";
 import { useI18n } from "../i18n";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { pushToast } from "../overlays/ToastContainer";
-import { prepareGoalEditor, readGoalEditor, updateGoalEditor, updateThreadGoal, useGoalEditor } from "../composer/goal-state";
+import {
+  bestEffortCleanupGoalDirectory,
+  cacheResolvedGoalObjective,
+  materializeGoalDraftForOwner,
+  prepareGoalEditor,
+  readGoalEditor,
+  resolveGoalObjectiveForEditor,
+  updateGoalEditor,
+  updateThreadGoal,
+  useGoalEditor,
+} from "../composer/goal-state";
 import { RichComposerEditor, type ComposerInputHandle } from "../composer/RichComposerEditor";
 import { GoalRevertIcon } from "../composer/goal-source-icons";
 import { GoalLoadingIndicator } from "../composer/GoalLoadingIndicator";
+import type { GoalMaterializeResponse } from "../protocol/api";
 import "../composer/goal.css";
 
 const noop = () => {};
@@ -27,30 +38,84 @@ export function GoalPanel({ onClose, active }: { onClose: () => void; active: bo
     if (goal && !readGoalEditor(owner)) prepareGoalEditor(owner, goal);
   }, [owner, goal]);
   useEffect(() => {
+    if (!enabled || !connected || !goal || !editor?.loadingObjective || editor.loadError) return;
+    void resolveGoalObjectiveForEditor(owner, goal.text);
+  }, [enabled, connected, owner, goal?.text, editor?.loadingObjective, editor?.loadError]);
+  useEffect(() => {
     if (!goal || goal.status === "complete" && previousStatus.current !== "complete"
       || previousObjective.current !== goal.text && readGoalEditor(owner)?.sourceObjective !== goal.text
         && readGoalEditor(owner)?.pendingSourceObjective !== goal.text) onClose();
     previousObjective.current = goal?.text;
     previousStatus.current = goal?.status;
   }, [owner, goal?.text, goal?.status, onClose]);
-  useEffect(() => { if (active && enabled) input.current?.focus(); }, [active, enabled, Boolean(editor)]);
+  useEffect(() => {
+    if (active && enabled && !editor?.loadingObjective) input.current?.focus();
+  }, [active, enabled, Boolean(editor), editor?.loadingObjective]);
   useEffect(() => {
     if (!enabled) return;
     const timer = setInterval(() => setNow(Date.now()), 60000);
     return () => clearInterval(timer);
   }, [enabled]);
   if (!enabled || !goal || !editor) return null;
-  const changed = editor.draft !== editor.savedObjective;
-  const canSave = connected && !editor.busy && editor.draft.trim().length > 0 && editor.draft.trim() !== editor.savedObjective;
+  const changed = !editor.loadingObjective && !editor.loadError && editor.draft !== editor.savedObjective;
+  const canSave = (
+    connected
+    && !editor.busy
+    && !editor.loadingObjective
+    && !editor.loadError
+    && editor.draft.trim().length > 0
+    && editor.draft.trim() !== editor.savedObjective
+  );
   const save = async () => {
     if (!canSave) return;
+    const capturedOwner = owner;
+    const capturedSource = editor.sourceObjective;
     const objective = editor.draft.trim();
-    updateGoalEditor(owner, { busy: "save", pendingSourceObjective: objective });
+    updateGoalEditor(capturedOwner, { busy: "save" });
+    let materialized: GoalMaterializeResponse | null = null;
     try {
-      await updateThreadGoal(owner, "set", objective, "active");
-      updateGoalEditor(owner, { draft: objective, document: undefined, savedObjective: objective, sourceObjective: objective, savedAtMs: Date.now() });
-    } catch (error) { pushToast(error instanceof Error ? error.message : tr("保存目标失败"), "error"); }
-    finally { updateGoalEditor(owner, { busy: null, pendingSourceObjective: null }); }
+      materialized = await materializeGoalDraftForOwner({
+        owner: capturedOwner,
+        objective,
+        imageAttachments: [],
+        pastedTextAttachments: [],
+        disconnectedMessage: tr("连接已断开，无法准备目标附件。"),
+      });
+      const liveState = useAppStore.getState();
+      const liveEditor = readGoalEditor(capturedOwner);
+      if (
+        (liveState.conversationId || "") !== capturedOwner
+        || liveState.pendingConversationSwitchId
+        || liveState.activeGoal?.text !== capturedSource
+        || !liveEditor
+        || liveEditor.sourceObjective !== capturedSource
+      ) {
+        return;
+      }
+      const savedReference = materialized.objective;
+      updateGoalEditor(capturedOwner, { pendingSourceObjective: savedReference });
+      await updateThreadGoal(capturedOwner, "set", savedReference, "active");
+      materialized = null;
+      if (savedReference !== objective) {
+        cacheResolvedGoalObjective(capturedOwner, savedReference, objective);
+      }
+      if (readGoalEditor(capturedOwner)?.sourceObjective === capturedSource) {
+        updateGoalEditor(capturedOwner, {
+          draft: objective,
+          document: undefined,
+          savedObjective: objective,
+          sourceObjective: savedReference,
+          savedAtMs: Date.now(),
+        });
+      }
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : tr("保存目标失败"), "error");
+    } finally {
+      if (materialized?.attachment_directory) {
+        await bestEffortCleanupGoalDirectory(capturedOwner, materialized.attachment_directory);
+      }
+      updateGoalEditor(capturedOwner, { busy: null, pendingSourceObjective: null });
+    }
   };
   const minutes = Math.max(0, Math.floor((now - editor.savedAtMs) / 60000));
   return <div className="goal-panel" onKeyDown={event => {
@@ -66,8 +131,8 @@ export function GoalPanel({ onClose, active }: { onClose: () => void; active: bo
         onClick={() => void save()}>{editor.busy === "save" && <GoalLoadingIndicator />}{tr("保存")}</button>
     </div>
     <div className="goal-panel-editor">
-      <RichComposerEditor key={owner} ref={input} value={editor.draft} document={editor.document} disabled={Boolean(editor.busy)}
-        ariaLabel={tr("目标")} placeholder={tr("目标")} enterBehavior="newline" plainTextMode={false} referenceMentions={false}
+      <RichComposerEditor key={owner} ref={input} value={editor.draft} document={editor.document} disabled={Boolean(editor.busy || editor.loadingObjective || editor.loadError)}
+        ariaLabel={tr("目标")} placeholder={editor.loadingObjective ? tr("正在加载目标…") : tr("目标")} enterBehavior="newline" plainTextMode={false} referenceMentions={false}
         initialSelection={editor.document?.selection ?? { start: editor.draft.length, end: editor.draft.length }} initialFocus={active}
         onChange={(draft, _selection, document) => updateGoalEditor(owner, { draft, document })}
         onSelectionChange={(_draft, selection) => {
