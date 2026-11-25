@@ -85,6 +85,9 @@ export class AppWebviewTransport implements Transport {
 
 export function appHostContext(view: McpAppView, container: HTMLElement, fullscreen: boolean): McpUiHostContext {
   const style = getComputedStyle(document.documentElement);
+  const rect = container.getBoundingClientRect();
+  const width = Math.round(rect.width) || container.clientWidth;
+  const height = Math.round(rect.height) || container.clientHeight;
   return {
     toolInfo: { tool: view.toolDefinition },
     theme: document.documentElement.dataset.theme === "light" ? "light" : "dark",
@@ -92,8 +95,8 @@ export function appHostContext(view: McpAppView, container: HTMLElement, fullscr
     timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     platform: "desktop", userAgent: "MiniCode",
     displayMode: fullscreen ? "fullscreen" : "inline", availableDisplayModes: ["inline", "fullscreen"],
-    containerDimensions: fullscreen ? { width: container.clientWidth, height: container.clientHeight }
-      : { width: container.clientWidth, maxHeight: 600 },
+    containerDimensions: fullscreen ? { width, height }
+      : { width, maxHeight: 600 },
     styles: { variables: {
       "--color-background-primary": style.getPropertyValue("--surface-base").trim(),
       "--color-background-secondary": style.getPropertyValue("--surface-panel").trim(),

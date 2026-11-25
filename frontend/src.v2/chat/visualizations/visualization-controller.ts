@@ -89,6 +89,7 @@ export class VisualizationInputMethodEvent extends Event {
 
 /** One guest owns its ports until teardown, independently of event iteration. */
 export class VisualizationFrameController {
+  private static readonly MAX_AUTO_RECOVERY_ATTEMPTS = 2;
   readonly container = document.createElement("div");
   readonly confirmation = new VisualizationConfirmationController();
   readonly lifetime = new AbortController();
@@ -100,6 +101,8 @@ export class VisualizationFrameController {
   private observer: ResizeObserver | null = null;
   private started = false;
   private needsReattachRender = false;
+  private autoRecoveryAttempts = 0;
+  private recoveryScheduled = false;
   private documentSandboxId: string | null = null;
   private documentScopeId: string | null = null;
   private snapshot: VisualizationFrameSnapshot = { status: "pending", ready: false, error: null,
@@ -188,10 +191,33 @@ export class VisualizationFrameController {
       this.options.onInlineHeightCached?.(height, width);
     }
     const ready = guest.environmentReady && guest.contentMeasured;
+    if (ready && this.snapshot.status !== "failed") this.autoRecoveryAttempts = 0;
     this.patch({ ...(this.snapshot.displayMode === "fullscreen" ? { fullscreenHeight: height } : {}),
       ...(inline ? { height, measuredWidth: width } : {}), ready,
       ...(ready && this.snapshot.status !== "failed" ? { status: "ready" as const } : {}) });
   };
+  private scheduleActiveRecovery() {
+    if (this.recoveryScheduled || this.isDisposed) return;
+    this.recoveryScheduled = true;
+    queueMicrotask(() => {
+      this.recoveryScheduled = false;
+      if (this.isDisposed || !this.active() || !this.container.isConnected
+        || this.guest !== null || !this.needsReattachRender) {
+        return;
+      }
+      if (this.autoRecoveryAttempts >= VisualizationFrameController.MAX_AUTO_RECOVERY_ATTEMPTS) {
+        this.needsReattachRender = false;
+        const error = Error("The visualization renderer stopped");
+        error.name = "VisualizationRendererStopped";
+        this.options.diagnostic("visualization_sandbox.runtime_failed", error);
+        this.patch({ status: "failed", error, ready: false, hovering: false });
+        return;
+      }
+      this.autoRecoveryAttempts += 1;
+      this.needsReattachRender = false;
+      void this.render(this.retryId(this.documentSandboxId ?? this.sandboxId), false, false);
+    });
+  }
   update(options: VisualizationFrameOptions) {
     const previous = this.options;
     const newDocument = previous.fragment !== options.fragment || previous.locale !== options.locale
@@ -213,6 +239,7 @@ export class VisualizationFrameController {
     } else if (!this.canExpand && this.snapshot.displayMode === "fullscreen") this.setDisplayMode("inline");
     if (newDocument && this.started && !this.isDisposed) {
       this.needsReattachRender = false;
+      this.autoRecoveryAttempts = 0;
       void this.reload();
       return;
     }
@@ -224,6 +251,7 @@ export class VisualizationFrameController {
       && (this.needsReattachRender || (this.guest === null && this.snapshot.status === "pending"))
     ) {
       this.needsReattachRender = false;
+      this.autoRecoveryAttempts = 0;
       void this.reload();
       return;
     }
@@ -263,6 +291,7 @@ export class VisualizationFrameController {
   reload = () => {
     if (this.isDisposed) return Promise.resolve();
     this.needsReattachRender = false;
+    this.autoRecoveryAttempts = 0;
     this.closeGuest();
     this.measuredHeight = null; this.ignoreFullscreenHeight = null;
     const cached = this.inlineHeightCache?.fragment === this.options.fragment ? this.inlineHeightCache : null;
@@ -291,6 +320,25 @@ export class VisualizationFrameController {
       const departed = (event: Event & { details?: unknown }) => {
         if (signal.aborted || this.guest !== guest) return;
         const details = guestExit.safeParse(event.details).data;
+        if (
+          guest.prepared !== null
+          && !guest.environmentReady
+          && !guest.contentMeasured
+          && !guest.failed
+          && canRetry
+          && this.active()
+        ) {
+          this.options.diagnostic("visualization_sandbox.prewarm_fallback", {
+            type: event.type,
+            details,
+            identity: guest.identity,
+            connected: element.isConnected,
+            isActive: this.options.isActive,
+          });
+          this.closeGuest(guest);
+          void this.render(this.retryId(runtimeSandboxId), false, false);
+          return;
+        }
         const detachedOrInactiveExit = !element.isConnected
           || (!this.options.isActive && (
             event.type === "destroyed"
@@ -308,12 +356,13 @@ export class VisualizationFrameController {
           this.closeGuest(guest);
           this.needsReattachRender = true;
           this.patch({ status: "pending", ready: false, error: null, hovering: false, touch: false });
+          if (this.active()) this.scheduleActiveRecovery();
           return;
         }
         this.options.diagnostic("visualization_sandbox.guest_exit", { type: event.type, details, identity: guest.identity });
         if (guest.api === null && !guest.failed) {
           if (event.type === "render-process-gone" && details?.reason === "clean-exit") return;
-          if (canRetry) { this.closeGuest(guest); void this.render(this.retryId(runtimeSandboxId), false); return; }
+          if (canRetry) { this.closeGuest(guest); void this.render(this.retryId(runtimeSandboxId), false, false); return; }
         }
         const error = Error("The visualization renderer stopped");
         error.name = "VisualizationRendererStopped";
@@ -402,8 +451,10 @@ export class VisualizationFrameController {
         if (signal.aborted || this.guest !== guest) return;
         if (environmentReady.safeParse(event).success) {
           guest.environmentReady = true;
-          if (guest.contentMeasured) this.patch({ ready: true,
-            ...(this.snapshot.status !== "failed" ? { status: "ready" as const } : {}) });
+          if (guest.contentMeasured) {
+            if (this.snapshot.status !== "failed") this.autoRecoveryAttempts = 0;
+            this.patch({ ready: true, ...(this.snapshot.status !== "failed" ? { status: "ready" as const } : {}) });
+          }
         }
         const complete = runComplete.safeParse(event);
         if (complete.success && complete.data.wasFatalError) this.fail(guest, Error("Inline visualization failed while running"));
@@ -411,9 +462,15 @@ export class VisualizationFrameController {
       if (!signal.aborted && !guest.environmentReady) this.fail(guest, Error("Inline visualization failed before rendering"));
     } catch (error) {
       if (signal.aborted || this.isDisposed || this.guest !== guest) return;
-      if (guest.api === null && canRetry && error instanceof Error && error.name === "TimeoutError") {
+      if (
+        guest.api === null
+        && canRetry
+        && (guest.prepared !== null || (error instanceof Error && error.name === "TimeoutError"))
+      ) {
         this.options.diagnostic("visualization_sandbox.init_retry", error);
-        this.closeGuest(guest); await this.render(this.retryId(runtimeSandboxId), false); return;
+        this.closeGuest(guest);
+        await this.render(this.retryId(runtimeSandboxId), false, false);
+        return;
       }
       this.fail(guest, error);
     }

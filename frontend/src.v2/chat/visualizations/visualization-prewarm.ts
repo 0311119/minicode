@@ -82,7 +82,12 @@ export class PreparedVisualizationSandbox {
     this.consumerSignal = signal;
     signal.addEventListener("abort", this.dispose, { once: true });
     this.container = container;
-    if (this.element.isConnected) container.appendChild(this.element);
+    if (this.element.isConnected && this.element.parentElement !== container) {
+      const movable = container as HTMLElement & { moveBefore?: (node: Node, child: Node | null) => void };
+      if (container.isConnected && typeof movable.moveBefore === "function") movable.moveBefore(this.element, null);
+      else container.appendChild(this.element);
+      this.lifetime.signal.throwIfAborted();
+    }
     let timeout: ReturnType<typeof setTimeout> | undefined;
     let abort: (() => void) | undefined;
     try {

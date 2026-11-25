@@ -29,9 +29,14 @@ function VisualizationThreadFrame({ sandboxId, registry }: { sandboxId: string; 
   const record = useSyncExternalStore(registry.subscribe, () => registry.get(sandboxId), () => registry.get(sandboxId));
   const surfaceActive = useSyncExternalStore(registry.subscribe, () => registry.isSurfaceActive(sandboxId), () => registry.isSurfaceActive(sandboxId));
   const [root] = useState(() => createOrdinaryVisualizationRoot(sandboxId));
-  useLayoutEffect(() => placeOrdinaryVisualizationRoot(root, record?.anchor ?? null), [root, record?.anchor]);
+  const [rootPlaced, setRootPlaced] = useState(false);
+  useLayoutEffect(() => {
+    const cleanup = placeOrdinaryVisualizationRoot(root, record?.anchor ?? null);
+    setRootPlaced(true);
+    return cleanup;
+  }, [root, record?.anchor]);
   useLayoutEffect(() => () => { root.remove(); }, [root]);
-  if (record === null) return null;
+  if (record === null || !rootPlaced) return null;
   return createPortal(<VisualizationFrameBoundary resetKey={record.fragment} labels={record.presentation.labels}
     diagnostic={record.diagnostic}><OrdinaryVisualizationFrame key={`${sandboxId}-${record.fragment === null ? "unavailable" : "loaded"}`}
       record={record} registry={registry} isActive={surfaceActive && record.isActive && record.anchor !== null} />

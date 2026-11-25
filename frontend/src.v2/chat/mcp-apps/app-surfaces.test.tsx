@@ -140,3 +140,46 @@ it("keeps a child work record read-only and closes its surface on host conversat
   await waitFor(() => expect(calls.unmounted).toHaveBeenCalledTimes(1));
   expect(calls.send).not.toHaveBeenCalled();
 });
+
+
+it("never reparents an overlay-backed host when panel slot unmounts or closeMcpAppPanel runs", () => {
+  const globalHost = document.createElement("div");
+  globalHost.dataset.mcpAppGlobalHost = "true";
+  const host = document.createElement("div");
+  host.dataset.mcpAppId = app.id;
+  host.dataset.mcpAppOverlay = "true";
+  globalHost.appendChild(host);
+  document.body.appendChild(globalHost);
+
+  useMcpAppSurfaces.setState({
+    entries: [{
+      app,
+      conversationId: "owner",
+      scopeId: "owner",
+      readOnly: false,
+      inlineTarget: null,
+      panelTarget: null,
+      panelOpen: true,
+    }],
+  });
+
+  const { rerender, unmount } = render(
+    <>
+      <McpAppInlineSlot app={app} conversationId="owner" />
+      <McpAppPanelSlot id={app.id} />
+      <McpAppSurfaces />
+    </>,
+  );
+  expect(host.parentElement).toBe(globalHost);
+
+  act(() => closeMcpAppPanel(app.id));
+  rerender(
+    <>
+      <McpAppInlineSlot app={app} conversationId="owner" />
+      <McpAppSurfaces />
+    </>,
+  );
+  expect(host.parentElement).toBe(globalHost);
+  unmount();
+  globalHost.remove();
+});

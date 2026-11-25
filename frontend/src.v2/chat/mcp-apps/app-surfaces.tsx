@@ -29,7 +29,7 @@ function returnFrameToInline(id: string) {
   if (!control) return;
   const host = document.querySelector<HTMLElement>(`[data-mcp-app-id="${id}"]`);
   const inline = control.wrapper.querySelector<HTMLElement>(".mc-mcp-app-inline");
-  if (host && inline) moveAppContainer(host, inline);
+  if (host && inline && host.dataset.mcpAppOverlay !== "true") moveAppContainer(host, inline);
 }
 
 export function closeMcpAppPanel(id: string) {

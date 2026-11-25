@@ -4,7 +4,8 @@ import { Maximize2 } from "../../lib/icons";
 import { desktop, isDesktop, openExternal } from "../../desktop/runtime";
 import { showConfirm } from "../../overlays/DialogService";
 import type { McpAppReceipt } from "../../protocol/mcp-app-types";
-import { AppFrameTransport, AppWebviewTransport, appHostContext, appHostRequest, createAppBridge, moveAppContainer, type McpAppView, type McpAppWebview } from "./app-host";
+import { attachMcpAppOverlayAnchor, ensureMcpAppGlobalHost } from "./app-container";
+import { AppFrameTransport, AppWebviewTransport, appHostContext, appHostRequest, createAppBridge, type McpAppView, type McpAppWebview } from "./app-host";
 import "./mcp-apps.css";
 
 export interface McpAppRendererProps {
@@ -25,14 +26,41 @@ export function McpAppRenderer(props: McpAppRendererProps) {
   const latest = useRef(props); latest.current = props;
   const inline = useRef<HTMLDivElement>(null);
   const live = useRef<{ host: HTMLDivElement; frame: HTMLIFrameElement | McpAppWebview; bridge: AppBridge; view: McpAppView; sandboxId?: string }>();
+  const lastContextSignature = useRef("");
+  const [readyHost, setReadyHost] = useState<HTMLDivElement | null>(null);
+  const [inlineHeight, setInlineHeight] = useState(320);
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [closed, setClosed] = useState(false);
 
+  const syncHostContext = (sizeOverride?: { width: number; height: number }) => {
+    const current = live.current;
+    if (!current) return;
+    const isFullscreen = Boolean(latest.current.fullscreenContainer);
+    const anchor = latest.current.fullscreenContainer || latest.current.inlineContainer || inline.current || current.host;
+    const context = appHostContext(current.view, anchor, isFullscreen);
+    if (sizeOverride) {
+      context.containerDimensions = isFullscreen
+        ? { width: sizeOverride.width, height: sizeOverride.height }
+        : { width: sizeOverride.width, maxHeight: 600 };
+    }
+    const dimensions = context.containerDimensions;
+    const signature = [
+      context.displayMode,
+      dimensions && "width" in dimensions ? dimensions.width : "",
+      dimensions && "height" in dimensions ? dimensions.height : "",
+      dimensions && "maxHeight" in dimensions ? dimensions.maxHeight : "",
+      context.theme,
+      context.locale,
+    ].join(":");
+    if (signature === lastContextSignature.current) return;
+    lastContextSignature.current = signature;
+    current.bridge.setHostContext(context);
+  };
+
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let observer: ResizeObserver | undefined;
     let theme: MutationObserver | undefined;
     let active: typeof live.current;
     let pendingView: McpAppView | undefined;
@@ -41,9 +69,7 @@ export function McpAppRenderer(props: McpAppRendererProps) {
     const failed = (reason: unknown) => {
       if (!disposed) { setError(reason instanceof Error ? reason.message : String(reason)); setLoading(false); }
     };
-    const updateContext = () => {
-      if (active) active.bridge.setHostContext(appHostContext(active.view, active.host.parentElement!, Boolean(latest.current.fullscreenContainer)));
-    };
+    const updateContext = () => syncHostContext();
     const close = () => closePromise ||= (async () => {
       if (!active) {
         if (pendingSandboxId) await desktop()!.mcpAppSandbox.release(pendingSandboxId);
@@ -51,7 +77,7 @@ export function McpAppRenderer(props: McpAppRendererProps) {
         return;
       }
       if (timer) clearTimeout(timer);
-      observer?.disconnect(); theme?.disconnect();
+      theme?.disconnect();
       try { await active.bridge.teardownResource({}, { timeout: 30_000 }); }
       finally {
         live.current = undefined;
@@ -61,6 +87,8 @@ export function McpAppRenderer(props: McpAppRendererProps) {
         await appHostRequest(app.id, "close", { conversation_id: conversationId, view_id: active.view.viewId });
       }
     })();
+    lastContextSignature.current = "";
+    setReadyHost(null); setInlineHeight(320);
     setError(undefined); setLoading(true); setClosed(false);
     void (async () => {
       const view = await appHostRequest<McpAppView>(app.id, "open", { conversation_id: conversationId });
@@ -72,6 +100,7 @@ export function McpAppRenderer(props: McpAppRendererProps) {
       const host = document.createElement("div");
       host.className = `mc-mcp-app-frame-host${view.prefersBorder ? " mc-mcp-app-bordered" : ""}`;
       host.dataset.mcpAppId = app.id;
+      host.dataset.mcpAppOverlay = "true";
       const sandbox = isDesktop() ? await desktop()!.mcpAppSandbox.prepare(view.frameUrl) : undefined;
       pendingSandboxId = sandbox?.id;
       if (disposed) {
@@ -96,13 +125,16 @@ export function McpAppRenderer(props: McpAppRendererProps) {
         iframe.allow = "fullscreen *; encrypted-media *; clipboard-write *; camera 'none'; microphone 'none'; geolocation 'none'";
         iframe.allowFullscreen = true;
       }
-      frame.style.height = "320px";
+      frame.style.height = "100%";
       host.appendChild(frame);
-      inline.current!.appendChild(host);
-      const bridge = createAppBridge(app, conversationId, view, appHostContext(view, host.parentElement!, false));
+      // Mount once into the persistent body-level overlay host so the guest never reparents.
+      ensureMcpAppGlobalHost(document).appendChild(host);
+      const initialAnchor = latest.current.fullscreenContainer || latest.current.inlineContainer || inline.current || host;
+      const bridge = createAppBridge(app, conversationId, view, appHostContext(view, initialAnchor, Boolean(latest.current.fullscreenContainer)));
       active = { host, frame, bridge, view, sandboxId: sandbox?.id }; live.current = active;
       pendingView = undefined; pendingSandboxId = undefined;
       latest.current.onHostReady?.(host, inline.current);
+      if (!disposed) setReadyHost(host);
       bridge.oninitialized = () => {
         if (timer) clearTimeout(timer);
         void (async () => {
@@ -111,7 +143,11 @@ export function McpAppRenderer(props: McpAppRendererProps) {
           if (!disposed) setLoading(false);
         })().catch(failed);
       };
-      bridge.onsizechange = ({ height }) => { if (height !== undefined) frame.style.height = `${Math.max(1, Math.min(height, 600))}px`; };
+      bridge.onsizechange = ({ height }) => {
+        if (height !== undefined && !disposed) {
+          setInlineHeight(Math.max(1, Math.min(height, 600)));
+        }
+      };
       bridge.onrequestdisplaymode = async ({ mode }) => {
         const next = mode === "fullscreen" && latest.current.onDisplayModeChange ? "fullscreen" : "inline";
         latest.current.onDisplayModeChange?.(next, app);
@@ -152,11 +188,8 @@ export function McpAppRenderer(props: McpAppRendererProps) {
       bridge.onloggingmessage = params => console.info(`[MCP App ${app.server}]`, params.data);
       await bridge.connect(sandbox ? new AppWebviewTransport(frame as McpAppWebview) : new AppFrameTransport(frame as HTMLIFrameElement, view.frameOrigin));
       timer = setTimeout(() => failed(new Error("MCP App initialization timed out after 20 seconds")), 20_000);
-      observer = new ResizeObserver(updateContext); observer.observe(host);
       theme = new MutationObserver(updateContext); theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "lang"] });
       frame.src = sandbox ? sandbox.src : view.frameUrl;
-      const target = latest.current.fullscreenContainer || latest.current.inlineContainer;
-      if (target) { moveAppContainer(host, target); host.classList.toggle("mc-mcp-app-fullscreen", Boolean(latest.current.fullscreenContainer)); updateContext(); }
       if (!latest.current.fullscreenContainer && app.displayMode === "fullscreen") latest.current.onDisplayModeChange?.("fullscreen", app);
     })().catch(reason => {
       failed(reason);
@@ -170,18 +203,26 @@ export function McpAppRenderer(props: McpAppRendererProps) {
 
   useLayoutEffect(() => {
     const current = live.current;
-    if (!current) return;
-    moveAppContainer(current.host, fullscreenContainer || inlineContainer || inline.current!);
+    if (!current || current.host !== readyHost) return;
+    const anchor = fullscreenContainer || inlineContainer || inline.current;
     current.host.classList.toggle("mc-mcp-app-fullscreen", Boolean(fullscreenContainer));
-    current.bridge.setHostContext(appHostContext(current.view, current.host.parentElement!, Boolean(fullscreenContainer)));
-  }, [fullscreenContainer, inlineContainer]);
+    const detach = attachMcpAppOverlayAnchor(current.host, anchor, {
+      fullscreen: Boolean(fullscreenContainer),
+      visible: !error && !closed,
+      onGeometryChange: size => syncHostContext(size),
+    });
+    syncHostContext();
+    return detach;
+  }, [readyHost, fullscreenContainer, inlineContainer, error, closed, inlineHeight]);
 
   return <div className="mc-mcp-app" data-app-id={app.id}>
     {loading && !closed && <div className="mc-mcp-app-status">正在加载 {app.title}…</div>}
     {error && <div className="mc-mcp-app-status">{app.title} 无法显示：{error}</div>}
     {error && props.fallback}
-    {!loading && !closed && !error && <div className="mc-mcp-app-attribution">{app.server} · {app.title}</div>}
-    {!closed && !error && !fullscreenContainer && props.onDisplayModeChange && <button type="button" className="mc-mcp-app-expand" title="在侧面板打开" aria-label={`在侧面板打开 ${app.title}`} onClick={() => props.onDisplayModeChange?.("fullscreen", app)}><Maximize2 size={14} /></button>}
-    <div ref={inline} className="mc-mcp-app-inline" hidden={Boolean(error) || closed || Boolean(fullscreenContainer)} />
+    {!closed && !error && (!loading || (!fullscreenContainer && props.onDisplayModeChange)) && <div className="mc-mcp-app-header">
+      {!loading ? <div className="mc-mcp-app-attribution">{app.server} · {app.title}</div> : <span />}
+      {!fullscreenContainer && props.onDisplayModeChange && <button type="button" className="mc-mcp-app-expand" title="在侧面板打开" aria-label={`在侧面板打开 ${app.title}`} onClick={() => props.onDisplayModeChange?.("fullscreen", app)}><Maximize2 size={14} /></button>}
+    </div>}
+    <div ref={inline} className="mc-mcp-app-inline" style={{ height: `${inlineHeight}px` }} hidden={Boolean(error) || closed || Boolean(fullscreenContainer)} />
   </div>;
 }

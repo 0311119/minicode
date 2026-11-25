@@ -5,12 +5,32 @@ import { McpAppRenderer } from "./McpAppRenderer";
 import type { McpAppReceipt } from "../../protocol/mcp-app-types";
 
 const mocks = vi.hoisted(() => ({ confirm: vi.fn(), external: vi.fn(), request: vi.fn(), prepare: vi.fn(), release: vi.fn(),
-  bridge: {} as { onopenlink?: (request: { url: string }) => Promise<{ isError: boolean }>; [key: string]: unknown } }));
+  bridge: {} as {
+    onopenlink?: (request: { url: string }) => Promise<{ isError: boolean }>;
+    onrequestdisplaymode?: (request: { mode: "inline" | "fullscreen" }) => Promise<{ mode: "inline" | "fullscreen" }>;
+    onrequestteardown?: () => void;
+    setHostContext?: ReturnType<typeof vi.fn>;
+    [key: string]: unknown;
+  } }));
 vi.mock("../../desktop/runtime", () => ({ isDesktop: () => true, openExternal: mocks.external,
   desktop: () => ({ mcpAppSandbox: { prepare: mocks.prepare, release: mocks.release } }) }));
 vi.mock("../../overlays/DialogService", () => ({ showConfirm: mocks.confirm }));
-vi.mock("./app-host", () => ({ appHostRequest: mocks.request, appHostContext: () => ({}), createAppBridge: () => mocks.bridge,
-  AppWebviewTransport: class {}, AppFrameTransport: class {}, moveAppContainer: vi.fn() }));
+vi.mock("./app-host", () => ({
+  appHostRequest: mocks.request,
+  appHostContext: (_view: unknown, container: HTMLElement, fullscreen: boolean) => {
+    const rect = container.getBoundingClientRect();
+    const width = Math.round(rect.width) || container.clientWidth;
+    const height = Math.round(rect.height) || container.clientHeight;
+    return {
+      displayMode: fullscreen ? "fullscreen" : "inline",
+      containerDimensions: fullscreen ? { width, height } : { width, maxHeight: 600 },
+    };
+  },
+  createAppBridge: () => mocks.bridge,
+  AppWebviewTransport: class {},
+  AppFrameTransport: class {},
+  moveAppContainer: vi.fn(),
+}));
 
 const app: McpAppReceipt = { id: "fixture-app", title: "Fixture App", server: "fixture", tool: "fixture",
   resourceUri: "ui://fixture/view", displayMode: "inline", readOnly: false };
@@ -62,4 +82,107 @@ it("returns a rejected native receipt as an actual MCP link failure", async () =
 it("preserves a native opener exception for the App RPC error response", async () => {
   mocks.external.mockRejectedValue(new Error("OS rejected the external URL"));
   await expect(openLink("https://example.com/error")).rejects.toThrow("OS rejected the external URL");
+});
+
+
+it("keeps one overlay host and guest webview without reparenting across inline, panel, resize and hide transitions", async () => {
+  const inlineWrapper = document.createElement("div");
+  inlineWrapper.style.overflowY = "auto";
+  inlineWrapper.getBoundingClientRect = () => new DOMRect(0, 100, 640, 400);
+
+  const panelHost = document.createElement("div");
+  panelHost.id = "workbench-right-sidebar";
+  let panelRect = new DOMRect(660, 40, 420, 680);
+  const panelAnchor = document.createElement("div");
+  panelAnchor.getBoundingClientRect = () => panelRect;
+  panelHost.appendChild(panelAnchor);
+  document.body.append(inlineWrapper, panelHost);
+
+  const inlineSlotRectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this === panelAnchor) return panelRect;
+    if (this === inlineWrapper) return new DOMRect(0, 100, 640, 400);
+    if (this.classList.contains("mc-mcp-app-inline")) return new DOMRect(20, 140, 580, 320);
+    return new DOMRect(0, 0, 0, 0);
+  });
+
+  const onDisplayModeChange = vi.fn();
+  try {
+    const view = (fullscreenContainer: HTMLElement | null) => (
+      <McpAppRenderer
+        app={app}
+        conversationId="owner"
+        inlineContainer={null}
+        fullscreenContainer={fullscreenContainer}
+        onDisplayModeChange={onDisplayModeChange}
+      />
+    );
+    const { rerender, unmount } = render(view(null), { container: inlineWrapper });
+    await waitFor(() => expect(mocks.prepare).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.bridge.oninitialized).toBeTypeOf("function"));
+
+    const globalHost = document.body.querySelector<HTMLElement>('[data-mcp-app-global-host="true"]');
+    expect(globalHost).not.toBeNull();
+    const overlayHost = globalHost!.querySelector<HTMLElement>(`[data-mcp-app-id="${app.id}"]`);
+    expect(overlayHost).not.toBeNull();
+    const initialFrame = overlayHost!.querySelector("webview");
+    expect(initialFrame).not.toBeNull();
+
+    // 1. Expand inline -> right panel: parent must remain globalHost, guest webview must not recreate.
+    rerender(view(panelAnchor));
+    expect(overlayHost!.parentElement).toBe(globalHost);
+    expect(overlayHost!.querySelector("webview")).toBe(initialFrame);
+    expect(overlayHost!.classList.contains("mc-mcp-app-fullscreen")).toBe(true);
+    expect(mocks.prepare).toHaveBeenCalledTimes(1);
+    expect(mocks.release).not.toHaveBeenCalled();
+    expect(mocks.bridge.setHostContext).toHaveBeenLastCalledWith({
+      displayMode: "fullscreen",
+      containerDimensions: { width: 420, height: 680 },
+    });
+
+    // 2. Widen panel to main workspace: geometry and hostContext update cleanly, same guest preserved.
+    panelRect = new DOMRect(240, 40, 960, 720);
+    window.dispatchEvent(new Event("resize"));
+    expect(overlayHost!.style.width).toBe("960px");
+    expect(mocks.bridge.setHostContext).toHaveBeenLastCalledWith({
+      displayMode: "fullscreen",
+      containerDimensions: { width: 960, height: 720 },
+    });
+
+    // 3. Ancestor hidden (e.g. collapsed right panel) hides overlay WITHOUT detaching or releasing guest.
+    panelHost.setAttribute("aria-hidden", "true");
+    window.dispatchEvent(new Event("resize"));
+    expect(overlayHost!.style.visibility).toBe("hidden");
+    expect(overlayHost!.parentElement).toBe(globalHost);
+    expect(mocks.release).not.toHaveBeenCalled();
+    panelHost.removeAttribute("aria-hidden");
+
+    // 4. Close panel back to inline + App request-display-mode round-trip: still single guest, zero releases.
+    await mocks.bridge.onrequestdisplaymode!({ mode: "inline" });
+    expect(onDisplayModeChange).toHaveBeenCalledWith("inline", app);
+    rerender(view(null));
+    expect(overlayHost!.parentElement).toBe(globalHost);
+    expect(overlayHost!.querySelector("webview")).toBe(initialFrame);
+    expect(overlayHost!.style.visibility).toBe("visible");
+    expect(mocks.bridge.setHostContext).toHaveBeenLastCalledWith({
+      displayMode: "inline",
+      containerDimensions: { width: 580, maxHeight: 600 },
+    });
+    expect(mocks.prepare).toHaveBeenCalledTimes(1);
+    expect(mocks.release).not.toHaveBeenCalled();
+
+    // 5. Partial scroll clipping applies clip-path without removing host.
+    vi.spyOn(inlineWrapper.querySelector(".mc-mcp-app-inline")!, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(20, 40, 580, 320),
+    );
+    window.dispatchEvent(new Event("scroll"));
+    expect(overlayHost!.style.clipPath).toBe("inset(60px 0px 0px 0px)");
+
+    unmount();
+    await waitFor(() => expect(mocks.release).toHaveBeenCalledTimes(1));
+  } finally {
+    inlineSlotRectSpy.mockRestore();
+    inlineWrapper.remove();
+    panelHost.remove();
+    document.body.querySelector('[data-mcp-app-global-host="true"]')?.remove();
+  }
 });

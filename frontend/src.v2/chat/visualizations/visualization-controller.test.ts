@@ -287,4 +287,175 @@ describe("ordinary frame runtime state projection", () => {
     timeoutError.name = "TimeoutError";
     expect(canReloadVisualizationFailure(timeoutError)).toBe(true);
   });
+
+  it("recovers automatically via cold render when a prewarmed guest is destroyed while connecting on active initial mount", async () => {
+    vi.useFakeTimers();
+    const { VisualizationSandboxPrewarm } = await import("./visualization-prewarm");
+    const prewarmHost = document.createElement("div");
+    prewarmHost.setAttribute("inert", "");
+    document.body.appendChild(prewarmHost);
+
+    const f = fixture();
+    const prewarm = new VisualizationSandboxPrewarm(f.options.desktop, f.options.diagnostic);
+    const stopPrewarm = prewarm.start(prewarmHost, "zh-CN");
+    await vi.advanceTimersByTimeAsync(0);
+    await flush();
+
+    // Claimed prewarmed guest is still moving or fails on Electron attach with destroyed event.
+    let activeHandlers!: VisualizationHostHandlers;
+    const coldReady = deferred<void>(), coldFinished = deferred<void>();
+    const coldApi: VisualizationSandboxApi = {
+      ...f.api,
+      runWidgetCode: vi.fn(async function* () {
+        await coldReady.promise;
+        yield { type: "environment_status", status: 2 };
+        await coldFinished.promise;
+        yield { type: "run_complete", wasFatalError: false };
+      }),
+    };
+    connect.mockImplementation(async req => { activeHandlers = req.handlers; return coldApi; });
+
+    const prewarmedController = new VisualizationFrameController({ ...f.options, prewarm });
+    document.body.appendChild(prewarmedController.container);
+    cleanup.push(() => prewarmedController.dispose());
+
+    // Simulate activate move triggering Electron destroyed on the claimed prewarmed element.
+    const originalAppend = prewarmedController.container.appendChild.bind(prewarmedController.container);
+    let interceptedFirstPrewarm = false;
+    prewarmedController.container.appendChild = ((node: Node) => {
+      if (!interceptedFirstPrewarm && node instanceof HTMLElement && node.tagName.toLowerCase() === "webview") {
+        interceptedFirstPrewarm = true;
+        // Simulate Chromium/Electron firing destroyed while element fails attach.
+        node.dispatchEvent(new Event("destroyed"));
+        return node;
+      }
+      return originalAppend(node);
+    }) as typeof prewarmedController.container.appendChild;
+
+    vi.useRealTimers();
+    const starting = prewarmedController.start();
+    await flush();
+    await vi.waitFor(() => expect(connect.mock.calls.length).toBeGreaterThanOrEqual(2));
+    await activeHandlers.callTool.call({ signal: new AbortController().signal },
+      "__codex_inline_visualization_height__", { height: 260, width: 500 });
+    coldReady.resolve();
+    await flush();
+    expect(prewarmedController.getSnapshot()).toMatchObject({ status: "ready", ready: true, height: 260 });
+    expect(f.options.sender).not.toHaveBeenCalled();
+    expect(loadState).toHaveBeenCalledWith(f.options.owner, f.options.stateIdentity.path, expect.any(AbortSignal));
+    coldFinished.resolve();
+    await starting;
+    stopPrewarm();
+  });
+
+  it("proactively recovers an active connected controller after transient detached guest destruction without requiring props change", async () => {
+    const f = fixture(), running = f.controller.start();
+    await flush(); await f.measured(); f.ready.resolve(); await flush();
+    expect(f.controller.getSnapshot()).toMatchObject({ status: "ready", ready: true });
+
+    const firstElement = f.controller.container.querySelector("webview")!;
+    // Simulate Electron detaching and destroying guest while controller stays connected and active (controller-initial-diagnostic shape).
+    const recoveredReady = deferred<void>(), recoveredFinished = deferred<void>();
+    let recoveredHandlers!: VisualizationHostHandlers;
+    const recoveredApi: VisualizationSandboxApi = {
+      ...f.api,
+      runWidgetCode: vi.fn(async function* () {
+        await recoveredReady.promise;
+        yield { type: "environment_status", status: 2 };
+        await recoveredFinished.promise;
+        yield { type: "run_complete", wasFatalError: false };
+      }),
+    };
+    connect.mockImplementation(async req => { recoveredHandlers = req.handlers; return recoveredApi; });
+
+    firstElement.remove();
+    firstElement.dispatchEvent(new Event("destroyed"));
+    expect(f.controller.getSnapshot()).toMatchObject({ status: "pending", ready: false });
+
+    // Microtask active recovery fires WITHOUT any controller.update(...) call!
+    await flush();
+    await vi.waitFor(() => expect(f.options.desktop.prepare).toHaveBeenCalledTimes(2));
+    await recoveredHandlers.callTool.call({ signal: new AbortController().signal },
+      "__codex_inline_visualization_height__", { height: 195, width: 420 });
+    recoveredReady.resolve();
+    await flush();
+    expect(f.controller.getSnapshot()).toMatchObject({ status: "ready", ready: true, height: 195 });
+    expect(f.options.sender).not.toHaveBeenCalled();
+    f.finished.resolve();
+    recoveredFinished.resolve();
+    await running;
+  });
+
+  it("bounds active detached recovery attempts and transitions to reloadable failed state instead of spinning forever", async () => {
+    const f = fixture(), running = f.controller.start();
+    await flush();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await vi.waitFor(() => expect(f.controller.container.querySelector("webview")).not.toBeNull());
+      const el = f.controller.container.querySelector("webview")!;
+      el.remove();
+      el.dispatchEvent(new Event("destroyed"));
+      await flush();
+    }
+    expect(f.options.desktop.prepare).toHaveBeenCalledTimes(3); // 1 initial + 2 bounded auto-recoveries
+    const failedSnap = f.controller.getSnapshot();
+    expect(failedSnap.status).toBe("failed");
+    expect(failedSnap.ready).toBe(false);
+    expect(canReloadVisualizationFailure(failedSnap.error)).toBe(true);
+    f.ready.resolve();
+    f.finished.resolve();
+    await running;
+  });
+
+  it("places VisualizationThreadFrames root into its connected anchor before child starts rendering", async () => {
+    const { render } = await import("@testing-library/react");
+    const { VisualizationThreadFrames } = await import("./VisualizationThreadFrames");
+    const React = await import("react");
+
+    const f = fixture();
+    const anchor = document.createElement("div");
+    document.body.appendChild(anchor);
+    let sawConnectedDuringStart = false;
+    vi.mocked(f.options.desktop.prepare).mockImplementation(async req => {
+      sawConnectedDuringStart = anchor.querySelector(".mc-visualization-document")?.isConnected === true;
+      return {
+        ...req,
+        id: req.sandboxId,
+        origin: `minicode-visualization://${req.sandboxId}`,
+        src: `minicode-visualization://${req.sandboxId}/bootstrap`,
+        partition: `visualization:${req.sandboxId}`,
+      };
+    });
+
+    const registry = new OrdinaryVisualizationRegistry(() => "vis-initial-connected");
+    registry.setSurfaceThread("main", f.options.owner.displayThreadId);
+    registry.register({
+      ...f.options,
+      surfaceId: "main",
+      fragmentData: { contents: f.options.fragment, path: f.options.stateIdentity.path },
+      file: "chart.html",
+      readError: null,
+      presentation: {
+        labels: {
+          frame: "Chart", error: "Error", close: "Close", reload: "Reload",
+          fix: "Fix", expand: "Expand", fixPrompt: () => "fix",
+        } as OrdinaryVisualizationFrameInput["presentation"]["labels"],
+        chromeVariables: {},
+        windowChrome: {} as OrdinaryVisualizationFrameInput["presentation"]["windowChrome"],
+        promptCodec: {} as OrdinaryVisualizationFrameInput["presentation"]["promptCodec"],
+        sendRepair: null,
+        externalLinkDialog: null,
+      },
+    }, anchor);
+
+    const view = render(React.createElement(VisualizationThreadFrames, {
+      registry,
+      threadStatus: { getThreadStatus: () => "completed", subscribe: () => () => {} },
+    }));
+    await flush();
+    expect(sawConnectedDuringStart).toBe(true);
+    f.ready.resolve();
+    f.finished.resolve();
+    await flush();
+    view.unmount();
+  });
 });

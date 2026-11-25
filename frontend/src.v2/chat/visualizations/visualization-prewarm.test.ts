@@ -137,4 +137,27 @@ describe("native prepared visualization ownership", () => {
       ["visualization_sandbox.preparation_failed", error], ["visualization_sandbox.preparation_failed", error],
     ]);
   });
+
+  it("aborts immediately and releases registration if a prewarmed guest is destroyed while moving during activate", async () => {
+    const f = fixture();
+    const { guest } = prepared(f);
+    const source = container(), target = container();
+    await guest.prepare(source);
+
+    Object.defineProperty(target, "moveBefore", {
+      configurable: true,
+      value(this: HTMLElement, node: Node) {
+        this.appendChild(node);
+        node.dispatchEvent(new Event("destroyed"));
+      },
+    });
+
+    await expect(guest.activate({
+      container: target,
+      signal: new AbortController().signal,
+      hostApiHandlers: () => ({}),
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(f.desktop.release).toHaveBeenCalledExactlyOnceWith(guest.sandboxId);
+    expect(guest.isReady).toBe(false);
+  });
 });
