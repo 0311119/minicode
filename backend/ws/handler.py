@@ -1118,6 +1118,16 @@ class WebSocketSession(
         target_conversation_id = str(conversation_id or "").strip()
         if not target_conversation_id:
             raise ValueError("conversation_id is required")
+        summary_lookup = getattr(
+            self.conversation_repo,
+            "get_conversation_summary",
+            self.conversation_repo.get_conversation,
+        )
+        target_summary = summary_lookup(target_conversation_id)
+        if target_summary is not None and getattr(target_summary, "archived", False):
+            raise RuntimeError("Archived conversations cannot start agent runs; unarchive the conversation first.")
+        if metadata and "_goal_continuation" in metadata and target_summary is None:
+            raise RuntimeError("Conversation not found for goal continuation.")
         if not self.session_lifecycle.recovered_input_workspace_ready(target_conversation_id):
             raise RuntimeError("The conversation workspace is unavailable; reopen or trust it before starting work.")
         if self.ws_manager is not None:
@@ -1495,6 +1505,14 @@ class WebSocketSession(
             or self.run_manager.has_pending_lifecycle_cleanup(conversation_id)
         ):
             return
+        summary_lookup = getattr(
+            self.conversation_repo,
+            "get_conversation_summary",
+            self.conversation_repo.get_conversation,
+        )
+        summary = summary_lookup(conversation_id)
+        if summary is None or getattr(summary, "archived", False):
+            return
         if not self.run_manager.begin_queue_dispatch(conversation_id):
             return
         command = None
@@ -1506,7 +1524,9 @@ class WebSocketSession(
                 from backend.services.goal_runtime import continuation_prompt
                 from backend.config import load_config
                 record = self.conversation_repo.get_conversation(conversation_id)
-                goal = record.goal if record is not None else {}
+                if record is None or getattr(record, "archived", False):
+                    return
+                goal = record.goal
                 goals_enabled = load_config(cwd=self.session_lifecycle.workspace_root_for_conversation(record),
                     resolve_credentials=False).feature_flags.enabled("goals")
                 if goals_enabled and goal.get("status") == "active" and goal.get("_continuation_pending"):
@@ -1518,13 +1538,25 @@ class WebSocketSession(
                             # Handle potential KeyError 'id' if goal is missing or incomplete
                             goal_id = goal.get("id")
                             current_goal = current.goal if current and current.goal else {}
-                            if self.run_manager.queued_user_messages(conversation_id) or current_goal.get("id") != goal_id or current_goal.get("status") != "active":
+                            if (
+                                current is None
+                                or getattr(current, "archived", False)
+                                or self.run_manager.queued_user_messages(conversation_id)
+                                or current_goal.get("id") != goal_id
+                                or current_goal.get("status") != "active"
+                                or not current_goal.get("_continuation_pending")
+                            ):
                                 return
                             await self.start_agent_run(continuation_prompt(current.goal), conversation_id=conversation_id,
                                 metadata={"_goal_continuation": goal_id})
                         finally:
                             self.run_manager.finish_queue_dispatch(conversation_id)
-                            if not self.running_agent_task_for(conversation_id):
+                            latest = summary_lookup(conversation_id)
+                            if (
+                                latest is not None
+                                and not getattr(latest, "archived", False)
+                                and not self.running_agent_task_for(conversation_id)
+                            ):
                                 self.schedule_next_queued_user_message(conversation_id)
                     task = asyncio.create_task(continue_goal())
                     self.command_dispatcher.track_execution_command_task(task, conversation_id=conversation_id)

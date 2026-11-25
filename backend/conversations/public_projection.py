@@ -293,6 +293,50 @@ def merge_message_delegations(previous: dict[str, Any], incoming: dict[str, Any]
             record["delegations"] = merge_delegation_facts(old["delegations"], record.get("delegations", []))
 
 
+def _sanitize_mcp_app_resource_uri(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = public_text(value, max_chars=2_048, single_line=True)
+    return text or None
+
+
+def _sanitize_mcp_app_ui(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    resource_uri = _sanitize_mcp_app_resource_uri(value.get("resourceUri"))
+    if resource_uri is None:
+        return None
+    sanitized: dict[str, Any] = {"resourceUri": resource_uri}
+    mode = value.get("preferredModelDisplayMode")
+    if isinstance(mode, str) and mode in {"inline", "fullscreen"}:
+        sanitized["preferredModelDisplayMode"] = mode
+    return sanitized
+
+
+def _sanitize_mcp_app(value: Any, *, expected_source: Mapping[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    app_id = public_text(value.get("id"), max_chars=256, single_line=True)
+    server = public_text(value.get("server"), max_chars=256, single_line=True)
+    tool = public_text(value.get("tool"), max_chars=256, single_line=True)
+    resource_uri = _sanitize_mcp_app_resource_uri(value.get("resourceUri"))
+    if not app_id or not server or not tool or resource_uri is None:
+        return None
+    if server != expected_source.get("server") or tool != expected_source.get("tool"):
+        return None
+    mode = value.get("displayMode")
+    title = public_text(value.get("title"), max_chars=512, single_line=True) or tool
+    return {
+        "id": app_id,
+        "server": server,
+        "tool": tool,
+        "resourceUri": resource_uri,
+        "displayMode": mode if isinstance(mode, str) and mode in {"inline", "fullscreen"} else "inline",
+        "title": title,
+        "readOnly": bool(value.get("readOnly", False)),
+    }
+
+
 def project_public_tool_call(value: Any) -> dict[str, Any]:
     source = value if isinstance(value, Mapping) else {}
     if source.get("private_model_only") is True or source.get("privateModelOnly") is True:
@@ -402,6 +446,21 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
         # The accepted producer has removed client-private result metadata.
         # Preserve the public JSON body independently of display/log budgets.
         projected["mcpResult"] = deepcopy(mcp_result)
+    if "mcpSource" in projected:
+        app_uri = _sanitize_mcp_app_resource_uri(
+            source.get("mcpAppResourceUri", source.get("mcp_app_resource_uri"))
+        )
+        if app_uri is not None:
+            projected["mcpAppResourceUri"] = app_uri
+        app_ui = _sanitize_mcp_app_ui(source.get("mcpAppUi", source.get("mcp_app_ui")))
+        if app_ui is not None:
+            projected["mcpAppUi"] = app_ui
+        app_receipt = _sanitize_mcp_app(
+            source.get("mcpApp", source.get("mcp_app")),
+            expected_source=projected["mcpSource"],
+        )
+        if app_receipt is not None:
+            projected["mcpApp"] = app_receipt
     cleanup_receipt = source.get("cleanupReceipt", source.get("cleanup_receipt"))
     call_source = source.get("callSource", source.get("call_source"))
     if isinstance(call_source, Mapping) and call_source.get("kind") in {"code_mode", "extension"}:

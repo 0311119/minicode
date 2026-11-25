@@ -287,6 +287,80 @@ async def _stop_conversation_run(session: "WebSocketSession", conversation_id: s
     return admissions_stopped and parent_stopped and children_stopped
 
 
+async def _stop_conversation_app_server_turns(
+    session: "WebSocketSession",
+    conversation_id: str,
+    *,
+    operation: str,
+) -> bool:
+    repository = getattr(session, "conversation_repo", None)
+    if repository is None or not callable(getattr(repository, "store_instance_id", None)):
+        return True
+    try:
+        from backend.app_server.service import stop_app_server_turns_for_conversation
+
+        return bool(
+            await stop_app_server_turns_for_conversation(
+                repository.store_instance_id(),
+                conversation_id,
+                operation=operation,
+                timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+            )
+        )
+    except Exception:
+        logger.exception("Failed stopping app-server turns for conversation %s", conversation_id)
+        return False
+
+
+async def _close_conversation_mcp_apps(
+    session: "WebSocketSession",
+    conversation_id: str,
+    *,
+    timeout: float = CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+) -> bool:
+    """Close MCP App admissions and drain active app requests before mutating state."""
+    import inspect
+    from backend.api import _state
+
+    repository = getattr(session, "conversation_repo", None)
+    if repository is None or not callable(getattr(repository, "store_instance_id", None)):
+        return True
+    store_id = repository.store_instance_id()
+    runtimes: list[Any] = []
+    seen: set[int] = set()
+
+    def _add_runtime(candidate: Any) -> None:
+        if candidate is not None and id(candidate) not in seen and callable(getattr(candidate, "close_conversation", None)):
+            seen.add(id(candidate))
+            runtimes.append(candidate)
+
+    _add_runtime(getattr(getattr(_state, "bootstrap", None), "mcp_apps", None))
+    for owner in (session, getattr(session, "ws_manager", None)):
+        ecs = getattr(owner, "execution_contexts", None)
+        context_for = getattr(ecs, "context_for", None)
+        if not callable(context_for):
+            continue
+        ctx = context_for(conversation_id)
+        if ctx is None:
+            continue
+        thread_runtime = getattr(ctx, "thread_runtime", None)
+        if thread_runtime is not None and getattr(thread_runtime, "store_identity", None) == store_id:
+            _add_runtime(getattr(thread_runtime, "mcp_app_runtime", None))
+
+    for app_runtime in runtimes:
+        close_fn = app_runtime.close_conversation
+        try:
+            sig = inspect.signature(close_fn)
+            if "timeout" in sig.parameters:
+                await close_fn(store_id, conversation_id, timeout=timeout)
+            else:
+                await close_fn(store_id, conversation_id)
+        except Exception as exc:
+            logger.info("MCP App invocations for conversation %s did not close cleanly: %s", conversation_id, exc)
+            return False
+    return True
+
+
 async def _purge_conversation_runtime_state(
     session: "WebSocketSession",
     conversation_id: str,
@@ -1471,7 +1545,12 @@ async def handle_conversation_archive(session: "WebSocketSession", data: dict[st
         _stop_conversation_run(owner, conversation_id, reason="conversation_archived")
         for owner in owner_sessions
     ))
-    if not scheduler_stopped or not all(runs_stopped):
+    app_server_stopped = await _stop_conversation_app_server_turns(
+        session,
+        conversation_id,
+        operation="archived",
+    )
+    if not scheduler_stopped or not all(runs_stopped) or not app_server_stopped:
         await session.emit_command_result(
             "conversation.archive",
             "本会话的任务仍在退出，归档尚未完成，请稍后重试。",
@@ -1549,6 +1628,18 @@ async def handle_conversation_archive(session: "WebSocketSession", data: dict[st
                                              "reason": response.get("reason") or "client_resource_active", "retryable": True},
                     )
                     return True
+        if not await _close_conversation_mcp_apps(session, conversation_id):
+            await session.emit_command_result(
+                "conversation.archive",
+                "本会话的应用视图或请求仍在退出，归档尚未完成，请稍后重试。",
+                level="error",
+                data={
+                    "conversation_id": conversation_id,
+                    "reason": "mcp_app_active",
+                    "retryable": True,
+                },
+            )
+            return True
         updated = await to_thread_cancel_safe(session.conversation_repo.set_archived, conversation_id, True)
         if updated is None:
             await emit_conversation_not_found(session, conversation_id)
@@ -1802,7 +1893,12 @@ async def _handle_conversation_delete_owned(session: "WebSocketSession", request
                 owner_session.session_id,
             )
             stop_results.append(False)
-    if not all(stop_results):
+    app_server_stopped = await _stop_conversation_app_server_turns(
+        session,
+        request.conversation_id,
+        operation="deleted",
+    )
+    if not all(stop_results) or not app_server_stopped:
         await session.emit_command_result(
             "conversation.delete",
             "The agent run did not stop within the lifecycle deadline; the conversation and worktree were kept intact.",
@@ -1811,33 +1907,62 @@ async def _handle_conversation_delete_owned(session: "WebSocketSession", request
         )
         return True
 
-    mutation_claim = _try_claim_conversation_mutation(
-        session,
-        request.conversation_id,
-        operation="delete",
-    )
-    if mutation_claim is None:
-        await session.emit_command_result(
-            "conversation.delete",
-            "Another REST, scheduled, or websocket run started before the delete fence was acquired; the conversation and worktree were kept intact.",
-            level="error",
-            data={
-                "conversation_id": request.conversation_id,
-                "reason": "run_active",
-                "retryable": True,
-            },
-        )
-        return True
+    from backend.tasks.scheduler import get_global_scheduler
+
+    scheduler = get_global_scheduler()
+    scheduler_fenced = callable(getattr(scheduler, "suspend_for_conversation", None))
+    cleanup_owner = _conversation_cleanup_owner(session, request.conversation_id)
     try:
-        return await _handle_conversation_delete_after_run_fence(
+        if scheduler_fenced:
+            scheduler_stopped = await await_with_deadline(
+                scheduler.suspend_for_conversation(request.conversation_id),
+                timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+                label=f"scheduled work for conversation {request.conversation_id}",
+                owner=cleanup_owner,
+            )
+            if not scheduler_stopped:
+                await session.emit_command_result(
+                    "conversation.delete",
+                    "Scheduled work could not be stopped within the cleanup deadline; the conversation and worktree were kept intact.",
+                    level="error",
+                    data={
+                        "conversation_id": request.conversation_id,
+                        "reason": "scheduled_run_active",
+                        "retryable": True,
+                    },
+                )
+                return True
+
+        mutation_claim = _try_claim_conversation_mutation(
             session,
-            request=request,
-            target=target,
-            owner_sessions=owner_sessions,
-            lifecycle_lock=lifecycle_lock,
+            request.conversation_id,
+            operation="delete",
         )
+        if mutation_claim is None:
+            await session.emit_command_result(
+                "conversation.delete",
+                "Another REST, scheduled, or websocket run started before the delete fence was acquired; the conversation and worktree were kept intact.",
+                level="error",
+                data={
+                    "conversation_id": request.conversation_id,
+                    "reason": "run_active",
+                    "retryable": True,
+                },
+            )
+            return True
+        try:
+            return await _handle_conversation_delete_after_run_fence(
+                session,
+                request=request,
+                target=target,
+                owner_sessions=owner_sessions,
+                lifecycle_lock=lifecycle_lock,
+            )
+        finally:
+            _release_conversation_mutation(mutation_claim)
     finally:
-        _release_conversation_mutation(mutation_claim)
+        if scheduler_fenced and callable(getattr(scheduler, "end_conversation_delete", None)):
+            scheduler.end_conversation_delete(request.conversation_id)
 
 
 async def _request_conversation_resource_cleanup(session: "WebSocketSession", target: Any, *, operation: str = "delete") -> dict[str, Any]:
@@ -1972,6 +2097,18 @@ async def _handle_conversation_delete_after_run_fence(
                                      "reason": response.get("reason") or "client_resource_active", "retryable": True},
             )
             return True
+    if not await _close_conversation_mcp_apps(session, request.conversation_id):
+        await session.emit_command_result(
+            "conversation.delete",
+            "Active MCP App requests could not be closed within the cleanup deadline; the conversation and worktree were kept intact.",
+            level="error",
+            data={
+                "conversation_id": request.conversation_id,
+                "reason": "mcp_app_active",
+                "retryable": True,
+            },
+        )
+        return True
 
     released_workspace_sessions: list["WebSocketSession"] = []
     if request.cleanup_worktree:
@@ -3760,70 +3897,112 @@ async def handle_conversation_goal_set(session: "WebSocketSession", data: dict[s
         if target is None:
             await session.emit_command_result("goal", f"Conversation '{conversation_id}' not found.", level="error")
             return True
-        run_context = session.run_manager.context_for(conversation_id)
-        store_identity = session.conversation_repo.store_instance_id()
-        thread_runtime = session.execution_contexts.thread_runtime(store_identity, conversation_id)
-        wall_clock = thread_runtime.goal_wall_clock
-        accounting = None
-        if run_context is not None:
-            from backend.services.goal_runtime import GoalTurnAccounting
-            run_context.environment_thread_runtime = thread_runtime
-            if run_context.goal_accounting is None:
-                run_context.goal_accounting = GoalTurnAccounting(session.conversation_repo, conversation_id,
-                    wall_clock=wall_clock)
-            accounting = run_context.goal_accounting
-            if request.action == "show":
-                accounting.account()
-            else:
-                accounting.prepare_external_update()
+        if getattr(target, "archived", False):
+            if request.action != "show":
+                await session.emit_command_result(
+                    "goal",
+                    "Archived conversations cannot update or resume goals; unarchive the conversation first.",
+                    level="error",
+                    data={
+                        "conversation_id": conversation_id,
+                        "archived": True,
+                        "reason": "conversation_archived",
+                        "goal": dict(target.goal),
+                        "revision": target.revision,
+                    },
+                )
+                return True
+            run_context = None
+            wall_clock = None
+            accounting = None
+            current_goal = dict(target.goal)
+            action = prepare_goal_action(
+                request,
+                conversation_id=conversation_id,
+                current_goal=current_goal,
+                source=source,
+                execution_failure_goal_id="",
+            )
+            updated = target
         else:
-            wall_clock.restore(target.goal)
-            wall_clock.account_idle(session.conversation_repo, conversation_id)
-        target = session.conversation_repo.get_conversation_summary(conversation_id)
-        if target is None:
-            await session.emit_command_result("goal", f"Conversation '{conversation_id}' not found.", level="error")
-            return True
-        current_goal = dict(target.goal)
-        execution_failure_goal_id = accounting.execution_failure_goal_id if accounting is not None else ""
-        action = prepare_goal_action(request, conversation_id=conversation_id,
-            current_goal=current_goal, source=source,
-            execution_failure_goal_id=execution_failure_goal_id)
-        updated = target
-        if action.should_update:
-            if request.action == "clear" or request.objective is not None or request.status is not None:
-                recorded, instruction = session.conversation_repo.append_user_goal_update(conversation_id,
-                    objective=request.objective, status=request.status, clear=request.action == "clear",
-                    context_builder=run_context.context_builder if run_context is not None else None)
-                if recorded is None:
-                    await session.emit_command_result("goal", f"Conversation '{conversation_id}' not found.", level="error")
+            run_context = session.run_manager.context_for(conversation_id)
+            store_identity = session.conversation_repo.store_instance_id()
+            thread_runtime = session.execution_contexts.thread_runtime(store_identity, conversation_id)
+            wall_clock = thread_runtime.goal_wall_clock
+            accounting = None
+            if run_context is not None:
+                from backend.services.goal_runtime import GoalTurnAccounting
+                run_context.environment_thread_runtime = thread_runtime
+                if run_context.goal_accounting is None:
+                    run_context.goal_accounting = GoalTurnAccounting(session.conversation_repo, conversation_id,
+                        wall_clock=wall_clock)
+                accounting = run_context.goal_accounting
+                if request.action == "show":
+                    accounting.account()
+                else:
+                    accounting.prepare_external_update()
+            else:
+                wall_clock.restore(target.goal)
+                wall_clock.account_idle(session.conversation_repo, conversation_id)
+            target = session.conversation_repo.get_conversation_summary(conversation_id)
+            if target is None:
+                await session.emit_command_result("goal", f"Conversation '{conversation_id}' not found.", level="error")
+                return True
+            if getattr(target, "archived", False):
+                await session.emit_command_result(
+                    "goal",
+                    "Archived conversations cannot update or resume goals; unarchive the conversation first.",
+                    level="error",
+                    data={
+                        "conversation_id": conversation_id,
+                        "archived": True,
+                        "reason": "conversation_archived",
+                        "goal": dict(target.goal),
+                        "revision": target.revision,
+                    },
+                )
+                return True
+            current_goal = dict(target.goal)
+            execution_failure_goal_id = accounting.execution_failure_goal_id if accounting is not None else ""
+            action = prepare_goal_action(request, conversation_id=conversation_id,
+                current_goal=current_goal, source=source,
+                execution_failure_goal_id=execution_failure_goal_id)
+            updated = target
+            if action.should_update:
+                if request.action == "clear" or request.objective is not None or request.status is not None:
+                    recorded, instruction = session.conversation_repo.append_user_goal_update(conversation_id,
+                        objective=request.objective, status=request.status, clear=request.action == "clear",
+                        context_builder=run_context.context_builder if run_context is not None else None)
+                    if recorded is None:
+                        await session.emit_command_result("goal", f"Conversation '{conversation_id}' not found.", level="error")
+                        return True
+                    if accounting is not None:
+                        accounting.pending_user_updates.append(instruction)
+
+                previous_goal = current_goal
+
+                def mutate_goal(current):
+                    nonlocal action, previous_goal
+                    previous_goal = dict(current)
+                    action = prepare_goal_action(request, conversation_id=conversation_id,
+                        current_goal=current, source=source,
+                        execution_failure_goal_id=execution_failure_goal_id)
+                    return action.next_goal
+
+                updated = session.conversation_repo.mutate_goal(conversation_id, mutate_goal,
+                    expected_goal_id=current_goal.get("id") if request.action != "clear" else None)
+                if updated is None:
+                    await session.emit_command_result("goal",
+                        f"cannot update goal for conversation {conversation_id}: no goal exists", level="error",
+                        data={"conversation_id": conversation_id})
                     return True
                 if accounting is not None:
-                    accounting.pending_user_updates.append(instruction)
-
-            previous_goal = current_goal
-
-            def mutate_goal(current):
-                nonlocal action, previous_goal
-                previous_goal = dict(current)
-                action = prepare_goal_action(request, conversation_id=conversation_id,
-                    current_goal=current, source=source,
-                    execution_failure_goal_id=execution_failure_goal_id)
-                return action.next_goal
-
-            updated = session.conversation_repo.mutate_goal(conversation_id, mutate_goal,
-                expected_goal_id=current_goal.get("id") if request.action != "clear" else None)
-            if updated is None:
-                await session.emit_command_result("goal",
-                    f"cannot update goal for conversation {conversation_id}: no goal exists", level="error",
-                    data={"conversation_id": conversation_id})
-                return True
-            if accounting is not None:
-                accounting.apply_external_update(updated.goal, previous_goal)
-            else:
-                wall_clock.restore(updated.goal)
+                    accounting.apply_external_update(updated.goal, previous_goal)
+                else:
+                    wall_clock.restore(updated.goal)
 
     projection_errors: list[str] = []
-    if action.should_update:
+    if action.should_update and not getattr(updated, "archived", False):
         for owner_session in _all_live_sessions(session):
             if conversation_id == owner_session.active_conversation_id:
                 await _emit_goal_updated(owner_session, conversation_id=conversation_id,

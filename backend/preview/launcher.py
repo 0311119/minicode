@@ -88,7 +88,7 @@ class PreviewLaunchProcess:
             _RUNNING.get(self.id) is self
             and self.process.returncode is None
             and self.status in {"starting", "ready"}
-            and not self.cleanup_pending
+            and not self.cleanup_pending and not self._stop_event.is_set()
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -814,6 +814,7 @@ async def _stop_preview_processes(
     unproven: list[str] = []
     for proc in targets:
         proc.status = "stopping"
+        proc._stop_event.set()
         if proc._monitor_task and not proc._monitor_task.done():
             proc._stop_event.set()
             await proc._monitor_task

@@ -31,6 +31,7 @@ class _PayloadSession(_Session):
     # Keep the production method and its required keyword-only log_context;
     # actual outbox validation and persistence run behind the recording socket.
     send_payload = WebSocketSession.send_payload
+    emit_command_result = WebSocketSession.emit_command_result
 
     def refresh_llm_selection(self):
         return False
@@ -299,3 +300,83 @@ def test_disabled_goals_are_not_injected_or_charged_during_an_ordinary_user_turn
     assert observed and all(not summary and accounting is None for summary, accounting in observed)
     assert session.conversation_repo.get_conversation(conversation_id).goal == before
     assert not any(event.get("type") == "goal.updated" for event in events)
+
+
+def test_archived_conversation_rejects_goal_activation_and_residual_continuation(tmp_path, monkeypatch):
+    from backend.ws.handlers.conversation import handle_conversation_goal_set
+
+    configure_runner(monkeypatch)
+    events = []
+    session = _PayloadSession(tmp_path, events)
+    conversation_id = session.active_conversation_id
+    run_calls = 0
+
+    async def runner(**kwargs):
+        nonlocal run_calls
+        run_calls += 1
+        await _admit_runner_turn(kwargs)
+        yield AgentEvent.agent_message_completed("Should not run while archived", source="model_final")
+        yield AgentEvent.done()
+
+    session.query_engine = QueryEngine(runner=runner)
+    session.conversation_repo.set_archived(conversation_id, True)
+    before = session.conversation_repo.get_conversation(conversation_id)
+
+    async def scenario():
+        # 1. Updating / activating a goal on an archived conversation is rejected.
+        events.clear()
+        await handle_conversation_goal_set(
+            session,
+            {"conversation_id": conversation_id, "text": "Wake archived chat", "status": "active"},
+        )
+        await drain(session)
+        goal_err = next(e for e in events if e.get("type") == "command.result" and e.get("command") == "goal")
+        assert goal_err["level"] == "error" and goal_err["data"]["reason"] == "conversation_archived"
+        current = session.conversation_repo.get_conversation(conversation_id)
+        assert current.goal == before.goal and current.revision == before.revision
+        assert run_calls == 0
+
+        # 2. Show on archived conversation returns snapshot without writes or run admission.
+        events.clear()
+        await handle_conversation_goal_set(session, {"conversation_id": conversation_id, "action": "show"})
+        await drain(session)
+        show_res = next(e for e in events if e.get("type") == "command.result" and e.get("command") == "goal")
+        assert show_res["level"] == "info"
+        assert session.conversation_repo.get_conversation(conversation_id).revision == before.revision
+        assert run_calls == 0
+
+        # 3. Residual active+_continuation_pending goal cannot auto-dispatch or spin on archived conversation.
+        session.conversation_repo.update_goal(conversation_id, new_goal("Residual goal"))
+        WebSocketSession.schedule_next_queued_user_message(session, conversation_id)
+        await asyncio.sleep(0.05)
+        assert not session.run_manager.is_queue_dispatching(conversation_id)
+        assert run_calls == 0
+
+        # 4. Direct start_agent_run refuses archived conversations cleanly.
+        with pytest.raises(RuntimeError, match="Archived conversations cannot start agent runs"):
+            await WebSocketSession.start_agent_run(session, "Direct run", conversation_id=conversation_id)
+        assert run_calls == 0
+
+        # 5. Unarchiving restores goal updates and permits continuation scheduling again.
+        from unittest.mock import AsyncMock
+
+        session.conversation_repo.set_archived(conversation_id, False)
+        events.clear()
+        scheduled = []
+        session.schedule_next_queued_user_message = lambda cid: scheduled.append(cid)
+        session.send_conversation_list = AsyncMock(return_value=True)
+        await handle_conversation_goal_set(
+            session,
+            {"conversation_id": conversation_id, "text": "Resumed after unarchive", "status": "active"},
+        )
+        await drain(session)
+        ok_res = next(e for e in events if e.get("type") == "command.result" and e.get("command") == "goal")
+        assert ok_res["level"] == "info"
+        resumed = session.conversation_repo.get_conversation(conversation_id)
+        assert resumed.archived is False
+        assert resumed.goal["text"] == "Resumed after unarchive"
+        assert resumed.goal["status"] == "active"
+        assert resumed.goal["_continuation_pending"] is True
+        assert scheduled == [conversation_id]
+
+    _run_session_scenario(session, scenario())

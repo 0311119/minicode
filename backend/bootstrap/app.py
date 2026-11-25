@@ -73,7 +73,11 @@ class AppBootstrap:
         self.mcp_manager: Any | None = None
         from backend.mcp.app_runtime import MCPAppRuntime
 
-        self.mcp_apps = MCPAppRuntime()
+        self.mcp_apps = MCPAppRuntime(
+            repository_resolver=self._resolve_mcp_app_repository,
+            manager_resolver=self._resolve_mcp_app_manager,
+            session_resolver=self._resolve_mcp_app_session_id,
+        )
         self._mcp_managers: dict[str, Any] = {}
         self._mcp_start_tasks: dict[str, asyncio.Task[Any]] = {}
         self._mcp_reload_tasks: set[asyncio.Task[Any]] = set()
@@ -493,6 +497,67 @@ class AppBootstrap:
             await callback(server_name, status, manager)
         elif manager is self.mcp_manager:
             await callback(server_name, status)
+
+    def _resolve_mcp_app_repository(self, conversation_id: str) -> Any | None:
+        from backend.conversations.repository import ConversationRepository
+
+        manager = self.ws_manager
+        if manager is not None:
+            ecs = getattr(manager, "execution_contexts", None)
+            context_for = getattr(ecs, "context_for", None)
+            if callable(context_for):
+                ctx = context_for(conversation_id)
+                if ctx is not None:
+                    repo = getattr(getattr(ctx, "host", None), "conversation_repo", None)
+                    if repo is not None:
+                        return repo
+            iter_sessions = getattr(manager, "iter_sessions", None)
+            sessions = (
+                list(iter_sessions())
+                if callable(iter_sessions)
+                else list(getattr(manager, "_sessions", {}).values())
+            )
+            fallback_repo = None
+            for session in sessions:
+                repo = getattr(session, "conversation_repo", None)
+                if repo is None:
+                    continue
+                if fallback_repo is None:
+                    fallback_repo = repo
+                get_summary = getattr(repo, "get_conversation_summary", None)
+                if callable(get_summary) and get_summary(conversation_id) is not None:
+                    return repo
+            manager_repo = getattr(manager, "conversation_repo", None)
+            if manager_repo is not None:
+                return manager_repo
+            if fallback_repo is not None:
+                return fallback_repo
+        return ConversationRepository()
+
+    def _resolve_mcp_app_session_id(self, conversation_id: str) -> str:
+        manager = self.ws_manager
+        if manager is None:
+            return ""
+        iter_sessions = getattr(manager, "iter_sessions", None)
+        sessions = (
+            list(iter_sessions())
+            if callable(iter_sessions)
+            else list(getattr(manager, "_sessions", {}).values())
+        )
+        for session in sessions:
+            if not getattr(session, "is_connected", False):
+                continue
+            if getattr(session, "active_conversation_id", "") == conversation_id:
+                return str(getattr(session, "session_id", "") or "")
+        for session in sessions:
+            if getattr(session, "is_connected", False):
+                return str(getattr(session, "session_id", "") or "")
+        return ""
+
+    async def _resolve_mcp_app_manager(self, workspace_root: Path | None) -> Any | None:
+        if self._mcp_shutting_down:
+            return None
+        return await self.ensure_mcp_manager(workspace_root)
 
     def _new_mcp_manager(self, workspace_root: Path | None) -> Any:
         from backend.mcp.manager import MCPServerManager

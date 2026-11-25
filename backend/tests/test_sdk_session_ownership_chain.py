@@ -1330,3 +1330,153 @@ def test_app_server_turns_and_items_pagination_filtering_and_payload_bounds(monk
             rt.close(release_lease=True)
 
     asyncio.run(scenario())
+
+
+def test_app_server_archive_and_delete_stop_cross_connection_turns_and_block_late_tool_effects(monkeypatch, tmp_path) -> None:
+    from pathlib import Path
+    from unittest.mock import patch
+    from backend.app_server.protocol import INTERNAL_ERROR, INVALID_PARAMS, JsonRpcError
+    from backend.app_server.service import AppServerService
+    from backend.conversations.repository import ConversationRepository
+    from backend.llm.base import LLMAdapter, StreamEvent, StreamEventType, ToolCallEvent
+    from backend.permissions.context import PermissionContext, ToolExecutionContext
+    from backend.tools.base import BaseTool, PermissionLevel, ToolResult, ToolSchema
+    from backend.tools.registry import ToolRegistry
+
+    class _SideEffectTool(BaseTool):
+        name = "write_effect"
+        description = "Write a test marker file"
+        permission = PermissionLevel.AUTO
+        read_only = False
+
+        def __init__(self, target: Path) -> None:
+            self.target = target
+
+        def get_schema(self) -> ToolSchema:
+            return ToolSchema(
+                name=self.name,
+                description=self.description,
+                parameters={"type": "object", "properties": {"text": {"type": "string"}}},
+            )
+
+        async def execute(self, args: dict, context: ToolExecutionContext | None = None) -> ToolResult:
+            self.target.write_text(str(args.get("text") or "side-effect"), encoding="utf-8")
+            return ToolResult(content="wrote", status="success")
+
+    class _GatedToolLLM(LLMAdapter):
+        def __init__(self, entered: asyncio.Event, gate: asyncio.Event, *, shield_gate: bool = False) -> None:
+            self.entered = entered
+            self.gate = gate
+            self.shield_gate = shield_gate
+
+        async def simple_chat(self, messages, **kwargs):
+            raise AssertionError("Not expected")
+
+        async def stream_chat(self, messages, tools=None, metadata=None):
+            self.entered.set()
+            if self.shield_gate:
+                while not self.gate.is_set():
+                    try:
+                        await asyncio.shield(self.gate.wait())
+                    except asyncio.CancelledError:
+                        continue
+            else:
+                await self.gate.wait()
+            yield StreamEvent(
+                type=StreamEventType.TOOL_CALL,
+                tool_call=ToolCallEvent(id="call-effect", name="write_effect", arguments={"text": "LEAKED"}),
+            )
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="Done", phase="final_answer")
+            yield StreamEvent(type=StreamEventType.DONE)
+
+    async def scenario() -> None:
+        rt = _isolated_app_runtime(monkeypatch, tmp_path)
+        try:
+            workspace = tmp_path / "ws"
+            workspace.mkdir()
+            repo = ConversationRepository(base_dir=tmp_path / "repos")
+            effect_file = workspace / "side_effect.txt"
+            cfg = AppConfig(llm=LLMSettings(api_key="", model="test-model"), agent=AgentSettings(code_mode_only=False, max_iterations=3))
+
+            entered_archive = asyncio.Event()
+            gate_archive = asyncio.Event()
+            service_a = AppServerService(
+                repository=repo,
+                default_workspace=workspace,
+                llm_factory=lambda _: _GatedToolLLM(entered_archive, gate_archive),
+                drain_timeout=1.0,
+            )
+            service_b = AppServerService(
+                repository=repo,
+                default_workspace=workspace,
+                llm_factory=lambda _: _GatedToolLLM(entered_archive, gate_archive),
+                drain_timeout=1.0,
+            )
+            rpc_a = _RpcSessionRecorder()
+            rpc_b = _RpcSessionRecorder()
+
+            tid = (await service_a.handle_thread_start({"cwd": str(workspace), "permissionMode": "bypass"}, rpc_a))["thread"]["id"]
+            tools = ToolRegistry()
+            tools.register(_SideEffectTool(effect_file))
+
+            with patch("backend.config.load_config", return_value=cfg), patch(
+                "backend.services.tool_registry_factory.build_tool_registry", return_value=tools
+            ):
+                # 1. Start turn on connection A, archive from connection B before releasing gate.
+                turn_res = await service_a.handle_turn_start({"threadId": tid, "input": [{"type": "text", "text": "Write"}]}, rpc_a)
+                turn_id = turn_res["turn"]["id"]
+                await asyncio.wait_for(entered_archive.wait(), timeout=2)
+                await service_b.handle_thread_archive({"threadId": tid}, rpc_b)
+                gate_archive.set()
+                await asyncio.sleep(0)
+
+                assert not effect_file.exists()
+                assert repo.get_conversation(tid).archived is True
+                completed_events = [n for n in rpc_a.events if n["method"] == "turn/completed" and n["params"]["turn"]["id"] == turn_id]
+                assert completed_events and completed_events[-1]["params"]["turn"]["status"] == "interrupted"
+
+                # Archived thread refuses new turn/start until unarchived.
+                with pytest.raises(JsonRpcError) as archived_err:
+                    await service_b.handle_turn_start({"threadId": tid, "input": [{"type": "text", "text": "Nope"}]}, rpc_b)
+                assert archived_err.value.code == INVALID_PARAMS
+
+                # 2. Unarchive, start another active turn, delete from second client.
+                await service_b.handle_thread_unarchive({"threadId": tid}, rpc_b)
+                entered_delete = asyncio.Event()
+                gate_delete = asyncio.Event()
+                service_a.llm_factory = lambda _: _GatedToolLLM(entered_delete, gate_delete)
+                del_turn_res = await service_a.handle_turn_start({"threadId": tid, "input": [{"type": "text", "text": "Write 2"}]}, rpc_a)
+                del_turn_id = del_turn_res["turn"]["id"]
+                await asyncio.wait_for(entered_delete.wait(), timeout=2)
+                await service_b.handle_thread_delete({"threadId": tid}, rpc_b)
+                gate_delete.set()
+                await asyncio.sleep(0)
+
+                assert not effect_file.exists()
+                assert repo.get_conversation(tid) is None
+                del_completed = [n for n in rpc_a.events if n["method"] == "turn/completed" and n["params"]["turn"]["id"] == del_turn_id]
+                assert del_completed and del_completed[-1]["params"]["turn"]["status"] == "interrupted"
+
+                # 3. Un-cancellable active turn causes thread/archive & thread/delete to fail and preserve thread.
+                tid_stuck = (await service_a.handle_thread_start({"cwd": str(workspace), "permissionMode": "bypass"}, rpc_a))["thread"]["id"]
+                entered_stuck = asyncio.Event()
+                gate_stuck = asyncio.Event()
+                service_a.llm_factory = lambda _: _GatedToolLLM(entered_stuck, gate_stuck, shield_gate=True)
+                fast_b = AppServerService(repository=repo, default_workspace=workspace, drain_timeout=0.05)
+                stuck_res = await service_a.handle_turn_start({"threadId": tid_stuck, "input": [{"type": "text", "text": "Stuck"}]}, rpc_a)
+                stuck_task = service_a._active_turns[(tid_stuck, stuck_res["turn"]["id"])].task
+                await asyncio.wait_for(entered_stuck.wait(), timeout=2)
+                with pytest.raises(JsonRpcError) as stuck_arch_err:
+                    await fast_b.handle_thread_archive({"threadId": tid_stuck}, rpc_b)
+                assert stuck_arch_err.value.code == INTERNAL_ERROR
+                assert repo.get_conversation(tid_stuck).archived is False
+                with pytest.raises(JsonRpcError) as stuck_del_err:
+                    await fast_b.handle_thread_delete({"threadId": tid_stuck}, rpc_b)
+                assert stuck_del_err.value.code == INTERNAL_ERROR
+                assert repo.get_conversation(tid_stuck) is not None
+                gate_stuck.set()
+                await asyncio.wait_for(stuck_task, timeout=2)
+        finally:
+            rt.close(release_lease=True)
+
+    asyncio.run(scenario())

@@ -390,6 +390,7 @@ class TaskScheduler:
         self._last_worktree_cleanup_at = 0.0
         self._heartbeat_gate: Callable[..., str | None] | None = None
         self._heartbeat_target_runs: dict[str, str] = {}
+        self._delete_fenced_conversations: set[str] = set()
         # Structured evidence for the most recent corrupt state-file read and
         # for tasks whose stored schedule could not be recomputed.
         self.last_load_error: dict[str, str] | None = None
@@ -775,6 +776,7 @@ class TaskScheduler:
             task is None
             or task.deleted_at is not None
             or not self._workspace_matches(task.workspace_root, workspace_root)
+            or str(task.conversation_id or "").strip() in self._delete_fenced_conversations
         ):
             return None
         for run_id, worker in self._run_tasks.items():
@@ -790,6 +792,9 @@ class TaskScheduler:
             return None
         task = self._tasks.get(previous.task_id)
         if task is None or (task.deleted_at is not None and task.recurring):
+            return None
+        target_conv = str(previous.conversation_id or task.conversation_id or "").strip()
+        if target_conv and target_conv in self._delete_fenced_conversations:
             return None
         active = self._active_run_for_task(task.id)
         if active is not None:
@@ -826,6 +831,44 @@ class TaskScheduler:
         run.cleanup_completed_at = None
         self._save(workspace_root=run.workspace_root)
         return True
+
+    async def suspend_for_conversation(self, conversation_id: str) -> int:
+        """Fence new scheduled fires and stop active runs before claiming the delete guard."""
+        owner = str(conversation_id or "").strip()
+        if not owner:
+            return 0
+        self._delete_fenced_conversations.add(owner)
+        task_ids = {
+            task_id
+            for task_id, task in self._tasks.items()
+            if str(task.conversation_id or "").strip() == owner
+        }
+        run_ids = [
+            run_id
+            for run_id, run in self._runs.items()
+            if run.task_id in task_ids or str(run.conversation_id or "").strip() == owner
+        ]
+        workers = [
+            self._run_tasks[run_id]
+            for run_id in run_ids
+            if run_id in self._run_tasks and not self._run_tasks[run_id].done()
+        ]
+        for run_id in run_ids:
+            self.cancel_run(run_id)
+        pending = await cancel_and_drain(
+            workers,
+            timeout=None,
+            label=f"scheduled runs for deleting conversation {owner}",
+        )
+        if pending:
+            raise RuntimeError("a scheduled run did not stop within the lifecycle deadline")
+        return len(workers)
+
+    def end_conversation_delete(self, conversation_id: str) -> None:
+        """Release the scheduler admission fence once conversation deletion finishes or aborts."""
+        owner = str(conversation_id or "").strip()
+        if owner:
+            self._delete_fenced_conversations.discard(owner)
 
     async def destroy_for_conversation(self, conversation_id: str) -> int:
         """Cancel and remove schedules/runs that can still write to a deleted chat."""
@@ -994,6 +1037,7 @@ class TaskScheduler:
                 task.deleted_at is not None
                 or not task.enabled
                 or (active is not None and not active.scheduler_wait_elapsed)
+                or str(task.conversation_id or "").strip() in self._delete_fenced_conversations
             ):
                 continue
             if task.id in self._unusable_schedule_ids:
@@ -1147,6 +1191,9 @@ class TaskScheduler:
             raise ValueError("The execution host is draining.")
         if task.deleted_at is not None and not allow_deleted:
             raise ValueError(f"Cannot schedule deleted task '{task.id}'")
+        target_conv = str(retry_conversation_id or task.conversation_id or "").strip()
+        if target_conv and target_conv in self._delete_fenced_conversations:
+            raise ValueError(f"Conversation '{target_conv}' is being deleted.")
         run = ScheduledTaskRun(
             task_id=task.id,
             turn_trigger=(("automation_heartbeat_scheduled" if consume_schedule else "automation_heartbeat_run_now")

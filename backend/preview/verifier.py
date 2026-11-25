@@ -58,6 +58,54 @@ async def _get_preview_response(client: Any, url: str) -> Any:
     return await client.get(url)
 
 
+async def _await_or_process_stopped(
+    awaitable: Any,
+    process: PreviewLaunchProcess | None,
+) -> Any:
+    """Await a probe step while aborting immediately if the preview process stops."""
+    if process is None:
+        return await awaitable
+    stop_event = getattr(process, "_stop_event", None)
+    exit_event = getattr(process, "_exit_event", None)
+    if not process.is_active or (stop_event is not None and stop_event.is_set()):
+        if asyncio.iscoroutine(awaitable):
+            awaitable.close()
+        raise PreviewProcessChangedError(
+            "Preview process stopped or restarted before verification completed."
+        )
+    task = asyncio.ensure_future(awaitable)
+    waiters: set[asyncio.Task[Any]] = {task}
+    stop_task: asyncio.Task[Any] | None = (
+        asyncio.create_task(stop_event.wait()) if stop_event is not None else None
+    )
+    exit_task: asyncio.Task[Any] | None = (
+        asyncio.create_task(exit_event.wait()) if exit_event is not None else None
+    )
+    if stop_task is not None:
+        waiters.add(stop_task)
+    if exit_task is not None:
+        waiters.add(exit_task)
+    try:
+        done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        if task not in done:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise PreviewProcessChangedError(
+                "Preview process stopped or restarted before verification completed."
+            )
+        result = task.result()
+    finally:
+        for watcher in (stop_task, exit_task):
+            if watcher is not None and not watcher.done():
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+    if not process.is_active or (stop_event is not None and stop_event.is_set()):
+        raise PreviewProcessChangedError(
+            "Preview process stopped or restarted before verification completed."
+        )
+    return result
+
+
 async def wait_until_ready(
     url: str,
     *,
@@ -77,7 +125,10 @@ async def wait_until_ready(
         remaining = total_timeout - (time.monotonic() - started)
         if remaining <= 0:
             return last
-        await asyncio.sleep(min(poll_interval, remaining))
+        await _await_or_process_stopped(
+            asyncio.sleep(min(poll_interval, remaining)),
+            process,
+        )
         remaining = total_timeout - (time.monotonic() - started)
         if remaining <= 0:
             return last
@@ -91,12 +142,10 @@ async def verify_preview_url(
     *,
     process: PreviewLaunchProcess | None = None,
 ) -> PreviewVerification:
-    if process is not None and not process.is_active:
-        raise PreviewProcessChangedError("Preview process stopped or restarted before verification completed.")
-    result = await _verify_preview_url_http(url, timeout)
-    if process is not None and not process.is_active:
-        raise PreviewProcessChangedError("Preview process stopped or restarted before verification completed.")
-    return result
+    return await _await_or_process_stopped(
+        _verify_preview_url_http(url, timeout),
+        process,
+    )
 
 
 async def _verify_preview_url_http(url: str, timeout: float | None) -> PreviewVerification:

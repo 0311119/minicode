@@ -58,6 +58,7 @@ class ActiveTurn:
     steer_queue: list[str] = field(default_factory=list)
     turn_input_queue: TurnInputQueue = field(default_factory=TurnInputQueue)
     accepting_steer: bool = True
+    termination_reason: str = ""
 
 
 def normalize_sandbox_mode(raw: Any) -> str:
@@ -542,6 +543,19 @@ async def run_thread_turn(
                 "error": error_payload,
             })
             return
+        if getattr(record, "archived", False):
+            status = "failed"
+            error_payload = {"message": f"Thread is archived: {thread_id}"}
+            await _safe_notify("error", {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "willRetry": False,
+                "error": error_payload,
+            })
+            return
+        if active_turn.cancel_event.is_set():
+            status = "interrupted"
+            return
 
         prompt, attachments = _format_turn_input(params.get("input"))
         cwd = Path(params.get("cwd") or record.execution_cwd or record.workspace_root or service.default_workspace)
@@ -565,6 +579,10 @@ async def run_thread_turn(
         llm_adapter = service.llm_factory(config) if callable(service.llm_factory) else None
         if llm_adapter is None:
             llm_adapter = await to_thread_cancel_safe(create_session_llm, config)
+
+        if active_turn.cancel_event.is_set():
+            status = "interrupted"
+            return
 
         artifact_store = ArtifactStore()
         tool_registry = build_tool_registry(
@@ -591,6 +609,10 @@ async def run_thread_turn(
             config=config,
         )
 
+        if active_turn.cancel_event.is_set():
+            status = "interrupted"
+            return
+
         await to_thread_cancel_safe(
             repo.append_transcript_message,
             thread_id,
@@ -602,6 +624,10 @@ async def run_thread_turn(
                 "turn_id": turn_id,
             },
         )
+
+        if active_turn.cancel_event.is_set():
+            status = "interrupted"
+            return
 
         await _safe_notify("turn/started", {
             "threadId": thread_id,
@@ -619,13 +645,40 @@ async def run_thread_turn(
                 pending_approvals[request_id] = fut
             if request_id not in approval_specs:
                 await asyncio.sleep(0)
+            if active_turn.cancel_event.is_set():
+                decision = {"action": "reject"}
+                if not fut.done():
+                    fut.set_result(decision)
+                return decision
             spec = approval_specs.get(request_id) or ("run_command", {})
             method, req_params = _minicode_approval_to_codex_request(thread_id, turn_id, request_id, spec[0], spec[1])
+            req_task = asyncio.create_task(session.send_request(method, req_params))
+            cancel_task = asyncio.create_task(active_turn.cancel_event.wait())
             try:
-                reply = await session.send_request(method, req_params)
-                decision = _approval_decision_to_minicode(method, reply)
-            except Exception:
-                decision = {"action": "reject"}
+                done, _ = await asyncio.wait(
+                    {req_task, cancel_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if cancel_task in done and req_task not in done:
+                    req_task.cancel()
+                    await asyncio.gather(req_task, return_exceptions=True)
+                    decision = {"action": "reject"}
+                else:
+                    try:
+                        reply = req_task.result()
+                        decision = _approval_decision_to_minicode(method, reply)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        decision = {"action": "reject"}
+            except asyncio.CancelledError:
+                req_task.cancel()
+                await asyncio.gather(req_task, return_exceptions=True)
+                raise
+            finally:
+                if not cancel_task.done():
+                    cancel_task.cancel()
+                    await asyncio.gather(cancel_task, return_exceptions=True)
             digest = spec[1].get("request_digest")
             if digest and "request_digest" not in decision:
                 decision["request_digest"] = str(digest)
@@ -930,6 +983,8 @@ async def run_thread_turn(
     finally:
         active_turn.accepting_steer = False
         active_turn.turn_input_queue.seal_and_drain_commands()
+        if active_turn.cancel_event.is_set() and status == "completed":
+            status = "interrupted"
         if sdk_session is not None:
             try:
                 await sdk_session.aclose()
@@ -943,7 +998,16 @@ async def run_thread_turn(
 
         assistant_text = "".join(final_chunks)
         reasoning_text = "".join(reasoning_chunks)
-        if record is not None and (assistant_text or turn_tool_calls or reasoning_text):
+        can_persist_turn = False
+        if record is not None and active_turn.termination_reason != "deleted":
+            try:
+                can_persist_turn = (
+                    await to_thread_cancel_safe(repo.get_conversation_summary, thread_id)
+                ) is not None
+            except Exception:
+                can_persist_turn = False
+
+        if can_persist_turn and (assistant_text or turn_tool_calls or reasoning_text):
             blocks: list[dict[str, Any]] = []
             if reasoning_text:
                 blocks.append({
@@ -984,7 +1048,7 @@ async def run_thread_turn(
             except Exception:
                 pass
 
-        if record is not None and sdk_session is not None:
+        if can_persist_turn and sdk_session is not None:
             live_cb = getattr(sdk_session, "context_builder", None)
             if live_cb is not None and callable(getattr(live_cb, "export_snapshot", None)):
                 try:

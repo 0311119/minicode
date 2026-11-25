@@ -101,6 +101,7 @@ async def handle_preview_launch_start(session: "WebSocketSession", data: dict[st
         preview_launch_started_event,
         preview_verified_event,
     )
+    from backend.ws.lifecycle_scope import handoff_command_lifecycle_prefix
 
     scope = await _resolve_scope(session, data, "preview.launch.start")
     if scope is None:
@@ -136,6 +137,10 @@ async def handle_preview_launch_start(session: "WebSocketSession", data: dict[st
         return True
     await session.send_event(_scope_event(preview_launch_started_event(process), scope))
     await session.send_event(_scope_event(preview_launch_detected_event(process), scope))
+    # Spawn is registered and scoped to its original conversation; release the
+    # command lifecycle lock and resource scope so switch/stop never block up to
+    # 20 seconds behind HTTP readiness polling.
+    await handoff_command_lifecycle_prefix()
     try:
         verification = await wait_until_ready(process.effective_url, timeout=20.0, interval=1.0, process=process)
     except PreviewProcessChangedError as exc:

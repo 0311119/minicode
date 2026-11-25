@@ -273,3 +273,97 @@ async def test_global_scheduler_toggle_and_history_keep_the_task_and_run_resourc
     assert receipt["data"]["task"]["workspace_root"] == str(orphan_root)
     assert not any(message["type"] == "scheduler.list" for message in messages)
     assert case.session.active_conversation_id == case.reader.id and case.session.session_lifecycle.workspace_root == case.root_b
+
+
+@pytest.mark.asyncio
+async def test_conversation_delete_stops_cancellable_scheduler_claim_and_preserves_uncancellable(resource_case, tmp_path, monkeypatch):
+    from backend.agent.conversation_query_guard import conversation_query_guards
+    from backend.ws.handlers import conversation as conv_handlers
+
+    case = resource_case
+    monkeypatch.setattr("backend.tasks.scheduler.get_global_scheduler", lambda on_fire=None: case.scheduler)
+    conv = case.repository.create_conversation(conversation_id="conv_sched_del", workspace_root=str(case.root_b))
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+    guards = conversation_query_guards()
+
+    async def on_fire(task, run):
+        claim = guards.try_start(task.conversation_id, owner_id=f"sched:{run.id}")
+        assert claim is not None
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            guards.end(claim)
+            cleaned.set()
+
+    case.scheduler._on_fire = on_fire
+    case.scheduler.set_heartbeat_gate(lambda t, manual=False: None)
+    task = case.scheduler.add_task(
+        "Heartbeat on target",
+        "Check workspace",
+        "0 9 * * *",
+        workspace_root=str(case.root_b),
+        conversation_id=conv.id,
+        kind="heartbeat",
+    )
+    run = case.scheduler.run_now(task.id, workspace_root=str(case.root_b))
+    assert run is not None
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert guards.active_claim(conv.id) is not None
+
+    # Deleting directly via conversation.delete must cancel the scheduler worker
+    # BEFORE trying to claim the conversation mutation fence.
+    case.socket.messages.clear()
+    await conv_handlers.handle_conversation_delete(
+        case.session,
+        {"conversation_id": conv.id, "client_command_id": "del-sched-1"},
+    )
+    await drain_commands(case.session)
+    await case.session.event_outbox.drain_delivery()
+
+    assert cleaned.is_set()
+    assert case.repository.get_conversation(conv.id) is None
+    assert task.id not in case.scheduler._tasks
+    assert guards.active_claim(conv.id) is None
+    del_receipt = next(m for m in case.socket.messages if m.get("type") == "command.result" and m.get("command") == "conversation.delete")
+    assert del_receipt["level"] == "success" and del_receipt["data"]["deleted"] is True
+
+    # Un-cancellable scheduler worker still aborts deletion safely and unlocks delete fence.
+    monkeypatch.setattr(conv_handlers, "CANCELLATION_DRAIN_TIMEOUT_SECONDS", 0.05)
+    conv2 = case.repository.create_conversation(conversation_id="conv_sched_stuck", workspace_root=str(case.root_b))
+    stuck_started = asyncio.Event()
+    stuck_release = asyncio.Event()
+
+    async def on_stuck_fire(t, r):
+        claim = guards.try_start(t.conversation_id, owner_id=f"sched:{r.id}")
+        stuck_started.set()
+        try:
+            while not stuck_release.is_set():
+                try:
+                    await asyncio.shield(stuck_release.wait())
+                except asyncio.CancelledError:
+                    continue
+        finally:
+            if claim is not None:
+                guards.end(claim)
+
+    case.scheduler._on_fire = on_stuck_fire
+    task2 = case.scheduler.add_task("Stuck", "Wait", "0 9 * * *", workspace_root=str(case.root_b), conversation_id=conv2.id)
+    case.scheduler.run_now(task2.id, workspace_root=str(case.root_b))
+    await asyncio.wait_for(stuck_started.wait(), timeout=2)
+    try:
+        case.socket.messages.clear()
+        await conv_handlers.handle_conversation_delete(
+            case.session,
+            {"conversation_id": conv2.id, "client_command_id": "del-sched-stuck"},
+        )
+        await drain_commands(case.session)
+        await case.session.event_outbox.drain_delivery()
+        err_receipt = next(m for m in case.socket.messages if m.get("type") == "command.result" and m.get("command") == "conversation.delete")
+        assert err_receipt["level"] == "error" and err_receipt["data"]["reason"] == "scheduled_run_active"
+        assert case.repository.get_conversation(conv2.id) is not None
+        assert conv2.id not in case.scheduler._delete_fenced_conversations
+    finally:
+        stuck_release.set()
+        await case.scheduler.destroy_for_conversation(conv2.id)

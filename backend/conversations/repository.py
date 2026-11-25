@@ -1086,10 +1086,12 @@ class ConversationRepository:
             from backend.conversations.turn_environment_state import TurnEnvironmentState
             from backend.conversations.visualization_resources import is_visualization_not_found, remove_local_visualization_directory
             from backend.conversations.visualization_state import VisualizationStateStore
+            from backend.mcp.app_runtime import MCPAppInvocationStore
 
             # Metadata deletion already committed. Each resource cleanup has
             # the original lifecycle fence, as native main's artifact cleanup.
             cleanups = [lambda: TurnEnvironmentState(self).delete(conversation_id),
+                lambda: MCPAppInvocationStore(self).delete(conversation_id),
                 lambda: VisualizationStateStore(self).delete(conversation_id)]
             if resource is not None:
                 cleanups.append(lambda: remove_local_visualization_directory(resource))

@@ -9,13 +9,19 @@ from datetime import datetime
 import json
 from pathlib import Path
 import shutil
+import threading
 import time
 from typing import Any, Callable
 import uuid
 
 from backend.agent.conversation_query_guard import conversation_query_guards
 from backend.agent.message import UserCommand
-from backend.async_cleanup import to_thread_cancel_safe
+from backend.async_cleanup import (
+    CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+    await_with_deadline,
+    cancel_and_drain,
+    to_thread_cancel_safe,
+)
 from backend.config import load_config, load_config_layer_stack
 from backend.conversations.repository import ConversationRepository
 from backend.feature_flags import feature_flags_payload
@@ -690,6 +696,96 @@ def _resolve_fs_path(raw: str, default_root: Path) -> Path:
     return path.resolve()
 
 
+class _AppServerThreadCoordinator:
+    """Process-wide turn and lifecycle fence registry scoped by (store_id, thread_id)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active_turns: dict[tuple[str, str, str], ActiveTurn] = {}
+        self._closing_threads: dict[tuple[str, str], str] = {}
+
+    def closing_operation(self, store_id: str, thread_id: str) -> str | None:
+        with self._lock:
+            return self._closing_threads.get((store_id, thread_id))
+
+    def try_begin_closing(self, store_id: str, thread_id: str, operation: str) -> tuple[bool, str | None]:
+        key = (store_id, thread_id)
+        with self._lock:
+            existing = self._closing_threads.get(key)
+            if existing is not None:
+                return False, existing
+            self._closing_threads[key] = operation
+            return True, None
+
+    def end_closing(self, store_id: str, thread_id: str, operation: str) -> None:
+        key = (store_id, thread_id)
+        with self._lock:
+            if self._closing_threads.get(key) == operation:
+                self._closing_threads.pop(key, None)
+
+    def try_register_turn(self, store_id: str, thread_id: str, active: ActiveTurn) -> str | None:
+        with self._lock:
+            closing = self._closing_threads.get((store_id, thread_id))
+            if closing is not None:
+                return f"closing:{closing}"
+            if any(s == store_id and t == thread_id for s, t, _ in self._active_turns):
+                return "active"
+            self._active_turns[(store_id, thread_id, active.turn_id)] = active
+            return None
+
+    def unregister_turn(self, store_id: str, thread_id: str, turn_id: str) -> None:
+        with self._lock:
+            self._active_turns.pop((store_id, thread_id, turn_id), None)
+
+    def active_turns_for(self, store_id: str, thread_id: str) -> list[ActiveTurn]:
+        with self._lock:
+            return [
+                active
+                for (s, t, _), active in self._active_turns.items()
+                if s == store_id and t == thread_id
+            ]
+
+    def active_turn_ids_for(self, store_id: str, thread_id: str) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(
+                turn_id
+                for (s, t, turn_id) in self._active_turns
+                if s == store_id and t == thread_id
+            )
+
+
+_THREAD_COORDINATOR = _AppServerThreadCoordinator()
+
+
+async def stop_app_server_turns_for_conversation(
+    store_id: str,
+    thread_id: str,
+    *,
+    operation: str = "interrupted",
+    timeout: float = CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+) -> bool:
+    """Cancel and bounded-drain all active app-server turns for a thread across connections."""
+    targets = _THREAD_COORDINATOR.active_turns_for(store_id, thread_id)
+    if not targets:
+        return True
+    tasks: list[asyncio.Task[Any]] = []
+    for active in targets:
+        active.termination_reason = operation
+        active.accepting_steer = False
+        active.turn_input_queue.seal_and_drain_commands()
+        active.cancel_event.set()
+        if active.task is not None and not active.task.done():
+            tasks.append(active.task)
+    if not tasks:
+        return True
+    pending = await cancel_and_drain(
+        tasks,
+        timeout=max(0.05, float(timeout)),
+        label=f"app-server turns for {operation} thread {thread_id}",
+    )
+    return not pending
+
+
 class AppServerService:
     """Implements Codex app-server v2 JSON-RPC methods over MiniCode's native backend."""
 
@@ -701,12 +797,16 @@ class AppServerService:
         runtime_skill_roots: RuntimeSkillRoots | None = None,
         default_workspace: Path | None = None,
         llm_factory: Callable[[Any], Any] | None = None,
+        drain_timeout: float = CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+        mcp_apps: Any | None = None,
     ) -> None:
         self.repository = repository or ConversationRepository()
         self.mcp_manager = mcp_manager
         self.runtime_skill_roots = runtime_skill_roots
         self.default_workspace = (default_workspace or Path.cwd()).resolve()
         self.llm_factory = llm_factory
+        self._drain_timeout = max(0.05, float(drain_timeout))
+        self._mcp_apps = mcp_apps
         self._active_turns: dict[tuple[str, str], ActiveTurn] = {}
         self._loaded_threads: set[str] = set()
         self._extra_skill_roots: list[str] = []
@@ -833,8 +933,13 @@ class AppServerService:
         stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=cwd)
         return {"config": dict(stack.effective_config())}
 
+    def _store_id(self) -> str:
+        return self.repository.store_instance_id()
+
     def _active_turn_ids_for(self, thread_id: str) -> tuple[str, ...]:
-        return tuple(k_turn for k_tid, k_turn in self._active_turns if k_tid == thread_id)
+        local_ids = {k_turn for k_tid, k_turn in self._active_turns if k_tid == thread_id}
+        shared_ids = set(_THREAD_COORDINATOR.active_turn_ids_for(self._store_id(), thread_id))
+        return tuple(sorted(local_ids | shared_ids))
 
     async def handle_thread_start(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         cwd = str(params.get("cwd") or self.default_workspace)
@@ -1250,13 +1355,229 @@ class AppServerService:
         await session.notify("thread/name/updated", {"threadId": tid, "threadName": name})
         return {"thread": _serialize_thread(updated)}
 
+    async def _begin_thread_closing_fence(self, store_id: str, tid: str, operation: str, deadline: float) -> None:
+        while True:
+            acquired, _existing = _THREAD_COORDINATOR.try_begin_closing(store_id, tid, operation)
+            if acquired:
+                return
+            if time.monotonic() >= deadline:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"Thread lifecycle operation {operation} timed out waiting on concurrent request: {tid}",
+                )
+            await asyncio.sleep(0.01)
+
+    async def _fence_and_drain_for_lifecycle(
+        self,
+        tid: str,
+        *,
+        operation: str,
+        session: JsonRpcSession,
+    ) -> Any:
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        store_id = self._store_id()
+        deadline = time.monotonic() + self._drain_timeout
+        await self._begin_thread_closing_fence(store_id, tid, operation, deadline)
+        scheduler = None
+        scheduler_fenced = False
+        claim = None
+        try:
+            record = await to_thread_cancel_safe(self.repository.get_conversation_summary, tid)
+            if record is None:
+                raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+            # 1. Stop and bounded-drain all active app-server turns across every connection.
+            termination = "archived" if operation == "archive" else "deleted"
+            remaining = max(0.05, deadline - time.monotonic())
+            turns_stopped = await stop_app_server_turns_for_conversation(
+                store_id,
+                tid,
+                operation=termination,
+                timeout=remaining,
+            )
+            if not turns_stopped:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"Active turn did not stop before thread/{operation}; thread was kept intact.",
+                )
+
+            # 2. Stop matching WS runs/subagents sharing the same repository store.
+            from backend.api import _state
+            from backend.ws.handlers.conversation import _stop_conversation_run
+
+            ws_manager = getattr(_state, "ws_manager", None)
+            if ws_manager is not None:
+                iter_sessions = getattr(ws_manager, "iter_sessions", None)
+                sessions = (
+                    list(iter_sessions())
+                    if callable(iter_sessions)
+                    else list(getattr(ws_manager, "_sessions", {}).values())
+                )
+                for owner in sessions:
+                    owner_repo = getattr(owner, "conversation_repo", None)
+                    if owner_repo is None or owner_repo.store_instance_id() != store_id:
+                        continue
+                    stopped = await _stop_conversation_run(
+                        owner,
+                        tid,
+                        reason=f"conversation_{termination}",
+                    )
+                    if not stopped:
+                        raise JsonRpcError(
+                            INTERNAL_ERROR,
+                            f"Active session run did not stop before thread/{operation}; thread was kept intact.",
+                        )
+
+            try:
+                from backend.agent.runtime import default_runtime_if_initialized
+
+                subagent_runtime = default_runtime_if_initialized()
+                if subagent_runtime is not None:
+                    subagents_stopped = await subagent_runtime.stop_subagent_tasks_for_conversation(
+                        tid,
+                        reason=f"conversation_{termination}",
+                    )
+                    if not subagents_stopped:
+                        raise JsonRpcError(
+                            INTERNAL_ERROR,
+                            f"Active subagents did not stop before thread/{operation}; thread was kept intact.",
+                        )
+            except JsonRpcError:
+                raise
+            except Exception as exc:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"Failed stopping subagents before thread/{operation}: {exc}",
+                ) from exc
+
+            # 3. Stop/suspend matching scheduled tasks before taking the query mutation fence.
+            try:
+                from backend.tasks.scheduler import get_global_scheduler
+
+                cand_scheduler = get_global_scheduler()
+                has_scheduled = any(
+                    str(getattr(task, "conversation_id", "") or "").strip() == tid
+                    for task in getattr(cand_scheduler, "_tasks", {}).values()
+                ) or any(
+                    str(getattr(run, "conversation_id", "") or "").strip() == tid
+                    for run in getattr(cand_scheduler, "_runs", {}).values()
+                )
+                if has_scheduled:
+                    scheduler = cand_scheduler
+                    remaining = max(0.05, deadline - time.monotonic())
+                    if operation == "archive":
+                        sched_ok = await await_with_deadline(
+                            scheduler.pause_for_conversation(tid),
+                            timeout=remaining,
+                            label=f"scheduled work for archived thread {tid}",
+                        )
+                    else:
+                        if callable(getattr(scheduler, "suspend_for_conversation", None)):
+                            scheduler_fenced = True
+                            sched_ok = await await_with_deadline(
+                                scheduler.suspend_for_conversation(tid),
+                                timeout=remaining,
+                                label=f"scheduled work for deleted thread {tid}",
+                            )
+                        else:
+                            sched_ok = True
+                    if not sched_ok:
+                        raise JsonRpcError(
+                            INTERNAL_ERROR,
+                            f"Scheduled work did not stop before thread/{operation}; thread was kept intact.",
+                        )
+            except JsonRpcError:
+                raise
+            except Exception as exc:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"Scheduled work could not be stopped before thread/{operation}: {exc}",
+                ) from exc
+
+            # 4. Acquire the process-wide conversation query guard (allowing tiny tick for sdk cleanup).
+            guards = conversation_query_guards()
+            owner_id = f"app-server:{operation}:{uuid.uuid4().hex}"
+            while True:
+                claim = guards.try_start(tid, owner_id=owner_id)
+                if claim is not None:
+                    break
+                if time.monotonic() >= deadline:
+                    raise JsonRpcError(
+                        INTERNAL_ERROR,
+                        f"Thread query execution did not drain before thread/{operation}; thread was kept intact.",
+                    )
+                await asyncio.sleep(0.01)
+
+            if operation == "delete" and scheduler is not None:
+                remaining = max(0.05, deadline - time.monotonic())
+                destroyed = await await_with_deadline(
+                    scheduler.destroy_for_conversation(tid),
+                    timeout=remaining,
+                    label=f"scheduled work cleanup for deleted thread {tid}",
+                )
+                if not destroyed:
+                    raise JsonRpcError(
+                        INTERNAL_ERROR,
+                        "Scheduled work cleanup timed out before thread/delete; thread was kept intact.",
+                    )
+
+            # 5. Close MCP App invocations/admissions before mutating durable persistence.
+            mcp_runtimes: list[Any] = []
+            for candidate in (
+                self._mcp_apps,
+                getattr(getattr(_state, "bootstrap", None), "mcp_apps", None),
+            ):
+                if candidate is not None and candidate not in mcp_runtimes:
+                    mcp_runtimes.append(candidate)
+            if ws_manager is not None:
+                ctx = ws_manager.execution_contexts.context_for(tid)
+                if ctx is not None and ctx.thread_runtime.store_identity == store_id:
+                    runtime_candidate = getattr(ctx.thread_runtime, "mcp_app_runtime", None)
+                    if runtime_candidate is not None and runtime_candidate not in mcp_runtimes:
+                        mcp_runtimes.append(runtime_candidate)
+            for app_runtime in mcp_runtimes:
+                remaining = max(0.05, deadline - time.monotonic())
+                try:
+                    await app_runtime.close_conversation(store_id, tid, timeout=remaining)
+                except Exception as exc:
+                    raise JsonRpcError(
+                        INTERNAL_ERROR,
+                        f"MCP App invocations could not close before thread/{operation}: {exc}",
+                    ) from exc
+
+            # 6. Commit the durable state transition only after all writers drained.
+            if operation == "archive":
+                updated = await to_thread_cancel_safe(self.repository.set_archived, tid, True)
+                if updated is None:
+                    raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+                if ws_manager is not None:
+                    ctx = ws_manager.execution_contexts.context_for(tid)
+                    if ctx is not None and ctx.thread_runtime.store_identity == store_id:
+                        await ws_manager.unload_conversation_execution(tid, reason="conversation_archived")
+                await session.notify("thread/archived", {"threadId": tid})
+                return {}
+            else:
+                deleted = await to_thread_cancel_safe(self.repository.delete_conversation, tid)
+                if not deleted:
+                    raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+                self._loaded_threads.discard(tid)
+                if ws_manager is not None:
+                    ctx = ws_manager.execution_contexts.context_for(tid)
+                    if ctx is not None and ctx.thread_runtime.store_identity == store_id:
+                        await ws_manager.unload_conversation_execution(tid, reason="conversation_deleted")
+                await session.notify("thread/deleted", {"threadId": tid})
+                return {}
+        finally:
+            if claim is not None:
+                conversation_query_guards().end(claim)
+            if scheduler_fenced and scheduler is not None and callable(getattr(scheduler, "end_conversation_delete", None)):
+                scheduler.end_conversation_delete(tid)
+            _THREAD_COORDINATOR.end_closing(store_id, tid, operation)
+
     async def handle_thread_archive(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
-        updated = await to_thread_cancel_safe(self.repository.set_archived, tid, True)
-        if updated is None:
-            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
-        await session.notify("thread/archived", {"threadId": tid})
-        return {}
+        return await self._fence_and_drain_for_lifecycle(tid, operation="archive", session=session)
 
     async def handle_thread_unarchive(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
@@ -1268,12 +1589,7 @@ class AppServerService:
 
     async def handle_thread_delete(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
-        deleted = await to_thread_cancel_safe(self.repository.delete_conversation, tid)
-        if not deleted:
-            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
-        self._loaded_threads.discard(tid)
-        await session.notify("thread/deleted", {"threadId": tid})
-        return {}
+        return await self._fence_and_drain_for_lifecycle(tid, operation="delete", session=session)
 
     async def handle_thread_unsubscribe(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
@@ -1289,7 +1605,11 @@ class AppServerService:
         tid = str(params.get("threadId") or "").strip()
         if not tid:
             raise JsonRpcError(INVALID_PARAMS, "threadId is required")
-        if any(k_tid == tid for k_tid, _ in self._active_turns):
+        store_id = self._store_id()
+        closing = _THREAD_COORDINATOR.closing_operation(store_id, tid)
+        if closing is not None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread is closing ({closing}): {tid}")
+        if self._active_turn_ids_for(tid):
             raise JsonRpcError(INVALID_PARAMS, f"Thread has an active turn: {tid}")
         guards = conversation_query_guards()
         claim = guards.try_start(tid, owner_id=f"app-server:compact:{uuid.uuid4().hex}")
@@ -1299,6 +1619,8 @@ class AppServerService:
             record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
             if record is None:
                 raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+            if getattr(record, "archived", False):
+                raise JsonRpcError(INVALID_PARAMS, f"Thread is archived: {tid}")
             cwd = Path(params.get("cwd") or record.execution_cwd or record.workspace_root or self.default_workspace)
             config = await to_thread_cancel_safe(load_config, cwd=cwd)
             selection = dict(getattr(record, "model_selection", None) or {})
@@ -1374,22 +1696,39 @@ class AppServerService:
         tid = str(params.get("threadId") or "").strip()
         if not tid:
             raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        store_id = self._store_id()
+        closing = _THREAD_COORDINATOR.closing_operation(store_id, tid)
+        if closing is not None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread is closing ({closing}): {tid}")
         record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
         if record is None:
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        if getattr(record, "archived", False):
+            raise JsonRpcError(INVALID_PARAMS, f"Thread is archived: {tid}")
         try:
             _format_turn_input(params.get("input"))
             resolve_thread_policy(params, existing_record=record)
             resolve_model_override_params(params)
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
-        if any(k_tid == tid for k_tid, _ in self._active_turns):
+        guards = conversation_query_guards()
+        if guards.active_claim(tid) is not None or guards.has_transition(tid):
             raise JsonRpcError(INVALID_PARAMS, f"Thread already has an active turn: {tid}")
 
         turn_id = f"turn_{uuid.uuid4().hex[:12]}"
         cancel_event = asyncio.Event()
         active = ActiveTurn(thread_id=tid, turn_id=turn_id, cancel_event=cancel_event)
         active.turn_input_queue.begin_turn(turn_id)
+        conflict = _THREAD_COORDINATOR.try_register_turn(store_id, tid, active)
+        if conflict is not None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread cannot accept turn ({conflict}): {tid}")
+        refreshed = self.repository.get_conversation_summary(tid)
+        if refreshed is None or getattr(refreshed, "archived", False):
+            _THREAD_COORDINATOR.unregister_turn(store_id, tid, turn_id)
+            raise JsonRpcError(
+                INVALID_PARAMS,
+                f"Thread is archived: {tid}" if refreshed is not None else f"Thread not found: {tid}",
+            )
         key = (tid, turn_id)
         self._active_turns[key] = active
 
@@ -1405,6 +1744,7 @@ class AppServerService:
                 )
             finally:
                 self._active_turns.pop(key, None)
+                _THREAD_COORDINATOR.unregister_turn(store_id, tid, turn_id)
 
         active.task = asyncio.create_task(_runner())
         return {"turn": {"id": turn_id, "status": "inProgress", "items": []}}
@@ -1413,6 +1753,11 @@ class AppServerService:
         tid = str(params.get("threadId") or "").strip()
         turn_id = str(params.get("expectedTurnId") or params.get("turnId") or "").strip()
         active = self._active_turns.get((tid, turn_id))
+        if active is None:
+            active = next(
+                (item for item in _THREAD_COORDINATOR.active_turns_for(self._store_id(), tid) if item.turn_id == turn_id),
+                None,
+            )
         if active is None:
             raise JsonRpcError(INVALID_PARAMS, f"Active turn not found: {tid}/{turn_id}")
         if not active.accepting_steer or active.cancel_event.is_set() or active.turn_input_queue.sealed:
@@ -1440,12 +1785,16 @@ class AppServerService:
     async def handle_turn_interrupt(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
         turn_id = str(params.get("turnId") or "").strip()
-        targets = [
-            active
-            for (k_tid, k_turn), active in list(self._active_turns.items())
-            if k_tid == tid and (not turn_id or k_turn == turn_id)
-        ]
-        for active in targets:
+        by_id: dict[str, ActiveTurn] = {}
+        for (k_tid, k_turn), active in list(self._active_turns.items()):
+            if k_tid == tid and (not turn_id or k_turn == turn_id):
+                by_id[k_turn] = active
+        for active in _THREAD_COORDINATOR.active_turns_for(self._store_id(), tid):
+            if not turn_id or active.turn_id == turn_id:
+                by_id.setdefault(active.turn_id, active)
+        for active in by_id.values():
+            active.accepting_steer = False
+            active.turn_input_queue.seal_and_drain_commands()
             active.cancel_event.set()
             if active.task is not None and not active.task.done():
                 active.task.cancel()

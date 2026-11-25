@@ -666,6 +666,7 @@ async def app_server_websocket_endpoint(websocket: WebSocket) -> None:
         mcp_manager=getattr(bootstrap, "mcp_manager", None) if bootstrap is not None else None,
         runtime_skill_roots=getattr(bootstrap, "runtime_skill_roots", None) if bootstrap is not None else None,
         default_workspace=get_explicit_active_workspace_root(),
+        mcp_apps=getattr(bootstrap, "mcp_apps", None) if bootstrap is not None else None,
     )
     session = JsonRpcSession(FastAPIWebSocketTransport(websocket), on_disconnect=service.shutdown)
     service.bind(session)

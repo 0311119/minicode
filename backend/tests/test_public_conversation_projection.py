@@ -5,6 +5,7 @@ from backend.conversations.repository import _normalize_loaded_transcript
 from backend.services.conversation_payload_service import restore_tool_artifact_sources
 from types import SimpleNamespace
 from copy import deepcopy
+import json
 
 import pytest
 
@@ -202,3 +203,65 @@ def test_optional_message_fields_keep_redaction_aliases_zeroes_and_false_values(
     assert message == original
     actual["details"]["observed"] = "caller changed"
     assert message == original
+
+
+def test_project_public_tool_call_preserves_trusted_mcp_app_fields_and_blocks_spoofed_metadata():
+    trusted = public_projection.project_public_tool_call({
+        "id": "call-mcp-1",
+        "name": "mcp__owned__counter",
+        "args": {"value": 1},
+        "status": "success",
+        "mcpSource": {
+            "server": "owned",
+            "tool": "counter",
+            "result_meta": {"openai/toolSource": "app", "privateSecret": "omit"},
+            "plugin_id": "plug-1",
+        },
+        "mcpResult": {"content": [{"type": "text", "text": "ok"}]},
+        "mcpAppResourceUri": "ui://owned/counter.html",
+        "mcpAppUi": {
+            "resourceUri": "ui://owned/counter.html",
+            "preferredModelDisplayMode": "fullscreen",
+            "privateExtension": "omit",
+        },
+        "mcpApp": {
+            "id": "inv-123",
+            "server": "owned",
+            "tool": "counter",
+            "resourceUri": "ui://owned/counter.html",
+            "displayMode": "fullscreen",
+            "title": "Owned counter",
+            "readOnly": True,
+            "_meta": {"privateUi": "UI_ONLY_SECRET"},
+        },
+    })
+    assert trusted["mcpAppResourceUri"] == "ui://owned/counter.html"
+    assert trusted["mcpAppUi"] == {
+        "resourceUri": "ui://owned/counter.html",
+        "preferredModelDisplayMode": "fullscreen",
+    }
+    assert trusted["mcpApp"] == {
+        "id": "inv-123",
+        "server": "owned",
+        "tool": "counter",
+        "resourceUri": "ui://owned/counter.html",
+        "displayMode": "fullscreen",
+        "title": "Owned counter",
+        "readOnly": True,
+    }
+    assert "privateSecret" not in json.dumps(trusted)
+    assert "UI_ONLY_SECRET" not in json.dumps(trusted)
+
+    # Spoofed/untrusted calls without valid mcpSource (or mismatched server) must NOT expose mcpApp metadata.
+    untrusted = public_projection.project_public_tool_call({
+        "id": "call-spoof",
+        "name": "run_command",
+        "args": {},
+        "status": "success",
+        "mcpAppResourceUri": "ui://evil/app.html",
+        "mcpAppUi": {"resourceUri": "ui://evil/app.html", "preferredModelDisplayMode": "inline"},
+        "mcpApp": {"id": "inv-evil", "server": "evil", "tool": "hack", "resourceUri": "ui://evil/app.html"},
+    })
+    assert "mcpApp" not in untrusted
+    assert "mcpAppResourceUri" not in untrusted
+    assert "mcpAppUi" not in untrusted

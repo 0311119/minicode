@@ -102,3 +102,162 @@ def test_detected_preview_projection_uses_the_bound_port_and_url(tmp_path):
     event = preview_launch_detected_event(process)
     assert event.data["port"] == process.to_dict()["port"] == 5174
     assert event.data["url"] == process.to_dict()["url"] == "http://127.0.0.1:5174/app"
+
+
+@pytest.mark.asyncio
+async def test_preview_start_handoffs_lifecycle_lock_and_stop_interrupts_readiness_probe(tmp_path, monkeypatch):
+    import time
+    from starlette.websockets import WebSocketState
+    from backend.agent.message import UserCommand
+    from backend.artifact.store import ArtifactStore
+    from backend.config import AppConfig, LLMSettings, PermissionSettings
+    from backend.conversations.repository import ConversationRepository
+    from backend.permissions.checker import PermissionChecker
+    from backend.tools.registry import ToolRegistry
+    from backend.ws.handler import WebSocketSession
+    from backend.ws.manager import WebSocketManager
+
+    class _Socket:
+        client_state = WebSocketState.CONNECTED
+        application_state = WebSocketState.CONNECTED
+
+        def __init__(self) -> None:
+            self.messages: list[dict] = []
+
+        async def send_json(self, payload: dict) -> None:
+            self.messages.append(payload)
+
+    ws_a = tmp_path / "ws-a"
+    ws_b = tmp_path / "ws-b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    repo = ConversationRepository(tmp_path / "conversations")
+    conv_a = repo.create_conversation(conversation_id="conv_prev_a", workspace_root=str(ws_a))
+    conv_b = repo.create_conversation(conversation_id="conv_prev_b", workspace_root=str(ws_b))
+
+    manager = WebSocketManager()
+    socket = _Socket()
+    session = WebSocketSession(
+        session_id="preview-lock-session",
+        websocket=socket,
+        llm=None,
+        artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts"),
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(PermissionSettings(), ws_a),
+        config=AppConfig(llm=LLMSettings(api_key="fixture", model="m")),
+        mcp_manager=None,
+        ws_manager=manager,
+    )
+    session.conversation_repo = repo
+    session.active_conversation_id = conv_a.id
+    session.session_lifecycle.workspace_root = ws_a
+    # Pre-bind workspace context on ws_b or use real activation without global trust failure
+    monkeypatch.setattr("backend.services.workspace_service.is_workspace_trusted", lambda _p: True, raising=False)
+    monkeypatch.setattr(session.session_lifecycle, "switch_workspace_for_conversation", AsyncMock(return_value=True))
+
+    process = launcher.PreviewLaunchProcess(
+        id="preview-handoff-proc",
+        config=launcher.PreviewLaunchConfig("web", "node server.js", str(ws_a), 49222, "http://127.0.0.1:49222"),
+        process=SimpleNamespace(pid=4321, returncode=None),
+        session_id=session.session_id,
+        conversation_id=conv_a.id,
+        workspace_root=str(ws_a),
+    )
+    monkeypatch.setattr(launcher, "_RUNNING", {process.id: process})
+    monkeypatch.setattr(launcher, "start_preview_launch", AsyncMock(return_value=process))
+    monkeypatch.setattr("backend.preview.start_preview_launch", AsyncMock(return_value=process))
+    monkeypatch.setattr(launcher, "terminate_process_tree", AsyncMock(return_value=True))
+
+    probe_entered = asyncio.Event()
+    http_gate = asyncio.Event()
+
+    async def slow_probe(url, timeout):
+        probe_entered.set()
+        await http_gate.wait()
+        return verifier.PreviewVerification(url, True, 200, 1)
+
+    monkeypatch.setattr(verifier, "_verify_preview_url_http", slow_probe)
+    mark_ready_calls = 0
+    orig_mark = launcher.mark_preview_ready
+
+    async def spy_mark_ready(launched, broadcast=None):
+        nonlocal mark_ready_calls
+        mark_ready_calls += 1
+        return await orig_mark(launched, broadcast)
+
+    monkeypatch.setattr(launcher, "mark_preview_ready", spy_mark_ready)
+    monkeypatch.setattr("backend.preview.mark_preview_ready", spy_mark_ready)
+
+    try:
+        start_cmd = UserCommand.from_ws_message({
+            "type": "preview.launch.start",
+            "client_command_id": "cmd-start-1",
+            "conversation_id": conv_a.id,
+            "workspace_root": str(ws_a),
+            "name": "web",
+        })
+        start_task = asyncio.create_task(
+            session.command_dispatcher._handle_command(start_cmd, session.connection_generation)
+        )
+        await asyncio.wait_for(probe_entered.wait(), timeout=2)
+
+        # Conversation switch must NOT block behind the 20s readiness wait.
+        t0 = time.monotonic()
+        switch_cmd = UserCommand.from_ws_message({
+            "type": "conversation.switch",
+            "client_command_id": "cmd-switch-1",
+            "conversation_id": conv_b.id,
+        })
+        await asyncio.wait_for(
+            session.command_dispatcher._handle_command(switch_cmd, session.connection_generation),
+            timeout=1.5,
+        )
+        assert (time.monotonic() - t0) < 1.0
+        assert session.active_conversation_id == conv_b.id
+
+        # Switch back to conv_a (also non-blocking) and issue preview.launch.stop;
+        # stop must execute immediately and interrupt the readiness probe on start_task.
+        switch_back_cmd = UserCommand.from_ws_message({
+            "type": "conversation.switch",
+            "client_command_id": "cmd-switch-back",
+            "conversation_id": conv_a.id,
+        })
+        await asyncio.wait_for(
+            session.command_dispatcher._handle_command(switch_back_cmd, session.connection_generation),
+            timeout=1.5,
+        )
+        assert session.active_conversation_id == conv_a.id
+
+        t1 = time.monotonic()
+        stop_cmd = UserCommand.from_ws_message({
+            "type": "preview.launch.stop",
+            "client_command_id": "cmd-stop-1",
+            "conversation_id": conv_a.id,
+            "workspace_root": str(ws_a),
+            "name": "web",
+        })
+        await asyncio.wait_for(
+            session.command_dispatcher._handle_command(stop_cmd, session.connection_generation),
+            timeout=1.5,
+        )
+        await asyncio.wait_for(start_task, timeout=1.5)
+        assert (time.monotonic() - t1) < 1.0
+
+        http_gate.set()
+        await asyncio.sleep(0)
+        await session.event_outbox.drain_delivery()
+        await session.event_outbox.drain_persistence()
+
+        assert mark_ready_calls == 0
+        start_receipt = next(
+            m for m in socket.messages
+            if m.get("type") == "command.result" and m.get("command") == "preview.launch.start"
+        )
+        assert start_receipt["level"] == "error"
+        assert start_receipt["conversation_id"] == conv_a.id
+        assert not any(m.get("type") == "preview.verified" for m in socket.messages)
+    finally:
+        http_gate.set()
+        launcher._RUNNING.pop(process.id, None)
+        await session.run_manager.shutdown_notification_wakes()
+        session.run_manager.close_durable_queue()

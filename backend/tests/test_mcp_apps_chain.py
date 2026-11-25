@@ -109,7 +109,7 @@ async def test_child_receipt_is_read_only_and_resource_capabilities_are_exact(tm
 
     monkeypatch.delenv("MINICODE_RUNTIME_TOKEN", raising=False)
     manager, runtime, _, result = await owned_invocation(tmp_path, read_only=True)
-    monkeypatch.setattr(_state, "bootstrap", SimpleNamespace(mcp_apps=runtime))
+    monkeypatch.setattr(_state, "bootstrap", SimpleNamespace(mcp_apps=runtime, task_scheduler=None))
     receipt = result.runtime_metadata["mcp_app_receipt"]
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app, client=("127.0.0.1", 34567)), base_url="http://127.0.0.1:8787") as client:
@@ -333,3 +333,334 @@ async def test_app_server_elicitation_uses_registered_thread_owner_after_model_t
         assert len(session.prompts) == 1
     finally:
         await apps.aclose()
+
+
+@pytest.mark.asyncio
+async def test_turn_state_repository_roundtrip_retains_mcp_app_entry_for_reopen(tmp_path):
+    from backend.agent.turn_state import AgentTurnState
+    from backend.conversations.public_projection import project_public_transcript_message
+    from backend.conversations.repository import ConversationRepository
+
+    repo = ConversationRepository(tmp_path / "conversations")
+    conv = repo.create_conversation(workspace_root=str(tmp_path))
+    manager, runtime, _, result = await owned_invocation(
+        tmp_path,
+        conversation_id=conv.id,
+        store_id=repo.store_instance_id(),
+    )
+    await manager.stop_all()
+    try:
+        receipt = result.runtime_metadata["mcp_app_receipt"]
+        turn_state = AgentTurnState(now_ms=lambda: 1000)
+        turn_state.record_tool_call({
+            "id": "actual-call",
+            "name": "mcp__owned__counter",
+            "args": {"value": 7},
+        })
+        meta = result.runtime_metadata
+        turn_state.record_tool_result({
+            "id": "actual-call",
+            "tool_call_id": "actual-call",
+            "tool_name": "mcp__owned__counter",
+            "summary": result.content,
+            "status": "success",
+            "mcp_source": meta["mcp_source"],
+            "mcp_result": result.mcp_result,
+            **receipt.public_fields(),
+        })
+        snapshot = turn_state.finalize(terminal_status="completed")
+        message_payload = {
+            "id": "ast-app-1",
+            "role": "assistant",
+            "content": "Counter rendered.",
+            "turn_id": "turn-app-1",
+            "tool_calls": list(snapshot.tool_calls),
+            "blocks": [*snapshot.blocks, {"type": "text", "content": "Counter rendered.", "source": "model_final"}],
+        }
+        repo.append_transcript_message(conv.id, message_payload)
+        reloaded = repo.get_conversation(conv.id)
+        projected = project_public_transcript_message(reloaded.transcript[-1])
+        tool_rec = projected["tool_calls"][0]
+        block_rec = next(b["record"] for b in projected["blocks"] if b.get("type") == "tool_call")
+        for rec in (tool_rec, block_rec):
+            assert rec["mcpApp"]["id"] == receipt.invocation_id
+            assert rec["mcpApp"]["server"] == "owned"
+            assert rec["mcpApp"]["tool"] == "counter"
+            assert rec["mcpAppResourceUri"] == URI
+            assert "UI_ONLY_SECRET" not in json.dumps(rec)
+        reopened = await runtime.open(receipt.invocation_id, conv.id)
+        assert reopened["toolInput"] == {"value": 7}
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_close_conversation_blocks_new_admissions_and_fences_conversation_delete_until_settled(tmp_path):
+    from backend.conversations.repository import ConversationRepository
+
+    repo = ConversationRepository(tmp_path / "conversations")
+    conv = repo.create_conversation(workspace_root=str(tmp_path))
+    store_id = repo.store_instance_id()
+    manager, runtime, context, result = await owned_invocation(
+        tmp_path,
+        conversation_id=conv.id,
+        store_id=store_id,
+    )
+    await manager.stop_all()
+    app = result.runtime_metadata["mcp_app_receipt"]
+    view = await runtime.open(app.invocation_id, conv.id)
+    frame = await runtime.request(app.invocation_id, conv.id, view["viewId"], "tools/list", {})
+    assert frame["tools"]
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    client = runtime.invocations[app.invocation_id].client
+    orig_call_tool = client.call_tool
+
+    async def shielded_slow_call(*args, **kwargs):
+        entered.set()
+        while not release.is_set():
+            try:
+                await asyncio.shield(release.wait())
+            except asyncio.CancelledError:
+                continue
+        return await orig_call_tool(*args, **kwargs)
+
+    client.call_tool = shielded_slow_call
+    try:
+        in_flight = asyncio.create_task(
+            runtime.request(app.invocation_id, conv.id, view["viewId"], "tools/call", {"name": "app_only", "arguments": {"value": 1}})
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2)
+
+        # close_conversation with bounded timeout must reject new admissions immediately
+        # and fail with TimeoutError if the in-flight request refuses cancellation.
+        with pytest.raises(TimeoutError):
+            await runtime.close_conversation(store_id, conv.id, timeout=0.05)
+
+        for blocked in (
+            runtime.open(app.invocation_id, conv.id),
+            runtime.request(app.invocation_id, conv.id, view["viewId"], "tools/call", {"name": "app_only", "arguments": {"value": 2}}),
+        ):
+            with pytest.raises(MCPAppError) as err:
+                await blocked
+            assert err.value.status == 410 and err.value.code == "source_unavailable"
+        with pytest.raises(MCPAppError) as frame_err:
+            runtime.frame(view["frameToken"], f"mcp-app-{runtime.invocations[app.invocation_id].origin_key}.localhost")
+        assert frame_err.value.status == 404
+
+        release.set()
+        await asyncio.gather(in_flight, return_exceptions=True)
+        await runtime.close_conversation(store_id, conv.id, timeout=1.0)
+        assert not runtime.invocations
+    finally:
+        release.set()
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ws_delete_and_archive_abort_before_persistence_when_mcp_app_request_cannot_settle(tmp_path, monkeypatch):
+    from starlette.websockets import WebSocketState
+    from backend.api import _state
+    from backend.artifact.store import ArtifactStore
+    from backend.config import AppConfig, LLMSettings, PermissionSettings
+    from backend.conversations.repository import ConversationRepository
+    from backend.permissions.checker import PermissionChecker
+    from backend.ws.handler import WebSocketSession
+    from backend.ws.handlers import conversation as conv_handlers
+    from backend.ws.manager import WebSocketManager
+
+    class _Socket:
+        client_state = WebSocketState.CONNECTED
+        application_state = WebSocketState.CONNECTED
+
+        def __init__(self) -> None:
+            self.messages: list[dict] = []
+
+        async def send_json(self, payload: dict) -> None:
+            self.messages.append(payload)
+
+    repo = ConversationRepository(tmp_path / "conversations")
+    conv = repo.create_conversation(workspace_root=str(tmp_path))
+    store_id = repo.store_instance_id()
+    manager, runtime, _, result = await owned_invocation(
+        tmp_path,
+        conversation_id=conv.id,
+        store_id=store_id,
+    )
+    await manager.stop_all()
+    monkeypatch.setattr(_state, "bootstrap", SimpleNamespace(mcp_apps=runtime, task_scheduler=None, get_mcp_manager_for_workspace=lambda _ws=None: None))
+    monkeypatch.setattr(conv_handlers, "CANCELLATION_DRAIN_TIMEOUT_SECONDS", 0.05)
+
+    app = result.runtime_metadata["mcp_app_receipt"]
+    view = await runtime.open(app.invocation_id, conv.id)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    client = runtime.invocations[app.invocation_id].client
+    orig_call_tool = client.call_tool
+
+    async def shielded_call(*args, **kwargs):
+        entered.set()
+        while not release.is_set():
+            try:
+                await asyncio.shield(release.wait())
+            except asyncio.CancelledError:
+                continue
+        return await orig_call_tool(*args, **kwargs)
+
+    client.call_tool = shielded_call
+    ws_manager = WebSocketManager()
+    socket = _Socket()
+    session = WebSocketSession(
+        session_id="ws-mcp-close-session",
+        websocket=socket,
+        llm=None,
+        artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts"),
+        tool_registry=SimpleNamespace(build_snapshot=lambda: {}),
+        permission_checker=PermissionChecker(PermissionSettings(), tmp_path),
+        config=AppConfig(llm=LLMSettings(api_key="fixture", model="m")),
+        mcp_manager=None,
+        ws_manager=ws_manager,
+    )
+    session.conversation_repo = repo
+    session.active_conversation_id = conv.id
+    session.session_lifecycle.workspace_root = tmp_path
+
+    in_flight = asyncio.create_task(
+        runtime.request(app.invocation_id, conv.id, view["viewId"], "tools/call", {"name": "app_only", "arguments": {"value": 9}})
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+
+        # Archive refuses before mutating repository.
+        await conv_handlers.handle_conversation_archive(session, {"conversation_id": conv.id})
+        await session.event_outbox.drain_delivery()
+        arch_err = next(m for m in socket.messages if m.get("type") == "command.result" and m.get("command") == "conversation.archive")
+        assert arch_err["level"] == "error" and arch_err["data"]["reason"] == "mcp_app_active"
+        assert repo.get_conversation(conv.id).archived is False
+
+        # Delete refuses before tombstoning repository.
+        socket.messages.clear()
+        await conv_handlers.handle_conversation_delete(session, {"conversation_id": conv.id})
+        while session.command_dispatcher.command_tasks or session.command_dispatcher.execution_command_tasks or ws_manager._conversation_delete_tasks:
+            await asyncio.sleep(0.01)
+        await session.event_outbox.drain_delivery()
+        del_err = next(m for m in socket.messages if m.get("type") == "command.result" and m.get("command") == "conversation.delete")
+        assert del_err["level"] == "error" and del_err["data"]["reason"] == "mcp_app_active"
+        assert repo.get_conversation(conv.id) is not None
+
+        # Once settled, deletion converges and succeeds.
+        release.set()
+        await asyncio.gather(in_flight, return_exceptions=True)
+        socket.messages.clear()
+        await conv_handlers.handle_conversation_delete(session, {"conversation_id": conv.id})
+        while session.command_dispatcher.command_tasks or session.command_dispatcher.execution_command_tasks or ws_manager._conversation_delete_tasks:
+            await asyncio.sleep(0.01)
+        await session.event_outbox.drain_delivery()
+        del_ok = next(m for m in socket.messages if m.get("type") == "command.result" and m.get("command") == "conversation.delete")
+        assert del_ok["level"] == "success" and del_ok["data"]["deleted"] is True
+        assert repo.get_conversation(conv.id) is None
+    finally:
+        release.set()
+        in_flight.cancel()
+        await asyncio.gather(in_flight, return_exceptions=True)
+        await runtime.aclose()
+        await session.run_manager.shutdown_notification_wakes()
+        session.run_manager.close_durable_queue()
+
+
+@pytest.mark.asyncio
+async def test_cold_restart_reopens_persisted_mcp_app_without_replaying_tool_and_rejects_changed_source(tmp_path):
+    from backend.conversations.repository import ConversationRepository
+
+    repo = ConversationRepository(tmp_path / "conversations")
+    conv = repo.create_conversation(workspace_root=str(tmp_path))
+    store_id = repo.store_instance_id()
+    peer_log = tmp_path / "peer.jsonl"
+
+    # Process 1: invoke tool once, set widget state, persist sidecar, and tear down.
+    mgr1 = MCPServerManager(config_path=tmp_path / "mcp.json", workspace_root=tmp_path)
+    cfg1 = MCPServerConfig("owned", command=sys.executable, args=["-u", str(PEER), str(peer_log)])
+    await mgr1.start_server(cfg1)
+    rt1 = MCPAppRuntime(repository_resolver=lambda _: repo, manager_resolver=lambda _: None)
+    reg1 = ToolRegistry()
+    MCPToolRegistry(reg1, mcp_manager=mgr1).register_server_tools("owned", mgr1.get_all_tools()["owned"], mgr1.get_client("owned"))
+    ctx1 = ToolExecutionContext(
+        PermissionContext(mode="bypass"),
+        workspace_root=tmp_path,
+        conversation_id=conv.id,
+        tool_call_id="cold-call-1",
+        metadata={"conversation_store_id": store_id},
+        run_context=RunContext(mcp_app_runtime=rt1, mcp_manager=mgr1, conversation_repository=repo),
+        sandbox_policy=SandboxPolicy(disable_os_sandbox=True, workspace_root=tmp_path),
+    )
+    res1 = await reg1.get_tool("mcp__owned__counter").execute({"value": 42}, context=ctx1)
+    assert not res1.is_error
+    receipt = res1.runtime_metadata["mcp_app_receipt"]
+    view1 = await rt1.open(receipt.invocation_id, conv.id)
+    await rt1.request(receipt.invocation_id, conv.id, view1["viewId"], "ui/legacy/set-widget-state", {"state": {"tab": "persisted"}})
+    await rt1.aclose()
+    await mgr1.stop_all()
+
+    calls_before = [json.loads(line) for line in peer_log.read_text(encoding="utf-8").splitlines() if json.loads(line).get("method") == "tools/call"]
+    assert len(calls_before) == 1
+
+    # Process 2: empty in-memory MCPAppRuntime recovers persisted receipt safely without re-calling counter.
+    mgr2 = MCPServerManager(
+        config_path=tmp_path / "mcp.json",
+        workspace_root=tmp_path,
+        runtime_configs=(MCPServerConfig("owned", command=sys.executable, args=["-u", str(PEER), str(peer_log)]),),
+    )
+    await mgr2.start_all()
+    async def resolve_mgr2(_ws):
+        return mgr2
+    rt2 = MCPAppRuntime(repository_resolver=lambda _: repo, manager_resolver=resolve_mgr2)
+    try:
+        assert not rt2.invocations
+        reopened = await rt2.open(receipt.invocation_id, conv.id)
+        assert reopened["toolInput"] == {"value": 42}
+        assert reopened["toolResult"]["structuredContent"]["value"] == 42
+        assert reopened["widgetState"] == {"tab": "persisted"}
+        invocation_obj, _ = rt2.frame(reopened["frameToken"], reopened["hostname"])
+        assert "Owned MCP counter" in invocation_obj.resource.html
+        calls_after = [json.loads(line) for line in peer_log.read_text(encoding="utf-8").splitlines() if json.loads(line).get("method") == "tools/call"]
+        assert len(calls_after) == 1, "Cold reopen must never replay the original tool call"
+    finally:
+        await rt2.aclose()
+        await mgr2.stop_all()
+
+    # Changed server configuration/account must be rejected with 409 source_changed instead of silently rebinding.
+    mgr3 = MCPServerManager(
+        config_path=tmp_path / "mcp.json",
+        workspace_root=tmp_path,
+        runtime_configs=(MCPServerConfig("owned", command=sys.executable, args=["-u", str(PEER), str(peer_log)], env={"ACCOUNT": "other"}),),
+    )
+    await mgr3.start_all()
+    rt3 = MCPAppRuntime(repository_resolver=lambda _: repo, manager_resolver=lambda _ws: asyncio.sleep(0, result=mgr3))
+    try:
+        with pytest.raises(MCPAppError) as changed_err:
+            await rt3.open(receipt.invocation_id, conv.id)
+        assert changed_err.value.status == 409 and changed_err.value.code == "source_changed"
+    finally:
+        await rt3.aclose()
+        await mgr3.stop_all()
+
+    # Archived and deleted conversations cannot cold-reopen, and delete cleans sidecar.
+    mgr4 = MCPServerManager(
+        config_path=tmp_path / "mcp.json",
+        workspace_root=tmp_path,
+        runtime_configs=(MCPServerConfig("owned", command=sys.executable, args=["-u", str(PEER), str(peer_log)]),),
+    )
+    await mgr4.start_all()
+    rt4 = MCPAppRuntime(repository_resolver=lambda _: repo, manager_resolver=lambda _ws: asyncio.sleep(0, result=mgr4))
+    try:
+        repo.set_archived(conv.id, True)
+        with pytest.raises(MCPAppError) as arch_err:
+            await rt4.open(receipt.invocation_id, conv.id)
+        assert arch_err.value.status == 410
+        assert repo.delete_conversation(conv.id)
+        from backend.mcp.app_runtime import MCPAppInvocationStore
+        assert not MCPAppInvocationStore(repo).path(conv.id).exists()
+    finally:
+        await rt4.aclose()
+        await mgr4.stop_all()
