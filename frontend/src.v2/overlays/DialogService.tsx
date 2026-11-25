@@ -8,6 +8,7 @@ interface ConfirmOptions {
   title?: string;
   titleContent?: ReactNode;
   message: ReactNode;
+  preview?: ReactNode;
   titleIcon?: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
@@ -103,6 +104,7 @@ const ConfirmDialog = ({
   title,
   titleContent,
   message,
+  preview,
   titleIcon,
   confirmLabel,
   cancelLabel,
@@ -117,6 +119,7 @@ const ConfirmDialog = ({
     <Backdrop label={title || tr("确认操作")} onDismiss={onDismiss ?? (() => onResult(false))}>
       {title && <div className="mc-service-dialog-title">{titleIcon}{titleContent ?? title}</div>}
       <div className="mc-service-dialog-message">{message}</div>
+      {preview && <div className="mc-service-dialog-preview">{preview}</div>}
       <div className="mc-service-dialog-actions">
         <button
           type="button"

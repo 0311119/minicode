@@ -42,6 +42,7 @@ import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { allowDebugMenu } from "../lib/desktop-debug";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { closeThreadAutomationEditor, useThreadAutomationEditors } from "../lib/automations-navigation";
+import { discardSideChatThread, findOwnedSideChatId, isSideChatUnsentDraftOnly } from "../chat/openSideChat";
 import { projectAgentViews } from "../lib/agent-view-model";
 import { mcpServerNeedsAttention } from "../lib/mcp-status";
 import { PanelSkeleton } from "./PanelSkeleton";
@@ -389,10 +390,39 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const addOpenTab = useCallback((tab: StackTab) => {
     setOpenTabIds((current) => current.includes(tab) ? current : [...current, tab]);
   }, [setOpenTabIds]);
+  const discardActiveSideChat = useCallback(async (): Promise<boolean> => {
+    const state = useAppStore.getState();
+    const ownedId = findOwnedSideChatId(state, state.workingDirectory, state.conversationId ?? undefined);
+    if (!ownedId) return true;
+    return discardSideChatThread(ownedId);
+  }, []);
+  const closeOpenTabRef = useRef<(tab: StackTab, dispose?: boolean) => void>(() => {});
   const closeOpenTab = useCallback((tab: StackTab, dispose = true) => {
     setTabMenu(null);
     const tabIndex = openTabIds.indexOf(tab);
     if (tabIndex < 0) return;
+    if (tab === "sidechat" && dispose) {
+      const state = useAppStore.getState();
+      const ownedId = findOwnedSideChatId(state, state.workingDirectory, state.conversationId ?? undefined);
+      if (ownedId && !isSideChatUnsentDraftOnly(ownedId, state)) {
+        const scope = tabScopeKeyRef.current;
+        void (async () => {
+          const closed = await discardSideChatThread(ownedId);
+          if (!closed) return;
+          if (tabScopeKeyRef.current !== scope) {
+            setTabsByScope((previous) => {
+              const current = previous[scope];
+              return current?.includes("sidechat")
+                ? { ...previous, [scope]: current.filter((id) => id !== "sidechat") }
+                : previous;
+            });
+            return;
+          }
+          closeOpenTabRef.current("sidechat", false);
+        })();
+        return;
+      }
+    }
     if (tab.startsWith("mcp-app:")) closeMcpAppPanel(tab.slice("mcp-app:".length));
     if (tab.startsWith("automation:")) closeThreadAutomationEditor(tab.slice("automation:".length));
     const requested = initialTab === undefined ? useAppStore.getState().rightStackTab : activeTab;
@@ -419,6 +449,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     if (initialTab === undefined && !panelWasOpen && useAppStore.getState().rightPanelOpen) toggleRightPanel();
     if (adjacent) scheduleTabActivation(adjacent.key);
   }, [activeTab, setActiveTab, setOpenTabIds, openTabIds, orderedTabs, tabById, closeSideChat, rightPanelOpen, toggleRightPanel, initialTab]);
+  closeOpenTabRef.current = closeOpenTab;
   const closeSharedTabs = async (keys: string[]) => {
     setTabMenu(null);
     const scope = tabScopeKey;
@@ -435,7 +466,20 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
         if (tab.panel.id.startsWith("file:")) useAppStore.getState().closeWorkspaceFileTab(tab.panel.id.slice(5));
         if (tab.panel.id.startsWith("mcp-app:")) closeMcpAppPanel(tab.panel.id.slice(8));
         if (tab.panel.id.startsWith("automation:")) closeThreadAutomationEditor(tab.panel.id.slice(11));
-        if (tab.panel.id === "sidechat") closeSideChat();
+        if (tab.panel.id === "sidechat") {
+          const closed = await discardActiveSideChat();
+          if (!closed) continue;
+          if (tabScopeKeyRef.current !== scope) {
+            setTabsByScope((previous) => {
+              const current = previous[scope];
+              return current?.includes("sidechat")
+                ? { ...previous, [scope]: current.filter((id) => id !== "sidechat") }
+                : previous;
+            });
+            return;
+          }
+          closeSideChat();
+        }
       }
       closedKeys.add(tab.key);
     }
@@ -545,7 +589,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     }
   }, [sideChatOpen, addOpenTab, setActiveTab]);
   useEffect(() => {
-    if (!sideChatOpen && openTabIds.includes("sidechat")) closeOpenTab("sidechat");
+    if (!sideChatOpen && openTabIds.includes("sidechat")) closeOpenTab("sidechat", false);
   }, [sideChatOpen, openTabIds, closeOpenTab]);
 
   useEffect(() => {

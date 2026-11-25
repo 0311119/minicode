@@ -30,4 +30,24 @@ describe("permission choice dialogs", () => {
     fireEvent.click(confirm);
     expect(await result).toBe(true);
   });
+
+  it("renders long replacement goal previews in the clamped preview slot without hiding action buttons", async () => {
+    const longPreview = ["BEGIN", ...Array.from({ length: 160 }, (_, idx) => `长😀 line ${idx}`), "END"].join("\n");
+    let result!: Promise<boolean>;
+    act(() => {
+      result = showConfirm({
+        title: "替换当前目标？",
+        message: "此操作会保留聊天，并用当前输入内容替换已保存的目标。",
+        preview: longPreview,
+        confirmLabel: "替换目标",
+        cancelLabel: "取消",
+      });
+    });
+    const preview = document.querySelector(".mc-service-dialog-preview");
+    expect(preview).toBeTruthy();
+    expect(preview?.textContent).toBe(longPreview);
+    expect(document.querySelector(".mc-service-dialog-message")?.textContent).toBe("此操作会保留聊天，并用当前输入内容替换已保存的目标。");
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(await result).toBe(false);
+  });
 });

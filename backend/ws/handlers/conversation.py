@@ -5449,8 +5449,54 @@ def _build_side_query_state(
             workspace_root=workspace_root,
             workspace_context=workspace_context,
         )
+
+    resolver = getattr(session, "permission_context_for_conversation", None)
+    active_permission = getattr(session, "permission_context", None)
+    default_source = (
+        str(getattr(active_permission, "source", "") or "context.side_query")
+        if getattr(active_permission, "conversation_id", "") == target.id
+        else "context.side_query"
+    )
+    permission_ctx = resolver(target, source=default_source) if callable(resolver) else None
+    mode = (
+        str(getattr(permission_ctx, "mode", "") or getattr(target, "permission_mode", "") or "confirm").strip()
+        or "confirm"
+    )
+    source = (
+        str(getattr(permission_ctx, "source", "") or ("runtime" if permission_ctx is None else "context.side_query")).strip()
+        or "runtime"
+    )
+    workspace_scope = (
+        str(getattr(permission_ctx, "workspace_scope", "") or ("project" if workspace_root is not None else "computer")).strip()
+        or "project"
+    )
+    if mode == "bypass":
+        file_system_type = "unrestricted"
+    elif mode == "plan":
+        file_system_type = "read_only"
+    elif workspace_root is not None:
+        file_system_type = "workspace"
+    else:
+        file_system_type = "computer"
+
+    environment = dict(state.prompt_context.get("environment") or {})
+    permission = dict(environment.get("permission") or {})
+    permission.update(
+        {
+            "mode": mode,
+            "source": source,
+            "workspace_scope": workspace_scope,
+            "file_system_type": file_system_type,
+        }
+    )
+    environment["permission"] = permission
+    state.prompt_context["environment"] = environment
+    state.prompt_context["permission_mode"] = mode
+    state.prompt_context["permission_source"] = source
+    state.prompt_context["workspace_scope"] = workspace_scope
+
     state.prompt_context["collaboration_mode"] = (
-        "plan" if getattr(target, "permission_mode", "confirm") == "plan" else "default"
+        "plan" if mode == "plan" or getattr(target, "agent_mode", "build") == "plan" else "default"
     )
     state.prompt_context["agent_mode"] = getattr(target, "agent_mode", "build")
     state.prompt_context["conversation_type"] = getattr(target, "conversation_type", "main")

@@ -664,3 +664,53 @@ it("materializes >4000 unicode goals to file from GoalPanel (inline at 4000 emoj
   expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
   reopened.unmount();
 });
+
+it("keeps long replacement previews separate from the confirmation message and submits full text", async () => {
+  wsState.current = { sessionId: "session-goal-replace" };
+  const longGoal = ["R29_LONG_OBJECTIVE_BEGIN", ...Array.from({ length: 160 }, () => "长😀 line with exact Unicode content"), "R29_LONG_OBJECTIVE_END"].join("\n");
+  useAppStore.setState({
+    goalMode: true,
+    activeGoal: { text: "Existing paused goal", status: "paused" },
+    draft: longGoal,
+  });
+
+  vi.mocked(showConfirm).mockResolvedValueOnce(false);
+  await submitComposerGoal(tr);
+  expect(showConfirm).toHaveBeenCalledWith(expect.objectContaining({
+    title: "替换当前目标？",
+    message: tr("此操作会保留聊天，并用当前输入内容替换已保存的目标。"),
+    preview: longGoal,
+    confirmLabel: "替换目标",
+    cancelLabel: "取消",
+  }));
+  expect(useAppStore.getState()).toMatchObject({ activeGoal: { text: "Existing paused goal", status: "paused" }, draft: longGoal });
+  expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+
+  let materializeCalled = false;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) as { objective?: string } : {};
+    if (url.includes("/api/goal-attachments/materialize")) {
+      materializeCalled = true;
+      expect(body.objective).toBe(longGoal);
+      return new Response(JSON.stringify({
+        objective: "Read /mock/goal-objective.md",
+        attachment_directory: "/mock",
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ plugins: [] }), { status: 200 });
+  }));
+
+  vi.mocked(showConfirm).mockResolvedValueOnce(true);
+  await submitComposerGoal(tr);
+  expect(materializeCalled).toBe(true);
+  expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: "conversation.goal.set",
+      conversation_id: owner,
+      action: "set",
+      text: "Read /mock/goal-objective.md",
+    }),
+    "goal",
+  );
+});

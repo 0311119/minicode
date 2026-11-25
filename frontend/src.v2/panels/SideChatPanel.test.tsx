@@ -625,4 +625,44 @@ describe("SideChatPanel server lifecycle", () => {
       useAppStore.setState({ reducedMotion: previousMotion, reducedMotionPreference: previousPref });
     }
   });
+
+  it("drops discarded side threads and allocates a fresh ephemeral conversation when reopened", async () => {
+    const { discardSideChatThread } = await import("../chat/openSideChat");
+    let resolveDelete!: (ok: boolean) => void;
+    mocks.deleteConversation.mockImplementationOnce(() => new Promise<boolean>((resolve) => { resolveDelete = resolve; }));
+
+    useAppStore.setState({ isConnected: true, conversationId: "main-reopen", workingDirectory: "C:/reopen-ws", composerDraftsReady: true });
+    render(<SideChatPanel active />);
+    await waitFor(() => expect(mocks.awaitResult).toHaveBeenCalled());
+    const firstId = useAppStore.getState().activeSideChatId!;
+    act(() => useAppStore.setState((state) => ({
+      sideChats: {
+        ...state.sideChats,
+        [firstId]: {
+          ...state.sideChats[firstId],
+          isStreaming: true,
+          draft: "blocked while closing",
+          messages: [{ id: "m1", role: "user", content: "hi", timestamp: 1, artifacts: [] }],
+        },
+      },
+    })));
+
+    const closing = discardSideChatThread(firstId);
+    // Submissions while closing must be ignored before deletion completes.
+    fireEvent.click(screen.getByRole("button", { name: "将消息加入队列" }));
+    expect(mocks.sendChatMessage).not.toHaveBeenCalled();
+
+    await waitFor(() => expect(mocks.deleteConversation).toHaveBeenCalledWith({
+      type: "conversation.delete",
+      conversation_id: firstId,
+    }));
+    await act(async () => resolveDelete(true));
+    expect(await closing).toBe(true);
+
+    await waitFor(() => {
+      const nextId = useAppStore.getState().activeSideChatId;
+      expect(nextId).toBeTruthy();
+      expect(nextId).not.toBe(firstId);
+    });
+  });
 });

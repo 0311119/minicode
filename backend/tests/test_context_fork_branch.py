@@ -889,3 +889,140 @@ def test_context_side_query_owner_config_memory_and_provider_isolation(tmp_path:
         assert repo.get_conversation(conv_b.id).to_dict() == conv_b.to_dict()
 
     asyncio.run(scenario())
+
+
+def test_context_side_query_preserves_target_plan_permission_across_last_agent_state_switch(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from types import SimpleNamespace
+    from backend import config_helpers
+    from backend.agent.state import AgentState
+    from backend.llm.base import LLMAdapter
+
+    home = tmp_path / "host-config"
+    home.mkdir()
+    settings_path = home / "settings.json"
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    monkeypatch.setattr(config_helpers, "STATE_ROOT", home)
+    monkeypatch.setattr(config_helpers, "SETTINGS_FILE", settings_path)
+    monkeypatch.setenv("MINICODE_SYSTEM_CONFIG_FILE", str(tmp_path / "absent-system.toml"))
+    monkeypatch.setenv("MINICODE_MANAGED_SETTINGS_DIR", str(managed))
+    monkeypatch.setenv("MINICODE_REQUIREMENTS_FILE", str(tmp_path / "absent-requirements.toml"))
+    monkeypatch.delenv("MINICODE_PROFILE", raising=False)
+    monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda path: str(tmp_path) in str(path))
+
+    settings_path.write_text(json.dumps({
+        "llm": {
+            "provider": "openai",
+            "openai": {
+                "base_url": "http://origin-plan.invalid/v1",
+                "model": "model-plan",
+                "available_models": ["model-plan"],
+                "api_key": "test-plan",
+            },
+        },
+    }), encoding="utf-8")
+
+    ws_a = tmp_path / "ws-plan"
+    ws_a.mkdir()
+
+    calls: list[dict] = []
+
+    class RecordingAdapter(LLMAdapter):
+        def __init__(self, provider: str, model: str) -> None:
+            self._settings = LLMSettings(provider=provider, model=model, api_key="test")
+
+        async def simple_chat(self, messages, **_kwargs):
+            return "unused"
+
+        async def compact_context(self, messages, **_kwargs):
+            return "unused"
+
+        async def side_query(self, messages, *, options, turn_context):
+            calls.append({
+                "messages": list(messages),
+                "tools": list(getattr(options, "tools", []) or []),
+                "turn_context": turn_context,
+            })
+            return "plan-side-ok"
+
+        async def stream_chat(self, *_args, **_kwargs):
+            if False:
+                yield None
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "backend.llm.model_registry.create_session_llm",
+        lambda config, model_override=None, provider_override=None, model_runtime=None: RecordingAdapter(
+            provider_override or config.llm.provider,
+            model_override or config.llm.model,
+        ),
+    )
+
+    repo = ConversationRepository(base_dir=tmp_path / "conversations")
+    ctx_a = ContextBuilder(token_budget=TokenBudget(), agent_settings=AgentSettings())
+    ctx_a.append_user("Initial plan chat")
+    conv_a = repo.create_conversation(
+        conversation_id="conv_plan_a",
+        workspace_root=str(ws_a),
+        permission_mode="plan",
+        model_selection={"provider": "openai", "model": "model-plan"},
+        context_snapshot=ctx_a.export_snapshot(),
+    )
+    conv_b = repo.create_conversation(
+        conversation_id="conv_confirm_b",
+        workspace_root=str(ws_a),
+        permission_mode="confirm",
+        model_selection={"provider": "openai", "model": "model-plan"},
+        context_snapshot=ContextBuilder(token_budget=TokenBudget(), agent_settings=AgentSettings()).export_snapshot(),
+    )
+
+    events: list[AgentEvent] = []
+
+    async def send_event(event: AgentEvent) -> None:
+        events.append(event)
+
+    session = _ready_session(
+        context_builder=ctx_a,
+        conversation_repo=repo,
+        active_conversation=conv_a,
+        active_conversation_id=conv_a.id,
+        send_event=send_event,
+        permission_context_for_conversation=lambda target, source="runtime": SimpleNamespace(
+            mode=getattr(target, "permission_mode", "confirm"),
+            source=source,
+            workspace_scope="project",
+        ),
+        permission_context=SimpleNamespace(conversation_id=conv_b.id, source="conversation.switch"),
+    )
+
+    # Simulate window having last_agent_state left over from conversation B (confirm/workspace) before returning to A (plan/read_only).
+    b_state = AgentState(user_message="B turn", conversation_id=conv_b.id, workspace_root=ws_a)
+    b_state.prompt_context["environment"] = {
+        "permission": {"mode": "confirm", "source": "user_message", "workspace_scope": "project", "file_system_type": "workspace"},
+    }
+    session.last_agent_state = b_state
+
+    async def scenario() -> None:
+        await handle_context_side_query(session, {"query": "Check A permission after B"})
+        assert events[-1].type == "context_side_query_result"
+        prompt_text = "\n".join(str(m.content) for m in calls[-1]["messages"])
+        assert '<permission_profile type="plan"' in prompt_text
+        assert '<file_system type="read_only"' in prompt_text
+        assert '<permission_profile type="confirm"' not in prompt_text
+        assert calls[-1]["tools"] == []
+
+        # Cold session with last_agent_state=None also emits A's authoritative plan/read_only environment.
+        session.last_agent_state = None
+        await handle_context_side_query(session, {"conversation_id": conv_a.id, "query": "Check cold A"})
+        cold_prompt = "\n".join(str(m.content) for m in calls[-1]["messages"])
+        assert '<permission_profile type="plan"' in cold_prompt
+        assert '<file_system type="read_only"' in cold_prompt
+
+        # Original conversations remain untouched.
+        assert repo.get_conversation(conv_a.id).to_dict() == conv_a.to_dict()
+        assert repo.get_conversation(conv_b.id).to_dict() == conv_b.to_dict()
+
+    asyncio.run(scenario())

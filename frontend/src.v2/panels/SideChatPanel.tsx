@@ -44,7 +44,15 @@ import { releasePreviewScope } from "../chat/previewRequestScope";
 import { hasLocalPendingPromptForConversation } from "../lib/pending-prompts";
 import { workspaceRootsEqual } from "../lib/workspace-path";
 import { useReplyViewport } from "../chat/useReplyViewport";
-import { newSideChatId } from "../chat/openSideChat";
+import {
+  clearSideChatCreatedOnServer,
+  clearSideChatCreatePromise,
+  isSideChatClosing,
+  isSideChatCreatedOnServer,
+  markSideChatCreatedOnServer,
+  newSideChatId,
+  registerSideChatCreatePromise,
+} from "../chat/openSideChat";
 import { hydrateMessages } from "../chat/transcriptHydration";
 import type { ConversationTranscriptMessage } from "../protocol/conversation-types";
 import "./SideChatPanel.css";
@@ -58,6 +66,13 @@ export const SideChatPanel = ({ active = true }: { active?: boolean }) => {
   const activeSideChatId = useAppStore((state) => state.activeSideChatId);
   const draftsReady = useAppStore(state => state.composerDraftsReady);
   const [owners, setOwners] = useState<SideChatOwner[]>([]);
+  useEffect(() => useAppStore.subscribe((state, previous) => {
+    if (state.sideChats === previous.sideChats) return;
+    setOwners((current) => {
+      const next = current.filter((owner) => Boolean(state.sideChats[owner.id]));
+      return next.length === current.length ? current : next;
+    });
+  }), []);
   useLayoutEffect(() => {
     if (!draftsReady || !active) return;
     const state = useAppStore.getState();
@@ -132,10 +147,18 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
   const [creationAttempt, setCreationAttempt] = useState(0);
 
   const cleanupServerConversation = () => {
-    const saved = useAppStore.getState().sideChats[id];
-    if (saved && (saved.draft || saved.attachments?.length || saved.contextRefs?.length || saved.selectedContext || saved.isStreaming)) return;
-    if (!createdOnServerRef.current || deleteRequestedRef.current) return;
+    if (isSideChatClosing(id)) return;
+    const state = useAppStore.getState();
+    const saved = state.sideChats[id];
+    const hasPending = hasLocalPendingPromptForConversation([
+      state.pendingApproval, ...state.approvalQueue, state.pendingAskUser, ...state.askUserQueue,
+      state.pendingDiffReview, ...state.diffReviewQueue,
+    ], id);
+    if (saved && (saved.draft || saved.attachments?.length || saved.contextRefs?.length || saved.selectedContext || saved.isStreaming || hasPending)) return;
+    if (!createdOnServerRef.current || !isSideChatCreatedOnServer(id) || deleteRequestedRef.current) return;
     deleteRequestedRef.current = true;
+    clearSideChatCreatedOnServer(id);
+    createdOnServerRef.current = false;
     void sendConversationDeleteCommand({
       type: "conversation.delete",
       conversation_id: id,
@@ -147,15 +170,20 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
     ensureSideChat(id, { workspaceRoot: workingDirectory, permissionMode, parentConversationId: owner.parentConversationId });
     return () => {
       mountedRef.current = false;
-      const saved = useAppStore.getState().sideChats[id];
-      if (saved && (saved.draft || saved.attachments?.length || saved.contextRefs?.length || saved.selectedContext || saved.isStreaming)) return;
+      if (isSideChatClosing(id)) return;
+      const state = useAppStore.getState();
+      const saved = state.sideChats[id];
+      const hasPending = hasLocalPendingPromptForConversation([
+        state.pendingApproval, ...state.approvalQueue, state.pendingAskUser, ...state.askUserQueue,
+        state.pendingDiffReview, ...state.diffReviewQueue,
+      ], id);
+      if (saved && (saved.draft || saved.attachments?.length || saved.contextRefs?.length || saved.selectedContext || saved.isStreaming || hasPending)) return;
       for (const attachment of useAppStore.getState().sideChats[id]?.attachments ?? []) {
         cancelComposerUpload(attachment.id);
         if (attachment.dataUrl?.startsWith("blob:")) URL.revokeObjectURL?.(attachment.dataUrl);
       }
       cleanupServerConversation();
       releasePreviewScope(id);
-      const state = useAppStore.getState();
       if (state.previewOwnerConversationId === id) {
         state.restorePreviewState(state.conversationId || undefined);
       }
@@ -165,9 +193,10 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
   }, [id]);
 
   useEffect(() => {
-    if (!isConnected || createdOnServerRef.current || createInFlightRef.current) return;
+    if (!isConnected || createdOnServerRef.current || createInFlightRef.current || isSideChatClosing(id)) return;
     setCreationError("");
-    const create = async () => {
+    let create!: Promise<void>;
+    create = (async () => {
       try {
         const result = await sendClientCommandAwaitResult({
           type: "conversation.create",
@@ -195,18 +224,21 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
           });
         }
         createdOnServerRef.current = true;
-        if (mountedRef.current) {
+        markSideChatCreatedOnServer(id);
+        if (mountedRef.current && !isSideChatClosing(id)) {
           setServerReady(true);
-        } else {
+        } else if (!isSideChatClosing(id)) {
           cleanupServerConversation();
         }
       } catch (error) {
         if (mountedRef.current) setCreationError(error instanceof Error ? error.message : String(error));
-      } finally {
-        createInFlightRef.current = null;
       }
-    };
-    createInFlightRef.current = create();
+    })().finally(() => {
+      clearSideChatCreatePromise(id, create);
+      createInFlightRef.current = null;
+    });
+    registerSideChatCreatePromise(id, create);
+    createInFlightRef.current = create;
   }, [id, isConnected, workingDirectory, permissionMode, creationAttempt]);
 
   const listRef = useRef<HTMLDivElement>(null);
@@ -249,6 +281,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
   const submit = () => submitWithBehavior(useAppStore.getState().followUpBehavior);
   const submitAlternateFollowUp = () => submitWithBehavior(useAppStore.getState().followUpBehavior === "queue" ? "steer" : "queue");
   const submitWithBehavior = async (busyBehavior: FollowUpBehavior) => {
+    if (isSideChatClosing(id)) return;
     const expectedTurnId = busyBehavior === "steer" ? captureSteerTurnId(useAppStore.getState(), id) : undefined;
     const content = hasRichComposerContent(thread?.richDraft, thread?.draft) ? thread!.draft.trim() : "";
     if (!thread || submitting || waitingForInput || !isConnected || !serverReady) return;

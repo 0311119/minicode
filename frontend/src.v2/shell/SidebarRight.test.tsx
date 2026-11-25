@@ -2387,4 +2387,87 @@ describe("SidebarRight diagnostics", () => {
     act(() => notifyTabResize());
     expect(scrollIntoViewMock).not.toHaveBeenCalled();
   });
+
+  it("interrupts, waits for backend deletion, clears pending prompts, and supports retry when closing a running or approval-blocked side chat", async () => {
+    deleteConversationMock.mockClear();
+    sendClientCommandMock.mockClear();
+
+    const sideId = "side-running-close";
+    const mainApproval = {
+      requestId: "req-main", conversationId: "main-owner", turnId: "main-turn",
+      toolName: "run_command", args: { command: "echo main" },
+    };
+    const sideApproval = {
+      requestId: "req-side", conversationId: sideId, turnId: "side-turn",
+      toolName: "write_file", args: { path: "after-closed-side.txt" },
+    };
+
+    let finishDelete!: (ok: boolean) => void;
+    deleteConversationMock
+      .mockImplementationOnce(async () => false)
+      .mockImplementationOnce(() => new Promise<boolean>((resolve) => { finishDelete = resolve; }));
+
+    useAppStore.setState({
+      isConnected: true,
+      conversationId: "main-owner",
+      workingDirectory: "/workspace/side-close",
+      rightPanelOpen: true,
+      rightStackTab: "sidechat",
+      sideChatOpen: true,
+      activeSideChatId: sideId,
+      pendingApproval: sideApproval,
+      approvalQueue: [mainApproval],
+      sideChats: {
+        [sideId]: {
+          id: sideId,
+          workspaceRoot: "/workspace/side-close",
+          parentConversationId: "main-owner",
+          isStreaming: true,
+          draft: "",
+          messages: [
+            { id: "u1", role: "user", content: "Write file after pause", timestamp: 1, artifacts: [] },
+            { id: "a1", role: "assistant", content: "", timestamp: 2, artifacts: [], isStreaming: true, turnId: "side-turn" },
+          ],
+          attachments: [],
+          contextRefs: [],
+          permissionMode: "confirm",
+        },
+      },
+    });
+
+    render(<SidebarRight />);
+    expect(await screen.findByRole("tab", { name: "打开侧边聊天" })).toBeTruthy();
+
+    // Collapsing the right sidebar or switching tabs preserves running side chat without interrupt or deletion.
+    fireEvent.click(screen.getByRole("button", { name: "关闭右侧栏" }));
+    expect(deleteConversationMock).not.toHaveBeenCalled();
+    expect(sendClientCommandMock).not.toHaveBeenCalled();
+    act(() => useAppStore.getState().toggleSideChat());
+    expect(useAppStore.getState().sideChats[sideId]?.isStreaming).toBe(true);
+
+    // 1. Failed deletion keeps the sidechat tab open and retains approval/thread so user can retry.
+    fireEvent.click(screen.getByRole("button", { name: "关闭侧边聊天标签页" }));
+    await waitFor(() => expect(deleteConversationMock).toHaveBeenCalledTimes(1));
+    expect(sendClientCommandMock).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "interrupt", conversation_id: sideId, turn_id: "side-turn", message_id: "a1" }),
+      { silent: true },
+    );
+    expect(screen.getByRole("tab", { name: "打开侧边聊天" })).toBeTruthy();
+    expect(useAppStore.getState().sideChatOpen).toBe(true);
+    expect(useAppStore.getState().sideChats[sideId]).toBeTruthy();
+    expect(useAppStore.getState().pendingApproval?.requestId).toBe("req-side");
+
+    // 2. Retry stays held open until deletion resolves true; then removes tab, thread, and side approval only.
+    fireEvent.click(screen.getByRole("button", { name: "关闭侧边聊天标签页" }));
+    await waitFor(() => expect(deleteConversationMock).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("tab", { name: "打开侧边聊天" })).toBeTruthy();
+
+    await act(async () => finishDelete(true));
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "打开侧边聊天" })).toBeNull());
+    expect(useAppStore.getState().sideChatOpen).toBe(false);
+    expect(useAppStore.getState().activeSideChatId).toBeNull();
+    expect(useAppStore.getState().sideChats[sideId]).toBeUndefined();
+    expect(useAppStore.getState().pendingApproval?.requestId).toBe("req-main");
+    expect(useAppStore.getState().approvalQueue).toEqual([]);
+  });
 });

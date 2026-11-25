@@ -471,7 +471,8 @@ export async function submitComposerGoal(tr: Translate) {
     const preview = objectiveText || consumableAttachments.map(item => item.name).join(", ");
     if (!await showConfirm({
       title: tr("替换当前目标？"),
-      message: `${tr("此操作会保留聊天，并用当前输入内容替换已保存的目标。")}\n\n${preview}`,
+      message: tr("此操作会保留聊天，并用当前输入内容替换已保存的目标。"),
+      preview,
       confirmLabel: tr("替换目标"),
       cancelLabel: tr("取消"),
     })) return;
