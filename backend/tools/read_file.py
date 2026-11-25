@@ -21,6 +21,7 @@ from backend.tools.file_tools_common import (
     READ_FILE_MAX_BYTES,
     READ_FILE_MAX_LINES,
     _add_line_numbers,
+    _count_physical_lines,
     _path_arg,
     _read_text_range,
     content_hash,
@@ -248,6 +249,7 @@ class ReadFileTool(BaseTool):
 
         line_offset = start_line - 1 if has_line_range else 0
         full_file_hash = ""
+        full_content: str | None = None
         if has_line_range and end_line is not None and end_line < start_line:
             return self._error_result("end_line must be greater than or equal to start_line")
         try:
@@ -314,7 +316,7 @@ class ReadFileTool(BaseTool):
 
         # Apply MiniCode's bounded line/UTF-8-byte contract before display numbering.
         file_hash = content_hash(content)
-        returned_line_count = len(content.splitlines())
+        returned_line_count = _count_physical_lines(content)
         returned_start_line = (line_offset + 1) if line_offset else 1
         returned_end_line = returned_start_line + returned_line_count - 1
 
@@ -337,7 +339,31 @@ class ReadFileTool(BaseTool):
             seen.pop(path_key, None)
             seen[path_key] = file_hash
 
-        numbered = _add_line_numbers(content, start_line=(line_offset + 1) if line_offset else 1)
+        hash_label = "range_hash" if has_line_range else "content_hash"
+        hash_lines = [f"[{hash_label}: {file_hash}]"]
+        if has_line_range and write_safe_hash:
+            hash_lines.append(f"[content_hash: {write_safe_hash}; write-safe full-file version]")
+        elif has_line_range:
+            hash_lines.append("[range only; a write-safe full-file content_hash was unavailable]")
+
+        if returned_line_count == 0:
+            if has_line_range:
+                if full_content is not None:
+                    total_lines = _count_physical_lines(full_content)
+                    empty_notice = (
+                        f"[No lines in requested range: start_line={returned_start_line} "
+                        f"exceeds end of file ({total_lines} lines).]"
+                    )
+                else:
+                    empty_notice = (
+                        f"[No lines in requested range: start_line={returned_start_line} "
+                        "is beyond end of file.]"
+                    )
+            else:
+                empty_notice = "[Empty file]"
+            return self._success_result(f"{empty_notice}\n\n" + "\n".join(hash_lines))
+
+        numbered = _add_line_numbers(content, start_line=returned_start_line)
         from backend.tools.base import truncate_text_head
 
         truncation = truncate_text_head(
@@ -345,12 +371,6 @@ class ReadFileTool(BaseTool):
             max_lines=READ_FILE_MAX_LINES,
             max_bytes=READ_FILE_MAX_BYTES,
         )
-        hash_label = "range_hash" if has_line_range else "content_hash"
-        hash_lines = [f"[{hash_label}: {file_hash}]"]
-        if has_line_range and write_safe_hash:
-            hash_lines.append(f"[content_hash: {write_safe_hash}; write-safe full-file version]")
-        elif has_line_range:
-            hash_lines.append("[range only; a write-safe full-file content_hash was unavailable]")
 
         if not truncation.truncated:
             return self._success_result(f"{numbered}\n\n" + "\n".join(hash_lines))

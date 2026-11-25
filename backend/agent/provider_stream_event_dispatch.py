@@ -92,6 +92,8 @@ async def dispatch_provider_event(
         if (tool := tool_registry.get_tool(call.name)) is not None and tool.private_model_only
     )
     if raw_event and isinstance(raw_event, dict):
+        from backend.agent.provider_event_projection import bound_stream_event_data
+
         raw_event = public_provider_trace(raw_event, stream_state.private_tool_call_ids)
         provider_name = type(llm).__name__.replace("Adapter", "").lower()
         yield AgentEvent.stream_event(
@@ -99,7 +101,7 @@ async def dispatch_provider_event(
             event_type=(
                 event.type.value if hasattr(event.type, "value") else str(event.type)
             ),
-            data=dict(raw_event),
+            data=bound_stream_event_data(dict(raw_event)),
             sdk_only=True,
         )
     if tool_context.cancel_event is not None and tool_context.cancel_event.is_set():

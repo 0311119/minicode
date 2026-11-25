@@ -646,3 +646,147 @@ def test_safe_request_summary_flags_turn_aborted_without_copying_text():
 
     assert summary["turn_aborted_marker_present"] is True
     assert "interrupted the previous turn" not in str(summary)
+
+
+def test_tool_argument_bridge_event_bounds_oversized_and_cumulative_args_without_truncating_live_calls():
+    import pytest
+    from backend.agent.loop_process_events import model_process_text_event
+    from backend.agent.message import AgentEvent
+    from backend.agent.provider_event_projection import (
+        ProviderProjectionResult,
+        bound_stream_event_data,
+        project_non_text_provider_event,
+    )
+    from backend.agent.provider_stream_event_dispatch import dispatch_provider_event
+    from backend.agent.stream_attempt import ProviderTextItem, StreamAttemptState, StreamTextState
+    from backend.agent.tool_stream_tracker import StreamingToolTracker
+    from backend.conversations.public_projection import project_public_tool_call
+    from backend.llm.base import ToolCallDeltaEvent, ToolCallEvent, ToolCallStartEvent
+    from backend.permissions.context import PermissionContext, ToolExecutionContext
+    from backend.tools.registry import ToolRegistry
+
+    huge_patch = "*** Begin Patch\n*** Add File: giant.txt\n+" + ("X" * 350_000) + "\n*** End Patch"
+
+    async def collect_projection(events, *, with_commentary: bool = False):
+        stream_state = StreamAttemptState()
+        stream_text = StreamTextState(iteration_id="iter:1")
+        tracker = StreamingToolTracker()
+        registry = ToolRegistry()
+        ctx = ToolExecutionContext(permission=PermissionContext(mode="bypass"))
+        emitted = []
+        if with_commentary:
+            text_item = ProviderTextItem(["Applying large patch."])
+            started = stream_text.start_agent_message(source="commentary", text_item=text_item)
+            if started:
+                emitted.append(started)
+            emitted.extend(
+                stream_text.project_agent_message_delta(
+                    "Applying large patch.",
+                    text_item=text_item,
+                    source="commentary",
+                )
+            )
+        for ev in events:
+            async for item in project_non_text_provider_event(
+                ev,
+                stream_state=stream_state,
+                stream_text=stream_text,
+                live_text_streaming=False,
+                tool_tracker=tracker,
+                tool_registry=registry,
+                tool_context=ctx,
+                process_event_factory=model_process_text_event,
+            ):
+                if not isinstance(item, ProviderProjectionResult):
+                    emitted.append(item)
+        return emitted, stream_state, tracker
+
+    async def run_scenarios():
+        # 1. Single oversized fragmented apply_patch (~350KB)
+        ev_list = [
+            StreamEvent(type=StreamEventType.TOOL_CALL_START, tool_call_start=ToolCallStartEvent(id="call-huge", name="apply_patch")),
+            StreamEvent(type=StreamEventType.TOOL_CALL_DELTA, tool_call_delta=ToolCallDeltaEvent(id="call-huge", partial_arguments=huge_patch[:2048])),
+            StreamEvent(
+                type=StreamEventType.TOOL_CALL,
+                tool_calls=[ToolCallEvent(id="call-huge", name="apply_patch", arguments={"patch": huge_patch})],
+                tool_calls_final=True,
+            ),
+        ]
+        emitted, stream_state, tracker = await collect_projection(ev_list)
+        bridge = [e for e in emitted if e.type == "stream_event" and e.data.get("event_type") == "tool_only_assistant"]
+        assert len(bridge) == 1
+        bridged_patch = bridge[0].data["data"]["tool_calls"][0]["arguments"]["patch"]
+        assert len(bridged_patch) <= 262_144
+        assert "[truncated" in bridged_patch
+        assert stream_state.tool_calls[0].arguments["patch"] == huge_patch
+        assert tracker.tracked_tools["call-huge"].tool_call.arguments["patch"] == huge_patch
+
+        # 2. Prefaced commentary + 350KB patch + public projection
+        emitted_c, state_c, _ = await collect_projection([ev_list[-1]], with_commentary=True)
+        assert state_c.tool_calls[0].arguments["patch"] == huge_patch
+        assert any(e.data.get("tool_calls") for e in emitted_c if isinstance(e.data, dict))
+        projected_public = project_public_tool_call({"id": "call-huge", "name": "apply_patch", "args": {"patch": huge_patch}})
+        assert len(projected_public["args"]["patch"]) <= 262_144
+
+        # 3. Multiple parallel tool calls cumulatively > 262KB without starving smaller call
+        multi_calls = [
+            ToolCallEvent(id="call-m1", name="write_file", arguments={"file_path": "a.txt", "content": "A" * 180_000}),
+            ToolCallEvent(id="call-m2", name="write_file", arguments={"file_path": "b.txt", "content": "B" * 180_000}),
+            ToolCallEvent(id="call-m3", name="read_file", arguments={"file_path": "keep.py"}),
+        ]
+        emitted_m, state_m, tracker_m = await collect_projection([
+            StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=multi_calls, tool_calls_final=True),
+        ])
+        bridge_m = [e for e in emitted_m if e.type == "stream_event" and e.data.get("event_type") == "tool_only_assistant"][0]
+        bridged_calls = bridge_m.data["data"]["tool_calls"]
+        assert len(bridged_calls) == 3
+        assert bridged_calls[2]["arguments"]["file_path"] == "keep.py"
+        assert state_m.tool_calls[0].arguments["content"] == "A" * 180_000
+        assert state_m.tool_calls[1].arguments["content"] == "B" * 180_000
+        assert tracker_m.tracked_tools["call-m2"].tool_call.arguments["content"] == "B" * 180_000
+
+        # 4. Raw provider event dispatch bounds raw payload instead of aborting
+        raw_nested: dict[str, object] = {"leaf": "L" * 20_000}
+        for i in range(15):
+            raw_nested = {f"k{i}": raw_nested}
+        raw_event = {"oversized_args": huge_patch, "deep": raw_nested}
+        dispatched = []
+        async for out in dispatch_provider_event(
+            StreamEvent(type=StreamEventType.TRANSPORT_ACTIVITY, raw=raw_event),
+            llm=SimpleNamespace(),
+            provider_attempt=SimpleNamespace(started_at=1),
+            iteration_id_value="iter:1",
+            state=SimpleNamespace(),
+            context_builder=None,
+            turn_kernel=SimpleNamespace(observe_provider_first_event=lambda *a, **kw: asyncio.sleep(0)),
+            tool_context=ToolExecutionContext(permission=PermissionContext(), cancel_event=None),
+            stream_iter=None,
+            stream_state=StreamAttemptState(),
+            stream_text=StreamTextState(iteration_id="iter:1"),
+            tool_tracker=StreamingToolTracker(),
+            tool_registry=ToolRegistry(),
+            settings=SimpleNamespace(live_text_streaming=False),
+            provider_completion=None,
+            prompt_cache_safe_params={},
+            tool_batch_count=0,
+            iteration_limit=4,
+            usage=None,
+            finish_reason="",
+            response_phase="",
+            awaiting_trailing_tool_done=False,
+            visible_text_sanitizer=None,
+            thinking_chars=0,
+        ):
+            if isinstance(out, AgentEvent):
+                dispatched.append(out)
+        assert len(dispatched) == 1 and dispatched[0].type == "stream_event"
+
+        # 5. Direct AgentEvent.stream_event still enforces structure/depth/size budgets
+        with pytest.raises(ValueError, match="budget"):
+            AgentEvent.stream_event(provider="test", event_type="raw", data={"huge": "Z" * 300_000})
+        with pytest.raises(ValueError, match="budget"):
+            AgentEvent.stream_event(provider="test", event_type="raw", data=raw_nested)
+        bounded_ev = AgentEvent.stream_event(provider="test", event_type="raw", data=bound_stream_event_data(raw_nested))
+        assert bounded_ev.type == "stream_event"
+
+    asyncio.run(run_scenarios())

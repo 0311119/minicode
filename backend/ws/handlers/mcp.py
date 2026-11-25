@@ -50,13 +50,56 @@ def _session_mcp_manager(session: "WebSocketSession") -> Any:
 
 
 def _command_mcp_manager(session: "WebSocketSession", data: dict[str, Any]) -> Any | None:
-    if "conversation_id" in data or "workspace_root" in data:
-        from backend.ws.command_scope import resolve_command_scope
+    if (
+        "owner_conversation_id" in data
+        or "ownerConversationId" in data
+        or "conversation_id" in data
+        or "execution_cwd" in data
+        or "workspace_root" in data
+        or "workspace" in data
+    ):
+        from backend.ws.command_scope import _same_workspace, resolve_command_scope
 
-        try:
-            resolve_command_scope(session, data, require_conversation=False)
-        except ValueError as exc:
-            raise MCPServiceError(str(exc)) from exc
+        manager = getattr(session, "mcp_manager", None)
+        manager_root = str(getattr(manager, "workspace_root", "") or "").strip()
+        if hasattr(session, "resolve_requested_workspace") and hasattr(session, "session_lifecycle"):
+            try:
+                scope = resolve_command_scope(session, data, require_conversation=False)
+            except ValueError as exc:
+                raise MCPServiceError(str(exc)) from exc
+            resolved_root = str(
+                data.get("execution_cwd")
+                or data.get("workspace_root")
+                or data.get("workspace")
+                or scope.workspace_root
+                or ""
+            ).strip()
+            if resolved_root and manager_root and not _same_workspace(resolved_root, manager_root):
+                raise MCPServiceError(
+                    "Command workspace owner is stale; switch back to the originating workspace and retry"
+                )
+        else:
+            requested_conversation_id = str(
+                data.get("owner_conversation_id")
+                or data.get("ownerConversationId")
+                or data.get("conversation_id")
+                or ""
+            ).strip()
+            active_conversation_id = str(getattr(session, "active_conversation_id", "") or "").strip()
+            if requested_conversation_id and requested_conversation_id != active_conversation_id:
+                raise MCPServiceError(
+                    "Command conversation owner is stale; switch back to the originating conversation and retry"
+                )
+            requested_root = str(
+                data.get("execution_cwd")
+                or data.get("workspace_root")
+                or data.get("workspace")
+                or ""
+            ).strip()
+            if requested_root and manager_root and not _same_workspace(requested_root, manager_root):
+                raise MCPServiceError(
+                    "Command workspace owner is stale; switch back to the originating workspace and retry"
+                )
     return _session_mcp_manager(session)
 
 
@@ -775,7 +818,7 @@ async def _run_mcp_server_command(
         except Exception as exc:
             runtime_errors.append({"phase": "reload_other_workspaces", "message": str(exc)})
     refreshed = False
-    if configuration_changed:
+    if configuration_changed and session.mcp_manager is manager:
         try:
             refreshed = session.refresh_tool_registry_if_mcp_changed(allow_when_busy=False)
         except Exception as exc:

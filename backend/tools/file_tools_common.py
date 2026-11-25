@@ -110,6 +110,17 @@ def invalidate_workspace_file_caches(
         clear_global_file_cache()
 
 
+def _count_physical_lines(content: str) -> int:
+    """Count physical lines without fabricating an extra line from a trailing newline."""
+    if not content:
+        return 0
+    normalized = normalize_text_newlines(content)
+    lines = normalized.split("\n")
+    if normalized.endswith("\n"):
+        lines.pop()
+    return len(lines)
+
+
 def _add_line_numbers(content: str, start_line: int = 1) -> str:
     """Add cat -n style line numbers (MiniCode pattern).
 
@@ -121,7 +132,12 @@ def _add_line_numbers(content: str, start_line: int = 1) -> str:
     model to strip the line-number prefix — so the model had nothing to strip
     and risked mangling real content.
     """
-    lines = content.split("\n")
+    if not content:
+        return ""
+    normalized = normalize_text_newlines(content)
+    lines = normalized.split("\n")
+    if normalized.endswith("\n"):
+        lines.pop()
     width = max(6, len(str(len(lines) + start_line - 1)))
     result = []
     for i, line in enumerate(lines):
@@ -366,7 +382,7 @@ __all__ = [
     "_path_arg", "_first_present_arg",
     "_validate_text_arg", "_validate_path_arg_type",
     "invalidate_workspace_file_caches",
-    "_add_line_numbers", "_generate_unified_diff",
+    "_add_line_numbers", "_count_physical_lines", "_generate_unified_diff",
     "_generate_limited_unified_diff", "_count_unified_diff_changes",
     "_workspace_display_path", "_emit_write_diff",
     "content_hash", "_atomic_write_text", "_validate_expected_hash",

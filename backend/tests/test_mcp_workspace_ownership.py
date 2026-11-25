@@ -397,3 +397,97 @@ def test_project_mcp_config_ignores_ancestor_directories(monkeypatch, tmp_path) 
         workspace.resolve() / ".minicode" / "mcp.json",
     )
     assert MCPServerManager(workspace_root=workspace)._load_project_configs() == []
+
+
+def test_mcp_commands_reject_stale_workspace_owner_even_within_same_conversation(tmp_path) -> None:
+    """Switching workspaces within one conversation must fence queued MCP commands."""
+    from unittest.mock import AsyncMock
+    from backend.ws.handlers.mcp import _run_mcp_server_command, handle_mcp_restart
+
+    ws_a = tmp_path / "ws-a"
+    ws_b = tmp_path / "ws-b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    manager_a = SimpleNamespace(workspace_root=str(ws_a))
+    manager_b = SimpleNamespace(workspace_root=str(ws_b))
+    invoked: list[tuple[str, str]] = []
+    refreshed: list[str] = []
+
+    session = SimpleNamespace(
+        session_id="mcp-same-conv-owner",
+        active_conversation_id="conv-1",
+        mcp_manager=manager_a,
+        send_payload=AsyncMock(),
+        send_event=AsyncMock(),
+        refresh_tool_registry_if_mcp_changed=lambda **_kw: refreshed.append("refreshed") or True,
+    )
+
+    async def fake_invoke(mgr, payload):
+        invoked.append((str(mgr.workspace_root), str(payload.get("name") or "")))
+        return [{"name": payload.get("name"), "status": "connected"}]
+
+    async def scenario() -> None:
+        # 1. Valid owner succeeds on workspace A
+        await _run_mcp_server_command(
+            session,
+            {"name": "first", "conversation_id": "conv-1", "workspace_root": str(ws_a)},
+            command="mcp.restart",
+            invoke=fake_invoke,
+        )
+        assert invoked == [(str(ws_a), "first")]
+
+        # 2. Switch workspace to B within the SAME conversation "conv-1":
+        # stale command carrying ws_a must be rejected before invoking manager_b.
+        session.mcp_manager = manager_b
+        await _run_mcp_server_command(
+            session,
+            {"name": "second", "conversation_id": "conv-1", "workspace_root": str(ws_a)},
+            command="mcp.restart",
+            invoke=fake_invoke,
+        )
+        assert invoked == [(str(ws_a), "first")]
+        err = session.send_event.await_args.args[0].data
+        assert err["level"] == "error"
+        assert "stale" in err["message"].lower()
+
+        # 3. Also test real resolve_requested_workspace path via handle_mcp_restart
+        session_with_lifecycle = SimpleNamespace(
+            session_id="mcp-lifecycle-owner",
+            active_conversation_id="conv-1",
+            mcp_manager=manager_b,
+            session_lifecycle=SimpleNamespace(
+                current_workspace_root=lambda: ws_b,
+                workspace_root=ws_b,
+            ),
+            resolve_requested_workspace=lambda req=None: (ws_b if not req else Path(req)),
+            conversation_repo=SimpleNamespace(
+                get_conversation_summary=lambda _cid: SimpleNamespace(execution_cwd=str(ws_b), worktree_path="", workspace_root=str(ws_b))
+            ),
+            send_payload=AsyncMock(),
+            send_event=AsyncMock(),
+            refresh_tool_registry_if_mcp_changed=lambda **_kw: True,
+        )
+        await handle_mcp_restart(
+            session_with_lifecycle,
+            {"name": "second", "conversation_id": "conv-1", "workspace_root": str(ws_a)},
+        )
+        err2 = session_with_lifecycle.send_event.await_args.args[0].data
+        assert err2["level"] == "error"
+        assert "does not match" in err2["message"].lower() or "stale" in err2["message"].lower()
+
+        # 4. Switching mcp_manager mid-configuration skips tool registry refresh on new manager
+        async def switch_during_invoke(mgr, _payload):
+            session.mcp_manager = manager_b
+            return [{"name": "first", "status": "connected"}]
+
+        session.mcp_manager = manager_a
+        refreshed.clear()
+        await _run_mcp_server_command(
+            session,
+            {"name": "first", "conversation_id": "conv-1", "workspace_root": str(ws_a)},
+            command="mcp.toggle",
+            invoke=switch_during_invoke,
+        )
+        assert refreshed == []
+
+    asyncio.run(scenario())

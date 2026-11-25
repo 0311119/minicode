@@ -21,7 +21,7 @@ vi.hoisted(() => {
 
 const awaitCommandResult = vi.hoisted(() => vi.fn());
 const pushToastMock = vi.hoisted(() => vi.fn());
-const nativeSandbox = vi.hoisted(() => ({ desktop: vi.fn(), clearData: vi.fn(), openExternal: vi.fn(), listeners: new Set<(data: unknown) => void>() }));
+const nativeSandbox = vi.hoisted(() => ({ desktop: vi.fn(), clearData: vi.fn(), openExternal: vi.fn(), wsSender: null as ((command: unknown) => boolean) | null, listeners: new Set<(data: unknown) => void>() }));
 
 vi.mock("../desktop/runtime", async original => ({
   ...await original<typeof import("../desktop/runtime")>(), desktop: nativeSandbox.desktop, openExternal: nativeSandbox.openExternal,
@@ -30,6 +30,7 @@ vi.mock("../desktop/runtime", async original => ({
 vi.mock("../protocol/ws-outbox", () => ({
   sendClientCommand: vi.fn(() => true),
   sendClientCommandAwaitResult: awaitCommandResult,
+  getWebSocketSender: () => nativeSandbox.wsSender,
   commandResultSucceeded: (event: { level?: string }) => event.level !== "error" && event.level !== "failed",
   LONG_COMMAND_RESULT_TIMEOUT_MS: 300_000,
 }));
@@ -56,6 +57,7 @@ vi.mock("./ToastContainer", () => ({ pushToast: pushToastMock }));
 describe("ConnectorsTab MCP lifecycle states", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    nativeSandbox.wsSender = null;
     nativeSandbox.desktop.mockReturnValue(undefined);
     nativeSandbox.openExternal.mockReset().mockResolvedValue(true);
     awaitCommandResult.mockResolvedValue({ type: "command.result", command: "mcp.add", level: "info", message: "", data: {} });
@@ -572,6 +574,8 @@ describe("ConnectorsTab MCP lifecycle states", () => {
       type: "mcp.toggle",
       name: "docs",
       enabled: true,
+      conversation_id: "mcp-test-owner",
+      workspace_root: "C:/mcp-test-workspace",
     }, "mcp.toggle", { timeoutMs: 300_000 }));
   });
 
@@ -633,6 +637,8 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
       type: "mcp.remove",
       name: "docs",
+      conversation_id: "mcp-test-owner",
+      workspace_root: "C:/mcp-test-workspace",
     }, "mcp.remove", { timeoutMs: 300_000 }));
     expect(screen.getByRole("button", { name: "卸载" })).toHaveProperty("disabled", true);
     await act(async () => finish({ type: "command.result", command: "mcp.remove", level: "error", message: "config file is read-only" }));
@@ -800,10 +806,241 @@ describe("ConnectorsTab MCP lifecycle states", () => {
     fireEvent.click(restart);
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1));
     expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(
-      { type: "mcp.restart", name: "down" },
+      {
+        type: "mcp.restart",
+        name: "down",
+        conversation_id: "mcp-test-owner",
+        workspace_root: "C:/mcp-test-workspace",
+      },
       "mcp.restart",
       { timeoutMs: 300_000 },
     );
+  });
+});
+
+describe("ConnectorsTab MCP owner boundary isolation", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    nativeSandbox.wsSender = null;
+    nativeSandbox.desktop.mockReturnValue(undefined);
+    nativeSandbox.openExternal.mockReset().mockResolvedValue(true);
+    useAppStore.setState({
+      conversationId: "conv-A",
+      workingDirectory: "C:/ws-A",
+      isConnected: true,
+      marketplaceConnectors: [],
+      mcpServers: [],
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    nativeSandbox.wsSender = null;
+  });
+
+  it("stops batch restart on conversation or workspace switch, isolates B busy state, and binds explicit owners", async () => {
+    const receipts: Array<(value: unknown) => void> = [];
+    awaitCommandResult.mockImplementation(() => new Promise(resolve => { receipts.push(resolve); }));
+    useAppStore.setState({
+      mcpServers: [
+        { name: "first", status: "error", phase: "failed", enabled: true },
+        { name: "second", status: "error", phase: "failed", enabled: true },
+      ],
+    });
+    render(<ConnectorsTab />);
+
+    fireEvent.click(screen.getByRole("button", { name: "重启" }));
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1));
+    expect(sendClientCommandAwaitResult).toHaveBeenNthCalledWith(
+      1,
+      { type: "mcp.restart", name: "first", conversation_id: "conv-A", workspace_root: "C:/ws-A" },
+      "mcp.restart",
+      { timeoutMs: 300_000 },
+    );
+
+    // Switch conversation & workspace while first restart is in flight
+    act(() => {
+      useAppStore.setState({
+        conversationId: "conv-B",
+        workingDirectory: "C:/ws-B",
+        mcpServers: [
+          { name: "first", status: "connected", phase: "connected", enabled: true },
+          { name: "second", status: "connected", phase: "connected", enabled: true },
+          { name: "b-down", status: "error", phase: "failed", enabled: true },
+        ],
+      });
+    });
+    // B must NOT inherit A's restarting busy state
+    const restartBtnB = screen.getByRole("button", { name: "重启" }) as HTMLButtonElement;
+    expect(restartBtnB.disabled).toBe(false);
+
+    // Complete A's first receipt -> second must NOT be sent to B
+    await act(async () => {
+      receipts[0]({ type: "command.result", command: "mcp.restart", level: "info", message: "" });
+    });
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1);
+
+    // Switch back to A -> A's remaining server stays restartable and not stuck busy
+    act(() => {
+      useAppStore.setState({
+        conversationId: "conv-A",
+        workingDirectory: "C:/ws-A",
+        mcpServers: [
+          { name: "first", status: "connected", phase: "connected", enabled: true },
+          { name: "second", status: "error", phase: "failed", enabled: true },
+        ],
+      });
+    });
+    expect((screen.getByRole("button", { name: "重启" }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Same-conversation workspace switch (conv-A: ws-A -> ws-C) must also abort remainder
+    receipts.length = 0;
+    useAppStore.setState({
+      mcpServers: [
+        { name: "first", status: "error", phase: "failed", enabled: true },
+        { name: "second", status: "error", phase: "failed", enabled: true },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "重启" }));
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2));
+    act(() => {
+      useAppStore.setState({ workingDirectory: "C:/ws-C" });
+    });
+    await act(async () => {
+      receipts[0]({ type: "command.result", command: "mcp.restart", level: "info", message: "" });
+    });
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops batch restart when ws sender host changes or backend returns stale-owner, while continuing normal same-owner batches", async () => {
+    const senderA = vi.fn(() => true);
+    const senderB = vi.fn(() => true);
+    nativeSandbox.wsSender = senderA;
+    const receipts: Array<(value: unknown) => void> = [];
+    awaitCommandResult.mockImplementation(() => new Promise(resolve => { receipts.push(resolve); }));
+    useAppStore.setState({
+      mcpServers: [
+        { name: "first", status: "error", phase: "failed", enabled: true },
+        { name: "second", status: "error", phase: "failed", enabled: true },
+      ],
+    });
+    render(<ConnectorsTab />);
+
+    // Host switch cancels remaining item
+    fireEvent.click(screen.getByRole("button", { name: "重启" }));
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1));
+    expect(sendClientCommandAwaitResult).toHaveBeenLastCalledWith(
+      { type: "mcp.restart", name: "first", conversation_id: "conv-A", workspace_root: "C:/ws-A" },
+      "mcp.restart",
+      { timeoutMs: 300_000, sender: senderA },
+    );
+    nativeSandbox.wsSender = senderB;
+    await act(async () => {
+      receipts[0]({ type: "command.result", command: "mcp.restart", level: "info", message: "" });
+    });
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1);
+
+    // Backend stale-owner rejection stops remainder and surfaces error toast
+    receipts.length = 0;
+    awaitCommandResult.mockResolvedValueOnce({
+      type: "command.result",
+      command: "mcp.restart",
+      level: "error",
+      message: "Command conversation owner is stale; switch back to the originating conversation and retry",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "重启" }));
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(pushToastMock).toHaveBeenCalled());
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(2);
+
+    // Normal same-owner failure on first item still attempts second sequentially
+    receipts.length = 0;
+    awaitCommandResult.mockImplementation(() => new Promise(resolve => { receipts.push(resolve); }));
+    fireEvent.click(screen.getByRole("button", { name: "重启" }));
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      receipts[0]({ type: "command.result", command: "mcp.restart", level: "error", message: "connection timeout" });
+    });
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(4));
+    expect(sendClientCommandAwaitResult).toHaveBeenLastCalledWith(
+      { type: "mcp.restart", name: "second", conversation_id: "conv-A", workspace_root: "C:/ws-A" },
+      "mcp.restart",
+      { timeoutMs: 300_000, sender: senderB },
+    );
+    await act(async () => {
+      receipts[1]({ type: "command.result", command: "mcp.restart", level: "info", message: "" });
+    });
+  });
+
+  it("isolates pending toggles, removals, editor saves, and OAuth completions per owner", async () => {
+    const pendingByCmd = new Map<string, (value: unknown) => void>();
+    awaitCommandResult.mockImplementation(cmd => new Promise(resolve => {
+      pendingByCmd.set(`${cmd.conversation_id}:${cmd.name}:${cmd.type}`, resolve);
+    }));
+    useAppStore.setState({
+      mcpServers: [{ name: "shared", status: "connected", phase: "connected", enabled: true, editable: true }],
+    });
+    render(<ConnectorsTab />);
+
+    // Pending toggle in A must not bleed to B; B can toggle independently and settle out-of-order
+    fireEvent.click(screen.getByRole("switch", { name: "停用 shared" }));
+    expect(screen.getByRole("switch", { name: "启用 shared" })).toHaveProperty("disabled", true);
+
+    act(() => {
+      useAppStore.setState({
+        conversationId: "conv-B",
+        workingDirectory: "C:/ws-B",
+        mcpServers: [{ name: "shared", status: "connected", phase: "connected", enabled: true, editable: true }],
+      });
+    });
+    const bToggle = screen.getByRole("switch", { name: "停用 shared" }) as HTMLButtonElement;
+    expect(bToggle.getAttribute("aria-checked")).toBe("true");
+    expect(bToggle.disabled).toBe(false);
+
+    // Other workspace's OAuth completion must NOT add "shared" to B's restart list
+    act(() => {
+      deliverCompletion({ workspace_root: "C:/ws-OTHER", name: "shared", login_id: "login-other", success: true });
+    });
+    expect(screen.queryByRole("button", { name: "重启" })).toBeNull();
+
+    // B triggers independent toggle, and A resolves while B is viewed without corrupting B
+    fireEvent.click(bToggle);
+    expect(screen.getByRole("switch", { name: "启用 shared" })).toHaveProperty("disabled", true);
+    await act(async () => {
+      pendingByCmd.get("conv-A:shared:mcp.toggle")!({ type: "command.result", command: "mcp.toggle", level: "info", message: "" });
+    });
+    expect(screen.getByRole("switch", { name: "启用 shared" })).toHaveProperty("disabled", true);
+    await act(async () => {
+      useAppStore.setState({
+        mcpServers: [{ name: "shared", status: "offline", phase: "stopped", enabled: false, editable: true }],
+      });
+      pendingByCmd.get("conv-B:shared:mcp.toggle")!({ type: "command.result", command: "mcp.toggle", level: "info", message: "" });
+    });
+    expect(screen.getByRole("switch", { name: "启用 shared" })).toHaveProperty("disabled", false);
+
+    // Pending removal on A must not disable B's uninstall or add button
+    act(() => {
+      useAppStore.setState({
+        conversationId: "conv-A",
+        workingDirectory: "C:/ws-A",
+        mcpServers: [{ name: "shared", status: "connected", phase: "connected", enabled: true, editable: true }],
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "编辑 shared" }));
+    fireEvent.click(screen.getByRole("button", { name: "卸载" }));
+    expect(screen.getByRole("button", { name: "卸载" })).toHaveProperty("disabled", true);
+    act(() => {
+      useAppStore.setState({
+        conversationId: "conv-B",
+        workingDirectory: "C:/ws-B",
+        mcpServers: [{ name: "shared", status: "connected", phase: "connected", enabled: true, editable: true }],
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "编辑 shared" }));
+    expect(screen.getByRole("button", { name: "卸载" })).toHaveProperty("disabled", false);
+    await act(async () => {
+      pendingByCmd.get("conv-A:shared:mcp.remove")!({ type: "command.result", command: "mcp.remove", level: "info", message: "" });
+    });
   });
 });
 

@@ -64,6 +64,8 @@ export const registerWebSocketSender = (nextSender: Sender | null, failureReason
   senderFailureReason = nextSender && failureReason ? failureReason : null;
 };
 
+export const getWebSocketSender = (): Sender | null => sender;
+
 const sendFailureMessage = (): string => senderFailureReason?.() || "连接已断开";
 
 const shouldNotifyOffline = (command: ClientCommand, options?: SendClientCommandOptions): boolean =>

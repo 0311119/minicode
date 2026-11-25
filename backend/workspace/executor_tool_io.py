@@ -22,7 +22,7 @@ from backend.tools.view_image import (
 )
 from backend.tools.file_tools_common import (
     MAX_FILE_READ_BYTES, READ_FILE_MAX_BYTES, READ_FILE_MAX_LINES, _add_line_numbers,
-    _generate_limited_unified_diff,
+    _count_physical_lines, _generate_limited_unified_diff,
 )
 from backend.tools.file_tools_common import external_change_result
 from backend.workspace.executor_service import (
@@ -73,6 +73,7 @@ async def executor_read_file(tool, args: dict, context) -> ToolResult:
             if not value["isFile"]:
                 return tool._error_result(f"Not a file: {file_path}")
             full_hash = None
+            full_total_lines = None
             if value["size"] > MAX_FILE_READ_BYTES:
                 if not focused or path.suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp"}:
                     return tool._error_result(f"File is too large ({value['size']} bytes); limit is {MAX_FILE_READ_BYTES} bytes")
@@ -100,25 +101,43 @@ async def executor_read_file(tool, args: dict, context) -> ToolResult:
                 try:
                     full = normalize_text_newlines(raw.decode("utf-8"))
                     full_hash = text_hash(full)
+                    full_total_lines = _count_physical_lines(full)
                 except UnicodeDecodeError:
                     if not focused:
                         raise
                     full = normalize_text_newlines(raw.decode("utf-8", errors="replace"))
+                    full_total_lines = _count_physical_lines(full)
                 content = "".join(islice(StringIO(full), start - 1, int(end) if end is not None else None)) if focused else full
             if full_hash is not None:
                 record_executor_file_hash(context, path.uri, full_hash)
             else:
                 record_executor_file_observation(context, path.uri)
-            numbered = _add_line_numbers(content, start_line=start if focused else 1)
-            bounded = truncate_text_head(numbered, max_lines=READ_FILE_MAX_LINES, max_bytes=READ_FILE_MAX_BYTES)
+            returned_start = start if focused else 1
+            returned_line_count = _count_physical_lines(content)
             labels = [f"[{'range_hash' if focused else 'content_hash'}: {text_hash(content)}]"]
             if focused:
                 labels.append(f"[content_hash: {full_hash}; write-safe full-file version]" if full_hash else
                               "[range only; a write-safe full-file content_hash was unavailable]")
+            if returned_line_count == 0:
+                if focused:
+                    if full_total_lines is not None:
+                        empty_notice = (
+                            f"[No lines in requested range: start_line={returned_start} "
+                            f"exceeds end of file ({full_total_lines} lines).]"
+                        )
+                    else:
+                        empty_notice = (
+                            f"[No lines in requested range: start_line={returned_start} "
+                            "is beyond end of file.]"
+                        )
+                else:
+                    empty_notice = "[Empty file]"
+                return tool._success_result(empty_notice + "\n\n" + "\n".join(labels))
+            numbered = _add_line_numbers(content, start_line=returned_start)
+            bounded = truncate_text_head(numbered, max_lines=READ_FILE_MAX_LINES, max_bytes=READ_FILE_MAX_BYTES)
             if not bounded.truncated:
                 return tool._success_result(numbered + "\n\n" + "\n".join(labels))
             artifact_id = tool._artifact_store.save(content=content, source=f"read_file({file_path})", type="text")
-            returned_start = start if focused else 1
             if bounded.first_line_exceeds_limit:
                 preview = (
                     f"[Line {returned_start} exceeds {READ_FILE_MAX_BYTES} byte limit. "
@@ -128,7 +147,7 @@ async def executor_read_file(tool, args: dict, context) -> ToolResult:
                 preview = bounded.content
                 end_line_shown = returned_start + bounded.output_lines - 1
                 next_offset = end_line_shown + 1
-                total_label = (returned_start + len(content.splitlines()) - 1) if content.splitlines() else returned_start
+                total_label = returned_start + returned_line_count - 1
                 if bounded.truncated_by == "lines":
                     preview += (
                         f"\n\n[Showing lines {returned_start}-{end_line_shown} of {total_label}. "
