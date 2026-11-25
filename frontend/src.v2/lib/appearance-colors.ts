@@ -269,6 +269,11 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
   const accentSoft = solid(mix(light ? surface : black, accent, light ? .11 + contrast * .04 : .2 + contrast * .08));
   const accentSelected = solid(mix(light ? surface : black, accent, light ? .13 + contrast * .05 : .22 + contrast * .12));
   const accentHover = solid(mix(light ? surface : black, accent, light ? .12 + contrast * .045 : .21 + contrast * .1));
+  const defaultCodexPalette = colors.accent.toLowerCase() === original.accent.toLowerCase()
+    && colors.surface.toLowerCase() === original.surface.toLowerCase()
+    && authoredContrast === baseline
+    && (!theme?.codeThemeId || theme.codeThemeId === "codex");
+  const textSelection = defaultCodexPalette ? (light ? "#e5f3ff" : "#00284d") : accentSelected;
   const border = alpha(ink, .06 + contrast * .04);
   const borderHeavy = alpha(ink, light ? .09 + contrast * .06 : .12 + contrast * .06);
   const borderLight = alpha(ink, light ? .04 + contrast * .02 : .03 + contrast * .02);
@@ -291,6 +296,7 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
     "--codex-surface-secondary": colors.surface === original.surface && authoredContrast === baseline
       ? light ? "#f9f9f9" : "#000000" : under,
     "--codex-background-secondary-ghost-hover": alpha(ink, light ? .05 : .08),
+    "--codex-background-text-selection": textSelection,
     "--codex-background-secondary-soft-alpha": alpha(ink, light ? .04 + contrast * .03 : .06 + contrast * .03),
     "--codex-background-neutral-soft-alpha": neutralSoft,
     "--codex-background-control": alpha(controlColor, .96),

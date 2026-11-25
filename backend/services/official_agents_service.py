@@ -164,6 +164,9 @@ class OfficialAgentsService:
         self._consent_waiters: dict[str, tuple[str, asyncio.Future]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._connect_locks: dict[str, asyncio.Lock] = {}
+        self._uninstall_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._uninstalling_connections: dict[str, int] = {}
+        self._uninstalling_runtimes: dict[tuple[str, str], dict[str, Any]] = {}
         self._sessions: dict[str, set[Callable]] = {}
         self._closed = False
         self._registry = None
@@ -301,7 +304,9 @@ class OfficialAgentsService:
         login_command = meta.get("login_command")
         login_args = meta.get("login_args")
         if managed_info is not None and login_args is not None:
-            login_command = shlex.join([managed_info["path"], *login_args])
+            managed_cmd = managed_info.get("path") or managed_info.get("command")
+            if managed_cmd:
+                login_command = shlex.join([managed_cmd, *login_args])
         runtime = cached.get("runtime")
         operation = cached.get("operation") or {}
         can_run = bool(row["enabled"] and runtime and runtime.get("available") and cached.get("probe_succeeded")
@@ -619,123 +624,209 @@ class OfficialAgentsService:
                 await self._invalidate_codex_pool(connection_id)
             return self._start_operation(connection_id, "refresh")
 
+    @staticmethod
+    def _normalize_resolved_path(raw: str | None) -> Path | None:
+        if not raw:
+            return None
+        with contextlib.suppress(OSError, ValueError):
+            return Path(raw).expanduser().resolve()
+        return None
+
+    def _runtime_match_spec(self, managed_info: dict) -> dict[str, Any]:
+        kind = managed_info["kind"]
+        managed_path = self._normalize_resolved_path(managed_info.get("path") or managed_info.get("command"))
+        if kind == "antigravity":
+            from backend.services.antigravity_installer import _managed_root
+            return {
+                "kind": "antigravity",
+                "install_id": None,
+                "agent_id": None,
+                "managed_path": managed_path,
+                "install_dir": self._normalize_resolved_path(str(_managed_root(self.state_dir))),
+            }
+        install_id = managed_info["install_id"]
+        return {
+            "kind": "registry",
+            "install_id": install_id,
+            "agent_id": managed_info.get("agent_id"),
+            "managed_path": managed_path,
+            "install_dir": self._normalize_resolved_path(str(self.registry.root / "installs" / install_id)),
+        }
+
+    def _row_matches_managed_runtime(self, item: dict, spec: dict[str, Any]) -> bool:
+        if spec["kind"] == "antigravity":
+            if item.get("provider") != "antigravity":
+                return False
+            item_bin = item.get("binary_path", "")
+            if not item_bin:
+                return True
+            resolved = self._normalize_resolved_path(item_bin)
+            return bool(resolved is not None and spec["install_dir"] is not None and resolved.is_relative_to(spec["install_dir"]))
+        install_id = spec["install_id"]
+        if item.get("registry_install") == install_id:
+            return True
+        item_bin = item.get("binary_path", "")
+        if item_bin:
+            resolved = self._normalize_resolved_path(item_bin)
+            if resolved is not None:
+                if spec["managed_path"] is not None and resolved == spec["managed_path"]:
+                    return True
+                if spec["install_dir"] is not None and resolved.is_relative_to(spec["install_dir"]):
+                    return True
+            return False
+        return bool(
+            spec.get("agent_id")
+            and PROVIDERS[item["provider"]].get("registry_agent_id") == spec["agent_id"]
+            and not self._resolve_command_in_path(item["provider"])
+        )
+
+    def _matches_uninstalling_runtime(self, row: dict) -> bool:
+        return any(self._row_matches_managed_runtime(row, spec) for spec in tuple(self._uninstalling_runtimes.values()))
+
     async def uninstall_runtime(self, connection_id: str) -> dict:
         connection_id = _text(connection_id, "官方智能体连接", limit=128)
-        async with self._lock(connection_id):
+        row = self.get_connection_config(connection_id)
+        managed_info = self._managed_runtime_info(row)
+        if managed_info is None:
+            raise OfficialAgentError("该连接未使用 MiniCode 托管安装的运行时，无需卸载。", 409)
+        spec = self._runtime_match_spec(managed_info)
+        uninstall_key = ("antigravity", "antigravity") if spec["kind"] == "antigravity" else ("registry", str(spec["install_id"]))
+
+        async with self._uninstall_locks.setdefault(uninstall_key, asyncio.Lock()):
             row = self.get_connection_config(connection_id)
             managed_info = self._managed_runtime_info(row)
             if managed_info is None:
                 raise OfficialAgentError("该连接未使用 MiniCode 托管安装的运行时，无需卸载。", 409)
-            await self._cancel_current(connection_id)
-            await self._stop_sessions(connection_id)
-            await self._clear_quota_cache(connection_id)
+            spec = self._runtime_match_spec(managed_info)
+            registered_connections: set[str] = set()
+            self._uninstalling_runtimes[uninstall_key] = spec
+            try:
+                affected_ids: list[str] = []
+                locked_ids: list[str] = []
+                async with contextlib.AsyncExitStack() as stack:
+                    while True:
+                        rows = self._read()
+                        target_ids = sorted({
+                            connection_id,
+                            *(item["id"] for item in rows if self._row_matches_managed_runtime(item, spec)),
+                        })
+                        for cid in target_ids:
+                            if cid not in registered_connections:
+                                self._uninstalling_connections[cid] = self._uninstalling_connections.get(cid, 0) + 1
+                                registered_connections.add(cid)
+                        if target_ids == locked_ids:
+                            affected_ids = target_ids
+                            break
+                        await stack.aclose()
+                        locked_ids = []
+                        for cid in target_ids:
+                            await stack.enter_async_context(self._lock(cid))
+                            locked_ids.append(cid)
 
-            affected_ids: list[str] = []
-            managed_path: Path | None = None
-            if managed_info.get("path"):
-                with contextlib.suppress(OSError, ValueError):
-                    managed_path = Path(managed_info["path"]).expanduser().resolve()
+                    row = self.get_connection_config(connection_id)
+                    managed_info = self._managed_runtime_info(row)
+                    if managed_info is None:
+                        raise OfficialAgentError("该连接未使用 MiniCode 托管安装的运行时，无需卸载。", 409)
 
-            with file_mutation_locks([self.config_path]):
-                rows = self._read()
-                updated_rows = []
-                for item in rows:
-                    is_affected = False
-                    if item["id"] == connection_id:
-                        is_affected = True
-                    elif managed_info["kind"] == "antigravity" and item["provider"] == "antigravity":
-                        item_bin = item.get("binary_path", "")
-                        if not item_bin:
-                            is_affected = True
+                    for cid in affected_ids:
+                        await self._cancel_current(cid)
+                        await self._stop_sessions(cid)
+                        await self._clear_quota_cache(cid)
+
+                    try:
+                        if spec["kind"] == "antigravity":
+                            from backend.services.antigravity_installer import uninstall_managed_antigravity
+                            removed = await uninstall_managed_antigravity(self.state_dir)
+                            if not removed and spec["install_dir"] is not None and spec["install_dir"].exists():
+                                raise OfficialAgentError("卸载托管 Antigravity 运行时失败，请检查文件占用或权限后重试。", 500)
                         else:
-                            from backend.services.antigravity_installer import _managed_root
-                            with contextlib.suppress(OSError, ValueError):
-                                if Path(item_bin).expanduser().resolve().is_relative_to(_managed_root(self.state_dir).resolve()):
-                                    is_affected = True
-                    elif managed_info["kind"] == "registry":
-                        if item.get("registry_install") == managed_info["install_id"]:
-                            is_affected = True
-                        elif managed_path is not None and item.get("binary_path"):
-                            with contextlib.suppress(OSError, ValueError):
-                                if Path(item["binary_path"]).expanduser().resolve() == managed_path:
-                                    is_affected = True
-                        elif not item.get("binary_path") and PROVIDERS[item["provider"]].get("registry_agent_id") == managed_info.get("agent_id"):
-                            is_affected = True
+                            await self.registry.uninstall_package(spec["install_id"])
+                            if spec["install_dir"] is not None and spec["install_dir"].exists():
+                                raise OfficialAgentError("卸载托管 ACP 运行时失败，请检查文件占用或权限后重试。", 500)
+                    except OfficialAgentError:
+                        raise
+                    except Exception as exc:
+                        raise OfficialAgentError("卸载托管运行时失败，请检查文件占用或权限后重试。", 500) from exc
 
-                    if is_affected:
-                        affected_ids.append(item["id"])
-                        cleaned = {
-                            key: val for key, val in item.items()
-                            if key not in {"registry_install", "auth_method_id"}
-                        }
-                        if item.get("binary_path"):
-                            if managed_info["kind"] == "antigravity":
-                                from backend.services.antigravity_installer import _managed_root
-                                with contextlib.suppress(OSError, ValueError):
-                                    if Path(item["binary_path"]).expanduser().resolve().is_relative_to(_managed_root(self.state_dir).resolve()):
+                    with file_mutation_locks([self.config_path]):
+                        rows = self._read()
+                        updated_rows = []
+                        affected_set = set(affected_ids)
+                        for item in rows:
+                            if item["id"] in affected_set or self._row_matches_managed_runtime(item, spec):
+                                if item["id"] not in affected_set:
+                                    affected_set.add(item["id"])
+                                    affected_ids.append(item["id"])
+                                cleaned = {
+                                    key: val for key, val in item.items()
+                                    if key not in {"registry_install", "auth_method_id"}
+                                }
+                                item_bin = item.get("binary_path", "")
+                                if item_bin:
+                                    resolved_bin = self._normalize_resolved_path(item_bin)
+                                    if resolved_bin is not None and (
+                                        (spec["managed_path"] is not None and resolved_bin == spec["managed_path"])
+                                        or (spec["install_dir"] is not None and resolved_bin.is_relative_to(spec["install_dir"]))
+                                    ):
                                         cleaned["binary_path"] = ""
-                            elif managed_path is not None:
-                                with contextlib.suppress(OSError, ValueError):
-                                    if Path(item["binary_path"]).expanduser().resolve() == managed_path:
-                                        cleaned["binary_path"] = ""
-                        updated_rows.append(cleaned)
+                                updated_rows.append(cleaned)
+                            else:
+                                updated_rows.append(item)
+                        self._write(updated_rows)
+
+                    for affected_id in affected_ids:
+                        latest_row = self.get_connection_config(affected_id)
+                        system_binary = self._resolve_binary(latest_row)
+                        if system_binary:
+                            self._publish(
+                                affected_id,
+                                runtime={
+                                    "available": True,
+                                    "version": None,
+                                    "path": system_binary,
+                                    "installation_url": PROVIDERS[latest_row["provider"]]["installation_url"],
+                                },
+                                auth={"status": "unknown"},
+                                models=[],
+                                operation=None,
+                                error=None,
+                                probe_succeeded=False,
+                            )
+                        else:
+                            self._publish(
+                                affected_id,
+                                runtime={
+                                    "available": False,
+                                    "version": None,
+                                    "path": None,
+                                    "installation_url": PROVIDERS[latest_row["provider"]]["installation_url"],
+                                },
+                                auth={"status": "signed_out"},
+                                models=[],
+                                operation=None,
+                                error=None,
+                                probe_succeeded=False,
+                            )
+
+                    return {"connection": self.get_connection(connection_id)["connection"], "uninstalled": True}
+            finally:
+                for cid in registered_connections:
+                    remaining = self._uninstalling_connections.get(cid, 0) - 1
+                    if remaining <= 0:
+                        self._uninstalling_connections.pop(cid, None)
                     else:
-                        updated_rows.append(item)
-                self._write(updated_rows)
-
-            for other_id in affected_ids:
-                if other_id != connection_id:
-                    await self._cancel_current(other_id)
-                    await self._stop_sessions(other_id)
-                    await self._clear_quota_cache(other_id)
-
-            if managed_info["kind"] == "antigravity":
-                from backend.services.antigravity_installer import uninstall_managed_antigravity
-                await uninstall_managed_antigravity(self.state_dir)
-            else:
-                await self.registry.uninstall_package(managed_info["install_id"])
-
-            for affected_id in affected_ids:
-                latest_row = self.get_connection_config(affected_id)
-                system_binary = self._resolve_binary(latest_row)
-                if system_binary:
-                    self._publish(
-                        affected_id,
-                        runtime={
-                            "available": True,
-                            "version": None,
-                            "path": system_binary,
-                            "installation_url": PROVIDERS[latest_row["provider"]]["installation_url"],
-                        },
-                        auth={"status": "unknown"},
-                        models=[],
-                        operation=None,
-                        error=None,
-                        probe_succeeded=False,
-                    )
-                else:
-                    self._publish(
-                        affected_id,
-                        runtime={
-                            "available": False,
-                            "version": None,
-                            "path": None,
-                            "installation_url": PROVIDERS[latest_row["provider"]]["installation_url"],
-                        },
-                        auth={"status": "signed_out"},
-                        models=[],
-                        operation=None,
-                        error=None,
-                        probe_succeeded=False,
-                    )
-
-            return {"connection": self.get_connection(connection_id)["connection"], "uninstalled": True}
+                        self._uninstalling_connections[cid] = remaining
+                self._uninstalling_runtimes.pop(uninstall_key, None)
 
     def register_session(self, connection_id: str, stop: Callable) -> Callable:
         row = self.get_connection_config(connection_id)
         if not row["enabled"] or self._closed:
             raise OfficialAgentError("官方智能体连接已停用。", 409)
-        if self._lock(connection_id).locked():
+        if (
+            self._lock(connection_id).locked()
+            or self._uninstalling_connections.get(connection_id, 0) > 0
+            or self._matches_uninstalling_runtime(row)
+        ):
             raise OfficialAgentError("官方智能体连接正在更新，请稍后重试。", 409)
         stops = self._sessions.setdefault(connection_id, set())
         stops.add(stop)

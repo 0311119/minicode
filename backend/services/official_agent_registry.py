@@ -578,7 +578,8 @@ class OfficialAgentRegistry:
             if not isinstance(recorded_command, str) or not recorded_command:
                 return None
             if command and recorded_command != command:
-                return None
+                if Path(recorded_command).expanduser().resolve() != Path(command).expanduser().resolve():
+                    return None
             candidate = Path(recorded_command)
             if not (candidate.is_file() and os.access(candidate, os.X_OK) and candidate.resolve().is_relative_to(install_dir.resolve())):
                 return None
@@ -594,6 +595,7 @@ class OfficialAgentRegistry:
                 "install_id": install_id,
                 "agent_id": receipt.get("agent_id"),
                 "command": recorded_command,
+                "path": recorded_command,
                 "size_bytes": size_bytes,
             }
         except (OSError, ValueError, KeyError, TypeError):
@@ -607,9 +609,12 @@ class OfficialAgentRegistry:
         receipt_path = self.root / "receipts" / (install_id + ".json")
         install_dir = self.root / "installs" / install_id
         existed = receipt_path.exists() or install_dir.exists()
-        receipt_path.unlink(missing_ok=True)
         if install_dir.exists():
-            await run_blocking_io(shutil.rmtree, install_dir, ignore_errors=True)
+            try:
+                await run_blocking_io(shutil.rmtree, install_dir)
+            except FileNotFoundError:
+                pass
+        receipt_path.unlink(missing_ok=True)
         return bool(existed)
 
     async def connect_local(self, agent_id: str, service):

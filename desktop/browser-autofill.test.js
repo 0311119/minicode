@@ -33,11 +33,13 @@ function formFixture(origin = "https://example.test") {
 }
 
 function menuFixture(form = formFixture(), { chinese = false } = {}) {
-  const templates = [], prompts = [], logs = [], selections = [];
+  const templates = [], prompts = [], logs = [], selections = [], inspected = [];
+  let destroyed = false;
   const frame = { url: "https://example.test/login", detached: false, isDestroyed: () => false,
     get origin() { return new URL(this.url).origin; },
     async executeJavaScript(expression) { selections.push(expression); return vm.runInNewContext(expression, form.globals); } };
-  const contents = Object.assign(new EventEmitter(), { url: "https://example.test/login", getURL() { return this.url; }, isDestroyed: () => false,
+  const contents = Object.assign(new EventEmitter(), { url: "https://example.test/login", getURL() { return this.url; }, isDestroyed: () => destroyed,
+    inspectElement(x, y) { inspected.push({ x, y }); },
     executeJavaScript() { assert.fail("autofill must never execute in the main WebContents instead of its captured frame"); } });
   let resolved = 0;
   const repository = { listPasswords: () => ({ available: true }), passwordsForOrigin: () => [{ id: "saved", username: "test-user" }], contactChoices: () => [{ id: "contact", label: "Test Person" }],
@@ -47,9 +49,10 @@ function menuFixture(form = formFixture(), { chinese = false } = {}) {
   attachGuestAutofill(entry, () => repository, { text: (en, zh) => chinese ? zh : en, appendDesktopLog: message => logs.push(message),
     Menu: { buildFromTemplate(items) { templates.push(items); return { popup(options) { this.options = options; selections.push(options); } }; } },
     dialog: { async showMessageBox(_owner, prompt) { prompts.push(prompt); } } });
-  return { form, frame, contents, entry, templates, prompts, logs, selections, repository,
+  return { form, frame, contents, entry, templates, prompts, logs, selections, inspected, repository,
+    destroyContents: () => { destroyed = true; },
     resolved: () => resolved,
-    async open(target = frame) { contents.emit("context-menu", {}, { isEditable: true, frame: target, frameURL: target?.url }); await new Promise(resolve => setImmediate(resolve)); return templates.at(-1); },
+    async open(target = frame, extra = {}) { contents.emit("context-menu", {}, { isEditable: true, frame: target, frameURL: target?.url, ...extra }); await new Promise(resolve => setImmediate(resolve)); return templates.at(-1); },
     async choose(kind = "password") { const template = templates.at(-1); const label = kind === "password" ? (chinese ? "密码" : "Passwords") : (chinese ? "联系信息" : "Contact info"); template.find(item => item.label === label).submenu[0].click(); await new Promise(resolve => setImmediate(resolve)); },
   };
 }
@@ -90,8 +93,10 @@ test("native choices contain metadata only and resolve credentials after explici
 
 test("cross-origin frames and navigation while the owner menu is open cannot receive saved data", async () => {
   const h = menuFixture();
-  await h.open({ ...h.frame, url: "https://other.test/form", origin: "https://other.test" });
-  assert.equal(h.templates.length, 0);
+  const crossOrigin = await h.open({ ...h.frame, url: "https://other.test/form", origin: "https://other.test" });
+  assert.equal(crossOrigin.some(item => ["Passwords", "Contact info"].includes(item.label)), false);
+  assert.equal(crossOrigin.some(item => item.label === "Inspect"), true);
+  assert.equal(h.resolved(), 0);
   await h.open();
   h.contents.emit("did-start-navigation", { frame: h.frame, isSameDocument: false });
   h.contents.url = "https://other.test/";
@@ -133,11 +138,15 @@ test("form target identity survives focus changes and refuses a replaced form or
 
 test("new-password-only and unrelated editable fields do not get saved-credential menu entries", async () => {
   const h = menuFixture(); h.form.password.autocomplete = "new-password";
-  await h.open();
-  assert.equal(h.templates.length, 0); assert.equal(h.resolved(), 0);
+  const first = await h.open();
+  assert.equal(first.some(item => ["Passwords", "Contact info"].includes(item.label)), false);
+  assert.equal(first.some(item => item.label === "Inspect"), true);
+  assert.equal(h.resolved(), 0);
   h.form.globals.document.activeElement = h.form.hidden;
-  await h.open();
-  assert.equal(h.templates.length, 0);
+  const second = await h.open();
+  assert.equal(second.some(item => ["Passwords", "Contact info"].includes(item.label)), false);
+  assert.equal(second.some(item => item.label === "Inspect"), true);
+  assert.equal(h.resolved(), 0);
 });
 
 test("cancel closes the menu target and Chinese errors retain no password value", async () => {
@@ -153,4 +162,34 @@ test("cancel closes the menu target and Chinese errors retain no password value"
   assert.equal(h.prompts[0].detail.includes("test-secret"), false);
   assert.equal(h.prompts[0].detail.includes("[redacted]"), true);
   assert.equal(h.logs.join("\n").includes("test-secret"), false);
+});
+
+test("page context menu offers localized Inspect on non-editable and editable pages and releases autofill targets", async () => {
+  const h = menuFixture();
+  const nonEditable = await h.open(h.frame, { isEditable: false, selectionText: "", x: 124.6, y: 88.2 });
+  assert.deepEqual(nonEditable.map(item => item.label), ["Inspect"]);
+  nonEditable[0].click();
+  assert.deepEqual(h.inspected, [{ x: 125, y: 88 }]);
+  assert.equal(h.resolved(), 0);
+
+  const selectedTextMenu = await h.open(h.frame, { isEditable: false, selectionText: "hello", x: 10, y: 20 });
+  assert.deepEqual(selectedTextMenu.map(item => item.label ?? item.role ?? item.type), ["copy", "separator", "Inspect"]);
+
+  const formMenu = await h.open(h.frame, { isEditable: true, x: 42, y: 99 });
+  assert.equal(formMenu.at(-1).label, "Inspect");
+  formMenu.at(-1).click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.inspected, [{ x: 125, y: 88 }, { x: 42, y: 99 }]);
+  assert.equal(h.resolved(), 0);
+  assert.equal(Object.getOwnPropertyNames(h.form.globals).some(key => key.startsWith("__minicode_autofill_")), false);
+
+  const zh = menuFixture(undefined, { chinese: true });
+  const zhMenu = await zh.open(zh.frame, { isEditable: false, selectionText: "", x: 15, y: 25 });
+  assert.deepEqual(zhMenu.map(item => item.label), ["检查"]);
+  zh.destroyContents();
+  zhMenu[0].click();
+  assert.deepEqual(zh.inspected, []);
+  const afterDestroyCount = zh.templates.length;
+  await zh.open(zh.frame, { isEditable: false, x: 1, y: 2 });
+  assert.equal(zh.templates.length, afterDestroyCount);
 });

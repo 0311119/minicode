@@ -836,8 +836,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   opacity: 1 !important;
 }
 
-.composer-menu-item[data-active="true"],
-.composer-menu-choice:hover {
+.composer-menu-item[data-active="true"] {
   border-color: var(--border-subtle) !important;
   background: var(--workbench-hover) !important;
 }
@@ -847,7 +846,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   color: var(--text-primary) !important;
 }
 
-.mc-dropdown-menu:not(.composer-add-menu),
+.mc-dropdown-menu:not(.composer-add-menu, .composer-picker-menu),
 .queued-message-menu,
 .mc-conversation-menu,
 .prompt-history-card {
@@ -856,7 +855,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   box-shadow: var(--shadow-medium) !important;
 }
 
-.mc-dropdown-menu:not(.composer-add-menu):not(.composer-menu-list),
+.mc-dropdown-menu:not(.composer-add-menu, .composer-menu-list, .composer-picker-menu),
 .queued-message-menu,
 .mc-conversation-menu,
 .prompt-history-card {
@@ -870,7 +869,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   letter-spacing: 0;
 }
 
-.mc-dropdown-menu:not(.composer-add-menu):not(.composer-menu-list) :where(button, [role="option"]),
+.mc-dropdown-menu:not(.composer-add-menu, .composer-menu-list, .composer-picker-menu) :where(button, [role="option"]),
 .queued-message-menu button,
 .mc-conversation-menu [role="menuitem"] {
   border-radius: var(--radius-sm) !important;
@@ -921,15 +920,6 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
 }
 @media (forced-colors: active) {
   .context-menu-surface .mc-menu-item, .composer-add-menu > button { outline-offset: 2px; outline: 2px solid transparent; }
-}
-
-.composer-picker-menu {
-  padding: 5px !important;
-  border-radius: var(--radius-lg) !important;
-}
-
-.composer-picker-menu .composer-menu-choice {
-  border-radius: var(--radius-row) !important;
 }
 
 /* Composer popups sit above their trigger (or below it on the home page), so
@@ -1149,7 +1139,6 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
 
 #root :where(
   .mc-browser-tab,
-  .mc-browser-address,
   .mc-browser-annotation input,
   .mc-browser-annotation textarea,
   .mc-browser-setting-row .mc-select-trigger,

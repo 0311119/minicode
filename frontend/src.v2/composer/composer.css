@@ -1173,10 +1173,43 @@
 .composer-model-menu-footer { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border-subtle); text-align: center; }
 
 #root .composer-permission-btn[data-warning="true"] { color: var(--color-text-warning); }
-.composer-permission-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 8px 9px; color: var(--text-muted); font-size: var(--text-xs); }
+.mc-dropdown-menu.composer-picker-menu.composer-permission-menu {
+  padding: 4px;
+  border: 0;
+  border-radius: calc(1rem * var(--codex-corner-radius-scale));
+  corner-shape: var(--codex-corner-shape);
+  background: var(--codex-model-picker-background);
+  box-shadow: var(--codex-model-picker-overlay-shadow);
+  backdrop-filter: blur(8px);
+}
+.composer-permission-menu:focus { outline: none; }
+.composer-permission-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 6px 8px; color: var(--text-muted); font-size: var(--text-xs); }
 .composer-permission-heading button, .composer-full-access-details button { flex-shrink: 0; padding: 0; background: transparent; border: 0; color: var(--state-info); font: inherit; cursor: pointer; }
 .composer-permission-heading button { color: var(--text-muted); text-decoration: underline; text-underline-offset: 2px; }
-.composer-menu-choice:disabled { cursor: default; opacity: 0.45; }
+.composer-picker-menu .composer-menu-choice {
+  display: grid;
+  column-gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: calc(0.75rem * var(--codex-corner-radius-scale));
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: var(--font-ui-weight);
+  line-height: calc(1.25 / 0.875);
+  letter-spacing: 0;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--duration-micro) var(--easing-standard);
+}
+.composer-picker-menu .composer-menu-choice:not(:disabled):is(:hover, :focus, :focus-visible) {
+  background: var(--codex-background-secondary-ghost-hover);
+  outline: none;
+}
+.composer-menu-choice:disabled { cursor: default; opacity: 0.5; }
 .composer-full-access-details { display: grid; gap: 12px; }
 .composer-full-access-details p { margin: 0; }
 .composer-full-access-capabilities { display: grid; gap: 14px; padding: 12px 16px; border-radius: var(--radius-lg); background: var(--surface-soft); }
@@ -1229,7 +1262,7 @@
   gap: 3px;
   min-width: 0;
   color: var(--text-primary);
-  font-weight: var(--fw-medium);
+  font-weight: var(--font-ui-weight);
 }
 
 .composer-menu-choice-copy small {

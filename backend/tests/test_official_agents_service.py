@@ -1205,3 +1205,169 @@ async def test_claude_relay_auth_clears_stale_quota_and_skips_quota_fetch(tmp_pa
     await svc._fetch_quota_for_connection(cid)
     assert calls == 1
     await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_uninstall_managed_runtime_stops_shared_siblings_preserves_external_and_recovers_on_failure(tmp_path, monkeypatch):
+    svc = OfficialAgentsService(state_dir=tmp_path / "state")
+    install_id = "c" * 32
+    registry = svc.registry
+    binary = registry.root / "installs" / install_id / "fixture-agent"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    (registry.root / "receipts").mkdir()
+    (registry.root / "receipts" / f"{install_id}.json").write_text(
+        json.dumps({"command": str(binary), "agent_id": "goose", "args": [], "env": {}})
+    )
+
+    external_bin = tmp_path / "external-agent"
+    external_bin.write_text("#!/bin/sh\nexit 0\n")
+    external_bin.chmod(0o755)
+
+    system_dir = tmp_path / "sysbin"
+    system_dir.mkdir()
+    system_goose = system_dir / "goose"
+    system_goose.write_text("#!/bin/sh\nexit 0\n")
+    system_goose.chmod(0o755)
+
+    monkeypatch.setattr("shutil.which", lambda cmd, path=None: None)
+
+    owner = (await svc.create({"provider": "goose", "name": "Managed goose", "binary_path": str(binary), "registry_install": install_id}))["connection"]["id"]
+    sibling = (await svc.create({"provider": "acp", "name": "Sibling binary", "binary_path": str(binary)}))["connection"]["id"]
+    goose_implicit = (await svc.create({"provider": "goose", "name": "Goose implicit managed"}))["connection"]["id"]
+    external = (await svc.create({"provider": "acp", "name": "External", "binary_path": str(external_bin)}))["connection"]["id"]
+
+    managed_info = svc._managed_runtime_info(svc.get_connection_config(owner))
+    assert managed_info is not None
+    assert managed_info["path"] == str(binary)
+    assert managed_info["command"] == str(binary)
+
+    stops = {"owner": 0, "sibling": 0, "external": 0, "goose_implicit": 0}
+    svc.register_session(owner, lambda: stops.__setitem__("owner", stops["owner"] + 1))
+    svc.register_session(sibling, lambda: stops.__setitem__("sibling", stops["sibling"] + 1))
+    svc.register_session(goose_implicit, lambda: stops.__setitem__("goose_implicit", stops["goose_implicit"] + 1))
+    unreg_ext = svc.register_session(external, lambda: stops.__setitem__("external", stops["external"] + 1))
+
+    # Failure during package deletion keeps receipt/binary/config consistent and allows retry.
+    orig_uninstall = registry.uninstall_package
+    async def fail_once(_install):
+        raise OSError("busy")
+    monkeypatch.setattr(registry, "uninstall_package", fail_once)
+    with pytest.raises(OfficialAgentError):
+        await svc.uninstall_runtime(owner)
+    assert binary.exists()
+    assert (registry.root / "receipts" / f"{install_id}.json").exists()
+    assert svc.get_connection_config(owner)["binary_path"] == str(binary)
+    assert svc.get_connection_config(owner).get("registry_install") == install_id
+    assert svc.get_connection_config(sibling)["binary_path"] == str(binary)
+    # External and locks are healthy after failure; unrelated external account stays usable.
+    assert stops["external"] == 0
+    unreg_ext()
+    unreg_ext = svc.register_session(external, lambda: stops.__setitem__("external", stops["external"] + 1))
+
+    # Retry succeeds, clears managed binary path, stops implicit/explicit consumers, and preserves external binary.
+    monkeypatch.setattr(registry, "uninstall_package", orig_uninstall)
+    svc.register_session(owner, lambda: stops.__setitem__("owner", stops["owner"] + 1))
+    svc.register_session(sibling, lambda: stops.__setitem__("sibling", stops["sibling"] + 1))
+    svc.register_session(goose_implicit, lambda: stops.__setitem__("goose_implicit", stops["goose_implicit"] + 1))
+
+    await svc.uninstall_runtime(owner)
+    assert stops == {"owner": 2, "sibling": 2, "external": 0, "goose_implicit": 2}
+    assert not binary.exists()
+    assert not (registry.root / "receipts" / f"{install_id}.json").exists()
+    assert not svc._sessions.get(owner)
+    assert not svc._sessions.get(sibling)
+    assert not svc._sessions.get(goose_implicit)
+    assert svc.get_connection_config(owner)["binary_path"] == ""
+    assert "registry_install" not in svc.get_connection_config(owner)
+    assert svc.get_connection_config(sibling)["binary_path"] == ""
+    assert svc.get_connection_config(external)["binary_path"] == str(external_bin)
+
+    # System installation fallback works after managed binary removal while another install respects PATH.
+    monkeypatch.setattr("shutil.which", lambda cmd, path=None: str(system_goose) if cmd == "goose" else None)
+    assert svc._resolve_binary(svc.get_connection_config(owner)) == str(system_goose)
+
+    install_id_2 = "e" * 32
+    binary_2 = registry.root / "installs" / install_id_2 / "fixture-agent-2"
+    binary_2.parent.mkdir(parents=True)
+    binary_2.write_text("#!/bin/sh\nexit 0\n")
+    binary_2.chmod(0o755)
+    (registry.root / "receipts" / f"{install_id_2}.json").write_text(
+        json.dumps({"command": str(binary_2), "agent_id": "goose", "args": [], "env": {}})
+    )
+    owner_2 = (await svc.create({"provider": "goose", "name": "Managed goose 2", "binary_path": str(binary_2), "registry_install": install_id_2}))["connection"]["id"]
+    path_user = (await svc.create({"provider": "goose", "name": "System goose user"}))["connection"]["id"]
+    path_stops = {"owner_2": 0, "path_user": 0}
+    svc.register_session(owner_2, lambda: path_stops.__setitem__("owner_2", path_stops["owner_2"] + 1))
+    unreg_path_user = svc.register_session(path_user, lambda: path_stops.__setitem__("path_user", path_stops["path_user"] + 1))
+    res = await svc.uninstall_runtime(owner_2)
+    assert path_stops == {"owner_2": 1, "path_user": 0}
+    assert res["connection"]["runtime"]["available"] is True
+    assert res["connection"]["runtime"]["path"] == str(system_goose)
+    assert svc.get_connection_config(owner_2)["binary_path"] == ""
+    unreg_path_user()
+    unreg_ext()
+    await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_uninstall_runtime_blocks_shared_registration_during_deletion_and_frees_unrelated(tmp_path):
+    svc = OfficialAgentsService(state_dir=tmp_path / "state")
+    install_id = "d" * 32
+    registry = svc.registry
+    binary = registry.root / "installs" / install_id / "fixture-agent"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    (registry.root / "receipts").mkdir()
+    (registry.root / "receipts" / f"{install_id}.json").write_text(
+        json.dumps({"command": str(binary), "agent_id": "audit-race", "args": [], "env": {}})
+    )
+    external_bin = tmp_path / "external-agent"
+    external_bin.write_text("#!/bin/sh\nexit 0\n")
+    external_bin.chmod(0o755)
+
+    owner = (await svc.create({"provider": "acp", "name": "Owner", "binary_path": str(binary), "registry_install": install_id}))["connection"]["id"]
+    sibling = (await svc.create({"provider": "acp", "name": "Sibling", "binary_path": str(binary)}))["connection"]["id"]
+    external = (await svc.create({"provider": "acp", "name": "External", "binary_path": str(external_bin)}))["connection"]["id"]
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    stop_events: list[str] = []
+    svc.register_session(owner, lambda: stop_events.append("old_owner"))
+    svc.register_session(sibling, lambda: stop_events.append("old_sibling"))
+
+    native_uninstall = registry.uninstall_package
+    async def paused_uninstall(target_id):
+        entered.set()
+        await release.wait()
+        return await native_uninstall(target_id)
+    registry.uninstall_package = paused_uninstall
+
+    removing = asyncio.create_task(svc.uninstall_runtime(owner))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    assert sorted(stop_events) == ["old_owner", "old_sibling"]
+
+    for target_id in (owner, sibling):
+        with pytest.raises(OfficialAgentError) as err:
+            svc.register_session(target_id, lambda: None)
+        assert err.value.status_code == 409
+
+    # Newly created attachment to the dying binary is also rejected.
+    late_sibling = (await svc.create({"provider": "acp", "name": "Late", "binary_path": str(binary)}))["connection"]["id"]
+    with pytest.raises(OfficialAgentError) as late_err:
+        svc.register_session(late_sibling, lambda: None)
+    assert late_err.value.status_code == 409
+
+    # Unrelated external connection is never blocked.
+    unreg_ext = svc.register_session(external, lambda: stop_events.append("external"))
+    unreg_ext()
+
+    release.set()
+    await removing
+    assert not svc._sessions.get(owner)
+    assert not svc._sessions.get(sibling)
+    assert not svc._uninstalling_connections
+    assert not svc._uninstalling_runtimes
+    assert svc.get_connection_config(late_sibling)["binary_path"] == ""
+    await svc.close()

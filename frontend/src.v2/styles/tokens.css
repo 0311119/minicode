@@ -43,6 +43,7 @@
   --codex-context-tooltip-text: var(--text-primary);
   --codex-surface-secondary: #000000;
   --codex-background-secondary-ghost-hover: rgb(from var(--codex-base-ink) r g b / .08);
+  --codex-background-text-selection: #00284d;
   --desktop-shell-background: #262628;
   --app-color-background-editor-opaque: rgb(40, 40, 40);
   --desktop-frame-border: #ffffff0d;
@@ -495,6 +496,7 @@
   --codex-context-tooltip-text: var(--codex-surface-elevated-secondary);
   --codex-surface-secondary: #f9f9f9;
   --codex-background-secondary-ghost-hover: rgb(from var(--codex-base-ink) r g b / .05);
+  --codex-background-text-selection: #e5f3ff;
   --desktop-shell-background: #f5f5f5;
   --app-color-background-editor-opaque: rgb(255, 255, 255);
   --desktop-frame-border: #e5e5e5;

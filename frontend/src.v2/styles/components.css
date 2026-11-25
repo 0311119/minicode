@@ -98,6 +98,12 @@
   color: var(--text-secondary);
 }
 
+.btn-ghost[aria-pressed="true"]:not(:disabled),
+.mc-icon-button[aria-pressed="true"]:not(:disabled) {
+  background: var(--codex-background-secondary-ghost-hover);
+  color: var(--text-primary);
+}
+
 .btn-ghost:hover:not(:disabled) {
   background: var(--surface-hover);
   color: var(--text-primary);

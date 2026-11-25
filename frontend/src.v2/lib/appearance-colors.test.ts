@@ -322,4 +322,17 @@ describe("applied custom chrome colors", () => {
     expect(root.style.getPropertyValue("--app-color-simple-scrim")).toBe("rgba(0, 0, 0, 0.098)");
     expect(root.style.getPropertyValue("--app-color-accent-purple")).toBe("#123456");
   });
+
+  it("derives Codex default blue text selection and lets custom themes override it", () => {
+    expect(appearanceColorTokens(defaultAppearanceColors.light, "light")["--codex-background-text-selection"]).toBe("#e5f3ff");
+    expect(appearanceColorTokens(defaultAppearanceColors.dark, "dark", darkDefaults)["--codex-background-text-selection"]).toBe("#00284d");
+    const customAccent = appearanceColorTokens({ ...defaultAppearanceColors.light, accent: "#2468ac" }, "light");
+    expect(customAccent["--codex-background-text-selection"]).toBe(customAccent["--editor-selection"]);
+    const presetTheme = appearanceColorTokens(
+      { accent: "#0969da", surface: "#ffffff", ink: "#1f2328" },
+      "light",
+      { codeThemeId: "github", ...defaultThemePreferences("light") },
+    );
+    expect(presetTheme["--codex-background-text-selection"]).toBe(presetTheme["--editor-selection"]);
+  });
 });

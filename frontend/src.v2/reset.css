@@ -237,7 +237,8 @@ textarea:focus-visible {
 /* ── Selection color ─────────────────────────────────── */
 
 ::selection {
-  background: color-mix(in oklch, var(--brand-ember) 30%, transparent);
+  background-color: var(--codex-background-text-selection);
+  color: var(--text-primary);
 }
 
 /* ── Reduced motion ──────────────────────────────────── */

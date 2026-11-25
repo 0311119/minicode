@@ -11,10 +11,10 @@ const desktopPreferences = require("./preferences");
 // ---------------------------------------------------------------------------
 
 const DEFAULT_WINDOW_STATE = {
-  width: 1440,
-  height: 920,
-  minWidth: 390,
-  minHeight: 700,
+  width: 1280,
+  height: 820,
+  minWidth: 480,
+  minHeight: 600,
   x: undefined,
   y: undefined,
   isMaximized: false,

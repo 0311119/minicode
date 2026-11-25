@@ -1,6 +1,6 @@
 :host { display:block; }
 *, ::before, ::after { box-sizing:border-box; margin:0; padding:0; }
-::selection { background:color-mix(in oklch, var(--brand-ember) 30%, transparent); }
+::selection { background-color: var(--codex-background-text-selection); color: var(--text-primary); }
 .mc-file-viewer-code { min-width:100%; width:max-content; padding:8px 0; font-family:var(--font-mono); font-size:var(--code-font-size); line-height:var(--editor-line-height); tab-size:4; }
 .mc-file-viewer-line { display:flex; min-width:100%; white-space:pre; min-height:var(--editor-line-height); }
 .mc-file-viewer-line[data-search-hit=true] { outline:1px solid var(--accent-primary); outline-offset:-1px; background:color-mix(in srgb, var(--accent-primary) 12%, transparent); }

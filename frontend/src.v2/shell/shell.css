@@ -123,10 +123,6 @@ html[data-theme="dark"] #root {
   color: var(--text-primary);
 }
 
-html[data-theme="dark"] ::selection {
-  background: color-mix(in oklch, var(--accent-primary) 28%, transparent);
-}
-
 /* ════════════════════════════════════════════════════════
    Panel content wrapper (pure layout)
    ════════════════════════════════════════════════════════ */

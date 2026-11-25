@@ -63,7 +63,7 @@ cd frontend
 npm run dev
 ```
 
-然后在另一个终端执行：
+然后在另一个终端执行（支持 macOS / Linux / Windows）：
 
 ```bash
 cd desktop

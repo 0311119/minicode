@@ -68,15 +68,51 @@ function attachGuestAutofill(entry, getRepository, { Menu, dialog, text, appendD
   contents.on("did-start-navigation", details => {
     if (details.frame) documents.set(details.frame, (documents.get(details.frame) ?? 0) + 1);
   });
+  const createInspectItem = (params, onSelect) => ({
+    label: text("Inspect", "检查"),
+    click: () => {
+      onSelect?.();
+      if (contents.isDestroyed()) return;
+      const x = Number.isFinite(params?.x) ? Math.round(params.x) : 0;
+      const y = Number.isFinite(params?.y) ? Math.round(params.y) : 0;
+      if (typeof contents.inspectElement === "function") contents.inspectElement(x, y);
+    },
+  });
+  const buildFallbackTemplate = params => {
+    const template = [];
+    if (params?.isEditable) {
+      template.push({ role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }, { type: "separator" });
+    } else if (String(params?.selectionText || "").length > 0) {
+      template.push({ role: "copy" }, { type: "separator" });
+    }
+    template.push(createInspectItem(params));
+    return template;
+  };
   const openMenu = async params => {
-    const repository = getRepository();
-    if (!repository || !params.isEditable || entry.window.isDestroyed()) return;
-    const parsed = new URL(contents.getURL());
-    const frame = params.frame;
-    if (!["http:", "https:"].includes(parsed.protocol) || !frame || frame.isDestroyed() || frame.detached || frame.origin !== parsed.origin) return;
+    if (entry.window.isDestroyed() || contents.isDestroyed()) return;
+    const sequence = ++menuSequence;
+    const frame = params?.frame;
+    const frameReady = Boolean(frame && (typeof frame.isDestroyed !== "function" || !frame.isDestroyed()) && !frame.detached);
+    const popupTarget = { window: entry.window, ...(frameReady ? { frame } : {}) };
+    const repository = typeof getRepository === "function" ? getRepository() : null;
+    let parsed = null;
+    try {
+      parsed = new URL(contents.getURL());
+    } catch {}
+    const canCheckAutofill = Boolean(
+      repository
+      && params?.isEditable
+      && parsed
+      && ["http:", "https:"].includes(parsed.protocol)
+      && frameReady
+      && frame.origin === parsed.origin,
+    );
+    if (!canCheckAutofill) {
+      Menu.buildFromTemplate(buildFallbackTemplate(params)).popup(popupTarget);
+      return;
+    }
     const documentVersion = documents.get(frame) ?? 0;
     const navigation = entry.navigationVersion;
-    const sequence = ++menuSequence;
     const handle = `__minicode_autofill_${randomUUID().replaceAll("-", "")}`;
     const current = () => !contents.isDestroyed() && !frame.isDestroyed() && !frame.detached
       && entry.navigationVersion === navigation && (documents.get(frame) ?? 0) === documentVersion;
@@ -86,18 +122,23 @@ function attachGuestAutofill(entry, getRepository, { Menu, dialog, text, appendD
     try {
       const choices = await evaluate("prepare");
       prepared = Boolean(choices);
-      if (!choices || sequence !== menuSequence || !current()) return;
-      const status = repository.listPasswords();
-      if (!status.available) return;
-      const passwords = choices.password ? repository.passwordsForOrigin(parsed.origin) : [];
-      const contacts = choices.contact ? repository.contactChoices() : [];
+      if (sequence !== menuSequence || !current()) return;
+      let passwords = [];
+      let contacts = [];
+      if (choices) {
+        const status = repository.listPasswords();
+        if (status.available) {
+          passwords = choices.password ? repository.passwordsForOrigin(parsed.origin) : [];
+          contacts = choices.contact ? repository.contactChoices() : [];
+        }
+      }
       const selected = await new Promise(resolve => {
         const template = [];
         if (passwords.length) template.push({ label: text("Passwords", "密码"), submenu: passwords.map(item => ({ label: item.username || parsed.hostname, click: () => resolve({ kind: "password", id: item.id }) })) });
         if (contacts.length) template.push({ label: text("Contact info", "联系信息"), submenu: contacts.map(item => ({ label: item.label, click: () => resolve({ kind: "contact", id: item.id }) })) });
-        if (!template.length) { resolve(null); return; }
-        template.push({ type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" });
-        Menu.buildFromTemplate(template).popup({ window: entry.window, frame, callback: () => resolve(null) });
+        if (template.length) template.push({ type: "separator" });
+        template.push({ role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }, { type: "separator" }, createInspectItem(params, () => resolve(null)));
+        Menu.buildFromTemplate(template).popup({ ...popupTarget, callback: () => resolve(null) });
       });
       if (!selected) return;
       if (!current() || sequence !== menuSequence || frame.origin !== parsed.origin) throw new Error(text("The browser page changed.", "浏览器页面已变化。"));

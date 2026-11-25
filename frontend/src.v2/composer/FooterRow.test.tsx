@@ -1682,4 +1682,38 @@ describe("FooterRow permission picker", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("uses shared overlay classes for permission menu, marks selection with checkmark only, and supports arrow/escape keys", async () => {
+    render(<FooterRow sendState="idle" onSend={() => {}} />);
+    const trigger = screen.getByRole("button", { name: "更改权限" });
+    fireEvent.click(trigger);
+
+    const menu = document.querySelector<HTMLElement>(".mc-dropdown-menu.composer-picker-menu.composer-permission-menu")!;
+    expect(menu).toBeTruthy();
+    expect(menu.style.background).toBe("");
+    expect(menu.style.border).toBe("");
+    expect(menu.style.padding).toBe("");
+
+    const askOption = screen.getByRole("option", { name: "请求批准" });
+    const fullOption = screen.getByRole("option", { name: "完全访问" });
+    expect(askOption.style.background).toBe("");
+    expect(fullOption.style.background).toBe("");
+    expect(fullOption.getAttribute("data-warning")).toBe("true");
+    expect((askOption.querySelector(":scope > svg") as SVGElement).style.visibility).toBe("visible");
+    expect((fullOption.querySelector(":scope > svg") as SVGElement).style.visibility).toBe("hidden");
+
+    await waitFor(() => expect(document.activeElement).toBe(askOption));
+    fireEvent.keyDown(askOption, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(fullOption);
+    fireEvent.keyDown(fullOption, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(askOption);
+
+    fireEvent.pointerLeave(askOption);
+    expect(document.activeElement).toBe(menu);
+    expect(screen.getByRole("listbox", { name: "更改权限" })).toBeTruthy();
+
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByRole("listbox", { name: "更改权限" })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+  });
 });

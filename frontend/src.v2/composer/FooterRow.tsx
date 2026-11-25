@@ -826,9 +826,13 @@ const Picker = ({
   disabled?: boolean;
   warning?: boolean;
 }) => (
-  <div ref={refEl} className={`${className ?? "composer-permission-picker"} relative`} onBlur={(event) => {
-    if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
-  }}>
+  <div
+    ref={refEl}
+    className={`${className ?? "composer-permission-picker"} relative`}
+    onBlur={(event) => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+    }}
+  >
     <button
       type="button"
       onClick={() => {
@@ -845,7 +849,7 @@ const Picker = ({
       {icon}
       <span className="composer-control-label">{label}</span>
     </button>
-    {open && <div className="mc-dropdown-menu composer-picker-menu" role={menuRole} aria-label={title} style={dropdownStyle(align)}>{children}</div>}
+    {open && <div className="mc-dropdown-menu composer-picker-menu composer-permission-menu" role={menuRole} tabIndex={-1} aria-label={title} style={dropdownStyle(align)}>{children}</div>}
   </div>
 );
 
@@ -1391,18 +1395,21 @@ const MenuChoice = ({
     aria-selected={active}
     aria-label={label}
     onClick={onClick}
+    onPointerMove={(event) => {
+      if (!disabled && document.activeElement !== event.currentTarget) {
+        event.currentTarget.focus({ preventScroll: true });
+      }
+    }}
+    onPointerLeave={(event) => {
+      if (document.activeElement === event.currentTarget) {
+        event.currentTarget.closest<HTMLElement>(".composer-permission-menu")?.focus({ preventScroll: true });
+      }
+    }}
     disabled={disabled}
     className="composer-menu-choice"
     data-warning={warning ? "true" : undefined}
     style={{
-      ...dropdownItem,
-      color: warning ? "var(--color-text-warning)" : dropdownItem.color,
-      display: "grid",
       gridTemplateColumns: icon ? "20px minmax(0, 1fr) 16px" : "18px minmax(0, 1fr)",
-      columnGap: 8,
-      alignItems: "center",
-      background: active ? dropdownActiveBg : "transparent",
-      padding: "7px 9px",
     }}
   >
     <span className="composer-menu-choice-icon" aria-hidden="true" style={{ visibility: icon || active ? "visible" : "hidden" }}>
@@ -1556,32 +1563,10 @@ const dropdownStyle = (align: "left" | "right" = "left"): React.CSSProperties =>
   left: `var(--composer-menu-left, ${align === "left" ? "0px" : "auto"})`,
   right: `var(--composer-menu-right, ${align === "right" ? "0px" : "auto"})`,
   minWidth: "var(--composer-menu-min-width, var(--composer-menu-width, 280px))",
-  background: "var(--surface-page)",
-  border: "1px solid var(--border-subtle)",
-  borderRadius: "var(--radius-md, 8px)",
-  boxShadow: "var(--shadow-soft)",
-  padding: 6,
   zIndex: "var(--z-sticky)",
   maxHeight: "min(var(--composer-menu-height, 260px), 55dvh)",
   overflowY: "auto",
 });
-
-const dropdownActiveBg = "var(--surface-soft)";
-
-const dropdownItem: React.CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  gap: 9,
-  width: "100%",
-  textAlign: "left",
-  padding: "7px 9px",
-  border: 0,
-  cursor: "pointer",
-  color: "var(--text-primary)",
-  fontSize: "var(--text-sm)",
-  fontFamily: "var(--font-ui)",
-  borderRadius: "var(--radius-row, 10px)",
-};
 
 const SendIconBtn = memo(({ sendState, isStopping, onSend, disabledReason }: { sendState: SendButtonState; isStopping: boolean; onSend: () => void; disabledReason?: string }) => {
   const { t: tr } = useI18n();

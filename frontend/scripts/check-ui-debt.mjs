@@ -73,11 +73,21 @@ for (const file of tsFiles) {
   if (/from ["']lucide-react["']/.test(text)) lucideDirectImportFiles += 1;
 }
 
-const assets = await readdir(distAssets);
-const tsWorker = assets.find((name) => name.startsWith("ts.worker-") && name.endsWith(".js"));
-const html = await readFile(path.join(dist, "index.html"), "utf8");
-const mainJs = html.match(/<script[^>]+src=["']\.\/assets\/(index-[^"']+\.js)["']/i)?.[1];
-if (!mainJs) throw new Error("Run npm run build before checking UI debt budgets.");
+let assets;
+let html;
+try {
+  assets = await readdir(distAssets);
+  html = await readFile(path.join(dist, "index.html"), "utf8");
+} catch {
+  throw new Error("Run npm run build before checking UI debt budgets.");
+}
+const tsWorker = assets.find((name) => /^(?:ts\.worker|workspaceTypeScriptWorker)-.*\.js$/.test(name));
+const entryMatch = html.match(/<script[^>]+type=["']module["'][^>]+src=["']\.\/assets\/([^"']+\.js)["']/i)
+  || html.match(/<script[^>]+src=["']\.\/assets\/([^"']+\.js)["'][^>]+type=["']module["']/i);
+const mainJs = entryMatch?.[1] ?? "";
+if (!mainJs || !assets.includes(mainJs)) {
+  throw new Error("Run npm run build before checking UI debt budgets.");
+}
 
 const measurements = {
   importantTotal,
