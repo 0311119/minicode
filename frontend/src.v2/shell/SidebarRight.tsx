@@ -215,7 +215,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     observer.observe(stage);
     return () => observer.disconnect();
   }, []);
-  const resizeAnchorName = `--sidebar-right-resizer-${useId()}`;
+  const rawResizeId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const resizeAnchorName = `--sidebar-right-resizer-${rawResizeId || "default"}`;
   const [isResizing, setIsResizing] = useState(false);
   const [resizeFocusVisible, setResizeFocusVisible] = useState(false);
   const resizeCleanupRef = useRef<(() => void) | null>(null);

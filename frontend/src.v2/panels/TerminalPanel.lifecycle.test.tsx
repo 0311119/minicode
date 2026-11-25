@@ -555,19 +555,23 @@ describe("terminal lifecycle", () => {
     const instance = mocks.instances.find(item => item.host?.dataset.terminalSession === "term-a")!;
     reportedAlive = reportedAfterFailure;
     fireEvent.click(remove);
+    expect(useAppStore.getState().terminalSessions.some(item => item.id === "term-a")).toBe(false);
     expect(await screen.findByText("未能确认终端已删除，请重试。")).toBeTruthy();
-    await waitFor(() => expect(remove).toHaveProperty("disabled", false));
+    const retryButton = await screen.findByRole("button", { name: "删除终端 conv-a" });
+    await waitFor(() => expect(retryButton).toHaveProperty("disabled", false));
     expect(screen.queryByText(/不属于当前对话/)).toBeNull();
     expect(instance.disposed).toBe(false);
     expect(useAppStore.getState().terminalSessions.map(item => item.id)).toContain("term-a");
     expect(mocks.send.mock.calls.some(([command]) => command.type === "terminal.kill")).toBe(false);
-    fireEvent.click(remove);
-    await waitFor(() => expect(useAppStore.getState().terminalSessions.some(item => item.id === "term-a")).toBe(false));
+    fireEvent.click(retryButton);
+    await waitFor(() => {
+      expect(useAppStore.getState().terminalSessions.some(item => item.id === "term-a")).toBe(false);
+      expect(instance.disposed).toBe(true);
+      expect(mocks.send).toHaveBeenCalledWith(expect.objectContaining({ type: "terminal.kill", session_id: "term-a", conversation_id: "conv-a" }), expect.anything());
+    });
     expect(mocks.kill).toHaveBeenNthCalledWith(1, "term-a", "conv-a");
     if (reportedAfterFailure) expect(mocks.kill).toHaveBeenNthCalledWith(2, "term-a", "conv-a");
     else expect(mocks.ackExit).toHaveBeenCalledExactlyOnceWith("term-a", "conv-a");
-    expect(instance.disposed).toBe(true);
-    expect(mocks.send).toHaveBeenCalledWith(expect.objectContaining({ type: "terminal.kill", session_id: "term-a", conversation_id: "conv-a" }), expect.anything());
   });
 
   it("does not call a stale exited-row acknowledgement an owner mismatch and retries against refreshed state", async () => {
@@ -581,11 +585,12 @@ describe("terminal lifecycle", () => {
     reportedAlive = true;
     fireEvent.click(remove);
     expect(await screen.findByText("未能确认终端已删除，请重试。")).toBeTruthy();
-    await waitFor(() => expect(remove).toHaveProperty("disabled", false));
+    const retryButton = await screen.findByRole("button", { name: "删除终端 conv-a" });
+    await waitFor(() => expect(retryButton).toHaveProperty("disabled", false));
     expect(mocks.ackExit).toHaveBeenCalledExactlyOnceWith("term-a", "conv-a");
     expect(mocks.kill).not.toHaveBeenCalled();
     expect(screen.queryByText(/不属于当前对话/)).toBeNull();
-    fireEvent.click(remove);
+    fireEvent.click(retryButton);
     await waitFor(() => expect(mocks.kill).toHaveBeenCalledExactlyOnceWith("term-a", "conv-a"));
     await waitFor(() => expect(useAppStore.getState().terminalSessions.some(item => item.id === "term-a")).toBe(false));
   });
@@ -597,10 +602,12 @@ describe("terminal lifecycle", () => {
     const remove = await screen.findByRole("button", { name: "删除终端 conv-a" });
     fireEvent.click(remove);
     expect(await screen.findByText(/停止终端失败：.*PTY transport detached/)).toBeTruthy();
-    await waitFor(() => expect(remove).toHaveProperty("disabled", false));
+    const retryButton = await screen.findByRole("button", { name: "删除终端 conv-a" });
+    await waitFor(() => expect(retryButton).toHaveProperty("disabled", false));
     expect(useAppStore.getState().terminalSessions.map(item => item.id)).toContain("term-a");
     expect(mocks.send.mock.calls.some(([command]) => command.type === "terminal.kill")).toBe(false);
-    fireEvent.click(remove);
+    fireEvent.click(retryButton);
+    await waitFor(() => expect(mocks.kill).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(useAppStore.getState().terminalSessions.some(item => item.id === "term-a")).toBe(false));
   });
 
@@ -610,6 +617,7 @@ describe("terminal lifecycle", () => {
     mocks.kill.mockReturnValueOnce(result.promise);
     render(<TerminalPanel />);
     fireEvent.click(await screen.findByRole("button", { name: "删除终端 conv-a" }));
+    expect(useAppStore.getState().terminalSessions).toEqual([]);
     await switchOwner("conv-b");
     await waitFor(() => expect(useAppStore.getState().activeTerminalSessionId).toBe("term-b"));
     const reads = mocks.list.mock.calls.length;
@@ -628,7 +636,7 @@ describe("terminal lifecycle", () => {
     fireEvent.click(remove);
     expect(await screen.findByText("未能确认终端已删除，请重试。")).toBeTruthy();
     expect(await screen.findByText(/刷新终端失败：.*Recheck unavailable/)).toBeTruthy();
-    await waitFor(() => expect(remove).toHaveProperty("disabled", false));
+    await waitFor(() => expect(screen.getByRole("button", { name: "删除终端 conv-a" })).toHaveProperty("disabled", false));
     expect(useAppStore.getState().terminalSessions.map(item => item.id)).toContain("term-a");
     expect(mocks.send.mock.calls.some(([command]) => command.type === "terminal.kill")).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "刷新终端列表" }));
@@ -1027,21 +1035,31 @@ describe("terminal lifecycle", () => {
     expect(terminal.content).toBe("AFTER_CLEAR");
   });
 
-  it("closes the last confirmed session without recreating it until the panel is reopened", async () => {
-    mocks.list.mockResolvedValue([pty()]);
-    mocks.kill.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  it("closes a terminal tab immediately while ptyKill finishes in background and supports retry on failure", async () => {
+    const firstKill = pending<boolean>();
+    mocks.list.mockResolvedValue([pty("conv-a", "term-a"), pty("conv-a", "term-b")]);
+    mocks.kill.mockReturnValueOnce(firstKill.promise).mockResolvedValueOnce(true).mockResolvedValueOnce(true);
     const terminalRef = createRef<TerminalPanelHandle>();
     const onTabClosed = vi.fn(), onLastTabClosed = vi.fn();
     useAppStore.setState({ draft: "retained terminal draft" });
     const panel = (visible: boolean) => <TerminalPanel ref={terminalRef} visible={visible} onTabClosed={onTabClosed} onLastTabClosed={onLastTabClosed} />;
     const view = render(panel(true));
-    await screen.findByRole("tab", { name: "conv-a", exact: true });
-    await act(async () => expect(await terminalRef.current!.close("term-a")).toBe(false));
-    expect(onTabClosed).not.toHaveBeenCalled(); expect(onLastTabClosed).not.toHaveBeenCalled();
-    expect(useAppStore.getState().terminalSessions.map(session => session.id)).toEqual(["term-a"]);
+    await screen.findByRole("tab", { name: "conv-a 1", exact: true });
+    // Closing the active tab removes it immediately and switches to the adjacent tab while ptyKill is still pending.
     await act(async () => expect(await terminalRef.current!.close("term-a")).toBe(true));
+    expect(useAppStore.getState().terminalSessions.map(session => session.id)).toEqual(["term-b"]);
+    expect(useAppStore.getState().activeTerminalSessionId).toBe("term-b");
     expect(onTabClosed).toHaveBeenCalledExactlyOnceWith("term-a", true);
-    expect(onLastTabClosed).toHaveBeenCalledOnce();
+    expect(onLastTabClosed).not.toHaveBeenCalled();
+
+    // Rejecting/unconfirming the background kill restores the session with retry feedback.
+    await act(async () => firstKill.resolve(false));
+    expect(await screen.findByText("未能确认终端已删除，请重试。")).toBeTruthy();
+    expect(useAppStore.getState().terminalSessions.map(session => session.id)).toContain("term-a");
+
+    await act(async () => expect(await terminalRef.current!.close("term-a")).toBe(true));
+    await act(async () => expect(await terminalRef.current!.close("term-b")).toBe(true));
+    await waitFor(() => expect(onLastTabClosed).toHaveBeenCalledOnce());
     expect(mocks.spawn).not.toHaveBeenCalled();
     expect(useAppStore.getState().draft).toBe("retained terminal draft");
     view.rerender(panel(false)); view.rerender(panel(true));

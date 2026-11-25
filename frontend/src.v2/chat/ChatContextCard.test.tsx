@@ -189,7 +189,7 @@ describe("ChatContextCard", () => {
   });
 
   it("does not create summary content from the workspace path alone", () => {
-    useAppStore.setState({ messages: [], subagents: [], backgroundTasks: [], workingDirectory: "/Volumes/D/MiniCode" });
+    useAppStore.setState({ conversationId: null, workspaceGit: null, messages: [], subagents: [], backgroundTasks: [], workingDirectory: "/Volumes/D/MiniCode" });
     const { container } = render(<ChatContextCard />);
     expect(useAppStore.getState().workingDirectory).toBe("/Volumes/D/MiniCode");
     expect(container.firstChild).toBeNull();
@@ -247,8 +247,9 @@ describe("ChatContextCard", () => {
         locationType: "page_location", providerNative: true, range: [2, 3] as [number, number] }] }];
     useAppStore.setState({ messages, subagents: [], backgroundTasks: [], terminalSessions: [] });
     const original = JSON.stringify(messages);
-    const { container } = render(<ChatContextCard />);
-    expect(container.firstChild).toBeNull();
+    render(<ChatContextCard />);
+    expect(screen.queryByRole("region", { name: "来源摘要" })).toBeNull();
+    expect(screen.queryByText("Architecture notes")).toBeNull();
     expect(JSON.stringify(useAppStore.getState().messages)).toBe(original);
   });
 
@@ -352,8 +353,8 @@ describe("ChatContextCard", () => {
       backgroundTasks: [],
     });
 
-    const { container } = render(<ChatContextCard />);
-    expect(container.firstChild).toBeNull();
+    render(<ChatContextCard />);
+    expect(screen.queryByRole("region", { name: "输出内容摘要" })).toBeNull();
     expect(useAppStore.getState().messages[0].toolCalls?.[0].artifactId).toBe("legacy-browser-shot");
   });
 
@@ -391,8 +392,8 @@ describe("ChatContextCard", () => {
       backgroundTasks: [],
     });
 
-    const { container } = render(<ChatContextCard />);
-    expect(container.firstChild).toBeNull();
+    render(<ChatContextCard />);
+    expect(screen.queryByRole("region", { name: "输出内容摘要" })).toBeNull();
     expect(useAppStore.getState().messages[0].artifacts?.[0].artifactId).toBe("sparse-browser-shot");
   });
 
@@ -525,11 +526,23 @@ describe("ChatContextCard", () => {
 
   });
 
-  it("does not render an empty context card", () => {
-    useAppStore.setState({ messages: [], subagents: [], backgroundTasks: [], terminalSessions: [], workingDirectory: "" });
-    const { container } = render(<ChatContextCard />);
-
+  it("does not render an empty context card without a conversation and shows environment + empty sources for plain-text chats", () => {
+    useAppStore.setState({ conversationId: null, workspaceGit: null, messages: [], subagents: [], backgroundTasks: [], terminalSessions: [], workingDirectory: "" });
+    const { container, rerender } = render(<ChatContextCard />);
     expect(container.firstChild).toBeNull();
+
+    act(() => {
+      useAppStore.setState({ conversationId: "conv-active", workspaceGit: null, workingDirectory: "", contextCardCollapsed: false });
+    });
+    rerender(<ChatContextCard />);
+    expect(screen.getByRole("dialog", { name: "工作区上下文摘要" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "环境信息" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "附加文件或连接应用" })).toBeTruthy();
+
+    act(() => {
+      useAppStore.getState().setContextCardCollapsed(true);
+    });
+    expect(screen.queryByRole("dialog", { name: "工作区上下文摘要" })).toBeNull();
   });
 
   it("does not classify user-opened terminals as agent background tasks", () => {
@@ -540,9 +553,10 @@ describe("ChatContextCard", () => {
       backgroundTasks: [],
       terminalSessions: [{ id: "term-user", conversationId: "conv-active", shell: "pwsh", cwd: "C:\\Desktop\\MiniCode", status: "running" }],
     });
-    const { container } = render(<ChatContextCard />);
+    render(<ChatContextCard />);
 
-    expect(container.firstChild).toBeNull();
+    expect(screen.queryByRole("region", { name: "后台任务摘要" })).toBeNull();
+    expect(screen.queryByText("后台任务")).toBeNull();
   });
 
   it("scopes agent background tasks to the active conversation", () => {
@@ -560,9 +574,10 @@ describe("ChatContextCard", () => {
       }],
       terminalSessions: [],
     });
-    const { container } = render(<ChatContextCard />);
+    render(<ChatContextCard />);
 
-    expect(container.firstChild).toBeNull();
+    expect(screen.queryByRole("region", { name: "后台任务摘要" })).toBeNull();
+    expect(screen.queryByText("后台任务")).toBeNull();
   });
 
   it("prioritizes a stalled background command over ordinary running counts", () => {

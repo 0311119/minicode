@@ -1615,6 +1615,7 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   if (rollbackPreparationInProgress) return;
   appQuitRequested = true;
+  try { browserHistory.flushSync(); } catch (error) { appendDesktopLog(`[desktop] browser history flush failed: ${error.message}`); }
   backendSidecar.requestBackendStop();
   const windows = [...windowManager.getMainWindows(), ...windowManager.getAuxiliaryWindows()];
   if (windows.length > 0) {

@@ -77,13 +77,14 @@ export function NewTabSearch({ active, onOpenFile, onOpenUrl }: {
     setFocused(false);
     if (suggestion.file) onOpenFile(suggestion.file); else if (suggestion.url) onOpenUrl(suggestion.url);
   };
+  const searchPlaceholder = t("搜索文件或输入网址");
   return <div className="mc-new-tab-search" onBlur={event => {
     if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
   }}>
     <div className="mc-new-tab-search-field" data-editing={focused || undefined}>
       <Search size={16} aria-hidden="true" />
       <input ref={input} type="text" role="combobox" autoComplete="off" spellCheck={false}
-        aria-label="Search files or enter a URL" placeholder="Search files or enter a URL"
+        aria-label={searchPlaceholder} placeholder={searchPlaceholder}
         aria-autocomplete="list" aria-expanded={expanded} aria-controls={expanded ? listId : undefined}
         aria-activedescendant={expanded && suggestions[selection] ? `${listId}-${selection}` : undefined}
         value={query} onFocus={() => setFocused(true)} onChange={event => setQuery(event.target.value)}

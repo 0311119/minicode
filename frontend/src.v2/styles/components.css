@@ -484,13 +484,17 @@
 
 .toast-container {
   position: fixed;
-  top: calc(var(--header-height) + 10px);
-  right: 12px;
+  top: calc(var(--header-height) + 8px);
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
   z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  width: min(340px, calc(100vw - 24px));
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: min(640px, calc(100vw - 24px));
   pointer-events: none;
 }
 
@@ -581,14 +585,6 @@
   }
 }
 
-body:has(.mc-sidebar-right[data-open="true"]:not([data-embedded="true"])) .toast-container {
-  top: calc(var(--header-height) + 58px);
-}
-
-body:has(.mc-connection-banner):has(.mc-sidebar-right[data-open="true"]:not([data-embedded="true"])) .toast-container {
-  top: calc(var(--header-height) + 90px);
-}
-
 body:has(.mc-connection-banner) .toast-container {
   top: calc(var(--header-height) + 42px);
 }
@@ -598,35 +594,38 @@ body:has(.settings-workspace.settings-center) .toast-container {
   bottom: 16px;
 }
 
-@media (min-width: 880px) {
-  body:has(.mc-narrow-drawer-surface[data-side="right"]) .toast-container {
-    right: calc(min(480px, calc(100vw - 16px)) + 20px);
-  }
-
-}
-
 .toast-card {
-  --toast-tone: var(--state-info);
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr) auto;
+  --toast-tone: var(--text-primary);
+  display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-height: 42px;
-  padding: 7px 8px 7px 10px;
+  width: max-content;
+  max-width: min(520px, calc(100vw - 24px));
+  min-height: 40px;
+  padding: 8px 12px;
   color: var(--text-primary);
   background: color-mix(in oklch, var(--surface-raised) 96%, var(--toast-tone));
   border: 1px solid color-mix(in oklch, var(--border-subtle) 82%, var(--toast-tone));
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-soft, var(--shadow-sm));
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg, var(--shadow-md));
   /* Hover must stay interactive: pause auto-dismiss + allow selecting the
      message text (error toasts are exactly what users need to copy). */
   pointer-events: auto;
 }
 
-.toast-card[data-has-action="true"] { grid-template-columns: 18px minmax(0, 1fr) auto auto; }
-.toast-action { padding: 4px 8px; border: 0; border-radius: var(--radius-sm); background: var(--surface-soft); color: var(--text-primary); font: inherit; white-space: nowrap; cursor: pointer; }
+.toast-card[data-type="info"] {
+  --toast-tone: var(--text-primary);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.toast-action { flex: 0 0 auto; padding: 4px 8px; border: 0; border-radius: var(--radius-sm); background: var(--surface-soft); color: var(--text-primary); font: inherit; white-space: nowrap; cursor: pointer; }
 
 .toast-icon {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -634,14 +633,16 @@ body:has(.settings-workspace.settings-center) .toast-container {
 }
 
 .toast-icon > svg {
-  width: var(--mc-icon-sm);
-  height: var(--mc-icon-sm);
+  width: 16px;
+  height: 16px;
 }
 
 .toast-message {
+  flex: 1 1 auto;
   min-width: 0;
-  font-size: var(--text-sm);
-  line-height: 1.35;
+  font-size: var(--text-base, 14px);
+  font-weight: var(--fw-medium, 500);
+  line-height: 1.4;
   overflow-wrap: anywhere;
 }
 
@@ -660,8 +661,9 @@ body:has(.settings-workspace.settings-center) .toast-container {
 }
 
 .toast-dismiss {
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -669,7 +671,7 @@ body:has(.settings-workspace.settings-center) .toast-container {
   color: var(--text-muted);
   background: transparent;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: 9999px;
   cursor: pointer;
   pointer-events: auto;
 }
@@ -687,31 +689,31 @@ body:has(.settings-workspace.settings-center) .toast-container {
 @media (max-width: 560px) {
   .toast-container {
     top: calc(var(--header-height) + 8px);
-    right: 10px;
-    left: 10px;
-    width: auto;
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    width: calc(100vw - 20px);
+    max-width: calc(100vw - 20px);
   }
 
   body:has(.mc-connection-banner) .toast-container {
     top: calc(var(--header-height) + 58px);
   }
 
-  body:has(.settings-workspace.settings-center) .toast-container,
-  body:has(.mc-narrow-drawer-surface[data-side="right"]) .toast-container {
+  body:has(.settings-workspace.settings-center) .toast-container {
     top: auto;
-    right: 10px;
     bottom: 10px;
-    left: 10px;
   }
 
   .toast-card {
-    min-height: 48px;
-    padding: 8px 8px 8px 12px;
+    max-width: 100%;
+    min-height: 40px;
+    padding: 8px 12px;
   }
 
   .toast-dismiss {
-    width: 36px;
-    height: 36px;
+    width: 24px;
+    height: 24px;
   }
 }
 

@@ -1239,7 +1239,7 @@ html[data-theme="dark"] .mc-sidebar-right {
 .mc-sidebar-right-tab-face > .mc-sidebar-right-tab-frame {
   flex: 1 1 auto;
   width: 100%;
-  max-width: 168px;
+  max-width: 100%;
 }
 
 .mc-sidebar-right-tab-slot .mc-sidebar-right-tab {

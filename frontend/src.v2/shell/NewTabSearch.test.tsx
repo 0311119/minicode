@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../i18n";
 import { useAppStore } from "../stores";
 import { NewTabSearch } from "./NewTabSearch";
 
@@ -79,4 +80,12 @@ it("does not reuse a previous workspace's cached results for the same query", as
   expect(screen.queryByRole("option", { name: "README.md" })).toBeNull();
   fireEvent.keyDown(input, { key: "Enter" });
   expect(onOpenFile).not.toHaveBeenCalled();
+});
+
+it("localizes search input accessible label and placeholder across zh-CN and en-US", () => {
+  const { rerender } = render(<LanguageProvider locale="zh-CN"><NewTabSearch active onOpenFile={vi.fn()} onOpenUrl={vi.fn()} /></LanguageProvider>);
+  expect(screen.getByRole("combobox", { name: "搜索文件或输入网址" })).toHaveProperty("placeholder", "搜索文件或输入网址");
+
+  rerender(<LanguageProvider locale="en-US"><NewTabSearch active onOpenFile={vi.fn()} onOpenUrl={vi.fn()} /></LanguageProvider>);
+  expect(screen.getByRole("combobox", { name: "Search files or enter a URL" })).toHaveProperty("placeholder", "Search files or enter a URL");
 });

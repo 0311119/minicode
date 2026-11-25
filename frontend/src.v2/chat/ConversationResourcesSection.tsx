@@ -44,17 +44,30 @@ function ResourceSectionContent({ items, output, conversationId }: {
   </div>;
 }
 
-export function ConversationResourcesSection({ section, items, conversationId }: {
-  section: "outputs" | "sources"; items: ConversationResourceItem[]; conversationId: string | null;
+export function ConversationResourcesSection({ section, items, conversationId, showEmpty = false }: {
+  section: "outputs" | "sources"; items: ConversationResourceItem[]; conversationId: string | null; showEmpty?: boolean;
 }) {
   const { t: tr, locale } = useI18n();
   const preferenceKey = `minicode.thread-summary-panel-section-expanded-${section}`;
   const [expanded, setExpanded] = useState(() => localStorage.getItem(preferenceKey) !== "false");
   const reducedMotion = useAppStore(state => state.reducedMotion);
   const output = section === "outputs";
-  if (items.length === 0) return null;
+  if (items.length === 0 && !(!output && showEmpty)) return null;
   const toggle = () => setExpanded(value => { localStorage.setItem(preferenceKey, String(!value)); return !value; });
-  const content = <ResourceSectionContent key={conversationId} items={items} output={output} conversationId={conversationId} />;
+  const content = items.length === 0 ? (
+    <div className="mc-chat-context-section-content">
+      <button
+        type="button"
+        className="mc-chat-context-environment-row"
+        onClick={() => window.dispatchEvent(new Event("composer:open-add-menu"))}
+      >
+        <ThreadSummarySourceIcon icon="add" />
+        <span>{tr("附加文件或连接应用")}</span>
+      </button>
+    </div>
+  ) : (
+    <ResourceSectionContent key={conversationId} items={items} output={output} conversationId={conversationId} />
+  );
   return <section className="mc-chat-context-card-section" data-expanded={expanded} aria-label={output ? tr("输出内容摘要") : tr("来源摘要")}>
     <header className="mc-chat-context-section-header">
       <button type="button" className="mc-chat-context-section-title" aria-expanded={expanded} onClick={toggle}>

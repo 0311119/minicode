@@ -42,17 +42,17 @@ export const dismissToast = (id: string | null | undefined): boolean => {
 };
 
 const TYPE_COLORS: Record<ToastItem["type"], string> = {
-  info: "var(--state-info)",
+  info: "var(--text-primary)",
   success: "var(--state-success)",
   warning: "var(--state-warning)",
   error: "var(--state-danger)",
 };
 
 const TYPE_ICONS: Record<ToastItem["type"], React.ReactNode> = {
-  info: <Info size={15} />,
-  success: <CheckCircle2 size={15} />,
-  warning: <TriangleAlert size={15} />,
-  error: <CircleAlert size={15} />,
+  info: <Info size={16} />,
+  success: <CheckCircle2 size={16} />,
+  warning: <TriangleAlert size={16} />,
+  error: <CircleAlert size={16} />,
 };
 
 export const ToastContainer = ({ placement = "top" }: { placement?: "top" | "bottom" }) => {

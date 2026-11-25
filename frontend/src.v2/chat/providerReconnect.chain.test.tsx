@@ -127,6 +127,12 @@ it("projects real retry wire fields into one stable Wi-Fi disclosure through liv
   handleRuntimeEvent(retry(3));
   const latestCells = projectMessagesToTurns(useAppStore.getState().messages, true)[0].committedCells;
   view.rerender(<LanguageProvider locale="en-US"><HistoryCellRenderer cell={latestCells[0]} conversationId="A" /></LanguageProvider>);
-  expect(screen.getByRole("button", { name: "Reconnecting 3/5" }).getAttribute("aria-expanded")).toBe("true");
-  expect(details()).toEqual(["stream closed 2", "stream closed 3"]);
+  const summaryLatest = screen.getByRole("button", { name: "Reconnecting 3/5" });
+  expect(summaryLatest.getAttribute("aria-expanded")).toBe("true");
+  expect(details()).toEqual(["stream closed 3"]);
+  fireEvent.click(summaryLatest);
+  expect(summaryLatest.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(summaryLatest);
+  expect(summaryLatest.getAttribute("aria-expanded")).toBe("true");
+  expect(details()).toEqual(["stream closed 3"]);
 });

@@ -2457,5 +2457,7 @@
   "保存并验证": "Save & verify",
   "已配置（输入新值覆盖）": "Configured (enter new value to replace)",
   "环境变量凭据已保存，正在验证…": "Saved credentials, verifying…",
-  "在此填写并保存环境变量凭据后会自动注入该智能体。": "Enter and save your key below; MiniCode injects it securely for this agent."
+  "在此填写并保存环境变量凭据后会自动注入该智能体。": "Enter and save your key below; MiniCode injects it securely for this agent.",
+  "搜索文件或输入网址": "Search files or enter a URL",
+  "附加文件或连接应用": "Attach files or connect apps"
 }

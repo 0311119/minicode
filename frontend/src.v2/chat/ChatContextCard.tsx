@@ -181,6 +181,9 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
           : tr("已完成");
   const hasBackgroundTasks = scopedBackgroundTasks.length > 0;
   const contextCount = outputs.length + sources.length + browserTargets.length + agentViews.length + (hasBackgroundTasks ? 1 : 0) + (changes ? 1 : 0);
+  const hasEnvironment = Boolean(changes || workspaceGit?.branch || conversationId);
+  const isProjectless = !workingDirectory.trim();
+  const hasSummaryContent = contextCount > 0 || hasEnvironment;
 
   const openAgent = (agentId?: string) => {
     setFocusedSubagentId(agentId ?? null);
@@ -194,7 +197,7 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
 
   return (
     <AnimatePresence initial={false}>
-    {contextCount > 0 && surface !== null && <ContextCardSurface
+    {hasSummaryContent && surface !== null && <ContextCardSurface
       surface={surface}
       displayMode={displayMode}
       label={tr("工作区上下文摘要")}
@@ -246,7 +249,13 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
         </section>}
 
         <ConversationResourcesSection key={`outputs:${conversationId}`} section="outputs" items={outputs} conversationId={conversationId} />
-        <ConversationResourcesSection key={`sources:${conversationId}`} section="sources" items={sources} conversationId={conversationId} />
+        <ConversationResourcesSection
+          key={`sources:${conversationId}`}
+          section="sources"
+          items={sources}
+          conversationId={conversationId}
+          showEmpty={Boolean(conversationId) && isProjectless}
+        />
 
         {browserTargets.length > 0 && (
           <section className="mc-chat-context-card-section" aria-label={tr("浏览器摘要")}>

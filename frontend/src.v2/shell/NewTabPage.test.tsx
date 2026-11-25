@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../i18n";
 import { NewTabPage, newTabShortcuts, type NewTabAction } from "./NewTabPage";
 
 const actions = (changes: boolean): NewTabAction[] => [
@@ -40,16 +41,27 @@ it("pins shortcuts from the Codex options menu and the customize mode, then rese
   const stored = JSON.parse(localStorage.getItem("minicode.newTab.pins")!);
   expect(stored.pins).toEqual(["sidechat", "terminal", "files"]);
   expect(stored.order).toEqual(["sidechat", "terminal", "files", "browser", "diff"]);
-  fireEvent.click(screen.getByRole("menuitem", { name: "Customize" }));
-  expect(screen.getByRole("heading", { name: "Customize" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("menuitem", { name: "自定义" }));
+  expect(screen.getByRole("heading", { name: "自定义" })).toBeTruthy();
   fireEvent.click(screen.getByRole("checkbox", { name: "变更" }));
   expect(screen.getByRole("checkbox", { name: "变更" }).getAttribute("aria-checked")).toBe("true");
   fireEvent.click(screen.getByRole("button", { name: "完成" }));
   expect(tiles()).toEqual(["聊天", "终端", "文件", "变更"]);
   fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "Reset to default" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "恢复默认" }));
   expect(tiles()).toEqual(["聊天", "终端", "文件", "浏览器"]);
   expect(localStorage.getItem("minicode.newTab.pins")).toBeNull();
+});
+
+it("localizes Open and menu headings in both zh-CN and en-US", () => {
+  const { rerender } = render(<LanguageProvider locale="zh-CN"><NewTabPage actions={actions(false)} onSelect={vi.fn()} /></LanguageProvider>);
+  expect(screen.getByRole("heading", { name: "打开" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
+  expect(screen.getByRole("menuitem", { name: "自定义" })).toBeTruthy();
+  expect(screen.getByRole("menuitem", { name: "恢复默认" })).toBeTruthy();
+
+  rerender(<LanguageProvider locale="en-US"><NewTabPage actions={actions(false)} onSelect={vi.fn()} /></LanguageProvider>);
+  expect(screen.getByRole("heading", { name: "Open" })).toBeTruthy();
 });
 
 it("lists files and images created in this chat and opens the chosen one", () => {

@@ -520,21 +520,24 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           if (merged.endCursor != null) outputCursorRef.current[session.sessionId] = merged.endCursor;
           applySnapshotToView(session.sessionId, merged.output, merged.endCursor);
         }
-        const normalized: TerminalSessionInfo[] = sessions.map((session) => ({
-          id: session.sessionId,
-          conversationId: session.conversationId,
-          pid: session.pid,
-          shell: session.shell,
-          cwd: session.cwd,
-          status: session.isAlive === false ? "exited" : "running",
-          exitCode: session.exitCode,
-          exitSignal: session.exitSignal,
-          exitedAt: session.exitedAt,
-          terminalMode: "pty",
-        }));
-        useAppStore.getState().setTerminalSessions(
-          normalized.filter((session) => session.conversationId === ownerConversationId),
-        );
+        const normalized: TerminalSessionInfo[] = sessions
+          .filter((session) => (
+            session.conversationId === ownerConversationId
+            && !terminatingSessionIdsRef.current.has(session.sessionId)
+          ))
+          .map((session) => ({
+            id: session.sessionId,
+            conversationId: session.conversationId,
+            pid: session.pid,
+            shell: session.shell,
+            cwd: session.cwd,
+            status: session.isAlive === false ? "exited" : "running",
+            exitCode: session.exitCode,
+            exitSignal: session.exitSignal,
+            exitedAt: session.exitedAt,
+            terminalMode: "pty",
+          }));
+        useAppStore.getState().setTerminalSessions(normalized);
         redrawActiveSession();
       } else {
         const result = await sendClientCommandAwaitResult(
@@ -650,39 +653,63 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     }
   };
 
+  const releaseTerminating = (sessionId: string) => {
+    terminatingSessionIdsRef.current.delete(sessionId);
+    if (!mountedRef.current) return;
+    setTerminatingSessionIds((current) => {
+      const next = new Set(current);
+      next.delete(sessionId);
+      return next;
+    });
+  };
+
   const killSession = async (sessionId: string): Promise<boolean> => {
     if (terminatingSessionIdsRef.current.has(sessionId)) return false;
     terminatingSessionIdsRef.current.add(sessionId);
     setTerminatingSessionIds((current) => new Set(current).add(sessionId));
     const owner = useAppStore.getState().conversationId || "";
     setRemovalFeedback(null);
-    try {
-      if (isDesktop()) {
-        const session = useAppStore.getState().terminalSessions.find((item) => item.id === sessionId);
-        if (!session?.conversationId) return false;
-        setStatusMessage("");
+    if (isDesktop()) {
+      const session = useAppStore.getState().terminalSessions.find((item) => item.id === sessionId);
+      if (!session?.conversationId) {
+        releaseTerminating(sessionId);
+        return false;
+      }
+      setStatusMessage("");
+      // Remove the tab immediately on the UI thread; keep xterm disposal and
+      // backend mirror cleanup pending until the background process-group kill settles.
+      if (isCurrentConversation(owner)) {
+        useAppStore.getState().removeTerminalSession(sessionId);
+      }
+      void (async () => {
         try {
           const removed = session.status === "exited"
             ? await ptyAckExit(sessionId, session.conversationId)
             : await ptyKill(sessionId, session.conversationId);
+          releaseTerminating(sessionId);
           if (!removed) {
             if (isCurrentConversation(owner)) {
+              useAppStore.getState().upsertTerminalSession(session);
               setRemovalFeedback({ conversationId: owner, message: tr("未能确认终端已删除，请重试。") });
               await refreshSessionsRef.current();
             }
-            return false;
+            return;
           }
           delete outputBufferRef.current[sessionId];
           delete outputCursorRef.current[sessionId];
-      disposeTerminalView(sessionId);
+          disposeTerminalView(sessionId);
           removeMirroredTerminal(sessionId, session.conversationId);
-          if (isCurrentConversation(owner)) useAppStore.getState().removeTerminalSession(sessionId);
-          return true;
         } catch (error) {
-          if (isCurrentConversation(owner)) setRemovalFeedback({ conversationId: owner, message: `停止终端失败：${String(error)}` });
-          return false;
+          releaseTerminating(sessionId);
+          if (isCurrentConversation(owner)) {
+            useAppStore.getState().upsertTerminalSession(session);
+            setRemovalFeedback({ conversationId: owner, message: `停止终端失败：${String(error)}` });
+          }
         }
-      }
+      })();
+      return true;
+    }
+    try {
       const state = useAppStore.getState();
       try {
         const result = await sendClientCommandAwaitResult(
@@ -704,12 +731,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         return false;
       }
     } finally {
-      terminatingSessionIdsRef.current.delete(sessionId);
-      setTerminatingSessionIds((current) => {
-        const next = new Set(current);
-        next.delete(sessionId);
-        return next;
-      });
+      releaseTerminating(sessionId);
     }
   };
 
@@ -1040,7 +1062,9 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     if (booting || loadedConversationId !== conversationId) return;
     const retained = new Set(terminalSessions.map((session) => session.id));
     for (const [key, view] of terminalViewsRef.current) {
-      if (view.owner === conversationId && !key.startsWith("fallback:") && !retained.has(key)) disposeTerminalView(key);
+      if (view.owner === conversationId && !key.startsWith("fallback:") && !retained.has(key) && !terminatingSessionIdsRef.current.has(key)) {
+        disposeTerminalView(key);
+      }
     }
   }, [terminalSessions, booting, loadedConversationId, conversationId]);
 
