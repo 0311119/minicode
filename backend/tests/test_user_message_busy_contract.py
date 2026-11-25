@@ -943,3 +943,177 @@ def test_stopping_current_run_preserves_next_input_until_explicit_queue_start(tm
     assert queue_updates[0]["status"] == "queued" and queue_updates[0]["message_id"] == "assistant-second"
     assert [event["message_id"] for event in queue_updates if event["status"] == "dequeued"] == ["assistant-second"]
     assert session.run_manager.queued_user_message_snapshot(conversation.id) == []
+
+
+def test_busy_rejected_user_message_completes_durably_and_never_replays_on_cold_restore(tmp_path: Path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from backend.agent.conversation_query_guard import conversation_query_guards
+    from backend.agent.execution_journal import execution_journal_owner, turn_input_rejection_id
+    from backend.ws.command_dispatcher import SessionCommandDispatcher
+    from backend.ws.durable_user_queue import DurableUserMessageQueue
+
+    runtime = AgentRuntime(
+        metrics_file=tmp_path / "metrics.jsonl",
+        swarm_store_dir=tmp_path / "swarm",
+        enable_lease_heartbeat=False,
+    )
+    monkeypatch.setattr("backend.agent.runtime.default_runtime", lambda: runtime)
+    monkeypatch.setattr("backend.ws.handler.CONVERSATION_DATA_DIR", tmp_path / "conversations")
+    monkeypatch.setattr("backend.ws.run_manager.CONVERSATION_DATA_DIR", tmp_path / "conversations")
+    repo = ConversationRepository(tmp_path / "conversations")
+    conversation = repo.create_conversation(
+        conversation_id="conv_busy_cold_replay",
+        title="Busy rejection durability",
+        workspace_root=str(tmp_path),
+    )
+    dedup_dir = tmp_path / "dedup"
+
+    def make_session(events_sink: list[dict], run_recorder: list[str]) -> WebSocketSession:
+        session = WebSocketSession(
+            session_id="session_busy_cold_replay",
+            websocket=SimpleNamespace(send_json=AsyncMock()),
+            llm=_NoopLLM(),
+            artifact_store=ArtifactStore(storage_dir=str(tmp_path / "artifacts")),
+            tool_registry=ToolRegistry(),
+            permission_checker=PermissionChecker(settings=PermissionSettings(), workspace_root=tmp_path),
+            config=AppConfig(llm=LLMSettings(api_key="test-key")),
+        )
+        session.conversation_repo = repo
+        session.active_conversation_id = conversation.id
+        session.command_dispatcher = SessionCommandDispatcher(session, root_dir=dedup_dir)
+        session.session_lifecycle.schedule_task_runtime_update = lambda: None
+        monkeypatch.setattr(session.command_dispatcher, "_handle_user_message_permission", AsyncMock(return_value=True))
+        monkeypatch.setattr(session, "_conversation_tool_registry", lambda *_args, **_kwargs: session.tool_registry)
+
+        async def capture_event(event):
+            events_sink.append(event.to_ws_message())
+
+        async def fake_run_agent(content, **_kwargs):
+            _admit_fake_turn(_kwargs["metadata"])
+            run_recorder.append(content)
+
+        monkeypatch.setattr(session, "send_event", capture_event)
+        monkeypatch.setattr(session, "_run_agent", fake_run_agent)
+        return session
+
+    async def scenario() -> None:
+        first_events: list[dict] = []
+        first_runs: list[str] = []
+        session1 = make_session(first_events, first_runs)
+
+        # Hold the conversation query claim without registering an agent run task
+        # (matches manual compact / closing / external owner busy state).
+        claim = conversation_query_guards().try_start(
+            conversation.id,
+            owner_id="external:busy-owner",
+        )
+        assert claim is not None
+        try:
+            command = UserCommand(
+                type="user_message",
+                data={
+                    "content": "应该被拒绝且不能冷重启重放",
+                    "conversation_id": conversation.id,
+                    "client_command_id": "cmd-busy-reject",
+                    "user_message_id": "user-busy-reject",
+                    "assistant_message_id": "assistant-busy-reject",
+                },
+            )
+            assert session1.run_manager.durable_client_commands.persist_client_command(command)
+            await session1.command_dispatcher._run_durable_client_command("cmd-busy-reject", 1)
+            await session1.event_outbox.drain_delivery()
+            await session1.event_outbox.drain_persistence()
+            assert session1.run_manager.durable_client_commands.pending_client_commands() == []
+        finally:
+            conversation_query_guards().end(claim)
+            session1.run_manager.close_durable_queue()
+
+        assert first_runs == []
+        results = [
+            event for event in first_events
+            if event.get("type") == "command.result" and event.get("client_command_id") == "cmd-busy-reject"
+        ]
+        assert len(results) == 1
+        assert results[0]["data"]["admitted"] is False
+        assert results[0]["data"]["queued"] is False
+        assert results[0]["data"]["reason"] == "conversation_busy"
+        assert any(
+            event.get("type") == "error" and event.get("error_code") == "agent.busy"
+            for event in first_events
+        )
+        assert any(
+            event.get("type") == "done" and event.get("reason") == "conversation_busy"
+            for event in first_events
+        )
+        assert not any(
+            event.get("type") == "session.state_changed" and event.get("state") == "idle"
+            for event in first_events
+        )
+
+        journal = runtime.execution_journal(
+            execution_journal_owner("conversation", repo.store_instance_id(), conversation.id)
+        )
+        rejection_id = turn_input_rejection_id("user-busy-reject", "cmd-busy-reject")
+        rejection_receipt = journal.get_events([rejection_id]).get(rejection_id)
+        assert rejection_receipt is not None
+        assert rejection_receipt.payload["result"]["data"]["reason"] == "conversation_busy"
+
+        # Cold restart after the lock clears: pending queue must stay empty,
+        # duplicate client_command_id must replay only the durable refusal, and a
+        # brand-new turn must still execute normally.
+        second_events: list[dict] = []
+        second_runs: list[str] = []
+        session2 = make_session(second_events, second_runs)
+        try:
+            assert session2.run_manager.durable_client_commands.pending_client_commands() == []
+            await session2.command_dispatcher._replay_pending_client_commands(1)
+            while session2.command_dispatcher._execution_command_tasks or session2.command_dispatcher._command_tasks:
+                tasks = list(
+                    session2.command_dispatcher._execution_command_tasks
+                    | session2.command_dispatcher._command_tasks
+                )
+                await asyncio.gather(*tasks, return_exceptions=True)
+            assert second_runs == []
+
+            # Simulate client resending the exact same client_command_id beyond dedup window.
+            await session2.command_dispatcher._dispatch_client_command(
+                UserCommand(
+                    type="user_message",
+                    data={
+                        "content": "应该被拒绝且不能冷重启重放",
+                        "conversation_id": conversation.id,
+                        "client_command_id": "cmd-busy-reject",
+                        "user_message_id": "user-busy-reject",
+                        "assistant_message_id": "assistant-busy-reject",
+                    },
+                ),
+                1,
+            )
+            assert second_runs == []
+            replayed_results = [
+                event for event in second_events
+                if event.get("type") == "command.result" and event.get("client_command_id") == "cmd-busy-reject"
+            ]
+            assert len(replayed_results) == 1
+            assert replayed_results[0]["data"]["reason"] == "conversation_busy"
+
+            fresh_command = UserCommand(
+                type="user_message",
+                data={
+                    "content": "fresh turn",
+                    "conversation_id": conversation.id,
+                    "client_command_id": "cmd-fresh-ok",
+                    "user_message_id": "user-fresh-ok",
+                    "assistant_message_id": "assistant-fresh-ok",
+                },
+            )
+            assert session2.run_manager.durable_client_commands.persist_client_command(fresh_command)
+            await session2.command_dispatcher._run_durable_client_command("cmd-fresh-ok", 1)
+            assert second_runs == ["fresh turn"]
+        finally:
+            session2.run_manager.close_durable_queue()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        runtime.close(release_lease=True)

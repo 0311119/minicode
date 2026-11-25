@@ -592,20 +592,37 @@ async def handle_interrupt_command(session: "WebSocketSession", data: dict[str, 
     if not (expected_turn_id or expected_message_id or expected_task_id):
         if target_conversation_id and session.running_agent_task_for(target_conversation_id) is None:
             await session.run_manager.cancel_mcp_startup(target_conversation_id)
+            from backend.ws.conversation_activity import resource_sessions
+            from backend.ws.handlers.conversation import cancel_manual_compaction
+            stopped_compaction = False
+            for owner in resource_sessions(session):
+                if await cancel_manual_compaction(owner, target_conversation_id):
+                    stopped_compaction = True
+            if stopped_compaction:
+                await _emit_user_queue_state(session, target_conversation_id)
         return True
     if (
         (expected_turn_id and expected_turn_id != current_turn_id)
         or (expected_message_id and expected_message_id != current_message_id)
         or (expected_task_id and expected_task_id != current_task_id)
     ):
+        from backend.ws.conversation_activity import live_sessions, resource_sessions
+        from backend.ws.handlers.conversation import cancel_manual_compaction
         if expected_message_id and not (expected_turn_id or expected_task_id):
-            from backend.ws.conversation_activity import live_sessions
             stopped = False
             for submitting in live_sessions(session):
                 if await submitting.command_dispatcher.interrupt_user_message_admission(target_conversation_id, expected_message_id):
                     stopped = True
                     break
             if stopped:
+                await _emit_user_queue_state(session, target_conversation_id)
+                return True
+        if expected_turn_id and not expected_task_id:
+            stopped_compaction = False
+            for owner in resource_sessions(session):
+                if await cancel_manual_compaction(owner, target_conversation_id, turn_id=expected_turn_id):
+                    stopped_compaction = True
+            if stopped_compaction:
                 await _emit_user_queue_state(session, target_conversation_id)
         return True
     if stream_state.get("terminal_fenced"):

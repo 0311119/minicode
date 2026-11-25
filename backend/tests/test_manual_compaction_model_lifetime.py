@@ -19,6 +19,7 @@ from backend.llm.openai_adapter import OpenAIAdapter
 from backend.permissions.context import PermissionContext
 from backend.ws.agent_runner import _clear_session_llm_cache, _get_or_create_session_llm
 from backend.ws.handlers.conversation import handle_context_compact
+from backend.ws.handlers.misc import handle_interrupt_command
 from backend.agent.conversation_query_guard import conversation_query_guards
 from backend.tools.registry import ToolRegistry
 
@@ -327,6 +328,101 @@ def test_switching_conversation_during_compaction_does_not_replace_the_new_owner
             payload = event.data["data"] if event.type == "command.result" else event.data
             assert payload["conversation_id"] == before.id
         assert adapters[-1]._closed
+
+    with CompactEndpoint() as endpoint:
+        asyncio.run(scenario(endpoint))
+
+
+def test_explicit_user_stop_cancels_shielded_manual_compact_releases_claim_and_blocks_late_commit(monkeypatch, tmp_path):
+    async def scenario(endpoint):
+        session, adapters, before = await prepare(monkeypatch, tmp_path, endpoint)
+        session.ws_manager = None
+        session.running_agent_task_for = lambda _conversation_id: None
+        session.run_manager = SimpleNamespace(
+            run_task_ids={},
+            cancel_mcp_startup=AsyncMock(),
+            queued_user_message_snapshot=lambda _conversation_id: [],
+        )
+        endpoint.hold = True
+        waiter = asyncio.create_task(handle_context_compact(session, {"conversation_id": before.id}))
+        assert await asyncio.to_thread(endpoint.entered.wait, 10)
+        assert compaction_states(session) == ["compacting"]
+
+        assert await handle_interrupt_command(session, {"conversation_id": before.id}) is True
+
+        # Before releasing the HTTP gate, claim, adapter, and lease must all be cleared.
+        assert conversation_query_guards().active_owner(before.id) is None
+        assert adapters[-1]._closed and adapters[-1]._http_client is None
+        assert not session._llm_adapter_leases
+        assert await waiter is True
+
+        after_stop = session.conversation_repo.get_conversation(before.id)
+        assert after_stop.compaction_state != "compacted"
+        assert after_stop.context_snapshot == before.context_snapshot
+        assert compaction_states(session) == ["compacting", "failed"]
+
+        completed_items = [
+            call.args[0].data["item"]
+            for call in session.send_event.await_args_list
+            if call.args[0].type == "item.completed"
+        ]
+        assert any(
+            item["type"] == "context_compaction" and item["status"] == "interrupted"
+            for item in completed_items
+        )
+        assert any(
+            call.args[0].type == "command.result"
+            and call.args[0].data.get("command") == "context.compact"
+            and call.args[0].data.get("data", {}).get("error_code") == "context.compact_cancelled"
+            for call in session.send_event.await_args_list
+        )
+
+        # Mutate conversation revision concurrently and release the held HTTP gate:
+        # no late compacted write or CAS conflict may land afterwards.
+        session.conversation_repo.update_model_selection(
+            before.id,
+            provider="openai",
+            model="beta",
+        )
+        endpoint.hold = False
+        endpoint.release.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        after_release = session.conversation_repo.get_conversation(before.id)
+        assert after_release.compaction_state != "compacted"
+        assert not any(
+            call.args[0].type == "error"
+            and call.args[0].data.get("error_code") == "context.compact_failed"
+            for call in session.send_event.await_args_list
+        )
+
+        # Also verify turn_id-scoped Stop works and a subsequent manual compact commits cleanly.
+        endpoint.entered.clear()
+        endpoint.release.clear()
+        endpoint.hold = True
+        session.send_event.reset_mock()
+        waiter_two = asyncio.create_task(handle_context_compact(session, {"conversation_id": before.id}))
+        assert await asyncio.to_thread(endpoint.entered.wait, 10)
+        started_turns = [
+            call.args[0].data["turn_id"]
+            for call in session.send_event.await_args_list
+            if call.args[0].type == "item.started"
+        ]
+        assert len(started_turns) == 1
+        assert await handle_interrupt_command(
+            session,
+            {"conversation_id": before.id, "turn_id": started_turns[0]},
+        ) is True
+        assert await waiter_two is True
+        assert conversation_query_guards().active_owner(before.id) is None
+        endpoint.hold = False
+        endpoint.release.set()
+        await asyncio.sleep(0)
+
+        assert await handle_context_compact(session, {"conversation_id": before.id}) is True
+        final_record = session.conversation_repo.get_conversation(before.id)
+        assert final_record.compaction_state == "compacted"
 
     with CompactEndpoint() as endpoint:
         asyncio.run(scenario(endpoint))

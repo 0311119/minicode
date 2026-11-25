@@ -121,12 +121,18 @@ async def compact_conversation(
     operation_turn_id: str = "",
     tool_schemas: list[dict[str, Any]] | None = None,
     request_metadata: dict[str, Any] | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> CompactionCommit:
     """Compact and CAS-publish one conversation snapshot."""
+
+    def _check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError()
 
     clean_id = str(conversation_id or "").strip()
     if not clean_id:
         raise ValueError("conversation id is required for compaction")
+    _check_cancelled()
     claim = conversation_query_guards().try_start(
         clean_id,
         owner_id=f"mutation:context.compact:{uuid4().hex}",
@@ -140,6 +146,7 @@ async def compact_conversation(
     before_snapshot: dict[str, Any] | None = None
     projection_builder = context_builder if live_context_builder is None else live_context_builder
     try:
+        _check_cancelled()
         conversation_runtime = getattr(session, "conversation_runtime", None)
         wait_for_hydration = getattr(
             conversation_runtime,
@@ -149,6 +156,7 @@ async def compact_conversation(
         if callable(wait_for_hydration):
             await wait_for_hydration(clean_id)
         async with projection_lock:
+            _check_cancelled()
             current = await asyncio.to_thread(
                 session.conversation_repo.get_conversation,
                 clean_id,
@@ -177,8 +185,10 @@ async def compact_conversation(
                     await session.send_event(event)
             if outcome is not None and outcome.prevent_continuation:
                 raise ContextCompactionStopped(HookEvent.PRE_COMPACT, outcome)
+            _check_cancelled()
             if on_started is not None:
                 await on_started()
+            _check_cancelled()
             summary = await transaction_builder.compact(
                 focus=str(focus or "").strip() or None,
                 restore_state=restore_state,
@@ -186,6 +196,7 @@ async def compact_conversation(
                 tool_schemas=tool_schemas,
                 request_metadata=request_metadata,
             )
+            _check_cancelled()
             summary_text = str(summary or "").strip()
             saved_snapshot = transaction_builder.export_snapshot()
             if not summary_text and not is_context_window_rollover(previous_snapshot, saved_snapshot):
@@ -204,6 +215,7 @@ async def compact_conversation(
                 # committed snapshot on the transaction clone first, so bad
                 # serialized context never reaches disk or a live builder.
                 transaction_builder.load_snapshot(deepcopy(saved_snapshot))
+            _check_cancelled()
             completed_item = {**compaction_item, "status": "completed", "finished_at": int(time.time() * 1_000)} if compaction_item is not None else None
             committed = await to_thread_cancel_safe(
                 session.conversation_repo.commit_compaction,
@@ -294,6 +306,7 @@ async def compact_conversation(
                 context_builder=projection_builder,
                 snapshot=before_snapshot,
             )
+        _check_cancelled()
         raise
     finally:
         conversation_query_guards().end(claim)

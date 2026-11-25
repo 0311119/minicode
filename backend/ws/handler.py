@@ -59,7 +59,7 @@ from backend.ws.agent_runner import (
     _llm_adapter_cache_key,
 )
 from backend.ws.approval_runtime import SessionApprovalRuntimeMixin
-from backend.ws.command_dispatcher import SessionCommandDispatcher
+from backend.ws.command_dispatcher import AgentRunAdmissionError, SessionCommandDispatcher
 from backend.ws.command_scope import CommandScope, bind_execution_command_scope
 from backend.ws.conversation_stream import bind_response_origin, response_origin
 from backend.ws.session_lifecycle import SessionLifecycle
@@ -1118,18 +1118,31 @@ class WebSocketSession(
         target_conversation_id = str(conversation_id or "").strip()
         if not target_conversation_id:
             raise ValueError("conversation_id is required")
-        summary_lookup = getattr(
-            self.conversation_repo,
-            "get_conversation_summary",
-            self.conversation_repo.get_conversation,
+        repo = getattr(self, "conversation_repo", None)
+        summary_lookup = (
+            getattr(repo, "get_conversation_summary", getattr(repo, "get_conversation", None))
+            if repo is not None
+            else None
         )
-        target_summary = summary_lookup(target_conversation_id)
+        target_summary = summary_lookup(target_conversation_id) if callable(summary_lookup) else None
         if target_summary is not None and getattr(target_summary, "archived", False):
-            raise RuntimeError("Archived conversations cannot start agent runs; unarchive the conversation first.")
+            raise AgentRunAdmissionError(
+                "Archived conversations cannot start agent runs; unarchive the conversation first.",
+                reason="conversation_archived",
+                error_code="conversation.archived",
+            )
         if metadata and "_goal_continuation" in metadata and target_summary is None:
-            raise RuntimeError("Conversation not found for goal continuation.")
+            raise AgentRunAdmissionError(
+                "Conversation not found for goal continuation.",
+                reason="conversation_not_found",
+                error_code="conversation.not_found",
+            )
         if not self.session_lifecycle.recovered_input_workspace_ready(target_conversation_id):
-            raise RuntimeError("The conversation workspace is unavailable; reopen or trust it before starting work.")
+            raise AgentRunAdmissionError(
+                "The conversation workspace is unavailable; reopen or trust it before starting work.",
+                reason="workspace_unavailable",
+                error_code="workspace.unavailable",
+            )
         if self.ws_manager is not None:
             self.ws_manager.load_conversation_execution(target_conversation_id, self)
 
@@ -1212,7 +1225,11 @@ class WebSocketSession(
             claim = (query_guards.handoff(transition, owner_id=owner_id) if transition is not None
                 else query_guards.try_start(target_conversation_id, owner_id=owner_id, owner=run_context))
             if claim is None:
-                raise RuntimeError("This conversation already owns a turn or is closing")
+                raise AgentRunAdmissionError(
+                    "This conversation already owns a turn or is closing",
+                    reason="conversation_busy",
+                    error_code="agent.busy",
+                )
             run_context.reserved_query_claim = claim
             if transition is not None:
                 query_guards.bind_owner(claim, run_context)

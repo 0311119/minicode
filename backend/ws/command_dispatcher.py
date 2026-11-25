@@ -79,6 +79,15 @@ def _same_admitted_input(
     )
 
 
+class AgentRunAdmissionError(RuntimeError):
+    """Deterministic admission failure raised before an agent run starts."""
+
+    def __init__(self, message: str, *, reason: str = "", error_code: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.error_code = error_code
+
+
 @dataclass
 class _UserMessageAdmission:
     command: UserCommand
@@ -87,6 +96,7 @@ class _UserMessageAdmission:
     cancel_persistence: asyncio.Task[None] | None = None
     stop_target: dict[str, Any] | None = None
     stop_acceptance: asyncio.Future[None] | None = None
+    active_operation: Any = None
 
 COMMAND_BACKLOG_BYPASS_TYPES = {
     "control_response",
@@ -1001,6 +1011,7 @@ class SessionCommandDispatcher:
             owner = str(data.get("conversation_id") or self._session.active_conversation_id or "")
             if owner != conversation_id or str(data.get("assistant_message_id") or "") != message_id:
                 continue
+            active_op = admission.active_operation
             # Bind the durable Stop fence before signalling the concrete task.
             # Workspace cleanup and the receipt await this same operation.
             if not admission.interrupted:
@@ -1009,8 +1020,16 @@ class SessionCommandDispatcher:
                     conversation_id=conversation_id, message_id=message_id,
                 ))
                 admission.interrupted = True
+                if active_op is not None:
+                    active_op.cancel_event.set()
+                    if not active_op.task.done():
+                        active_op.task.cancel()
                 task.cancel()
             await asyncio.shield(task)
+            if active_op is not None:
+                if not active_op.task.done():
+                    await asyncio.wait({active_op.task})
+                await active_op.closed_event.wait()
             return True
         return False
 
@@ -1486,6 +1505,7 @@ class SessionCommandDispatcher:
         reason: str,
         message_id: str = "",
         status: str = "failed",
+        emit_idle_state: bool = True,
     ) -> None:
         """Publish the terminal fence for a turn that never started a run.
 
@@ -1507,13 +1527,14 @@ class SessionCommandDispatcher:
         if clean_message_id:
             done_event.data["message_id"] = clean_message_id
         await self._session.send_event(done_event)
-        await self._session.send_event(
-            AgentEvent.session_state_changed(
-                state="idle",
-                conversation_id=target_conversation_id,
-                reason=reason,
+        if emit_idle_state:
+            await self._session.send_event(
+                AgentEvent.session_state_changed(
+                    state="idle",
+                    conversation_id=target_conversation_id,
+                    reason=reason,
+                )
             )
-        )
 
     async def _handle_control_cancel(self, command: UserCommand) -> None:
         """Handle control_cancel_request command."""
@@ -1574,17 +1595,57 @@ class SessionCommandDispatcher:
         if manager is not None and conversation_id:
             manager.bind_execution_admission(self._session, asyncio.current_task(), conversation_id)
 
-    async def _reject_user_message(self, command: UserCommand, conversation_id: str, message: str, *, reason: str = "") -> None:
-        await self._session.send_event(AgentEvent(type="command.result", data={
-            "command": "user_message", "level": "error", "message": message,
-            "client_command_id": self._client_command_id(command),
+    async def _reject_user_message(
+        self,
+        command: UserCommand,
+        conversation_id: str,
+        message: str,
+        *,
+        reason: str = "",
+        queued: bool | None = None,
+        error_code: str = "",
+        journal: Any = None,
+        submitted_command: dict[str, Any] | None = None,
+    ) -> None:
+        client_command_id = self._client_command_id(command)
+        user_message_id = str(command.data.get("user_message_id", "") or "")
+        assistant_message_id = str(command.data.get("assistant_message_id", "") or "")
+        result_payload = {
+            "command": "user_message",
+            "level": "error",
+            "message": message,
+            "client_command_id": client_command_id,
             "conversation_id": conversation_id,
-            "data": {"admitted": False, "conversation_id": conversation_id,
-                     **({"reason": reason} if reason else {}),
-                     "user_message_id": command.data.get("user_message_id", ""),
-                     "assistant_message_id": command.data.get("assistant_message_id", ""),
-                     "retry_from_message_id": command.data.get("retry_from_message_id", "")},
-        }))
+            "data": {
+                "admitted": False,
+                "conversation_id": conversation_id,
+                **({"reason": reason} if reason else {}),
+                **({"error_code": error_code} if error_code else {}),
+                **({"queued": queued} if queued is not None else {}),
+                "user_message_id": user_message_id,
+                "assistant_message_id": assistant_message_id,
+                "retry_from_message_id": command.data.get("retry_from_message_id", ""),
+            },
+        }
+        if journal is not None and client_command_id and user_message_id:
+            await to_thread_cancel_safe(
+                journal.append_once,
+                "system",
+                {
+                    "lifecycle": "turn_input_rejected",
+                    "command": submitted_command
+                    or {
+                        "type": command.type,
+                        "data": {
+                            **{k: v for k, v in command.data.items() if not k.startswith("_")},
+                            "content": command.data.get("_submitted_content", command.data.get("content", "")),
+                        },
+                    },
+                    "result": result_payload,
+                },
+                event_id=turn_input_rejection_id(user_message_id, client_command_id),
+            )
+        await self._session.send_event(AgentEvent(type="command.result", data=result_payload))
 
     async def _reject_steer(self, command: UserCommand, rejection: dict[str, Any], *,
                             message: str = "The requested turn is not available for steering; your input was retained.") -> None:
@@ -2412,13 +2473,37 @@ class SessionCommandDispatcher:
                         reason="turn_settings_rejected", message_id=assistant_message_id)
                     return
                 self._user_message_admissions.pop(asyncio.current_task(), None)
-                await self._session.start_agent_run(
-                    content,
-                    attachments=attachments,
-                    conversation_id=target_conversation_id,
-                    metadata=message_metadata,
-                    turn_settings=turn_settings,
-                )
+                try:
+                    await self._session.start_agent_run(
+                        content,
+                        attachments=attachments,
+                        conversation_id=target_conversation_id,
+                        metadata=message_metadata,
+                        turn_settings=turn_settings,
+                    )
+                except AgentRunAdmissionError as exc:
+                    if queued_dispatch:
+                        raise
+                    await self._reject_user_message(
+                        command,
+                        target_conversation_id,
+                        str(exc),
+                        reason=exc.reason,
+                        queued=False,
+                        error_code=exc.error_code,
+                        journal=journal,
+                        submitted_command=message_metadata.get("_submitted_command"),
+                    )
+                    await self._seal_unstarted_user_message(
+                        target_conversation_id,
+                        reason=exc.reason or "admission_rejected",
+                        message_id=assistant_message_id,
+                        emit_idle_state=(
+                            exc.reason != "conversation_busy"
+                            and conversation_query_guards().active_owner(target_conversation_id) is None
+                        ),
+                    )
+                    return
             else:
                 await self._reject_user_message(command, target_conversation_id, "The message is empty; no turn was started.")
             return

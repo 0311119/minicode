@@ -6,6 +6,7 @@ import json
 import logging
 import secrets
 from contextlib import nullcontext, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
@@ -4289,6 +4290,82 @@ def _capture_manual_compaction_model(session: "WebSocketSession", current: Any, 
     return replace(prepared, llm=adapter), workspace_root, schemas
 
 
+@dataclass(eq=False)
+class _ActiveManualCompaction:
+    conversation_id: str
+    turn_id: str
+    task: asyncio.Task[bool]
+    adapter: Any
+    cancel_event: asyncio.Event
+    admission_task: asyncio.Task[Any] | None = None
+    admission_message_id: str = ""
+    closed_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+def _manual_compaction_operations(session: Any) -> set[_ActiveManualCompaction]:
+    ops = getattr(session, "_active_manual_compactions", None)
+    if not isinstance(ops, set):
+        ops = set()
+        setattr(session, "_active_manual_compactions", ops)
+    return ops
+
+
+async def cancel_manual_compaction(
+    session: Any,
+    conversation_id: str,
+    *,
+    turn_id: str = "",
+) -> bool:
+    """Explicitly cancel active manual compaction operations for a conversation."""
+    clean_conversation = str(conversation_id or "").strip()
+    if not clean_conversation:
+        return False
+    clean_turn = str(turn_id or "").strip()
+    ops = [
+        op
+        for op in list(_manual_compaction_operations(session))
+        if op.conversation_id == clean_conversation
+        and (not clean_turn or op.turn_id == clean_turn)
+    ]
+    if not ops:
+        return False
+    previous_close_tasks = set(getattr(session, "_llm_close_tasks", set()) or set())
+    current = asyncio.current_task()
+    dispatcher = getattr(session, "command_dispatcher", None)
+    admissions = getattr(dispatcher, "_user_message_admissions", None)
+    admission_tasks: set[asyncio.Task[Any]] = set()
+    for op in ops:
+        op.cancel_event.set()
+        if not op.task.done():
+            op.task.cancel()
+        if (
+            isinstance(admissions, dict)
+            and op.admission_task is not None
+            and op.admission_task is not current
+        ):
+            admission = admissions.get(op.admission_task)
+            if admission is not None and not admission.interrupted:
+                admission.cancel_persistence = asyncio.create_task(
+                    to_thread_cancel_safe(
+                        dispatcher._persist_user_admission_stop,
+                        admission.command,
+                        conversation_id=op.conversation_id,
+                        message_id=op.admission_message_id,
+                    )
+                )
+                admission.interrupted = True
+                if not op.admission_task.done():
+                    op.admission_task.cancel()
+            if not op.admission_task.done():
+                admission_tasks.add(op.admission_task)
+    await asyncio.wait({op.task for op in ops} | admission_tasks)
+    await asyncio.gather(*(op.closed_event.wait() for op in ops))
+    close_tasks = set(getattr(session, "_llm_close_tasks", set()) or set()) - previous_close_tasks
+    if close_tasks:
+        await asyncio.shield(asyncio.gather(*close_tasks, return_exceptions=True))
+    return True
+
+
 async def handle_context_compact(session: "WebSocketSession", data: dict[str, Any]) -> bool:
     """Manually trigger context compaction with an optional focus string."""
     from backend.agent.context import CompactionNoopError, ContextBuilder
@@ -4360,6 +4437,16 @@ async def handle_context_compact(session: "WebSocketSession", data: dict[str, An
 
     target_adapter = None
     provider_operation = None
+    active_op: _ActiveManualCompaction | None = None
+    cancel_event = asyncio.Event()
+    dispatcher = getattr(session, "command_dispatcher", None)
+    admissions = getattr(dispatcher, "_user_message_admissions", None)
+    waiter_task = asyncio.current_task()
+    admission = (
+        admissions.get(waiter_task)
+        if isinstance(admissions, dict) and waiter_task is not None
+        else None
+    )
     try:
         if shared_context:
             await session.conversation_runtime.wait_for_hydration(conversation_id)
@@ -4395,14 +4482,15 @@ async def handle_context_compact(session: "WebSocketSession", data: dict[str, An
         budget_state = state or AgentState(user_message="", conversation_id=conversation_id, workspace_root=workspace_root)
         before_ledger = context_ledger_snapshot(ctx)
         before_budget = ctx.get_budget_snapshot(state=budget_state, tool_schemas=target_schemas)
+        from uuid import uuid4
+        import time
+        operation_turn_id = "compact-turn-" + uuid4().hex
+
         async def run_compaction_operation() -> bool:
             started = False
             completed = False
             projection_error = None
             post_stopped = None
-            from uuid import uuid4
-            import time
-            operation_turn_id = "compact-turn-" + uuid4().hex
             asyncio.current_task().set_name(operation_turn_id)
             compaction_item = {"id": "context-compaction-" + uuid4().hex, "type": "context_compaction",
                 "source": "manual", "status": "in_progress", "started_at": int(time.time() * 1_000)}
@@ -4473,6 +4561,7 @@ async def handle_context_compact(session: "WebSocketSession", data: dict[str, An
                     on_started=publish_started,
                     on_completed=publish_completed, on_hook_event=publish_hook_event,
                     compaction_item=compaction_item, operation_turn_id=operation_turn_id,
+                    cancel_event=cancel_event,
                 )
             except CompactionCommittedProjectionError as exc:
                 logger.exception("Manual compaction committed but live context refresh failed for %s", conversation_id)
@@ -4484,8 +4573,9 @@ async def handle_context_compact(session: "WebSocketSession", data: dict[str, An
                     return True
                 committed, post_stopped = exc.committed, exc
             except asyncio.CancelledError:
-                if started:
-                    await publish_interrupted_item()
+                if started or (cancel_event.is_set() and admission is None):
+                    if started:
+                        await publish_interrupted_item()
                     await session.send_event(AgentEvent(type="conversation.compaction.updated", data={
                         "conversation_id": conversation_id, "state": "failed", "summary": "上下文压缩已取消。",
                         "compaction_item_id": compaction_item["id"],
@@ -4583,33 +4673,89 @@ async def handle_context_compact(session: "WebSocketSession", data: dict[str, An
             )
             return True
 
+        if admission is not None and admission.interrupted:
+            raise asyncio.CancelledError()
         provider_operation = asyncio.create_task(run_compaction_operation())
         retain_cleanup_task(provider_operation, session.cleanup_tasks)
         _lease_session_llm_for_task(session, target_adapter, provider_operation)
-        return await asyncio.shield(provider_operation)
+        active_ops = _manual_compaction_operations(session)
+        active_op = _ActiveManualCompaction(
+            conversation_id=conversation_id,
+            turn_id=operation_turn_id,
+            task=provider_operation,
+            adapter=target_adapter,
+            cancel_event=cancel_event,
+            admission_task=waiter_task if admission is not None else None,
+            admission_message_id=(
+                str(admission.command.data.get("assistant_message_id") or "")
+                if admission is not None
+                else ""
+            ),
+        )
+        active_ops.add(active_op)
+        provider_operation.add_done_callback(lambda _done, op=active_op, ops=active_ops: ops.discard(op))
+        if admission is not None:
+            admission.active_operation = active_op
+        try:
+            return await asyncio.shield(provider_operation)
+        except asyncio.CancelledError:
+            if cancel_event.is_set() and (admission is None or not admission.interrupted):
+                while not provider_operation.done():
+                    try:
+                        await asyncio.shield(asyncio.wait({provider_operation}))
+                    except asyncio.CancelledError:
+                        pass
+                return True
+            raise
     except Exception as exc:
         if provider_operation is not None:
             raise
         return await publish_compaction_error(exc)
 
     finally:
+        if admission is not None and active_op is not None and getattr(admission, "active_operation", None) is active_op:
+            admission.active_operation = None
+        if provider_operation is not None and not provider_operation.done() and cancel_event.is_set():
+            while not provider_operation.done():
+                try:
+                    await asyncio.shield(asyncio.wait({provider_operation}))
+                except asyncio.CancelledError:
+                    pass
         if target_adapter is not None:
             if provider_operation is not None and not provider_operation.done():
                 # Cancelling only this waiter cannot close an adapter still
                 # borrowed by the real side-query/commit operation. Retain its
                 # existing lease, and close at this operation's completion, not
                 # the receive task's end or a session-wide retired-model sweep.
-                provider_operation.add_done_callback(
-                    lambda _done: _schedule_session_llm_close(session, target_adapter)
-                )
+                def _close_after_operation(_done: asyncio.Task[Any]) -> None:
+                    previous_close_tasks = set(session._llm_close_tasks)
+                    _schedule_session_llm_close(session, target_adapter)
+                    new_close_tasks = set(session._llm_close_tasks) - previous_close_tasks
+                    if active_op is not None:
+                        if not new_close_tasks:
+                            active_op.closed_event.set()
+                        else:
+                            watcher = asyncio.gather(*new_close_tasks, return_exceptions=True)
+                            watcher.add_done_callback(lambda _w: active_op.closed_event.set())
+
+                provider_operation.add_done_callback(_close_after_operation)
             else:
-                previous_close_tasks = set(session._llm_close_tasks)
-                _schedule_session_llm_close(session, target_adapter)
-                # Scheduling is synchronous: this difference is precisely our
-                # operation's close task, not a wait on unrelated model owners.
-                await asyncio.shield(asyncio.gather(
-                    *(session._llm_close_tasks - previous_close_tasks)
-                ))
+                try:
+                    previous_close_tasks = set(session._llm_close_tasks)
+                    _schedule_session_llm_close(session, target_adapter)
+                    # Scheduling is synchronous: this difference is precisely our
+                    # operation's close task, not a wait on unrelated model owners.
+                    close_tasks = list(set(session._llm_close_tasks) - previous_close_tasks)
+                    while any(not close_task.done() for close_task in close_tasks):
+                        try:
+                            await asyncio.shield(asyncio.gather(*close_tasks))
+                        except asyncio.CancelledError:
+                            pass
+                finally:
+                    if active_op is not None:
+                        active_op.closed_event.set()
+        elif active_op is not None:
+            active_op.closed_event.set()
 
 
 def _fork_text(value: Any) -> str:
