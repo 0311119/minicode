@@ -299,4 +299,82 @@ describe("FileContextMenu desktop deletion", () => {
     expect(useAppStore.getState().editorTabs).toEqual([tab]);
     expect(onRefresh).not.toHaveBeenCalled();
   });
+
+  it("synchronizes workspaceOwner.path_uri for renamed files and directory descendants without touching siblings", async () => {
+    mocks.showPrompt.mockResolvedValueOnce("second-renamed.ts");
+    mocks.renameWorkspacePath.mockResolvedValueOnce({
+      path: "second-renamed.ts",
+      path_uri: "file:///C:/repo/second-renamed.ts",
+      session_id: "sess-a",
+      conversation_id: "conv-a",
+      environment_id: "local",
+      is_dir: false,
+    });
+    useAppStore.setState({
+      editorTabs: [{
+        id: "tab-file",
+        path: "created.ts",
+        content: "R26_NEW_DIRTY_",
+        original: "R26_CLEAN_BASELINE",
+        contentHash: "hash-1",
+        loading: false,
+        workspaceOwner: {
+          session_id: "sess-a",
+          conversation_id: "conv-a",
+          environment_id: "local",
+          path_uri: "file:///C:/repo/created.ts",
+        },
+      }],
+      activeTabPath: "created.ts",
+      activeEditorPath: "created.ts",
+    });
+    const onRefresh = vi.fn();
+    const { unmount } = render(<FileContextMenu menu={{ path: "C:/repo/created.ts", isDir: false, x: 0, y: 0 }} workingDirectory="C:/repo" onRefresh={onRefresh} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("menuitem", { name: "重命名…" }));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    unmount();
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({
+      path: "second-renamed.ts",
+      content: "R26_NEW_DIRTY_",
+      original: "R26_CLEAN_BASELINE",
+      contentHash: "hash-1",
+      workspaceOwner: {
+        session_id: "sess-a",
+        conversation_id: "conv-a",
+        environment_id: "local",
+        path_uri: "file:///C:/repo/second-renamed.ts",
+      },
+    });
+
+    // Directory rename with undefined response still rebases child URIs without leaving old path_uri behind.
+    mocks.showPrompt.mockResolvedValueOnce("lib");
+    mocks.renameWorkspacePath.mockResolvedValueOnce(undefined);
+    useAppStore.setState({
+      editorTabs: [
+        {
+          id: "child-1",
+          path: "src/sub/child.ts",
+          content: "dirty-child",
+          original: "clean-child",
+          contentHash: "hash-child",
+          loading: false,
+          workspaceOwner: { session_id: "sess-a", conversation_id: "conv-a", path_uri: "file:///C:/repo/src/sub/child.ts" },
+        },
+        {
+          id: "sibling-1",
+          path: "src-other/keep.ts",
+          content: "keep",
+          original: "keep",
+          loading: false,
+          workspaceOwner: { session_id: "sess-a", conversation_id: "conv-a", path_uri: "file:///C:/repo/src-other/keep.ts" },
+        },
+      ],
+      activeTabPath: "src/sub/child.ts",
+    });
+    render(<FileContextMenu menu={{ path: "C:/repo/src", isDir: true, x: 0, y: 0 }} workingDirectory="C:/repo" onRefresh={onRefresh} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("menuitem", { name: "重命名…" }));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(2));
+    expect(useAppStore.getState().editorTabs[0].workspaceOwner?.path_uri).toBe("file:///C:/repo/lib/sub/child.ts");
+    expect(useAppStore.getState().editorTabs[1].workspaceOwner?.path_uri).toBe("file:///C:/repo/src-other/keep.ts");
+  });
 });

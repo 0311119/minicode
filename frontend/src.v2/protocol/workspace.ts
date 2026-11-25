@@ -207,17 +207,29 @@ export const createWorkspaceDirectory = async (path: string, workspaceRoot: stri
   if (!r.ok) throw new Error(await errorMessageFromWorkspaceResponse(r));
 };
 
+export interface WorkspacePathResponse {
+  session_id?: string;
+  conversation_id?: string;
+  environment_id?: string;
+  path_uri?: string;
+  path: string;
+  is_dir?: boolean;
+}
+
 export const renameWorkspacePath = async (
   path: string,
   newPath: string,
   workspaceRoot: string,
-): Promise<void> => {
+): Promise<WorkspacePathResponse | void> => {
   const r = await fetchWithTimeout(ws("/rename", workspaceRoot), {
     method: "POST",
     headers: authHeaders({ "content-type": "application/json" }),
     body: JSON.stringify({ path: workspaceRequestPath(path, workspaceRoot), new_path: workspaceRequestPath(newPath, workspaceRoot) }),
   });
   if (!r.ok) throw new Error(await errorMessageFromWorkspaceResponse(r));
+  const raw = await r.text();
+  if (!raw.trim()) return undefined;
+  return JSON.parse(raw) as WorkspacePathResponse;
 };
 
 export const deleteWorkspacePath = async (

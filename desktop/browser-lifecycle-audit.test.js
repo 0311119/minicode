@@ -611,6 +611,85 @@ test("content policies change the actual image request, audio and protected-cont
   assert.deepEqual([...result.responseHeaders["Content-Security-Policy"]], ["default-src https:", "script-src 'none'"]);
 });
 
+test("content policies scope subFrame CSP and image blocking to the outermost mainFrame across origins and redirects", async () => {
+  const h = browserHarness();
+  h.manager.init({ lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }] });
+  const originA = "http://site-a.example:8101";
+  const originB = "http://site-b.example:8102";
+  await h.manager.create({ id: "frame-scope", conversation_id: "owner", window_instance_id: "fixture-window", url: `${originA}/parent` });
+  const contents = h.views[0].webContents;
+
+  // Direction 1: A blocks javascript & images while B is explicitly allowed.
+  h.manager.setSitePolicy({ origin: originA, category: "javascript", setting: "block" });
+  h.manager.setSitePolicy({ origin: originA, category: "images", setting: "block" });
+  h.manager.setSitePolicy({ origin: originB, category: "javascript", setting: "allow" });
+  h.manager.setSitePolicy({ origin: originB, category: "images", setting: "allow" });
+
+  let result;
+  h.headersReceived({
+    webContentsId: contents.id,
+    resourceType: "mainFrame",
+    url: `${originA}/parent`,
+    responseHeaders: { "Content-Security-Policy": ["object-src 'none'"] },
+  }, (value) => { result = value; });
+  assert.deepEqual([...result.responseHeaders["Content-Security-Policy"]], ["object-src 'none'", "script-src 'none'; img-src 'none'"]);
+
+  // Direct subFrame B (with outermost frame token pointing at A) AND 302-redirected subFrame B (without details.frame) must follow A.
+  h.headersReceived({
+    webContentsId: contents.id,
+    resourceType: "subFrame",
+    url: `${originB}/child`,
+    frame: { top: { url: `${originA}/parent` } },
+    responseHeaders: { "content-security-policy": ["frame-ancestors *"] },
+  }, (value) => { result = value; });
+  assert.deepEqual([...result.responseHeaders["content-security-policy"]], ["frame-ancestors *", "script-src 'none'; img-src 'none'"]);
+
+  h.headersReceived({
+    webContentsId: contents.id,
+    resourceType: "subFrame",
+    url: `${originB}/child-after-302`,
+    responseHeaders: {},
+  }, (value) => { result = value; });
+  assert.deepEqual([...result.responseHeaders["Content-Security-Policy"]], ["script-src 'none'; img-src 'none'"]);
+
+  // HTTP image inside subFrame B must also be blocked when A blocks images.
+  h.beforeRequest({
+    webContentsId: contents.id,
+    resourceType: "image",
+    url: `${originB}/pixel.png`,
+    frame: { top: { url: `${originA}/parent` } },
+  }, (value) => { result = value; });
+  assert.equal(result.cancel, true);
+
+  // Top-level 302 redirect from A (blocked) to B (allowed): mainFrame B resolves to B's own allowed origin.
+  h.headersReceived({
+    webContentsId: contents.id,
+    resourceType: "mainFrame",
+    url: `${originB}/landed`,
+    responseHeaders: { "Content-Security-Policy": ["default-src 'self'"] },
+  }, (value) => { result = value; });
+  assert.deepEqual(structuredClone(result), {});
+
+  // Direction 2: Top-level B (allowed) embeds subFrame A (blocked) -> B's outermost scope governs subFrame A.
+  await contents.loadURL(`${originB}/host`);
+  h.headersReceived({
+    webContentsId: contents.id,
+    resourceType: "subFrame",
+    url: `${originA}/embedded`,
+    frame: { top: { url: `${originB}/host` } },
+    responseHeaders: { "Content-Security-Policy": ["default-src 'self'"] },
+  }, (value) => { result = value; });
+  assert.deepEqual(structuredClone(result), {});
+
+  h.beforeRequest({
+    webContentsId: contents.id,
+    resourceType: "image",
+    url: `${originA}/banner.png`,
+    frame: { top: { url: `${originB}/host` } },
+  }, (value) => { result = value; });
+  assert.equal(result.cancel, false);
+});
+
 test("one-time permissions remain document-scoped and a stale prompt cannot persist a grant after navigation", async () => {
   let respond;
   const h = browserHarness({ showMessageBox: async () => new Promise(resolve => { respond = resolve; }) });

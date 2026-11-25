@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { workspaceHasConversation } from "../protocol/workspace-owner";
+import { workspaceFileOwner, workspaceHasConversation } from "../protocol/workspace-owner";
 import { ContextMenu } from "../components/ContextMenu";
 import {
   Copy,
@@ -171,8 +171,13 @@ export const FileContextMenu = ({
       useAppStore.setState((state) => ({
         editorTabs: reconcileRestoredEditorTabs(state.editorTabs, restored, workingDirectory),
       }));
-      await renameWorkspacePath(menu.path, newPath, workingDirectory);
-      useAppStore.getState().renameEditorPath(menu.path, newPath, workingDirectory);
+      const renamed = await renameWorkspacePath(menu.path, newPath, workingDirectory);
+      useAppStore.getState().renameEditorPath(
+        menu.path,
+        newPath,
+        workingDirectory,
+        renamed ? workspaceFileOwner(renamed) : undefined,
+      );
       onRefresh();
     } catch (error) {
       await showAlert({ title: tr("重命名失败"), message: error instanceof Error ? error.message : String(error) });

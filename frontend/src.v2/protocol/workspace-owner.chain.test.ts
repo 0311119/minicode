@@ -4,8 +4,8 @@ const scope = vi.hoisted(() => ({ sessionId: "session-a", conversationId: "conve
 vi.mock("../stores", () => ({ useAppStore: { getState: () => ({ conversationId: scope.conversationId, workingDirectory: scope.root }) } }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: scope.sessionId }) }));
 vi.mock("../overlays/RemoteDirectoryPicker", () => ({ showRemoteDirectoryPicker: scope.remotePicker }));
-import { readWorkspaceFile, compareWriteWorkspaceFile } from "./workspace";
-import { bindWorkspaceOwnerRuntime, workspaceFileOwner } from "./workspace-owner";
+import { readWorkspaceFile, compareWriteWorkspaceFile, renameWorkspacePath } from "./workspace";
+import { bindWorkspaceOwnerRuntime, renameWorkspaceOwner, workspaceFileOwner } from "./workspace-owner";
 import { fsListTree, pickDirectory, pickWorkspaceDirectory } from "../desktop/runtime";
 import { artifactResourceUrl } from "../lib/artifact-resource";
 
@@ -70,5 +70,56 @@ describe("actual workspace request ownership", () => {
     expect(scope.remotePicker).toHaveBeenCalledTimes(2);
     expect(trust).toHaveBeenCalledExactlyOnceWith("/home/owned/project");
     expect(nativePicker).not.toHaveBeenCalled();
+  });
+
+  it("rebases file path_uri across POSIX, Windows, remote, unicode, directory rename, and malformed fallback", async () => {
+    const posixOwner = { session_id: "s1", conversation_id: "c1", environment_id: "local", path_uri: "file:///Users/demo/repo/created.ts" };
+    expect(renameWorkspaceOwner(posixOwner, "created.ts", "second-renamed.ts")?.path_uri).toBe("file:///Users/demo/repo/second-renamed.ts");
+
+    const winOwner = { session_id: "s1", conversation_id: "c1", path_uri: "file:///C:/Projects/Demo/Src/App.ts" };
+    expect(renameWorkspaceOwner(winOwner, "src/app.ts", "renamed/App.ts")?.path_uri).toBe("file:///C:/Projects/Demo/renamed/App.ts");
+
+    const remoteOwner = { session_id: "s1", conversation_id: "c1", environment_id: "remote", path_uri: "file:///remote/project/dir%20one/%E4%B8%AD%E6%96%87.ts" };
+    expect(renameWorkspaceOwner(remoteOwner, "dir one/中文.ts", "dir two/新 file.ts")?.path_uri)
+      .toBe("file:///remote/project/dir%20two/%E6%96%B0%20file.ts");
+
+    // Authoritative rename response updates directory descendant URIs without dropping owner identity.
+    const renamedDirOwner = { session_id: "s2", conversation_id: "c1", environment_id: "remote", path_uri: "file:///remote/project/renamed" };
+    expect(renameWorkspaceOwner(remoteOwner, "dir one/中文.ts", "renamed/nested/中文.ts", "/nested/中文.ts", renamedDirOwner)).toEqual({
+      session_id: "s1",
+      conversation_id: "c1",
+      environment_id: "remote",
+      path_uri: "file:///remote/project/renamed/nested/%E4%B8%AD%E6%96%87.ts",
+    });
+
+    // When path_uri cannot be matched cleanly, strip stale path_uri instead of retaining the old file target.
+    expect(renameWorkspaceOwner({ ...posixOwner, path_uri: "custom://unmatched/other.ts" }, "created.ts", "renamed.ts")).toEqual({
+      session_id: "s1",
+      conversation_id: "c1",
+      environment_id: "local",
+    });
+
+    // End-to-end wire check: renameWorkspacePath parses path_uri and compareWriteWorkspaceFile targets the renamed path_uri.
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        path: "second-renamed.ts",
+        path_uri: "file:///Users/demo/repo/second-renamed.ts",
+        session_id: "s1",
+        conversation_id: "c1",
+        environment_id: "local",
+      })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        path: "second-renamed.ts",
+        path_uri: "file:///Users/demo/repo/second-renamed.ts",
+        content: "dirty edit",
+        content_hash: "next-hash",
+      })));
+    vi.stubGlobal("fetch", fetch);
+    const renameResponse = await renameWorkspacePath("created.ts", "second-renamed.ts", "/Users/demo/repo");
+    const updatedOwner = renameWorkspaceOwner(posixOwner, "created.ts", "second-renamed.ts", "", renameResponse ? workspaceFileOwner(renameResponse) : undefined);
+    expect(updatedOwner?.path_uri).toBe("file:///Users/demo/repo/second-renamed.ts");
+    scope.conversationId = "c1";
+    await compareWriteWorkspaceFile("second-renamed.ts", "base-hash", "dirty edit", "/Users/demo/repo", updatedOwner);
+    expect(JSON.parse(fetch.mock.calls[1][1].body).path).toBe("file:///Users/demo/repo/second-renamed.ts");
   });
 });

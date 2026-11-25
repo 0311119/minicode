@@ -279,13 +279,46 @@ function resizeSession(sessionId, cols, rows, conversationId, windowInstanceId) 
   }
 }
 
+function probeUnixProcessGroup(pgid) {
+  if (!Number.isFinite(pgid) || pgid <= 0) return "empty";
+  try {
+    process.kill(-pgid, 0);
+    return "alive";
+  } catch (error) {
+    if (error && error.code === "ESRCH") return "empty";
+    if (error && error.code === "EPERM") return "alive";
+    return "unknown";
+  }
+}
+
+async function waitForUnixProcessGroupExit(pgid, timeoutMs) {
+  if (!Number.isFinite(pgid) || pgid <= 0) return true;
+  if (probeUnixProcessGroup(pgid) !== "alive") return true;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (Date.now() < deadline) {
+    const stepMs = Math.max(1, Math.min(25, deadline - Date.now()));
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+    if (probeUnixProcessGroup(pgid) !== "alive") return true;
+  }
+  return probeUnixProcessGroup(pgid) !== "alive";
+}
+
 function killUnixProcessGroup(pid, fallback, signal = "SIGTERM") {
   if (!Number.isFinite(pid) || pid <= 0) {
     try { fallback(); } catch {}
-    return Promise.resolve();
+    return Promise.resolve("leader");
   }
-  try { process.kill(-pid, signal); } catch { try { fallback(); } catch {} }
-  return Promise.resolve();
+  try {
+    process.kill(-pid, signal);
+    return Promise.resolve("group");
+  } catch (error) {
+    if (error && error.code === "ESRCH") {
+      try { fallback(); } catch {}
+      return Promise.resolve("empty");
+    }
+    try { fallback(); } catch {}
+    return Promise.resolve("leader");
+  }
 }
 
 async function waitForSessionExit(session, timeoutMs) {
@@ -308,19 +341,49 @@ async function terminateSession(sessionId, session) {
     session.killPromise = (async () => {
       if (process.platform === "win32") {
         session.process.kill();
-      } else {
-        await killUnixProcessGroup(session.process.pid, () => session.process.kill());
-      }
-      if (await waitForSessionExit(session, killExitTimeoutMs)) return true;
+        if (await waitForSessionExit(session, killExitTimeoutMs)) return true;
 
-      appendDesktopLog(`[desktop] pty ${sessionId} did not exit after termination; forcing kill`);
-      if (process.platform === "win32") session.process.forceKill();
+        appendDesktopLog(`[desktop] pty ${sessionId} did not exit after termination; forcing kill`);
+        session.process.forceKill();
+        if (!await waitForSessionExit(session, forceKillExitTimeoutMs)) {
+          appendDesktopLog(`[desktop] pty ${sessionId} did not report exit after forced kill`);
+          return false;
+        }
+        return true;
+      }
+
+      // Capture the PTY leader PID (= PGID on Unix) while the leader is still
+      // alive so a resistant descendant reparented to PID 1 cannot escape cleanup.
+      const pgid = Number.isFinite(session.process.pid) && session.process.pid > 0 ? session.process.pid : 0;
+      const termDeadline = Date.now() + killExitTimeoutMs;
+      const termMode = await killUnixProcessGroup(pgid, () => session.process.kill(), "SIGTERM");
+      const leaderExitedOnTerm = await waitForSessionExit(session, killExitTimeoutMs);
+      if (leaderExitedOnTerm) {
+        if (termMode !== "group" || await waitForUnixProcessGroupExit(pgid, Math.max(0, termDeadline - Date.now()))) {
+          return true;
+        }
+        appendDesktopLog(`[desktop] pty ${sessionId} process group ${pgid} still active after leader exit; forcing kill`);
+      } else {
+        appendDesktopLog(`[desktop] pty ${sessionId} did not exit after termination; forcing kill`);
+      }
+
       // node-pty's plain kill() defaults to SIGHUP on the leader process. A
       // force kill must SIGKILL the whole process group a shell that ignores
       // TERM/HUP left behind (Source pty.rs kills the captured group).
-      else await killUnixProcessGroup(session.process.pid, () => session.process.kill("SIGKILL"), "SIGKILL");
+      const forceDeadline = Date.now() + forceKillExitTimeoutMs;
+      const forceMode = await killUnixProcessGroup(
+        pgid,
+        () => {
+          if (!session.exitSettled) session.process.kill("SIGKILL");
+        },
+        "SIGKILL",
+      );
       if (!await waitForSessionExit(session, forceKillExitTimeoutMs)) {
         appendDesktopLog(`[desktop] pty ${sessionId} did not report exit after forced kill`);
+        return false;
+      }
+      if (forceMode === "group" && !await waitForUnixProcessGroupExit(pgid, Math.max(0, forceDeadline - Date.now()))) {
+        appendDesktopLog(`[desktop] pty ${sessionId} process group ${pgid} still active after forced kill`);
         return false;
       }
       return true;

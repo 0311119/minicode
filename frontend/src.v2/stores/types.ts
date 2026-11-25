@@ -2440,7 +2440,12 @@ export interface EditorSlice {
   closeEditorTab: (path: string) => void;
   closeOtherEditorTabs: (path: string) => void;
   closeAllEditorTabs: () => void;
-  renameEditorPath: (path: string, newPath: string, workspaceRoot: string) => void;
+  renameEditorPath: (
+    path: string,
+    newPath: string,
+    workspaceRoot: string,
+    renamedOwner?: import("../protocol/workspace-owner").WorkspaceRequestOwner,
+  ) => void;
   setActiveTab: (path: string) => void;
   setEditorTabLanguage: (path: string, language?: string) => void;
   updateTabContent: (path: string, content: string) => void;

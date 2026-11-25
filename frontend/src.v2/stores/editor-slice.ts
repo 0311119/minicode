@@ -20,6 +20,7 @@ import {
 import { isPreviewableMediaPath } from "../lib/media-types";
 import { workspaceRootsEqual } from "../lib/workspace-path";
 import { safeJsonParse } from "../lib/safe-parse";
+import { renameWorkspaceOwner, workspaceRequestPath } from "../protocol/workspace-owner";
 import { cachedEditorDrafts } from "./editor-drafts";
 import { applyWorkbenchPreferences, migrateWorkbenchPreferences, persistedWorkbenchPreferences, type WorkbenchPreferences } from "../lib/workbench-preferences";
 
@@ -209,7 +210,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
           panelSlots,
         };
       }),
-    renameEditorPath: (path, newPath, workspaceRoot) => {
+    renameEditorPath: (path, newPath, workspaceRoot, renamedOwner) => {
       const source = normalizeEditorPath(path, workspaceRoot);
       const destination = normalizeEditorPath(newPath, workspaceRoot);
       const sourceKey = editorPathComparisonKey(source, workspaceRoot);
@@ -222,9 +223,24 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
       };
       updateWorkspace(workspaceRoot, (state) => {
         const editorTabs = state.editorTabs.map((tab) => {
-          const path = renamedPath(tab.path);
-          if (path !== tab.path) renameEditorViewState(workspaceRoot, tab.path, path);
-          return path === tab.path ? tab : { ...tab, path, recoveryPath: tab.recoveryPending ? tab.recoveryPath ?? tab.path : undefined };
+          const normalizedOld = normalizeEditorPath(tab.path, workspaceRoot);
+          const nextPath = renamedPath(tab.path);
+          if (nextPath === tab.path) return tab;
+          renameEditorViewState(workspaceRoot, tab.path, nextPath);
+          const renamedSuffix = normalizedOld.slice(source.length);
+          const workspaceOwner = renameWorkspaceOwner(
+            tab.workspaceOwner,
+            workspaceRequestPath(normalizedOld, workspaceRoot),
+            workspaceRequestPath(nextPath, workspaceRoot),
+            renamedSuffix,
+            renamedOwner,
+          );
+          return {
+            ...tab,
+            path: nextPath,
+            workspaceOwner,
+            recoveryPath: tab.recoveryPending ? tab.recoveryPath ?? tab.path : undefined,
+          };
         });
         persistEditorTabs(editorTabs, workspaceRoot);
         return {

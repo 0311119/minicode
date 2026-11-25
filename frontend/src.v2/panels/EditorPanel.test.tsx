@@ -2077,4 +2077,103 @@ describe("EditorPanel", () => {
     act(() => useAppStore.getState().addFileChange({ path: "image.svg", event: "modify", timestamp: 2 }));
     expect(new URL(screen.getByRole("img").getAttribute("src")!).searchParams.get("version")).toBe("2");
   });
+
+  it("saves and reloads through the renamed workspaceOwner path_uri even when the old path is recreated externally", async () => {
+    const owner = {
+      session_id: "sess-rename",
+      conversation_id: "conv-rename",
+      environment_id: "local",
+      path_uri: "file:///C:/projects/demo/created.ts",
+    };
+    vi.mocked(compareWriteWorkspaceFile).mockResolvedValue({
+      ok: true,
+      file: { path: "second-renamed.ts", content: "R26_NEW_DIRTY_", content_hash: "saved-hash", ...owner, path_uri: "file:///C:/projects/demo/second-renamed.ts" },
+    });
+    vi.mocked(readWorkspaceFile).mockResolvedValue({
+      path: "second-renamed.ts",
+      content: "external disk update",
+      content_hash: "disk-hash-2",
+      ...owner,
+      path_uri: "file:///C:/projects/demo/second-renamed.ts",
+    });
+
+    useAppStore.setState({
+      editorTabs: [{
+        id: "created-buffer",
+        path: "created.ts",
+        content: "R26_CLEAN_BASELINE",
+        original: "R26_CLEAN_BASELINE",
+        contentHash: "baseline-hash",
+        loading: false,
+        workspaceOwner: owner,
+      }],
+      activeTabPath: "created.ts",
+    });
+
+    render(<EditorPanel />);
+    await screen.findByTestId("monaco-editor");
+
+    act(() => {
+      useAppStore.getState().updateTabContent("created.ts", "R26_NEW_DIRTY_");
+      useAppStore.getState().renameEditorPath("created.ts", "second-renamed.ts", "C:/projects/demo");
+    });
+
+    await act(async () => {
+      window.dispatchEvent(new Event("editor:save"));
+    });
+
+    expect(compareWriteWorkspaceFile).toHaveBeenCalledWith(
+      "second-renamed.ts",
+      "baseline-hash",
+      "R26_NEW_DIRTY_",
+      "C:\\projects\\demo",
+      {
+        session_id: "sess-rename",
+        conversation_id: "conv-rename",
+        environment_id: "local",
+        path_uri: "file:///C:/projects/demo/second-renamed.ts",
+      },
+    );
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({
+      path: "second-renamed.ts",
+      content: "R26_NEW_DIRTY_",
+      original: "R26_NEW_DIRTY_",
+      contentHash: "saved-hash",
+    });
+
+    // External change on the old path does not read or reload the new tab; external change on the new path uses the new path_uri.
+    act(() => useAppStore.getState().addFileChange({ path: "created.ts", event: "create", timestamp: 10 }));
+    expect(readWorkspaceFile).not.toHaveBeenCalled();
+
+    act(() => useAppStore.getState().addFileChange({ path: "second-renamed.ts", event: "change", timestamp: 11 }));
+    await waitFor(() => expect(readWorkspaceFile).toHaveBeenCalledTimes(1));
+    expect(readWorkspaceFile).toHaveBeenCalledWith(
+      "second-renamed.ts",
+      "C:\\projects\\demo",
+      undefined,
+      {
+        session_id: "sess-rename",
+        conversation_id: "conv-rename",
+        environment_id: "local",
+        path_uri: "file:///C:/projects/demo/second-renamed.ts",
+      },
+    );
+
+    // Real 409 conflict on the renamed file marks the renamed tab conflicting rather than writing silently.
+    vi.mocked(compareWriteWorkspaceFile).mockResolvedValueOnce({
+      ok: false,
+      conflict: true,
+      actualHash: "server-newer",
+      message: "File has changed on disk.",
+    });
+    act(() => useAppStore.getState().updateTabContent("second-renamed.ts", "dirty-conflict"));
+    await act(async () => {
+      window.dispatchEvent(new Event("editor:save"));
+    });
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({
+      path: "second-renamed.ts",
+      content: "dirty-conflict",
+      externalChanged: true,
+    });
+  });
 });

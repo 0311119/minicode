@@ -889,6 +889,32 @@ function recordNetworkEvent(details, error = "") {
   if (entry.networkLogs.length > 200) entry.networkLogs.splice(0, entry.networkLogs.length - 200);
 }
 
+function outermostFrameOrigin(details, owner) {
+  const candidates = [];
+  try {
+    if (details?.frame?.top?.url) candidates.push(details.frame.top.url);
+  } catch { /* frame may already be destroyed */ }
+  try {
+    const wc = owner?.view?.webContents;
+    if (wc && !wc.isDestroyed()) {
+      candidates.push(wc.getURL(), wc.mainFrame?.url);
+    }
+  } catch { /* webContents may already be destroyed */ }
+  if (owner?.url) candidates.push(owner.url);
+  for (const candidate of candidates) {
+    const origin = normalizeOrigin(candidate);
+    if (origin) return origin;
+  }
+  return "";
+}
+
+function contentPolicyOrigin(details, owner) {
+  if (details?.resourceType === "mainFrame") {
+    return normalizeOrigin(details.url) || outermostFrameOrigin(details, owner);
+  }
+  return outermostFrameOrigin(details, owner) || normalizeOrigin(details?.url);
+}
+
 function configureGuestSession(session) {
   if (!session || configuredSessions.has(session)) return;
   configuredSessions.add(session);
@@ -953,8 +979,9 @@ function configureGuestSession(session) {
   const webRequest = session.webRequest;
   const navigationFilter = { urls: ["http://*/*", "https://*/*"] };
   webRequest.onHeadersReceived(navigationFilter, (details, callback) => {
-    if (!["mainFrame", "subFrame"].includes(details.resourceType) || !entriesByWebContentsId.has(Number(details.webContentsId))) { callback({}); return; }
-    const origin = normalizeOrigin(details.url);
+    const owner = entriesByWebContentsId.get(Number(details.webContentsId));
+    if (!owner || !["mainFrame", "subFrame"].includes(details.resourceType)) { callback({}); return; }
+    const origin = contentPolicyOrigin(details, owner);
     const directives = [];
     if (effectiveSiteSetting(origin, "javascript") === "block") directives.push("script-src 'none'");
     if (effectiveSiteSetting(origin, "images") === "block") directives.push("img-src 'none'");
@@ -971,7 +998,7 @@ function configureGuestSession(session) {
         owner.networkStarted.set(details.id, Date.now());
       }
       if (details.resourceType !== "mainFrame") {
-        const blocked = details.resourceType === "image" && owner && effectiveSiteSetting(normalizeOrigin(owner.view.webContents.getURL() || owner.url), "images") === "block";
+        const blocked = details.resourceType === "image" && owner && effectiveSiteSetting(contentPolicyOrigin(details, owner), "images") === "block";
         callback({ cancel: Boolean(blocked) });
         return;
       }
