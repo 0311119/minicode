@@ -625,7 +625,7 @@ export function ProfileAccountMenu({
               role="menuitem"
               data-entry-key={key}
               data-provider-row={providerId}
-              title={connection?.error || connection?.auth.label || provider?.channel_label || provider?.description}
+              title={connection?.error || undefined}
               className="mc-menu-item mc-account-nav-row"
               onClick={() => {
                 if (isDirectBrowserOAuth) {

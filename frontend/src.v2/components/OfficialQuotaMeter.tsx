@@ -23,7 +23,7 @@ export function MaskedEmail({ value, className }: MaskedEmailProps) {
   const [revealed, setRevealed] = useState(false);
   const masked = maskEmailForPrivacy(value);
   if (masked === value) {
-    return <span className={className} title={value}>{value}</span>;
+    return <span className={className}>{value}</span>;
   }
   return (
     <span

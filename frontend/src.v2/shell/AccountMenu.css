@@ -11,17 +11,17 @@
 }
 
 .context-menu-surface.mc-account-view-accounts {
-  width: 296px;
+  width: 384px;
 }
 
 .context-menu-surface.mc-account-view-detail {
-  width: 296px;
+  width: 368px;
 }
 
 .context-menu-surface.mc-account-drilldown-menu .mc-account-nav-row {
   display: flex;
   align-items: center;
-  gap: var(--mc-menu-row-gap, 6px);
+  gap: 12px;
   width: 100%;
   min-height: 0;
   text-align: left;
@@ -29,7 +29,7 @@
   border: 0;
   color: var(--text-primary);
   cursor: pointer;
-  padding: 6px 8px;
+  padding: 8px 10px;
   font-size: var(--text-chrome);
   line-height: calc(1.25 / 0.875);
 }
@@ -47,7 +47,7 @@
 .mc-account-separator {
   height: 1px;
   background: var(--border-subtle);
-  margin: 4px 8px;
+  margin: 6px 8px;
 }
 
 .mc-account-header {
@@ -55,7 +55,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 2px 4px;
+  padding: 4px 6px;
 }
 
 .mc-account-back-btn {
@@ -125,7 +125,9 @@
 .mc-account-list {
   display: flex;
   flex-direction: column;
-  max-height: min(340px, calc(100dvh - 150px));
+  gap: 2px;
+  padding: 2px 0;
+  max-height: min(460px, calc(100dvh - 150px));
   overflow-y: auto;
 }
 
@@ -139,6 +141,7 @@
 .mc-account-menu-name-wrap {
   display: flex;
   flex-direction: column;
+  gap: 2px;
   flex: 1;
   min-width: 0;
 }
@@ -156,14 +159,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 11px;
-  line-height: 1.25;
+  line-height: 1.35;
   color: var(--text-muted);
 }
 
 .mc-account-menu-sub--with-quota {
   display: flex;
   align-items: baseline;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
   overflow: visible;
   text-overflow: clip;
