@@ -1,7 +1,14 @@
 /* @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { canReloadVisualizationFailure } from "./OrdinaryVisualizationFrame";
 import { VisualizationFrameController, type VisualizationFrameOptions } from "./visualization-controller";
 import type { VisualizationHostHandlers, VisualizationSandboxApi } from "./visualization-message-channel";
+import {
+  createOrdinaryVisualizationRoot,
+  OrdinaryVisualizationRegistry,
+  placeOrdinaryVisualizationRoot,
+  type OrdinaryVisualizationFrameInput,
+} from "./visualization-registry";
 
 const { connect, loadState } = vi.hoisted(() => ({ connect: vi.fn(), loadState: vi.fn() }));
 vi.mock("./visualization-message-channel", () => ({ connectVisualizationSandbox: connect }));
@@ -127,5 +134,157 @@ describe("ordinary frame runtime state projection", () => {
     expect(f.options.desktop.release).toHaveBeenCalledExactlyOnceWith(request.sandboxId);
     expect(f.controller.getSnapshot().ready).toBe(false);
     expect(f.options.diagnostic).not.toHaveBeenCalled();
+  });
+
+  it("recovers cleanly when an inactive or detached guest is destroyed and when a guest re-attaches", async () => {
+    const f = fixture(), running = f.controller.start();
+    await flush(); await f.measured(); f.ready.resolve(); await flush();
+    expect(f.controller.getSnapshot()).toMatchObject({ status: "ready", ready: true });
+    expect(f.options.desktop.prepare).toHaveBeenCalledTimes(1);
+
+    const firstElement = f.controller.container.querySelector("webview")!;
+    // Simulate Electron firing initial did-attach on first mount, then leaving the thread.
+    firstElement.dispatchEvent(new Event("did-attach"));
+    f.controller.update({ ...f.options, isActive: false });
+    firstElement.remove();
+    const destroyed = new Event("destroyed");
+    firstElement.dispatchEvent(destroyed);
+    await flush();
+
+    // Must never keep stale ready: true with a dead guest API after offscreen destruction.
+    expect(f.controller.getSnapshot()).toMatchObject({ status: "pending", ready: false, error: null });
+    expect(f.options.desktop.release).toHaveBeenCalledTimes(1);
+    expect(f.teardown).toHaveBeenCalledTimes(1);
+    f.finished.resolve(); await running;
+
+    // Return to the thread with an active connected container: automatically reloads without user replay.
+    const nextReady = deferred<void>(), nextFinished = deferred<void>();
+    let nextHandlers!: VisualizationHostHandlers;
+    const nextApi: VisualizationSandboxApi = {
+      ...f.api,
+      runWidgetCode: vi.fn(async function* () {
+        await nextReady.promise;
+        yield { type: "environment_status", status: 2 };
+        await nextFinished.promise;
+        yield { type: "run_complete", wasFatalError: false };
+      }),
+    };
+    connect.mockImplementation(async request => { nextHandlers = request.handlers; return nextApi; });
+    f.controller.update({ ...f.options, isActive: true });
+    await flush();
+    expect(f.options.desktop.prepare).toHaveBeenCalledTimes(2);
+    await nextHandlers.callTool.call({ signal: new AbortController().signal },
+      "__codex_inline_visualization_height__", { height: 220, width: 410 });
+    nextReady.resolve();
+    await flush();
+    expect(f.controller.getSnapshot()).toMatchObject({ status: "ready", ready: true, height: 220 });
+    expect(f.options.sender).not.toHaveBeenCalled();
+
+    // Simulate Electron firing initial did-attach on the newly reloaded webview,
+    // then later replacing the guest WebContents while mounted (second did-attach).
+    const activeElement = f.controller.container.querySelector("webview")!;
+    activeElement.dispatchEvent(new Event("did-attach"));
+    const thirdReady = deferred<void>(), thirdFinished = deferred<void>();
+    let thirdHandlers!: VisualizationHostHandlers;
+    const thirdApi: VisualizationSandboxApi = {
+      ...f.api,
+      runWidgetCode: vi.fn(async function* () {
+        await thirdReady.promise;
+        yield { type: "environment_status", status: 2 };
+        await thirdFinished.promise;
+        yield { type: "run_complete", wasFatalError: false };
+      }),
+    };
+    connect.mockImplementation(async request => { thirdHandlers = request.handlers; return thirdApi; });
+    activeElement.dispatchEvent(new Event("did-attach"));
+    await flush();
+    expect(f.options.desktop.prepare).toHaveBeenCalledTimes(3);
+    expect(f.options.desktop.release).toHaveBeenCalledTimes(2);
+    await thirdHandlers.callTool.call({ signal: new AbortController().signal },
+      "__codex_inline_visualization_height__", { height: 240, width: 410 });
+    thirdReady.resolve();
+    await flush();
+    expect(f.controller.getSnapshot()).toMatchObject({ status: "ready", ready: true, height: 240 });
+    nextFinished.resolve();
+    thirdFinished.resolve();
+    await flush();
+  });
+
+  it("keeps visualization roots connected in an inert parking host using moveBefore across anchor changes", () => {
+    const anchorA = document.createElement("div");
+    const anchorB = document.createElement("div");
+    const moveBeforeA = vi.fn(function (this: HTMLElement, node: Node, child: Node | null) {
+      HTMLElement.prototype.insertBefore.call(this, node, child);
+    });
+    const moveBeforeB = vi.fn(function (this: HTMLElement, node: Node, child: Node | null) {
+      HTMLElement.prototype.insertBefore.call(this, node, child);
+    });
+    Object.defineProperty(anchorA, "moveBefore", { value: moveBeforeA, configurable: true });
+    Object.defineProperty(anchorB, "moveBefore", { value: moveBeforeB, configurable: true });
+    document.body.append(anchorA, anchorB);
+
+    const root = createOrdinaryVisualizationRoot("vis-park-1");
+    placeOrdinaryVisualizationRoot(root, anchorA);
+    expect(root.parentElement).toBe(anchorA);
+    expect(root.isConnected).toBe(true);
+
+    // Park instead of removing from document; moveBefore preserves connection.
+    const registry = new OrdinaryVisualizationRegistry(() => "vis-park-1");
+    const frameInput: OrdinaryVisualizationFrameInput = {
+      surfaceId: "surface-1",
+      fragment: "<div/>",
+      fragmentData: { contents: "<div/>", path: "/w/chart.html" },
+      stateIdentity: { hostId: "local", threadId: "t-1", path: "/w/chart.html" },
+      file: "chart.html",
+      readError: null,
+      owner: { sessionId: "s-1", displayThreadId: "t-1", displayHostId: "local" },
+      retentionKey: "rk-1",
+      title: "Chart",
+      variant: "inline",
+      isWide: false,
+      isStreaming: false,
+      allowInteractions: true,
+      isActive: true,
+      locale: "zh-CN",
+      windowZoom: 1,
+      theme: "light",
+      styleVariables: {},
+      desktop: { prepare: vi.fn(), release: vi.fn(), consumeUserGesture: vi.fn() },
+      sender: null,
+      openExternal: vi.fn(),
+      download: vi.fn(),
+      securityViolation: vi.fn(),
+      diagnostic: vi.fn(),
+      presentation: {
+        labels: {
+          frame: "Chart", error: "Error", close: "Close", reload: "Reload",
+          fix: "Fix", expand: "Expand", fixPrompt: () => "fix",
+        } as OrdinaryVisualizationFrameInput["presentation"]["labels"],
+        chromeVariables: {},
+        windowChrome: {} as OrdinaryVisualizationFrameInput["presentation"]["windowChrome"],
+        promptCodec: {} as OrdinaryVisualizationFrameInput["presentation"]["promptCodec"],
+        sendRepair: null,
+        externalLinkDialog: null,
+      },
+    };
+    registry.register(frameInput, anchorA);
+    registry.detach("vis-park-1", anchorA);
+
+    const parking = document.body.querySelector('[data-visualization-parking="true"]') as HTMLElement | null;
+    expect(parking).not.toBeNull();
+    expect(parking!.getAttribute("aria-hidden")).toBe("true");
+    expect(parking!.inert).toBe(true);
+    expect(root.parentElement).toBe(parking);
+    expect(root.isConnected).toBe(true);
+    anchorA.remove();
+    expect(root.isConnected).toBe(true);
+
+    placeOrdinaryVisualizationRoot(root, anchorB);
+    expect(moveBeforeB).toHaveBeenCalledWith(root, null);
+    expect(root.parentElement).toBe(anchorB);
+
+    const timeoutError = Error("bridge timeout");
+    timeoutError.name = "TimeoutError";
+    expect(canReloadVisualizationFailure(timeoutError)).toBe(true);
   });
 });

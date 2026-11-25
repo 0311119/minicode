@@ -12,6 +12,7 @@ import {
   saveVisualizationInteraction, saveVisualizationState, visualizationStateIdentity,
   type VisualizationReadOwner,
 } from "./visualization-service";
+import { VisualizationSourceCache } from "./visualization-source-cache";
 
 const http = vi.hoisted(() => ({ origin: "" }));
 vi.mock("../../protocol/api", async importOriginal => ({
@@ -29,6 +30,7 @@ const records = { state: {}, interaction: {} };
 const requests: { url: URL; body: unknown; contentType: string | undefined }[] = [];
 let acceptedSession = owner.sessionId;
 let saveReply: { ok: true } | { ok: false; reason: string } = { ok: true };
+let readPlan: ({ status: number; body: unknown } | null)[] = [];
 
 async function requestBody(request: IncomingMessage) {
   let contents = "";
@@ -44,6 +46,14 @@ const server = createServer(async (request, response) => {
     response.writeHead(404);
     response.end(JSON.stringify({ detail: "The original visualization session is not connected" }));
     return;
+  }
+  if (url.pathname === "/api/visualizations/read" && readPlan.length > 0) {
+    const next = readPlan.shift()!;
+    if (next !== null) {
+      response.writeHead(next.status);
+      response.end(JSON.stringify(next.body));
+      return;
+    }
   }
   const results: Record<string, unknown> = {
     "/api/visualizations/read": { contents: "<section>Actual HTTP contents</section>", path },
@@ -63,7 +73,7 @@ beforeAll(async () => {
   const address = server.address() as { port: number };
   http.origin = `http://127.0.0.1:${address.port}`;
 });
-beforeEach(() => { requests.length = 0; acceptedSession = owner.sessionId; saveReply = { ok: true }; });
+beforeEach(() => { requests.length = 0; acceptedSession = owner.sessionId; saveReply = { ok: true }; readPlan = []; });
 afterAll(async () => {
   server.closeAllConnections();
   await new Promise<void>(resolve => server.close(() => resolve()));
@@ -194,5 +204,41 @@ describe("ordinary widget state MessagePorts receipt", () => {
       });
       expect(requests[0].url.searchParams.get("session_id")).toBe(owner.sessionId);
     } finally { widget.dispose(); }
+  });
+});
+
+describe("visualization source cache busy retries and manual recovery", () => {
+  it("retries transient 409 lifecycle-busy responses automatically and supports manual retry after exhaustion", async () => {
+    readPlan = [
+      { status: 409, body: { detail: "Conversation 'display-thread' lifecycle is in use" } },
+      { status: 409, body: { detail: "Conversation 'display-thread' lifecycle is in use" } },
+      null,
+    ];
+    const cache = new VisualizationSourceCache(readVisualization);
+    const query = cache.acquire(owner, "actual-chart.html", "retry-ok");
+    const listener = vi.fn();
+    const stop = query.subscribe(listener);
+    await vi.waitFor(() => expect(query.getSnapshot().loading).toBe(false), { timeout: 2_000 });
+    expect(query.getSnapshot().error).toBeNull();
+    expect(query.getSnapshot().data).toEqual({ contents: "<section>Actual HTTP contents</section>", path });
+    expect(requests.filter(r => r.url.pathname === "/api/visualizations/read")).toHaveLength(3);
+    stop();
+
+    // Terminal 404 is never retried automatically, and manual retry() recovers once fixed.
+    requests.length = 0;
+    acceptedSession = "wrong-session";
+    const failCache = new VisualizationSourceCache(readVisualization);
+    const failQuery = failCache.acquire(owner, "actual-chart.html", "retry-manual");
+    const stopFail = failQuery.subscribe(() => {});
+    await vi.waitFor(() => expect(failQuery.getSnapshot().loading).toBe(false), { timeout: 2_000 });
+    expect(failQuery.getSnapshot().error).toMatchObject({ status: 404 });
+    expect(requests).toHaveLength(1);
+
+    acceptedSession = owner.sessionId;
+    failQuery.retry();
+    await vi.waitFor(() => expect(failQuery.getSnapshot().loading).toBe(false), { timeout: 2_000 });
+    expect(failQuery.getSnapshot().error).toBeNull();
+    expect(failQuery.getSnapshot().data).toEqual({ contents: "<section>Actual HTTP contents</section>", path });
+    stopFail();
   });
 });

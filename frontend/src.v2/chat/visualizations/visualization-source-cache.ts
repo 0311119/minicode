@@ -13,7 +13,22 @@ interface VisualizationSourceQuery {
   snapshot: VisualizationReadSnapshot;
   listeners: Set<() => void>;
   run: AbortController | null;
+  retryTimer: ReturnType<typeof setTimeout> | null;
   gc: ReturnType<typeof setTimeout> | null;
+  onReadStarted?: () => void;
+}
+
+const TRANSIENT_RETRY_DELAYS_MS = [60, 160] as const;
+
+export function isTransientVisualizationReadError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const status = (error as { status?: unknown }).status;
+  if (status === 502 || status === 503) return true;
+  if (status === 409) {
+    const message = String((error as { message?: unknown }).message ?? "").toLowerCase();
+    return message.includes("lifecycle is in use") || message.includes("busy");
+  }
+  return false;
 }
 
 export function visualizationSourceKey(owner: VisualizationReadOwner, path: string, instanceKey: string): string {
@@ -44,29 +59,37 @@ export class VisualizationSourceCache {
     let query = this.queries.get(key);
     if (query === undefined) {
       query = { key, owner: { ...owner }, path, snapshot: { data: undefined, error: null, loading: true },
-        listeners: new Set(), run: null, gc: null };
+        listeners: new Set(), run: null, retryTimer: null, gc: null, onReadStarted };
       this.queries.set(key, query);
       const unobserved = query;
       unobserved.gc = setTimeout(() => {
         this.queries.delete(key);
         unobserved.gc = null;
       }, 15_000);
+    } else if (onReadStarted !== undefined) {
+      query.onReadStarted = onReadStarted;
     }
     const entry = query;
     return {
       key,
       getSnapshot: () => entry.snapshot,
+      retry: () => {
+        if (entry.run !== null || entry.listeners.size === 0) return;
+        this.clearRetryTimer(entry);
+        this.start(entry, entry.onReadStarted);
+      },
       subscribe: (listener: () => void) => {
         if (entry.gc !== null) clearTimeout(entry.gc);
         entry.gc = null;
         const firstObserver = entry.listeners.size === 0;
         entry.listeners.add(listener);
         if (entry.run === null && (entry.snapshot.loading || firstObserver && entry.snapshot.error !== null)) {
-          this.start(entry, onReadStarted);
+          this.start(entry, entry.onReadStarted ?? onReadStarted);
         }
         return () => {
           entry.listeners.delete(listener);
           if (entry.listeners.size !== 0) return;
+          this.clearRetryTimer(entry);
           entry.run?.abort();
           entry.run = null;
           entry.gc = setTimeout(() => {
@@ -78,23 +101,49 @@ export class VisualizationSourceCache {
     };
   }
 
+  private clearRetryTimer(entry: VisualizationSourceQuery) {
+    if (entry.retryTimer === null) return;
+    clearTimeout(entry.retryTimer);
+    entry.retryTimer = null;
+  }
+
+  private notify(entry: VisualizationSourceQuery) {
+    for (const listener of entry.listeners) listener();
+  }
+
   private start(entry: VisualizationSourceQuery, onReadStarted?: () => void) {
+    this.clearRetryTimer(entry);
     const run = new AbortController();
     entry.run = run;
     entry.snapshot = { data: entry.snapshot.data, error: null, loading: true };
-    for (const listener of entry.listeners) listener();
-    const reading = this.read(entry.owner, entry.path, run.signal);
-    onReadStarted?.();
-    void reading.then(data => {
+    this.notify(entry);
+    const runAttempt = (attempt: number) => {
       if (run.signal.aborted || entry.run !== run) return;
-      entry.run = null;
-      entry.snapshot = { data, error: null, loading: false };
-      for (const listener of entry.listeners) listener();
-    }, error => {
-      if (run.signal.aborted || entry.run !== run) return;
-      entry.run = null;
-      entry.snapshot = { data: undefined, error, loading: false };
-      for (const listener of entry.listeners) listener();
-    });
+      const reading = this.read(entry.owner, entry.path, run.signal);
+      if (attempt === 0) onReadStarted?.();
+      void reading.then(data => {
+        if (run.signal.aborted || entry.run !== run) return;
+        this.clearRetryTimer(entry);
+        entry.run = null;
+        entry.snapshot = { data, error: null, loading: false };
+        this.notify(entry);
+      }, error => {
+        if (run.signal.aborted || entry.run !== run) return;
+        const delayMs = TRANSIENT_RETRY_DELAYS_MS[attempt];
+        if (delayMs !== undefined && entry.listeners.size > 0 && isTransientVisualizationReadError(error)) {
+          entry.retryTimer = setTimeout(() => {
+            entry.retryTimer = null;
+            if (run.signal.aborted || entry.run !== run || entry.listeners.size === 0) return;
+            runAttempt(attempt + 1);
+          }, delayMs);
+          return;
+        }
+        this.clearRetryTimer(entry);
+        entry.run = null;
+        entry.snapshot = { data: undefined, error, loading: false };
+        this.notify(entry);
+      });
+    };
+    runAttempt(0);
   }
 }

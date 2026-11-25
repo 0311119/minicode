@@ -473,8 +473,69 @@ class MCPToolProxy(BaseTool):
             self._catalog_revision = current_revision
         return same_contract
 
+    def _assert_plugin_available(self, context=None) -> None:
+        """Fail closed before spawning or calling a disabled plugin MCP server."""
+        live_server_cfg = (
+            self._manager.get_server_config(self._server_name)
+            if self._manager is not None and hasattr(self._manager, "get_server_config")
+            else None
+        )
+        effective_cfg = live_server_cfg or self._approval_config
+        plugin_id = self._plugin_id or (
+            getattr(effective_cfg, "plugin_id", None) if effective_cfg is not None else None
+        )
+        source = str(getattr(effective_cfg, "source", "") or "")
+        if not plugin_id and not source.startswith("plugin:") and not self._server_name.startswith("plugin:"):
+            return
+
+        if (
+            self._manager is not None
+            and (source.startswith("plugin:") or self._server_name.startswith("plugin:"))
+            and (effective_cfg is None or getattr(effective_cfg, "selected_root_id", None) is None)
+        ):
+            if live_server_cfg is not None and not getattr(live_server_cfg, "enabled", True):
+                raise ValueError(
+                    f"MCP tool '{self._server_name}/{self._tool_def.name}' is unavailable because its plugin was disabled"
+                )
+            if live_server_cfg is None and (
+                self._approval_config is not None
+                or self._server_name in getattr(self._manager, "_removed_servers", ())
+            ):
+                raise ValueError(
+                    f"MCP tool '{self._server_name}/{self._tool_def.name}' is unavailable because its plugin was disabled"
+                )
+            source_manager = getattr(self._manager, "source_manager", None)
+            if source_manager is not None and hasattr(source_manager, "get_server_config"):
+                source_cfg = source_manager.get_server_config(self._server_name)
+                if (source_cfg is not None and not getattr(source_cfg, "enabled", True)) or (
+                    source_cfg is None and self._server_name in getattr(source_manager, "_removed_servers", ())
+                ):
+                    raise ValueError(
+                        f"MCP tool '{self._server_name}/{self._tool_def.name}' is unavailable because its plugin was disabled"
+                    )
+
+        run_context = getattr(context, "run_context", None) if context is not None else None
+        if run_context is not None and (
+            getattr(run_context, "plugin_mcp_dirty", False)
+            or getattr(run_context, "plugin_capabilities_changed", False)
+        ):
+            effective_plugin_id = plugin_id
+            if not effective_plugin_id and self._server_name.startswith("plugin:"):
+                parts = self._server_name.split(":", 2)
+                if len(parts) >= 3:
+                    effective_plugin_id = parts[1]
+            if effective_plugin_id:
+                from backend.plugins.manager import PluginManager
+
+                config_stack = getattr(run_context, "plugin_capability_config", None)
+                if PluginManager(config_stack=config_stack).resolve(effective_plugin_id) is None:
+                    raise ValueError(
+                        f"MCP tool '{self._server_name}/{self._tool_def.name}' is unavailable because plugin '{effective_plugin_id}' is disabled"
+                    )
+
     async def prepare_for_execution(self, context=None):
         """Resolve cached definitions before permission review, binding this call to live hints."""
+        self._assert_plugin_available(context)
         if self._prepared_client is not None:
             if not self._prepared_client.connected or not self._catalog_is_current(context):
                 raise ConnectionError(f"The prepared MCP call for '{self._server_name}' is no longer current")

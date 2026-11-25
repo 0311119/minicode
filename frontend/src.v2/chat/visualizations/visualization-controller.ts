@@ -72,6 +72,7 @@ interface VisualizationGuestRun {
   api: VisualizationSandboxApi | null;
   element: (HTMLElement & { destroy?: () => void }) | null;
   identity: (VisualizationSandboxIdentity & { id: string }) | null;
+  attachedOnce: boolean;
   environmentReady: boolean;
   contentMeasured: boolean;
   runtimeErrorReported: boolean;
@@ -98,6 +99,7 @@ export class VisualizationFrameController {
   private ignoreFullscreenHeight: number | null = null;
   private observer: ResizeObserver | null = null;
   private started = false;
+  private needsReattachRender = false;
   private documentSandboxId: string | null = null;
   private documentScopeId: string | null = null;
   private snapshot: VisualizationFrameSnapshot = { status: "pending", ready: false, error: null,
@@ -209,7 +211,22 @@ export class VisualizationFrameController {
       this.confirmation.cancel(); this.setDisplayMode("inline");
       this.patch({ hovering: false, touch: false });
     } else if (!this.canExpand && this.snapshot.displayMode === "fullscreen") this.setDisplayMode("inline");
-    if (newDocument && this.started && !this.isDisposed) { void this.reload(); return; }
+    if (newDocument && this.started && !this.isDisposed) {
+      this.needsReattachRender = false;
+      void this.reload();
+      return;
+    }
+    if (
+      options.isActive
+      && this.started
+      && !this.isDisposed
+      && this.container.isConnected
+      && (this.needsReattachRender || (this.guest === null && this.snapshot.status === "pending"))
+    ) {
+      this.needsReattachRender = false;
+      void this.reload();
+      return;
+    }
     this.measure();
     this.paint();
     const guest = this.guest;
@@ -235,6 +252,7 @@ export class VisualizationFrameController {
   async start() {
     if (this.started || this.isDisposed) return;
     this.started = true;
+    this.needsReattachRender = false;
     this.measure();
     if (typeof ResizeObserver !== "undefined") {
       this.observer = new ResizeObserver(this.measure);
@@ -244,6 +262,7 @@ export class VisualizationFrameController {
   }
   reload = () => {
     if (this.isDisposed) return Promise.resolve();
+    this.needsReattachRender = false;
     this.closeGuest();
     this.measuredHeight = null; this.ignoreFullscreenHeight = null;
     const cached = this.inlineHeightCache?.fragment === this.options.fragment ? this.inlineHeightCache : null;
@@ -259,7 +278,7 @@ export class VisualizationFrameController {
     this.documentScopeId ??= prepared?.sandboxId ?? options.owner.displayThreadId;
     const guest: VisualizationGuestRun = { lifetime: new AbortController(), desktop: options.desktop,
       prepared,
-      api: null, element: null, identity: null, environmentReady: false, contentMeasured: false,
+      api: null, element: null, identity: null, attachedOnce: prepared !== null, environmentReady: false, contentMeasured: false,
       runtimeErrorReported: false, failed: false };
     const signal = guest.lifetime.signal;
     this.guest = guest;
@@ -270,8 +289,27 @@ export class VisualizationFrameController {
       guest.element = element;
       this.paint();
       const departed = (event: Event & { details?: unknown }) => {
-        if ((!element.isConnected && prepared === null) || signal.aborted || this.guest !== guest) return;
+        if (signal.aborted || this.guest !== guest) return;
         const details = guestExit.safeParse(event.details).data;
+        const detachedOrInactiveExit = !element.isConnected
+          || (!this.options.isActive && (
+            event.type === "destroyed"
+            || details?.reason === "clean-exit"
+            || details?.reason === "memory-eviction"
+          ));
+        if (detachedOrInactiveExit) {
+          this.options.diagnostic("visualization_sandbox.guest_detached", {
+            type: event.type,
+            details,
+            identity: guest.identity,
+            connected: element.isConnected,
+            isActive: this.options.isActive,
+          });
+          this.closeGuest(guest);
+          this.needsReattachRender = true;
+          this.patch({ status: "pending", ready: false, error: null, hovering: false, touch: false });
+          return;
+        }
         this.options.diagnostic("visualization_sandbox.guest_exit", { type: event.type, details, identity: guest.identity });
         if (guest.api === null && !guest.failed) {
           if (event.type === "render-process-gone" && details?.reason === "clean-exit") return;
@@ -283,8 +321,29 @@ export class VisualizationFrameController {
         this.closeGuest(guest);
         this.patch({ status: "failed", error, ready: false, hovering: false });
       };
+      const reattached = () => {
+        if (signal.aborted || this.guest !== guest) return;
+        if (!guest.attachedOnce) {
+          guest.attachedOnce = true;
+          return;
+        }
+        if (guest.api === null) return;
+        this.options.diagnostic("visualization_sandbox.guest_reattached", {
+          identity: guest.identity,
+          isActive: this.options.isActive,
+          connected: element.isConnected,
+        });
+        this.closeGuest(guest);
+        if (this.active() && this.container.isConnected) {
+          void this.reload();
+          return;
+        }
+        this.needsReattachRender = true;
+        this.patch({ status: "pending", ready: false, error: null, hovering: false, touch: false });
+      };
       element.addEventListener("render-process-gone", departed, { signal });
       element.addEventListener("destroyed", departed, { signal });
+      element.addEventListener("did-attach", reattached, { signal });
       const capability = crypto.randomUUID();
       const handlers = (identity: VisualizationSandboxIdentity & { id: string }) => {
         guest.identity = identity;

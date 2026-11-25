@@ -237,12 +237,13 @@ async def refresh_run_environment_capabilities(run_context, *, permission_contex
         # thread's scope. Bind before registry construction so prompt selection
         # and skill consumers use the same role/config/workspace projection.
         context.bind_skill_manager(host_skills, workspace_root, refresh=True, config_stack=run_context.plugin_capability_config or config_stack,
-            force_reload=context._skill_snapshot_turn_id != turn_id, turn_id=turn_id)
+            force_reload=(context._skill_snapshot_turn_id != turn_id or bool(run_context.plugin_capabilities_changed)), turn_id=turn_id)
         host_skills = context.skill_manager
     prepared = await prepare_environment_capabilities(turn_environments=snapshot,
         environment_manager=run_context.environment_manager,
         host_mcp_manager=run_context.environment_host_mcp_manager,
         host_skill_manager=host_skills,
+        config_stack=(run_context.plugin_capability_config if run_context.plugin_capabilities_changed else None),
         feature_flags=feature_flags, thread_id=conversation_id, turn_id=turn_id,
         session_source=run_context.session_source, isolated=run_context.isolated,
         is_subagent=run_context.is_subagent, local_cwd=Path(workspace_root or Path.cwd()).as_uri(),

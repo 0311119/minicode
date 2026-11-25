@@ -16,7 +16,9 @@ const subscribeWithoutExternalLinkDialog = () => () => {};
 const externalLinkDialogAbsent = () => false;
 
 export function canReloadVisualizationFailure(failure: unknown) {
-  return failure == null || (failure as Error).name === "VisualizationRendererStopped";
+  return failure == null
+    || (failure as Error).name === "VisualizationRendererStopped"
+    || (failure as Error).name === "TimeoutError";
 }
 
 /** EvBl's unavailable/loaded key keeps document replacement separate from anchor moves. */
@@ -131,8 +133,17 @@ function MountedVisualizationFrame({ record, registry, isActive, controller, out
 
 function UnavailableVisualizationFrame({ record, isActive }: { record: OrdinaryVisualizationFrameRecord; isActive: boolean }) {
   const latest = useRef(record);
+  const reported = useRef(false);
   useLayoutEffect(() => { latest.current = record; }, [record]);
-  const [failure, setFailure] = useState<unknown>(() => record.readError ?? Error("Inline visualization file exceeds the 5 MB limit"));
+  const readFailure = useMemo(
+    () => record.readError ?? Error("Inline visualization file exceeds the 5 MB limit"),
+    [record.readError],
+  );
+  const [failure, setFailure] = useState<unknown>(readFailure);
+  useLayoutEffect(() => {
+    setFailure(readFailure);
+    reported.current = false;
+  }, [readFailure]);
   const [confirmation] = useState(() => new VisualizationConfirmationController());
   const lifetime = useRef<AbortController | null>(null);
   const [repair] = useState(() => new VisualizationRepairController({ confirmation, signal: () => lifetime.current!.signal,
@@ -140,7 +151,6 @@ function UnavailableVisualizationFrame({ record, isActive }: { record: OrdinaryV
     sender: () => latest.current.presentation.sendRepair,
     sent: error => setFailure((current: unknown) => current === error ? null : current),
     diagnostic: (operation, error) => latest.current.diagnostic(operation, error) }));
-  const reported = useRef(false);
   useEffect(() => {
     if (isActive && failure !== null && !reported.current) {
       reported.current = true; record.diagnostic("visualization_source.failed", failure);
@@ -153,11 +163,13 @@ function UnavailableVisualizationFrame({ record, isActive }: { record: OrdinaryV
   }, [confirmation]);
   useLayoutEffect(() => { if (!isActive) confirmation.cancel(); }, [confirmation, isActive]);
   const canRepair = record.allowInteractions && !record.isStreaming && isActive && record.presentation.sendRepair !== null;
+  const onReload = record.readError != null ? record.onRetryRead : undefined;
   const style = record.presentation.chromeVariables as CSSProperties;
   return <>
     <div className="mc-visualization-frame" style={{ ...style, height: (record.loadingHeight ?? visualizationLoadingHeight) + visualizationPaintGutter }}>
       <div className="mc-visualization-document" role="group">
         {failure !== null ? <VisualizationError record={record} failure={failure} onDismiss={() => setFailure(null)}
+          onReload={onReload}
           onFix={canRepair ? () => { void repair.request(failure as Error, record.file); } : undefined} /> : null}
       </div>
     </div>

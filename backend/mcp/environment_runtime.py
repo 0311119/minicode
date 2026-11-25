@@ -269,7 +269,7 @@ async def prepare_environment_capabilities(*, turn_environments, host_skill_mana
     disabled_skill_paths=None, restriction_product: str | None = "codex",
     selected_capability_roots: tuple[dict, ...] = (), connection_pool=None,
     optional_startup_grace_ms: int = 1000, mcp_disabled: bool = False,
-    client_interaction_handler=None) -> PreparedEnvironmentCapabilities:
+    client_interaction_handler=None, config_stack=None) -> PreparedEnvironmentCapabilities:
     from backend.mcp.environment_discovery import discover_environment_http, selected_plugin_configs
     from backend.mcp.manager import MCPServerManager
     from backend.mcp.node_repl import SOURCE_PREFIX as NODE_COMPANION_SOURCE
@@ -351,8 +351,15 @@ async def prepare_environment_capabilities(*, turn_environments, host_skill_mana
         from backend.config import load_config_layer_stack
 
         config_owner = source if source is not None else manager
-        source_stack = load_config_layer_stack(cwd=config_owner.workspace_root, requirements_path=config_owner._requirements_path,
-            managed_settings_dir=config_owner._managed_settings_dir)
+        source_stack = (
+            config_stack
+            if config_stack is not None
+            else load_config_layer_stack(
+                cwd=config_owner.workspace_root,
+                requirements_path=config_owner._requirements_path,
+                managed_settings_dir=config_owner._managed_settings_dir,
+            )
+        )
         configs = {config.name: deepcopy(config) for config in source.load_config(config_stack=source_stack)
             if not config.source.startswith((NODE_COMPANION_SOURCE, CUA_COMPANION_SOURCE))} if source is not None else {}
         warnings = [*resolution_warnings, *catalog.warnings]

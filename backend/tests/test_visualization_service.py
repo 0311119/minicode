@@ -454,3 +454,62 @@ async def test_display_state_routes_reject_expired_generation_before_receipt(api
         params={"session_id": fixture.session.session_id}, json=body)
     assert response.status_code == 409
     assert response.json()["detail"] == "The original visualization session is no longer current"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_visualization_reads_and_state_ops_share_lifecycle_while_blocking_delete(api, monkeypatch):
+    fixture = api
+    first = fixture.directory / "first.html"
+    second = fixture.directory / "second.html"
+    first.write_text("first chart", encoding="utf-8")
+    second.write_text("second chart", encoding="utf-8")
+    both_entered = asyncio.Event()
+    release_reads = asyncio.Event()
+    active_opens = 0
+    original_open = fixture.backend.filesystem.open
+
+    async def synchronized_open(*args, **options):
+        nonlocal active_opens
+        active_opens += 1
+        if active_opens >= 2:
+            both_entered.set()
+        await asyncio.wait_for(release_reads.wait(), 5)
+        return await original_open(*args, **options)
+
+    monkeypatch.setattr(fixture.backend.filesystem, "open", synchronized_open)
+    params = {"session_id": fixture.session.session_id}
+    task_one = asyncio.create_task(
+        fixture.client.post("/api/visualizations/read", params=params,
+            json={"thread_id": fixture.record.id, "path": first.name})
+    )
+    task_two = asyncio.create_task(
+        fixture.client.post("/api/visualizations/read", params=params,
+            json={"thread_id": fixture.record.id, "path": second.name})
+    )
+    try:
+        await asyncio.wait_for(both_entered.wait(), 5)
+        with pytest.raises(ConversationLifecycleBusyError):
+            with fixture.repository.conversation_lifecycle(fixture.record.id):
+                pass
+        with pytest.raises(ConversationLifecycleBusyError):
+            fixture.repository.delete_conversation(fixture.record.id)
+        save_one, save_two = await asyncio.gather(
+            fixture.client.post("/api/visualizations/state/save", params=params,
+                json={"thread_id": fixture.record.id, "host_id": "local",
+                    "path": str(first), "state": {"modelContent": {"card": 1}}}),
+            fixture.client.post("/api/visualizations/state/save", params=params,
+                json={"thread_id": fixture.record.id, "host_id": "local",
+                    "path": str(second), "state": {"modelContent": {"card": 2}}}),
+        )
+        assert save_one.status_code == 200 and save_one.json() == {"ok": True}
+        assert save_two.status_code == 200 and save_two.json() == {"ok": True}
+        load_res = await fixture.client.post("/api/visualizations/state/load", params=params,
+            json={"thread_id": fixture.record.id, "host_id": "local", "path": str(first)})
+        assert load_res.status_code == 200 and load_res.json()["state"]["modelContent"] == {"card": 1}
+    finally:
+        release_reads.set()
+    res_one, res_two = await asyncio.gather(task_one, task_two)
+    assert res_one.status_code == 200 and res_one.json()["contents"] == "first chart"
+    assert res_two.status_code == 200 and res_two.json()["contents"] == "second chart"
+    with fixture.repository.conversation_lifecycle(fixture.record.id):
+        pass

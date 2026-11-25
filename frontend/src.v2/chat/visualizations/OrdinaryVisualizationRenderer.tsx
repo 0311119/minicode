@@ -48,10 +48,10 @@ export function OrdinaryVisualizationRenderer({ path, instanceKey, surfaceId, is
   const stateIdentity = read == null ? undefined : visualizationStateIdentity(owner, path, read);
   const file = path.replaceAll("\\", "/").split("/").at(-1)!;
   const input = useMemo<OrdinaryVisualizationFrameInput>(() => ({ ...options, owner, surfaceId, retentionKey,
-    fragment, fragmentData: read ?? null, stateIdentity, file, readError: source.error,
+    fragment, fragmentData: read ?? null, stateIdentity, file, readError: source.error, onRetryRead: query.retry,
     title: presentation.labels.frame, isWide, variant: "inline", theme: appearance.theme, styleVariables, presentation }),
   [owner, surfaceId, retentionKey, fragment, read, stateIdentity?.hostId, stateIdentity?.threadId, stateIdentity?.path,
-    file, source.error, presentation, isWide, appearance.theme, styleVariables, options.isActive, options.isStreaming,
+    file, source.error, query.retry, presentation, isWide, appearance.theme, styleVariables, options.isActive, options.isStreaming,
     options.allowInteractions, options.locale, options.windowZoom, options.loadingHeight, options.desktop, options.prewarm, options.sender,
     options.openExternal, options.download, options.securityViolation, options.diagnostic, options.onClick, options.onHover]);
   if (source.loading && read == null) return <div className={blockClass(isWide)} style={presentation.chromeVariables as CSSProperties}

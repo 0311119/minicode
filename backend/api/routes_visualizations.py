@@ -78,7 +78,7 @@ async def _state_operation(request: VisualizationOwner, session_id: str, operati
     repository = session.conversation_repo
 
     def apply():
-        with repository.conversation_lifecycle(request.thread_id):
+        with repository.conversation_lifecycle_shared(request.thread_id):
             assert_current()
             if repository.get_conversation_summary(request.thread_id) is None:
                 raise HTTPException(404, "The display visualization thread does not exist")

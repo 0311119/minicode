@@ -1000,6 +1000,10 @@ class SessionRunManager:
     def context_for(self, conversation_id: str) -> RunContext | None:
         return self._run_contexts.get(conversation_id)
 
+    def active_run_contexts(self) -> tuple[tuple[str, RunContext], ...]:
+        """Snapshot live run contexts owned by this session."""
+        return tuple(self._run_contexts.items())
+
     def lifecycle_cleanup_tasks_for(self, conversation_id: str) -> set[asyncio.Task[Any]]:
         """Share callback ownership across per-turn AgentSession instances."""
 

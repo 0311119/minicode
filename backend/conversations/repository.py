@@ -62,6 +62,12 @@ from .public_projection import (
 
 logger = logging.getLogger(__name__)
 
+_LIFECYCLE_GUARD = threading.RLock()
+_SHARED_LIFECYCLE_LOCKS: dict[str, FileLock] = {}
+_SHARED_LIFECYCLE_COUNTS: dict[str, int] = {}
+_EXCLUSIVE_LIFECYCLE_LOCKS: dict[str, FileLock] = {}
+_EXCLUSIVE_LIFECYCLE_COUNTS: dict[str, int] = {}
+
 CONVERSATION_DATA_DIR = DATA_ROOT / "conversations"
 _STORAGE_MANIFEST_SCHEMA = "minicode.conversation.manifest"
 _STORAGE_MANIFEST_VERSION = 9
@@ -3025,26 +3031,90 @@ class ConversationRepository:
             except OSError as exc:
                 logger.warning("Failed to remove stale conversation generation %s: %s", path, exc)
 
+    def _lifecycle_lock_path(self, conversation_id: str) -> str:
+        return str(self._base_dir / f".{self._safe_id(conversation_id)}.lifecycle.lock")
+
     @contextmanager
     def conversation_lifecycle(self, conversation_id: str, *, lock: FileLock | None = None):
-        """Hold source ownership across async cleanup and native disk workers.
+        """Hold exclusive source ownership across async cleanup and native disk workers.
 
         Each operation gets its own lock object. Only its explicit owner may
         reenter it; other tasks and repository instances fail immediately.
         """
-        path = str(self._base_dir / f".{self._safe_id(conversation_id)}.lifecycle.lock")
-        if lock is None:
-            lock = FileLock(path, timeout=0, thread_local=False, preserve_lock_file=os.name == "nt")
-        elif lock.lock_file != path:
+        path = self._lifecycle_lock_path(conversation_id)
+        lock_key = canonical_file_path_key(Path(path))
+        if lock is not None and lock.lock_file != path:
             raise ValueError("Conversation lifecycle lock belongs to another conversation")
-        try:
-            lock.acquire(timeout=0)
-        except FileLockTimeout as exc:
-            raise ConversationLifecycleBusyError(f"Conversation '{conversation_id}' lifecycle is in use") from exc
+        with _LIFECYCLE_GUARD:
+            if lock is None:
+                if _SHARED_LIFECYCLE_COUNTS.get(lock_key, 0) > 0 or lock_key in _EXCLUSIVE_LIFECYCLE_LOCKS:
+                    raise ConversationLifecycleBusyError(f"Conversation '{conversation_id}' lifecycle is in use")
+                lock = FileLock(path, timeout=0, thread_local=False, preserve_lock_file=os.name == "nt")
+                try:
+                    lock.acquire(timeout=0)
+                except FileLockTimeout as exc:
+                    raise ConversationLifecycleBusyError(f"Conversation '{conversation_id}' lifecycle is in use") from exc
+                _EXCLUSIVE_LIFECYCLE_LOCKS[lock_key] = lock
+                _EXCLUSIVE_LIFECYCLE_COUNTS[lock_key] = 1
+            else:
+                if _SHARED_LIFECYCLE_COUNTS.get(lock_key, 0) > 0:
+                    raise ConversationLifecycleBusyError(f"Conversation '{conversation_id}' lifecycle is in use")
+                active_owner = _EXCLUSIVE_LIFECYCLE_LOCKS.get(lock_key)
+                if active_owner is not None and active_owner is not lock:
+                    raise ConversationLifecycleBusyError(f"Conversation '{conversation_id}' lifecycle is in use")
+                try:
+                    lock.acquire(timeout=0)
+                except FileLockTimeout as exc:
+                    raise ConversationLifecycleBusyError(f"Conversation '{conversation_id}' lifecycle is in use") from exc
+                _EXCLUSIVE_LIFECYCLE_LOCKS[lock_key] = lock
+                _EXCLUSIVE_LIFECYCLE_COUNTS[lock_key] = _EXCLUSIVE_LIFECYCLE_COUNTS.get(lock_key, 0) + 1
         try:
             yield lock
         finally:
-            lock.release()
+            with _LIFECYCLE_GUARD:
+                try:
+                    lock.release()
+                finally:
+                    if _EXCLUSIVE_LIFECYCLE_LOCKS.get(lock_key) is lock:
+                        remaining = _EXCLUSIVE_LIFECYCLE_COUNTS.get(lock_key, 1) - 1
+                        if remaining <= 0:
+                            _EXCLUSIVE_LIFECYCLE_COUNTS.pop(lock_key, None)
+                            _EXCLUSIVE_LIFECYCLE_LOCKS.pop(lock_key, None)
+                        else:
+                            _EXCLUSIVE_LIFECYCLE_COUNTS[lock_key] = remaining
+
+    @contextmanager
+    def conversation_lifecycle_shared(self, conversation_id: str):
+        """Hold shared read access compatible with other reads, blocking mutations."""
+        path = self._lifecycle_lock_path(conversation_id)
+        lock_key = canonical_file_path_key(Path(path))
+        with _LIFECYCLE_GUARD:
+            if lock_key in _EXCLUSIVE_LIFECYCLE_LOCKS:
+                raise ConversationLifecycleBusyError(f"Conversation '{conversation_id}' lifecycle is in use")
+            count = _SHARED_LIFECYCLE_COUNTS.get(lock_key, 0)
+            if count > 0:
+                lock = _SHARED_LIFECYCLE_LOCKS[lock_key]
+                _SHARED_LIFECYCLE_COUNTS[lock_key] = count + 1
+            else:
+                lock = FileLock(path, timeout=0, thread_local=False, preserve_lock_file=os.name == "nt")
+                try:
+                    lock.acquire(timeout=0)
+                except FileLockTimeout as exc:
+                    raise ConversationLifecycleBusyError(f"Conversation '{conversation_id}' lifecycle is in use") from exc
+                _SHARED_LIFECYCLE_LOCKS[lock_key] = lock
+                _SHARED_LIFECYCLE_COUNTS[lock_key] = 1
+        try:
+            yield lock
+        finally:
+            with _LIFECYCLE_GUARD:
+                remaining = _SHARED_LIFECYCLE_COUNTS.get(lock_key, 1) - 1
+                if remaining <= 0:
+                    _SHARED_LIFECYCLE_COUNTS.pop(lock_key, None)
+                    owned = _SHARED_LIFECYCLE_LOCKS.pop(lock_key, None)
+                    if owned is not None:
+                        owned.release()
+                else:
+                    _SHARED_LIFECYCLE_COUNTS[lock_key] = remaining
 
     @contextmanager
     def _store_lock(self, *conversation_ids: str):

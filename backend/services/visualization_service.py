@@ -150,7 +150,7 @@ async def _fork_file(session, conversation, path, roots, attachment, filesystem,
 async def read_visualization(session, *, thread_id: str, path: str, turn_id: str | None,
         environment_id: str | None, assert_current) -> dict | None:
     repository = session.conversation_repo
-    with repository.conversation_lifecycle(thread_id):
+    with repository.conversation_lifecycle_shared(thread_id):
         assert_current()
         conversation = await to_thread_cancel_safe(repository.get_conversation_summary, thread_id)
         if conversation is None:

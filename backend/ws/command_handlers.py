@@ -154,13 +154,19 @@ class SessionCommandHandlersMixin:
         from backend.hooks.manager import load_hook_manager_for_workspace, register_hook_manager_for_session
 
         scope_id = self.active_conversation_id or self.session_id
+        scope_kind = "conversation" if self.active_conversation_id else "session"
         manager = await asyncio.to_thread(
             load_hook_manager_for_workspace,
             Path(new_cwd) if new_cwd else None,
             session_id=scope_id,
             owner_session_id=self.session_id,
         )
-        register_hook_manager_for_session(scope_id, manager, owner_session_id=self.session_id)
+        register_hook_manager_for_session(
+            scope_id,
+            manager,
+            owner_session_id=self.session_id,
+            scope_kind=scope_kind,
+        )
         await run_cwd_changed_hook(old_cwd=old_cwd, new_cwd=new_cwd, hook_manager=manager)
 
     # ── LLM model selection ──────────────────────────────

@@ -10,6 +10,7 @@ export interface OrdinaryVisualizationFrameInput extends Omit<VisualizationFrame
   stateIdentity: VisualizationStateIdentity | undefined;
   file: string;
   readError: unknown;
+  onRetryRead?: () => void;
   loadingHeight?: number;
   presentation: OrdinaryVisualizationPresentation;
 }
@@ -92,6 +93,14 @@ export class OrdinaryVisualizationRegistry {
   detach(sandboxId: string, anchor: HTMLElement) {
     const record = this.get(sandboxId);
     if (record === null || record.anchor !== anchor) return;
+    if (anchor.isConnected && anchor.ownerDocument?.body) {
+      const mountedRoot = Array.from(anchor.children).find(
+        (child): child is HTMLElement => child instanceof HTMLElement && child.dataset.visualizationThreadFrame === sandboxId,
+      );
+      if (mountedRoot !== undefined) {
+        placeOrdinaryVisualizationRoot(mountedRoot, null);
+      }
+    }
     this.records.set(sandboxId, { ...record, anchor: null });
     this.notify();
     // pH tests the actual surface again after the React cleanup/reclaim turn.
@@ -172,8 +181,52 @@ export function createOrdinaryVisualizationRoot(sandboxId: string): HTMLDivEleme
   return root;
 }
 
+type MovableElement = Element & { moveBefore?: (node: Node, child: Node | null) => void };
+
+function ensureOrdinaryVisualizationParkingHost(ownerDocument: Document): HTMLDivElement {
+  const body = ownerDocument.body;
+  for (const child of Array.from(body.children)) {
+    if (child instanceof HTMLDivElement && child.dataset.visualizationParking === "true") {
+      return child;
+    }
+  }
+  const host = ownerDocument.createElement("div");
+  host.dataset.visualizationParking = "true";
+  host.setAttribute("aria-hidden", "true");
+  host.inert = true;
+  host.style.position = "fixed";
+  host.style.left = "-10000px";
+  host.style.top = "0";
+  host.style.width = "1px";
+  host.style.height = "1px";
+  host.style.overflow = "hidden";
+  host.style.visibility = "hidden";
+  host.style.pointerEvents = "none";
+  host.style.contain = "strict";
+  body.appendChild(host);
+  return host;
+}
+
+function moveOrdinaryVisualizationRoot(targetParent: Element, root: HTMLElement): void {
+  if (root.parentElement === targetParent) return;
+  const movableParent = targetParent as MovableElement;
+  if (typeof movableParent.moveBefore === "function" && root.isConnected && targetParent.isConnected) {
+    movableParent.moveBefore(root, null);
+    return;
+  }
+  targetParent.appendChild(root);
+}
+
+/** Move the persistent portal container between live anchors and the inert parking host without unmounting. */
 export function placeOrdinaryVisualizationRoot(root: HTMLElement, anchor: HTMLElement | null): (() => void) | undefined {
-  if (anchor === null) { root.remove(); return undefined; }
-  if (root.parentElement !== anchor) anchor.appendChild(root);
-  return () => { if (root.parentElement === anchor) root.remove(); };
+  if (anchor === null) {
+    if (root.ownerDocument?.body) {
+      moveOrdinaryVisualizationRoot(ensureOrdinaryVisualizationParkingHost(root.ownerDocument), root);
+    } else {
+      root.remove();
+    }
+    return undefined;
+  }
+  moveOrdinaryVisualizationRoot(anchor, root);
+  return undefined;
 }

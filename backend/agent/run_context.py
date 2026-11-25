@@ -84,6 +84,9 @@ class RunContext:
     environment_prepared_turn_id: str = ""
     plugin_capability_config: Any | None = None
     plugin_capabilities_changed: bool = False
+    plugin_mcp_dirty: bool = False
+    plugin_capabilities_revision: int = 0
+    plugin_capabilities_applied_revision: int = 0
     plugin_install_tools: Any | None = None
     environment_retirement_tasks: set[asyncio.Task] = field(default_factory=set, repr=False)
     cua_repl_turn: Any | None = None
@@ -203,6 +206,14 @@ class RunContext:
     @property
     def elicitations(self):
         return self.code_store.elicitations if self.code_store is not None else None
+
+    def invalidate_plugin_capabilities(self, config_stack: Any | None = None) -> None:
+        """Mark live turn plugin state dirty after mid-turn plugin changes."""
+        self.plugin_capabilities_revision += 1
+        self.plugin_capabilities_changed = True
+        self.plugin_mcp_dirty = True
+        if config_stack is not None:
+            self.plugin_capability_config = config_stack
 
     def capture_user_shell(self) -> dict[str, str]:
         if self.user_shell is None:

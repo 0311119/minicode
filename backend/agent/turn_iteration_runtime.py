@@ -145,18 +145,41 @@ class TurnIterationRuntime:
                 # step. Refresh that choice under the same admission deadline.
         trace.mark("refresh_model_auth")
         snapshot = run_context.model_execution
-        if run_context.plugin_capabilities_changed:
+        target_plugin_revision = int(getattr(run_context, "plugin_capabilities_revision", 0) or 0)
+        applied_plugin_revision = int(getattr(run_context, "plugin_capabilities_applied_revision", 0) or 0)
+        plugin_dirty = bool(
+            run_context.plugin_capabilities_changed
+            or target_plugin_revision != applied_plugin_revision
+        )
+        effective_config_stack = (
+            run_context.plugin_capability_config
+            if plugin_dirty and run_context.plugin_capability_config is not None
+            else (snapshot.config.config_layer_stack if snapshot is not None else None)
+        )
+        if plugin_dirty and run_context.plugin_capability_config is not None:
+            from backend.feature_flags import load_feature_flags
+
+            effective_feature_flags = load_feature_flags(
+                effective_config_stack.effective_config(),
+                managed_requirements=effective_config_stack.requirements.feature_requirements,
+            )
+        elif snapshot is not None:
+            effective_feature_flags = snapshot.config.feature_flags
+        else:
+            effective_feature_flags = None
+        if plugin_dirty:
             from backend.async_cleanup import to_thread_cancel_safe
             from backend.hooks.manager import load_hook_manager_for_workspace
 
             previous_hooks = run_context.hook_manager
-            hooks = await to_thread_cancel_safe(load_hook_manager_for_workspace, self.workspace_root,
-                config_layer_stack=run_context.plugin_capability_config,
-                session_id=previous_hooks.scope_id, owner_session_id=previous_hooks.owner_session_id)
-            hooks.adopt_session_runtime(previous_hooks)
-            hooks.bind_runtime(llm=self.llm, tool_registry=self.base_tool_registry, tool_context=self.tool_context)
-            run_context.hook_manager = hooks
-            self.context.bind_hook_manager(hooks)
+            if previous_hooks is not None:
+                hooks = await to_thread_cancel_safe(load_hook_manager_for_workspace, self.workspace_root,
+                    config_layer_stack=run_context.plugin_capability_config,
+                    session_id=previous_hooks.scope_id, owner_session_id=previous_hooks.owner_session_id)
+                hooks.adopt_session_runtime(previous_hooks)
+                hooks.bind_runtime(llm=self.llm, tool_registry=self.base_tool_registry, tool_context=self.tool_context)
+                run_context.hook_manager = hooks
+                self.context.bind_hook_manager(hooks)
             if run_context.environment_manager is None and self.context.skill_manager is not None:
                 skills = await to_thread_cancel_safe(self.context.skill_manager.snapshot, self.workspace_root,
                     config_stack=run_context.plugin_capability_config, force_reload=True)
@@ -178,13 +201,13 @@ class TurnIterationRuntime:
                 and run_context.network_step is not None
                 and prepared_turn != ""
                 and getattr(run_context, "environment_prepared_turn_id", "") == prepared_turn
-                and not run_context.plugin_capabilities_changed
+                and not plugin_dirty
             )
             if not reuse_prepared:
                 prepared = await refresh_run_environment_capabilities(run_context,
                     agent_session=self.agent_session, permission_context=self.tool_context.permission,
-                    config_stack=snapshot.config.config_layer_stack,
-                    feature_flags=snapshot.config.feature_flags, registry=self.base_tool_registry,
+                    config_stack=effective_config_stack,
+                    feature_flags=effective_feature_flags, registry=self.base_tool_registry,
                     artifact_store=self.tool_context.artifact_store, workspace_root=self.workspace_root,
                     conversation_id=self.tool_context.conversation_id, turn_id=self.tool_context.turn_id,
                     mcp_optional_startup_grace_ms=snapshot.config.mcp_optional_startup_grace_ms)
@@ -193,7 +216,7 @@ class TurnIterationRuntime:
 
                 run_context.network_step = await prepare_environment_network_step(
                     environment_manager=run_context.environment_manager, snapshot=run_context.turn_environments,
-                    config_stack=snapshot.config.config_layer_stack, exec_policy_sources=run_context.exec_policy_owner.sources)
+                    config_stack=effective_config_stack, exec_policy_sources=run_context.exec_policy_owner.sources)
                 trace.mark("prepare_environment_network_step")
                 from backend.mcp.node_repl import register_node_companion
 
@@ -214,7 +237,8 @@ class TurnIterationRuntime:
             self.tool_context.sandbox_policy = policy
             self.tool_context.allow_network = policy.allow_network if policy is not None else False
             self.tool_context.environment_id = primary.selection.environment_id if primary is not None else ""
-            self.context.configure_project_instructions(snapshot.config.config_layer_stack.project_instruction_config())
+            if effective_config_stack is not None:
+                self.context.configure_project_instructions(effective_config_stack.project_instruction_config())
         model_events: list[AgentEvent] = []
         if snapshot is not None and self.context._llm is not snapshot.llm and not self.context.auto_compaction_disabled:
             target_budget = snapshot.config.token_budget
@@ -230,9 +254,12 @@ class TurnIterationRuntime:
         from backend.agent.shell_version import shell_version_for_environment
         run_context.shell_version = await shell_version_for_environment(run_context.turn_environments,
             enabled=snapshot is not None and snapshot.config.feature_flags.enabled("powershell_shell_version"))
-        if run_context.plugin_capabilities_changed:
+        if plugin_dirty:
             run_context.plugin_install_tools = None
-            run_context.plugin_capabilities_changed = False
+            if int(getattr(run_context, "plugin_capabilities_revision", 0) or 0) == target_plugin_revision:
+                run_context.plugin_capabilities_changed = False
+                run_context.plugin_mcp_dirty = False
+                run_context.plugin_capabilities_applied_revision = target_plugin_revision
         mcp_version, mcp_instructions = await self.mcp_catalog(self.base_tool_registry)
         self.tool_registry = self.base_tool_registry.fork()
         from backend.tools.plugin_install import bind_plugin_install_tools

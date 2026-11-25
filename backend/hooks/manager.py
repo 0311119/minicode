@@ -613,6 +613,7 @@ class HookManager:
     _last_run_summaries: tuple[dict[str, Any], ...] = ()
     owner_session_id: str = ""
     scope_id: str = ""
+    scope_kind: str = ""
     _llm: Any | None = field(default=None, repr=False)
     _tool_registry: Any | None = field(default=None, repr=False)
     _tool_context: Any | None = field(default=None, repr=False)
@@ -655,6 +656,8 @@ class HookManager:
         self._session_runtime = previous._session_runtime
         self.owner_session_id = previous.owner_session_id
         self.scope_id = previous.scope_id
+        if previous.scope_kind and not self.scope_kind:
+            self.scope_kind = previous.scope_kind
 
     def fork_for_turn(self, *, workspace_root: Path | None) -> "HookManager":
         """Create one turn-bound manager over the same immutable registry."""
@@ -669,6 +672,7 @@ class HookManager:
             _session_runtime=self._session_runtime,
             owner_session_id=self.owner_session_id,
             scope_id=self.scope_id,
+            scope_kind=self.scope_kind,
         )
 
     def fork_for_subagent(self, *, workspace_root: Path | None, session_id: str) -> "HookManager":
@@ -1876,12 +1880,15 @@ def register_hook_manager_for_session(
     manager: HookManager,
     *,
     owner_session_id: str = "",
+    scope_kind: str = "",
 ) -> None:
     clean_session_id = str(session_id or "").strip()
     if clean_session_id:
         clean_owner = str(owner_session_id or "").strip() or clean_session_id
         manager.scope_id = clean_session_id
         manager.owner_session_id = clean_owner
+        if scope_kind:
+            manager.scope_kind = scope_kind
         _session_hook_managers[(clean_owner, clean_session_id)] = manager
 
 

@@ -596,6 +596,7 @@ class MCPServerManager:
         self._lazy_servers: set[str] = set()
         self._dormant_servers: set[str] = set()
         self._servers: dict[str, MCPServerState] = {}
+        self._removed_servers: set[str] = set()
         self._on_status_change = on_status_change
         self._on_oauth_login_completed = on_oauth_login_completed
         self._elicitation_handler = elicitation_handler
@@ -2144,6 +2145,7 @@ class MCPServerManager:
                 f"MCP server '{name}' is still shutting down and cannot be removed"
             )
         self._servers.pop(name, None)
+        self._removed_servers.add(name)
         self._resource_subscriptions.pop(name, None)
         self._connection_locks.pop(name, None)
         self._oauth_operation_locks.pop(name, None)
@@ -2713,6 +2715,7 @@ class MCPServerManager:
 
     async def _prepare_state(self, config: MCPServerConfig) -> MCPServerState:
         validate_mcp_server_config(config)
+        self._removed_servers.discard(config.name)
         state = self._servers.get(config.name)
         if state is None:
             state = MCPServerState(config=config)

@@ -53,6 +53,7 @@ from backend.agent.model_execution import ModelExecutionSnapshot, capture_model_
 from backend.agent.turn_state import AgentTurnState, record_user_input_block
 from backend.artifact.store import MAX_CONTENT_LENGTH as MAX_ARTIFACT_CONTENT_CHARS
 from backend.config import AppConfig, get_available_models, get_llm_provider, load_config, load_llm_settings
+from backend.conversations.models import CONVERSATION_ID_PATTERN
 from backend.conversations.public_projection import project_public_transcript_message
 from backend.agent.conversation_query_guard import (
     ConversationQueryClaim,
@@ -3816,6 +3817,7 @@ class SessionAgentRunnerMixin:
             "refreshed_hooks": [],
             "reloaded_extensions": [],
             "deferred_retirements": [],
+            "invalidated_runs": [],
             "warnings": [],
             "errors": [],
         }
@@ -3827,17 +3829,29 @@ class SessionAgentRunnerMixin:
             register_hook_manager_for_session,
         )
 
-        hook_scopes = iter_hook_managers_for_owner(
-            str(getattr(self, "session_id", "") or "")
-        )
+        owner_session_id = str(getattr(self, "session_id", "") or "")
+        hook_scopes = iter_hook_managers_for_owner(owner_session_id)
         for scope_id, previous in hook_scopes:
             try:
-                conversation = self.conversation_repo.get_conversation(scope_id)
-                workspace_root = (
-                    self.session_lifecycle.workspace_root_for_conversation(conversation)
-                    if conversation is not None
-                    else getattr(previous, "workspace_root", None)
+                scope_kind = str(getattr(previous, "scope_kind", "") or "")
+                is_session_root_scope = (
+                    scope_kind == "session"
+                    or (scope_id == owner_session_id and not CONVERSATION_ID_PATTERN.fullmatch(scope_id))
                 )
+                if is_session_root_scope:
+                    workspace_root = (
+                        getattr(previous, "workspace_root", None)
+                        or self.session_lifecycle.workspace_root
+                    )
+                    next_scope_kind = "session"
+                else:
+                    conversation = self.conversation_repo.get_conversation(scope_id)
+                    workspace_root = (
+                        self.session_lifecycle.workspace_root_for_conversation(conversation)
+                        if conversation is not None
+                        else getattr(previous, "workspace_root", None)
+                    )
+                    next_scope_kind = "conversation"
                 config_stack = load_config_layer_stack(cwd=workspace_root)
                 refreshed = load_hook_manager_for_workspace(
                     workspace_root,
@@ -3848,11 +3862,13 @@ class SessionAgentRunnerMixin:
                 register_hook_manager_for_session(
                     scope_id,
                     refreshed,
-                    owner_session_id=str(getattr(self, "session_id", "") or ""),
+                    owner_session_id=owner_session_id,
+                    scope_kind=next_scope_kind,
                 )
                 report["refreshed_hooks"].append(
                     {
                         "scope_id": scope_id,
+                        "scope_kind": next_scope_kind,
                         "workspace_root": (
                             str(workspace_root) if workspace_root is not None else ""
                         ),
@@ -3870,6 +3886,35 @@ class SessionAgentRunnerMixin:
                     "Failed to refresh Claude hook generation for session %s scope %s",
                     getattr(self, "session_id", ""),
                     scope_id,
+                )
+
+        run_manager = getattr(self, "run_manager", None)
+        active_runs = (
+            run_manager.active_run_contexts()
+            if run_manager is not None and hasattr(run_manager, "active_run_contexts")
+            else ()
+        )
+        for conversation_id, run_context in active_runs:
+            try:
+                run_workspace = getattr(getattr(run_context, "workspace_context", None), "root_path", None)
+                if run_workspace is None:
+                    conversation = self.conversation_repo.get_conversation(conversation_id)
+                    run_workspace = (
+                        self.session_lifecycle.workspace_root_for_conversation(conversation)
+                        if conversation is not None
+                        else self.session_lifecycle.workspace_root
+                    )
+                run_config_stack = load_config_layer_stack(cwd=run_workspace)
+                run_context.invalidate_plugin_capabilities(run_config_stack)
+                report["invalidated_runs"].append(conversation_id)
+            except Exception as exc:
+                report["warnings"].append(
+                    f"Run capability invalidation failed for {conversation_id}: {exc}"
+                )
+                logger.warning(
+                    "Failed to invalidate active plugin capabilities for run %s",
+                    conversation_id,
+                    exc_info=True,
                 )
 
         extension_scope_ids = list(
