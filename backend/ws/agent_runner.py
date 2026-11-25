@@ -3691,6 +3691,7 @@ class SessionAgentRunnerMixin:
             skill_manager=skill_manager if skill_manager is not None else self.skill_manager,
             conversation_id=conversation_id,
             workspace_root=workspace_root,
+            developer_instructions=config.developer_instructions,
             skill_config_stack=config.config_layer_stack,
         )
         state = self._extension_runtime_state(conversation_id)
@@ -4469,6 +4470,8 @@ class SessionAgentRunnerMixin:
         run_context_builder = (await thread_runtime.acquire_model_context(run_context_snapshot, run_workspace_root)
             if thread_runtime is not None and retry_projection is None else None)
         history_task = None
+        if run_context_builder is not None:
+            run_context_builder._developer_instructions = request_snapshot.config.developer_instructions
         if run_context_builder is None:
             run_context_builder = ContextBuilder(
                 token_budget=request_snapshot.config.token_budget,
@@ -4476,6 +4479,7 @@ class SessionAgentRunnerMixin:
                 skill_executor=request_snapshot.skill_executor,
                 conversation_id=conversation.id,
                 workspace_root=run_workspace_root,
+                developer_instructions=request_snapshot.config.developer_instructions,
             )
             history_task = asyncio.create_task(to_thread_cancel_safe(
                 run_context_builder.load_snapshot, run_context_snapshot))

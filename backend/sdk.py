@@ -607,6 +607,7 @@ async def _query_unclaimed(
         token_budget=token_budget,
         agent_settings=agent_settings,
         llm=llm,
+        developer_instructions=config.developer_instructions,
     )
 
     # Route through the same QueryEngine the WS path uses so both entry points

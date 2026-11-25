@@ -595,6 +595,13 @@ class ConversationRepository:
         idempotency_key: str = "",
         activate: bool = False,
         attach_to_source: bool = False,
+        transcript_override: list[dict[str, Any]] | None = None,
+        context_snapshot_override: dict[str, Any] | None = None,
+        clear_compaction: bool = False,
+        cwd_override: str | None = None,
+        permission_mode_override: str | None = None,
+        app_server_policy_override: dict[str, Any] | None = None,
+        model_selection_override: dict[str, Any] | None = None,
     ) -> ConversationRecord | None:
         """Create an independent, replayable copy of a conversation.
 
@@ -638,6 +645,10 @@ class ConversationRepository:
                     raise ConversationCreationUnavailableError("The conversation created by this clone command is unavailable")
             clone = copy.deepcopy(source)
             clone.id = clone_id
+            if transcript_override is not None:
+                clone.transcript = copy.deepcopy(list(transcript_override))
+            if context_snapshot_override is not None:
+                clone.context_snapshot = copy.deepcopy(dict(context_snapshot_override))
             rebind_transcript_turn_diffs(clone.transcript, clone.id)
             clone.creation_command_id = creation_command_id
             clone.revision = 0
@@ -655,13 +666,28 @@ class ConversationRepository:
             clone.last_published_turn = ""
             clone.parent_conversation_id = source.id
             clone.attached_to_thread_id = source.id if attach_to_source else ""
-            clone.parent_message_index = len(source.transcript) - 1 if source.transcript else None
+            clone.parent_message_index = len(clone.transcript) - 1 if clone.transcript else None
             clone.fork_id = f"fork_{uuid.uuid4().hex[:16]}"
             clone.branch_kind = branch_kind
             from backend.agent.extension_history import DELIVERY_KEYS
             for key in DELIVERY_KEYS:
                 clone.context_snapshot.get("extension_state", {}).pop(key, None)
             clone.context_snapshot.pop("extension_cursor", None)
+            if clear_compaction:
+                clone.compaction_state = "clean"
+                clone.compaction_summary = ""
+                clone.context_snapshot.pop("compaction_summary", None)
+                clone.context_snapshot.pop("compaction_state", None)
+            if permission_mode_override is not None and str(permission_mode_override).strip():
+                clone.permission_mode = str(permission_mode_override).strip()
+            if app_server_policy_override is not None:
+                clone.context_snapshot["app_server_policy"] = copy.deepcopy(dict(app_server_policy_override))
+            if model_selection_override is not None:
+                clone.model_selection = {
+                    str(k): v
+                    for k, v in dict(model_selection_override).items()
+                    if v is not None and str(v).strip()
+                }
             clone.merged_into_conversation_id = ""
             clone.merged_at = ""
             clone.worktree_registrations = []
@@ -676,6 +702,17 @@ class ConversationRepository:
                 clone.workspace_root = clone.worktree_path or clone.workspace_root
                 clone.worktree_path = ""
                 clone.git_isolated = False
+            if cwd_override is not None and str(cwd_override).strip():
+                resolved_cwd = str(Path(cwd_override).expanduser().resolve())
+                self._apply_workspace_binding(
+                    clone,
+                    workspace_root=resolved_cwd,
+                    git_branch="",
+                    worktree_path="",
+                    git_isolated=False,
+                    execution_cwd=resolved_cwd,
+                    update_sidebar=False,
+                )
             # Claude Code forks never share a plan slug/file with the source.
             # Copy the plan before committing the clone so a filesystem error
             # cannot leave a half-created conversation that points at the
@@ -688,13 +725,20 @@ class ConversationRepository:
 
             copied_plan_path = None
             turn_params = TurnEnvironmentState(self)
+            should_clone_turn_params = (
+                transcript_override is None
+                and cwd_override is None
+                and permission_mode_override is None
+                and app_server_policy_override is None
+            )
             try:
                 _new_slug, copied_plan_path = copy_plan_for_fork(
                     source.context_snapshot,
                     clone.context_snapshot,
                     clone.execution_cwd or source.execution_cwd or None,
                 )
-                turn_params.clone(source.id, clone.id)
+                if should_clone_turn_params:
+                    turn_params.clone(source.id, clone.id)
                 official_sessions.clone(source.id, clone.id)
                 self._commit_record(clone)
             except Exception:
@@ -2220,6 +2264,70 @@ class ConversationRepository:
             return True
 
         return self._mutate_summary(conversation_id, mutate)
+
+    def update_thread_overrides(
+        self,
+        conversation_id: str,
+        *,
+        cwd: str | None = None,
+        permission_mode: str | None = None,
+        app_server_policy: dict[str, Any] | None = None,
+        model_selection: dict[str, Any] | None = None,
+    ) -> ConversationRecord | None:
+        """Atomically apply resumed/updated app-server thread overrides and return the full record."""
+        from backend.conversations.turn_environment_state import TurnEnvironmentState
+
+        with self._store_lock(conversation_id):
+            record = self._load_record_for_mutation(conversation_id)
+            if record is None:
+                return None
+            changed = False
+            cwd_or_policy_changed = False
+            if cwd is not None and str(cwd).strip():
+                resolved_cwd = str(Path(cwd).expanduser().resolve())
+                if record.workspace_root != resolved_cwd or record.execution_cwd != resolved_cwd:
+                    self._apply_workspace_binding(
+                        record,
+                        workspace_root=resolved_cwd,
+                        git_branch="",
+                        worktree_path="",
+                        git_isolated=False,
+                        execution_cwd=resolved_cwd,
+                        update_sidebar=False,
+                    )
+                    changed = True
+                    cwd_or_policy_changed = True
+            if permission_mode is not None and str(permission_mode).strip():
+                normalized_mode = str(permission_mode).strip()
+                if record.permission_mode != normalized_mode:
+                    record.permission_mode = normalized_mode
+                    record.permission_mode_revision += 1
+                    changed = True
+                    cwd_or_policy_changed = True
+            if app_server_policy is not None:
+                snapshot = copy.deepcopy(dict(record.context_snapshot or {}))
+                new_policy = copy.deepcopy(dict(app_server_policy))
+                if snapshot.get("app_server_policy") != new_policy:
+                    snapshot["app_server_policy"] = new_policy
+                    record.context_snapshot = snapshot
+                    changed = True
+                    cwd_or_policy_changed = True
+            if model_selection is not None:
+                cleaned_selection = {
+                    str(k): v
+                    for k, v in dict(model_selection).items()
+                    if v is not None and str(v).strip()
+                }
+                if record.model_selection != cleaned_selection:
+                    record.model_selection = cleaned_selection
+                    changed = True
+            if changed:
+                if cwd_or_policy_changed:
+                    TurnEnvironmentState(self).delete(conversation_id)
+                record.updated_at = utc_now_iso()
+                self._commit_record(record, normalized_prefix=len(record.transcript))
+                self._cache_record(record)
+            return record
 
     def update_compaction(
         self,

@@ -394,6 +394,7 @@ async def run_owned_rest_chat(
             agent_settings=agent_settings,
             llm=llm,
             workspace_root=workspace_root,
+            developer_instructions=config.developer_instructions,
         )
         context_builder.load_snapshot(conversation_snapshot)
     if owner is not None:

@@ -111,6 +111,7 @@ async def generate_sample(session, params: SampleParams, cancel: asyncio.Event, 
         retained = thread.model_context
         builder = ContextBuilder(token_budget=config.token_budget, agent_settings=config.agent,
             llm=adapter, conversation_id=sample_id, workspace_root=request.workspace_root,
+            developer_instructions=config.developer_instructions,
             skill_manager=request.skill_manager, skill_executor=request.skill_executor,
             memory_manager=request.memory_manager)
         await asyncio.to_thread(builder.load_snapshot, record.context_snapshot)

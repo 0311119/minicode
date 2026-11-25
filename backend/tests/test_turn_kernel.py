@@ -578,3 +578,82 @@ def test_turn_kernel_finalizes_checkpoint_by_terminal_reason(
         context_builder=context,
     ) == "cleared"
     assert cleared == [("session", "conv")]
+
+
+def test_turn_kernel_interrupt_is_idempotent_and_preserves_distinct_turns(tmp_path: Path) -> None:
+    from backend.agent.context import ContextBuilder
+    from backend.agent.stream_attempt import StreamTextState
+    from backend.agent.stream_sanitizer import scrub_thinking_tags
+
+    def make_stream(text: str) -> StreamTextState:
+        stream = StreamTextState(iteration_id="iter-1")
+        stream.saw_final_answer_phase = True
+        text_item = stream.append_final_text(text, item_id="msg-partial-1")
+        stream.start_agent_message(source="final_answer", item_id="msg-partial-1", text_item=text_item)
+        return stream
+
+    builder = ContextBuilder(conversation_id="stop-dedup", workspace_root=tmp_path)
+    builder.append_user("Turn one")
+    kernel = _kernel(tmp_path, initial_user_message="Turn one")
+    kernel.start_events()
+    stream_text = make_stream("ONLY_ONE_STOP_FRAGMENT")
+
+    first = kernel.interrupt(
+        context_builder=builder,
+        stream_text=stream_text,
+        scrub_text=scrub_thinking_tags,
+    )
+    second = kernel.interrupt(
+        context_builder=builder,
+        stream_text=stream_text,
+        scrub_text=scrub_thinking_tags,
+    )
+
+    assert len(first) > 0
+    assert second == ()
+    assert kernel.interrupted is True
+    partial_msgs = [m for m in builder._history if m.role == "assistant" and "ONLY_ONE_STOP_FRAGMENT" in str(m.content)]
+    assert len(partial_msgs) == 1
+
+    # Cold snapshot reload must preserve exactly one partial assistant entry.
+    snapshot = builder.export_snapshot()
+    reloaded = ContextBuilder(conversation_id="stop-dedup", workspace_root=tmp_path)
+    reloaded.load_snapshot(snapshot)
+    assert [m.content for m in reloaded._history if m.role == "assistant"] == ["ONLY_ONE_STOP_FRAGMENT"]
+
+    # Completed and suspended turns must ignore late interrupt() calls without altering status.
+    completed_kernel = _kernel(tmp_path, initial_user_message="Completed")
+    completed_kernel.start_events()
+    completed_kernel.complete_for_terminal_reason("completed")
+    assert completed_kernel.interrupt(
+        context_builder=reloaded,
+        stream_text=make_stream("SHOULD_NOT_APPEND"),
+        scrub_text=scrub_thinking_tags,
+    ) == ()
+    assert completed_kernel.completion_emitted is True
+    assert completed_kernel.interrupted is False
+    assert completed_kernel.run_record.status == "completed"
+
+    suspended_kernel = _kernel(tmp_path, initial_user_message="Suspended")
+    suspended_kernel.start_events()
+    suspended_kernel.suspend(session_id="session", user_message="Suspended", context_builder=reloaded)
+    assert suspended_kernel.interrupt(
+        context_builder=reloaded,
+        stream_text=make_stream("SHOULD_NOT_APPEND"),
+        scrub_text=scrub_thinking_tags,
+    ) == ()
+    assert suspended_kernel.suspended is True
+
+    # Two distinct turns with matching reply text must each keep one partial reply.
+    turn2_kernel = _kernel(tmp_path, initial_user_message="Turn two")
+    turn2_kernel.start_events()
+    reloaded.append_user("Turn two")
+    assert turn2_kernel.interrupt(
+        context_builder=reloaded,
+        stream_text=make_stream("ONLY_ONE_STOP_FRAGMENT"),
+        scrub_text=scrub_thinking_tags,
+    ) != ()
+    assert [m.content for m in reloaded._history if m.role == "assistant"] == [
+        "ONLY_ONE_STOP_FRAGMENT",
+        "ONLY_ONE_STOP_FRAGMENT",
+    ]

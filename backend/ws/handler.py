@@ -430,6 +430,7 @@ class WebSocketSession(
             skill_executor=skill_executor,
             memory_manager=memory_manager,
             llm=llm,
+            developer_instructions=config.developer_instructions,
             skill_manager=self.skill_manager,
         )
         self.attachment_store = AttachmentStore()

@@ -942,6 +942,11 @@ class QueryEngine:
             token_budget=budget,
             agent_settings=settings,
             llm=session.llm,
+            developer_instructions=(
+                run_context.model_execution.config.developer_instructions
+                if run_context.model_execution is not None
+                else None
+            ),
         )
         # Startup observers need a projection, not repository execution under
         # the previous turn. The canonical bootstrap binds the new authority

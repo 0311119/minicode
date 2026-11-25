@@ -108,7 +108,7 @@ def test_guardian_action_keeps_canonical_escalation_for_local_commands(tmp_path)
 
 
 def test_captured_exec_policy_keeps_session_overrides_authoritative(tmp_path):
-    checker = PermissionChecker(PermissionSettings(), workspace_root=tmp_path)
+    checker = PermissionChecker(permission_settings_from_config({}), workspace_root=tmp_path)
     tool = RunCommandTool(ArtifactStore(storage_dir=tmp_path / "artifacts"))
     args = {"command": "echo audit"}
     request = FinalExecutableToolRequest.freeze(ToolCallEvent(id="call", name="run_command", arguments=args))

@@ -4194,7 +4194,8 @@ async def handle_context_compact(session: "WebSocketSession", data: dict[str, An
         execution, workspace_root, target_schemas = _capture_manual_compaction_model(session, current, conversation_id)
         target_adapter = execution.llm
         ctx = ContextBuilder(token_budget=execution.config.token_budget, agent_settings=execution.config.agent,
-            llm=execution.llm, conversation_id=conversation_id, workspace_root=workspace_root)
+            llm=execution.llm, conversation_id=conversation_id, workspace_root=workspace_root,
+            developer_instructions=execution.config.developer_instructions)
         if session.__dict__.get("ws_manager") is not None:
             thread_runtime = session.ws_manager.execution_contexts.thread_runtime(
                 session.conversation_repo.store_instance_id(), conversation_id)

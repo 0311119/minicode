@@ -54,7 +54,8 @@ async def prepare_thread_model_context(session, conversation_id, workspace, conf
         if record is None or record.archived:
             return None
         builder = ContextBuilder(token_budget=config.token_budget, agent_settings=config.agent,
-            conversation_id=conversation_id, workspace_root=workspace)
+            conversation_id=conversation_id, workspace_root=workspace,
+            developer_instructions=config.developer_instructions)
         history = session.conversation_runtime.copy_prepared_history(conversation_id, record.context_snapshot)
         if history is None:
             builder.load_snapshot(record.context_snapshot)

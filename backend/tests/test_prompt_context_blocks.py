@@ -728,3 +728,112 @@ def test_anthropic_native_media_and_tool_result_pick_only_native_form_fields():
     native = [part for part in messages[0]["content"] if part["type"] in {"image", "document"}]
     assert len(native) == 2
     assert all(set(part["source"]) == {"type", "media_type", "data"} for part in native)
+
+
+def test_developer_instructions_flows_from_config_through_context_reuse_compaction_and_workspace_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from backend.config import load_config
+
+    class _DeveloperTestLLM(LLMAdapter):
+        async def stream_chat(self, messages: list[LLMMessage], tools=None):
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="ok")
+            yield StreamEvent(type=StreamEventType.DONE)
+
+        async def simple_chat(self, messages: list[LLMMessage], **_kwargs) -> str:
+            return "SUMMARY_OK"
+
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    settings_path = state_root / "settings.json"
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    (ws_a / "AGENTS.md").write_text("WS_A_AGENTS_MARKER", encoding="utf-8")
+    (ws_b / "AGENTS.md").write_text("WS_B_AGENTS_MARKER", encoding="utf-8")
+
+    monkeypatch.setenv("MINICODE_STATE_ROOT", str(state_root))
+    monkeypatch.setattr("backend.config.SETTINGS_FILE", settings_path)
+    monkeypatch.setattr("backend.config_helpers.SETTINGS_FILE", settings_path)
+
+    settings_path.write_text(
+        json.dumps({"developer_instructions": "DEV_MARKER_V1"}),
+        encoding="utf-8",
+    )
+    cfg_a = load_config(cwd=ws_a)
+    assert cfg_a.developer_instructions == "DEV_MARKER_V1"
+
+    builder = ContextBuilder(
+        token_budget=cfg_a.token_budget,
+        agent_settings=cfg_a.agent,
+        llm=_DeveloperTestLLM(),
+        conversation_id="dev-inst-conv",
+        workspace_root=ws_a,
+        developer_instructions=cfg_a.developer_instructions,
+    )
+    builder.append_user("USER_TURN_1")
+    msgs_v1 = builder._render_prompt_messages(AgentState(user_message="USER_TURN_1"), ws_a)
+    dev_msgs_v1 = [m for m in msgs_v1 if m.role == "developer" and "DEV_MARKER_V1" in str(m.content)]
+    assert len(dev_msgs_v1) == 1
+    sys_idx = next(i for i, m in enumerate(msgs_v1) if m.role == "system")
+    dev_idx = msgs_v1.index(dev_msgs_v1[0])
+    user_idx = next(i for i, m in enumerate(msgs_v1) if m.role == "user" and "USER_TURN_1" in str(m.content))
+    assert sys_idx < dev_idx < user_idx
+
+    # Compaction retains configured developer_instructions in subsequent prompt renders.
+    builder.append_assistant("ASSISTANT_TURN_1")
+    builder.append_user("USER_TURN_2")
+    builder.append_assistant("ASSISTANT_TURN_2")
+    asyncio.run(builder.compact(manual=True))
+    msgs_post_compact = builder._render_prompt_messages(AgentState(user_message="USER_TURN_3"), ws_a)
+    assert [m.content for m in msgs_post_compact if m.role == "developer"].count("DEV_MARKER_V1") == 1
+
+    # Updating and then resetting to whitespace must update / clear reused builder and load_config.
+    settings_path.write_text(json.dumps({"developer_instructions": "DEV_MARKER_V2"}), encoding="utf-8")
+    cfg_a2 = load_config(cwd=ws_a)
+    assert cfg_a2.developer_instructions == "DEV_MARKER_V2"
+    builder._developer_instructions = cfg_a2.developer_instructions
+    msgs_v2 = builder._render_prompt_messages(AgentState(user_message="USER_TURN_3"), ws_a)
+    assert [m.content for m in msgs_v2 if m.role == "developer"].count("DEV_MARKER_V2") == 1
+    assert "DEV_MARKER_V1" not in "\n".join(str(m.content) for m in msgs_v2 if m.role == "developer")
+
+    settings_path.write_text(json.dumps({"developer_instructions": "   \n\t  "}), encoding="utf-8")
+    cfg_blank = load_config(cwd=ws_a)
+    assert cfg_blank.developer_instructions is None
+    builder._developer_instructions = cfg_blank.developer_instructions
+    msgs_blank = builder._render_prompt_messages(AgentState(user_message="USER_TURN_4"), ws_a)
+    assert not any("DEV_MARKER" in str(m.content) or not str(m.content).strip() for m in msgs_blank if m.role == "developer")
+
+    # Workspace-scoped developer_instructions isolates workspace B from workspace A.
+    from backend.workspace.trust import trust_created_task_directory
+
+    monkeypatch.setattr(
+        "backend.workspace.trust.TRUSTED_WORKSPACES_FILE",
+        state_root / "trusted_workspaces.json",
+    )
+    settings_path.write_text("{}", encoding="utf-8")
+    (ws_a / ".git").mkdir()
+    (ws_b / ".git").mkdir()
+    trust_created_task_directory(ws_a)
+    trust_created_task_directory(ws_b)
+    (ws_a / ".minicode").mkdir()
+    (ws_a / ".minicode" / "config.toml").write_text('developer_instructions = "WS_A_ONLY_DEV"\n', encoding="utf-8")
+    (ws_b / ".minicode").mkdir()
+    (ws_b / ".minicode" / "config.toml").write_text('developer_instructions = "WS_B_ONLY_DEV"\n', encoding="utf-8")
+    cfg_b = load_config(cwd=ws_b)
+    assert cfg_b.developer_instructions == "WS_B_ONLY_DEV"
+    builder_b = ContextBuilder(
+        token_budget=cfg_b.token_budget,
+        agent_settings=cfg_b.agent,
+        llm=_DeveloperTestLLM(),
+        conversation_id="dev-inst-conv-b",
+        workspace_root=ws_b,
+        developer_instructions=cfg_b.developer_instructions,
+    )
+    builder_b.append_user("HELLO_B")
+    msgs_b = builder_b._render_prompt_messages(AgentState(user_message="HELLO_B"), ws_b)
+    dev_text_b = "\n".join(str(m.content) for m in msgs_b if m.role == "developer")
+    assert "WS_B_ONLY_DEV" in dev_text_b and "WS_A_ONLY_DEV" not in dev_text_b

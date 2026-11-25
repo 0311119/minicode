@@ -1210,6 +1210,13 @@ class PermissionChecker:
             policy_name = tool.policy_identity if tool is not None else tool_name
             aliases = tool.policy_aliases if tool is not None else ()
             deny_aliases = (*aliases, *getattr(tool, "policy_deny_aliases", ())) if tool is not None else ()
+            # 1. Static and session hard denies always win over captured skip.
+            matched_always_deny = self._first_match(policy_name, self._settings.always_deny, deny_aliases)
+            if matched_always_deny:
+                return PermissionLevel.ALWAYS_DENY, "static_policy", matched_always_deny
+            matched_tool_deny = self._first_match(policy_name, context.tool_deny_rules, deny_aliases)
+            if matched_tool_deny:
+                return PermissionLevel.ALWAYS_DENY, "session_deny", matched_tool_deny
             # The conversation's own rule mutations are never compiled into the
             # native exec-policy sources, so they stay authoritative here: a
             # session deny wins over the captured classification and a session
@@ -1221,16 +1228,28 @@ class PermissionChecker:
                 shell=str(native.command.configured_shell))
             if content_match is not None and content_match[0] == PermissionLevel.ALWAYS_DENY:
                 return PermissionLevel.ALWAYS_DENY, "content_rule", "content_deny"
+            explicit_static_ask: tuple[PermissionLevel, str, str] | None = None
+            for field_name, patterns, floor_level in (
+                ("require_diff_review", self._settings.require_diff_review, PermissionLevel.DIFF_REVIEW),
+                ("require_confirm", self._settings.require_confirm, PermissionLevel.CONFIRM),
+            ):
+                if field_name not in self._settings.builtin_approval_routing:
+                    matched_static = self._first_match(policy_name, patterns, deny_aliases)
+                    if matched_static:
+                        explicit_static_ask = (floor_level, "static_policy", matched_static)
+                        break
             if content_match is not None and content_match[0] == PermissionLevel.CONFIRM:
-                ask: tuple[str, str] | None = ("content_rule", "content_ask")
+                ask: tuple[PermissionLevel, str, str] | None = (PermissionLevel.CONFIRM, "content_rule", "content_ask")
             elif override is not None and override[1] in {PermissionLevel.CONFIRM, PermissionLevel.DIFF_REVIEW}:
-                ask = ("session_override", override[0])
+                ask = (override[1], "session_override", override[0])
+            elif explicit_static_ask is not None:
+                ask = explicit_static_ask
             elif native.kind == "skip" and context.mode != "bypass" and (args or {}).get("env"):
                 # The classification read only the command text. An env
                 # override can make a "safe" command run another program
                 # (GIT_EXTERNAL_DIFF, GIT_PAGER, ...), just like an inline
                 # `VAR=value cmd` prefix, which is never classified safe.
-                ask = ("exec_policy", "env_override")
+                ask = (PermissionLevel.CONFIRM, "exec_policy", "env_override")
             else:
                 ask = None
             if ask is not None:
@@ -1239,7 +1258,7 @@ class PermissionChecker:
                     if reason is not None:
                         source = "managed_requirements" if context.requirements_source else "approval_policy"
                         return PermissionLevel.ALWAYS_DENY, source, reason
-                return PermissionLevel.CONFIRM, *ask
+                return ask
             if native.kind == "skip" and context.denied_write_paths and isinstance(native.command.cwd, Path):
                 from backend.permissions.denial_memory import denied_shell_write_target
 

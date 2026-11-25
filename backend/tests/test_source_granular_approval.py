@@ -472,3 +472,72 @@ def test_never_ordinary_command_skips_builtin_routing_but_keeps_configured_rule(
     assert result.decision == ("deny" if explicit_rule else "allow")
     if explicit_rule:
         assert result.matched_rule == "approval_policy:never"
+
+
+def test_captured_exec_policy_fast_path_respects_explicit_rules_and_denies(tmp_path):
+    from backend.agent.final_tool_request import FinalExecutableToolRequest
+    from backend.artifact.store import ArtifactStore
+    from backend.llm.base import ToolCallEvent
+    from backend.permissions.exec_policy import ExecPolicyDecision, FrozenExecCommand
+    from backend.sandbox.policy import SandboxPolicy
+    from backend.tools.command_tool import RunCommandTool
+
+    args = {"command": "echo safe"}
+    request = FinalExecutableToolRequest.freeze(ToolCallEvent(id="call-fast", name="run_command", arguments=args))
+    tool = RunCommandTool(ArtifactStore(storage_dir=tmp_path / "artifacts"))
+
+    def make_skip_context(checker: PermissionChecker, *, mode: str, approval_policy: str | None = None, tool_deny_rules=()):
+        ctx = replace(
+            checker.build_context(mode=mode, approval_policy=approval_policy, tool_deny_rules=list(tool_deny_rules)),
+            workspace_root=tmp_path,
+        )
+        policy = SandboxPolicy.workspace_default(tmp_path)
+        argv = ["sh", "-c", "echo safe"]
+        command = FrozenExecCommand.capture(
+            request,
+            argv=argv,
+            policy_argv=argv,
+            cwd=tmp_path,
+            configured_shell=tmp_path / "sh",
+            permission=ctx,
+            profile=policy.permission_profile,
+            resolved_profile=policy.resolve(cwd=tmp_path),
+            windows_sandbox_level="disabled",
+            sandbox_permissions="use_default",
+            prefix_rule=None,
+            environment_id="local",
+            policy=policy,
+            additional_permissions_present=False,
+        )
+        return replace(ctx, captured_exec_policy=ExecPolicyDecision(command, "skip", None, False, None, (tuple(argv),), "{}"))
+
+    # 1. Default builtin routing still skips cleanly under confirm and Full Access (bypass + never).
+    builtin_checker = PermissionChecker(permission_settings_from_config({}), tmp_path)
+    for mode, pol in (("confirm", None), ("bypass", "never")):
+        d = builtin_checker.evaluate("run_command", args, context=make_skip_context(builtin_checker, mode=mode, approval_policy=pol), tool=tool)
+        assert (d.decision, d.permission_level) == ("allow", PermissionLevel.AUTO)
+
+    # 2. Explicit require_confirm (via settings or config) enforces CONFIRM on on-request and denies under never/bypass.
+    for explicit_settings in (
+        PermissionSettings(require_confirm=["run_command"]),
+        permission_settings_from_config({"permissions": {"require_confirm": ["run_command"]}}),
+    ):
+        c = PermissionChecker(explicit_settings, tmp_path)
+        ask_decision = c.evaluate("run_command", args, context=make_skip_context(c, mode="confirm", approval_policy="on-request"), tool=tool)
+        assert (ask_decision.decision, ask_decision.permission_level) == ("ask", PermissionLevel.CONFIRM)
+        deny_decision = c.evaluate("run_command", args, context=make_skip_context(c, mode="bypass", approval_policy="never"), tool=tool)
+        assert (deny_decision.decision, deny_decision.permission_level) == ("deny", PermissionLevel.ALWAYS_DENY)
+
+    # 3. Explicit require_diff_review preserves DIFF_REVIEW instead of flattening to CONFIRM.
+    diff_checker = PermissionChecker(PermissionSettings(require_diff_review=["run_command"]), tmp_path)
+    diff_decision = diff_checker.evaluate(
+        "run_command", args, context=make_skip_context(diff_checker, mode="confirm", approval_policy="on-request"), tool=tool
+    )
+    assert (diff_decision.decision, diff_decision.permission_level) == ("ask", PermissionLevel.DIFF_REVIEW)
+
+    # 4. Static always_deny and session tool_deny_rules always reject even on captured skip.
+    deny_checker = PermissionChecker(PermissionSettings(always_deny=["run_command"]), tmp_path)
+    assert deny_checker.evaluate("run_command", args, context=make_skip_context(deny_checker, mode="bypass"), tool=tool).permission_level == PermissionLevel.ALWAYS_DENY
+    assert builtin_checker.evaluate(
+        "run_command", args, context=make_skip_context(builtin_checker, mode="bypass", tool_deny_rules=["run_command"]), tool=tool
+    ).permission_level == PermissionLevel.ALWAYS_DENY

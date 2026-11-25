@@ -133,6 +133,7 @@ class TurnKernel:
         self._run_started_emitted = False
         self._run_completed_emitted = False
         self._suspended = False
+        self._interrupted = False
         self._completion_event: AgentEvent | None = None
         self._terminal_commit_failure_event: AgentEvent | None = None
         self._tool_context: ToolExecutionContext | None = None
@@ -370,6 +371,10 @@ class TurnKernel:
             error=reason,
         )
 
+    @property
+    def interrupted(self) -> bool:
+        return self._interrupted
+
     def interrupt(
         self,
         *,
@@ -379,6 +384,9 @@ class TurnKernel:
     ) -> tuple[AgentEvent, ...]:
         """Commit the resumable history contract for a cancelled turn."""
 
+        if self._interrupted or self._suspended or self._run_completed_emitted:
+            return ()
+        self._interrupted = True
         final_answer_committed = (
             self.state.terminal_status in {"completed", "partial"}
             and bool(self.state.reply.strip())

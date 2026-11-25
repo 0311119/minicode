@@ -86,6 +86,37 @@ def normalize_approval_policy(raw: Any) -> str | dict[str, Any]:
     return ApprovalPolicy.parse(raw, label="approvalPolicy").to_wire()
 
 
+def resolve_model_override_params(params: dict[str, Any] | None = None) -> dict[str, str]:
+    """Validate and resolve camelCase/legacy model, provider, and effort overrides."""
+    from backend.config import SettingsError
+    from backend.config_helpers import _normalize_provider
+
+    data = params or {}
+    model = str(data.get("model") or "").strip()
+    raw_model_provider = str(data.get("modelProvider") or "").strip()
+    raw_legacy_provider = str(data.get("provider") or "").strip()
+    if raw_model_provider and raw_legacy_provider:
+        if raw_model_provider.lower() != raw_legacy_provider.lower():
+            raise ValueError("Conflicting modelProvider and provider parameters")
+    raw_provider = raw_model_provider or raw_legacy_provider
+    provider = ""
+    if raw_provider:
+        try:
+            provider = _normalize_provider(raw_provider)
+        except SettingsError as exc:
+            raise ValueError(str(exc)) from exc
+    reasoning_effort = str(data.get("reasoningEffort") or "").strip()
+
+    resolved: dict[str, str] = {}
+    if model:
+        resolved["model"] = model
+    if provider:
+        resolved["provider"] = provider
+    if reasoning_effort:
+        resolved["reasoning_effort"] = reasoning_effort
+    return resolved
+
+
 def resolve_thread_policy(
     params: dict[str, Any] | None = None,
     *,
@@ -99,14 +130,17 @@ def resolve_thread_policy(
     stored = snapshot.get("app_server_policy") if isinstance(snapshot, dict) else None
     stored = stored if isinstance(stored, dict) else {}
 
-    raw_approval = (
-        params["approvalPolicy"]
-        if "approvalPolicy" in params and params["approvalPolicy"] is not None
-        else stored.get("approval_policy")
+    has_approval_override = "approvalPolicy" in params and params["approvalPolicy"] is not None and params["approvalPolicy"] != ""
+    has_sandbox_override = (
+        ("sandboxPolicy" in params and params["sandboxPolicy"] is not None)
+        or ("sandbox" in params and params["sandbox"] is not None and params["sandbox"] != "")
     )
+    has_policy_override = has_approval_override or has_sandbox_override
+
+    raw_approval = params["approvalPolicy"] if has_approval_override else stored.get("approval_policy")
     if "sandboxPolicy" in params and params["sandboxPolicy"] is not None:
         raw_sandbox = params["sandboxPolicy"]
-    elif "sandbox" in params and params["sandbox"] is not None:
+    elif "sandbox" in params and params["sandbox"] is not None and params["sandbox"] != "":
         raw_sandbox = params["sandbox"]
     else:
         raw_sandbox = stored.get("sandbox_mode")
@@ -118,7 +152,11 @@ def resolve_thread_policy(
     raw_perm_mode = params.get("permissionMode")
     if raw_perm_mode is not None and str(raw_perm_mode).strip():
         explicit_perm = normalize_permission_mode_token(str(raw_perm_mode))
-    elif existing_record is not None and getattr(existing_record, "permission_mode", None):
+    elif (
+        existing_record is not None
+        and not has_policy_override
+        and getattr(existing_record, "permission_mode", None)
+    ):
         explicit_perm = normalize_permission_mode_token(str(existing_record.permission_mode))
 
     if not sandbox_mode:
@@ -301,6 +339,7 @@ def build_restored_context_builder(
         llm=llm,
         conversation_id=str(getattr(record, "id", "") or ""),
         workspace_root=workspace_root,
+        developer_instructions=config.developer_instructions,
     )
     raw_snapshot = getattr(record, "context_snapshot", None)
     snapshot = copy.deepcopy(dict(raw_snapshot)) if isinstance(raw_snapshot, dict) else {}
@@ -509,14 +548,18 @@ async def run_thread_turn(
         config = await to_thread_cancel_safe(load_config, cwd=cwd)
 
         selection = dict(getattr(record, "model_selection", None) or {})
-        selected_model = str(params.get("model") or "").strip() or str(selection.get("model") or "").strip()
-        selected_provider = str(params.get("provider") or "").strip() or str(selection.get("provider") or "").strip()
-        if selected_model or selected_provider:
+        model_overrides = resolve_model_override_params(params)
+        selected_model = model_overrides.get("model") or str(selection.get("model") or "").strip()
+        selected_provider = model_overrides.get("provider") or str(selection.get("provider") or "").strip()
+        selected_effort = model_overrides.get("reasoning_effort") or str(selection.get("reasoning_effort") or "").strip()
+        if selected_model or selected_provider or selected_effort:
             llm_updates: dict[str, Any] = {}
             if selected_model:
                 llm_updates["model"] = selected_model
             if selected_provider:
                 llm_updates["provider"] = selected_provider
+            if selected_effort:
+                llm_updates["reasoning_effort"] = selected_effort
             config = replace(config, llm=replace(config.llm, **llm_updates))
 
         llm_adapter = service.llm_factory(config) if callable(service.llm_factory) else None

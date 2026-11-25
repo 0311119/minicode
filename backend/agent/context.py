@@ -1633,7 +1633,7 @@ class ContextBuilder:
             from backend.agent.environment_prompt import ENVIRONMENTS_INSTRUCTIONS
 
             messages.append(LLMMessage(role="developer", content=ENVIRONMENTS_INSTRUCTIONS))
-        if self._developer_instructions is not None:
+        if isinstance(self._developer_instructions, str) and self._developer_instructions.strip():
             messages.append(LLMMessage(role="developer", content=self._developer_instructions))
         projectless = state.prompt_context.get("projectless_context")
         if isinstance(projectless, dict) and projectless.get("output_directory") and projectless.get("browser_root"):

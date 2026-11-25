@@ -373,6 +373,14 @@ class AppConfig:
     context_window_config: "ContextWindowConfig | None" = None
     application_network_policy: ApplicationNetworkPolicy = field(default_factory=application_network_policy)
     mcp_optional_startup_grace_ms: int = 1000
+    developer_instructions: str | None = None
+
+
+def _configured_developer_instructions(settings_data: dict[str, Any]) -> str | None:
+    raw = settings_data.get("developer_instructions")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return raw
 
 
 def _scoped_vault_name(provider: str, base_url: str) -> str:
@@ -802,6 +810,7 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
         config_layer_stack=config_layer_stack,
         application_network_policy=network_policy,
         mcp_optional_startup_grace_ms=mcp_grace,
+        developer_instructions=_configured_developer_instructions(settings_data),
     )
 
 

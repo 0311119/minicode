@@ -197,6 +197,11 @@ async def bootstrap_agent_loop(
         token_budget=budget,
         agent_settings=settings,
         llm=request.llm,
+        developer_instructions=(
+            run_context.model_execution.config.developer_instructions
+            if run_context.model_execution is not None
+            else None
+        ),
     )
     run_context.context_builder = context
     context._async_compaction_non_root_agent = (
