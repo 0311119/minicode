@@ -281,7 +281,7 @@ const activityCell = (item: TurnActivityItem, message: ChatMessage): ActivityCel
   title: activityTitle(item),
   subtitle: activitySubtitle(item) || undefined,
   status: statusForActivity(item),
-  collapsed: true,
+  collapsed: item.kind === "hook" ? item.status !== "failed" : true,
   toolCallRecords: item.records,
   progress: item.progress?.length
     ? {
@@ -305,6 +305,15 @@ const activityCell = (item: TurnActivityItem, message: ChatMessage): ActivityCel
         sourceLevel: item.sourceLevel,
         reason: item.reason,
         tokenEstimate: item.tokenEstimate,
+        content: item.content,
+      }
+    : undefined,
+  hook: item.kind === "hook"
+    ? {
+        title: item.title,
+        summary: item.summary,
+        sourceLevel: item.sourceLevel,
+        reason: item.reason,
         content: item.content,
       }
     : undefined,

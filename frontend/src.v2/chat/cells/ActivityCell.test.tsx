@@ -1991,4 +1991,35 @@ describe("ActivityCell", () => {
     expect(container.querySelector(".activity-cell-file-deleted-dot")).toBeNull();
     expect(container.querySelector('.activity-cell-tool-icon[data-source-icon="pencil-light-16"]')).toBeTruthy();
   });
+
+  it("renders failed sync hook feedback auto-expanded with toggleable stderr detail", () => {
+    render(
+      <ActivityCell
+        cell={{
+          kind: "activity",
+          id: "hook-fail-cell",
+          activityKind: "hook",
+          title: "Running prompt lint",
+          subtitle: "Hook exited 1",
+          status: "failed",
+          collapsed: false,
+          startedAt: 1,
+          hook: {
+            title: "Running prompt lint",
+            summary: "Hook exited 1",
+            sourceLevel: "project",
+            reason: "failed",
+            content: "linter binary missing on PATH",
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("Running prompt lint")).toBeTruthy();
+    expect(screen.getAllByText("Hook exited 1").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("linter binary missing on PATH")).toBeTruthy();
+    const collapseButton = screen.getByRole("button", { name: "收起活动详情" });
+    expect(collapseButton.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(collapseButton);
+    expect(screen.getByRole("button", { name: "展开活动详情" }).getAttribute("aria-expanded")).toBe("false");
+  });
 });

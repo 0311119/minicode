@@ -33,7 +33,12 @@ def context_compaction_hook_events(outcome: HookResult | None) -> list[AgentEven
     messages = [outcome.system_message, *outcome.errors]
     if outcome.prevent_continuation and outcome.stop_reason:
         messages.append(outcome.stop_reason)
-    return [AgentEvent("system_notice", {"content": message}) for message in dict.fromkeys(messages) if message]
+    events = [AgentEvent("system_notice", {"content": message}) for message in dict.fromkeys(messages) if message]
+    if outcome.failed:
+        from backend.agent.loop_hook_projection import hook_feedback_events
+
+        events.extend(hook_feedback_events((outcome,)))
+    return events
 
 
 def stop_context_compaction(state: AgentState) -> None:

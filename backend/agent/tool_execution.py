@@ -1377,7 +1377,7 @@ async def _run_authorized_tool(
                 permission_mode=tool_ctx.permission.mode,
             )
             _record_hook_additional_contexts(post, tool_ctx)
-            await _emit_hook_system_message(tool_ctx, post)
+            await _emit_hook_system_message(tool_ctx, post, event_name="PostToolUse")
             if post.blocked or post.has_feedback:
                 result = replace(result, post_tool_use_output=PostToolUseOutput(
                     feedback=post.feedback if post.feedback is not None else "PostToolUse hook blocked the tool result",
@@ -1396,7 +1396,7 @@ async def _run_authorized_tool(
                 permission_mode=tool_ctx.permission.mode,
             )
             _record_hook_additional_contexts(post, tool_ctx)
-            await _emit_hook_system_message(tool_ctx, post)
+            await _emit_hook_system_message(tool_ctx, post, event_name="PostToolUseFailure")
         except Exception as exc:
             logger.warning("post_tool_failure hook failed: %s", exc)
 
@@ -1429,16 +1429,27 @@ def _record_hook_additional_contexts(
 
 
 async def _emit_hook_system_message(
-    tool_ctx: ToolExecutionContext, hook_result: Any
+    tool_ctx: ToolExecutionContext,
+    hook_result: Any,
+    *,
+    event_name: str = "",
 ) -> None:
-    message = str(getattr(hook_result, "system_message", "") or "").strip()
     emit = getattr(tool_ctx, "emit_event", None)
-    if not message or not callable(emit):
+    if not callable(emit):
         return
-    try:
-        await emit("system_notice", {"content": message})
-    except Exception as exc:
-        logger.debug("hook systemMessage emit failed: %s", exc)
+    message = str(getattr(hook_result, "system_message", "") or "").strip()
+    if message:
+        try:
+            await emit("system_notice", {"content": message})
+        except Exception as exc:
+            logger.debug("hook systemMessage emit failed: %s", exc)
+    from backend.agent.loop_hook_projection import hook_feedback_events
+
+    for event in hook_feedback_events((hook_result,), default_event_name=event_name):
+        try:
+            await emit(event.type, dict(event.data))
+        except Exception as exc:
+            logger.debug("hook feedback emit failed: %s", exc)
 
 
 async def _apply_pre_tool_hook(
@@ -1501,7 +1512,7 @@ async def _apply_pre_tool_hook_owned(
                 permission_mode=tool_ctx.permission.mode,
             )
             _record_hook_additional_contexts(pre, tool_ctx)
-            await _emit_hook_system_message(tool_ctx, pre)
+            await _emit_hook_system_message(tool_ctx, pre, event_name="PreToolUse")
             if pre.has_permission_decision:
                 setattr(
                     tc, "_pre_tool_hook_permission_decision", pre.permission_decision

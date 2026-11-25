@@ -262,6 +262,7 @@ export function readableTimelineTitle(cell: ActivityCellState, t: Translate = ke
   if (cell.activityKind === "commandExecution") return t(running ? "正在运行" : completed ? "已运行" : "运行命令");
   if (cell.activityKind === "planning") return t("更新计划");
   if (cell.activityKind === "skill") return `${t(running ? "正在读取技能" : completed ? "已读取技能" : "读取技能")}${cell.skill?.name ? ` ${cell.skill.name}` : ""}`;
+  if (cell.activityKind === "hook") return cell.hook?.title || cell.title || "Hook";
   if (cell.activityKind === "webSearch") return t(isWebFetchActivity(cell) ? running ? "正在读取网页" : completed ? "已读取网页" : "读取网页" : running ? "正在搜索网页" : completed ? "已搜索网页" : "搜索网页");
   if (records.length > 0) return [...new Set(records.map(record => readableRecordLabel(record, t)))].join(" · ");
   return readableToolLabel(cell.title, running);

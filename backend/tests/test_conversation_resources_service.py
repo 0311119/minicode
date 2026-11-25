@@ -93,3 +93,112 @@ async def test_stop_endpoint_calls_only_selected_manager_command_with_owner(tmp_
     result = await routes_chat.stop_background_command("owner", "selected", "session")
     manager.cancel.assert_awaited_once_with("selected", conversation_id="owner")
     assert result["stopped"] and result["status"] == "cancelled" and result["output"] == "before stop"
+
+
+@pytest.mark.asyncio
+async def test_shared_owner_session_reads_and_stops_peer_and_retained_background_commands(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    from backend.api import _state, routes_chat
+    from backend.ws.conversation_stream import public_thread_payload
+
+    output = tmp_path / "shared.log"
+    output.write_text("chunk-1\nchunk-2\n", encoding="utf-8")
+    owner_manager = BackgroundCommandManager(session_id="window-a")
+    peer_manager = BackgroundCommandManager(session_id="window-b")
+    command = BackgroundCommand(
+        command_id="bg_shared_cmd",
+        command="python worker.py",
+        conversation_id="shared-conv",
+        output_path=str(output),
+        started_at=10,
+    )
+    owner_manager._commands[command.command_id] = command
+
+    async def cancel(identifier, *, conversation_id):
+        assert conversation_id == "shared-conv"
+        command.status = "cancelled"
+        command.completed_at = 20
+        command.exit_code = -1
+        command.transition(phase="cancelled", status="cancelled")
+        return True
+
+    owner_manager.cancel = AsyncMock(side_effect=cancel)
+    summary_repo = SimpleNamespace(
+        get_conversation_summary=lambda identifier: SimpleNamespace(id=identifier, archived=False, workspace_root="")
+        if identifier in {"shared-conv", "other-conv"}
+        else None,
+    )
+    session_a = SimpleNamespace(
+        session_id="window-a",
+        active_conversation_id="shared-conv",
+        background_manager=owner_manager,
+        conversation_repo=summary_repo,
+    )
+    session_b = SimpleNamespace(
+        session_id="window-b",
+        active_conversation_id="shared-conv",
+        background_manager=peer_manager,
+        conversation_repo=summary_repo,
+        resolve_requested_workspace=lambda path: path,
+        session_lifecycle=SimpleNamespace(current_workspace_root=lambda: None, workspace_root=None),
+    )
+    # Even when window-a disconnected (gone from get_session, retained only in resource_sessions),
+    # window-b resolves window-a as the true owner.
+    ws_manager = SimpleNamespace(
+        get_session=lambda identifier: session_b if identifier == "window-b" else None,
+        resource_sessions=lambda: (session_b, session_a),
+    )
+    monkeypatch.setattr(_state, "ws_manager", ws_manager)
+
+    first = await routes_chat.background_command("shared-conv", "bg_shared_cmd", session_id="window-b", cursor=0, max_chars=8)
+    second = await routes_chat.background_command("shared-conv", "bg_shared_cmd", session_id="window-b", cursor=first["next_cursor"], max_chars=100)
+    assert first["output"] + second["output"] == "chunk-1\nchunk-2\n"
+    assert second["managed"] is True
+
+    stopped = await routes_chat.stop_background_command("shared-conv", "bg_shared_cmd", session_id="window-b")
+    owner_manager.cancel.assert_awaited_once_with("bg_shared_cmd", conversation_id="shared-conv")
+    assert stopped["stopped"] is True and stopped["status"] == "cancelled"
+
+    # Negative isolation checks: wrong conversation is 404 on GET and 409 (stale owner) on POST stop.
+    with pytest.raises(HTTPException) as wrong_conv_get:
+        await routes_chat.background_command("other-conv", "bg_shared_cmd", session_id="window-b")
+    assert wrong_conv_get.value.status_code == 404
+
+    with pytest.raises(HTTPException) as stale_owner_stop:
+        await routes_chat.stop_background_command("other-conv", "bg_shared_cmd", session_id="window-b")
+    assert stale_owner_stop.value.status_code == 409
+
+    assert public_thread_payload({"type": "background.started", "command_id": "bg_shared_cmd", "conversation_id": "shared-conv"}) is not None
+
+
+def test_persisted_background_task_resolves_across_owner_sessions_without_cross_conversation_leak(tmp_path, monkeypatch):
+    monkeypatch.setenv("MINICODE_STATE_ROOT", str(tmp_path))
+    save_task(
+        "old-window",
+        "bg_persisted",
+        "sleep 5",
+        "persisted run",
+        str(tmp_path),
+        None,
+        10,
+        0,
+        status="interrupted",
+        conversation_id="shared-conv",
+        cleanup_completed_at=12,
+    )
+    path = get_task_output_path("old-window", "shared-conv", "bg_persisted")
+    path.write_text("from old window log", encoding="utf-8")
+
+    session_b = SimpleNamespace(
+        session_id="new-window",
+        background_manager=BackgroundCommandManager(session_id="new-window"),
+        conversation_repo=SimpleNamespace(get_conversation_summary=lambda identifier: SimpleNamespace(archived=False)),
+    )
+    ws_manager = SimpleNamespace(resource_sessions=lambda: (session_b,))
+    detail = background_command_detail(session_b, "shared-conv", "bg_persisted", cursor=0, max_chars=100, ws_manager=ws_manager)
+    assert detail["managed"] is False
+    assert detail["output"] == "from old window log"
+
+    with pytest.raises(ChatApiServiceError, match="not found"):
+        background_command_detail(session_b, "other-conv", "bg_persisted", cursor=0, max_chars=100, ws_manager=ws_manager)

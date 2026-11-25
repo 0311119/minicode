@@ -423,3 +423,40 @@ test("MiniCode read-only roots reject symbolic-link escapes", (t) => {
     /outside the trusted workspace/,
   );
 });
+
+test("cold restart restores historical child task under persisted parent without widening to siblings or escaping symlinks", (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-projectless-ancestor-"));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+  const parent = path.join(tempRoot, "TaskBase");
+  const legacyTask = path.join(parent, "2026-11-25", "old-task");
+  const unapprovedSiblingTask = path.join(parent, "2026-11-25", "other-task");
+  const outside = path.join(tempRoot, "outside");
+  fs.mkdirSync(legacyTask, { recursive: true });
+  fs.mkdirSync(unapprovedSiblingTask, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+
+  const escapeLink = path.join(parent, "2026-11-25", "escaped-task");
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(outside, escapeLink, process.platform === "win32" ? "junction" : "dir");
+    symlinkCreated = true;
+  } catch {
+    symlinkCreated = false;
+  }
+
+  const trustedRootsFile = path.join(tempRoot, "trusted_workspaces.json");
+  fs.writeFileSync(trustedRootsFile, JSON.stringify({ version: 1, roots: [parent] }));
+  security.init({ initialRoots: new Set(), trustedRootsFile });
+
+  assert.equal(security.isWithinTrustedWorkspace(legacyTask), false);
+  const restored = security.restoreTrustedWorkspaceRoot(legacyTask);
+  assert.equal(restored, fs.realpathSync.native(legacyTask));
+  assert.equal(security.isWithinTrustedWorkspace(path.join(legacyTask, "notes.md")), true);
+  assert.equal(security.isWithinTrustedWorkspace(unapprovedSiblingTask), false);
+  assert.equal(security.restoreTrustedWorkspaceRoot(outside), "");
+  assert.equal(security.isWithinTrustedWorkspace(outside), false);
+  if (symlinkCreated) {
+    assert.equal(security.restoreTrustedWorkspaceRoot(escapeLink), "");
+    assert.equal(security.isWithinTrustedWorkspace(escapeLink), false);
+  }
+});

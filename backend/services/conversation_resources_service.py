@@ -126,19 +126,78 @@ def conversation_resource_page(
             "read_errors": read_errors}
 
 
-def background_command_detail(session: Any, conversation_id: str, command_id: str, *, cursor: int, max_chars: int) -> dict[str, Any]:
+def _candidate_background_sessions(session: Any, ws_manager: Any | None = None) -> list[Any]:
+    """Collect the requester session plus any live or retained execution hosts."""
+    candidates: list[Any] = [session]
+    manager = ws_manager if ws_manager is not None else getattr(session, "ws_manager", None)
+    if manager is not None and callable(getattr(manager, "resource_sessions", None)):
+        extra = list(manager.resource_sessions())
+    else:
+        extra = ()
+    seen = {id(session)}
+    for candidate in extra:
+        if candidate is None or id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        candidates.append(candidate)
+    return candidates
+
+
+def resolve_background_command_owner(
+    session: Any,
+    conversation_id: str,
+    command_id: str,
+    *,
+    ws_manager: Any | None = None,
+) -> tuple[Any, Any] | None:
+    """Resolve the active or retained session owning one conversation's command."""
+    for owner in _candidate_background_sessions(session, ws_manager):
+        manager = getattr(owner, "background_manager", None)
+        if manager is None:
+            continue
+        command = manager.get_status(command_id, conversation_id=conversation_id)
+        if command is not None:
+            return owner, command
+    return None
+
+
+def background_command_detail(
+    session: Any,
+    conversation_id: str,
+    command_id: str,
+    *,
+    cursor: int,
+    max_chars: int,
+    ws_manager: Any | None = None,
+) -> dict[str, Any]:
     conversation = _repository_read(session.conversation_repo.get_conversation_summary, conversation_id)
     if conversation is None or conversation.archived:
         raise ChatApiServiceError(404, "Conversation is not available.")
-    command = session.background_manager.get_status(command_id, conversation_id=conversation_id)
-    if command is None:
-        from backend.terminal.task_persistence import load_task
+    resolved = resolve_background_command_owner(
+        session,
+        conversation_id,
+        command_id,
+        ws_manager=ws_manager,
+    )
+    if resolved is None:
+        from backend.terminal.task_persistence import find_persisted_task_for_conversation
         from backend.terminal.task_output import get_task_output_path, read_task_output_chunk
 
-        saved = load_task(session.session_id, command_id)
-        if saved is None or saved.conversation_id != conversation_id:
+        candidates = _candidate_background_sessions(session, ws_manager)
+        preferred_ids = [
+            sid
+            for candidate in candidates
+            if isinstance((sid := getattr(candidate, "session_id", None)), str) and sid.strip()
+        ]
+        persisted = find_persisted_task_for_conversation(
+            conversation_id,
+            command_id,
+            preferred_session_ids=preferred_ids,
+        )
+        if persisted is None:
             raise ChatApiServiceError(404, "Background command was not found in this conversation.")
-        output_path = get_task_output_path(session.session_id, conversation_id, command_id)
+        owner_session_id, saved = persisted
+        output_path = get_task_output_path(owner_session_id, conversation_id, command_id)
         output, next_cursor, has_more = read_task_output_chunk(output_path, cursor, max_chars)
         return {"command_id": saved.task_id, "command": saved.command, "description": saved.description,
                 "cwd": saved.cwd, "status": "unknown", "exit_code": None,
@@ -146,7 +205,8 @@ def background_command_detail(session: Any, conversation_id: str, command_id: st
                 "conversation_id": conversation_id, "cleanup_pending": saved.cleanup_pending,
                 "cleanup_reason": saved.cleanup_reason, "cleanup_error": {}, "managed": False,
                 "output": output, "next_cursor": next_cursor, "has_more": has_more}
-    output, next_cursor, has_more, _ = session.background_manager.get_output_chunk(
+    owner, command = resolved
+    output, next_cursor, has_more, _ = owner.background_manager.get_output_chunk(
         command_id, conversation_id=conversation_id, cursor=cursor, max_chars=max_chars,
     )
     return {**command.to_dict(), "managed": True, "output": output, "next_cursor": next_cursor, "has_more": has_more}

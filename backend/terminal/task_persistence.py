@@ -15,6 +15,7 @@ import logging
 import os
 import psutil
 import time
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -165,6 +166,56 @@ def load_task(session_id: str, task_id: str, base_dir: Path | None = None) -> Pe
         with open(task_path, encoding="utf-8") as f:
             data = json.load(f)
         return PersistedTaskState(**data)
+
+
+def find_persisted_task_for_conversation(
+    conversation_id: str,
+    task_id: str,
+    *,
+    preferred_session_ids: Iterable[str] = (),
+    base_dir: Path | None = None,
+) -> tuple[str, PersistedTaskState] | None:
+    """Resolve one persisted background task across owner sessions for the same conversation."""
+    clean_conversation_id = str(conversation_id or "").strip()
+    if not clean_conversation_id:
+        return None
+    clean_task_id = validate_storage_id(task_id, field_name="task_id")
+    checked_sessions: set[str] = set()
+    for raw_session_id in preferred_session_ids:
+        session_id = str(raw_session_id or "").strip()
+        if not session_id or session_id in checked_sessions:
+            continue
+        checked_sessions.add(session_id)
+        try:
+            saved = load_task(session_id, clean_task_id, base_dir=base_dir)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            logger.debug("Skipping unreadable task %s for session %s: %s", clean_task_id, session_id, exc)
+            continue
+        if saved is not None and saved.conversation_id == clean_conversation_id:
+            return session_id, saved
+
+    tasks_root = agent_runtime_root(base_dir) / "background_tasks"
+    if not tasks_root.exists():
+        return None
+    for child in sorted(tasks_root.iterdir(), key=lambda entry: entry.name):
+        if not child.is_dir() or child.name in checked_sessions:
+            continue
+        try:
+            validate_storage_id(child.name, field_name="session_id")
+        except ValueError:
+            continue
+        candidate_path = child / f"{clean_task_id}.json"
+        if not candidate_path.is_file():
+            continue
+        checked_sessions.add(child.name)
+        try:
+            saved = load_task(child.name, clean_task_id, base_dir=base_dir)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            logger.debug("Skipping unreadable task %s for session %s: %s", clean_task_id, child.name, exc)
+            continue
+        if saved is not None and saved.conversation_id == clean_conversation_id:
+            return child.name, saved
+    return None
 
 
 def delete_task(session_id: str, task_id: str, base_dir: Path | None = None) -> None:

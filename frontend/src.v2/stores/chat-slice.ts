@@ -56,6 +56,7 @@ import {
   isInFlightProjection,
   LS,
   writeLS,
+  requestWorkspaceTrust,
 } from "./shared-helpers";
 import {
   isTerminalToolCallStatus,
@@ -778,10 +779,7 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
         ?? s.diffReview,
     }));
     if (targetWorkspace) {
-      const rt = desktop();
-      if (rt?.trustWorkspace) void rt.trustWorkspace(targetWorkspace).catch((error) => {
-        pushToast(`无法信任工作区 ${targetWorkspace}：${error instanceof Error ? error.message : String(error)}`, "error");
-      });
+      requestWorkspaceTrust(targetWorkspace);
     }
   },
   switchConversation: (id) => {

@@ -7,6 +7,7 @@ import {
   ListChecks,
   MonitorPlay,
   Search,
+  Webhook,
 } from "../lib/icons";
 import { commandActivityIcon } from "../lib/command-activity-icon";
 import { BrowserActivity, EditFiles } from "../lib/codex-source-icons";
@@ -36,6 +37,7 @@ export const ToolGlyph = ({
   if (normalized === "workspacelist") return <FolderOpen {...props} />;
   if (normalized === "workspacesearch") return <FileSearch {...props} />;
   if (normalized === "skill") return <BookOpenText {...props} />;
+  if (normalized === "hook" || normalized === "hook_response") return <Webhook {...props} />;
   if (normalized === "plan") return <ListChecks {...props} />;
   if (normalized === "code") return <Code2 {...props} />;
   return null;

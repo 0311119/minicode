@@ -20,6 +20,31 @@ _CODEX_EVENTS = {
 }
 
 
+_MAX_HOOK_SUMMARY_DIAGNOSTIC_CHARS = 2_000
+
+
+def _bounded_hook_text(value: Any, limit: int = _MAX_HOOK_SUMMARY_DIAGNOSTIC_CHARS) -> str:
+    text = str(value or "").strip()
+    if len(text) <= limit:
+        return text
+    return f"{text[: max(1, limit - 3)]}..."
+
+
+def _canonical_hook_event_label(event_key: str, expected_event_name: str = "") -> str:
+    if expected_event_name and expected_event_name != event_key:
+        return expected_event_name
+    return "".join(part.title() for part in str(event_key or "").split("_") if part)
+
+
+def _record_summary_diagnostic(summary: dict[str, Any], error: Any, stderr: str = "") -> None:
+    bounded_error = _bounded_hook_text(error)
+    if bounded_error:
+        summary["error"] = bounded_error
+    bounded_stderr = _bounded_hook_text(stderr)
+    if bounded_stderr:
+        summary["stderr"] = bounded_stderr
+
+
 @dataclass
 class HookReduction:
     blocked: bool = False
@@ -59,9 +84,17 @@ def reduce_hook_executions(
 ) -> HookReduction:
     event_key = str(getattr(event, "value", event) or "")
     if event_key in {"pre_model_request", "post_model_request"}:
-        return _reduce_model_observers(executions)
+        return _reduce_model_observers(
+            executions,
+            event_label=_canonical_hook_event_label(event_key, expected_event_name),
+        )
     if event_key in _CODEX_EVENTS:
-        return _reduce_codex_executions(event_key, executions, blocking_allowed=blocking_allowed)
+        return _reduce_codex_executions(
+            event_key,
+            executions,
+            blocking_allowed=blocking_allowed,
+            event_label=_canonical_hook_event_label(event_key, expected_event_name),
+        )
     policy = event_policy(event_key)
     if policy.fire_and_forget:
         return HookReduction()
@@ -115,6 +148,7 @@ def reduce_hook_executions(
         summaries.append(
             {
                 "key": execution.entry.entry_id,
+                "event": _canonical_hook_event_label(event_key, expected_event_name),
                 "source": execution.entry.source,
                 "source_path": execution.entry.source_path,
                 "display_order": execution.entry.display_order,
@@ -138,13 +172,15 @@ def reduce_hook_executions(
             if execution.execution_failed or exit_code != 0 or invalid:
                 failed = True
                 summaries[-1]["status"] = "failed"
-                errors.append(
+                error = (
                     stderr or (
                         f"hook exited with code {exit_code}" if exit_code != 0
                         else "hook returned invalid Interrupt hook JSON output"
                         if stdout.startswith(("{", "[")) else "Interrupt hook returned non-JSON stdout"
                     )
                 )
+                errors.append(error)
+                _record_summary_diagnostic(summaries[-1], error, stderr)
             elif json_result is not None and json_result.get("systemMessage"):
                 system_messages.append(json_result["systemMessage"])
             continue
@@ -155,6 +191,8 @@ def reduce_hook_executions(
             # stop the current lifecycle event.
             error = stderr or stdout or "Hook execution failed"
             errors.append(error)
+            summaries[-1]["status"] = "failed"
+            _record_summary_diagnostic(summaries[-1], error, stderr)
             if event_key == "worktree_create":
                 failed = True
             continue
@@ -171,8 +209,10 @@ def reduce_hook_executions(
                 ) or any(json_result.get(name) is not None and not isinstance(json_result[name], str)
                          for name in ("stopReason", "systemMessage"))
             if invalid:
-                errors.append(f"hook returned invalid {label} hook JSON output")
+                error = f"hook returned invalid {label} hook JSON output"
+                errors.append(error)
                 summaries[-1]["status"] = "failed"
+                _record_summary_diagnostic(summaries[-1], error, stderr)
                 failed = True
                 continue
             if json_result is not None:
@@ -182,6 +222,7 @@ def reduce_hook_executions(
                     "system_message": json_result.get("systemMessage") or ""}
                 if json_result["continue"] is False and execution_blocking_allowed and blocking_allowed:
                     summaries[-1]["status"] = "stopped"
+                    _record_summary_diagnostic(summaries[-1], json_result.get("stop_reason") or "", stderr)
 
         event_matches = True
         if json_result is not None:
@@ -301,6 +342,7 @@ def reduce_hook_executions(
         elif exit_code != 0:
             error = stderr or stdout or f"Hook exited with status {exit_code}"
             errors.append(error)
+            _record_summary_diagnostic(summaries[-1], error, stderr)
             if event_key in {"pre_compact", "post_compact"}:
                 failed = True
             if event_key == "worktree_create":
@@ -485,7 +527,11 @@ def _codex_semantic_error(event: str, payload: dict[str, Any]) -> str:
     return ""
 
 
-def _reduce_model_observers(executions: Iterable[HookExecution]) -> HookReduction:
+def _reduce_model_observers(
+    executions: Iterable[HookExecution],
+    *,
+    event_label: str = "",
+) -> HookReduction:
     """Model request hooks observe the request; stdout never controls it."""
     summaries = []
     errors = []
@@ -494,29 +540,44 @@ def _reduce_model_observers(executions: Iterable[HookExecution]) -> HookReductio
         is_failed = execution.execution_failed or execution.exit_code != 0
         failed |= is_failed
         stderr = execution.stderr.strip()
+        error = ""
         if stderr:
             errors.append(stderr)
+            error = stderr
         elif is_failed:
-            errors.append(f"hook exited with code {execution.exit_code}")
-        summaries.append({
-            "key": execution.entry.entry_id, "source": execution.entry.source,
+            error = f"hook exited with code {execution.exit_code}"
+            errors.append(error)
+        summary = {
+            "key": execution.entry.entry_id,
+            "event": event_label,
+            "source": execution.entry.source,
             "source_path": execution.entry.source_path, "display_order": execution.entry.display_order,
             "configured_order": execution.configured_order, "completion_order": execution.completion_order,
             "duration_ms": execution.duration_ms, "exit_code": execution.exit_code,
             "status": "failed" if is_failed else "succeeded",
             "status_message": execution.entry.status_message,
             **({"runtime_error": True} if execution.execution_failed else {}),
-        })
+        }
+        if is_failed:
+            _record_summary_diagnostic(summary, error, stderr)
+        summaries.append(summary)
     return HookReduction(failed=failed, errors=tuple(errors), run_summaries=tuple(summaries))
 
 
-def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *, blocking_allowed: bool) -> HookReduction:
+def _reduce_codex_executions(
+    event: str,
+    executions: Iterable[HookExecution],
+    *,
+    blocking_allowed: bool,
+    event_label: str = "",
+) -> HookReduction:
     outputs: list[str] = []
     contexts: list[tuple[HookContext, Any]] = []
     feedback: list[str] = []
     errors: list[str] = []
     warnings: list[str] = []
     summaries: list[dict[str, Any]] = []
+    resolved_label = event_label or _canonical_hook_event_label(event)
     blocked = False
     stopped = False
     stop_reason = ""
@@ -529,7 +590,7 @@ def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *,
         semantic_stdout = (execution.semantic_stdout if execution.semantic_stdout is not None else stdout).strip()
         stderr = execution.stderr.strip()
         summary = {
-            "key": execution.entry.entry_id, "source": execution.entry.source,
+            "key": execution.entry.entry_id, "event": resolved_label, "source": execution.entry.source,
             "source_path": execution.entry.source_path, "display_order": execution.entry.display_order,
             "configured_order": execution.configured_order, "completion_order": execution.completion_order,
             "duration_ms": execution.duration_ms, "exit_code": execution.exit_code,
@@ -541,12 +602,15 @@ def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *,
             outputs.append(stdout)
         if execution.execution_failed:
             summary["status"] = "failed"
-            errors.append(stderr or "Hook execution failed")
+            error = stderr or "Hook execution failed"
+            errors.append(error)
+            _record_summary_diagnostic(summary, error, stderr)
             continue
         if execution.exit_code != 0:
             if execution.exit_code == 2 and event in {"pre_tool_use", "post_tool_use", "permission_request", "user_prompt_submit", "stop", "subagent_stop"} and blocking_allowed:
                 if stderr:
                     summary["status"] = "blocked"
+                    _record_summary_diagnostic(summary, stderr, stderr)
                     blocked = True
                     if not block_reason:
                         block_reason = stderr
@@ -559,10 +623,14 @@ def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *,
                     summary["status"] = "failed"
                     label = "".join(part.title() for part in event.split("_"))
                     detail = "denial reason" if event == "permission_request" else "continuation prompt" if event in {"stop", "subagent_stop"} else "feedback" if event == "post_tool_use" else "blocking reason"
-                    errors.append(f"{label} hook exited with code 2 but did not write a {detail} to stderr")
+                    error = f"{label} hook exited with code 2 but did not write a {detail} to stderr"
+                    errors.append(error)
+                    _record_summary_diagnostic(summary, error, stderr)
             else:
                 summary["status"] = "failed"
-                errors.append(stderr or f"hook exited with code {execution.exit_code}")
+                error = stderr or f"hook exited with code {execution.exit_code}"
+                errors.append(error)
+                _record_summary_diagnostic(summary, error, stderr)
             continue
         if event == "session_end" or not semantic_stdout:
             continue
@@ -570,7 +638,9 @@ def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *,
         if payload is None:
             if semantic_stdout.startswith(("{", "[")) or event in {"stop", "subagent_stop"}:
                 summary["status"] = "failed"
-                errors.append(f"hook returned invalid {event.replace('_', ' ')} JSON output")
+                error = f"hook returned invalid {event.replace('_', ' ')} JSON output"
+                errors.append(error)
+                _record_summary_diagnostic(summary, error, stderr)
             elif event in {"session_start", "subagent_start", "user_prompt_submit"}:
                 contexts.append((HookContext(semantic_stdout, deepcopy(execution.context_metadata)), execution.entry))
             continue
@@ -585,6 +655,7 @@ def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *,
         if semantic_error and not stops:
             summary["status"] = "failed"
             errors.append(semantic_error)
+            _record_summary_diagnostic(summary, semantic_error, stderr)
             continue
         specific = payload.get("hookSpecificOutput") or {}
         additional = specific.get("additionalContext")
@@ -592,6 +663,7 @@ def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *,
             contexts.append((HookContext(additional, deepcopy(execution.context_metadata)), execution.entry))
         if stops:
             summary["status"] = "stopped"
+            _record_summary_diagnostic(summary, payload.get("stopReason") or payload.get("reason") or "", stderr)
             if event == "post_tool_use":
                 stop_text = payload.get("stopReason")
                 if stop_text is None:
@@ -628,6 +700,7 @@ def _reduce_codex_executions(event: str, executions: Iterable[HookExecution], *,
                 permission_decision = "allow"
         if decision == "block":
             summary["status"] = "blocked"
+            _record_summary_diagnostic(summary, reason.strip(), stderr)
             blocked = True
             if not block_reason:
                 block_reason = reason.strip()

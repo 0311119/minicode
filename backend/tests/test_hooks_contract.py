@@ -448,3 +448,117 @@ def test_suppress_output_keeps_prompt_context_and_warning() -> None:
     assert reduction.blocked is False
     assert reduction.system_message == "warning"
     assert reduction.additional_context == "keep this context"
+
+
+@pytest.mark.asyncio
+async def test_sync_hook_failures_surface_structured_feedback_without_leaking_model_context(tmp_path) -> None:
+    import shlex
+    import sys
+
+    from backend.agent.context import ContextBuilder
+    from backend.agent.loop_hook_projection import apply_hook_results
+    from backend.agent.answer_acceptance import apply_stop_hook_policy
+    from backend.agent.state import AgentState
+    from backend.agent.tool_execution import _emit_hook_system_message
+
+    fail_script = tmp_path / "fail_hook.py"
+    fail_script.write_text(
+        "import sys\nsys.stderr.write('linter binary missing on PATH\\n')\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+    ok_script = tmp_path / "ok_hook.py"
+    ok_script.write_text(
+        "import json\n"
+        "print(json.dumps({"
+        "'systemMessage': 'Notice from passing hook', "
+        "'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': 'PRIVATE-MODEL-ONLY-CONTEXT'}"
+        "}))\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+        fail_cmd, ok_cmd = f"& {quote(sys.executable)} {quote(fail_script)}", f"& {quote(sys.executable)} {quote(ok_script)}"
+        shell = "powershell"
+    else:
+        fail_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(fail_script))}"
+        ok_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(ok_script))}"
+        shell = "bash"
+
+    manager = HookManager.from_settings(
+        {
+            "hooks": {
+                "UserPromptSubmit": [
+                    {"hooks": [{"type": "command", "command": fail_cmd, "shell": shell, "statusMessage": "Running prompt lint"}]},
+                    {"hooks": [{"type": "command", "command": ok_cmd, "shell": shell}]},
+                ],
+                "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": fail_cmd, "shell": shell}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": fail_cmd, "shell": shell}]}],
+            }
+        },
+        workspace_root=tmp_path,
+    )
+
+    prompt_result = await manager.run_user_prompt_submit("hello")
+    assert prompt_result.blocked is False
+    assert prompt_result.failed is True
+    assert prompt_result.additional_context == "PRIVATE-MODEL-ONLY-CONTEXT"
+
+    context = ContextBuilder(workspace_root=tmp_path)
+    prompt_events = apply_hook_results(
+        context=context,
+        user_message="hello",
+        hook_results=(prompt_result,),
+    )
+    notices = [event for event in prompt_events if event.type == "system_notice"]
+    hook_items = [
+        event
+        for event in prompt_events
+        if event.type == "agent.item" and event.data.get("kind") == "hook_response"
+    ]
+    assert [event.data["content"] for event in notices] == ["Notice from passing hook"]
+    assert len(hook_items) == 1
+    assert hook_items[0].data["status"] == "failed"
+    assert hook_items[0].data["visibility"] == "timeline"
+    assert hook_items[0].data["title"] == "Running prompt lint"
+    assert "linter binary missing on PATH" in hook_items[0].data["content"]
+    assert "PRIVATE-MODEL-ONLY-CONTEXT" not in hook_items[0].data["content"]
+    assert any(
+        "PRIVATE-MODEL-ONLY-CONTEXT" in str(item.get("content") or "")
+        for item in context.export_snapshot()["history"]
+    )
+
+    # PreToolUse sync exit 1 also emits structured feedback via tool_ctx.emit_event.
+    tool_events: list[tuple[str, dict[str, object]]] = []
+
+    class _ToolCtx:
+        async def emit_event(self, event_type: str, data: dict[str, object]) -> None:
+            tool_events.append((event_type, data))
+
+    pre_result = await manager.run_pre_tool("read_file", {"path": "a.txt"})
+    await _emit_hook_system_message(_ToolCtx(), pre_result, event_name="PreToolUse")
+    assert len(tool_events) == 1
+    assert tool_events[0][0] == "agent.item"
+    assert tool_events[0][1]["kind"] == "hook_response"
+    assert tool_events[0][1]["status"] == "failed"
+    assert "PreToolUse" in str(tool_events[0][1]["title"])
+    assert "linter binary missing on PATH" in str(tool_events[0][1]["content"])
+
+    # Stop sync exit 1 lets acceptance succeed while surfacing the hook failure card.
+    stop_ctx = ContextBuilder(workspace_root=tmp_path)
+    stop_ctx.bind_hook_manager(manager)
+    stop_outcome = await apply_stop_hook_policy(
+        user_message="hello",
+        candidate_text="done",
+        state=AgentState(user_message="hello"),
+        context_builder=stop_ctx,
+        stream_text=type("Stream", (), {"cancel_active_agent_message": lambda self: None})(),
+        provider_phase="final_answer",
+        provider_items=[],
+    )
+    assert stop_outcome.action == "accept"
+    stop_hook_items = [
+        ev for ev in stop_outcome.events if ev.type == "agent.item" and ev.data.get("kind") == "hook_response"
+    ]
+    assert len(stop_hook_items) == 1
+    assert stop_hook_items[0].data["status"] == "failed"
+    assert "linter binary missing on PATH" in stop_hook_items[0].data["content"]

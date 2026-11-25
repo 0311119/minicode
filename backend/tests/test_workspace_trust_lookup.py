@@ -153,3 +153,26 @@ def test_worktree_trust_requires_original_regular_metadata_and_matching_backlink
         (checkout / ".git").unlink()
         (checkout / ".git").write_text("gitdir: " + str(alias))
     assert not trust.is_workspace_trusted(checkout)
+
+
+def test_trust_created_task_directory_records_exact_child_even_under_trusted_parent(tmp_path, monkeypatch):
+    parent = tmp_path / "TaskBase"
+    task = parent / "2026-11-26" / "task-one"
+    sibling = parent / "2026-11-26" / "sibling-unminted"
+    task.mkdir(parents=True)
+    sibling.mkdir(parents=True)
+    ledger = tmp_path / "trusted_workspaces.json"
+    ledger.write_text(json.dumps({"version": 1, "roots": [str(parent)]}), encoding="utf-8")
+    monkeypatch.setattr(trust, "TRUSTED_WORKSPACES_FILE", ledger)
+
+    trust.trust_created_task_directory(task)
+
+    recorded = json.loads(ledger.read_text(encoding="utf-8"))["roots"]
+    resolved_task = os.path.normcase(str(task.resolve()))
+    resolved_sibling = os.path.normcase(str(sibling.resolve()))
+    assert any(os.path.normcase(str(Path(entry).resolve())) == resolved_task for entry in recorded)
+    assert all(os.path.normcase(str(Path(entry).resolve())) != resolved_sibling for entry in recorded)
+    # Re-registering the same exact task path must be idempotent without duplicating entries.
+    count_before = len(recorded)
+    trust.trust_created_task_directory(task)
+    assert len(json.loads(ledger.read_text(encoding="utf-8"))["roots"]) == count_before

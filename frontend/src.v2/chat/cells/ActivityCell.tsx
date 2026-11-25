@@ -260,6 +260,7 @@ const GenericActivityCell = memo(function GenericActivityCell({
   const progressDetail = cell.progress?.detail?.trim();
   const hasErrorEvidence = (!hasInlineEvidence && errorDetails.length > 0) || Boolean(progressError || (isFailed && progressDetail));
   const hasSkillEvidence = Boolean(cell.skill?.reason || cell.skill?.content);
+  const hasHookEvidence = Boolean(cell.hook?.content || cell.hook?.summary);
   const glyphKind = activityGlyphKind(cell.activityKind, records[0]);
   const sessionId = isConnected ? getWebSocket()?.sessionId?.trim() || "" : "";
   const imageViewEntries = useMemo<ImageViewGalleryEntry[]>(() => {
@@ -377,7 +378,7 @@ const GenericActivityCell = memo(function GenericActivityCell({
   );
   const canToggleEvidence = !isImageView && (
     Boolean(cell.automaticApprovalReviews?.length) || hasInlineEvidence || hasArtifactEvidence
-    || hasGenericEvidence || hasErrorEvidence || hasSkillEvidence
+    || hasGenericEvidence || hasErrorEvidence || hasSkillEvidence || hasHookEvidence
     || fetchBodyRecords.length > 0 || browserDetails.length > 0
     || fullOutputRecords.length > 0
     || Boolean(hasRecords && !isFileChange && settledDuration)
@@ -524,6 +525,10 @@ const GenericActivityCell = memo(function GenericActivityCell({
           {hasSkillEvidence && <div className="activity-cell-skill-details">
             {cell.skill?.reason && <p>{cell.skill.reason}</p>}
             {cell.skill?.content && <div className="activity-cell-output-text tool-result-text">{cell.skill.content}</div>}
+          </div>}
+          {hasHookEvidence && <div className="activity-cell-skill-details">
+            {cell.hook?.summary && cell.hook.summary !== cell.hook?.content && <p>{cell.hook.summary}</p>}
+            {cell.hook?.content && <div className="activity-cell-output-text tool-result-text">{cell.hook.content}</div>}
           </div>}
           {hasInlineEvidence && inlineDisclosureRecords.map(({ record, target, output }, index) => {
             const recordDetail = describeRecordDetail(record, developerMode);

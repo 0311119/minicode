@@ -673,4 +673,35 @@ describe("projectTurn explicit event contract", () => {
 
     expect(projection.finalAnswer).toBe("web_search");
   });
+
+  it("projects timeline hook_response items into hook activity entries with failure metadata", () => {
+    const projection = projectTurn([
+      {
+        type: "process",
+        id: "hook-fail-1",
+        itemKind: "hook_response",
+        title: "Running prompt lint",
+        summary: "Hook exited 1",
+        content: "linter binary missing on PATH",
+        source: "hook",
+        status: "failed",
+        visibility: "timeline",
+        sourceLevel: "project",
+        reason: "failed",
+        timestamp: 50,
+      },
+    ]);
+
+    expect(projection.hasFailure).toBe(true);
+    expect(projection.activityItems).toHaveLength(1);
+    expect(projection.activityItems[0]).toMatchObject({
+      id: "hook-fail-1",
+      kind: "hook",
+      status: "failed",
+      title: "Running prompt lint",
+      summary: "Hook exited 1",
+      content: "linter binary missing on PATH",
+      hasFailure: true,
+    });
+  });
 });

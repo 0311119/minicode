@@ -46,6 +46,7 @@ import {
   persistPanelSlots,
   cacheEditorStateForWorkspace,
   editorStateForWorkspace,
+  requestWorkspaceTrust,
 } from "./shared-helpers";
 import { clampTextScale } from "../lib/text-scale";
 import { defaultAppearanceColors, effectiveAppearanceColors, type AppearanceVariant } from "../lib/appearance-colors";
@@ -724,10 +725,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
       };
     });
     if (d) {
-      const rt = desktop();
-      if (rt?.trustWorkspace) void rt.trustWorkspace(d).catch((error) => {
-        pushToast(`无法信任工作区 ${d}：${error instanceof Error ? error.message : String(error)}`, "error");
-      });
+      requestWorkspaceTrust(d);
     }
   },
   setWorkspaceGit: (state) => set({ workspaceGit: state }),

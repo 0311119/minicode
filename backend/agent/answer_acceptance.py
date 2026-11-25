@@ -60,10 +60,17 @@ async def apply_stop_hook_policy(
             tool_results=state.tool_calls,
             stop_hook_active=state.stop_hook_feedback_count > 0,
         )
+    from backend.agent.loop_hook_projection import hook_feedback_events
+
     notice_events = (
         (AgentEvent(type="system_notice", data={"content": hook_result.system_message}),)
         if hook_result.system_message
         else ()
+    ) + tuple(
+        hook_feedback_events(
+            (hook_result,),
+            default_event_name="SubagentStop" if subagent_id else "Stop",
+        )
     )
     if memory_consolidation and (hook_result.blocked or hook_result.prevent_continuation):
         from backend.agent.turn_kernel import _set_terminal_reason

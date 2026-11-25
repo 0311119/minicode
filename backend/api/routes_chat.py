@@ -29,7 +29,11 @@ from backend.services.chat_api_service import (
 from . import _state
 from .models import ChatRequest, ChatResponse, UploadResponse
 from backend.services.tool_registry_factory import get_attachment_store as _get_attachment_store
-from backend.services.conversation_resources_service import background_command_detail, conversation_resource_page
+from backend.services.conversation_resources_service import (
+    background_command_detail,
+    conversation_resource_page,
+    resolve_background_command_owner,
+)
 from backend.services.conversation_search_service import conversation_search_page
 from backend.services.conversation_directory_service import ConversationDirectoryRequest, conversation_directory_page
 from backend.services.conversation_payload_service import restore_tool_artifact_sources
@@ -128,8 +132,15 @@ async def background_command(
     if session is None:
         raise HTTPException(status_code=404, detail="Session is not connected.")
     try:
-        return await run_in_threadpool(background_command_detail, session, conversation_id, command_id,
-                                       cursor=cursor, max_chars=max_chars)
+        return await run_in_threadpool(
+            background_command_detail,
+            session,
+            conversation_id,
+            command_id,
+            cursor=cursor,
+            max_chars=max_chars,
+            ws_manager=_state.ws_manager,
+        )
     except ChatApiServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     except (OSError, ValueError) as exc:
@@ -145,11 +156,25 @@ async def stop_background_command(
         raise HTTPException(status_code=404, detail="Session is not connected.")
     try:
         scope = resolve_command_scope(session, {"conversation_id": conversation_id})
-        if session.background_manager.get_status(command_id, conversation_id=scope.conversation_id) is None:
+        resolved = resolve_background_command_owner(
+            session,
+            scope.conversation_id,
+            command_id,
+            ws_manager=_state.ws_manager,
+        )
+        if resolved is None:
             raise ChatApiServiceError(404, "Background command was not found in this conversation.")
-        stopped = await session.background_manager.cancel(command_id, conversation_id=scope.conversation_id)
-        detail = await run_in_threadpool(background_command_detail, session, scope.conversation_id, command_id,
-                                        cursor=0, max_chars=20000)
+        owner, _command = resolved
+        stopped = await owner.background_manager.cancel(command_id, conversation_id=scope.conversation_id)
+        detail = await run_in_threadpool(
+            background_command_detail,
+            session,
+            scope.conversation_id,
+            command_id,
+            cursor=0,
+            max_chars=20000,
+            ws_manager=_state.ws_manager,
+        )
         return {**detail, "stopped": stopped}
     except ChatApiServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

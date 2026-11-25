@@ -105,6 +105,7 @@ export interface ActivityCellState {
     detail?: string;
   };
   skill?: SkillProcessMetadata;
+  hook?: HookProcessMetadata;
   startedAt: number;
   completedAt?: number;
   segment?: number;
@@ -117,6 +118,14 @@ export interface SkillProcessMetadata {
   sourceLevel?: string;
   reason?: string;
   tokenEstimate?: number;
+  content?: string;
+}
+
+export interface HookProcessMetadata {
+  title?: string;
+  summary?: string;
+  sourceLevel?: string;
+  reason?: string;
   content?: string;
 }
 

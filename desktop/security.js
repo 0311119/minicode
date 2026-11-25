@@ -267,6 +267,12 @@ function restoreTrustedWorkspaceRoot(targetPath) {
         inheritedWorktreeRoots.add(requestedRoot);
         return requestedRoot;
       }
+      // Reopening a legacy projectless task created under an already-persisted parent
+      // restores trust only for the canonical child directory itself, never siblings.
+      if (isWithinRootSet(requestedRoot, persistedRoots)) {
+        trustedWorkspaceRoots.add(requestedRoot);
+        return requestedRoot;
+      }
       appendDesktopLog(`[desktop] rejected non-authoritative restored workspace: ${requestedRoot}`);
       return "";
     }

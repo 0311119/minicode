@@ -510,8 +510,22 @@ class WebSocketManager:
         from backend.ws.conversation_stream import public_thread_payload
 
         conversation_id = str(payload.get("conversation_id") or "")
-        if not conversation_id or self.execution_session_for_conversation(conversation_id) is not source:
+        if not conversation_id:
             return
+        event_type = str(payload.get("type") or "")
+        execution_owner = self.execution_session_for_conversation(conversation_id)
+        if execution_owner is not source:
+            owns_background_event = (
+                execution_owner is None
+                and event_type in {"background.started", "background.stalled", "background.completed"}
+                and source in self.resource_sessions()
+                and source.background_manager.get_status(
+                    str(payload.get("command_id") or ""),
+                    conversation_id=conversation_id,
+                ) is not None
+            )
+            if not owns_background_event:
+                return
         projection = public_thread_payload(payload)
         if projection is None:
             return

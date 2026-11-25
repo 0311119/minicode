@@ -27,6 +27,7 @@ THREAD_OBSERVATION_TYPES = frozenset({
     "rate_limit", "session.state_changed", "conversation.compaction.updated", "goal.updated",
     "turn.plan.updated", "turn.diff.updated", "subagent.start", "subagent.event",
     "subagent.progress", "subagent.done", "citation.add", "artifact.preview", "file.changed",
+    "background.started", "background.stalled", "background.completed",
     "workspace.project_index.invalidated", "checkpoint.created",
 })
 THREAD_CONTROL_SUBTYPES = frozenset({

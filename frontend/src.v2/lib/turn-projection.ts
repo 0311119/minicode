@@ -32,6 +32,7 @@ export type TurnActivityKind =
   | "browser"
   | "genericTool"
   | "skill"
+  | "hook"
   | "guardianReview"
   | "guardianWarning"
   | "contextCompaction"
@@ -119,6 +120,7 @@ const ACTIVITY_KINDS = new Set<TurnActivityKind>([
   "browser",
   "genericTool",
   "skill",
+  "hook",
   "guardianReview",
   "guardianWarning",
   "contextCompaction",
@@ -606,7 +608,7 @@ export function projectTurn(
               : "completed";
       activityItems.push({
         id: block.id || `process-${index}`,
-        kind: block.itemKind === "skill" ? "skill" : "processNote",
+        kind: block.itemKind === "skill" ? "skill" : block.itemKind === "hook_response" ? "hook" : "processNote",
         blocks: [block],
         content: block.content,
         source: block.source,

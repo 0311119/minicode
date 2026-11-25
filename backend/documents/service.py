@@ -9,6 +9,7 @@ import re
 import struct
 import tempfile
 import time
+import wave
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -151,6 +152,18 @@ IMAGE_MEDIA_TYPES: dict[str, str] = {
     ".bmp": "image/bmp",
 }
 
+AUDIO_MEDIA_TYPES: dict[str, str] = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".opus": "audio/opus",
+    ".weba": "audio/webm",
+}
+
 
 def ingest_uploaded_document(
     *,
@@ -255,6 +268,8 @@ def _parse_uploaded_content(file_name: str, raw_content: bytes, depth: int = 0) 
     suffix = Path(file_name).suffix.lower()
     if suffix in IMAGE_MEDIA_TYPES:
         return _parse_image_document(file_name=file_name, raw_content=raw_content)
+    if suffix in AUDIO_MEDIA_TYPES:
+        return _parse_audio_document(file_name=file_name, raw_content=raw_content)
     if suffix == ".zip":
         return _parse_zip_archive(file_name=file_name, raw_content=raw_content, depth=depth)
     if suffix == ".xlsx":
@@ -398,6 +413,124 @@ def _parse_image_document(file_name: str, raw_content: bytes) -> dict[str, Any]:
         "kind": "image",
         "media_type": _guess_media_type(file_name),
         "summary": "Image attachment",
+    }
+
+
+def _inspect_wav_audio(raw_content: bytes) -> tuple[bool, str, dict[str, Any]]:
+    if len(raw_content) < 12 or raw_content[:4] != b"RIFF" or raw_content[8:12] != b"WAVE":
+        return False, "missing RIFF/WAVE header", {}
+    details: dict[str, Any] = {}
+    offset = 12
+    found_fmt = False
+    while offset + 8 <= len(raw_content):
+        chunk_id = raw_content[offset:offset + 4]
+        chunk_size = struct.unpack_from("<I", raw_content, offset + 4)[0]
+        payload_start = offset + 8
+        payload_end = payload_start + chunk_size
+        if payload_end > len(raw_content):
+            return False, "truncated RIFF/WAVE chunk", {}
+        if chunk_id == b"fmt ":
+            if chunk_size < 16:
+                return False, "invalid WAV fmt chunk", {}
+            audio_format, channels, sample_rate = struct.unpack_from("<HHI", raw_content, payload_start)
+            if audio_format == 0 or channels <= 0 or sample_rate <= 0:
+                return False, "invalid WAV stream parameters", {}
+            found_fmt = True
+            details["channels"] = channels
+            details["sample_rate"] = sample_rate
+        offset = payload_end + (chunk_size & 1)
+    if not found_fmt:
+        return False, "missing WAV fmt chunk", {}
+    try:
+        with wave.open(io.BytesIO(raw_content), "rb") as wav:
+            channels = wav.getnchannels()
+            sample_rate = wav.getframerate()
+            frames = wav.getnframes()
+            if channels > 0 and sample_rate > 0:
+                details["channels"] = channels
+                details["sample_rate"] = sample_rate
+                details["duration_seconds"] = round(frames / sample_rate, 2)
+    except (wave.Error, EOFError, struct.error):
+        # Float or extensible WAVs carry valid RIFF fmt chunks while stdlib wave
+        # only decodes uncompressed integer PCM; keep the validated container.
+        pass
+    return True, "", details
+
+
+def _validate_audio_bytes(suffix: str, raw_content: bytes) -> tuple[bool, str, dict[str, Any]]:
+    if suffix == ".wav":
+        return _inspect_wav_audio(raw_content)
+    if suffix == ".mp3":
+        if raw_content.startswith(b"ID3") and len(raw_content) >= 10:
+            version_major = raw_content[3]
+            size_bytes = raw_content[6:10]
+            if version_major != 0xFF and all(byte < 0x80 for byte in size_bytes):
+                return True, "", {}
+            return False, "invalid ID3v2 tag header", {}
+        if (
+            len(raw_content) >= 4
+            and raw_content[0] == 0xFF
+            and (raw_content[1] & 0xE0) == 0xE0
+            and (raw_content[1] & 0x18) != 0x08
+            and (raw_content[1] & 0x06) != 0x00
+        ):
+            return True, "", {}
+        return False, "missing ID3 tag or MPEG frame sync header", {}
+    if suffix in {".ogg", ".oga", ".opus"}:
+        if len(raw_content) >= 27 and raw_content[:4] == b"OggS":
+            return True, "", {}
+        return False, "missing OggS container header", {}
+    if suffix == ".flac":
+        if len(raw_content) >= 8 and raw_content[:4] == b"fLaC":
+            return True, "", {}
+        return False, "missing fLaC stream marker", {}
+    if suffix == ".m4a":
+        if len(raw_content) >= 12 and raw_content[4:8] == b"ftyp":
+            return True, "", {}
+        return False, "missing ISO BMFF ftyp box", {}
+    if suffix == ".aac":
+        if (len(raw_content) >= 7 and raw_content[0] == 0xFF and (raw_content[1] & 0xF6) == 0xF0) or raw_content.startswith(b"ADIF"):
+            return True, "", {}
+        return False, "missing ADTS or ADIF audio header", {}
+    if suffix == ".weba":
+        if len(raw_content) >= 4 and raw_content.startswith(b"\x1a\x45\xdf\xa3"):
+            return True, "", {}
+        return False, "missing EBML WebM audio header", {}
+    return False, "unsupported audio format", {}
+
+
+def _parse_audio_document(file_name: str, raw_content: bytes) -> dict[str, Any]:
+    suffix = Path(file_name).suffix.lower()
+    valid, reason, details = _validate_audio_bytes(suffix, raw_content)
+    if not valid:
+        diagnostic = (
+            f"Audio validation failed for {Path(file_name).name}: {reason}. "
+            "Stored as a generic binary attachment instead."
+        )
+        fallback = _parse_binary_unknown_document(file_name=file_name, raw_content=raw_content)
+        fallback["parse_error"] = diagnostic
+        return fallback
+
+    media_type = AUDIO_MEDIA_TYPES[suffix]
+    audio_format = suffix.lstrip(".") or "audio"
+    lines = [
+        f"Audio attachment: {Path(file_name).name}",
+        f"Format: {audio_format}",
+        f"Media type: {media_type}",
+        f"Size: {len(raw_content):,} bytes",
+    ]
+    if "channels" in details and "sample_rate" in details:
+        lines.append(f"Audio stream: {details['channels']} ch, {details['sample_rate']} Hz")
+    if "duration_seconds" in details:
+        lines.append(f"Duration: {details['duration_seconds']:.2f} s")
+    return {
+        "title": Path(file_name).stem or Path(file_name).name,
+        "full_text": "\n".join(lines),
+        "format": audio_format,
+        "pages": 1,
+        "kind": "audio",
+        "media_type": media_type,
+        "summary": "Audio attachment",
     }
 
 
@@ -845,6 +978,8 @@ def _guess_media_type(file_name: str) -> str:
     suffix = Path(file_name).suffix.lower()
     if suffix in IMAGE_MEDIA_TYPES:
         return IMAGE_MEDIA_TYPES[suffix]
+    if suffix in AUDIO_MEDIA_TYPES:
+        return AUDIO_MEDIA_TYPES[suffix]
     if suffix in CODE_MEDIA_TYPES:
         return CODE_MEDIA_TYPES[suffix]
     if suffix in TEXT_MEDIA_TYPES:

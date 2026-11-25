@@ -21,6 +21,7 @@ import { APPEARANCE_STORAGE_KEYS, readAppearanceStorage } from "../lib/appearanc
 import { rightPanelDefaultWidth, rightPanelWidthRatio } from "../shell/right-panel-width";
 import { clampTextScale } from "../lib/text-scale";
 import { safeJsonParse } from "../lib/safe-parse";
+import { pushToast } from "../overlays/ToastContainer";
 import { cachedEditorDrafts, cachedEditorWorkspaceIndex, loadEditorDrafts, persistEditorDrafts, type EditorWorkspaceIndex } from "./editor-drafts";
 import { canClaimLegacyEditorDrafts, draftWindowOwnerId, windowDraftWorkspaceKey } from "./draft-window-owner";
 import { getContentBlocks, getThinkingFromMessage, getToolCallsFromMessage } from "../lib/content-blocks";
@@ -1044,4 +1045,18 @@ const sameToolCallRecord = (
   if (left.iterationId && right.iterationId) return left.iterationId === right.iterationId;
   if (left.stepId && right.stepId) return left.stepId === right.stepId;
   return true;
+};
+
+export const requestWorkspaceTrust = (targetWorkspace: string): void => {
+  const target = targetWorkspace.trim();
+  if (!target) return;
+  const rt = desktop();
+  if (!rt?.trustWorkspace) return;
+  void rt.trustWorkspace(target).then((trusted) => {
+    if (typeof trusted === "string" && !trusted.trim()) {
+      pushToast(`无法信任工作区 ${target}：目标目录尚未通过桌面端授权`, "error");
+    }
+  }).catch((error) => {
+    pushToast(`无法信任工作区 ${target}：${error instanceof Error ? error.message : String(error)}`, "error");
+  });
 };

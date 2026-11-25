@@ -15,10 +15,17 @@ TRUSTED_WORKSPACES_FILE = Path(DATA_ROOT) / "trusted_workspaces.json"
 def trust_created_task_directory(task_directory: Path) -> None:
     """Register the actual directory minted by a projectless create operation."""
     directory = task_directory.resolve()
+    normalized_directory = os.path.normcase(str(directory))
     with file_mutation_locks([TRUSTED_WORKSPACES_FILE]):
         payload = json.loads(TRUSTED_WORKSPACES_FILE.read_text(encoding="utf-8")) if TRUSTED_WORKSPACES_FILE.exists() else []
         roots = payload if isinstance(payload, list) else payload["roots"]
-        if any(directory.is_relative_to(Path(root).expanduser().resolve()) for root in roots):
+        # Even when a parent default-task directory is trusted in the ledger, record
+        # the exact task directory so desktop cold restarts can restore it directly
+        # without widening authorization across siblings.
+        if any(
+            os.path.normcase(str(Path(root).expanduser().resolve())) == normalized_directory
+            for root in roots
+        ):
             return
         roots.append(str(directory))
         TRUSTED_WORKSPACES_FILE.parent.mkdir(parents=True, exist_ok=True)
