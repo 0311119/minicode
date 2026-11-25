@@ -1,41 +1,47 @@
+.mc-masked-email {
+  cursor: default;
+}
+
 .mc-quota-meter {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .mc-quota-meter.is-menu {
-  padding: 6px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  background: color-mix(in oklab, var(--text-primary) 2%, transparent);
+  padding: 2px 6px;
 }
 
 .mc-quota-meter.is-settings {
-  padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.mc-quota-inline-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.mc-quota-reset-inline {
+  color: var(--text-muted);
 }
 
 .mc-quota-grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 8px 18px;
-}
-
-.mc-quota-meter.is-settings:not([data-single="true"]) .mc-quota-grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-@media (max-width: 640px) {
-  .mc-quota-meter.is-settings:not([data-single="true"]) .mc-quota-grid {
-    grid-template-columns: 1fr;
-  }
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .mc-quota-row {
   display: flex;
   flex-direction: column;
-  gap: 4px;
   min-width: 0;
 }
 
@@ -45,7 +51,7 @@
   justify-content: space-between;
   gap: 8px;
   font-size: 11px;
-  line-height: 1.3;
+  line-height: 1.35;
 }
 
 .mc-quota-label {
@@ -80,38 +86,7 @@
   color: var(--state-danger);
 }
 
-.mc-quota-track {
-  height: 3px;
-  border-radius: var(--radius-full);
-  background: color-mix(in oklab, var(--text-primary) 12%, transparent);
-  overflow: hidden;
-}
-
-.mc-quota-fill {
-  height: 100%;
-  border-radius: var(--radius-full);
-  background: var(--text-primary);
-  transition: width 160ms ease-out;
-}
-
-.mc-quota-fill[data-tone="warning"] {
-  background: var(--color-text-warning);
-}
-
-.mc-quota-fill[data-tone="danger"] {
-  background: var(--state-danger);
-}
-
-.mc-quota-reset-at {
-  font-size: 10px;
-  line-height: 1.2;
-  color: var(--text-muted);
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
 .mc-quota-credits-line {
-  margin: 0;
   font-size: 11px;
   line-height: 1.35;
   color: var(--text-muted);

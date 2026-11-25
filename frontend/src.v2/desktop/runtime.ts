@@ -672,6 +672,7 @@ export interface MiniCodeDesktop {
     onAppearanceChanged(callback: (state: WindowAppearanceState) => void): () => void;
     onStateChanged(callback: (state: DesktopWindowState) => void): () => void;
     minimize(): Promise<void>;
+    focus?(): Promise<boolean>;
     maximize(): Promise<void>;
     close(source?: DesktopWindowCloseSource): Promise<void>;
     captureUnloadIntent(): { id: string; action: "close" | "reload"; ignoreCache: boolean };
@@ -1175,6 +1176,17 @@ const requireDesktopShell = (action: string): boolean => {
 };
 
 export const openExternal = (target: string) => desktop()?.openExternal(target);
+export const focusDesktopWindow = async (): Promise<boolean> => {
+  try {
+    if (!isDesktop()) {
+      if (typeof window !== "undefined" && typeof window.focus === "function") window.focus();
+      return true;
+    }
+    return Boolean(await desktop()?.windowControls?.focus?.());
+  } catch {
+    return false;
+  }
+};
 export const openPath = (target: string) => {
   if (!requireDesktopShell("使用默认应用打开文件")) return undefined;
   return desktop()?.openPath(target);

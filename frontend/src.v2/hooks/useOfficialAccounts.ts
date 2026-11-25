@@ -1,4 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
+import { focusDesktopWindow } from "../desktop/runtime";
+import { pushToast } from "../overlays/ToastContainer";
 import { apiBase, runtimeToken } from "../protocol/api";
 import { openAuthWebLink } from "../lib/open-preferred-target";
 import {
@@ -7,7 +9,7 @@ import {
 } from "../protocol/official-agents";
 
 export { notifyOfficialAccountsChanged } from "../protocol/official-agents";
-export type OfficialAccountLoginIntent = { id: number; provider: string; connectionId?: string; busy: boolean; error?: string };
+export type OfficialAccountLoginIntent = { id: number; provider: string; connectionId?: string; baselineOpId?: string; busy: boolean; error?: string };
 type Snapshot = {
   connections: OfficialAgentConnection[];
   providers: OfficialAgentProvider[];
@@ -47,6 +49,8 @@ class OfficialAccountsStore {
   private writes = new Map<string, { controller: AbortController; promise: Promise<OfficialAgentConnection | undefined> }>();
   private intentId = 0;
   private openedAuthorization = new Set<string>();
+  private openedOperations = new Set<string>();
+  private handledLoginResults = new Set<string>();
   private dispatchingChange = false;
 
   constructor(private readonly owner: string, private readonly base: string) {}
@@ -86,9 +90,32 @@ class OfficialAccountsStore {
     this.dispatchingChange = true;
     try { notifyOfficialAccountsChanged(); } finally { this.dispatchingChange = false; }
   }
+  private handleLoginStateTransition(connections: OfficialAgentConnection[]) {
+    const intent = this.snapshot.loginIntent;
+    if (!intent?.connectionId) return;
+    const tracked = connections.find(row => row.id === intent.connectionId);
+    const op = tracked?.operation;
+    if (!op || op.type !== "login") return;
+    if (op.status !== "completed" && op.status !== "error") return;
+    const opKey = `${tracked.id}:${op.id}`;
+    const isFresh = !intent.baselineOpId || op.id !== intent.baselineOpId || this.openedOperations.has(opKey);
+    if (!isFresh || this.handledLoginResults.has(opKey)) return;
+    this.handledLoginResults.add(opKey);
+    if (this.openedOperations.has(opKey)) {
+      this.openedOperations.delete(opKey);
+      void focusDesktopWindow();
+    }
+    if (op.status === "completed") {
+      pushToast(`${tracked.name} 登录成功`, "success", 3500);
+    } else if (op.message) {
+      pushToast(op.message, "error", 5000);
+    }
+    this.publish({ loginIntent: null });
+  }
   private updateConnections(connections: OfficialAgentConnection[], notify = false) {
     const modelsByConnection = Object.fromEntries(connections.map(connection => [connection.id, connection.models ?? []]));
     this.publish({ connections, modelsByConnection });
+    this.handleLoginStateTransition(connections);
     void this.openLoginAuthorization();
     if (notify) this.changed();
     this.schedulePoll();
@@ -147,7 +174,8 @@ class OfficialAccountsStore {
     try {
       const opened = await openAuthWebLink(url);
       if (!this.currentOwner() || this.snapshot.loginIntent?.id !== intent.id || this.snapshot.connections.find(row => row.id === intent.connectionId)?.operation?.id !== operation.id) return false;
-      if (!opened) this.intentPatch(intent.id, { error: "无法打开登录页面，请重试。" });
+      if (opened) this.openedOperations.add(`${connection!.id}:${operation.id}`);
+      else this.intentPatch(intent.id, { error: "无法打开登录页面，请重试。" });
       return opened;
     } catch (error) {
       if (this.currentOwner()) this.intentPatch(intent.id, { error: messageOf(error) });
@@ -166,9 +194,11 @@ class OfficialAccountsStore {
           method, signal: controller.signal, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         }, this.base);
         if (controller.signal.aborted || !this.currentOwner() || this.writes.get(key)?.controller !== controller) return undefined;
-        if (result.connection) this.updateConnection(result.connection);
         if (intentId !== undefined && result.connection) {
           this.intentPatch(intentId, { connectionId: result.connection.id, error: undefined });
+        }
+        if (result.connection) this.updateConnection(result.connection);
+        if (intentId !== undefined && result.connection) {
           void this.openLoginAuthorization();
         }
         return result.connection;
@@ -196,15 +226,36 @@ class OfficialAccountsStore {
     const pending = this.writes.get(`connect:${provider}`);
     if (existing?.provider === provider && pending) return pending.promise;
     const connection = this.snapshot.connections.find(row => row.provider === provider && row.operation?.type === "login" && row.operation.status === "pending");
+    const existingConn = connection ?? this.snapshot.connections.find(row => row.provider === provider);
     const id = ++this.intentId;
-    this.publish({ loginIntent: { id, provider, connectionId: connection?.id, busy: !connection }, error: "" });
+    this.publish({
+      loginIntent: {
+        id,
+        provider,
+        connectionId: connection?.id,
+        baselineOpId: existingConn?.operation?.status === "pending" ? undefined : existingConn?.operation?.id,
+        busy: !connection,
+      },
+      error: "",
+    });
     if (connection) { void this.openLoginAuthorization(); this.schedulePoll(); return Promise.resolve(connection); }
     return this.mutate(`connect:${provider}`, "/connect", { provider }, "POST", id);
   };
   loginConnection = (connectionId: string) => {
     const connection = this.snapshot.connections.find(row => row.id === connectionId);
     const id = ++this.intentId;
-    if (connection) this.publish({ loginIntent: { id, provider: connection.provider, connectionId, busy: true }, error: "" });
+    if (connection) {
+      this.publish({
+        loginIntent: {
+          id,
+          provider: connection.provider,
+          connectionId,
+          baselineOpId: connection.operation?.status === "pending" ? undefined : connection.operation?.id,
+          busy: true,
+        },
+        error: "",
+      });
+    }
     return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/login`, undefined, "POST", id);
   };
   addAccount = async (provider: string): Promise<OfficialAgentConnection | undefined> => {
@@ -279,7 +330,15 @@ class OfficialAccountsStore {
     const connection = this.snapshot.connections.find(row => row.id === connectionId);
     if (!connection?.auth.methods?.some(method => method.id === methodId && method.type === "agent")) return Promise.resolve(undefined);
     const id = this.snapshot.loginIntent?.connectionId === connectionId ? this.snapshot.loginIntent.id : ++this.intentId;
-    this.publish({ loginIntent: { id, provider: connection.provider, connectionId, busy: true } });
+    this.publish({
+      loginIntent: {
+        id,
+        provider: connection.provider,
+        connectionId,
+        baselineOpId: connection.operation?.status === "pending" ? undefined : connection.operation?.id,
+        busy: true,
+      },
+    });
     return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/login`, { method_id: methodId }, "POST", id);
   };
   submitCode = (connectionId: string, operationId: string, code: string) => {
@@ -290,12 +349,16 @@ class OfficialAccountsStore {
   respondLogin = async (connectionId: string, operationId: string, interactionId: string, action: "accept" | "decline") => {
     const connection = this.snapshot.connections.find(row => row.id === connectionId), operation = connection?.operation;
     if (this.writes.has(connectionId) || operation?.id !== operationId || operation.status !== "pending" || !operation.requires_consent || operation.interaction_id !== interactionId) return;
+    if (action === "decline" && operation.authorization_url) {
+      this.openedAuthorization.add(JSON.stringify([connectionId, operationId, operation.authorization_url]));
+    }
     if (action === "accept") {
       if (!operation.authorization_url) return;
       const opened = await openAuthWebLink(operation.authorization_url);
       const latest = this.snapshot.connections.find(row => row.id === connectionId)?.operation;
       if (!opened || !this.currentOwner() || latest?.id !== operationId || latest.interaction_id !== interactionId || latest.status !== "pending") return;
       this.openedAuthorization.add(JSON.stringify([connectionId, operationId, operation.authorization_url]));
+      this.openedOperations.add(`${connectionId}:${operationId}`);
     }
     return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/login/${encodeURIComponent(operationId)}/respond`, { interaction_id: interactionId, action }, "POST", this.snapshot.loginIntent?.id);
   };

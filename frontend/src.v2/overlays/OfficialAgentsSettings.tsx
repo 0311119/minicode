@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ChevronDown, Copy, Download, Eye, EyeOff, RefreshCw, Trash2 } from "../lib/icons";
+import { ChevronDown, Copy, Download, RefreshCw, Trash2 } from "../lib/icons";
+import { focusDesktopWindow } from "../desktop/runtime";
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
 import { type OfficialAgentConnectionState, notifyOfficialAgentsChanged } from "../hooks/useOfficialAgentSelection";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import type { OfficialAgentQuota } from "../protocol/official-agents";
 import { openAuthWebLink, openPreferredWebLink } from "../lib/open-preferred-target";
-import { maskEmailForPrivacy, useQuotaDisplayMode } from "../lib/official-quota";
 import { SelectMenu } from "../components/SelectMenu";
 import { OfficialAccountIcon } from "../components/OfficialAccountIcon";
-import { OfficialQuotaMeter } from "../components/OfficialQuotaMeter";
+import { MaskedEmail, OfficialQuotaMeter } from "../components/OfficialQuotaMeter";
 import { showConfirm } from "./DialogService";
 import { pushToast } from "./ToastContainer";
 import "./OfficialAgentsSettings.css";
@@ -112,14 +112,15 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
   const [busy, setBusy] = useState<string | null>(null);
   const [verifyingIds, setVerifyingIds] = useState<Record<string, boolean>>({});
   const [feedback, setFeedback] = useState<Record<string, VerifyFeedback>>({});
-  const [privacyMasked, setPrivacyMasked] = useState(false);
-  const [quotaMode, setQuotaMode] = useQuotaDisplayMode();
-  const [refreshingQuotas, setRefreshingQuotas] = useState(false);
   const activeRef = useRef(active);
   const readOperation = useRef<AbortController>();
   const writeOperation = useRef<{ id: symbol; controller: AbortController }>();
   const readVersion = useRef(0);
   const pendingVerifications = useRef<Map<string, { baselineOpId?: string; seenPending: boolean }>>(new Map());
+  const openedAuthUrlsRef = useRef<Set<string>>(new Set());
+  const pendingLoginOpsRef = useRef<Set<string>>(new Set());
+  const openedLoginOpsRef = useRef<Set<string>>(new Set());
+  const handledLoginResultsRef = useRef<Set<string>>(new Set());
 
   const request = async <T,>(path: string, options: RequestInit = {}): Promise<T> => {
     const response = await fetchWithTimeout(new URL(`/api/official-agents${path}`, apiBase()), {
@@ -199,6 +200,47 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
     }
   }, [connections, tr]);
 
+  const openLoginUrl = useCallback(async (connectionId: string, operationId: string, url: string) => {
+    const authKey = JSON.stringify([connectionId, operationId, url]);
+    if (openedAuthUrlsRef.current.has(authKey)) return true;
+    openedAuthUrlsRef.current.add(authKey);
+    pendingLoginOpsRef.current.add(`${connectionId}:${operationId}`);
+    const opened = await openAuthWebLink(url);
+    if (opened) openedLoginOpsRef.current.add(`${connectionId}:${operationId}`);
+    return opened;
+  }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    for (const conn of connections) {
+      const op = conn.operation;
+      if (!op || op.type !== "login") continue;
+      const opKey = `${conn.id}:${op.id}`;
+      if (op.status === "pending") {
+        pendingLoginOpsRef.current.add(opKey);
+        if (op.authorization_url && !op.requires_consent) {
+          void openLoginUrl(conn.id, op.id, op.authorization_url);
+        }
+        continue;
+      }
+      if ((op.status === "completed" || op.status === "error")
+        && pendingLoginOpsRef.current.has(opKey)
+        && !handledLoginResultsRef.current.has(opKey)) {
+        handledLoginResultsRef.current.add(opKey);
+        pendingLoginOpsRef.current.delete(opKey);
+        if (openedLoginOpsRef.current.has(opKey)) {
+          openedLoginOpsRef.current.delete(opKey);
+          void focusDesktopWindow();
+        }
+        if (op.status === "completed") {
+          pushToast(`${conn.name} ${tr("已登录")}`, "success", 3500);
+        } else if (op.message) {
+          pushToast(op.message, "error", 5000);
+        }
+      }
+    }
+  }, [active, connections, openLoginUrl, tr]);
+
   const operate = async (key: string, run: (signal: AbortSignal, current: () => boolean) => Promise<void>) => {
     if (!activeRef.current || writeOperation.current) return;
     readOperation.current?.abort(); ++readVersion.current; setLoading(false);
@@ -225,6 +267,14 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
 
   const saveConnection = (id: string, path: string, body?: unknown, method = "POST", clearDraft = false) =>
     operate(id, async (signal, current) => {
+      if (id !== "add" && !path.endsWith("/refresh")) {
+        setFeedback(prev => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
       const result = await request<{ connection: OfficialAgentConnection }>(path, {
         method, signal, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
@@ -278,30 +328,23 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
     }).catch(() => {});
   };
 
-  const refreshQuotas = async () => {
-    if (!activeRef.current || writeOperation.current || refreshingQuotas) return;
-    setRefreshingQuotas(true);
-    try {
-      const result = await request<{ connections: OfficialAgentConnection[]; providers: Provider[] }>("/quotas/refresh", { method: "POST" });
-      if (activeRef.current && Array.isArray(result.connections)) {
-        setConnections(result.connections);
-        if (Array.isArray(result.providers) && result.providers.length > 0) setProviders(result.providers);
-        notifyOfficialAgentsChanged();
-      }
-    } catch (reason) {
-      if (activeRef.current) pushToast(messageOf(reason), "error");
-    } finally {
-      if (activeRef.current) setRefreshingQuotas(false);
-    }
-  };
-
   const consent = (connection: OfficialAgentConnection, action: "accept" | "decline") => {
     const operation = connection.operation;
     if (!operation?.requires_consent || !operation.interaction_id) return;
+    const opKey = `${connection.id}:${operation.id}`;
+    if (action === "decline") {
+      if (operation.authorization_url) {
+        openedAuthUrlsRef.current.add(JSON.stringify([connection.id, operation.id, operation.authorization_url]));
+      }
+      pendingLoginOpsRef.current.delete(opKey);
+    }
     return operate(connection.id, async (signal, current) => {
       if (action === "accept") {
         if (!operation.authorization_url) return;
-        await openAuthWebLink(operation.authorization_url);
+        pendingLoginOpsRef.current.add(opKey);
+        openedAuthUrlsRef.current.add(JSON.stringify([connection.id, operation.id, operation.authorization_url]));
+        const opened = await openAuthWebLink(operation.authorization_url);
+        if (opened) openedLoginOpsRef.current.add(opKey);
         if (!current()) return;
       }
       const result = await request<{ connection: OfficialAgentConnection }>(
@@ -330,25 +373,6 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
     <div className="settings-section-heading settings-section-heading-row">
       <p className="settings-section-description">{tr("连接官方智能体账号，使用其已登录身份和可用模型。")}</p>
       <div className="official-agents-toolbar">
-        <div className="official-agents-mode-switch" role="group" aria-label={tr("额度口径")}>
-          <button type="button" className="official-agents-mode-btn" aria-pressed={quotaMode === "remaining"}
-            onClick={() => setQuotaMode("remaining")}>{tr("剩余")}</button>
-          <button type="button" className="official-agents-mode-btn" aria-pressed={quotaMode === "used"}
-            onClick={() => setQuotaMode("used")}>{tr("已用")}</button>
-        </div>
-        <button type="button" className="settings-icon-button" aria-pressed={privacyMasked}
-          aria-label={tr(privacyMasked ? "显示邮箱" : "隐藏邮箱")} title={tr(privacyMasked ? "显示邮箱" : "隐藏邮箱")}
-          onClick={() => setPrivacyMasked(value => !value)}>
-          {privacyMasked ? <EyeOff size={15} /> : <Eye size={15} />}
-        </button>
-        <button type="button" className="settings-action-button" disabled={loading || refreshingQuotas || Boolean(busy)}
-          onClick={() => void refreshQuotas()}>
-          <RefreshCw size={12} className={refreshingQuotas ? "official-agent-spin" : undefined} aria-hidden="true" />
-          <span>{tr(refreshingQuotas ? "正在刷新额度…" : "刷新额度")}</span>
-        </button>
-        <button type="button" className="settings-icon-button" aria-label={tr("刷新账号列表")} disabled={loading || Boolean(busy)} onClick={() => void refresh()}>
-          <RefreshCw size={16} className={loading ? "official-agent-spin" : undefined} />
-        </button>
         <SelectMenu
           ariaLabel={tr("添加官方智能体账号")}
           value=""
@@ -400,8 +424,6 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
       const connectionError = operation?.status === "error" ? operation.message || connection.error || connection.auth.message : connection.error || (connection.auth.status === "error" ? connection.auth.message : "");
       const connectionFeedback = feedback[connection.id];
       const rawAccountIdentity = connection.auth.label && connection.auth.label !== connection.name ? connection.auth.label : "";
-      const accountIdentity = rawAccountIdentity ? (privacyMasked ? maskEmailForPrivacy(rawAccountIdentity) : rawAccountIdentity) : "";
-      const displayName = privacyMasked ? maskEmailForPrivacy(connection.name) : connection.name;
       const planLabel = connection.quota?.plan || connection.auth.plan;
 
       return <section key={connection.id} className="settings-group official-agent-card" aria-label={connection.name}>
@@ -409,8 +431,8 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
           <button type="button" className="official-agent-disclosure" aria-label={connection.name} aria-expanded={isExpanded} aria-controls={panelId} disabled={busy === connection.id}
             onClick={() => setExpanded(rows => ({ ...rows, [connection.id]: !isExpanded }))}>
             <OfficialAccountIcon provider={connection.provider} name={connection.name} size={16} />
-            <span className="official-agent-name">{displayName}</span>
-            {accountIdentity && <span className="official-agent-identity">{accountIdentity}</span>}
+            <MaskedEmail className="official-agent-name" value={connection.name} />
+            {rawAccountIdentity && <MaskedEmail className="official-agent-identity" value={rawAccountIdentity} />}
             {planLabel && <span className="official-agent-plan-tag">{planLabel}</span>}
             {currentConnectionId === connection.id && <span className="official-agent-status">{tr("当前对话")}</span>}
             <span className="official-agent-status">{status}</span>
@@ -436,17 +458,12 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
                 {provider?.channel_label ? ` · ${tr(provider.channel_label as TranslationKey)}` : ""}
               </div>
               <div className="settings-row-description">
-                {connection.auth.label ? (privacyMasked ? maskEmailForPrivacy(connection.auth.label) : connection.auth.label) : connection.auth.message}
+                {connection.auth.label ? <MaskedEmail value={connection.auth.label} /> : connection.auth.message}
               </div>
-              {connection.provider === "antigravity" && (
-                <p className="official-agent-channel-note">
-                  {tr("Antigravity 使用官方托管 CLI (ACP) 独立 Google 授权，与 Antigravity 桌面端账号隔离，支持添加多个 Google 账号。")}
-                </p>
-              )}
             </div>
             <div className="official-agent-actions">
               {state === "not_installed" && provider?.can_install_managed && (
-                <button type="button" className="settings-action-button is-primary" disabled={locked}
+                <button type="button" className="settings-action-button" disabled={locked}
                   onClick={() => void saveConnection(connection.id, `${endpoint}/install`)}>
                   <Download size={13} aria-hidden="true" />
                   <span>{tr("一键安装运行时")}</span>
@@ -486,10 +503,10 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
               </button>
             </div>
           </div>
-          {!operationPending && connectionFeedback && (
+          {!operationPending && connectionFeedback && !connectionError && (
             <p className="official-agent-feedback" data-tone={connectionFeedback.tone} role="status">{connectionFeedback.text}</p>
           )}
-          {connection.runtime.available && !authenticated && provider?.login_mode === "terminal" && loginCommand && (
+          {connection.runtime.available && !authenticated && state !== "ready" && provider?.login_mode === "terminal" && loginCommand && (
             <div className="official-agent-operation">
               <p>{tr("在终端运行以下命令，然后验证连接。")}</p>
               <code>{loginCommand}</code>
@@ -524,7 +541,7 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
             <button type="button" className="settings-action-button" disabled={Boolean(busy) || !operation.authorization_url || !operation.interaction_id} onClick={() => void consent(connection, "accept")}>{tr("打开并继续")}</button>
             <button type="button" className="settings-action-button" disabled={Boolean(busy) || !operation.interaction_id} onClick={() => void consent(connection, "decline")}>{tr("拒绝")}</button>
           </div> : operation.authorization_url && <div className="official-agent-actions">
-            <button type="button" className="settings-action-button is-primary" onClick={() => void openAuthLink(operation.authorization_url!)}>{tr("打开登录页面")}</button>
+            <button type="button" className="settings-action-button" onClick={() => void openAuthLink(operation.authorization_url!)}>{tr("打开登录页面")}</button>
             <button type="button" className="settings-action-button" onClick={() => copyText(operation.authorization_url!, "已复制授权链接")}>
               <Copy size={12} aria-hidden="true" />
               <span>{tr("复制授权链接")}</span>

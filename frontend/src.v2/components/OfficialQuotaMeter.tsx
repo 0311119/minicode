@@ -5,6 +5,7 @@ import {
   formatQuotaCountdown,
   formatQuotaResetTime,
   formatQuotaResetTooltip,
+  maskEmailForPrivacy,
   quotaDisplayPercent,
   quotaRiskTone,
   quotaWindowLabel,
@@ -12,12 +13,39 @@ import {
 } from "../lib/official-quota";
 import "./OfficialQuotaMeter.css";
 
+export interface MaskedEmailProps {
+  value: string;
+  className?: string;
+}
+
+/** Masks email identities with `**` by default and reveals the full address on hover or focus. */
+export function MaskedEmail({ value, className }: MaskedEmailProps) {
+  const [revealed, setRevealed] = useState(false);
+  const masked = maskEmailForPrivacy(value);
+  if (masked === value) {
+    return <span className={className} title={value}>{value}</span>;
+  }
+  return (
+    <span
+      className={className ? `mc-masked-email ${className}` : "mc-masked-email"}
+      title={value}
+      tabIndex={0}
+      onMouseEnter={() => setRevealed(true)}
+      onMouseLeave={() => setRevealed(false)}
+      onFocus={() => setRevealed(true)}
+      onBlur={() => setRevealed(false)}
+    >
+      {revealed ? value : masked}
+    </span>
+  );
+}
+
 export interface OfficialQuotaMeterProps {
   quota?: OfficialAgentQuota | null;
   variant?: "menu" | "settings";
 }
 
-/** Codex-native monochrome rate-limit progress windows with live local countdowns. */
+/** Minimalist Codex-style rate-limit summary without heavy progress tracks or borders. */
 export function OfficialQuotaMeter({ quota, variant = "menu" }: OfficialQuotaMeterProps) {
   const { t, locale } = useI18n();
   const [mode] = useQuotaDisplayMode();
@@ -40,11 +68,47 @@ export function OfficialQuotaMeter({ quota, variant = "menu" }: OfficialQuotaMet
 
   if (!quota || quota.windows.length === 0) return null;
 
-  const isSingle = quota.windows.length === 1;
   const credits = quota.reset_credits;
+  const creditNode = credits && credits.available_count > 0 ? (() => {
+    const expTime = formatQuotaResetTime(credits.next_expires_at, nowMs, locale);
+    const expTooltip = credits.expires_at?.map(ts => formatQuotaResetTooltip(ts, locale)).filter(Boolean).join(" / ")
+      || formatQuotaResetTooltip(credits.next_expires_at, locale);
+    return (
+      <span className="mc-quota-credits-line" title={expTooltip}>
+        {expTime
+          ? t("重置卡 {count} 张 · 最早 {time} 过期", { count: credits.available_count, time: expTime })
+          : t("重置卡 {count} 张", { count: credits.available_count })}
+      </span>
+    );
+  })() : null;
+
+  if (variant === "settings") {
+    return (
+      <div className="mc-quota-meter is-settings">
+        {quota.windows.map(win => {
+          const pct = quotaDisplayPercent(win.used_percent, mode);
+          const tone = quotaRiskTone(win.used_percent);
+          const countdown = formatQuotaCountdown(win.resets_at, nowMs, t);
+          const exactReset = formatQuotaResetTime(win.resets_at, nowMs, locale);
+          const fullResetTooltip = formatQuotaResetTooltip(win.resets_at, locale);
+          const resetSummary = countdown || (exactReset ? t("{time} 重置", { time: exactReset }) : "");
+          return (
+            <span key={win.id} className="mc-quota-inline-item" title={fullResetTooltip}>
+              <span className="mc-quota-label">{quotaWindowLabel(win, t)}</span>
+              <span className="mc-quota-percent" data-tone={tone}>
+                {mode === "remaining" ? t("剩 {pct}%", { pct }) : t("{pct}%", { pct })}
+              </span>
+              {resetSummary && <span className="mc-quota-reset-inline">· {resetSummary}</span>}
+            </span>
+          );
+        })}
+        {creditNode}
+      </div>
+    );
+  }
 
   return (
-    <div className={`mc-quota-meter is-${variant}`} data-single={isSingle ? "true" : undefined}>
+    <div className="mc-quota-meter is-menu">
       <div className="mc-quota-grid">
         {quota.windows.map(win => {
           const pct = quotaDisplayPercent(win.used_percent, mode);
@@ -52,44 +116,23 @@ export function OfficialQuotaMeter({ quota, variant = "menu" }: OfficialQuotaMet
           const countdown = formatQuotaCountdown(win.resets_at, nowMs, t);
           const exactReset = formatQuotaResetTime(win.resets_at, nowMs, locale);
           const fullResetTooltip = formatQuotaResetTooltip(win.resets_at, locale);
+          const resetLabel = countdown || (exactReset ? t("{time} 重置", { time: exactReset }) : "");
           return (
-            <div key={win.id} className="mc-quota-row">
+            <div key={win.id} className="mc-quota-row" title={fullResetTooltip}>
               <div className="mc-quota-row-head">
                 <span className="mc-quota-label">{quotaWindowLabel(win, t)}</span>
                 <span className="mc-quota-metrics">
-                  {countdown && (
-                    <span className="mc-quota-countdown" title={fullResetTooltip}>{countdown}</span>
-                  )}
+                  {resetLabel && <span className="mc-quota-countdown">{resetLabel}</span>}
                   <span className="mc-quota-percent" data-tone={tone}>
                     {mode === "remaining" ? t("剩 {pct}%", { pct }) : t("{pct}%", { pct })}
                   </span>
                 </span>
               </div>
-              <div className="mc-quota-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
-                aria-label={quotaWindowLabel(win, t)}>
-                <div className="mc-quota-fill" data-tone={tone} style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
-              </div>
-              {exactReset && (
-                <div className="mc-quota-reset-at" title={fullResetTooltip}>
-                  {t("{time} 重置", { time: exactReset })}
-                </div>
-              )}
             </div>
           );
         })}
       </div>
-      {credits && credits.available_count > 0 && (() => {
-        const expTime = formatQuotaResetTime(credits.next_expires_at, nowMs, locale);
-        const expTooltip = credits.expires_at?.map(ts => formatQuotaResetTooltip(ts, locale)).filter(Boolean).join(" / ")
-          || formatQuotaResetTooltip(credits.next_expires_at, locale);
-        return (
-          <p className="mc-quota-credits-line" title={expTooltip}>
-            {expTime
-              ? t("重置卡 {count} 张 · 最早 {time} 过期", { count: credits.available_count, time: expTime })
-              : t("重置卡 {count} 张", { count: credits.available_count })}
-          </p>
-        );
-      })()}
+      {creditNode}
     </div>
   );
 }

@@ -143,9 +143,9 @@ export function maskEmailForPrivacy(value: string): string {
   if (at <= 0 || at === value.length - 1 || /\s/.test(value)) return value;
   const local = value.slice(0, at);
   const domain = value.slice(at);
-  if (local.length <= 2) return `${local[0]}****${domain}`;
-  if (local.length <= 4) return `${local[0]}****${local.slice(-1)}${domain}`;
-  return `${local.slice(0, 2)}****${local.slice(-2)}${domain}`;
+  if (local.length <= 2) return `${local[0]}**${domain}`;
+  if (local.length <= 4) return `${local[0]}**${local.slice(-1)}${domain}`;
+  return `${local.slice(0, 2)}**${local.slice(-2)}${domain}`;
 }
 
 export function formatQuotaInlineChip(

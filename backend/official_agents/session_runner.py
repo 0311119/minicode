@@ -42,8 +42,16 @@ def _normalize_user_input_questions(raw_questions: Any) -> list[dict[str, Any]]:
             "header": str(raw_item.get("header") or ""),
             "question": question_text,
         }
-        if "isOther" in raw_item:
-            entry["isOther"] = bool(raw_item["isOther"])
+        if "multiSelect" in raw_item or "multiple" in raw_item:
+            entry["multiSelect"] = bool(
+                raw_item["multiSelect"] if "multiSelect" in raw_item else raw_item["multiple"]
+            )
+        if "allowCustomAnswer" in raw_item:
+            entry["allowCustomAnswer"] = bool(raw_item["allowCustomAnswer"])
+        if "isOther" in raw_item or "allowCustomAnswer" in raw_item:
+            entry["isOther"] = bool(
+                raw_item["isOther"] if "isOther" in raw_item else raw_item["allowCustomAnswer"]
+            )
         if "isSecret" in raw_item:
             entry["isSecret"] = bool(raw_item["isSecret"])
         if isinstance(raw_item.get("options"), (list, tuple)):
@@ -326,6 +334,9 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
         reason = result.get("reason") or status
         if result.get("usage"):
             state.record_done({"usage": result["usage"]})
+        if status == "failed":
+            error = sanitize_llm_error_message(str(result.get("reason") or "")) or "Official agent turn failed"
+            await emit(AgentEvent.error(error, recoverable=True, error_type="official_agent"))
     except asyncio.CancelledError:
         status, reason = "cancelled", "user_cancelled"
         await stop()

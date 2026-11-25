@@ -442,6 +442,17 @@ function registerIpcHandlers() {
     win.minimize();
     return true;
   }));
+  ipcMain.handle("minicode:window:focus", withMainSender("minicode:window:focus", (event) => {
+    const win = getWin(event);
+    if (!win || win.isDestroyed()) return false;
+    if (win.isMinimized()) win.restore();
+    if (!win.isVisible()) win.show();
+    if (process.platform === "darwin" && app && typeof app.focus === "function") {
+      app.focus({ steal: true });
+    }
+    win.focus();
+    return true;
+  }));
   ipcMain.handle("minicode:window:state", withMainSender("minicode:window:state", event => ctx.getWindowState(getWin(event))));
   ipcMain.handle("minicode:window:appearance:get", withMainSender("minicode:window:appearance:get", event => windowAppearance.get(getWin(event))));
   ipcMain.handle("minicode:window:fontFamilies", withMainSender("minicode:window:fontFamilies", () => systemFonts.listFontFamilies()));

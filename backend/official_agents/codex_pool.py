@@ -124,6 +124,7 @@ class _PooledCodexEntry:
             self.pump_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self.pump_task
+        self._notify_closed_once({"method": "_transport/closed", "params": {"message": "Codex daemon closed"}})
         with suppress(Exception):
             await self.client.close()
 

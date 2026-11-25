@@ -71,6 +71,36 @@ function isPlanRequiredError(error) {
     || (status === 403 && /plan_required|free users|upgrade to pro/i.test(String(error?.message || "")));
 }
 
+function describeCursorError(error, { cancelled = false } = {}) {
+  const status = error?.status ?? error?.statusCode;
+  if (cancelled || error?.name === "AbortError"
+    || (error?.name === "AuthenticationError" && /cancel/i.test(String(error?.message || "")))) {
+    return { authStatus: "error", message: "Cursor 登录已取消。" };
+  }
+  if (status === 401 || error?.name === "AuthenticationError") {
+    return { authStatus: "signed_out", message: "Cursor 授权未完成或已失效，请重新登录。" };
+  }
+  if (isPlanRequiredError(error)) {
+    return {
+      authStatus: "error",
+      message: "该 Cursor 账号为免费版，官方 SDK 需要 Cursor Pro 或更高付费订阅。请升级套餐，或退出登录后切换付费账号。",
+    };
+  }
+  if (status === 403) {
+    return {
+      authStatus: "error",
+      message: "当前 Cursor 账号无权访问官方 SDK 接口（HTTP 403），请检查账号订阅或团队权限。",
+    };
+  }
+  if (isRateLimitError(error)) {
+    return { authStatus: "error", message: "Cursor 接口请求过于频繁（HTTP 429），请稍后重试。" };
+  }
+  if (isNetworkError(error) || error?.name === "TimeoutError") {
+    return { authStatus: "error", message: "无法连接 Cursor 官方服务，请检查网络或代理设置后重试。" };
+  }
+  return null;
+}
+
 export async function probeCursor(input, sdk = loadSdk()) {
   const store = credentialStore(input, sdk);
   const status = await sdk.Cursor.auth.status({ store });
@@ -97,49 +127,13 @@ export async function probeCursor(input, sdk = loadSdk()) {
       version: "1.4.2",
     };
   } catch (error) {
-    if (error?.status === 401 || error?.statusCode === 401 || error?.name === "AuthenticationError") {
+    const described = describeCursorError(error);
+    if (described?.authStatus === "signed_out") {
       return { auth: { status: "signed_out" }, models: [], version: "1.4.2" };
     }
-    if (isPlanRequiredError(error)) {
+    if (described) {
       return {
-        auth: {
-          status: "error",
-          label: identityLabel,
-          message: "该 Cursor 账号为免费版，官方 SDK 需要 Cursor Pro 或更高付费订阅。请升级套餐，或退出登录后切换付费账号。",
-        },
-        models: [],
-        version: "1.4.2",
-      };
-    }
-    if (error?.status === 403 || error?.statusCode === 403) {
-      return {
-        auth: {
-          status: "error",
-          label: identityLabel,
-          message: "当前 Cursor 账号无权访问官方 SDK 接口（HTTP 403），请检查账号订阅或团队权限。",
-        },
-        models: [],
-        version: "1.4.2",
-      };
-    }
-    if (isRateLimitError(error)) {
-      return {
-        auth: {
-          status: "error",
-          label: identityLabel,
-          message: "Cursor 接口请求过于频繁（HTTP 429），请稍后重试。",
-        },
-        models: [],
-        version: "1.4.2",
-      };
-    }
-    if (isNetworkError(error)) {
-      return {
-        auth: {
-          status: "error",
-          label: identityLabel,
-          message: "无法连接 Cursor 官方服务，请检查网络或代理设置后重试。",
-        },
+        auth: { status: "error", label: identityLabel, message: described.message },
         models: [],
         version: "1.4.2",
       };
@@ -162,19 +156,8 @@ export async function cursorAuth(input, context, sdk = loadSdk()) {
       signal: controller.signal, store: credentialStore(input, sdk),
     });
   } catch (error) {
-    if (controller.signal.aborted || error?.name === "AbortError"
-      || (error?.name === "AuthenticationError" && /cancel/i.test(String(error?.message || "")))) {
-      throw new BridgeError("Cursor 登录已取消。");
-    }
-    if (error?.name === "AuthenticationError") {
-      throw new BridgeError("Cursor 授权未完成或已失效，请重新登录。");
-    }
-    if (isRateLimitError(error)) {
-      throw new BridgeError("Cursor 接口请求过于频繁（HTTP 429），请稍后重试。");
-    }
-    if (isNetworkError(error) || error?.name === "TimeoutError") {
-      throw new BridgeError("无法连接 Cursor 官方服务，请检查网络或代理设置后重试。");
-    }
+    const described = describeCursorError(error, { cancelled: controller.signal.aborted });
+    if (described) throw new BridgeError(described.message);
     throw error;
   }
   return await probeCursor(input, sdk);
@@ -187,28 +170,31 @@ export async function runCursor(input, context, sdk = loadSdk()) {
   const authStatus = await sdk.Cursor.auth.status({ store });
   const credentials = authStatus.status === "logged-in" ? await store.load() : undefined;
   if (!credentials?.apiKey) throw new BridgeError("Cursor instance is not signed in");
-  const modelId = input.model || (await sdk.Cursor.models.list({ apiKey: credentials.apiKey }))[0]?.id;
-  if (!modelId) throw new BridgeError("Cursor account has no available model");
-  const options = {
-    model: { id: modelId },
-    apiKey: credentials.apiKey,
-    local: {
-      cwd: spec.cwd,
-      store: new sdk.JsonlLocalAgentStore(join(spec.profile_path, "cursor-sessions")),
-      autoReview: !full,
-      sandboxOptions: { enabled: !full && process.platform !== "win32" },
-    },
-  };
-  if (spec.permission_mode === "plan") options.tools = ["read", "grep", "glob", "ls"];
   const projection = createProjection(context.emit);
   const turnKey = randomUUID();
-  let agent, run, index = 0, current = "", thinking = "", streamed = false;
+  let agent, run, index = 0, thinkIndex = 0, current = "", thinking = "", streamed = false;
   context.onCancel(async () => { try { await run?.cancel(); } finally { agent?.close(); } });
   try {
+    const modelId = input.model || (await sdk.Cursor.models.list({ apiKey: credentials.apiKey }))[0]?.id;
+    if (!modelId) throw new BridgeError("Cursor account has no available model");
+    const options = {
+      model: { id: modelId },
+      apiKey: credentials.apiKey,
+      local: {
+        cwd: spec.cwd,
+        store: new sdk.JsonlLocalAgentStore(join(spec.profile_path, "cursor-sessions")),
+        autoReview: !full,
+        sandboxOptions: { enabled: !full && process.platform !== "win32" },
+      },
+    };
+    if (spec.permission_mode === "plan") {
+      options.mode = "plan";
+      options.tools = ["read", "grep", "glob", "ls"];
+    }
     agent = input.session_id ? await sdk.Agent.resume(input.session_id, options) : await sdk.Agent.create(options);
     context.session(agent.agentId);
     current = `${turnKey}:message:${++index}`;
-    thinking = `${current}:thinking`;
+    thinking = `${turnKey}:thinking:${++thinkIndex}`;
     run = await agent.send(input.prompt, { onDelta: async ({ update }) => {
       if (update.type === "text-delta") {
         streamed = true;
@@ -217,7 +203,7 @@ export async function runCursor(input, context, sdk = loadSdk()) {
         projection.closeText(current, "model_process");
         current = `${turnKey}:message:${++index}`;
       } else if (update.type === "thinking-delta") projection.thinking(thinking, update.text);
-      else if (update.type === "thinking-completed") { projection.thinking(thinking, "", true); thinking = `${current}:thinking:${index}`; }
+      else if (update.type === "thinking-completed") { projection.thinking(thinking, "", true); thinking = `${turnKey}:thinking:${++thinkIndex}`; }
     } });
     for await (const event of run.stream()) {
       if (event.type === "tool_call") {
@@ -229,9 +215,16 @@ export async function runCursor(input, context, sdk = loadSdk()) {
     const status = terminalStatus(result.status);
     if (!streamed && result.result) projection.text(current, result.result);
     projection.finish(status);
-    return { status, ...(result.usage ? { usage: result.usage } : {}), ...(result.error ? { reason: "Cursor SDK run failed" } : {}) };
+    const describedResultError = result.error ? describeCursorError(result.error)?.message : "";
+    return {
+      status,
+      ...(result.usage ? { usage: result.usage } : {}),
+      ...(result.error ? { reason: describedResultError || "Cursor SDK run failed" } : {}),
+    };
   } catch (error) {
     projection.finish("failed");
+    const described = describeCursorError(error);
+    if (described) throw new BridgeError(described.message);
     throw error;
   } finally { agent?.close(); }
 }

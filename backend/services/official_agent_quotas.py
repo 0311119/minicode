@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -81,9 +82,9 @@ def _clamp_percent(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     number = float(value)
-    if not (0.0 <= number <= 100.0):
+    if not math.isfinite(number) or number < 0.0:
         return None
-    rounded = round(number, 1)
+    rounded = round(min(100.0, number), 1)
     return int(rounded) if rounded.is_integer() else rounded
 
 
@@ -323,7 +324,16 @@ def parse_antigravity_usage_payload(payload: Any) -> dict[str, Any] | None:
     lines = payload.splitlines() if isinstance(payload, str) else list(payload or [])
     usage_data: dict[str, Any] | None = None
     for raw_line in lines:
-        obj = json.loads(raw_line) if isinstance(raw_line, str) else raw_line if isinstance(raw_line, dict) else None
+        if isinstance(raw_line, str):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+        else:
+            obj = raw_line if isinstance(raw_line, dict) else None
         if not isinstance(obj, dict):
             continue
         if isinstance(obj.get("groups"), list):
@@ -382,6 +392,26 @@ def parse_antigravity_usage_payload(payload: Any) -> dict[str, Any] | None:
     })
 
 
+def _strip_antigravity_acp_args(raw_args: Any) -> list[str]:
+    """Drop `acp` subcommand and ACP-only flags before calling top-level `--print=/usage`."""
+    cleaned: list[str] = []
+    skip_next = False
+    for index, token in enumerate(list(raw_args or [])):
+        text = str(token)
+        if skip_next:
+            skip_next = False
+            continue
+        if index == 0 and text == "acp":
+            continue
+        if text in {"--gemini-dir", "--app-data-dir"}:
+            skip_next = True
+            continue
+        if text.startswith(("--gemini-dir=", "--app-data-dir=")):
+            continue
+        cleaned.append(text)
+    return cleaned
+
+
 async def fetch_antigravity_quota(spec: dict[str, Any], *, timeout: float = 10.0) -> dict[str, Any] | None:
     """Invoke `agy --print=/usage --output-format stream-json` without running a model turn."""
     command = spec.get("command")
@@ -394,7 +424,7 @@ async def fetch_antigravity_quota(spec: dict[str, Any], *, timeout: float = 10.0
     }
     child = await asyncio.create_subprocess_exec(
         str(command),
-        *list(spec.get("args") or []),
+        *_strip_antigravity_acp_args(spec.get("args")),
         "--print=/usage",
         "--output-format",
         "stream-json",
@@ -406,6 +436,11 @@ async def fetch_antigravity_quota(spec: dict[str, Any], *, timeout: float = 10.0
     )
     try:
         stdout, _ = await asyncio.wait_for(child.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+        raise
     except (asyncio.TimeoutError, OSError):
         if child.returncode is None:
             child.kill()

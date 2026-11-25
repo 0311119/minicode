@@ -247,7 +247,7 @@ async function detectMajor(input) {
   const { stdout } = await promisify(execFile)(input.spec.command, [...(input.spec.args ?? []), "--version"], {
     cwd: input.spec.cwd, env: input.spec.env ?? process.env, timeout: 10000, maxBuffer: 65536, windowsHide: true,
   });
-  const version = stdout.match(/\b([12])\.\d+\.\d+/);
+  const version = stdout.match(/(?:\b|v)([12])\.\d+\.\d+/);
   if (!version) throw new BridgeError("Unrecognized OpenCode version");
   return Number(version[1]);
 }

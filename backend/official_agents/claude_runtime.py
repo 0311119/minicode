@@ -151,7 +151,7 @@ async def run_claude(spec, *, prompt, model, session_id, emit, approve, save_ses
                             ))
                 elif message.get("type") == "result":
                     fallback = message.get("result")
-                    if isinstance(fallback, str) and fallback and not texts:
+                    if isinstance(fallback, str) and fallback and not texts and not message.get("is_error"):
                         item_id = f"claude-{turn_key}-final"
                         await emit(AgentEvent.agent_message_started(item_id=item_id))
                         await emit(AgentEvent.agent_message_delta(fallback, item_id=item_id))

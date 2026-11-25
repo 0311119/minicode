@@ -130,6 +130,10 @@ export async function runOpenCode2(input, context, sdk, open = openOpenCode2) {
   terminal.promise.catch(() => {});
   let sessionID, streamTask, watchdog, stopping = false, accepted = false;
   const fail = (error) => terminal.reject(error);
+  const pauseWatchdog = () => {
+    clearTimeout(watchdog);
+    watchdog = null;
+  };
   const activity = () => {
     clearTimeout(watchdog);
     watchdog = setTimeout(() => fail(new BridgeError("OpenCode 2 stopped sending events")), 45000);
@@ -222,13 +226,24 @@ export async function runOpenCode2(input, context, sdk, open = openOpenCode2) {
         event.type.endsWith(".success") ? "completed" : data.error?.type === "aborted" ? "cancelled" : "failed");
     } else if (event.type === "permission.asked" && !requests.has(data.id)) {
       requests.add(data.id);
-      const answer = await context.approve(data.action, { id: data.id, args: data.metadata ?? {}, resources: data.resources, native_session_id: nativeID });
-      await client.permission.reply({ sessionID: nativeID, requestID: data.id,
-        decision: answer.action === "approve" ? "once" : "reject",
-        ...(answer.action === "approve" ? {} : { message: "The user declined this request." }) }, timeout());
+      pauseWatchdog();
+      try {
+        const answer = await context.approve(data.action, { id: data.id, args: data.metadata ?? {}, resources: data.resources, native_session_id: nativeID });
+        const approved = ["approve", "allow", "approve_once"].includes(answer?.action);
+        await client.permission.reply({ sessionID: nativeID, requestID: data.id,
+          decision: approved ? "once" : "reject",
+          ...(approved ? {} : { message: "The user declined this request." }) }, timeout());
+      } finally {
+        if (!stopping) activity();
+      }
     } else if (event.type === "form.created" && !requests.has(data.form.id)) {
       requests.add(data.form.id);
-      await answerForm(client, data.form, context);
+      pauseWatchdog();
+      try {
+        await answerForm(client, data.form, context);
+      } finally {
+        if (!stopping) activity();
+      }
     } else if (["session.step.ended", "session.step.failed"].includes(event.type) && data.tokens) {
       const tokens = data.tokens;
       usage.input_tokens += tokens.input + tokens.cache.read + tokens.cache.write;

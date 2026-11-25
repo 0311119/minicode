@@ -143,10 +143,13 @@ async def run_acp(spec, *, prompt, model, session_id, emit, approve, save_sessio
                     response = await await_client_response(client,
                         approve(str(tool.get("title") or tool.get("kind") or "agent_tool"),
                                 {"tool": tool, "options": params.get("options", [])}), terminal=prompt_task)
-                    allowed = response.get("action") == "approve"
-                    options = params.get("options", [])
-                    kind = "allow_once" if allowed else "reject_once"
-                    option = next((o for o in options if o.get("kind") == kind), None)
+                    allowed = response.get("action") in {"approve", "allow", "approve_once"}
+                    options = params.get("options") or []
+                    preferred_kinds = ("allow_once", "allow_always") if allowed else ("reject_once", "reject_always")
+                    option = next(
+                        (o for kind in preferred_kinds for o in options if isinstance(o, dict) and o.get("kind") == kind),
+                        None,
+                    )
                     outcome = {"outcome": "selected", "optionId": option["optionId"]} if option else {"outcome": "cancelled"}
                     await client.respond(message["id"], {"outcome": outcome})
                 else:
@@ -192,7 +195,11 @@ async def run_acp(spec, *, prompt, model, session_id, emit, approve, save_sessio
                         tool.get("rawInput") if isinstance(tool.get("rawInput"), dict) else {},
                         activity_kind=acp_kind,
                     ))
-                content = "\n".join(_content_text(c.get("content", c)) for c in tool.get("content", []))
+                raw_content = tool.get("content") or []
+                content = "\n".join(
+                    _content_text(c.get("content", c) if isinstance(c, dict) else c)
+                    for c in raw_content
+                )
                 if data.get("status") in {"completed", "failed"}:
                     await emit(AgentEvent.tool_result(
                         key,

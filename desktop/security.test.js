@@ -102,6 +102,7 @@ test("manual browser authority is supplied by the authenticated main IPC rather 
 
 test("IPC capability manifest permits declared channels and rejects unknown channels", () => {
   assert.equal(security.assertIpcCapability("minicode:window:minimize"), "minicode:window:minimize");
+  assert.equal(security.assertIpcCapability("minicode:window:focus"), "minicode:window:focus");
   assert.equal(security.assertIpcCapability("minicode:embeddedBrowser:list"), "minicode:embeddedBrowser:list");
   assert.equal(security.assertIpcCapability("minicode:sandbox:setup"), "minicode:sandbox:setup");
   assert.throws(

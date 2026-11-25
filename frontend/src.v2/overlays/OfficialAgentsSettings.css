@@ -5,10 +5,6 @@
 .official-agents-toolbar, .official-agent-actions { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
 .official-agents-toolbar { flex-shrink: 0; }
 .official-agents-toolbar :is(.settings-action-button, .settings-select) { flex-shrink: 0; white-space: nowrap; }
-.official-agents-mode-switch { flex-shrink: 0; display: inline-flex; align-items: center; padding: 2px; border: 1px solid var(--border-subtle); border-radius: 10px; background: color-mix(in oklab, var(--text-primary) 3%, transparent); }
-.official-agents-mode-btn { flex-shrink: 0; white-space: nowrap; min-height: 22px; padding: 0 8px; border: 0; border-radius: 8px; background: transparent; color: var(--text-secondary); font: inherit; font-size: 11px; font-weight: var(--fw-regular); line-height: 22px; cursor: pointer; }
-.official-agents-mode-btn[aria-pressed="true"] { background: var(--surface-base); color: var(--text-primary); font-weight: var(--fw-medium); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06); }
-.official-agents-settings .settings-icon-button[aria-pressed="true"] { color: var(--text-primary); background: color-mix(in oklab, var(--text-primary) 8%, transparent); }
 .official-agent-actions { flex-wrap: wrap; }
 .official-agent-plan-tag { flex-shrink: 0; padding: 1px 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-full); color: var(--text-secondary); font-size: 11px; font-weight: var(--fw-medium); line-height: 1.35; }
 .official-agent-card-quota { padding: 0 0 14px 24px; }
@@ -32,8 +28,6 @@
 .official-agents-settings :is(.settings-action-button, .settings-icon-button, .settings-select) { min-height: 28px; height: 28px; font-size: var(--text-chrome); line-height: 18px; }
 .official-agents-settings .settings-action-button { display: inline-flex; align-items: center; gap: 5px; padding: 0 8px; border: 1px solid transparent; border-radius: 10px; background: color-mix(in oklab, var(--text-primary) 5%, transparent); color: var(--text-primary); font-weight: var(--fw-regular); }
 .official-agents-settings .settings-action-button:hover:not(:disabled) { background: color-mix(in oklab, var(--text-primary) 10%, transparent); }
-.official-agents-settings .settings-action-button.is-primary { border-color: transparent; background: var(--text-primary); color: var(--text-on-accent); font-weight: var(--fw-medium); }
-.official-agents-settings .settings-action-button.is-primary:hover:not(:disabled) { opacity: 0.88; background: var(--text-primary); }
 .official-agents-settings .settings-icon-button { width: 28px; padding: 0; border-color: transparent; border-radius: 10px; background: transparent; color: var(--text-secondary); }
 .official-agents-settings .official-agent-delete:hover:not(:disabled) { color: var(--state-danger); }
 .official-agent-operation, .official-agent-editor { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px 0; }
@@ -50,7 +44,6 @@
 .official-agent-code input { min-width: 0; flex: 1; }
 .official-agents-error { margin: 0; color: var(--color-text-danger, var(--state-danger)); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .official-agent-card > .official-agents-error { padding: 0 0 20px 24px; }
-.official-agent-channel-note { margin: 4px 0 0; font-size: var(--text-xs); line-height: 1.45; color: var(--text-muted); }
 .official-agent-feedback { margin: 8px 0 0; padding: 6px 10px; border-radius: 8px; font-size: var(--text-xs); line-height: 1.4; background: color-mix(in oklab, var(--text-primary) 5%, transparent); color: var(--text-secondary); }
 .official-agent-feedback[data-tone="ok"] { background: color-mix(in oklab, var(--state-success) 10%, transparent); color: var(--state-success); }
 .official-agent-feedback[data-tone="warn"] { background: color-mix(in oklab, var(--color-text-warning) 10%, transparent); color: var(--color-text-warning); }

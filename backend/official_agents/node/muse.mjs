@@ -118,17 +118,19 @@ export async function runMuse(input, context, sdk) {
       } else if (["userInput/requested", "userInput/request"].includes(method)) {
         if (data.turnId !== turnId || approvals.has(`input:${data.userInputId}`)) return;
         const task = (async () => {
-          const answer = await context.approve("request_user_input", { id: data.userInputId, questions: data.questions.map((question) => ({
-            id: question.id, header: question.header, question: question.question, options: question.options,
+          const questions = Array.isArray(data.questions) ? data.questions : [];
+          const answer = await context.approve("request_user_input", { id: data.userInputId, questions: questions.map((question) => ({
+            id: question.id, header: question.header, question: question.question, options: Array.isArray(question.options) ? question.options : [],
           })) });
-          const answers = data.questions.map((question) => {
+          const answers = questions.map((question) => {
             const values = answer.answers?.[question.id]?.answers ?? [];
-            const selected = values.filter((value) => question.options.some((option) => option.label === value));
+            const opts = Array.isArray(question.options) ? question.options : [];
+            const selected = values.filter((value) => opts.some((option) => option.label === value));
             const custom = values.filter((value) => !selected.includes(value)).join("\n");
             if (!values.length || custom.length > 500) return null;
-            if (question.selection.mode === "single" && selected.length > 1) throw new BridgeError("Muse question accepts one choice");
+            if (question.selection?.mode === "single" && selected.length > 1) throw new BridgeError("Muse question accepts one choice");
             return { questionId: question.id,
-              ...(selected.length ? question.selection.mode === "single" ? { selectedLabel: selected[0] } : { selectedLabels: selected } : {}),
+              ...(selected.length ? question.selection?.mode === "single" ? { selectedLabel: selected[0] } : { selectedLabels: selected } : {}),
               ...(custom ? selected.length ? { note: custom } : { freeText: custom } : {}),
             };
           });
@@ -154,8 +156,7 @@ export async function runMuse(input, context, sdk) {
     host.connection.closed.then(() => { if (!closed) rejectDone(new BridgeError("Muse connection closed during turn")); });
     const approvalMode = fullAccess(input.spec) ? "allowAll" : "promptUnmatched";
     const opening = input.session_id
-      ? await host.connection.command("session/resume", { sessionId: input.session_id, excludeItems: true,
-        permissionProfile: fullAccess(input.spec) ? ":unrestricted" : ":ask-me" })
+      ? await host.connection.command("session/resume", { sessionId: input.session_id, excludeItems: true })
       : await host.connection.command("session/start", {
         workspaceRoot: input.spec.cwd, ...(input.model ? { modelId: input.model } : {}), providerId: "meta", approvalMode,
         permissionProfile: fullAccess(input.spec) ? ":unrestricted" : ":ask-me",

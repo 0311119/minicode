@@ -15,11 +15,27 @@ _BRIDGE = Path(__file__).with_name("node") / "bridge.mjs"
 
 def _bridge_spec(spec: dict) -> dict:
     env = dict(spec.get("env", os.environ))
-    node = env.get("MINICODE_EDITOR_NODE") or shutil.which("node", path=env.get("PATH"))
+    command_override = str(spec.get("command") or "").strip()
+    editor_node = str(env.get("MINICODE_EDITOR_NODE") or "").strip()
+    valid_override = (
+        spec.get("provider") == "cursor"
+        and bool(command_override)
+        and command_override != editor_node
+        and Path(command_override).is_file()
+        and os.access(command_override, os.X_OK)
+    )
+    path_node = shutil.which("node", path=env.get("PATH"))
+    if valid_override:
+        node = command_override
+        env.pop("ELECTRON_RUN_AS_NODE", None)
+    elif editor_node and ((Path(editor_node).is_file() and os.access(editor_node, os.X_OK)) or not path_node):
+        node = editor_node
+        env["ELECTRON_RUN_AS_NODE"] = "1"
+    else:
+        node = path_node
+        env.pop("ELECTRON_RUN_AS_NODE", None)
     if not node:
         raise AgentProtocolError("官方 SDK 智能体需要本机安装 Node.js 22.13 或更高版本。", safe=True)
-    if env.get("MINICODE_EDITOR_NODE"):
-        env["ELECTRON_RUN_AS_NODE"] = "1"
     return {"command": node, "args": [str(_BRIDGE)], "env": env, "cwd": spec.get("cwd")}
 
 

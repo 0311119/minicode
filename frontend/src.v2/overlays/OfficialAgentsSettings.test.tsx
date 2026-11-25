@@ -4,10 +4,12 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { OfficialAgentsSettings } from "./OfficialAgentsSettings";
 
-const fixture = vi.hoisted(() => ({ fetch: vi.fn(), open: vi.fn(), socket: { sessionId: "official-session" as string | undefined } }));
+const fixture = vi.hoisted(() => ({ fetch: vi.fn(), open: vi.fn(), focus: vi.fn(), socket: { sessionId: "official-session" as string | undefined } }));
 vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(),
   apiBase: () => "http://official.test", authHeaders: () => ({}), fetchWithTimeout: fixture.fetch }));
 vi.mock("../lib/open-preferred-target", () => ({ openPreferredWebLink: fixture.open, openAuthWebLink: fixture.open }));
+vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(),
+  focusDesktopWindow: fixture.focus }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => fixture.socket }));
 const providers = [{ id: "fixture-official", name: "Fixture Official", login_mode: "browser", installation_url: "https://official.example/install" }];
 const connection = { id: "account-1", provider: "fixture-official", name: "Work account", binary_path: "", enabled: true, can_run: false,
@@ -21,7 +23,7 @@ const expandAccount = async () => {
 };
 const writes = () => fixture.fetch.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
 const originalConversationSwitch = useAppStore.getState().requestConversationSwitch;
-beforeEach(() => { fixture.fetch.mockReset(); fixture.open.mockReset(); fixture.socket.sessionId = "official-session"; useAppStore.setState({ isConnected: true, requestConversationSwitch: originalConversationSwitch }); });
+beforeEach(() => { fixture.fetch.mockReset(); fixture.open.mockReset().mockResolvedValue(true); fixture.focus.mockReset().mockResolvedValue(true); fixture.socket.sessionId = "official-session"; useAppStore.setState({ isConnected: true, requestConversationSwitch: originalConversationSwitch }); });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 it("renders only server-declared providers and creates the selected official connection", async () => {
@@ -57,8 +59,9 @@ it("keeps drafts during background login polling and only renders verified model
   fireEvent.change(screen.getByRole("textbox", { name: "账号名称" }), { target: { value: "Unsaved custom name" } });
   fireEvent.click(screen.getByRole("button", { name: "登录", exact: true }));
   await screen.findByText("ABCD"); expect(screen.queryByText("已登录")).toBeNull();
+  await waitFor(() => expect(fixture.open).toHaveBeenCalledExactlyOnceWith("https://official.example/login"));
   fireEvent.click(screen.getByRole("button", { name: "打开登录页面" }));
-  expect(fixture.open).toHaveBeenCalledExactlyOnceWith("https://official.example/login");
+  expect(fixture.open).toHaveBeenCalledTimes(2);
   expect(screen.getByRole("textbox", { name: "账号名称" })).toHaveProperty("value", "Unsaved custom name");
   vi.useFakeTimers();
   view.rerender(<OfficialAgentsSettings active={false} />);
@@ -67,6 +70,7 @@ it("keeps drafts during background login polling and only renders verified model
   expect(fixture.fetch).toHaveBeenCalledTimes(reads);
   current = { ...current, auth: { status: "signed_in", message: "Official account verified" }, models: [{ id: "real-model", name: "Returned model" }], operation: { id: "login-1", type: "login", status: "completed" } };
   await act(async () => view.rerender(<OfficialAgentsSettings active />));
+  expect(fixture.focus).toHaveBeenCalledOnce();
   expect(screen.getByText("已登录")).toBeTruthy();
   const summaryRow = screen.getByRole("button", { name: "Work account", exact: true });
   expect(within(summaryRow).getByText("1 个模型")).toBeTruthy();
@@ -346,7 +350,7 @@ it("triggers managed runtime installation from not_installed state", async () =>
   await waitFor(() => expect(writes()[0][0].pathname).toBe("/api/official-agents/ag-2/install"));
 });
 
-it("renders official quotas, switches remaining/used mode, masks emails, and copies sign-in URL", async () => {
+it("renders clean quotas without bars, removes clutter toolbar controls, masks emails with ** until hover, and auto-opens sign-in URL", async () => {
   const codexProvider = { id: "codex", name: "Codex", login_mode: "browser" as const, channel_label: "codex CLI · 浏览器授权" };
   const connWithQuota = {
     ...connection,
@@ -374,12 +378,7 @@ it("renders official quotas, switches remaining/used mode, masks emails, and cop
     name: "Antigravity",
     operation: { id: "op-l1", type: "login" as const, status: "pending" as const, authorization_url: "https://accounts.google.com/o/oauth2/auth?state=1" },
   };
-  fixture.fetch.mockImplementation(async (url, init) => {
-    if (init?.method === "POST" && url.pathname === "/api/official-agents/quotas/refresh") {
-      return response({ providers: [codexProvider], connections: [connWithQuota, pendingConn] });
-    }
-    return response({ providers: [codexProvider], connections: [connWithQuota, pendingConn] });
-  });
+  fixture.fetch.mockImplementation(async () => response({ providers: [codexProvider], connections: [connWithQuota, pendingConn] }));
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
 
@@ -388,31 +387,29 @@ it("renders official quotas, switches remaining/used mode, masks emails, and cop
   expect(screen.getByText("剩 75%")).toBeTruthy();
   expect(screen.getByText("剩 40%")).toBeTruthy();
   expect(screen.getByText(/重置卡 2 张/)).toBeTruthy();
+  expect(screen.queryByRole("progressbar")).toBeNull();
+  expect(screen.queryByRole("button", { name: "已用", exact: true })).toBeNull();
+  expect(screen.queryByRole("button", { name: "剩余", exact: true })).toBeNull();
+  expect(screen.queryByRole("button", { name: "隐藏邮箱" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "刷新额度" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "刷新账号列表" })).toBeNull();
 
-  // Switch between Remaining / Used display modes
-  fireEvent.click(screen.getByRole("button", { name: "已用", exact: true }));
-  expect(screen.getByText("25%")).toBeTruthy();
-  expect(screen.getByText("60%")).toBeTruthy();
-
-  // Switch back to Remaining so shared storage returns to default, then check sign-in link copy & quota refresh
-  fireEvent.click(screen.getByRole("button", { name: "剩余", exact: true }));
-  expect(screen.getByText("剩 75%")).toBeTruthy();
-
-  // Toggle email privacy mask
-  fireEvent.click(screen.getByRole("button", { name: "隐藏邮箱" }));
-  expect(screen.getAllByText("al****ev@example.com").length).toBeGreaterThan(0);
+  // Emails are masked by default with ** and reveal on hover
+  const maskedEmail = screen.getAllByText("al**ev@example.com")[0];
+  expect(maskedEmail).toBeTruthy();
   expect(screen.queryByText("alice.dev@example.com")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "显示邮箱" }));
-  expect(screen.getAllByText("alice.dev@example.com").length).toBeGreaterThan(0);
+  fireEvent.mouseEnter(maskedEmail);
+  expect(screen.getByText("alice.dev@example.com")).toBeTruthy();
+  fireEvent.mouseLeave(maskedEmail);
+  expect(screen.queryByText("alice.dev@example.com")).toBeNull();
 
-  // Copy sign-in link and trigger explicit quota refresh
+  // Pending OAuth link opens automatically and copy action still works
+  await waitFor(() => expect(fixture.open).toHaveBeenCalledWith("https://accounts.google.com/o/oauth2/auth?state=1"));
   fireEvent.click(screen.getByRole("button", { name: "复制授权链接" }));
   expect(writeText).toHaveBeenCalledWith("https://accounts.google.com/o/oauth2/auth?state=1");
-  fireEvent.click(screen.getByRole("button", { name: "刷新额度" }));
-  await waitFor(() => expect(writes().some(([u]) => u.pathname === "/api/official-agents/quotas/refresh")).toBe(true));
 });
 
-it("shows logged-in email, plan error, and logout action when browser provider probe returns auth error", async () => {
+it("shows masked logged-in email, plan error, and logout action when browser provider probe returns auth error", async () => {
   const cursorProvider = { id: "cursor", name: "Cursor", login_mode: "browser" as const, channel_label: "官方 SDK · 浏览器授权" };
   const errorConn = {
     ...connection,
@@ -431,8 +428,11 @@ it("shows logged-in email, plan error, and logout action when browser provider p
   render(<OfficialAgentsSettings active />);
   await screen.findByText("登录验证失败");
   fireEvent.click(screen.getByRole("button", { name: "Cursor", exact: true }));
-  expect(screen.getAllByText("free@example.com").length).toBeGreaterThan(0);
+  const maskedErrEmail = screen.getAllByText("f**e@example.com")[0];
+  expect(maskedErrEmail).toBeTruthy();
   expect(screen.getByRole("alert").textContent).toContain("Cursor Pro");
+  fireEvent.mouseEnter(maskedErrEmail);
+  expect(screen.getByText("free@example.com")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
   await waitFor(() => expect(writes().some(([u]) => u.pathname === "/api/official-agents/cursor-err/logout")).toBe(true));
 });

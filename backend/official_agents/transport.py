@@ -81,6 +81,8 @@ class JsonRpcClient:
         failure = AgentProtocolError("Official agent exited before completing the request")
         try:
             while line := await self.process.stdout.readline():
+                if not line.strip():
+                    continue
                 try:
                     payload = json.loads(line)
                 except (ValueError, UnicodeDecodeError):
@@ -96,7 +98,8 @@ class JsonRpcClient:
                         future.set_exception(AgentProtocolError(
                             str(error.get("message") or "Agent request failed"), code=error.get("code")))
                     else:
-                        future.set_result(payload.get("result", {}))
+                        result = payload.get("result")
+                        future.set_result({} if result is None else result)
                 else:
                     # A bounded queue prevents a failed consumer from retaining
                     # unbounded tool output. Fail closed rather than drop events.

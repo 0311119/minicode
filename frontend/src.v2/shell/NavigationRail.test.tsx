@@ -259,7 +259,11 @@ it("shows error identity and logout option in account detail when Cursor probe r
   const cursorRow = await screen.findByRole("menuitem", { name: /Cursor/ });
   fireEvent.click(cursorRow);
   await waitFor(() => expect(screen.getByRole("button", { name: "返回订阅账号" })).toBeTruthy());
+  const masked = screen.getByText("f**e@example.com");
+  expect(masked).toBeTruthy();
+  fireEvent.mouseEnter(masked);
   expect(screen.getByText("free@example.com")).toBeTruthy();
+  fireEvent.mouseLeave(masked);
   expect(screen.getByRole("alert").textContent).toContain("Cursor Pro");
   fireEvent.click(screen.getByRole("menuitem", { name: "退出登录" }));
   await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith("/api/official-agents/conn-cursor/logout") && init?.method === "POST")).toBe(true));

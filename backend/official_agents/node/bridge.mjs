@@ -55,6 +55,7 @@ export function createProjection(emit) {
 }
 
 export async function main() {
+  delete process.env.ELECTRON_RUN_AS_NODE;
   const write = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
   const notify = (method, params) => write({ jsonrpc: "2.0", method, params });
   // Some SDK builds log through console; preserve protocol framing even then.

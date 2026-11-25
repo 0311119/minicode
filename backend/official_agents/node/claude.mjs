@@ -49,10 +49,12 @@ async function handle(request) {
     await new Promise(resolve => abort.signal.addEventListener("abort", resolve, { once: true }));
   }
   try {
+    const childEnv = { ...process.env };
+    delete childEnv.ELECTRON_RUN_AS_NODE;
     const options = {
       pathToClaudeCodeExecutable: params.command,
       cwd: params.cwd,
-      env: process.env,
+      env: childEnv,
       abortController: abort,
       settingSources: ["user", "project", "local"],
       includePartialMessages: !probe,
@@ -65,7 +67,7 @@ async function handle(request) {
       ...(!probe && params.effort !== undefined ? { effort: params.effort } : {}),
       ...(params.session_id ? { resume: params.session_id } : {}),
       ...(probe ? { settings: { disableAllHooks: true }, allowedTools: [], mcpServers: {}, strictMcpConfig: true,
-        env: { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: "false", CLAUDE_CODE_AUTO_CONNECT_IDE: "0", CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: "1" } } : {}),
+        env: { ...childEnv, ENABLE_CLAUDEAI_MCP_SERVERS: "false", CLAUDE_CODE_AUTO_CONNECT_IDE: "0", CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: "1" } } : {}),
       canUseTool: async (name, args) => {
         if (probe) return { behavior: "deny", message: "Provider checks do not execute tools" };
         const result = await approval(name, args);
@@ -79,7 +81,7 @@ async function handle(request) {
       const initialized = await activeQuery.initializationResult();
       const account = initialized.account ?? {};
       const noKey = !account.apiKeySource || account.apiKeySource === "none";
-      const signedOut = account.tokenSource === "none" && noKey && !account.email && !account.subscriptionType;
+      const signedOut = (!account.tokenSource || account.tokenSource === "none") && noKey && !account.email && !account.subscriptionType;
       const authenticated = Boolean(account.email || account.subscriptionType || (account.tokenSource && account.tokenSource !== "none") || !noKey);
       let usageRaw = null;
       if (authenticated && typeof activeQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET === "function") {
@@ -98,8 +100,7 @@ async function handle(request) {
       const models = (initialized.models ?? []).map(model => ({ id: model.value, name: model.displayName ?? model.value,
         description: model.description ?? "", reasoning_efforts: model.supportedEffortLevels ?? [] }));
       write({ id: request.id, result: { auth: { status: signedOut ? "signed_out" : authenticated ? "signed_in" : "unknown",
-        ...(account.email ? { label: account.email } : {}),
-        ...(account.subscriptionType ? { subscription_type: account.subscriptionType } : {}) },
+        ...(account.email ? { label: account.email } : {}) },
         models,
         ...(usageRaw ? { usage_raw: usageRaw } : {}),
         ...(account.subscriptionType ? { account_raw: { subscriptionType: account.subscriptionType } } : {}) } });
@@ -110,11 +111,23 @@ async function handle(request) {
         if (message.type === "result") { final = message; break; }
       }
       if (!final) throw new Error("Claude closed without a result");
+      const errorDetail = final.is_error && Array.isArray(final.errors) && final.errors.length
+        ? String(final.errors[0]).replace(/\b(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+)/gi, "[REDACTED]").slice(0, 300)
+        : "";
       write({ id: request.id, result: { status: final.is_error ? "failed" : "completed", usage: final.usage ?? {},
-        reason: final.is_error ? "Claude reported a failed turn" : "" } });
+        reason: final.is_error ? (errorDetail || "Claude reported a failed turn") : "" } });
     }
-  } catch {
-    write({ id: request.id, error: { code: -32000, message: "Claude native operation failed" } });
+  } catch (error) {
+    const code = error?.code || error?.cause?.code;
+    const msg = String(error?.message || "");
+    const safeMsg = code === "ENOENT"
+      ? "找不到 Claude CLI 可执行文件，请检查安装路径。"
+      : error?.name === "TimeoutError" || code === "ETIMEDOUT"
+        ? "Claude 连接超时，请检查网络或代理设置后重试。"
+        : ["ECONNRESET", "ENOTFOUND", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"].includes(code) || /fetch failed|network/i.test(msg)
+          ? "无法连接 Claude 服务，请检查网络或代理设置后重试。"
+          : "Claude native operation failed";
+    write({ id: request.id, error: { code: -32000, message: safeMsg } });
   } finally {
     await stop();
     input.close();

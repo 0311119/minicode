@@ -17,6 +17,8 @@ class PiClient(JsonRpcClient):
         failure = AgentProtocolError("Pi exited before completing its request")
         try:
             while line := await self.process.stdout.readline():
+                if not line.strip():
+                    continue
                 value = json.loads(line)
                 if not isinstance(value, dict):
                     raise AgentProtocolError("Pi returned an invalid RPC record")
@@ -151,9 +153,12 @@ async def run_pi(spec, *, prompt, model, session_id, emit, approve, save_session
                     if method == "confirm" and value.get("title") == "MiniCode tool approval":
                         try: payload = json.loads(value.get("message", ""))
                         except (TypeError, ValueError): raise AgentProtocolError("Invalid Pi tool approval") from None
-                        if not isinstance(payload, dict) or not isinstance(payload.get("input"), dict):
+                        if not isinstance(payload, dict):
                             raise AgentProtocolError("Invalid Pi tool approval")
-                        answer = await await_client_response(client, approve(str(payload.get("tool") or "Pi tool"), payload["input"]))
+                        raw_input = {} if payload.get("input") is None else payload.get("input")
+                        if not isinstance(raw_input, dict):
+                            raise AgentProtocolError("Invalid Pi tool approval")
+                        answer = await await_client_response(client, approve(str(payload.get("tool") or "Pi tool"), raw_input))
                         await client.send({"type": "extension_ui_response", "id": request_id,
                             "confirmed": answer.get("action") in {"approve", "allow", "approve_once"}})
                     elif request_id:

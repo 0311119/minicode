@@ -222,6 +222,7 @@ const runtimeConfig = {
         return () => ipcRenderer.removeListener("minicode:window:state", listener);
       },
       minimize: () => ipcRenderer.invoke("minicode:window:minimize"),
+      focus: () => ipcRenderer.invoke("minicode:window:focus"),
       maximize: () => ipcRenderer.invoke("minicode:window:maximize"),
       close: (source) => source === "keyboard" || source === "button" ? ipcRenderer.invoke("minicode:window:close", source) : ipcRenderer.invoke("minicode:window:close"),
       captureUnloadIntent: () => ipcRenderer.sendSync("minicode:window:unload:capture"),

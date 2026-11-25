@@ -191,22 +191,28 @@ class OfficialAgentsService:
             state = "checking"
         elif runtime is not None and not runtime.get("available"):
             state = "not_installed"
-        elif auth.get("status") == "signed_out":
-            state = "signed_out"
         elif cached.get("error") or auth.get("status") == "error":
             state = "error"
+        elif auth.get("status") == "signed_out":
+            state = "signed_out"
         else:
             state = "ready" if can_run else "unverified"
         quota_entry = self._quotas.get(row["id"])
         quota = quota_entry.get("quota") if isinstance(quota_entry, dict) else None
+        supports_logout = (
+            bool(cached.get("auth_logout_supported", False))
+            if row["provider"] == "acp"
+            else row["provider"] in {"codex", "cursor", "antigravity"}
+        )
         return {
             **row,
             "state": state,
             "runtime": runtime or {"available": False, "version": None, "path": None,
                 "installation_url": PROVIDERS[row["provider"]]["installation_url"]},
-            "auth": {**auth, **({"login_command": login_command} if login_command else {}),
+            "auth": {**auth, "supports_logout": supports_logout,
+                **({"login_command": login_command} if login_command else {}),
                 **({"plan": quota["plan"]} if isinstance(quota, dict) and quota.get("plan") and not auth.get("plan") else {}),
-                **({"methods": cached["auth_methods"], "supports_logout": cached.get("auth_logout_supported", False)} if "auth_methods" in cached else {})},
+                **({"methods": cached["auth_methods"]} if "auth_methods" in cached else {})},
             "models": cached.get("models", []),
             "can_run": can_run,
             **({"quota": quota} if isinstance(quota, dict) else {}),
@@ -660,6 +666,12 @@ class OfficialAgentsService:
                         self.state_dir,
                         on_progress=lambda message: self._operation(connection_id, operation_id, message=message),
                     )
+                if row.get("binary_path"):
+                    configured_path = Path(row["binary_path"]).expanduser()
+                    if not (configured_path.is_file() and os.access(configured_path, os.X_OK)):
+                        with file_mutation_locks([self.config_path]):
+                            rows = self._read()
+                            self._write([{**item, "binary_path": ""} if item["id"] == connection_id else item for item in rows])
                 self._publish(
                     connection_id,
                     runtime={
@@ -850,7 +862,7 @@ class OfficialAgentsService:
                 action = waiter.result()
                 self._consent_waiters.pop(connection_id, None)
                 await client.respond(event["id"], result={"action": action})
-                self._operation(connection_id, operation_id, requires_consent=False)
+                self._operation(connection_id, operation_id, authorization_url=None, interaction_id=None, requires_consent=False)
             await authenticate
             with file_mutation_locks([self.config_path]):
                 rows = self._read()
@@ -939,14 +951,36 @@ class OfficialAgentsService:
         except Exception:
             pass
 
+    def _antigravity_credential_files(self, connection_id: str) -> list[Path]:
+        profile = self.state_dir / "official-agents" / "antigravity" / connection_id
+        filenames = ("oauth_creds.json", "google_accounts.json", "mcp-oauth-tokens.json")
+        return [
+            base / name
+            for base in (profile, profile / "antigravity-acp", profile / ".gemini")
+            for name in filenames
+        ]
+
     async def _antigravity_refresh(self, connection_id: str, client: Any) -> None:
         initialized = getattr(client, "initialize_result", {}) or {}
         version = str((initialized.get("agentInfo") or {}).get("version", ""))
         numbers = re.match(r"(\d+)\.(\d+)", version)
         if numbers and tuple(map(int, numbers.groups())) < (1, 5):
             raise OfficialAgentError("Antigravity 需要 1.5 或更新版本。", 409)
-        await client.request("authenticate", {"methodId": "oauth-personal"}, timeout=30)
-        result = await client.request("session/new", {"cwd": self.connection_launch_spec(connection_id)["cwd"], "mcpServers": []})
+        has_saved_creds = any(path.is_file() for path in self._antigravity_credential_files(connection_id))
+        try:
+            await client.request("authenticate", {"methodId": "oauth-personal"}, timeout=15)
+            result = await client.request("session/new", {"cwd": self.connection_launch_spec(connection_id)["cwd"], "mcpServers": []})
+        except Exception as exc:
+            msg = str(exc).lower()
+            is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+            if (
+                getattr(exc, "code", None) == -32000
+                or any(token in msg for token in ("unauthenticated", "auth", "login", "credential", "token", "oauth"))
+                or (is_timeout and not has_saved_creds)
+            ):
+                self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None)
+                return
+            raise
         self._publish(connection_id, auth={"status": "signed_in", "label": "Google / Antigravity"},
             models=self._acp_models(result), error=None)
         if self._client_factory is None:
@@ -1001,6 +1035,13 @@ class OfficialAgentsService:
                 for key in ("label", "message", "type") if auth.get(key)}}
             from backend.official_agents.reasoning import cursor_model_options
             provider = self.get_connection_config(connection_id)["provider"]
+            if auth.get("status") == "signed_in" and provider == "claude":
+                account_raw = result.get("account_raw")
+                if isinstance(account_raw, dict) and account_raw.get("subscriptionType"):
+                    from backend.services.official_agent_quotas import _CLAUDE_PLAN_LABELS, _format_plan
+                    plan = _format_plan(account_raw.get("subscriptionType"), _CLAUDE_PLAN_LABELS)
+                    if plan:
+                        public_auth["plan"] = plan
             native_reasoning_supported = provider in {"claude", "muse"}
             public_models = [{"id": str(model["id"])[:500], "name": str(model.get("name") or model["id"])[:500],
                 "description": str(model.get("description") or "")[:1000],
@@ -1009,18 +1050,23 @@ class OfficialAgentsService:
                 **(cursor_model_options(model) if provider == "cursor" else {})}
                 for model in result.get("models", [])[:2000] if isinstance(model, dict) and model.get("id")]
             self._publish(connection_id, auth=public_auth, models=public_models, error=None)
-            self._ingest_probe_quota(connection_id, provider, result)
+            ingest = getattr(self, "_ingest_probe_quota", None)
+            if callable(ingest):
+                ingest(connection_id, provider, result)
             return
         row = self.get_connection_config(connection_id)
         if PROVIDERS[row["provider"]]["protocol"] != "acp":
             raise OfficialAgentError("该智能体的原生连接组件尚未就绪。", 503)
-        if row["provider"] == "grok":
-            spec = self.connection_launch_spec(connection_id)
-            await client.request("authenticate", {"methodId": "xai.api_key" if spec["env"].get("XAI_API_KEY") else "cached_token"})
         try:
+            if row["provider"] == "grok":
+                spec = self.connection_launch_spec(connection_id)
+                await client.request("authenticate", {"methodId": "xai.api_key" if spec["env"].get("XAI_API_KEY") else "cached_token"})
             result = await client.request("session/new", {"cwd": self.connection_launch_spec(connection_id)["cwd"], "mcpServers": []})
         except Exception as exc:
-            if getattr(exc, "code", None) == -32000:
+            msg = str(exc).lower()
+            if getattr(exc, "code", None) == -32000 or (
+                row["provider"] == "grok" and any(token in msg for token in ("unauthenticated", "auth", "login", "token", "credential"))
+            ):
                 self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None)
                 return
             raise
@@ -1093,7 +1139,7 @@ class OfficialAgentsService:
                         rl = await client.request("account/rateLimits/read", {}, timeout=8)
                 else:
                     from backend.official_agents.codex_runtime import acquire_codex_session
-                    async with acquire_codex_session(spec) as lease:
+                    async with acquire_codex_session({**spec, "ephemeral_process": True}) as lease:
                         acc = await lease.client.request("account/read", {}, timeout=6)
                         rl = await lease.client.request("account/rateLimits/read", {}, timeout=8)
                 if isinstance((acc or {}).get("account"), dict):
@@ -1271,6 +1317,12 @@ class OfficialAgentsService:
             await self._cancel_current(connection_id)
             return self.get_connection(connection_id)
 
+    def _clear_antigravity_credentials(self, connection_id: str) -> None:
+        for cred_file in self._antigravity_credential_files(connection_id):
+            with contextlib.suppress(OSError):
+                if cred_file.is_file():
+                    cred_file.unlink()
+
     async def logout(self, connection_id: str) -> dict:
         async with self._lock(connection_id):
             row = self.get_connection_config(connection_id)
@@ -1292,9 +1344,18 @@ class OfficialAgentsService:
                         await client.request("account/logout", {})
                     else:
                         initialized = getattr(client, "initialize_result", {}) or {}
-                        if not ((initialized.get("agentCapabilities") or {}).get("auth") or {}).get("logout"):
+                        supports_native_logout = bool(((initialized.get("agentCapabilities") or {}).get("auth") or {}).get("logout"))
+                        if supports_native_logout:
+                            try:
+                                await client.request("logout", {})
+                            except Exception:
+                                if row["provider"] != "antigravity":
+                                    raise
+                                self._clear_antigravity_credentials(connection_id)
+                        elif row["provider"] == "antigravity":
+                            self._clear_antigravity_credentials(connection_id)
+                        else:
                             raise OfficialAgentError("此智能体未声明原生退出登录能力，请按官方说明退出登录。", 409)
-                        await client.request("logout", {})
             except OfficialAgentError:
                 raise
             except Exception as exc:

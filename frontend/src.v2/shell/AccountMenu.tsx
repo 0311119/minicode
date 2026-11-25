@@ -15,7 +15,7 @@ import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { openAuthWebLink, openPreferredWebLink } from "../lib/open-preferred-target";
 import { visitNavigationRoot } from "../lib/page-navigation";
 import { OfficialAccountIcon } from "../components/OfficialAccountIcon";
-import { OfficialQuotaMeter } from "../components/OfficialQuotaMeter";
+import { MaskedEmail, OfficialQuotaMeter } from "../components/OfficialQuotaMeter";
 import { formatQuotaInlineChip, useQuotaDisplayMode } from "../lib/official-quota";
 import { useOfficialAccounts } from "../hooks/useOfficialAccounts";
 import { useOfficialAgentSelection } from "../hooks/useOfficialAgentSelection";
@@ -115,22 +115,6 @@ function buildAccountEntries(providers: OfficialAgentProvider[], connections: Of
     });
   }
   return entries;
-}
-
-function channelNoteFor(providerId: string, provider: OfficialAgentProvider | undefined, t: Translate): string {
-  if (providerId === "antigravity") {
-    return t("Antigravity 使用官方托管 CLI (ACP) 独立 Google 授权，与 Antigravity 桌面端账号隔离，支持添加多个 Google 账号。");
-  }
-  if (provider?.runtime_kind === "sdk") {
-    return t("通过官方 SDK 与独立凭据存储登录，支持多账号隔离。");
-  }
-  if (provider?.supports_multi_account) {
-    return t("通过本机 CLI 以独立配置目录授权登录，支持多账号切换。");
-  }
-  if (providerId === "acp") {
-    return t("通过本机 ACP CLI 原生认证机制连接。");
-  }
-  return t("复用本机 CLI 当前终端登录状态。");
 }
 
 function summarizeConnectionResult(conn: OfficialAgentConnection, t: Translate): VerifyFeedback {
@@ -413,8 +397,18 @@ export function ProfileAccountMenu({
     }).catch(() => {});
   };
 
+  const clearVerifyFeedback = (connectionId?: string) => {
+    if (!connectionId) return;
+    setVerifyFeedback(prev => {
+      if (!(connectionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[connectionId];
+      return next;
+    });
+  };
+
   const triggerVerify = async (conn: OfficialAgentConnection) => {
-    setVerifyFeedback(prev => { const next = { ...prev }; delete next[conn.id]; return next; });
+    clearVerifyFeedback(conn.id);
     setVerifyingIds(prev => ({ ...prev, [conn.id]: true }));
     pendingVerifyRef.current.set(conn.id, { baselineOpId: conn.operation?.id, seenPending: false });
     const latest = await verify(conn.id);
@@ -434,6 +428,7 @@ export function ProfileAccountMenu({
   };
 
   const handleInstallRuntime = async (providerId: string, connection?: OfficialAgentConnection) => {
+    clearVerifyFeedback(connection?.id);
     const updated = connection ? await installRuntime(connection.id) : await installProviderRuntime(providerId);
     if (updated) {
       pushToast(t("已启动 Antigravity 托管运行时安装"), "info");
@@ -649,7 +644,7 @@ export function ProfileAccountMenu({
                   <span className="mc-account-menu-name">{name}</span>
                   {(subtitle || quotaChip) && (
                     <span className={quotaChip ? "mc-account-menu-sub mc-account-menu-sub--with-quota" : "mc-account-menu-sub"}>
-                      {subtitle && <span className="mc-account-menu-sub-text">{subtitle}</span>}
+                      {subtitle && <MaskedEmail className="mc-account-menu-sub-text" value={subtitle} />}
                       {subtitle && quotaChip ? <span className="mc-account-menu-sub-sep" aria-hidden="true">·</span> : null}
                       {quotaChip && (
                         <span className="mc-account-menu-sub-quota" data-tone={quotaChip.tone}>{quotaChip.text}</span>
@@ -765,9 +760,8 @@ export function ProfileAccountMenu({
           {provider?.channel_label && (
             <div className="mc-account-channel-badge">{t(provider.channel_label as TranslationKey)}</div>
           )}
-          <p className="mc-account-channel-note">{channelNoteFor(providerId, provider, t)}</p>
           {accountsError && <p className="mc-account-detail-error" role="alert">{accountsError}</p>}
-          {feedback && !isPending && !isVerifying && (
+          {feedback && !isPending && !isVerifying && !connectionError && (
             <p className="mc-account-feedback" data-tone={feedback.tone} role="status">{feedback.text}</p>
           )}
 
@@ -870,9 +864,7 @@ export function ProfileAccountMenu({
               </div>
               {(connection.auth.label || connection.quota?.plan || connection.auth.plan) && (
                 <p className="mc-account-detail-identity">
-                  <span className="mc-account-detail-identity-text" title={connection.auth.label || name}>
-                    {connection.auth.label || name}
-                  </span>
+                  <MaskedEmail className="mc-account-detail-identity-text" value={connection.auth.label || name} />
                   {(connection.quota?.plan || connection.auth.plan) && (
                     <span className="mc-account-plan-badge">{connection.quota?.plan || connection.auth.plan}</span>
                   )}
@@ -910,9 +902,9 @@ export function ProfileAccountMenu({
                   </span>
                 </button>
               )}
-              {connection.auth.supports_logout !== false && (
+              {(connection.auth.supports_logout === true || (connection.auth.supports_logout !== false && provider?.login_mode === "browser")) && (
                 <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
-                  onClick={() => void logout(connection.id)}>
+                  onClick={() => { clearVerifyFeedback(connection.id); void logout(connection.id); }}>
                   <span className="mc-menu-content">
                     <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><LogOut size={15} /></span>
                     <span className="flex-fill truncate">{t("退出登录")}</span>
@@ -982,9 +974,7 @@ export function ProfileAccountMenu({
               </div>
               {hasError && connection?.auth.label && (
                 <p className="mc-account-detail-identity">
-                  <span className="mc-account-detail-identity-text" title={connection.auth.label}>
-                    {connection.auth.label}
-                  </span>
+                  <MaskedEmail className="mc-account-detail-identity-text" value={connection.auth.label} />
                 </p>
               )}
               {connectionError && <p className="mc-account-detail-error" role="alert">{connectionError}</p>}
@@ -1009,7 +999,7 @@ export function ProfileAccountMenu({
                   )}
                   {provider?.login_mode === "browser" && (
                     <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
-                      onClick={() => { if (connection) void loginConnection(connection.id); else void login(providerId); }}>
+                      onClick={() => { if (connection) { clearVerifyFeedback(connection.id); void loginConnection(connection.id); } else { void login(providerId); } }}>
                       <span className="mc-menu-content">
                         <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><LogIn size={15} /></span>
                         <span className="flex-fill truncate">{t("授权登录")}</span>
@@ -1018,7 +1008,7 @@ export function ProfileAccountMenu({
                   )}
                   {connection && agentMethods.map(method => (
                     <button key={method.id} type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
-                      onClick={() => void loginWithMethod(connection.id, method.id)}>
+                      onClick={() => { clearVerifyFeedback(connection.id); void loginWithMethod(connection.id, method.id); }}>
                       <span className="mc-menu-content">
                         <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><LogIn size={15} /></span>
                         <span className="flex-fill truncate">{method.name || t("授权登录")}</span>
@@ -1065,7 +1055,7 @@ export function ProfileAccountMenu({
                   )}
                   {hasError && connection && connection.auth.status === "error" && Boolean(connection.auth.label) && (provider?.login_mode === "browser" || connection.auth.supports_logout) && (
                     <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
-                      onClick={() => void logout(connection.id)}>
+                      onClick={() => { clearVerifyFeedback(connection.id); void logout(connection.id); }}>
                       <span className="mc-menu-content">
                         <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><LogOut size={15} /></span>
                         <span className="flex-fill truncate">{t("退出登录")}</span>
