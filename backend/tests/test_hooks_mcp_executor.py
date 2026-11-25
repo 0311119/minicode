@@ -308,3 +308,79 @@ async def test_command_and_mcp_contexts_keep_config_order_separate_spills_and_so
         assert saved[0] != saved[1]
     finally:
         await hooks.finalize_async_hooks()
+
+
+@pytest.mark.asyncio
+async def test_mcp_hook_deadline_covers_startup_wait_and_remaining_call_budget(tmp_path):
+    class _SlowStartupManager(_Manager):
+        def __init__(self, client, *, startup_delay: float, call_delay: float = 0.0):
+            super().__init__(client, dormant=True)
+            self.startup_delay = startup_delay
+            self.call_delay = call_delay
+
+        async def prepare_server_call(self, name):
+            self.prepared.append(name)
+            await asyncio.sleep(self.startup_delay)
+            self.dormant = False
+
+    class _SlowClient(_Client):
+        def __init__(self, call_delay: float):
+            super().__init__()
+            self.call_delay = call_delay
+
+        async def call_tool(self, tool, arguments, *, request_owner, request_meta):
+            self.calls.append((tool, arguments, dict(request_owner), request_meta))
+            if self.call_delay:
+                await asyncio.sleep(self.call_delay)
+            return self.result
+
+    # 1. Startup wait exceeds the entire hook timeout: fail at deadline without sending tools/call.
+    blocked_client = _SlowClient(0.0)
+    slow_startup = _SlowStartupManager(blocked_client, startup_delay=0.35)
+    t0 = time.monotonic()
+    with pytest.raises(HookExecutionError, match="timed out"):
+        await HookMcpExecutor(slow_startup).execute(
+            server="docs", tool="inspect", input={}, timeout=0.08,
+            tool_context=_context(tmp_path, slow_startup),
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.25
+    assert blocked_client.calls == []
+
+    # 2. Startup consumes part of the budget; tool call exceeds the REMAINING budget and times out.
+    half_client = _SlowClient(call_delay=0.14)
+    partial_startup = _SlowStartupManager(half_client, startup_delay=0.09)
+    t1 = time.monotonic()
+    with pytest.raises(HookExecutionError, match="timed out"):
+        await HookMcpExecutor(partial_startup).execute(
+            server="docs", tool="inspect", input={}, timeout=0.16,
+            tool_context=_context(tmp_path, partial_startup),
+        )
+    elapsed2 = time.monotonic() - t1
+    assert elapsed2 < 0.25
+    assert len(half_client.calls) == 1
+    recorded_owner = half_client.calls[0][2]
+    assert recorded_owner["mcp_tool_timeout_sec"] < 0.1
+
+    # 3. Cancellation while waiting in prepare_server_call cancels immediately without calling tools/call.
+    cancel_event = asyncio.Event()
+    cancel_client = _SlowClient(0.0)
+    cancel_mgr = _SlowStartupManager(cancel_client, startup_delay=0.4)
+    cancel_ctx = _context(tmp_path, cancel_mgr)
+    cancel_ctx.cancel_event = cancel_event
+
+    async def trigger_cancel():
+        await asyncio.sleep(0.03)
+        cancel_event.set()
+
+    canceller = asyncio.create_task(trigger_cancel())
+    t2 = time.monotonic()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await HookMcpExecutor(cancel_mgr).execute(
+                server="docs", tool="inspect", input={}, timeout=0.5, tool_context=cancel_ctx,
+            )
+    finally:
+        await canceller
+    assert time.monotonic() - t2 < 0.2
+    assert cancel_client.calls == []

@@ -17,8 +17,7 @@ import os
 import sys
 import time
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -39,6 +38,7 @@ from pydantic import ValidationError
 from websockets.asyncio.client import connect as ws_connect
 from websockets.typing import Subprotocol
 
+from backend.agent.elicitation import ElicitationService
 from backend.feature_flags import feature_enabled
 from backend.async_cleanup import (
     CANCELLATION_DRAIN_TIMEOUT_SECONDS,
@@ -70,6 +70,44 @@ _request_owner: ContextVar[dict[str, Any] | None] = ContextVar("mcp_request_owne
 sample_interaction_handler: ContextVar[Any] = ContextVar("mcp_sample_interaction_handler", default=None)
 _NativeCallToolResult = RootModel[dict[str, Any]]
 _callback_owner: ContextVar[tuple[bool, dict[str, Any] | None] | None] = ContextVar("mcp_callback_owner", default=None)
+_active_server_request: ContextVar["_ConcurrentServerRequest | None"] = ContextVar("mcp_active_server_request", default=None)
+
+
+class _ServerRequestCancelled(BaseException):
+    """Signal that an active server-initiated request (e.g. elicitation) was cancelled."""
+
+    def __init__(self, reason: str = "mcp_elicitation_cancelled") -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(eq=False)
+class _ConcurrentServerRequest:
+    """In-flight server request tracked independently of the SDK receive loop."""
+
+    request_id: Any
+    normalized_id: Any
+    responder: Any
+    owner_request_id: Any | None = None
+    task: asyncio.Task[Any] | None = None
+    cancelled: bool = False
+    cancel_reason: str = ""
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def cancel(
+        self,
+        reason: str = "mcp_elicitation_server_cancelled",
+        *,
+        force_task_cancel: bool = False,
+    ) -> None:
+        if not self.cancelled:
+            self.cancelled = True
+            self.cancel_reason = reason
+            self.cancel_event.set()
+            if not getattr(self.responder, "_entered", False):
+                self.responder._completed = True
+        if force_task_cancel and self.task is not None and not self.task.done():
+            self.task.cancel()
 
 
 @contextmanager
@@ -178,16 +216,112 @@ class _LifecycleClientSession(ClientSession):
         transport_closed: asyncio.Event,
         cancellation_tasks: set[asyncio.Task[Any]],
         initialization_timeout: timedelta | None = None,
+        default_read_timeout_seconds: float | None = None,
         **kwargs: Any,
     ) -> None:
+        kwargs["read_timeout_seconds"] = None
         super().__init__(*args, **kwargs)
         self._transport_closed = transport_closed
         self._cancellation_tasks = cancellation_tasks
         self._initialization_timeout = initialization_timeout
+        self._default_read_timeout_seconds = default_read_timeout_seconds
         self._request_owners: dict[Any, dict[str, Any]] = {}
         self._inflight_request_tasks: dict[Any, asyncio.Task[Any]] = {}
         self._retired_request_ids: dict[Any, float] = {}
         self._cancelled_tool_request_ids = self._retired_request_ids
+        self._concurrent_server_requests: dict[Any, _ConcurrentServerRequest] = {}
+        self._server_request_tasks: set[asyncio.Task[Any]] = set()
+        self._spawned_responder_ids: set[int] = set()
+        self._request_elicitation_clocks: dict[Any, ElicitationService] = {}
+        self._owner_server_requests: dict[Any, set[_ConcurrentServerRequest]] = {}
+
+    def _in_flight_keys(self, request_id: Any) -> tuple[Any, ...]:
+        normalized = self._normalize_request_id(request_id)
+        keys: list[Any] = [request_id]
+        if normalized not in keys:
+            keys.append(normalized)
+        if isinstance(normalized, int) and str(normalized) not in keys:
+            keys.append(str(normalized))
+        return tuple(keys)
+
+    def _signal_cancel_server_requests(
+        self,
+        handles: list[_ConcurrentServerRequest],
+        *,
+        reason: str,
+        force_task_cancel: bool = False,
+    ) -> list[asyncio.Task[Any]]:
+        tasks: list[asyncio.Task[Any]] = []
+        for handle in handles:
+            if not handle.cancelled:
+                handle.cancelled = True
+                handle.cancel_reason = reason
+                handle.cancel_event.set()
+                if not getattr(handle.responder, "_entered", False):
+                    handle.responder._completed = True
+            if force_task_cancel and handle.task is not None and not handle.task.done():
+                handle.task.cancel()
+            if handle.task is not None and not handle.task.done():
+                tasks.append(handle.task)
+        return tasks
+
+    async def _await_server_request_cleanup(
+        self,
+        tasks: list[asyncio.Task[Any]],
+        *,
+        force_after_grace: bool = False,
+    ) -> None:
+        if not tasks:
+            return
+        pending = {t for t in tasks if t is not asyncio.current_task() and not t.done()}
+        if not pending:
+            return
+
+        async def drain() -> None:
+            _done, still_pending = await asyncio.wait(pending, timeout=0.5)
+            if still_pending and force_after_grace:
+                await cancel_and_drain(
+                    still_pending,
+                    timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+                    label="MCP server interaction tasks",
+                )
+
+        waiter = asyncio.create_task(drain(), name="mcp-server-request-drain")
+        while not waiter.done():
+            try:
+                await asyncio.shield(waiter)
+            except asyncio.CancelledError:
+                continue
+        waiter.result()
+
+    async def _cancel_server_requests_for_owner(
+        self,
+        owner_request_id: Any,
+        *,
+        reason: str,
+    ) -> None:
+        handles = list(self._owner_server_requests.get(owner_request_id, ()))
+        if not handles:
+            return
+        tasks = self._signal_cancel_server_requests(handles, reason=reason, force_task_cancel=False)
+        await self._await_server_request_cleanup(tasks, force_after_grace=True)
+
+    async def cancel_all_server_requests(
+        self,
+        *,
+        reason: str = "mcp_elicitation_connection_closed",
+    ) -> None:
+        handles = list(self._concurrent_server_requests.values())
+        self._signal_cancel_server_requests(handles, reason=reason, force_task_cancel=True)
+        tasks = [t for t in tuple(self._server_request_tasks) if not t.done()]
+        if tasks:
+            receipt = await cancel_and_drain_receipt(
+                tasks,
+                timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+                label="MCP concurrent elicitation tasks",
+            )
+            if receipt.pending:
+                logger.warning("Timed out draining %d concurrent MCP elicitation task(s)", receipt.pending)
 
     def _retire_request_id(self, request_id: Any) -> None:
         normalized = self._normalize_request_id(request_id)
@@ -205,7 +339,14 @@ class _LifecycleClientSession(ClientSession):
                 oldest = next(iter(self._retired_request_ids))
                 self._retired_request_ids.pop(oldest, None)
 
-    async def send_request(self, request: Any, result_type: Any, *args: Any, **kwargs: Any) -> Any:
+    async def send_request(
+        self,
+        request: Any,
+        result_type: Any,
+        *args: Any,
+        active_timeout_seconds: float | None = None,
+        **kwargs: Any,
+    ) -> Any:
         if isinstance(request.root, types.InitializeRequest):
             from backend.mcp.app_ui import MCP_APP_EXTENSION, MCP_APP_MIME_TYPES
 
@@ -213,47 +354,122 @@ class _LifecycleClientSession(ClientSession):
                 "extensions": {MCP_APP_EXTENSION: {"mimeTypes": list(MCP_APP_MIME_TYPES)}}})
             if self._initialization_timeout is not None:
                 kwargs["request_read_timeout_seconds"] = self._initialization_timeout
+        elif active_timeout_seconds is not None:
+            kwargs.pop("request_read_timeout_seconds", None)
+        elif kwargs.get("request_read_timeout_seconds") is None and self._default_read_timeout_seconds is not None:
+            kwargs["request_read_timeout_seconds"] = timedelta(seconds=self._default_read_timeout_seconds)
+
         request_id = self._request_id
         normalized_id = self._normalize_request_id(request_id)
         cancellable_request = not isinstance(request.root, types.InitializeRequest)
-        if cancellable_request:
-            current_task = asyncio.current_task()
-            if current_task is not None:
-                self._inflight_request_tasks[normalized_id] = current_task
+        current_task = asyncio.current_task()
+        if cancellable_request and current_task is not None:
+            self._inflight_request_tasks[normalized_id] = current_task
         owner = _request_owner.get()
         if owner is not None:
             self._request_owners[normalized_id] = owner
+
+        request_clock = ElicitationService() if active_timeout_seconds is not None else None
+        if request_clock is not None:
+            self._request_elicitation_clocks[normalized_id] = request_clock
+
+        watchdog_done: asyncio.Event | None = None
+        watchdog_task: asyncio.Task[None] | None = None
+        timed_out_by_watchdog = False
+        watchdog_cancelled = False
+        watchdog_uncancelled = False
+        cancel_reason = ""
         try:
-            return await super().send_request(request, result_type, *args, **kwargs)
-        except BaseException as exc:
-            timed_out = _is_timeout_error(exc)
-            if cancellable_request and (isinstance(exc, asyncio.CancelledError) or timed_out):
-                if normalized_id in self._inflight_request_tasks:
-                    self._retire_request_id(normalized_id)
-                if timed_out:
-                    reason = "The MCP request timed out"
-                elif isinstance(request.root, types.CallToolRequest):
-                    reason = "The owning MCP tool invocation was cancelled"
-                else:
-                    reason = "The MCP request was cancelled"
-                notification = asyncio.create_task(self.send_notification(types.ClientNotification(types.CancelledNotification(
-                    params=types.CancelledNotificationParams(requestId=request_id, reason=reason)))))
-                self._cancellation_tasks.add(notification)
+            try:
+                if request_clock is not None and current_task is not None:
+                    watchdog_done = asyncio.Event()
 
-                def settled(completed: asyncio.Task[Any]) -> None:
-                    self._cancellation_tasks.discard(completed)
+                    async def _watchdog() -> None:
+                        nonlocal timed_out_by_watchdog, watchdog_cancelled
+                        waiter = asyncio.create_task(watchdog_done.wait())
+                        try:
+                            completed, _pending = await request_clock.wait_any({waiter}, active_timeout_seconds)
+                        finally:
+                            if not waiter.done():
+                                waiter.cancel()
+                                await asyncio.gather(waiter, return_exceptions=True)
+                        if not watchdog_done.is_set() and not completed and not current_task.done():
+                            timed_out_by_watchdog = True
+                            watchdog_cancelled = True
+                            current_task.cancel()
+
+                    watchdog_task = asyncio.create_task(_watchdog(), name=f"mcp-timeout-{normalized_id}")
                     try:
-                        completed.result()
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception:
-                        logger.warning("MCP cancellation notification failed for request %s", request_id, exc_info=True)
+                        return await super().send_request(request, result_type, *args, **kwargs)
+                    except asyncio.CancelledError as exc:
+                        if timed_out_by_watchdog:
+                            remaining_cancels = current_task.uncancel()
+                            watchdog_uncancelled = True
+                            if remaining_cancels == 0:
+                                req_name = type(request.root).__name__
+                                raise TimeoutError(
+                                    f"Timed out while waiting for response to {req_name} after {active_timeout_seconds} seconds."
+                                ) from exc
+                        raise
+                return await super().send_request(request, result_type, *args, **kwargs)
+            except BaseException as exc:
+                timed_out = _is_timeout_error(exc)
+                if isinstance(exc, asyncio.CancelledError):
+                    cancel_reason = "mcp_elicitation_owner_cancelled"
+                elif timed_out:
+                    cancel_reason = "mcp_elicitation_tool_timeout"
+                else:
+                    cancel_reason = "mcp_elicitation_owner_failed"
+                if cancellable_request and (isinstance(exc, asyncio.CancelledError) or timed_out):
+                    if normalized_id in self._inflight_request_tasks:
+                        self._retire_request_id(normalized_id)
+                    if timed_out:
+                        reason = "The MCP request timed out"
+                    elif isinstance(request.root, types.CallToolRequest):
+                        reason = "The owning MCP tool invocation was cancelled"
+                    else:
+                        reason = "The MCP request was cancelled"
+                    notification = asyncio.create_task(self.send_notification(types.ClientNotification(types.CancelledNotification(
+                        params=types.CancelledNotificationParams(requestId=request_id, reason=reason)))))
+                    self._cancellation_tasks.add(notification)
 
-                notification.add_done_callback(settled)
-            raise
+                    def settled(completed: asyncio.Task[Any]) -> None:
+                        self._cancellation_tasks.discard(completed)
+                        try:
+                            completed.result()
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception:
+                            logger.warning("MCP cancellation notification failed for request %s", request_id, exc_info=True)
+
+                    notification.add_done_callback(settled)
+                raise
         finally:
-            self._request_owners.pop(normalized_id, None)
-            self._inflight_request_tasks.pop(normalized_id, None)
+            try:
+                if watchdog_done is not None:
+                    watchdog_done.set()
+                if watchdog_task is not None:
+                    if not watchdog_task.done():
+                        watchdog_task.cancel()
+                    while not watchdog_task.done():
+                        try:
+                            await asyncio.shield(watchdog_task)
+                        except asyncio.CancelledError:
+                            if watchdog_task.cancelled():
+                                break
+                            continue
+                        except Exception:
+                            break
+                if watchdog_cancelled and not watchdog_uncancelled and current_task is not None and current_task.cancelling() > 0:
+                    current_task.uncancel()
+                if not cancel_reason:
+                    cancel_reason = "mcp_elicitation_owner_completed"
+                await self._cancel_server_requests_for_owner(normalized_id, reason=cancel_reason)
+            finally:
+                self._request_elicitation_clocks.pop(normalized_id, None)
+                self._owner_server_requests.pop(normalized_id, None)
+                self._request_owners.pop(normalized_id, None)
+                self._inflight_request_tasks.pop(normalized_id, None)
 
     async def _handle_response(self, message: SessionMessage) -> None:
         request_id = self._normalize_request_id(message.message.root.id)
@@ -266,13 +482,90 @@ class _LifecycleClientSession(ClientSession):
             return
         await super()._handle_response(message)
 
+    async def _run_concurrent_elicitation(
+        self,
+        responder: Any,
+        handle: _ConcurrentServerRequest,
+        correlated: tuple[bool, dict[str, Any] | None] | None,
+    ) -> None:
+        callback_token = _callback_owner.set(correlated)
+        handle_token = _active_server_request.set(handle)
+        try:
+            if handle.cancelled:
+                responder._completed = True
+                return
+            await super()._received_request(responder)
+        except (_ServerRequestCancelled, asyncio.CancelledError):
+            responder._completed = True
+        except Exception:
+            responder._completed = True
+            logger.warning("Concurrent MCP elicitation handler failed for request %s", handle.request_id, exc_info=True)
+        finally:
+            _active_server_request.reset(handle_token)
+            _callback_owner.reset(callback_token)
+            for key in self._in_flight_keys(handle.request_id):
+                if self._in_flight.get(key) is handle:
+                    self._in_flight.pop(key, None)
+            if self._concurrent_server_requests.get(handle.normalized_id) is handle:
+                self._concurrent_server_requests.pop(handle.normalized_id, None)
+            if handle.owner_request_id is not None:
+                owned = self._owner_server_requests.get(handle.owner_request_id)
+                if owned is not None:
+                    owned.discard(handle)
+                    if not owned:
+                        self._owner_server_requests.pop(handle.owner_request_id, None)
+            self._spawned_responder_ids.discard(id(responder))
+
+    async def _handle_incoming(self, req: Any) -> None:
+        if id(req) in self._spawned_responder_ids:
+            return
+        await super()._handle_incoming(req)
+
     async def _received_request(self, responder: Any) -> None:
         metadata = responder.message_metadata
-        correlated = (
-            (True, self._request_owners.get(self._normalize_request_id(metadata.related_request_id)))
+        related_raw = (
+            metadata.related_request_id
             if isinstance(metadata, ServerMessageMetadata) and metadata.related_request_id is not None
             else None
         )
+        related_norm = self._normalize_request_id(related_raw) if related_raw is not None else None
+        correlated = (
+            (True, self._request_owners.get(related_norm))
+            if related_norm is not None
+            else None
+        )
+        if isinstance(responder.request.root, types.ElicitRequest):
+            owner_request_id = (
+                related_norm
+                if related_norm is not None
+                else (
+                    next(iter(self._inflight_request_tasks))
+                    if len(self._inflight_request_tasks) == 1
+                    else None
+                )
+            )
+            normalized_id = self._normalize_request_id(responder.request_id)
+            handle = _ConcurrentServerRequest(
+                request_id=responder.request_id,
+                normalized_id=normalized_id,
+                responder=responder,
+                owner_request_id=owner_request_id,
+            )
+            for key in self._in_flight_keys(responder.request_id):
+                self._in_flight[key] = handle
+            self._concurrent_server_requests[normalized_id] = handle
+            if owner_request_id is not None:
+                self._owner_server_requests.setdefault(owner_request_id, set()).add(handle)
+            self._spawned_responder_ids.add(id(responder))
+            task = asyncio.create_task(
+                self._run_concurrent_elicitation(responder, handle, correlated),
+                name=f"mcp-elicitation-{responder.request_id}",
+            )
+            handle.task = task
+            self._server_request_tasks.add(task)
+            task.add_done_callback(self._server_request_tasks.discard)
+            return
+
         token = _callback_owner.set(correlated)
         try:
             await super()._received_request(responder)
@@ -283,6 +576,7 @@ class _LifecycleClientSession(ClientSession):
         try:
             await super()._receive_loop()
         finally:
+            await self.cancel_all_server_requests(reason="mcp_elicitation_connection_closed")
             self._transport_closed.set()
 
 
@@ -544,6 +838,13 @@ def _is_timeout_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_benign_shutdown_stream_error(exc: BaseException) -> bool:
+    """Return True when closing transport tears down only closed-stream errors."""
+    if isinstance(exc, BaseExceptionGroup):
+        return bool(exc.exceptions) and all(_is_benign_shutdown_stream_error(child) for child in exc.exceptions)
+    return isinstance(exc, (anyio.BrokenResourceError, anyio.ClosedResourceError))
+
+
 def _positive_timeout(value: Any, field: str) -> float:
     if (
         not isinstance(value, (int, float))
@@ -750,6 +1051,11 @@ class MCPClient:
                 timeout=self._startup_timeout,
             )
         except BaseException:
+            if ready.done():
+                if not ready.cancelled():
+                    ready.exception()
+            else:
+                ready.add_done_callback(lambda fut: fut.exception() if not fut.cancelled() else None)
             self._closing = True
             self._close_event.set()
             receipt = await cancel_and_drain_receipt(
@@ -784,7 +1090,7 @@ class MCPClient:
                     transport_closed=transport_closed,
                     cancellation_tasks=self._active_request_tasks,
                     initialization_timeout=timedelta(seconds=self._startup_timeout) if self._oauth_login is not None else None,
-                    read_timeout_seconds=timedelta(seconds=self._request_timeout),
+                    default_read_timeout_seconds=self._request_timeout,
                     elicitation_callback=elicitation_callback,
                     list_roots_callback=roots_callback,
                     message_handler=self._sdk_message_handler,
@@ -825,6 +1131,9 @@ class MCPClient:
             if not ready.done():
                 ready.set_exception(mapped)
             elif self._closing:
+                if _is_benign_shutdown_stream_error(exc):
+                    logger.debug("[MCP:%s] absorbed late transport stream error during close: %s", self.server_name, exc)
+                    return
                 # Transport cleanup belongs to the close acknowledgement.
                 # Its real failure must reach the original resource owner.
                 raise
@@ -1044,44 +1353,61 @@ class MCPClient:
             # native result shape instead of narrowing it to the SDK's union.
             meta = params.get("_meta")
             timeout = self._tool_request_timeout_seconds(params)
-            async with asyncio.timeout(timeout):
+            request = types.ClientRequest(types.CallToolRequest(params=types.CallToolRequestParams(
+                name=params["name"], arguments=params.get("arguments"),
+                _meta=types.RequestParams.Meta(**meta) if meta else None,
+            )))
+            if isinstance(session, _LifecycleClientSession):
                 result = await session.send_request(
-                    types.ClientRequest(types.CallToolRequest(params=types.CallToolRequestParams(
-                        name=params["name"], arguments=params.get("arguments"),
-                        _meta=types.RequestParams.Meta(**meta) if meta else None,
-                    ))),
+                    request,
                     _NativeCallToolResult,
-                    request_read_timeout_seconds=timedelta(seconds=timeout),
+                    active_timeout_seconds=timeout,
                 )
+            else:
+                async with asyncio.timeout(timeout):
+                    result = await session.send_request(
+                        request,
+                        _NativeCallToolResult,
+                        request_read_timeout_seconds=timedelta(seconds=timeout),
+                    )
         elif method in {"resources/list", "resources/templates/list", "resources/read"}:
             timeout = self._tool_request_timeout_seconds(params)
             cursor = params.get("cursor")
             try:
-                async with asyncio.timeout(timeout):
-                    if callable(getattr(session, "send_request", None)):
-                        paginated = types.PaginatedRequestParams(cursor=cursor) if cursor is not None else None
-                        if method == "resources/list":
-                            request = types.ClientRequest(types.ListResourcesRequest(params=paginated))
-                            result_type = types.ListResourcesResult
-                        elif method == "resources/templates/list":
-                            request = types.ClientRequest(types.ListResourceTemplatesRequest(params=paginated))
-                            result_type = types.ListResourceTemplatesResult
-                        else:
-                            request = types.ClientRequest(
-                                types.ReadResourceRequest(params=types.ReadResourceRequestParams(uri=AnyUrl(str(params["uri"]))))
-                            )
-                            result_type = types.ReadResourceResult
+                if callable(getattr(session, "send_request", None)):
+                    paginated = types.PaginatedRequestParams(cursor=cursor) if cursor is not None else None
+                    if method == "resources/list":
+                        request = types.ClientRequest(types.ListResourcesRequest(params=paginated))
+                        result_type = types.ListResourcesResult
+                    elif method == "resources/templates/list":
+                        request = types.ClientRequest(types.ListResourceTemplatesRequest(params=paginated))
+                        result_type = types.ListResourceTemplatesResult
+                    else:
+                        request = types.ClientRequest(
+                            types.ReadResourceRequest(params=types.ReadResourceRequestParams(uri=AnyUrl(str(params["uri"]))))
+                        )
+                        result_type = types.ReadResourceResult
+                    if isinstance(session, _LifecycleClientSession):
                         result = await session.send_request(
                             request,
                             result_type,
-                            request_read_timeout_seconds=timedelta(seconds=timeout),
+                            active_timeout_seconds=timeout,
                         )
-                    elif method == "resources/list":
-                        result = await session.list_resources(cursor=cursor)
-                    elif method == "resources/templates/list":
-                        result = await session.list_resource_templates(cursor=cursor)
                     else:
-                        result = await session.read_resource(AnyUrl(str(params["uri"])))
+                        async with asyncio.timeout(timeout):
+                            result = await session.send_request(
+                                request,
+                                result_type,
+                                request_read_timeout_seconds=timedelta(seconds=timeout),
+                            )
+                else:
+                    async with asyncio.timeout(timeout):
+                        if method == "resources/list":
+                            result = await session.list_resources(cursor=cursor)
+                        elif method == "resources/templates/list":
+                            result = await session.list_resource_templates(cursor=cursor)
+                        else:
+                            result = await session.read_resource(AnyUrl(str(params["uri"])))
             except TimeoutError as exc:
                 if not str(exc):
                     raise TimeoutError(
@@ -1628,6 +1954,9 @@ class MCPClient:
         owner = correlated[1] if correlated is not None else self._active_callback_owner()
         if owner is None:
             return types.ErrorData(code=-32002, message="elicitation request has no unambiguous active turn owner")
+        active_handle = _active_server_request.get()
+        if active_handle is not None and active_handle.cancelled:
+            raise _ServerRequestCancelled(active_handle.cancel_reason)
         payload = _model_dict(params)
         payload.setdefault("prompt", payload.get("message", ""))
         payload.setdefault("schema", payload.get("requestedSchema", {}))
@@ -1636,10 +1965,27 @@ class MCPClient:
             _mcp_server_name=self.server_name,
             _mcp_request_id=str(context.request_id),
         )
+        if active_handle is not None:
+            payload["_mcp_server_cancel_event"] = active_handle.cancel_event
+            payload["_mcp_server_cancel_reason_getter"] = lambda: active_handle.cancel_reason
         try:
             elicitations = owner.get("elicitation_service")
-            with elicitations.register() if elicitations is not None else nullcontext():
+            session = self._session
+            request_clock = (
+                session._request_elicitation_clocks.get(active_handle.owner_request_id)
+                if active_handle is not None
+                and active_handle.owner_request_id is not None
+                and isinstance(session, _LifecycleClientSession)
+                else None
+            )
+            with ExitStack() as stack:
+                if elicitations is not None:
+                    stack.enter_context(elicitations.register())
+                if request_clock is not None:
+                    stack.enter_context(request_clock.register())
                 result = await self._elicitation_handler(payload)
+            if active_handle is not None and active_handle.cancelled:
+                raise _ServerRequestCancelled(active_handle.cancel_reason)
             action = str(result.get("action") or "cancel")
             if action == "submit":
                 result = {"action": "accept", "content": result.get("response") or {}}
@@ -1765,6 +2111,8 @@ class MCPClient:
         self._closing = True
         self._connected = False
         self._active_tool_request_owners.clear()
+        if isinstance(self._session, _LifecycleClientSession):
+            await self._session.cancel_all_server_requests(reason="mcp_elicitation_connection_closed")
         # Drain active requests before closing their transport lifecycle.
         request_tasks = set(self._active_request_tasks)
         if request_tasks:

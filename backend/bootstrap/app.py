@@ -12,7 +12,7 @@ from typing import Any
 from backend.config import DATA_ROOT, AppConfig, load_config
 from backend.async_cleanup import (
     CANCELLATION_DRAIN_TIMEOUT_SECONDS, cancel_and_drain_receipt,
-    cancel_and_retire, retain_cleanup_task, to_thread_cancel_safe,
+    cancel_and_retire, raise_collected_errors, retain_cleanup_task, to_thread_cancel_safe,
 )
 from backend.memory.file_memory import FileMemory
 from backend.memory.manager import MemoryManager
@@ -25,6 +25,10 @@ logger = logging.getLogger(__name__)
 _STARTUP_STEP_TIMEOUT_SECONDS = 8.0
 _STARTUP_TIMED_OUT = object()
 _WORKSPACE_ROOT_UNSET = object()
+
+
+class _MCPServerInteractionCancelled(Exception):
+    """Raised when the MCP server cancels an in-flight elicitation request."""
 
 
 async def _with_startup_timeout(label: str, awaitable: Awaitable[Any], timeout: float = _STARTUP_STEP_TIMEOUT_SECONDS) -> Any:
@@ -94,6 +98,7 @@ class AppBootstrap:
         self.task_scheduler: Any | None = None
         self._pr_monitor_task: asyncio.Task[None] | None = None
         self._sandbox_probe_task: asyncio.Task[bool] | None = None
+        self.shutdown_errors: list[BaseException] = []
         from backend.application_network import ApplicationNetworkController
         self.application_network = ApplicationNetworkController()
 
@@ -416,15 +421,48 @@ class AppBootstrap:
                 logger.info("LSP manager stopped")
             except Exception as exc:
                 logger.debug("LSP manager stop error (harmless): %s", exc)
-            from backend.workspace.project_index_runtime import project_index_runtime
+            shutdown_errors: list[BaseException] = []
+            try:
+                from backend.workspace.project_index_runtime import project_index_runtime
 
-            await project_index_runtime.shutdown()
+                await project_index_runtime.shutdown()
+            except BaseException as exc:
+                shutdown_errors.append(exc)
+                logger.warning("Project index runtime shutdown error", exc_info=True)
+            execution_contexts = getattr(getattr(self, "ws_manager", None), "execution_contexts", None)
+            if execution_contexts is not None:
+                threads = list(execution_contexts.thread_runtimes())
+                if threads:
+                    results = await asyncio.gather(
+                        *(thread.close_environments() for thread in threads),
+                        return_exceptions=True,
+                    )
+                    for thread, result in zip(threads, results):
+                        if isinstance(result, BaseException):
+                            shutdown_errors.append(result)
+                            logger.warning(
+                                "Thread runtime shutdown failed for conversation %s; retaining owner",
+                                getattr(thread, "conversation_id", "<unknown>"),
+                                exc_info=(type(result), result, result.__traceback__),
+                            )
+                            continue
+                        try:
+                            execution_contexts.release_thread_runtime(thread)
+                        except BaseException as exc:
+                            shutdown_errors.append(exc)
+                            logger.warning(
+                                "Thread runtime release failed for conversation %s; retaining owner",
+                                getattr(thread, "conversation_id", "<unknown>"),
+                                exc_info=(type(exc), exc, exc.__traceback__),
+                            )
             if self.environment_manager is not None:
-                for thread in self.ws_manager.execution_contexts.thread_runtimes():
-                    await thread.close_environments()
-                    self.ws_manager.execution_contexts.release_thread_runtime(thread)
-                await self.environment_manager.close()
-                self.environment_manager = None
+                try:
+                    await self.environment_manager.close()
+                except BaseException as exc:
+                    shutdown_errors.append(exc)
+                    logger.warning("Environment manager shutdown failed; retaining owner", exc_info=True)
+                else:
+                    self.environment_manager = None
             try:
                 from backend.lsp.editor import editor_language_servers
                 await editor_language_servers.shutdown()
@@ -443,6 +481,8 @@ class AppBootstrap:
                 await shutdown_environment_setups()
             except Exception as exc:
                 logger.debug("Environment setup shutdown error (harmless): %s", exc)
+            self.shutdown_errors = list(shutdown_errors)
+            raise_collected_errors("Application shutdown encountered cleanup error(s)", shutdown_errors)
         finally:
             # The hook manager is process-global. Leaving a test/application
             # instance installed leaks hooks into the next bootstrap and can
@@ -894,14 +934,21 @@ class AppBootstrap:
         *,
         label: str,
         maximum_seconds: float,
+        server_cancel_event: asyncio.Event | None = None,
     ) -> Any:
         """Await one server-initiated operation inside its owner turn fence."""
+
+        if isinstance(server_cancel_event, asyncio.Event) and server_cancel_event.is_set():
+            raise _MCPServerInteractionCancelled()
 
         operation_task = asyncio.ensure_future(operation)
         cancel_event = owner.get("cancel_event")
         cancel_wait: asyncio.Task[bool] | None = None
+        server_cancel_wait: asyncio.Task[bool] | None = None
         if isinstance(cancel_event, asyncio.Event):
             cancel_wait = asyncio.create_task(cancel_event.wait())
+        if isinstance(server_cancel_event, asyncio.Event):
+            server_cancel_wait = asyncio.create_task(server_cancel_event.wait())
 
         timeout = max(0.05, float(maximum_seconds))
         deadline = owner.get("deadline_monotonic")
@@ -912,11 +959,15 @@ class AppBootstrap:
             waiters: set[asyncio.Future[Any]] = {operation_task}
             if cancel_wait is not None:
                 waiters.add(cancel_wait)
+            if server_cancel_wait is not None:
+                waiters.add(server_cancel_wait)
             done, _ = await asyncio.wait(
                 waiters,
                 timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if server_cancel_wait is not None and server_cancel_wait in done:
+                raise _MCPServerInteractionCancelled()
             if operation_task in done:
                 return operation_task.result()
             if cancel_wait is not None and cancel_wait in done:
@@ -926,10 +977,11 @@ class AppBootstrap:
             if not operation_task.done():
                 operation_task.cancel()
                 await asyncio.gather(operation_task, return_exceptions=True)
-            if cancel_wait is not None and not cancel_wait.done():
-                cancel_wait.cancel()
-            if cancel_wait is not None:
-                await asyncio.gather(cancel_wait, return_exceptions=True)
+            for waiter in (cancel_wait, server_cancel_wait):
+                if waiter is not None and not waiter.done():
+                    waiter.cancel()
+                if waiter is not None:
+                    await asyncio.gather(waiter, return_exceptions=True)
 
     async def _handle_mcp_elicitation(self, params: dict[str, Any]) -> dict[str, Any]:
         """Handle elicitation/create request from MCP server."""
@@ -1071,6 +1123,11 @@ class AppBootstrap:
         # Register the future in the owning session's typed wait lane.  The
         # shared approval payload index remains the replay/ownership source so
         # existing clients see MCP prompts exactly like other control requests.
+        server_cancel_event = params.get("_mcp_server_cancel_event")
+        cancel_reason_getter = params.get("_mcp_server_cancel_reason_getter")
+        if isinstance(server_cancel_event, asyncio.Event) and server_cancel_event.is_set():
+            return {"action": "cancel", "error": "Interaction cancelled"}
+
         future = asyncio.get_running_loop().create_future()
         from backend.ws.turn_wait_state import TurnWaitState
 
@@ -1092,7 +1149,11 @@ class AppBootstrap:
                 response = {"action": "cancel", "error": "MCP elicitation could not be delivered"}
             else:
                 result = await self._await_mcp_owner_operation(
-                    future, owner, label="elicitation", maximum_seconds=300.0,
+                    future,
+                    owner,
+                    label="elicitation",
+                    maximum_seconds=300.0,
+                    server_cancel_event=server_cancel_event if isinstance(server_cancel_event, asyncio.Event) else None,
                 )
                 action = str(result.get("action") or "").strip().lower()
                 rejected = action in {"cancel", "deny", "reject", "decline"}
@@ -1108,7 +1169,21 @@ class AppBootstrap:
                     else {"action": "cancel", "error": "MCP elicitation response requires an explicit action"})
                 if "_meta" in result:
                     response["_meta"] = result["_meta"]
+        except _MCPServerInteractionCancelled:
+            wait_state.remove_waiter(request_id)
+            wait_state.pending_approval_payloads.pop(request_id, None)
+            cancel_reason = (
+                str(cancel_reason_getter() or "") if callable(cancel_reason_getter) else ""
+            ) or "mcp_elicitation_server_cancelled"
+            await session.emit_approval_cancelled_once(
+                [request_id],
+                reason=cancel_reason,
+                conversation_id=conversation_id,
+            )
+            return {"action": "cancel", "error": "Interaction cancelled by MCP server"}
         except TimeoutError:
+            wait_state.remove_waiter(request_id)
+            wait_state.pending_approval_payloads.pop(request_id, None)
             await session.emit_approval_cancelled_once(
                 [request_id],
                 reason="mcp_elicitation_timeout",
@@ -1116,6 +1191,8 @@ class AppBootstrap:
             )
             response = {"action": "cancel", "error": "User response timed out"}
         except PermissionError as exc:
+            wait_state.remove_waiter(request_id)
+            wait_state.pending_approval_payloads.pop(request_id, None)
             await session.emit_approval_cancelled_once(
                 [request_id],
                 reason="mcp_elicitation_owner_cancelled",
@@ -1123,13 +1200,22 @@ class AppBootstrap:
             )
             response = {"action": "cancel", "error": str(exc)}
         except asyncio.CancelledError:
-            await session.emit_approval_cancelled_once(
-                [request_id],
-                reason="mcp_elicitation_cancelled",
-                conversation_id=conversation_id,
-            )
-            response = {"action": "cancel", "error": "Interaction cancelled"}
+            wait_state.remove_waiter(request_id)
+            wait_state.pending_approval_payloads.pop(request_id, None)
+            try:
+                await asyncio.shield(
+                    session.emit_approval_cancelled_once(
+                        [request_id],
+                        reason="mcp_elicitation_cancelled",
+                        conversation_id=conversation_id,
+                    )
+                )
+            except BaseException:
+                pass
+            raise
         except Exception as exc:
+            wait_state.remove_waiter(request_id)
+            wait_state.pending_approval_payloads.pop(request_id, None)
             await session.emit_approval_cancelled_once(
                 [request_id],
                 reason="mcp_elicitation_failed",

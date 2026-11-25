@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from backend.agent.async_compaction import AsyncCompaction
+from backend.async_cleanup import raise_collected_errors
 from backend.services.goal_runtime import GoalWallClockAccounting
 
 if TYPE_CHECKING:
@@ -187,24 +188,40 @@ class ConversationThreadRuntime:
         return frozenset(pending)
 
     async def close_environments(self) -> None:
-        await self.async_compaction.aclose()
+        errors: list[BaseException] = []
+
+        async def _run_step(action: Any) -> bool:
+            try:
+                await action
+                return True
+            except BaseException as exc:
+                errors.append(exc)
+                return False
+
+        await _run_step(self.async_compaction.aclose())
         if self.realtime_runtime is not None:
-            await self.realtime_runtime.aclose()
+            await _run_step(self.realtime_runtime.aclose())
         while pending := self.pending_tasks():
-            await asyncio.wait(pending)
+            if not await _run_step(asyncio.wait(pending)):
+                break
         self.model_context = None
         if self.mcp_app_runtime is not None:
-            await self.mcp_app_runtime.close_conversation(self.store_identity, self.conversation_id)
+            if await _run_step(self.mcp_app_runtime.close_conversation(self.store_identity, self.conversation_id)):
+                self.mcp_app_runtime = None
         if self.mcp_connections is not None:
-            await self.mcp_connections.aclose()
+            if await _run_step(self.mcp_connections.aclose()):
+                self.mcp_connections = None
         if self.node_repl_companions is not None:
-            await self.node_repl_companions.aclose()
+            if await _run_step(self.node_repl_companions.aclose()):
+                self.node_repl_companions = None
         if self.cua_repl_companions is not None:
-            await self.cua_repl_companions.aclose()
+            if await _run_step(self.cua_repl_companions.aclose()):
+                self.cua_repl_companions = None
         async with self.environment_lock:
             if self.thread_environments is not None:
-                await self.thread_environments.aclose()
-                self.thread_environments = None
+                if await _run_step(self.thread_environments.aclose()):
+                    self.thread_environments = None
+        raise_collected_errors(f"Failed to close environments for conversation '{self.conversation_id}'", errors)
 
 
 @dataclass(eq=False)
@@ -383,7 +400,14 @@ class ConversationExecutionRegistry:
         key = runtime.store_identity, runtime.conversation_id
         if self._thread_runtimes.get(key) is not runtime:
             return False
-        if runtime.thread_environments is not None or runtime.pending_tasks():
+        if (
+            runtime.thread_environments is not None
+            or runtime.mcp_connections is not None
+            or runtime.mcp_app_runtime is not None
+            or runtime.node_repl_companions is not None
+            or runtime.cua_repl_companions is not None
+            or runtime.pending_tasks()
+        ):
             raise RuntimeError("Thread environment runtime still owns live resources")
         runtime.goal_wall_clock.clear_active(runtime.goal_wall_clock.goal_id)
         self._thread_runtimes.pop(key)

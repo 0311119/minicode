@@ -10,7 +10,7 @@ import threading
 from collections import OrderedDict
 from typing import Any, Awaitable, Callable
 
-from backend.async_cleanup import _consume_task_result
+from backend.async_cleanup import _consume_task_result, raise_collected_errors
 
 logger = logging.getLogger(__name__)
 NOTIFICATION_REFRESH_COOLDOWN = 5.0
@@ -240,7 +240,12 @@ class MCPConnection:
     async def aclose(self) -> None:
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close(), name="mcp-connection-close")
-        await asyncio.shield(self._close_task)
+        try:
+            await asyncio.shield(self._close_task)
+        except BaseException:
+            if self._close_task is not None and self._close_task.done():
+                self._close_task = None
+            raise
 
     async def cancel_startup(self) -> None:
         if self.task is not None and not self.task.done():
@@ -450,10 +455,27 @@ class MCPConnectionPool:
 
     async def aclose(self) -> None:
         self.closed = True
-        connections = set(self.connections.values()) | self._retired
-        await asyncio.gather(*(connection.aclose() for connection in connections))
-        if self._retirement_tasks:
-            await asyncio.gather(*tuple(self._retirement_tasks))
-        self.connections.clear()
-        self.active.clear()
-        self._retired.clear()
+        connections = tuple(set(self.connections.values()) | self._retired)
+        results = await asyncio.gather(*(connection.aclose() for connection in connections), return_exceptions=True)
+        errors: list[BaseException] = []
+        failed_connections: set[MCPConnection] = set()
+        for connection, result in zip(connections, results):
+            if isinstance(result, BaseException):
+                errors.append(result)
+                failed_connections.add(connection)
+                self._retired.add(connection)
+            else:
+                self._retired.discard(connection)
+        for key, connection in list(self.connections.items()):
+            if connection not in failed_connections:
+                self.connections.pop(key, None)
+        for name, connection in list(self.active.items()):
+            if connection not in failed_connections:
+                self.active.pop(name, None)
+        retirement_tasks = tuple(self._retirement_tasks)
+        if retirement_tasks:
+            retire_results = await asyncio.gather(*retirement_tasks, return_exceptions=True)
+            for result in retire_results:
+                if isinstance(result, BaseException):
+                    errors.append(result)
+        raise_collected_errors("Failed to close one or more MCP connections", errors)

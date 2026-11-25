@@ -226,6 +226,7 @@ async def lifespan(app: FastAPI):
             await close_official_agents_service()
     finally:
         bootstrap.begin_drain()
+        bootstrap_closed = False
         try:
             await _state.ws_manager.shutdown(reason="application_shutdown")
         finally:
@@ -237,8 +238,9 @@ async def lifespan(app: FastAPI):
                         raise RuntimeError("Agent runtime still owns unsettled child thread resources")
                 finally:
                     await bootstrap.shutdown()
+                    bootstrap_closed = True
             finally:
-                if _state.bootstrap is bootstrap:
+                if bootstrap_closed and _state.bootstrap is bootstrap:
                     _state.bootstrap = None
                 # Relinquish the process lease after its session and service
                 # teardown, including interrupted startup.

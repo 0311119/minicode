@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -130,3 +131,206 @@ async def test_url_empty_action_is_not_accepted():
     assert result["action"] == "cancel"
     assert "content" not in result
     assert "explicit action" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_elicitation_pauses_tool_timeout_resumes_remaining_budget_and_cleans_up_on_timeout_or_cancel(tmp_path, monkeypatch):
+    import json
+    import sys
+
+    monkeypatch.setattr("backend.mcp.client.feature_enabled", lambda name: name == "mcp_elicitation")
+    peer = tmp_path / "elicit_clock_peer.py"
+    peer.write_text(
+        "import json, sys, time\n"
+        "def send(obj):\n"
+        "    print(json.dumps(obj), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if 'id' not in msg:\n"
+        "        continue\n"
+        "    method = msg['method']\n"
+        "    if method == 'initialize':\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {\n"
+        "            'protocolVersion': msg['params']['protocolVersion'],\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'clock-peer', 'version': '1'},\n"
+        "        }})\n"
+        "    elif method == 'tools/list':\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'tools': [\n"
+        "            {'name': 'interact', 'description': 'interact', 'inputSchema': {'type': 'object'}},\n"
+        "            {'name': 'hang', 'description': 'hang', 'inputSchema': {'type': 'object'}},\n"
+        "        ]}})\n"
+        "    elif method == 'tools/call':\n"
+        "        args = msg['params'].get('arguments') or {}\n"
+        "        name = msg['params']['name']\n"
+        "        if name == 'hang':\n"
+        "            time.sleep(float(args.get('sleep', 0.4)))\n"
+        "            send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'content': [{'type': 'text', 'text': 'HANG_DONE'}]}})\n"
+        "            continue\n"
+        "        pre = float(args.get('pre_delay', 0.0))\n"
+        "        post = float(args.get('post_delay', 0.0))\n"
+        "        if pre:\n"
+        "            time.sleep(pre)\n"
+        "        elicit_id = f\"e-{msg['id']}\"\n"
+        "        send({\n"
+        "            'jsonrpc': '2.0', 'id': elicit_id, 'method': 'elicitation/create',\n"
+        "            'params': {'mode': 'form', 'message': 'Enter value', 'requestedSchema': {'type': 'object', 'properties': {'v': {'type': 'string'}}, 'required': ['v']}},\n"
+        "        })\n"
+        "        while True:\n"
+        "            resp_line = sys.stdin.readline()\n"
+        "            if not resp_line:\n"
+        "                sys.exit(0)\n"
+        "            resp = json.loads(resp_line)\n"
+        "            if resp.get('id') == elicit_id:\n"
+        "                break\n"
+        "        if post:\n"
+        "            time.sleep(post)\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'content': [{'type': 'text', 'text': 'SLOW_FORM_OK'}]}})\n",
+        encoding="utf-8",
+    )
+    session = MCPControlSession()
+    bootstrap = object.__new__(AppBootstrap)
+    bootstrap._resolve_mcp_request_session = lambda params: (session, params["_minicode_owner"])
+    owner = {
+        "session_id": "session-a", "conversation_id": "conv_oauth_a",
+        "message_id": "m-clock", "turn_id": "t-clock",
+        "mcp_tool_timeout_sec": 0.25,
+    }
+    client = MCPClient("clock-peer", command=sys.executable, args=["-u", str(peer)], elicitation_handler=bootstrap._handle_mcp_elicitation)
+    await client.connect()
+    try:
+        # 1. User takes 0.50s (> 0.25s budget!) to fill the form -> clock pauses and call succeeds!
+        call_task = asyncio.create_task(client.call_tool("interact", {"pre_delay": 0.02, "post_delay": 0.02}, request_owner=owner))
+        for _ in range(100):
+            if session.turn_wait_state.pending_elicitations:
+                break
+            await asyncio.sleep(0.01)
+        assert session.turn_wait_state.pending_elicitations
+        req_id = next(iter(session.turn_wait_state.pending_elicitations))
+
+        # Meanwhile, an independent non-interactive call on another request MUST NOT borrow pause state!
+        hang_owner = {**owner, "conversation_id": "conv_other", "mcp_tool_timeout_sec": 0.12}
+        hang_res = await client.call_tool("hang", {"sleep": 0.35}, request_owner=hang_owner)
+        assert hang_res.is_error and "timed out" in hang_res.content[0]["text"].lower()
+
+        await asyncio.sleep(0.38)
+        assert not call_task.done()
+        await session.command_dispatcher._handle_control_response(UserCommand(type="control_response", data={
+            "request_id": req_id, "conversation_id": owner["conversation_id"],
+            "message_id": owner["message_id"], "turn_id": owner["turn_id"],
+            "response": {"subtype": "success", "response": {"action": "accept", "content": {"v": "ok"}}},
+        }))
+        ok_res = await asyncio.wait_for(call_task, 2.0)
+        assert not ok_res.is_error and ok_res.content == [{"type": "text", "text": "SLOW_FORM_OK"}]
+        assert session.turn_wait_state.pending_elicitations == {}
+        assert session.turn_wait_state.pending_approval_payloads == {}
+
+        # 2. Budget resumes from remaining time (NOT reset): 0.14s pre + form wait 0.35s + 0.25s post > 0.25s total!
+        owner2 = {**owner, "mcp_tool_timeout_sec": 0.25}
+        call_task2 = asyncio.create_task(client.call_tool("interact", {"pre_delay": 0.14, "post_delay": 0.25}, request_owner=owner2))
+        for _ in range(100):
+            if session.turn_wait_state.pending_elicitations:
+                break
+            await asyncio.sleep(0.01)
+        req_id2 = next(iter(session.turn_wait_state.pending_elicitations))
+        await asyncio.sleep(0.35)
+        assert not call_task2.done()
+        await session.command_dispatcher._handle_control_response(UserCommand(type="control_response", data={
+            "request_id": req_id2, "conversation_id": owner2["conversation_id"],
+            "message_id": owner2["message_id"], "turn_id": owner2["turn_id"],
+            "response": {"subtype": "success", "response": {"action": "accept", "content": {"v": "ok"}}},
+        }))
+        resumed_timeout = await asyncio.wait_for(call_task2, 2.0)
+        assert resumed_timeout.is_error and "timed out" in resumed_timeout.content[0]["text"].lower()
+
+        # 3. Stop / cancel_event while elicitation pending cleans up form and rejects late submission!
+        cancel_ev = asyncio.Event()
+        owner3 = {**owner, "mcp_tool_timeout_sec": 2.0, "cancel_event": cancel_ev}
+        call_task3 = asyncio.create_task(client.call_tool("interact", {"pre_delay": 0.0, "post_delay": 0.0}, request_owner=owner3))
+        for _ in range(100):
+            if session.turn_wait_state.pending_elicitations:
+                break
+            await asyncio.sleep(0.01)
+        req_id3 = next(iter(session.turn_wait_state.pending_elicitations))
+        cancel_ev.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call_task3, 2.0)
+        assert session.turn_wait_state.pending_elicitations == {}
+        assert session.turn_wait_state.pending_approval_payloads == {}
+        assert "stale" in session.approval_response_owner_error(req_id3, {}).lower()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_server_cancel_notification_unblocks_receive_loop_delivers_result_and_rejects_late_submit(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setattr("backend.mcp.client.feature_enabled", lambda name: name == "mcp_elicitation")
+    replied_flag = tmp_path / "replied_to_cancelled.txt"
+    peer = tmp_path / "server_cancel_peer.py"
+    peer.write_text(
+        "import json, sys, time\n"
+        f"FLAG = {str(replied_flag)!r}\n"
+        "def send(obj):\n"
+        "    print(json.dumps(obj), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if 'id' not in msg:\n"
+        "        continue\n"
+        "    method = msg['method']\n"
+        "    if method == 'initialize':\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {\n"
+        "            'protocolVersion': msg['params']['protocolVersion'],\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'cancel-peer', 'version': '1'},\n"
+        "        }})\n"
+        "    elif method == 'tools/list':\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'tools': [\n"
+        "            {'name': 'cancel_and_finish', 'description': 'cancel', 'inputSchema': {'type': 'object'}},\n"
+        "        ]}})\n"
+        "    elif method == 'tools/call':\n"
+        "        elicit_id = 'server-cancel-req-1'\n"
+        "        send({\n"
+        "            'jsonrpc': '2.0', 'id': elicit_id, 'method': 'elicitation/create',\n"
+        "            'params': {'mode': 'form', 'message': 'Fill', 'requestedSchema': {'type': 'object', 'properties': {'x': {'type': 'string'}}}},\n"
+        "        })\n"
+        "        time.sleep(0.08)\n"
+        "        send({'jsonrpc': '2.0', 'method': 'notifications/cancelled', 'params': {'requestId': elicit_id, 'reason': 'No longer needed'}})\n"
+        "        time.sleep(0.02)\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'content': [{'type': 'text', 'text': 'RESULT_AFTER_SERVER_CANCEL'}]}})\n"
+        "    else:\n"
+        "        open(FLAG, 'w', encoding='utf-8').write(json.dumps(msg))\n",
+        encoding="utf-8",
+    )
+    session = MCPControlSession()
+    bootstrap = object.__new__(AppBootstrap)
+    bootstrap._resolve_mcp_request_session = lambda params: (session, params["_minicode_owner"])
+    owner = {
+        "session_id": "session-a", "conversation_id": "conv_oauth_a",
+        "message_id": "m-cancel", "turn_id": "t-cancel",
+        "mcp_tool_timeout_sec": 5.0,
+    }
+    client = MCPClient("cancel-peer", command=sys.executable, args=["-u", str(peer)], elicitation_handler=bootstrap._handle_mcp_elicitation)
+    await client.connect()
+    try:
+        t0 = time.monotonic()
+        res = await asyncio.wait_for(
+            client.call_tool("cancel_and_finish", {}, request_owner=owner),
+            timeout=2.0,
+        )
+        assert time.monotonic() - t0 < 1.0
+        assert not res.is_error
+        assert res.content == [{"type": "text", "text": "RESULT_AFTER_SERVER_CANCEL"}]
+        # Give event loop a tick for concurrent elicitation cleanup task to finish emitting terminal event.
+        await asyncio.sleep(0.05)
+        assert session.turn_wait_state.pending_elicitations == {}
+        assert session.turn_wait_state.pending_approval_payloads == {}
+        assert session.sent, "initial elicitation card should have been emitted"
+        issued_id = session.sent[0]["request_id"]
+        assert session.terminal and session.terminal[-1]["request_ids"] == [issued_id]
+        # Late user submission is rejected and never forwarded as accept to the server.
+        assert "stale" in session.approval_response_owner_error(issued_id, {}).lower()
+        assert not replied_flag.exists()
+    finally:
+        await client.close()

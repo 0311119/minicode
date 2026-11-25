@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -267,3 +267,15 @@ async def await_with_deadline(
         logger.warning("Failed while awaiting %s", label, exc_info=True)
         return False
     return True
+
+
+def raise_collected_errors(message: str, errors: Sequence[BaseException]) -> None:
+    """Raise a single failure directly or preserve multiple failures together."""
+    if not errors:
+        return
+    if len(errors) == 1:
+        raise errors[0]
+    exceptions = [err for err in errors if isinstance(err, Exception)]
+    if len(exceptions) == len(errors):
+        raise ExceptionGroup(message, exceptions)
+    raise BaseExceptionGroup(message, list(errors))

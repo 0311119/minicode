@@ -62,15 +62,45 @@ class HookMcpExecutor:
         config = self.manager.get_server_config(server)
         if config is None or not config.enabled:
             raise HookExecutionError(f"MCP hook server is not enabled: {server}")
-        # Hooks share the ordinary tool path: a cached server may still be
-        # dormant or starting, so wait for its admitted startup the way
-        # prepare_for_execution does (Source hook_mcp_executor passes
-        # wait_for_server=true).
+        deadline = time.monotonic() + float(timeout)
+        cancel_event = getattr(tool_context, "cancel_event", None)
+        if isinstance(cancel_event, asyncio.Event) and cancel_event.is_set():
+            raise asyncio.CancelledError
+        # Share one budget across server startup wait and the tool RPC itself
+        # (Codex hook_mcp_executor wraps the entire wait_for_server + call).
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise HookExecutionError(f"MCP hook timed out after {timeout:g}s")
         try:
-            await self.manager.prepare_server_call(server)
+            async with asyncio.timeout(remaining):
+                if isinstance(cancel_event, asyncio.Event):
+                    prepare_task = asyncio.create_task(self.manager.prepare_server_call(server))
+                    cancel_task = asyncio.create_task(cancel_event.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {prepare_task, cancel_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if cancel_task in done and cancel_event.is_set():
+                            prepare_task.cancel()
+                            await asyncio.gather(prepare_task, return_exceptions=True)
+                            raise asyncio.CancelledError
+                        await prepare_task
+                    finally:
+                        cancel_task.cancel()
+                        await asyncio.gather(cancel_task, return_exceptions=True)
+                        if not prepare_task.done():
+                            prepare_task.cancel()
+                            await asyncio.gather(prepare_task, return_exceptions=True)
+                else:
+                    await self.manager.prepare_server_call(server)
+        except TimeoutError as error:
+            raise HookExecutionError(f"MCP hook timed out after {timeout:g}s") from error
         except ConnectionError as error:
             raise HookExecutionError(f"MCP hook server is not connected: {server}: {error}") from error
         client = self.manager.get_client(server)
+        if client is None:
+            raise HookExecutionError(f"MCP hook server is not connected: {server}")
         if not any(item.name == tool for item in self.manager.get_all_tools().get(server, ())):
             raise HookExecutionError(f"MCP hook tool is not enabled: {server}/{tool}")
         registry = tool_context.tool_registry
@@ -81,6 +111,9 @@ class HookMcpExecutor:
         capabilities = run.environment_capabilities
         environment_runtime = capabilities.runtime if capabilities is not None else None
         scope = environment_runtime.permission_scope(config.environment_id) if environment_runtime is not None else None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise HookExecutionError(f"MCP hook timed out after {timeout:g}s")
         owner = {
             "session_id": run.mcp_owner_session_id or context.session_id,
             "conversation_id": context.conversation_id,
@@ -99,10 +132,11 @@ class HookMcpExecutor:
                 and context.sandbox_policy is not None else None
             ),
             "mcp_permission_scope": scope,
-            "deadline_monotonic": time.monotonic() + timeout,
+            "deadline_monotonic": deadline,
+            "mcp_tool_timeout_sec": remaining,
         }
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(remaining):
                 result = await client.call_tool(
                     tool, input, request_owner=owner,
                     request_meta={"threadId": context.conversation_id},
