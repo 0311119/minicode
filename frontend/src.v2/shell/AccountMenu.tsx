@@ -19,7 +19,7 @@ import { MaskedEmail, OfficialQuotaMeter } from "../components/OfficialQuotaMete
 import { formatQuotaInlineChip, useQuotaDisplayMode } from "../lib/official-quota";
 import { useOfficialAccounts } from "../hooks/useOfficialAccounts";
 import { useOfficialAgentSelection } from "../hooks/useOfficialAgentSelection";
-import { isOfficialAccountReady, type OfficialAgentConnection, type OfficialAgentProvider } from "../protocol/official-agents";
+import { isOfficialAccountReady, requestOpenAcpDirectory, type OfficialAgentConnection, type OfficialAgentProvider } from "../protocol/official-agents";
 import { pushToast } from "../overlays/ToastContainer";
 import { SourcePetIcon } from "../pets/SourcePetIcon";
 import { useAppStore } from "../stores";
@@ -146,9 +146,19 @@ export function AccountRailAvatar({ size = 20 }: { size?: number }) {
   if (!activeConnection) return <MenuSourceIcon kind="settings" />;
   return (
     <span className="mc-account-rail-avatar" aria-hidden="true">
-      <OfficialAccountIcon provider={activeConnection.provider} name={activeConnection.name} size={size} />
+      <OfficialAccountIcon
+        provider={activeConnection.provider}
+        agentId={activeConnection.registry_agent_id}
+        name={activeConnection.name}
+        size={size}
+      />
     </span>
   );
+}
+
+export function openModelsAcpDirectory() {
+  requestOpenAcpDirectory();
+  visitNavigationRoot("models");
 }
 
 type DesktopPetsApi = NonNullable<ReturnType<typeof desktop>>["pets"];
@@ -391,7 +401,7 @@ export function ProfileAccountMenu({
     visitNavigationRoot("models");
   };
 
-  const copyText = (text: string, messageKey: "已复制登录命令" | "已复制设备代码" | "已复制授权链接") => {
+  const copyText = (text: string, messageKey: "已复制登录命令" | "已复制设备代码" | "已复制授权链接" | "已复制环境变量") => {
     void navigator.clipboard?.writeText(text).then(() => {
       pushToast(t(messageKey), "success");
     }).catch(() => {});
@@ -489,7 +499,7 @@ export function ProfileAccountMenu({
         <span className="mc-menu-content">
           <span aria-hidden="true" className="mc-menu-leading-icon shrink-0" style={{ display: "inline-flex", width: 16, alignItems: "center", justifyContent: "center" }}>
             {activeConnection
-              ? <span className="mc-account-rail-avatar"><OfficialAccountIcon provider={activeConnection.provider} name={activeConnection.name} size={16} /></span>
+              ? <span className="mc-account-rail-avatar"><OfficialAccountIcon provider={activeConnection.provider} agentId={activeConnection.registry_agent_id} name={activeConnection.name} size={16} /></span>
               : <UserRound size={16} />}
           </span>
           <span className="flex-fill truncate">{t("订阅账号")}</span>
@@ -638,7 +648,7 @@ export function ProfileAccountMenu({
               <span className="mc-menu-content">
                 <span aria-hidden="true" className="mc-menu-leading-icon mc-account-leading-brand shrink-0"
                   style={{ display: "inline-flex", width: 16, alignItems: "center", justifyContent: "center" }}>
-                  <OfficialAccountIcon provider={providerId} name={name} size={16} />
+                  <OfficialAccountIcon provider={providerId} agentId={connection?.registry_agent_id} name={name} size={16} />
                 </span>
                 <span className="mc-account-menu-name-wrap">
                   <span className="mc-account-menu-name">{name}</span>
@@ -693,6 +703,19 @@ export function ProfileAccountMenu({
         })}
       </div>
       {renderSeparator("sep-accounts-bottom")}
+      <button type="button" tabIndex={-1} role="menuitem" className="mc-menu-item mc-account-nav-row"
+        onClick={() => { closeMenu(false); openModelsAcpDirectory(); }}>
+        <span className="mc-menu-content">
+          <span aria-hidden="true" className="mc-menu-leading-icon shrink-0" style={{ display: "inline-flex", width: 16, alignItems: "center", justifyContent: "center" }}>
+            <OfficialAccountIcon provider="acp" name="ACP" size={16} />
+          </span>
+          <span className="mc-account-menu-name-wrap">
+            <span className="mc-account-menu-name">{t("ACP 智能体目录…")}</span>
+            <span className="mc-account-menu-sub">{t("Qoder · CodeBuddy · Kimi 等")}</span>
+          </span>
+        </span>
+        <ChevronRight size={14} className="mc-account-chevron" aria-hidden="true" />
+      </button>
       <button type="button" tabIndex={-1} role="menuitem" className="mc-menu-item mc-account-nav-row" onClick={openModelsPage}>
         <span className="mc-menu-content">
           <span aria-hidden="true" className="mc-menu-leading-icon shrink-0" style={{ display: "inline-flex", width: 16, alignItems: "center", justifyContent: "center" }}>
@@ -739,6 +762,7 @@ export function ProfileAccountMenu({
       || provider?.login_command
       || "";
     const agentMethods = connection?.auth.methods?.filter(method => method.type === "agent") ?? [];
+    const envVarMethods = connection?.auth.methods?.filter(method => method.type === "env_var") ?? [];
     const installUrl = connection?.runtime.installation_url || provider?.installation_url;
     const opKey = connection && op ? `${connection.id}:${op.id}` : providerId;
     const codeValue = codes[opKey] ?? "";
@@ -750,7 +774,7 @@ export function ProfileAccountMenu({
           <button type="button" className="mc-account-back-btn" aria-label={t("返回订阅账号")} onClick={goBack}>
             <ChevronLeft size={15} aria-hidden="true" />
             <span className="mc-account-leading-brand" aria-hidden="true">
-              <OfficialAccountIcon provider={providerId} name={name} size={15} />
+              <OfficialAccountIcon provider={providerId} agentId={connection?.registry_agent_id} name={name} size={15} />
             </span>
             <span className="mc-account-header-title">{name}</span>
           </button>
@@ -981,7 +1005,8 @@ export function ProfileAccountMenu({
               {providerId === "acp" && !connection ? (
                 <>
                   <p className="mc-account-detail-note">{t("需先配置 ACP 智能体的启动命令。")}</p>
-                  <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" onClick={openModelsPage}>
+                  <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row"
+                    onClick={() => { closeMenu(false); openModelsAcpDirectory(); }}>
                     <span className="mc-menu-content">
                       <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><SlidersHorizontal size={15} /></span>
                       <span className="flex-fill truncate">{t("前往配置 ACP…")}</span>
@@ -1033,7 +1058,36 @@ export function ProfileAccountMenu({
                       </div>
                     </div>
                   )}
-                  {!terminalCommand && provider?.login_mode !== "browser" && (
+                  {connection && envVarMethods.map(method => (
+                    <div key={method.id} className="mc-account-terminal-box">
+                      <p className="mc-account-detail-note">{method.description || t("配置以下环境变量，然后验证连接。")}</p>
+                      {Boolean(method.env_var_names?.length) && (
+                        <code className="mc-account-command-code">{method.env_var_names!.join(", ")}</code>
+                      )}
+                      <div className="mc-account-inline-actions">
+                        {Boolean(method.env_var_names?.length) && (
+                          <button type="button" role="menuitem" className="mc-account-inline-btn"
+                            onClick={() => copyText(method.env_var_names!.join(" "), "已复制环境变量")}>
+                            <Copy size={12} aria-hidden="true" />
+                            <span>{t("复制变量名")}</span>
+                          </button>
+                        )}
+                        {method.link && (
+                          <button type="button" role="menuitem" className="mc-account-inline-btn"
+                            onClick={() => void openPreferredWebLink(method.link!)}>
+                            <ExternalLink size={12} aria-hidden="true" />
+                            <span>{t("配置说明")}</span>
+                          </button>
+                        )}
+                        <button type="button" role="menuitem" className="mc-account-inline-btn is-primary" disabled={busy || isVerifying}
+                          onClick={() => void triggerVerify(connection)}>
+                          <RefreshCw size={12} className={isVerifying ? "mc-account-spin" : undefined} aria-hidden="true" />
+                          <span>{t(isVerifying ? "正在验证…" : "验证连接")}</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {!terminalCommand && envVarMethods.length === 0 && provider?.login_mode !== "browser" && (
                     <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy || isVerifying}
                       onClick={() => { if (connection) void triggerVerify(connection); else void login(providerId); }}>
                       <span className="mc-menu-content">

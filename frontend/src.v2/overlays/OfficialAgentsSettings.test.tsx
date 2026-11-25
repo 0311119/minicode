@@ -75,7 +75,12 @@ it("keeps drafts during background login polling and only renders verified model
   const summaryRow = screen.getByRole("button", { name: "Work account", exact: true });
   expect(within(summaryRow).getByText("1 个模型")).toBeTruthy();
   expect(screen.queryByText("可用模型")).toBeNull();
-  expect(screen.queryByRole("button", { name: "智能体目录" })).toBeNull();
+  const acpDirectoryToggle = screen.getByRole("button", { name: "ACP 目录" });
+  expect(acpDirectoryToggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(acpDirectoryToggle);
+  expect(acpDirectoryToggle.getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(acpDirectoryToggle);
+  expect(acpDirectoryToggle.getAttribute("aria-expanded")).toBe("false");
   expect(screen.getByRole("textbox", { name: "账号名称" })).toHaveProperty("value", "Unsaved custom name");
 });
 

@@ -2437,5 +2437,13 @@
   "设为默认": "Set as default",
   "不可用": "Unavailable",
   "账号不可用，请在模型与账号中检查连接。": "This account is unavailable. Check its connection in Models and accounts.",
-  "当前对话账号尚未确认，保存仅更新 API 配置；已登录账号可在输入框模型栏切换。": "Current chat account is not confirmed, so saving updates API settings only; signed-in accounts remain selectable in the composer."
+  "当前对话账号尚未确认，保存仅更新 API 配置；已登录账号可在输入框模型栏切换。": "Current chat account is not confirmed, so saving updates API settings only; signed-in accounts remain selectable in the composer.",
+  "ACP 目录": "ACP directory",
+  "推荐新增": "Recommended",
+  "已添加": "Added",
+  "本机已装": "Installed locally",
+  "内置已支持": "Built-in",
+  "使用本机": "Use local",
+  "正在绑定本机 CLI…": "Connecting local CLI…",
+  "已连接本机 CLI。请验证连接并按智能体要求登录。": "Connected local CLI. Verify connection and sign in as required by the agent."
 }

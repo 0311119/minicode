@@ -255,5 +255,9 @@
   "剩余": "Remaining",
   "已用": "Used",
   "显示邮箱": "Show email",
-  "隐藏邮箱": "Hide email"
+  "隐藏邮箱": "Hide email",
+  "ACP 智能体目录…": "ACP agent directory…",
+  "Qoder · CodeBuddy · Kimi 等": "Qoder · CodeBuddy · Kimi & more",
+  "复制变量名": "Copy env vars",
+  "已复制环境变量": "Copied environment variable names"
 }

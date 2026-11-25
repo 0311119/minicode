@@ -29,6 +29,90 @@ MAX_EXPANDED = 2 * MAX_ARCHIVE
 _VERSION = r"v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
 _NPM = re.compile(r"(@[a-z0-9._-]+/[a-z0-9._-]+|[a-z0-9._-]+)@(" + _VERSION + r")")
 _UV = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:==|@)(" + _VERSION + r")")
+BUILTIN_PROVIDER_BY_REGISTRY_ID: dict[str, str] = {
+    "codex-acp": "codex",
+    "claude-acp": "claude",
+    "cursor": "cursor",
+    "antigravity-acp": "antigravity",
+    "grok-build": "grok",
+    "kiro": "kiro",
+    "opencode": "opencode",
+    "opencode-v2": "opencode",
+    "pi-acp": "pi",
+    "muse-code": "muse",
+}
+LOCAL_BINARY_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "qoder": ("qoder", "qodercli"),
+    "codebuddy-code": ("codebuddy", "codebuddy-code"),
+    "kimi-code": ("kimi",),
+    "kimi": ("kimi",),
+    "qwen-code": ("qwen",),
+    "minimax-code": ("code-acp",),
+    "glm-acp-agent": ("glm-acp-agent",),
+    "gemini": ("gemini",),
+    "github-copilot-cli": ("copilot",),
+    "cline": ("cline",),
+    "goose": ("goose",),
+    "kilo": ("kilo", "kilocode"),
+    "mistral-vibe": ("vibe-acp",),
+    "factory-droid": ("droid",),
+    "auggie": ("auggie",),
+    "amp-acp": ("amp-acp",),
+    "devin": ("devin",),
+    "bob": ("bob",),
+    "cortex-code": ("cortex",),
+    "autohand": ("autohand",),
+    "vtcode": ("vtcode",),
+    "stakpak": ("stakpak",),
+    "sigit": ("sigit",),
+    "crow-cli": ("crow-cli",),
+    "harn": ("harn",),
+    "fast-agent": ("fast-agent",),
+    "dimcode": ("dimcode", "dim"),
+    "dirac": ("dirac",),
+}
+_BINARY_MAGIC_PREFIXES = (
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\x7fELF",
+    b"MZ",
+    b"#!",
+)
+
+
+def _augmented_path(env: dict[str, str] | str | None = None) -> str:
+    if isinstance(env, dict):
+        path_key = next((key for key in env if key.lower() == "path"), "PATH")
+        current = env.get(path_key, "")
+    else:
+        current = env if isinstance(env, str) else os.environ.get("PATH", "")
+    if os.name == "nt":
+        return current
+    extra = (
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        str(Path.home() / ".local" / "bin"),
+        str(Path.home() / ".cargo" / "bin"),
+    )
+    parts: list[str] = []
+    seen: set[str] = set()
+    for segment in [*current.split(os.pathsep), *extra]:
+        cleaned = segment.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            parts.append(cleaned)
+    return os.pathsep.join(parts)
+
+
+def _looks_like_executable_binary(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(4)
+    except OSError:
+        return False
+    return any(header.startswith(prefix) for prefix in _BINARY_MAGIC_PREFIXES)
 
 
 def _https(value):
@@ -156,6 +240,7 @@ class OfficialAgentRegistry:
         self.root = Path(state_dir) / "official-agent-registry"
         self.http_factory = http_factory or application_http_client
         self.platform = target_platform or current_platform()
+        self._custom_which = which is not None
         self.which = which or shutil.which
         self._cache = None
         self._cached_at = 0.0
@@ -163,6 +248,11 @@ class OfficialAgentRegistry:
         self._install_locks = {}
         self._tasks = set()
         self._closed = False
+
+    def _which(self, command: str) -> str | None:
+        if self._custom_which or self.which is not shutil.which:
+            return self.which(command)
+        return shutil.which(command) or shutil.which(command, path=_augmented_path(os.environ))
 
     async def _download(self, url, destination, limit):
         size = 0
@@ -207,7 +297,7 @@ class OfficialAgentRegistry:
         if binary:
             return "binary", binary, None
         for kind, manager in (("npx", "npm"), ("uvx", "uv")):
-            if kind in dist and self.which(manager):
+            if kind in dist and self._which(manager):
                 return kind, dist[kind], None
         if "npx" in dist or "uvx" in dist:
             reason = "需要安装 " + " / ".join(name for kind, name in (("npx", "npm"), ("uvx", "uv")) if kind in dist) + "。"
@@ -215,15 +305,47 @@ class OfficialAgentRegistry:
             reason = "此智能体没有适用于当前平台的分发包。"
         return None, None, reason
 
+    def _distribution_args(self, agent: dict) -> list[str]:
+        dist = agent.get("distribution") or {}
+        binary = (dist.get("binary") or {}).get(self.platform)
+        if binary is None and self.platform == "windows-aarch64":
+            binary = (dist.get("binary") or {}).get("windows-x86_64")
+        if isinstance(binary, dict):
+            return list(binary.get("args") or [])
+        for kind in ("npx", "uvx"):
+            entry = dist.get(kind)
+            if isinstance(entry, dict):
+                return list(entry.get("args") or [])
+        return []
+
+    def detect_local(self, agent: dict) -> dict | None:
+        if agent["id"] in BUILTIN_PROVIDER_BY_REGISTRY_ID:
+            return None
+        for candidate in LOCAL_BINARY_CANDIDATES.get(agent["id"], ()):
+            found = self._which(candidate)
+            if not found:
+                continue
+            resolved = Path(found).expanduser()
+            if not resolved.is_absolute():
+                resolved = resolved.resolve()
+            return {"binary": str(resolved), "args": self._distribution_args(agent)}
+        return None
+
     async def search(self, query=""):
         query = query.strip().casefold()[:200]
         result = []
         for agent in await self.catalog():
             if query and query not in " ".join(agent[k] for k in ("id", "name", "description")).casefold(): continue
             kind, _, reason = self.distribution(agent)
+            local = self.detect_local(agent)
+            builtin_provider = BUILTIN_PROVIDER_BY_REGISTRY_ID.get(agent["id"])
             result.append({key: agent[key] for key in ("id", "name", "version", "description")} | {
                 "installation_url": agent.get("website") or agent.get("repository") or "https://agentclientprotocol.com/",
                 "available": kind is not None, "distribution": kind,
+                "local_available": local is not None,
+                **({"local_binary": local["binary"]} if local is not None else {}),
+                **({"icon": agent["icon"]} if agent.get("icon") else {}),
+                **({"builtin_provider": builtin_provider} if builtin_provider else {}),
                 **({"unavailable_reason": reason} if reason else {})})
         return {"agents": result, "platform": self.platform}
 
@@ -255,10 +377,18 @@ class OfficialAgentRegistry:
                 with contextlib.suppress(ProcessLookupError): os.killpg(process.pid, signal.SIGTERM)
 
     async def _package(self, agent, kind, entry, directory):
+        from backend.services.official_agents_service import _apply_official_agent_proxy_env
         env = {key: value for key, value in os.environ.items() if key.lower() not in {"npm_config_prefix", "prefix", "uv_tool_dir", "uv_tool_bin_dir"}}
+        _apply_official_agent_proxy_env(env)
+        path_key = next((key for key in env if key.lower() == "path"), "PATH")
+        env[path_key] = _augmented_path(env)
         root = directory / ("npm" if kind == "npx" else "python")
         root.mkdir()
-        manager = self.which("npm" if kind == "npx" else "uv")
+        manager = self._which("npm" if kind == "npx" else "uv")
+        if manager and os.name != "nt":
+            manager_dir = str(Path(manager).expanduser().parent)
+            if manager_dir and manager_dir not in env[path_key].split(os.pathsep):
+                env[path_key] = manager_dir + os.pathsep + env[path_key]
         identity = (_NPM if kind == "npx" else _UV).fullmatch(entry["package"])
         name, version = identity.groups()
         if kind == "npx":
@@ -315,9 +445,20 @@ class OfficialAgentRegistry:
                         if entry.get("sha256") and checksum != entry["sha256"]: raise OfficialAgentError("ACP 分发包 SHA-256 校验失败，未安装。", 502)
                         extracted = directory / "binary"
                         extracted.mkdir()
-                        await run_blocking_io(extract_archive, archive, extracted)
-                        archive.unlink()
-                        executable = extracted.joinpath(*_relative(entry["cmd"]).parts)
+                        cmd_path = _relative(entry["cmd"])
+                        is_archive = zipfile.is_zipfile(archive)
+                        if not is_archive:
+                            try:
+                                is_archive = tarfile.is_tarfile(archive)
+                            except OSError:
+                                is_archive = False
+                        if not is_archive and len(cmd_path.parts) == 1 and _looks_like_executable_binary(archive):
+                            executable = extracted / cmd_path.parts[0]
+                            archive.replace(executable)
+                        else:
+                            await run_blocking_io(extract_archive, archive, extracted)
+                            archive.unlink()
+                            executable = extracted.joinpath(*cmd_path.parts)
                         if not executable.is_file(): raise ValueError("missing executable")
                         executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
                     else:
@@ -329,7 +470,7 @@ class OfficialAgentRegistry:
                     receipt_path.parent.mkdir(parents=True, exist_ok=True)
                     atomic_write_text(receipt_path, json.dumps(receipt, ensure_ascii=False) + "\n")
                     return await service.create({"provider": "acp", "name": agent["name"][:100], "binary_path": str(executable),
-                        "arguments": entry["args"], "registry_install": install_id})
+                        "arguments": entry["args"], "registry_install": install_id, "registry_agent_id": agent["id"]})
                 except BaseException:
                     receipt_path.unlink(missing_ok=True)
                     await run_blocking_io(shutil.rmtree, directory, ignore_errors=True)
@@ -342,6 +483,25 @@ class OfficialAgentRegistry:
             raise OfficialAgentError("ACP 安装失败；未添加连接。请检查分发包或包管理器。", 502) from exc
         finally:
             self._tasks.discard(task)
+
+    async def connect_local(self, agent_id: str, service):
+        if self._closed: raise OfficialAgentError("ACP 安装服务已关闭。", 503)
+        async with self._install_locks.setdefault(agent_id, asyncio.Lock()):
+            agent = next((a for a in await self.catalog() if a["id"] == agent_id), None)
+            if agent is None:
+                agent = next((a for a in await self.catalog(refresh=True) if a["id"] == agent_id), None)
+            if agent is None:
+                raise OfficialAgentError("ACP 目录中找不到该智能体。", 404)
+            local = self.detect_local(agent)
+            if local is None:
+                raise OfficialAgentError("未在本机检测到该智能体 CLI，请使用一键安装。", 409)
+            return await service.create({
+                "provider": "acp",
+                "name": agent["name"][:100],
+                "binary_path": local["binary"],
+                "arguments": local["args"],
+                "registry_agent_id": agent["id"],
+            })
 
     def launch_environment(self, install_id, command):
         if not re.fullmatch(r"[a-f0-9]{32}", install_id): raise OfficialAgentError("ACP 安装记录无效。", 500)

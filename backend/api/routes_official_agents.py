@@ -93,6 +93,15 @@ async def install_official_agent_registry(agent_id: str):
         raise HTTPException(error.status_code, str(error)) from error
 
 
+@router.post("/registry/{agent_id}/connect-local")
+async def connect_local_official_agent_registry(agent_id: str):
+    try:
+        service = get_official_agents_service()
+        return await service.registry.connect_local(agent_id, service)
+    except OfficialAgentError as error:
+        raise HTTPException(error.status_code, str(error)) from error
+
+
 @router.get("/{connection_id}")
 def get_official_agent(connection_id: str, response: Response):
     response.headers["Cache-Control"] = "no-store"

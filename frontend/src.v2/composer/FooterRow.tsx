@@ -742,6 +742,7 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
                 {activeOfficialBinding && (
                   <OfficialAccountIcon
                     provider={activeOfficialBinding.provider}
+                    agentId={activeOfficialConnection?.registry_agent_id}
                     name={activeOfficialSourceLabel}
                     size={14}
                     className="composer-model-trigger-icon"
@@ -882,6 +883,9 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
   const [placement, setPlacement] = useState<{ side: "top" | "bottom"; availableHeight: number;
     availableWidth: number; horizontalShift: number } | null>(null);
   const advanced = view === "advanced";
+  const activeOfficialAgentId = activeOfficialBinding
+    ? officialAccounts.find(item => item.id === activeOfficialBinding.connection_id)?.registry_agent_id
+    : undefined;
   const placementReady = placement !== null;
   useEffect(() => {
     const host = desktop();
@@ -1003,6 +1007,7 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
                   {activeOfficialBinding && (
                     <OfficialAccountIcon
                       provider={activeOfficialBinding.provider}
+                      agentId={activeOfficialAgentId}
                       name={activeOfficialBinding.label}
                       size={14}
                       className="composer-model-trigger-icon"
@@ -1052,7 +1057,7 @@ function ModelPickerMenu({ view, onViewChange, modelLabel, currentModel, selecti
                 return <div key={conn.id} className="composer-model-official-group composer-model-group">
                   <div className="composer-model-group-header">
                     <span className="composer-model-group-label" title={accountIdentity ? `${conn.name} · ${accountIdentity}` : conn.name}>
-                      <OfficialAccountIcon provider={conn.provider} name={conn.name} size={14} />
+                      <OfficialAccountIcon provider={conn.provider} agentId={conn.registry_agent_id} name={conn.name} size={14} />
                       <span>{conn.name}</span>
                       {accountIdentity && <span className="composer-model-group-account">· {accountIdentity}</span>}
                     </span>

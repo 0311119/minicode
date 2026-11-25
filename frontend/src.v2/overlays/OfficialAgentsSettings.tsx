@@ -4,12 +4,17 @@ import { focusDesktopWindow } from "../desktop/runtime";
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
 import { type OfficialAgentConnectionState, notifyOfficialAgentsChanged } from "../hooks/useOfficialAgentSelection";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
-import type { OfficialAgentQuota } from "../protocol/official-agents";
+import {
+  consumeOpenAcpDirectoryRequest,
+  openAcpDirectoryEvent,
+  type OfficialAgentQuota,
+} from "../protocol/official-agents";
 import { openAuthWebLink, openPreferredWebLink } from "../lib/open-preferred-target";
 import { SelectMenu } from "../components/SelectMenu";
 import { OfficialAccountIcon } from "../components/OfficialAccountIcon";
 import { MaskedEmail, OfficialQuotaMeter } from "../components/OfficialQuotaMeter";
 import { showConfirm } from "./DialogService";
+import { OfficialAgentRegistry } from "./OfficialAgentRegistry";
 import { pushToast } from "./ToastContainer";
 import "./OfficialAgentsSettings.css";
 
@@ -40,6 +45,7 @@ export type OfficialAgentConnection = {
   name: string;
   binary_path: string;
   arguments?: string[];
+  registry_agent_id?: string;
   enabled: boolean;
   can_run: boolean;
   state?: OfficialAgentConnectionState;
@@ -106,6 +112,7 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
   const [codes, setCodes] = useState<Record<string, string>>({});
   const [editor, setEditor] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [registryOpen, setRegistryOpen] = useState(false);
   const detailsId = useId();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -156,7 +163,10 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
     writeOperation.current = undefined;
     pendingVerifications.current.clear();
     setVerifyingIds({});
-    if (active) void refresh();
+    if (active) {
+      if (consumeOpenAcpDirectoryRequest()) setRegistryOpen(true);
+      void refresh();
+    }
     return () => {
       activeRef.current = false;
       ++readVersion.current;
@@ -166,6 +176,16 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
       pendingVerifications.current.clear();
     };
   }, [active, refresh]);
+
+  useEffect(() => {
+    const onOpenDirectory = () => {
+      if (activeRef.current && consumeOpenAcpDirectoryRequest()) {
+        setRegistryOpen(true);
+      }
+    };
+    window.addEventListener(openAcpDirectoryEvent, onOpenDirectory);
+    return () => window.removeEventListener(openAcpDirectoryEvent, onOpenDirectory);
+  }, []);
 
   const pending = connections.some(connection => connection.operation?.status === "pending");
   useEffect(() => {
@@ -294,6 +314,17 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
     void saveConnection(connection.id, `/${encodeURIComponent(connection.id)}/refresh`);
   };
 
+  const handleRegistryInstalled = (installed: OfficialAgentConnection) => {
+    setConnections(rows => (
+      rows.some(row => row.id === installed.id)
+        ? rows.map(row => (row.id === installed.id ? installed : row))
+        : [...rows, installed]
+    ));
+    setExpanded(rows => ({ ...rows, [installed.id]: true }));
+    notifyOfficialAgentsChanged();
+    verifyConnection(installed);
+  };
+
   const remove = (connection: OfficialAgentConnection) => operate(connection.id, async (signal, current) => {
     const confirmed = await showConfirm({
       title: tr("移除官方智能体账号？"),
@@ -373,6 +404,14 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
     <div className="settings-section-heading settings-section-heading-row">
       <p className="settings-section-description">{tr("连接官方智能体账号，使用其已登录身份和可用模型。")}</p>
       <div className="official-agents-toolbar">
+        <button
+          type="button"
+          className="settings-action-button"
+          aria-expanded={registryOpen}
+          onClick={() => setRegistryOpen(value => !value)}
+        >
+          {tr("ACP 目录")}
+        </button>
         <SelectMenu
           ariaLabel={tr("添加官方智能体账号")}
           value=""
@@ -389,6 +428,11 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
         </SelectMenu>
       </div>
     </div>
+    <OfficialAgentRegistry
+      active={active && registryOpen}
+      installedConnections={connections}
+      onInstalled={handleRegistryInstalled}
+    />
     {error && <p className="official-agents-error" role="alert">{error}</p>}
     {loading && connections.length === 0 && <p className="settings-page-note" role="status">{tr("正在读取官方智能体账号…")}</p>}
     {!loading && connections.length === 0 && !error && (
@@ -430,7 +474,7 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
         <div className="official-agent-summary">
           <button type="button" className="official-agent-disclosure" aria-label={connection.name} aria-expanded={isExpanded} aria-controls={panelId} disabled={busy === connection.id}
             onClick={() => setExpanded(rows => ({ ...rows, [connection.id]: !isExpanded }))}>
-            <OfficialAccountIcon provider={connection.provider} name={connection.name} size={16} />
+            <OfficialAccountIcon provider={connection.provider} agentId={connection.registry_agent_id} name={connection.name} size={16} />
             <MaskedEmail className="official-agent-name" value={connection.name} />
             {rawAccountIdentity && <MaskedEmail className="official-agent-identity" value={rawAccountIdentity} />}
             {planLabel && <span className="official-agent-plan-tag">{planLabel}</span>}

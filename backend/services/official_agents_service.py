@@ -204,8 +204,17 @@ class OfficialAgentsService:
             if row["provider"] == "acp"
             else row["provider"] in {"codex", "cursor", "antigravity"}
         )
+        registry_agent_id = row.get("registry_agent_id")
+        if not registry_agent_id and row.get("registry_install"):
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                receipt_path = self.state_dir / "official-agent-registry" / "receipts" / (str(row["registry_install"]) + ".json")
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                candidate = receipt.get("agent_id")
+                if isinstance(candidate, str) and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", candidate):
+                    registry_agent_id = candidate
         return {
             **row,
+            **({"registry_agent_id": registry_agent_id} if registry_agent_id and "registry_agent_id" not in row else {}),
             "state": state,
             "runtime": runtime or {"available": False, "version": None, "path": None,
                 "installation_url": PROVIDERS[row["provider"]]["installation_url"]},
@@ -239,7 +248,7 @@ class OfficialAgentsService:
 
     def _validate_config(self, payload: dict, current: dict | None = None) -> dict:
         current = current or {}
-        if set(payload) - {"provider", "name", "binary_path", "enabled", "arguments", "registry_install", "auth_method_id"}:
+        if set(payload) - {"provider", "name", "binary_path", "enabled", "arguments", "registry_install", "registry_agent_id", "auth_method_id"}:
             raise OfficialAgentError("官方智能体配置含不支持的字段。")
         provider = payload.get("provider", current.get("provider"))
         if provider not in PROVIDERS:
@@ -264,6 +273,13 @@ class OfficialAgentsService:
         registry_install = payload.get("registry_install", current.get("registry_install"))
         if registry_install is not None and (provider != "acp" or not re.fullmatch(r"[a-f0-9]{32}", str(registry_install))):
             raise OfficialAgentError("ACP 安装记录无效。")
+        registry_agent_id = payload.get("registry_agent_id", current.get("registry_agent_id"))
+        if registry_agent_id is not None:
+            if provider != "acp":
+                raise OfficialAgentError("仅 ACP 智能体接受目录标识。")
+            registry_agent_id = _text(registry_agent_id, "ACP 目录标识", limit=128)
+            if not registry_agent_id or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", registry_agent_id):
+                raise OfficialAgentError("ACP 目录标识无效。")
         auth_method_id = payload.get("auth_method_id", current.get("auth_method_id"))
         if auth_method_id is not None:
             if provider != "acp": raise OfficialAgentError("仅 ACP 智能体接受原生认证方式。")
@@ -273,9 +289,12 @@ class OfficialAgentsService:
             auth_method_id = None
             if binary_path != current["binary_path"]:
                 registry_install = None
+                if "registry_agent_id" not in payload:
+                    registry_agent_id = None
         return {"provider": provider, "name": name or PROVIDERS[provider]["name"], "binary_path": binary_path,
             "enabled": enabled, "arguments": arguments,
             **({"registry_install": registry_install} if registry_install else {}),
+            **({"registry_agent_id": registry_agent_id} if registry_agent_id else {}),
             **({"auth_method_id": auth_method_id} if auth_method_id else {})}
 
     async def create(self, payload: dict) -> dict:
@@ -397,7 +416,7 @@ class OfficialAgentsService:
                 rows = self._read()
                 if not any(row["id"] == connection_id for row in rows):
                     raise OfficialAgentError("官方智能体连接不存在。", 404)
-                self._write([{**{k: v for k, v in row.items() if k not in {"registry_install", "auth_method_id"}}, **config} if row["id"] == connection_id else row for row in rows])
+                self._write([{**{k: v for k, v in row.items() if k not in {"registry_install", "registry_agent_id", "auth_method_id"}}, **config} if row["id"] == connection_id else row for row in rows])
             if execution_changed:
                 self._snapshots.pop(connection_id, None)
                 await self._clear_quota_cache(connection_id)
@@ -499,6 +518,9 @@ class OfficialAgentsService:
             args = list(PROVIDERS[row["provider"]]["args"])
             if row["provider"] == "acp":
                 args.extend(row.get("arguments", []))
+                from backend.services.official_agent_registry import _augmented_path
+                path_key = next((key for key in environment if key.lower() == "path"), "PATH")
+                environment[path_key] = _augmented_path(environment)
                 if row.get("registry_install"):
                     environment.update(self.registry.launch_environment(row["registry_install"], binary))
         workspace = Path(cwd) if cwd is not None else profile / "setup"
@@ -1065,11 +1087,43 @@ class OfficialAgentsService:
             if row["provider"] == "grok":
                 spec = self.connection_launch_spec(connection_id)
                 await client.request("authenticate", {"methodId": "xai.api_key" if spec["env"].get("XAI_API_KEY") else "cached_token"})
-            result = await client.request("session/new", {"cwd": self.connection_launch_spec(connection_id)["cwd"], "mcpServers": []})
+            try:
+                result = await client.request("session/new", {"cwd": self.connection_launch_spec(connection_id)["cwd"], "mcpServers": []})
+            except Exception as exc:
+                if (
+                    getattr(exc, "code", None) == -32000
+                    and row["provider"] == "acp"
+                    and row.get("auth_method_id")
+                    and any(
+                        method.get("id") == row["auth_method_id"] and method.get("type") == "agent"
+                        for method in self._snapshots.get(connection_id, {}).get("auth_methods", [])
+                    )
+                ):
+                    await client.request("authenticate", {"methodId": row["auth_method_id"]}, timeout=15)
+                    result = await client.request("session/new", {"cwd": self.connection_launch_spec(connection_id)["cwd"], "mcpServers": []})
+                else:
+                    raise
         except Exception as exc:
             msg = str(exc).lower()
-            if getattr(exc, "code", None) == -32000 or (
-                row["provider"] == "grok" and any(token in msg for token in ("unauthenticated", "auth", "login", "token", "credential"))
+            acp_auth_tokens = (
+                "unauthenticated",
+                "authentication required",
+                "not authenticated",
+                "not logged in",
+                "login required",
+                "please login",
+                "please sign in",
+                "unauthorized",
+                "api key",
+                "credential",
+                "missing token",
+                "auth required",
+                "token expired",
+            )
+            if (
+                getattr(exc, "code", None) == -32000
+                or (row["provider"] == "grok" and any(token in msg for token in ("unauthenticated", "auth", "login", "token", "credential")))
+                or (row["provider"] == "acp" and any(token in msg for token in acp_auth_tokens))
             ):
                 self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None)
                 return

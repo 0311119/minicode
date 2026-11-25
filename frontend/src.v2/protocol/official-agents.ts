@@ -64,6 +64,7 @@ export type OfficialAgentConnection = {
   name: string;
   binary_path: string;
   arguments?: string[];
+  registry_agent_id?: string;
   enabled: boolean;
   can_run: boolean;
   state?: OfficialAgentConnectionState;
@@ -86,6 +87,18 @@ export type OfficialAgentAccounts = { connections: OfficialAgentConnection[]; pr
 
 export const officialAccountsChangedEvent = "official-agents:connections-changed";
 export function notifyOfficialAccountsChanged() { window.dispatchEvent(new Event(officialAccountsChangedEvent)); }
+
+export const openAcpDirectoryEvent = "minicode:open-acp-registry";
+let openAcpDirectoryRequested = false;
+export function requestOpenAcpDirectory() {
+  openAcpDirectoryRequested = true;
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(openAcpDirectoryEvent));
+}
+export function consumeOpenAcpDirectoryRequest() {
+  const requested = openAcpDirectoryRequested;
+  openAcpDirectoryRequested = false;
+  return requested;
+}
 
 export function isOfficialAccountReady(connection: OfficialAgentConnection) {
   return connection.enabled && connection.can_run && (!connection.state || connection.state === "ready")
