@@ -226,6 +226,24 @@ export const applyUserMessageQueueUpdate = (event: UserMessageQueueUpdatedEvent)
         queuePosition: undefined,
       };
     });
+    if (event.status === "dequeued" && !steeredCurrentTurn) {
+      const matchesDequeuedPair = (message: ChatMessage) => (
+        (message.role === "user" && (message.id === event.user_message_id || message.queueMessageId === event.message_id))
+        || (message.role === "assistant" && message.id === event.message_id)
+      );
+      const dequeuedPair: ChatMessage[] = [];
+      const remaining: ChatMessage[] = [];
+      for (const message of updated) {
+        if (matchesDequeuedPair(message)) dequeuedPair.push(message);
+        else remaining.push(message);
+      }
+      if (dequeuedPair.length > 0) {
+        const firstQueuedIndex = remaining.findIndex((message) => message.queueState === "queued");
+        if (firstQueuedIndex >= 0) {
+          return [...remaining.slice(0, firstQueuedIndex), ...dequeuedPair, ...remaining.slice(firstQueuedIndex)];
+        }
+      }
+    }
     return updated;
   };
 

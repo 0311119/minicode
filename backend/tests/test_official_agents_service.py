@@ -1169,3 +1169,35 @@ async def test_auth_error_preserves_message_on_finish_and_safe_protocol_error(tm
     assert conn["operation"]["status"] == "error"
     assert "Cursor Pro" in conn["operation"]["message"]
     await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_claude_relay_auth_clears_stale_quota_and_skips_quota_fetch(tmp_path, monkeypatch):
+    from backend.official_agents import claude_runtime
+    from backend.services.official_agents_service import OfficialAgentsService
+
+    calls = 0
+
+    async def fake_probe(_spec):
+        nonlocal calls
+        calls += 1
+        return {
+            "auth": {"status": "signed_in", "type": "relay", "label": "本机中转 · anyrouter.top"},
+            "models": [{"id": "claude-sonnet", "name": "Claude Sonnet"}],
+            "usage_raw": {"five_hour": {"utilization": 50}},
+        }
+
+    monkeypatch.setattr(claude_runtime, "probe_claude", fake_probe)
+    svc = OfficialAgentsService(state_dir=tmp_path)
+    cid = (await svc.create({"provider": "claude", "name": "Claude"}))["connection"]["id"]
+    svc._quotas[cid] = {"quota": {"plan": "Pro", "fetched_at": "2026-11-24T00:00:00Z", "windows": []}, "fresh_until": 9e18}
+
+    await svc._dedicated_refresh(cid, "claude")
+    conn = svc.get_connection(cid)["connection"]
+    assert {"status": "signed_in", "type": "relay", "label": "本机中转 · anyrouter.top"}.items() <= conn["auth"].items()
+    assert "quota" not in conn
+    assert calls == 1
+
+    await svc._fetch_quota_for_connection(cid)
+    assert calls == 1
+    await svc.close()

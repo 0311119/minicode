@@ -1,6 +1,41 @@
 // Official Claude Agent SDK. Native authentication and sessions remain in Claude.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import readline from "node:readline";
 import { query } from "@anthropic-ai/claude-agent-sdk";
+
+function parseRelayHost(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return "";
+  try {
+    const host = new URL(rawUrl.trim()).host.toLowerCase();
+    if (!host || host === "api.anthropic.com" || host.endsWith(".anthropic.com")) return "";
+    return host;
+  } catch {
+    return "";
+  }
+}
+
+function detectCustomRelayHost(childEnv, cwd) {
+  const fromEnv = parseRelayHost(childEnv.ANTHROPIC_BASE_URL);
+  if (fromEnv) return fromEnv;
+  const configDir = childEnv.CLAUDE_CONFIG_DIR || path.join(childEnv.HOME || os.homedir(), ".claude");
+  const candidates = [
+    cwd ? path.join(cwd, ".claude", "settings.local.json") : "",
+    cwd ? path.join(cwd, ".claude", "settings.json") : "",
+    configDir ? path.join(configDir, "settings.json") : "",
+  ].filter(Boolean);
+  for (const filePath of candidates) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      const host = parseRelayHost(parsed?.env?.ANTHROPIC_BASE_URL);
+      if (host) return host;
+    } catch {
+      // Ignore missing or unreadable settings files.
+    }
+  }
+  return "";
+}
 
 const input = readline.createInterface({ input: process.stdin });
 const pending = new Map();
@@ -83,8 +118,22 @@ async function handle(request) {
       const noKey = !account.apiKeySource || account.apiKeySource === "none";
       const signedOut = (!account.tokenSource || account.tokenSource === "none") && noKey && !account.email && !account.subscriptionType;
       const authenticated = Boolean(account.email || account.subscriptionType || (account.tokenSource && account.tokenSource !== "none") || !noKey);
+      const hasOfficialAccount = Boolean(account.email || account.subscriptionType) && account.tokenSource === "oauth" && noKey;
+      const customRelayHost = authenticated && (!hasOfficialAccount || Boolean(childEnv.ANTHROPIC_BASE_URL))
+        ? detectCustomRelayHost(childEnv, params.cwd)
+        : "";
+      const isRelayOrApiKey = authenticated && (Boolean(customRelayHost) || (!account.email && !account.subscriptionType && !noKey));
+      const authPayload = signedOut
+        ? { status: "signed_out" }
+        : !authenticated
+          ? { status: "unknown" }
+          : customRelayHost
+            ? { status: "signed_in", type: "relay", label: `本机中转 · ${customRelayHost}` }
+            : isRelayOrApiKey
+              ? { status: "signed_in", type: "api_key", label: "本机 API Key" }
+              : { status: "signed_in", ...(account.email ? { label: account.email } : {}) };
       let usageRaw = null;
-      if (authenticated && typeof activeQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET === "function") {
+      if (authenticated && !isRelayOrApiKey && typeof activeQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET === "function") {
         let timer;
         try {
           usageRaw = await Promise.race([
@@ -99,11 +148,10 @@ async function handle(request) {
       }
       const models = (initialized.models ?? []).map(model => ({ id: model.value, name: model.displayName ?? model.value,
         description: model.description ?? "", reasoning_efforts: model.supportedEffortLevels ?? [] }));
-      write({ id: request.id, result: { auth: { status: signedOut ? "signed_out" : authenticated ? "signed_in" : "unknown",
-        ...(account.email ? { label: account.email } : {}) },
+      write({ id: request.id, result: { auth: authPayload,
         models,
         ...(usageRaw ? { usage_raw: usageRaw } : {}),
-        ...(account.subscriptionType ? { account_raw: { subscriptionType: account.subscriptionType } } : {}) } });
+        ...(account.subscriptionType && !isRelayOrApiKey ? { account_raw: { subscriptionType: account.subscriptionType } } : {}) } });
     } else {
       let final;
       for await (const message of activeQuery) {

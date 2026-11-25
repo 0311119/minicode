@@ -122,6 +122,7 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
     record = runtime.start_run(conversation_id=conversation_id, session_id=host.session_id,
         task_id=str(metadata.get("_run_task_id") or ""), run_id=str(metadata.get("run_id") or "") or None)
     run_context.agent_runtime = runtime
+    run_context.turn_kind = "official_agent"
     metadata["run_id"] = record.run_id
     metadata["conversation_id"] = conversation_id
     store_id = await to_thread_cancel_safe(repo.store_instance_id)

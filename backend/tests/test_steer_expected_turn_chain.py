@@ -332,3 +332,71 @@ async def test_old_scheduled_producer_cannot_rebind_to_the_new_turn(windows):
     with pytest.raises(ValueError, match="steer_target_mismatch"):
         owner.run_manager.enqueue_scheduled_input(conversation.id, command, expected_turn_id="actual-turn")
     assert owner.run_manager.turn_input_queue(conversation.id).snapshot() == ()
+
+
+@pytest.mark.asyncio
+async def test_official_agent_steer_degrades_to_fifo_followup_queue(windows):
+    _, owner, _, conversation, _, start, drain = windows
+    task = start()
+    queue = owner.run_manager.turn_input_queue(conversation.id)
+    context = RunContext(turn_kind="official_agent", turn_input_queue=queue)
+    context.prepare_turn_owner(task)
+    owner._register_agent_run(
+        conversation_id=conversation.id,
+        task=task,
+        task_id="actual-task",
+        cancel_event=owner.run_manager.cancel_events[conversation.id],
+        run_context=context,
+    )
+    first_queued = queued(owner, conversation, name="first-followup")
+
+    await owner.command_dispatcher._dispatch_client_command(
+        UserCommand(
+            "user_message",
+            {
+                "client_command_id": "official-steer-follow-up",
+                "conversation_id": conversation.id,
+                "expected_turn_id": "actual-turn",
+                "content": "Second message",
+                "user_message_id": "second-user",
+                "assistant_message_id": "second-assistant",
+                "streaming_behavior": "steer",
+            },
+        ),
+        owner.connection_generation,
+    )
+    await drain()
+
+    result = next(
+        item for item in owner.ws.sent
+        if item["type"] == "command.result" and item.get("client_command_id") == "official-steer-follow-up"
+    )
+    assert result["level"] == "success"
+    assert result["data"]["queued"] is True and result["data"]["admitted"] is False
+    assert "turn_mode" not in result["data"]
+    assert queue.snapshot() == ()
+    assert [cmd.data["assistant_message_id"] for cmd in owner.run_manager.queued_user_messages(conversation.id)] == [
+        first_queued.data["assistant_message_id"],
+        "second-assistant",
+    ]
+
+    await owner.command_dispatcher._dispatch_client_command(
+        UserCommand(
+            "user_message.queue.steer",
+            {
+                "client_command_id": "official-queue-steer",
+                "conversation_id": conversation.id,
+                "expected_turn_id": "actual-turn",
+                "message_id": "second-assistant",
+            },
+        ),
+        owner.connection_generation,
+    )
+    await drain()
+    queue_steer_result = next(
+        item for item in owner.ws.sent
+        if item["type"] == "command.result" and item.get("client_command_id") == "official-queue-steer"
+    )
+    assert queue_steer_result["level"] == "error"
+    assert "不支持中途引导" in queue_steer_result["message"]
+    assert len(owner.run_manager.queued_user_messages(conversation.id)) == 2

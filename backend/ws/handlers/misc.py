@@ -833,8 +833,13 @@ async def handle_user_message_queue_steer(session: "WebSocketSession", data: dic
         return True
     rejection = session.run_manager.steer_target_rejection(conversation_id, expected_turn_id)
     if rejection is not None:
+        reject_msg = (
+            "当前官方智能体会话不支持中途引导，消息已保留在排队队列中。"
+            if rejection.get("reason") == "active_turn_not_steerable" and rejection.get("turn_kind") == "official_agent"
+            else "The requested turn is not available for steering; the queued message was retained."
+        )
         await emit_command_error(session, "user_message.queue.steer",
-            "The requested turn is not available for steering; the queued message was retained.",
+            reject_msg,
             data={**rejection, "message_id": message_id})
         return True
     if not session.run_manager.begin_queue_steering(conversation_id):
@@ -867,8 +872,13 @@ async def handle_user_message_queue_steer(session: "WebSocketSession", data: dic
                           "expected_turn_id": expected_turn_id, "reason": "queue_message_changed",
                           "error_code": "queue_message_changed", "admitted": False, "queued": still_queued})
                 return True
+            reject_msg = (
+                "当前官方智能体会话不支持中途引导，消息已保留在排队队列中。"
+                if rejection.get("reason") == "active_turn_not_steerable" and rejection.get("turn_kind") == "official_agent"
+                else "The requested turn is not available for steering; the queued message was retained."
+            )
             await emit_command_error(session, "user_message.queue.steer",
-                "The requested turn is not available for steering; the queued message was retained.",
+                reject_msg,
                 data={**rejection, "message_id": message_id})
             return True
         accepted = True

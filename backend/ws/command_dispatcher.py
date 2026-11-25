@@ -1999,8 +1999,11 @@ class SessionCommandDispatcher:
             if steer_requested:
                 rejection = self._session.run_manager.steer_target_rejection(target_conversation_id, expected_turn_id)
                 if rejection is not None:
-                    await self._reject_steer(command, rejection)
-                    return
+                    if rejection.get("reason") == "active_turn_not_steerable" and rejection.get("turn_kind") == "official_agent":
+                        steer_requested = False
+                    else:
+                        await self._reject_steer(command, rejection)
+                        return
                 if app_turn_input is not None and app_turn_input["responseItems"]:
                     await self._reject_steer(command, {
                         "conversation_id": target_conversation_id, "expected_turn_id": expected_turn_id,
@@ -2218,8 +2221,11 @@ class SessionCommandDispatcher:
                 if steer_requested:
                     rejection = self._session.run_manager.steer_target_rejection(target_conversation_id, expected_turn_id)
                     if rejection is not None:
-                        await self._reject_steer(command, rejection)
-                        return
+                        if rejection.get("reason") == "active_turn_not_steerable" and rejection.get("turn_kind") == "official_agent":
+                            steer_requested = False
+                        else:
+                            await self._reject_steer(command, rejection)
+                            return
                 pause_token = self._session.run_manager.user_queue_pause_token(target_conversation_id)
                 if not queued_dispatch and pause_token:
                     if (
@@ -2265,6 +2271,8 @@ class SessionCommandDispatcher:
                         or command.data.get("streamingBehavior")
                         or ""
                     ).strip().lower()
+                    if not steer_requested and streaming_behavior == "steer":
+                        streaming_behavior = "follow_up"
                     if streaming_behavior == "steer":
                         stream_state = self._session._conversation_streams[target_conversation_id]
                         changed_setting = ""

@@ -3609,4 +3609,41 @@ describe("session snapshots drop prompts the backend no longer holds", () => {
     expect(useAppStore.getState().pendingApproval).toMatchObject({ requestId: "r2", conversationId: "B" });
     expect(useAppStore.getState().approvalQueue).toEqual([]);
   });
+
+  it("places a dequeued follow-up pair ahead of remaining queued messages so timeline order matches execution", () => {
+    const textStreamBuffer = makeBuffer();
+    const thinkingStreamBuffer = makeBuffer();
+    useAppStore.setState({
+      conversationId: "conv-order",
+      messages: [
+        { id: "u-1", role: "user", content: "first", artifacts: [], timestamp: 1 },
+        { id: "a-1", role: "assistant", content: "done", artifacts: [], timestamp: 2 },
+        { id: "u-news", role: "user", content: "news", artifacts: [], timestamp: 3, queueState: "queued", queuePosition: 1, queueMessageId: "a-news" },
+        { id: "a-news", role: "assistant", content: "", artifacts: [], timestamp: 3, queueState: "queued", queueMessageId: "a-news" },
+        { id: "u-promoted", role: "user", content: "1", artifacts: [], timestamp: 4, queueState: "queued", queuePosition: 2, queueMessageId: "a-promoted" },
+        { id: "a-promoted", role: "assistant", content: "", artifacts: [], timestamp: 4, queueState: "queued", queueMessageId: "a-promoted" },
+      ],
+    });
+
+    handleSessionEvent({
+      type: "user_message.queue.updated",
+      status: "dequeued",
+      reason: "started_next_turn",
+      conversation_id: "conv-order",
+      user_message_id: "u-promoted",
+      message_id: "a-promoted",
+    } as ServerEvent, { textStreamBuffer, thinkingStreamBuffer });
+
+    const ordered = useAppStore.getState().messages;
+    expect(ordered.map((message) => message.id)).toEqual([
+      "u-1",
+      "a-1",
+      "u-promoted",
+      "a-promoted",
+      "u-news",
+      "a-news",
+    ]);
+    expect(ordered[2].queueState).toBeUndefined();
+    expect(ordered[4].queueState).toBe("queued");
+  });
 });

@@ -250,3 +250,57 @@ threading.Thread(target=exit_after_host_waits,daemon=True).start()
     assert prompts == ["Bash" if provider == "claude" else "ask_user" if provider == "pi_input" else "bash"]
     pid = int((tmp_path / "native.pid").read_text())
     with pytest.raises(ProcessLookupError): os.kill(pid, 0)
+
+
+CLAUDE_THINKING_AND_RETRY_PEER = r'''
+import json,sys,uuid
+def send(value): print(json.dumps(value),flush=True)
+session="native-claude-relay"
+for line in sys.stdin:
+    request=json.loads(line)
+    if request.get("type")=="control_request":
+        subtype=request["request"].get("subtype")
+        result={}
+        if subtype=="initialize":
+            result={"commands":[],"models":[{"value":"native-model","displayName":"Native Claude","description":"Relay","supportedEffortLevels":["high"]}],
+                    "account":{"tokenSource":"none","apiKeySource":"ANTHROPIC_AUTH_TOKEN"}}
+        send({"type":"control_response","response":{"subtype":"success","request_id":request["request_id"],"response":result}})
+    elif request.get("type")=="user":
+        send({"type":"system","subtype":"api_retry","session_id":session,"uuid":str(uuid.uuid4()),"attempt":1,"max_retries":2,"retry_delay_ms":1500,"error_status":429,"error":"rate_limit"})
+        send({"type":"assistant","session_id":session,"uuid":str(uuid.uuid4()),"message":{"id":"assistant-tool","type":"message","role":"assistant","content":[{"type":"tool_use","id":"ws-1","name":"WebSearch","input":{"query":"news"}}],"model":"native-model","stop_reason":"tool_use","stop_sequence":None,"usage":{"input_tokens":1,"output_tokens":1}}})
+        send({"type":"user","session_id":session,"uuid":str(uuid.uuid4()),"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"ws-1","is_error":True,"content":"API Error: Request rejected (429) · Service Unavailable"}]}})
+        send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"message_start","message":{"id":"assistant-dup","role":"assistant","content":[]}}})
+        send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}})
+        send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Thinking..."}}})
+        send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello once"}}})
+        send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"message_stop"}})
+        send({"type":"assistant","session_id":session,"uuid":str(uuid.uuid4()),"message":{"id":"assistant-dup","type":"message","role":"assistant","content":[{"type":"text","text":"Hello once"}],"model":"native-model","stop_reason":"end_turn","stop_sequence":None,"usage":{"input_tokens":2,"output_tokens":2}}})
+        send({"type":"result","subtype":"success","session_id":session,"uuid":str(uuid.uuid4()),"is_error":False,"result":"Hello once","duration_ms":10,"duration_api_ms":10,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":2,"output_tokens":2},"permission_denials":[]})
+'''
+
+
+@pytest.mark.asyncio
+async def test_claude_runtime_dedups_thinking_text_reports_retries_and_identifies_relay(tmp_path):
+    require_claude_sdk()
+    (tmp_path / ".claude").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".claude" / "settings.json").write_text(json.dumps({
+        "env": {"ANTHROPIC_BASE_URL": "https://relay.example.test/v1", "ANTHROPIC_AUTH_TOKEN": "sk-relay"}
+    }))
+    spec = spec_for(tmp_path, executable(tmp_path, "claude-relay-fixture", CLAUDE_THINKING_AND_RETRY_PEER), "claude")
+    events = []
+    async def deny(*_): return {"action": "reject"}
+    async def emit(event): events.append(event)
+    async def save(_): pass
+    async with asyncio.timeout(20):
+        probe = await probe_claude(spec)
+        assert probe["auth"] == {"status": "signed_in", "type": "relay", "label": "本机中转 · relay.example.test"}
+        result = await run_claude(spec, prompt="Inspect relay", model="native-model", session_id="", emit=emit, approve=deny, save_session=save)
+    assert result["status"] == "completed"
+    deltas = [ev.data["delta"] for ev in events if ev.type == "agent_message.delta"]
+    assert deltas == ["Hello once"]
+    progress_events = [ev.data for ev in events if ev.type == "agent.progress"]
+    assert any(p.get("status_code") == 429 and p.get("provider_state") == "reconnecting" and p.get("retry_attempt") == 1 for p in progress_events)
+    assert any("429" in p.get("error_message", "") and p.get("tool_name") == "WebSearch" for p in progress_events)
+    tool_results = [ev.data for ev in events if ev.type == "tool_result"]
+    assert tool_results and tool_results[0]["is_error"] is True and tool_results[0]["status"] == "failed"
+    assert "429" in tool_results[0]["display_summary"]

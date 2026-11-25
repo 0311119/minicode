@@ -1050,6 +1050,10 @@ class OfficialAgentsService:
                 **(cursor_model_options(model) if provider == "cursor" else {})}
                 for model in result.get("models", [])[:2000] if isinstance(model, dict) and model.get("id")]
             self._publish(connection_id, auth=public_auth, models=public_models, error=None)
+            if public_auth.get("type") in {"relay", "api_key"}:
+                if hasattr(self, "_quotas") and isinstance(self._quotas, dict):
+                    self._quotas.pop(connection_id, None)
+                return
             ingest = getattr(self, "_ingest_probe_quota", None)
             if callable(ingest):
                 ingest(connection_id, provider, result)
@@ -1148,10 +1152,12 @@ class OfficialAgentsService:
                 from backend.services.official_agent_quotas import fetch_antigravity_quota
                 quota = await fetch_antigravity_quota(spec)
             elif provider == "claude":
+                if (snapshot.get("auth") or {}).get("type") in {"relay", "api_key"}:
+                    return
                 from backend.official_agents.claude_runtime import probe_claude
                 from backend.services.official_agent_quotas import parse_claude_quota
                 res = await probe_claude(spec)
-                if (res.get("auth") or {}).get("status") == "signed_in":
+                if (res.get("auth") or {}).get("status") == "signed_in" and (res.get("auth") or {}).get("type") not in {"relay", "api_key"}:
                     quota = parse_claude_quota(res.get("usage_raw"), res.get("account_raw"))
             elif provider == "cursor":
                 from backend.official_agents.sdk_runtime import probe_cursor
