@@ -12,6 +12,7 @@ from backend.agent.elicitation import ElicitationService
 from backend.bootstrap.app import AppBootstrap
 from backend.mcp.client import MCPClient
 from backend.tests.test_mcp_client_owner_routing import _OAuthControlSession
+from backend.ws.approval_runtime import SessionApprovalRuntimeMixin
 
 
 class MCPControlSession(_OAuthControlSession):
@@ -20,6 +21,12 @@ class MCPControlSession(_OAuthControlSession):
             self.sent.append(dict(payload))
             return self.delivered
         return await super().send_payload(payload, log_context=log_context)
+
+
+class _RealCancelApprovalSession(MCPControlSession):
+    # Preserve SessionApprovalRuntimeMixin.emit_approval_cancelled_once instead of
+    # the test stub override so TurnWaitState notification claims are exercised end to end.
+    emit_approval_cancelled_once = SessionApprovalRuntimeMixin.emit_approval_cancelled_once
 
 
 @pytest.mark.asyncio
@@ -332,5 +339,116 @@ async def test_server_cancel_notification_unblocks_receive_loop_delivers_result_
         # Late user submission is rejected and never forwarded as accept to the server.
         assert "stale" in session.approval_response_owner_error(issued_id, {}).lower()
         assert not replied_flag.exists()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_real_turn_wait_state_emits_single_approval_cancelled_on_server_withdraw_timeout_and_external_interrupt(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setattr("backend.mcp.client.feature_enabled", lambda name: name == "mcp_elicitation")
+    peer = tmp_path / "real_cancel_notice_peer.py"
+    peer.write_text(
+        "import json, sys, time\n"
+        "def send(obj):\n"
+        "    print(json.dumps(obj), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if 'id' not in msg:\n"
+        "        continue\n"
+        "    method = msg['method']\n"
+        "    if method == 'initialize':\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {\n"
+        "            'protocolVersion': msg['params']['protocolVersion'],\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'real-cancel-peer', 'version': '1'},\n"
+        "        }})\n"
+        "    elif method == 'tools/list':\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'tools': [\n"
+        "            {'name': 'withdraw', 'description': 'withdraw', 'inputSchema': {'type': 'object'}},\n"
+        "        ]}})\n"
+        "    elif method == 'tools/call':\n"
+        "        elicit_id = f'e-{msg[\"id\"]}'\n"
+        "        send({\n"
+        "            'jsonrpc': '2.0', 'id': elicit_id, 'method': 'elicitation/create',\n"
+        "            'params': {'mode': 'form', 'message': 'Fill', 'requestedSchema': {'type': 'object', 'properties': {'x': {'type': 'string'}}}},\n"
+        "        })\n"
+        "        time.sleep(0.06)\n"
+        "        send({'jsonrpc': '2.0', 'method': 'notifications/cancelled', 'params': {'requestId': elicit_id, 'reason': 'No longer needed'}})\n"
+        "        time.sleep(0.02)\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'content': [{'type': 'text', 'text': 'DONE_AFTER_CANCEL'}]}})\n",
+        encoding="utf-8",
+    )
+    session = _RealCancelApprovalSession()
+    bootstrap = object.__new__(AppBootstrap)
+    bootstrap._resolve_mcp_request_session = lambda params: (session, params["_minicode_owner"])
+    owner = {
+        "session_id": "session-a", "conversation_id": "conv_oauth_a",
+        "message_id": "m-real", "turn_id": "t-real",
+        "mcp_tool_timeout_sec": 5.0,
+    }
+    client = MCPClient("real-cancel-peer", command=sys.executable, args=["-u", str(peer)], elicitation_handler=bootstrap._handle_mcp_elicitation)
+    await client.connect()
+    try:
+        res = await asyncio.wait_for(client.call_tool("withdraw", {}, request_owner=owner), timeout=2.0)
+        assert not res.is_error
+        await asyncio.sleep(0.05)
+        issued_id = next(msg["request_id"] for msg in session.sent if msg.get("type") == "control_request")
+        cancelled = [msg for msg in session.sent if msg.get("type") == "approval.cancelled"]
+        assert len(cancelled) == 1
+        assert cancelled[0]["conversation_id"] == "conv_oauth_a"
+        assert cancelled[0]["request_ids"] == [issued_id]
+        assert cancelled[0]["reason"] == "mcp_elicitation_server_cancelled"
+        assert "stale" in session.approval_response_owner_error(issued_id, {}).lower()
+
+        # Timeout path through the real SessionApprovalRuntimeMixin also emits once.
+        session.sent.clear()
+        orig_wait = bootstrap._await_mcp_owner_operation
+
+        async def fast_timeout(future, _owner, **kwargs):
+            raise TimeoutError("timed out")
+
+        bootstrap._await_mcp_owner_operation = fast_timeout
+        timeout_res = await bootstrap._handle_mcp_elicitation({
+            "mode": "form",
+            "message": "Timeout check",
+            "schema": {"type": "object", "properties": {}},
+            "_mcp_server_name": "real-cancel-peer",
+            "_minicode_owner": owner,
+        })
+        assert timeout_res["action"] == "cancel"
+        timeout_cancelled = [msg for msg in session.sent if msg.get("type") == "approval.cancelled"]
+        assert len(timeout_cancelled) == 1
+        assert timeout_cancelled[0]["request_ids"]
+        assert timeout_cancelled[0]["reason"] == "mcp_elicitation_timeout"
+        assert session.turn_wait_state.pending_elicitations == {}
+        assert session.turn_wait_state.pending_approval_payloads == {}
+
+        # External interrupt claiming the live request before _handle_mcp_elicitation exits must not emit twice.
+        session.sent.clear()
+        bootstrap._await_mcp_owner_operation = orig_wait
+
+        async def preclaimed_cancel(future, _owner, **kwargs):
+            pending_id = next(iter(session.turn_wait_state.pending_elicitations))
+            await session.emit_approval_cancelled_once(
+                [pending_id],
+                reason="turn_interrupted",
+                conversation_id="conv_oauth_a",
+            )
+            raise asyncio.CancelledError()
+
+        bootstrap._await_mcp_owner_operation = preclaimed_cancel
+        with pytest.raises(asyncio.CancelledError):
+            await bootstrap._handle_mcp_elicitation({
+                "mode": "form",
+                "message": "Interrupt dedupe",
+                "schema": {"type": "object", "properties": {}},
+                "_mcp_server_name": "real-cancel-peer",
+                "_minicode_owner": owner,
+            })
+        deduped = [msg for msg in session.sent if msg.get("type") == "approval.cancelled"]
+        assert len(deduped) == 1
+        assert deduped[0]["reason"] == "turn_interrupted"
     finally:
         await client.close()

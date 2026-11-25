@@ -110,7 +110,7 @@ def test_hook_action_resolves_the_current_profile_or_installed_registry_source(r
         "path": str(fixture.workspace / "renderer-selected.json"),
     })
     assert response.status_code == 200, response.text
-    assert response.json() == {"path": str(target.resolve())}
+    assert response.json() == {"path": str(target.resolve()), "workspace_root": ""}
     assert response.headers["cache-control"] == "no-store"
     assert not trust.is_workspace_trusted(target.parent)
     assert fixture.trusted_file.read_bytes() == before
@@ -353,6 +353,76 @@ def test_config_registration_requires_the_explicit_editor_owner_and_rejects_a_di
     assert stale.status_code == 409, stale.text
     assert stale.json()["detail"] == "Workspace execution owner is stale."
     assert session.editor_config_files == {}
+
+
+@pytest.mark.parametrize("conversation_id", ["", "actual-hook-editor-chat"])
+def test_hook_editor_registration_resolves_project_and_profile_sources_and_blocks_managed_and_neighbors(registered_settings, monkeypatch, conversation_id):
+    fixture = registered_settings
+    project_hook_dir = fixture.workspace / ".minicode"
+    project_hook_dir.mkdir(exist_ok=True)
+    project_hook = project_hook_dir / "hooks.json"
+    project_hook.write_text(
+        json.dumps({"hooks": {"stop": [{"hooks": [{"type": "command", "command": "node project-hook.js"}]}]}}),
+        encoding="utf-8",
+    )
+    managed_file = fixture.settings.parent / "managed-system.toml"
+    managed_file.write_text('[[hooks.pre_tool_use]]\n[[hooks.pre_tool_use.hooks]]\ntype = "command"\ncommand = "echo admin"\n', encoding="utf-8")
+
+    # Exercise managed rejection alongside recent project workspace derivation when workspace_root="".
+    monkeypatch.setattr("backend.workspace.recent_projects.RecentProjectStore", lambda: SimpleNamespace(list=lambda: [SimpleNamespace(path=str(fixture.workspace))]))
+    orig_load = agent_config_settings_service.load_config_layer_stack
+
+    def load_with_system(*, cwd=None):
+        stack = orig_load(cwd=cwd)
+        from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
+        managed_cfg = {"hooks": {"pre_tool_use": [{"hooks": [{"type": "command", "command": "echo admin"}]}]}}
+        return ConfigLayerStack((ConfigLayer(ConfigLayerSource("system", file=str(managed_file)), managed_cfg), *stack.get_layers()))
+
+    monkeypatch.setattr("backend.config.load_config_layer_stack", load_with_system)
+    monkeypatch.setattr(agent_config_settings_service, "load_config_layer_stack", load_with_system)
+
+    all_hooks = fixture.client.get("/api/settings/hooks").json()["hooks"]
+    project_entry = next(entry for entry in all_hooks if entry["source_path"] == str(project_hook.resolve()))
+    managed_entry = next(entry for entry in all_hooks if entry["is_managed"])
+
+    derived = fixture.client.get("/api/settings/open-target", params={"kind": "hook", "hook_key": project_entry["key"]})
+    assert derived.status_code == 200, derived.text
+    assert derived.json() == {"path": str(project_hook.resolve()), "workspace_root": str(fixture.workspace.resolve())}
+
+    blocked_managed = fixture.client.get("/api/settings/open-target", params={"kind": "hook", "hook_key": managed_entry["key"]})
+    assert blocked_managed.status_code == 404
+
+    neighbor = fixture.settings.parent / "hooks.secret.json"
+    neighbor.write_text("never authorized by opening profile hook", encoding="utf-8")
+    session, owner = editor_session(fixture, monkeypatch, fixture.workspace, conversation_id)
+    profile_hook = next(entry for entry in all_hooks if entry["source_path"] == str(fixture.profile.resolve()))
+    trusted_before = fixture.trusted_file.read_bytes()
+
+    opened = fixture.client.get(
+        "/api/settings/open-target",
+        params={**owner, "editor_workspace_root": owner["workspace_root"], "kind": "hook", "hook_key": profile_hook["key"]},
+    )
+    assert opened.status_code == 200, opened.text
+    assert opened.json() == {"path": str(fixture.profile.resolve()), "workspace_root": ""}
+    assert session.editor_config_files == {
+        (str(fixture.workspace.resolve()), str(fixture.profile.resolve())): str(fixture.profile.resolve())
+    }
+
+    read = fixture.client.get("/api/workspace/file", params={**owner, "path": str(fixture.profile)})
+    assert read.status_code == 200, read.text
+    updated_toml = read.json()["content"] + '# updated via registered hook editor\n'
+    saved = fixture.client.put(
+        "/api/workspace/file/compare-write",
+        params=owner,
+        json={"path": str(fixture.profile), "expected_hash": read.json()["content_hash"], "content": updated_toml},
+    )
+    assert saved.status_code == 200, saved.text
+    assert fixture.profile.read_text(encoding="utf-8") == updated_toml
+
+    denied_status = 400 if conversation_id else 403
+    assert fixture.client.get("/api/workspace/file", params={**owner, "path": str(neighbor)}).status_code == denied_status
+    assert fixture.trusted_file.read_bytes() == trusted_before
+    assert not trust.is_workspace_trusted(fixture.profile.parent)
 
 
 def test_workspace_open_target_enforces_registered_and_trusted_boundaries(registered_settings, monkeypatch):

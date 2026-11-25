@@ -487,11 +487,37 @@ class SessionLifecycle:
                     pending.append(task)
             self._pending_background_recovery = pending
 
+    def _sync_runtime_skill_watch_roots(
+        self,
+        workspace_root: Path | None,
+        *,
+        config_stack: Any = None,
+        covered_by_workspace_watcher: Path | None = None,
+    ) -> None:
+        runtime_roots = getattr(getattr(self._session, "skill_manager", None), "runtime_roots", None)
+        if runtime_roots is None or not hasattr(runtime_roots, "set_watched_roots"):
+            return
+        owner_id = f"session:{self._session.session_id}"
+        try:
+            if workspace_root is None:
+                runtime_roots.clear_watched_roots(owner_id)
+                return
+            from backend.skills.loader import watchable_project_skill_roots
+
+            runtime_roots.set_watched_roots(
+                owner_id,
+                watchable_project_skill_roots(workspace_root, config_stack=config_stack),
+                covered_by_workspace_watcher=covered_by_workspace_watcher,
+            )
+        except Exception:
+            logger.debug("Failed to sync runtime skill watch roots for session %s", self._session.session_id, exc_info=True)
+
     def start_file_watcher(self):
         if not self._session.is_connected:
             return
         workspace_root = self.workspace_root_for_conversation()
         if workspace_root is None:
+            self._sync_runtime_skill_watch_roots(None)
             logger.info("No workspace bound for session %s; file watcher not started", self._session.session_id)
             return
         captured_workspace_root = workspace_root.resolve()
@@ -518,8 +544,13 @@ class SessionLifecycle:
                 stability_threshold=0.5,
             )
             self.file_watcher.start()
+            self._sync_runtime_skill_watch_roots(
+                captured_workspace_root,
+                covered_by_workspace_watcher=captured_workspace_root,
+            )
             logger.info("File watcher started for session %s", self._session.session_id)
         except Exception as exc:
+            self._sync_runtime_skill_watch_roots(captured_workspace_root, covered_by_workspace_watcher=None)
             logger.error("Failed to start file watcher: %s", exc, exc_info=True)
 
     def restart_file_watcher(self, workspace_root: Path) -> None:
@@ -554,12 +585,17 @@ class SessionLifecycle:
                 stability_threshold=0.5,
             )
             self.file_watcher.start()
+            self._sync_runtime_skill_watch_roots(
+                resolved_workspace_root,
+                covered_by_workspace_watcher=resolved_workspace_root,
+            )
             logger.info(
                 "File watcher restarted for session %s: %s",
                 self._session.session_id,
                 workspace_root,
             )
         except Exception as exc:
+            self._sync_runtime_skill_watch_roots(resolved_workspace_root, covered_by_workspace_watcher=None)
             logger.error("Failed to restart file watcher: %s", exc, exc_info=True)
 
     def clear_workspace_runtime(self) -> None:
@@ -578,6 +614,7 @@ class SessionLifecycle:
         if self.file_watcher is not None:
             self.file_watcher.stop()
             self.file_watcher = None
+        self._sync_runtime_skill_watch_roots(None)
         self._workspace_root = None
 
     def _retire_workspace_task(self, task: asyncio.Task[Any] | None) -> None:
@@ -884,6 +921,7 @@ class SessionLifecycle:
                 restart_file_watcher(restored_root)
             else:
                 self._workspace_root = None
+                self._sync_runtime_skill_watch_roots(None)
                 watcher = self.file_watcher
                 if watcher is not None:
                     watcher.stop()
@@ -959,6 +997,10 @@ class SessionLifecycle:
                 if not activation_is_current():
                     return
                 refresh_commands(project_path)
+                self._sync_runtime_skill_watch_roots(
+                    project_path,
+                    covered_by_workspace_watcher=project_path if self._session.is_connected else None,
+                )
                 skill_manager = self._session.skill_manager
                 if skill_manager is not None:
                     # Discovery reads the workspace and plugin trees. Build a
@@ -1442,6 +1484,13 @@ class SessionLifecycle:
             if owner_workspace_root is None:
                 raise RuntimeError("A file watcher event has no workspace owner")
             owner_workspace_root = owner_workspace_root.resolve()
+            runtime_roots = getattr(getattr(self._session, "skill_manager", None), "runtime_roots", None)
+            if runtime_roots is not None and hasattr(runtime_roots, "notify_watched_path_changed"):
+                runtime_roots.notify_watched_path_changed(
+                    path,
+                    owner_id=f"session:{self._session.session_id}",
+                    event_type=event_type,
+                )
             owner_conversation_id = str(conversation_id or self._session.active_conversation_id or "").strip()
             if not owner_conversation_id:
                 return
@@ -1588,6 +1637,7 @@ class SessionLifecycle:
         self._task_runtime_update_pending = False
         if self.file_watcher and self.file_watcher.is_running():
             self.file_watcher.stop()
+        self._sync_runtime_skill_watch_roots(None)
         from backend.preview import stop_preview_launches_for_session
 
         await session.terminal_manager.destroy_all()
@@ -1785,6 +1835,7 @@ class SessionLifecycle:
         self._task_runtime_update_pending = False
         if self.file_watcher and self.file_watcher.is_running():
             self.file_watcher.stop()
+        self._sync_runtime_skill_watch_roots(None)
         try:
             await await_with_deadline(
                 self._session.terminal_manager.destroy_all(),

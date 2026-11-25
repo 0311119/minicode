@@ -236,7 +236,21 @@ async def get_settings_open_target_api(
         hook = next((entry for entry in hooks["hooks"] if entry["key"] == hook_key), None)
         if hook is None:
             raise HTTPException(404, detail="Hook is no longer registered; reload its configuration.")
-        target = Path(hook["source_path"])
+        if hook.get("is_managed"):
+            raise HTTPException(404, detail="Managed hook files cannot be opened.")
+        target = Path(hook["source_path"]).resolve()
+        if not target.is_file():
+            raise HTTPException(404, detail="Hook is no longer registered; reload its configuration.")
+        if hook.get("source") == "project":
+            if workspace_root:
+                hook_workspace_root = str(Path(workspace_root).resolve())
+            elif target.parent.name in {".minicode", ".codex"}:
+                hook_workspace_root = str(target.parent.parent.resolve())
+            else:
+                hook_workspace_root = str(target.parent.resolve())
+        else:
+            hook_workspace_root = ""
+        resolved = {"path": str(target), "workspace_root": hook_workspace_root}
     if resolved is not None:
         if "workspace_root" in resolved and (session_id or conversation_id or editor_workspace_root is not None):
             from backend.api import _state
@@ -245,7 +259,7 @@ async def get_settings_open_target_api(
             session = _state.ws_manager.get_session(session_id)
             if session is None:
                 raise HTTPException(404, "Session is not connected.")
-            editor_root = editor_workspace_root if kind == "config" else workspace_root
+            editor_root = editor_workspace_root if kind in {"config", "hook"} else workspace_root
             if not editor_root:
                 raise HTTPException(422, "An editor workspace owner is required.")
             if conversation_id:

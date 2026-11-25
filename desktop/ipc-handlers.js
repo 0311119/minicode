@@ -808,7 +808,7 @@ function registerIpcHandlers() {
     if (!request || !["config", "hook", "data", "import-item", "workspace"].includes(request.kind)
       || (request.workspaceRoot !== undefined && !(request.kind === "config" && request.workspaceRoot === null) && typeof request.workspaceRoot !== "string")
       || (request.hostId !== undefined && (request.kind !== "config" || typeof request.hostId !== "string"))
-      || (request.editorWorkspaceRoot !== undefined && (request.kind !== "config" || typeof request.editorWorkspaceRoot !== "string"))
+      || (request.editorWorkspaceRoot !== undefined && (!["config", "hook"].includes(request.kind) || typeof request.editorWorkspaceRoot !== "string"))
       || (request.scopeId !== undefined && (request.kind !== "config" || typeof request.scopeId !== "string"))
       || (request.sessionId !== undefined && typeof request.sessionId !== "string")
       || (request.conversationId !== undefined && typeof request.conversationId !== "string")
@@ -835,9 +835,17 @@ function registerIpcHandlers() {
       url.searchParams.set("import_id", request.importId);
       url.searchParams.set("item_id", request.itemId);
     }
+    const attachHookEditorOwner = request.kind === "hook" && sameHost && Boolean(request.editorWorkspaceRoot);
     if (["config", "import-item"].includes(request.kind) && sameHost && request.sessionId !== undefined) url.searchParams.set("session_id", request.sessionId);
     if (["config", "import-item"].includes(request.kind) && sameHost && request.conversationId !== undefined) url.searchParams.set("conversation_id", request.conversationId);
-    if (request.kind === "hook") url.searchParams.set("hook_key", request.hookKey);
+    if (request.kind === "hook") {
+      url.searchParams.set("hook_key", request.hookKey);
+      if (attachHookEditorOwner) {
+        url.searchParams.set("editor_workspace_root", request.editorWorkspaceRoot);
+        if (request.sessionId !== undefined) url.searchParams.set("session_id", request.sessionId);
+        if (request.conversationId !== undefined) url.searchParams.set("conversation_id", request.conversationId);
+      }
+    }
     const response = await fetch(url, { headers: { "X-MiniCode-Token": runtime.runtimeToken }, cache: "no-store" });
     if (!response.ok) throw new Error((await response.json()).detail);
     const target = await response.json();
@@ -845,12 +853,14 @@ function registerIpcHandlers() {
     if (typeof target.path !== "string" || !hostPath.isAbsolute(target.path)) {
       throw new Error("The settings service did not return an absolute registered path.");
     }
-    if (["config", "import-item"].includes(request.kind) && target.workspace_root !== undefined) {
+    if (["config", "import-item", "hook"].includes(request.kind) && target.workspace_root !== undefined) {
       const targetId = hostId === "local" ? ctx.desktopPreferences.preferredFileOpenTarget(target.workspace_root || undefined) : "minicode";
       if (targetId === "minicode") {
         if (sameHost) {
-          if (request.kind === "config" && request.editorWorkspaceRoot === undefined) throw new Error("An editor workspace owner is required.");
-          return { openInEditor: true, path: target.path, workspaceRoot: request.kind === "config" ? request.editorWorkspaceRoot : target.workspace_root };
+          if ((request.kind === "config" && request.editorWorkspaceRoot === undefined) || (request.kind === "hook" && !request.editorWorkspaceRoot)) {
+            throw new Error("An editor workspace owner is required.");
+          }
+          return { openInEditor: true, path: target.path, workspaceRoot: ["config", "hook"].includes(request.kind) ? request.editorWorkspaceRoot : target.workspace_root };
         }
         const targetWindow = await ctx.createNewWindow({
           remoteHostId: hostId === "local" ? null : hostId,

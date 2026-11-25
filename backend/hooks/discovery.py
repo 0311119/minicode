@@ -96,7 +96,7 @@ def discover_hook_snapshot(
             source_path=source_path,
             source=HookSource.MANAGED_REQUIREMENTS,
             is_managed=True,
-            workspace_trusted=workspace_trusted,
+            trust_unlisted=False,
             states=states,
             display_order=display_order,
         )
@@ -127,7 +127,7 @@ def discover_hook_snapshot(
                 source_path=source_path,
                 source=source,
                 is_managed=is_managed,
-                workspace_trusted=workspace_trusted,
+                trust_unlisted=False,
                 states=states,
                 display_order=display_order,
             )
@@ -150,7 +150,7 @@ def discover_hook_snapshot(
                 source_path=str(hook_file.resolve()),
                 source=source,
                 is_managed=is_managed,
-                workspace_trusted=workspace_trusted,
+                trust_unlisted=False,
                 states=states,
                 display_order=display_order,
             )
@@ -188,7 +188,7 @@ def discover_hook_snapshot(
             source_path=str(raw_source.get("source_path") or "<plugin>/hooks.json"),
             source=HookSource.PLUGIN,
             is_managed=plugin_managed,
-            workspace_trusted=workspace_trusted,
+            trust_unlisted=False,
             states=states,
             display_order=display_order,
             plugin_id=str(raw_source.get("plugin_id") or ""),
@@ -228,7 +228,7 @@ def snapshot_from_settings(
             source_path=source_path,
             source=HookSource.USER,
             is_managed=False,
-            workspace_trusted=True,
+            trust_unlisted=True,
             states={},
             display_order=0,
         )
@@ -250,7 +250,7 @@ def _append_source(
     source_path: str,
     source: HookSource,
     is_managed: bool,
-    workspace_trusted: bool,
+    trust_unlisted: bool = False,
     states: Mapping[str, Mapping[str, Any]],
     display_order: int,
     plugin_id: str = "",
@@ -279,7 +279,7 @@ def _append_source(
                     source_path=source_path,
                     source=source,
                     is_managed=is_managed,
-                    workspace_trusted=workspace_trusted,
+                    trust_unlisted=trust_unlisted,
                     states=states,
                     group_index=group_index,
                     handler_index=handler_index,
@@ -304,7 +304,7 @@ def _definition_from_handler(
     source_path: str,
     source: HookSource,
     is_managed: bool,
-    workspace_trusted: bool,
+    trust_unlisted: bool = False,
     states: Mapping[str, Mapping[str, Any]],
     group_index: int,
     handler_index: int,
@@ -390,9 +390,7 @@ def _definition_from_handler(
         trust_status = HookTrustStatus.TRUSTED
     elif trusted_hash:
         trust_status = HookTrustStatus.MODIFIED
-    elif workspace_trusted:
-        # Workspace trust authorizes project handlers. Per-handler hashes stay
-        # available for list/preview and future explicit trust UI.
+    elif trust_unlisted:
         trust_status = HookTrustStatus.TRUSTED
     else:
         trust_status = HookTrustStatus.UNTRUSTED

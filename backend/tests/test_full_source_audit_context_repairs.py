@@ -151,7 +151,7 @@ class _ElicitationSession:
     async def send_event(self, event):
         self.events.append(event.to_ws_message())
 
-    async def emit_approval_cancelled_once(self, request_ids, *, reason, conversation_id):
+    async def emit_approval_cancelled_once(self, request_ids, *, reason, conversation_id, notification_claims=None):
         self.terminal.append((request_ids, reason, conversation_id))
 
 

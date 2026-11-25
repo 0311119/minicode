@@ -193,7 +193,17 @@ async def test_layered_discovery_runs_each_duplicate_hook(tmp_path, monkeypatch)
         value_for=lambda _: None, source_for=lambda _: None,
     )
     stack = SimpleNamespace(requirements=requirements, get_layers=lambda: [layer], effective_config=lambda: {}, fingerprint="fixture")
+    untrusted = discover_hook_snapshot(config_stack=stack, workspace_root=tmp_path, workspace_trusted=True, plugin_sources=())
+    assert len(untrusted.entries) == 2
+    assert all(entry.trust_status.value == "untrusted" for entry in untrusted.entries)
+    assert untrusted.executable_entries == ()
+
+    layer.config["hooks"]["state"] = {
+        entry.key: {"enabled": True, "trusted_hash": entry.current_hash}
+        for entry in untrusted.entries
+    }
     snapshot = discover_hook_snapshot(config_stack=stack, workspace_root=tmp_path, workspace_trusted=True, plugin_sources=())
+    assert len(snapshot.executable_entries) == 2
     manager = HookManager.from_snapshot(snapshot, workspace_root=tmp_path)
     calls = []
 

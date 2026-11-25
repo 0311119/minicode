@@ -5,12 +5,13 @@ import asyncio
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
 from backend.skills import runtime_roots
-from backend.skills.loader import SkillLoader
+from backend.skills.loader import SkillLoader, watchable_project_skill_roots
 from backend.skills.manager import SkillManager
 from backend.skills.runtime_roots import RuntimeSkillRoots
 
@@ -343,3 +344,169 @@ async def test_private_file_event_refreshes_receivers_once_and_preserves_capture
     finally:
         await roots.aclose()
     assert not roots._observer.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_project_skill_roots_watch_invalidates_catalog_through_real_filesystem_events(tmp_path):
+    project_a = tmp_path / "repo-a"
+    project_b = tmp_path / "repo-b"
+    (project_a / ".git").mkdir(parents=True)
+    nested_a = project_a / "packages" / "web"
+    nested_a.mkdir(parents=True)
+    project_b.mkdir()
+    (project_b / ".agents" / "skills" / "other-only").mkdir(parents=True)
+    (project_b / ".agents" / "skills" / "other-only" / "SKILL.md").write_text(
+        "---\nname: other-only\ndescription: Other repo skill\n---\nOther", encoding="utf8"
+    )
+
+    user_file = tmp_path / "settings.json"
+    stack = ConfigLayerStack((ConfigLayer(ConfigLayerSource("user", file=str(user_file)), {}),))
+    watch_roots_a = watchable_project_skill_roots(nested_a, config_stack=stack)
+    assert nested_a.resolve() / ".agents" / "skills" in watch_roots_a
+    assert project_a.resolve() / ".agents" / "skills" in watch_roots_a
+    assert project_a.resolve() / ".minicode" / "skills" in watch_roots_a
+
+    # Managed plugin-only restriction excludes project watch roots.
+    restricted_stack = SimpleNamespace(
+        requirements=SimpleNamespace(restricts_customization_to_plugins=lambda *_args: True),
+        effective_non_project_config=lambda: {},
+    )
+    assert watchable_project_skill_roots(nested_a, config_stack=restricted_stack) == ()
+
+    notices = asyncio.Queue()
+
+    async def changed():
+        notices.put_nowait(roots.revision)
+
+    roots = RuntimeSkillRoots(changed, throttle_seconds=.05)
+    host_a = SkillManager(SkillLoader(None), runtime_roots=roots)
+    host_a._loader._config_stack = stack
+    host_a.discover()
+    session_a = host_a.clone_host_catalog()
+    detached_project = session_a.clone_host_catalog()
+    detached_project.runtime_roots = None
+    session_a.adopt_project_snapshot(detached_project.snapshot(nested_a, force_reload=True))
+
+    session_b = host_a.clone_host_catalog()
+    detached_b = session_b.clone_host_catalog()
+    detached_b.runtime_roots = None
+    session_b.adopt_project_snapshot(detached_b.snapshot(project_b, force_reload=True))
+
+    try:
+        roots.set_watched_roots("session:a", watch_roots_a)
+        # Passive project watching neither leaks into extraRoots nor fires a spurious revision.
+        assert roots.roots == ()
+        assert roots.revision == 0
+
+        # Capture an active turn snapshot BEFORE disk edits; it must stay isolated/stable.
+        active_turn_snapshot = session_a.snapshot(nested_a, config_stack=stack)
+
+        # Unrelated file writes inside the project must not trigger skill invalidation.
+        readme = project_a / "README.md"
+        readme.write_text("# Unrelated change\n", encoding="utf8")
+        await asyncio.sleep(0.15)
+        assert roots.revision == 0
+        assert notices.empty()
+        assert not roots.notify_watched_path_changed(readme, owner_id="session:a", event_type="modified")
+
+        # Create a brand new .agents/skills entry even though .agents did not exist initially.
+        created_skill = project_a / ".agents" / "skills" / "r17-created" / "SKILL.md"
+        created_skill.parent.mkdir(parents=True)
+        created_skill.write_text("---\nname: r17-created\ndescription: Created v1\n---\nBody v1", encoding="utf8")
+        first_rev = await asyncio.wait_for(notices.get(), 3)
+        assert first_rev == 1
+        listed_after_create = session_a.snapshot(nested_a).list_all()
+        assert [item["name"] for item in listed_after_create if item["name"] == "r17-created"] == ["r17-created"]
+        assert session_a.snapshot(nested_a).get_meta("r17-created").description == "Created v1"
+        assert active_turn_snapshot.get_meta("r17-created") is None
+        assert [item["name"] for item in session_b.snapshot(project_b).list_all() if item["source_level"] == "workspace"] == ["other-only"]
+
+        # Edit existing project skill description -> coalesced refresh -> next list/turn sees EDIT2.
+        await asyncio.sleep(0.08)
+        created_skill.write_text("---\nname: r17-created\ndescription: Edited v2\n---\nBody v2", encoding="utf8")
+        second_rev = await asyncio.wait_for(notices.get(), 3)
+        assert second_rev > first_rev
+        assert session_a.snapshot(nested_a).get_meta("r17-created").description == "Edited v2"
+
+        # Delete the skill -> removed from catalog immediately after watch invalidation.
+        await asyncio.sleep(0.08)
+        created_skill.unlink()
+        third_rev = await asyncio.wait_for(notices.get(), 3)
+        assert third_rev > second_rev
+        assert session_a.snapshot(nested_a).get_meta("r17-created") is None
+
+        # Clear watched roots -> further edits in that directory do not leak notifications.
+        rev_before_clear = roots.revision
+        roots.clear_watched_roots("session:a")
+        minicode_skill = nested_a / ".minicode" / "skills" / "after-clear" / "SKILL.md"
+        minicode_skill.parent.mkdir(parents=True)
+        minicode_skill.write_text("---\nname: after-clear\ndescription: Ignored\n---\nBody", encoding="utf8")
+        await asyncio.sleep(0.15)
+        assert roots.revision == rev_before_clear
+        assert notices.empty()
+    finally:
+        await roots.aclose()
+    assert not roots._observer.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_session_lifecycle_registers_notifies_and_clears_project_skill_watch_roots(tmp_path):
+    from backend.ws.session_lifecycle import SessionLifecycle
+
+    project = tmp_path / "bound-project"
+    project.mkdir()
+    skill_file = project / ".agents" / "skills" / "live" / "SKILL.md"
+
+    notices = asyncio.Queue()
+
+    async def changed():
+        notices.put_nowait(roots.revision)
+
+    roots = RuntimeSkillRoots(changed, throttle_seconds=.05)
+    skill_manager = SkillManager(SkillLoader(None), runtime_roots=roots)
+    sent_payloads = []
+    session = SimpleNamespace(
+        session_id="ws-skill-owner",
+        is_connected=True,
+        active_conversation_id="conv-skill-owner",
+        skill_manager=skill_manager,
+        mcp_manager=None,
+        conversation_repo=SimpleNamespace(
+            get_conversation_summary=lambda _cid: SimpleNamespace(
+                execution_cwd=str(project), worktree_path="", workspace_root=str(project)
+            )
+        ),
+        send_payload=AsyncMock(side_effect=lambda payload, **_kw: sent_payloads.append(payload) or True),
+        refresh_tool_registry_if_mcp_changed=lambda **_kw: None,
+        _sandbox_capabilities_dirty=False,
+    )
+    session.invalidate_sandbox_capabilities = lambda: None
+    lifecycle = SessionLifecycle(session)
+    lifecycle.invalidate_sandbox_capabilities = lambda: None
+
+    try:
+        lifecycle.start_file_watcher()
+        owner_key = f"session:{session.session_id}"
+        assert project.resolve() / ".agents" / "skills" in roots._owner_watched_roots[owner_key]
+        assert project.resolve() / ".minicode" / "skills" in roots._owner_watched_roots[owner_key]
+        # Neither missing skill root double-schedules WorkspaceFileWatcher's workspace root.
+        assert project.resolve() not in roots._scheduled_paths
+
+        await lifecycle.on_file_changed(project / "README.md", "modified", workspace_root=project, conversation_id="conv-skill-owner")
+        await asyncio.sleep(0.08)
+        assert roots.revision == 0 and notices.empty()
+
+        skill_file.parent.mkdir(parents=True)
+        skill_file.write_text("---\nname: live\ndescription: v1\n---\nBody", encoding="utf8")
+        await lifecycle.on_file_changed(skill_file, "created", workspace_root=project, conversation_id="conv-skill-owner")
+        assert await asyncio.wait_for(notices.get(), 2) >= 1
+        assert (project / ".agents" / "skills").resolve() in roots._scheduled_paths
+
+        lifecycle.clear_workspace_runtime()
+        assert owner_key not in roots._owner_watched_roots
+        assert owner_key not in roots._owner_covered_parents
+        assert roots._scheduled_paths == ()
+    finally:
+        if lifecycle.file_watcher is not None and lifecycle.file_watcher.is_running():
+            lifecycle.file_watcher.stop()
+        await roots.aclose()

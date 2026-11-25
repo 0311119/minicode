@@ -753,3 +753,29 @@ class SkillLoader:
             if normalized in {"false", "no", "0", "off"}:
                 return False
         return default
+
+
+def watchable_project_skill_roots(
+    project_root: Path | str | None,
+    *,
+    config_stack: Any = None,
+) -> tuple[Path, ...]:
+    """Return watchable local project Skill directories (excluding builtin/plugin/system)."""
+    loader = SkillLoader(project_root=project_root)
+    if loader._project_root is None:
+        return ()
+    from backend.config import load_config_layer_stack
+
+    stack = config_stack if config_stack is not None else load_config_layer_stack(cwd=loader._project_root)
+    if loader._plugin_only_customization(stack):
+        return ()
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for ancestor in loader._workspace_ancestors(stack):
+        for candidate in (ancestor / ".agents" / "skills", ancestor / ".minicode" / "skills"):
+            resolved = candidate.expanduser().resolve(strict=False)
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            roots.append(resolved)
+    return tuple(roots)

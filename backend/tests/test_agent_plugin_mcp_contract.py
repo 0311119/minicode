@@ -90,6 +90,20 @@ async def test_manifest_format_controls_real_hook_discovery_and_execution(tmp_pa
     sources = service.load_enabled_plugin_hook_sources(config_stack=stack())
     snapshot = discover_hook_snapshot(config_stack=stack(), workspace_root=tmp_path,
         workspace_trusted=True, plugin_sources=sources)
+    assert len(snapshot.entries) == int(legacy)
+    assert snapshot.executable_entries == ()
+    untrusted_manager = HookManager.from_snapshot(snapshot, workspace_root=tmp_path)
+    untrusted_result = await untrusted_manager.run_session_start("agent-plugin-format-probe")
+    assert marker not in json.dumps(untrusted_result.__dict__, default=str)
+
+    if legacy:
+        settings_payload = json.loads(config_helpers.SETTINGS_FILE.read_text(encoding="utf-8"))
+        settings_payload.setdefault("hooks", {})["state"] = {
+            snapshot.entries[0].key: {"enabled": True, "trusted_hash": snapshot.entries[0].current_hash}
+        }
+        config_helpers.SETTINGS_FILE.write_text(json.dumps(settings_payload), encoding="utf-8")
+        snapshot = discover_hook_snapshot(config_stack=stack(), workspace_root=tmp_path,
+            workspace_trusted=True, plugin_sources=sources)
     assert len(snapshot.executable_entries) == int(legacy)
     manager = HookManager.from_snapshot(snapshot, workspace_root=tmp_path)
     result = await manager.run_session_start("agent-plugin-format-probe")

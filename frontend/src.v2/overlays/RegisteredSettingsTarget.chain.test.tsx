@@ -45,7 +45,7 @@ const importState = { providers: [], history: [{ id: "actual-ledger-import", com
 const pages = [
   { name: "Config", render: () => <ConfigTab active />, request: { kind: "config", hostId: "local", workspaceRoot, editorWorkspaceRoot: workspaceRoot, scopeId: "user", ...executionOwner } as ManagedSettingsTarget,
     button: async () => { const button = screen.getByRole("button", { name: "打开 config.toml" }); await waitFor(() => expect(button).toHaveProperty("disabled", false)); return button; } },
-  { name: "Hooks", render: () => <HooksTab />, request: { kind: "hook", hookKey: hook.key } as ManagedSettingsTarget,
+  { name: "Hooks", render: () => <HooksTab />, request: { kind: "hook", hookKey: hook.key, editorWorkspaceRoot: workspaceRoot, ...executionOwner } as ManagedSettingsTarget,
     button: async () => {
       fireEvent.click(await screen.findByRole("button", { name: hook.plugin_id, exact: true }));
       const dialog = await screen.findByRole("dialog", { name: hook.plugin_id });
@@ -270,4 +270,33 @@ it("registers a same-host remote config with that window's own editor session an
   expect(after.workingDirectory).toBe(owner);
   expect(after.draft).toBe(before.draft);
   expect(after.attachments).toBe(before.attachments);
+});
+
+it("opens a registered hook configuration in the internal editor when MiniCode is the preferred opener", async () => {
+  useAppStore.setState({ settingsOpen: true });
+  useAppStore.getState().openEditorTab("keep-hook-unsaved.ts");
+  useAppStore.getState().markTabLoaded("keep-hook-unsaved.ts", "const onDisk = true;", null);
+  useAppStore.getState().updateTabContent("keep-hook-unsaved.ts", "const edited = true;");
+  const before = useAppStore.getState();
+  mocks.openTarget.mockResolvedValue({ openInEditor: true, path: hook.source_path, workspaceRoot });
+  render(<HooksTab active />);
+  fireEvent.click(await screen.findByRole("button", { name: hook.plugin_id, exact: true }));
+  const dialog = await screen.findByRole("dialog", { name: hook.plugin_id });
+  fireEvent.click(within(dialog).getByRole("button", { name: "打开配置文件" }));
+  await waitFor(() => expect(useAppStore.getState().editorOpenRequests).toHaveLength(1));
+  const after = useAppStore.getState();
+  expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith({
+    kind: "hook", hookKey: hook.key, editorWorkspaceRoot: workspaceRoot, ...executionOwner,
+  });
+  expect(mocks.openTarget.mock.calls[0][0]).not.toHaveProperty("path");
+  expect(mocks.openTarget.mock.calls[0][0]).not.toHaveProperty("targetId");
+  expect(registeredSettingsEditorOwner(hook.source_path, workspaceRoot)).toEqual({
+    session_id: executionOwner.sessionId, conversation_id: "",
+  });
+  expect(after.editorOpenRequests[0]).toMatchObject({ path: hook.source_path, exact: true, preview: false });
+  expect(after.settingsOpen).toBe(false);
+  expect(after.workingDirectory).toBe(workspaceRoot);
+  expect(after.editorTabs).toEqual(before.editorTabs);
+  expect(after.draft).toBe(before.draft);
+  expect(after.attachments).toEqual(before.attachments);
 });

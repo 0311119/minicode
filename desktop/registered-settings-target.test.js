@@ -30,7 +30,13 @@ async function settingsFixture(t) {
   fs.mkdirSync(dataPath, { recursive: true });
   fs.mkdirSync(path.dirname(pluginHook), { recursive: true });
   for (const target of [settingsPath, profileHook, pluginHook, managedConfig]) fs.writeFileSync(target, "fixture");
-  const hooks = new Map([["profile-key", profileHook], ["plugin-key", pluginHook]]);
+  const projectHook = path.join(projectRoot, ".minicode", "hooks.json");
+  fs.writeFileSync(projectHook, JSON.stringify({ hooks: {} }));
+  const hooks = new Map([
+    ["profile-key", { path: profileHook, workspace_root: "" }],
+    ["plugin-key", { path: pluginHook, workspace_root: "" }],
+    ["project-key", { path: projectHook, workspace_root: projectRoot }],
+  ]);
   const configs = new Map([["user", { path: profileHook, workspace_root: "" }], ["managed", { path: managedConfig, workspace_root: "" }],
     [projectScopeId, { path: projectConfig, workspace_root: projectRoot }]]);
   const importedFiles = new Map([["actual-import\0actual-item", { path: profileHook, workspace_root: "" }]]);
@@ -64,7 +70,7 @@ async function settingsFixture(t) {
     }
     const target = kind === "config" ? url.searchParams.has("scope_id") ? configs.get(url.searchParams.get("scope_id")) : { path: settingsPath }
       : kind === "import-item" ? importedFiles.get(`${url.searchParams.get("import_id")}\0${url.searchParams.get("item_id")}`)
-      : kind === "data" ? { path: dataPath } : hooks.has(url.searchParams.get("hook_key")) ? { path: hooks.get(url.searchParams.get("hook_key")) } : null;
+      : kind === "data" ? { path: dataPath } : hooks.get(url.searchParams.get("hook_key")) ?? null;
     if (!target) response.writeHead(404).end(JSON.stringify({ detail: kind === "config" ? "Configuration scope is no longer available."
       : kind === "import-item" ? "This file is not registered in a successful import result." : "Hook is no longer registered; reload its configuration." }));
     else response.end(JSON.stringify(target));
@@ -145,7 +151,7 @@ async function settingsFixture(t) {
     }),
     process: { env: {}, argv: [], contextIsolated: true, platform: "win32", arch: "x64" }, window: {}, console,
   });
-  return { directory, workspace, settingsPath, dataPath, profileHook, pluginHook, hooks, requests, opened,
+  return { directory, workspace, settingsPath, dataPath, profileHook, pluginHook, projectHook, hooks, requests, opened,
     managedConfig, projectRoot, projectConfig, projectScopeId, configs, importedFiles, preferredOwners, preferredOpened,
     state, sender, record, window, runtimeOwners, backendRuntimeReads, remoteDesktop, addRemote, createdWindows, focusedWindows, open: request => runtime.desktop.settings.openTarget(request) };
 }
@@ -174,12 +180,12 @@ test("real preload opens registered profile and installed settings without grant
     assert.equal(receipt.url.searchParams.get("scope_id"), request.kind === "config" ? request.scopeId ?? "user" : null);
     assert.equal(receipt.url.searchParams.has("path"), false);
     assert.equal(receipt.url.searchParams.has("runtimeToken"), false);
-    assert.equal(request.kind === "config" ? fixture.preferredOpened.at(-1).path : fixture.opened.at(-1), target);
+    assert.equal(["config", "hook"].includes(request.kind) ? fixture.preferredOpened.at(-1).path : fixture.opened.at(-1), target);
     assert.equal(security.isReadablePath(target), false);
   }
   assert.deepEqual(fixture.runtimeOwners, cases.filter(([request]) => request.kind !== "config").map(() => fixture.window));
   assert.equal(fixture.backendRuntimeReads.length, cases.filter(([request]) => request.kind === "config").length);
-  assert.deepEqual(fixture.preferredOwners, [undefined, undefined, undefined]);
+  assert.deepEqual(fixture.preferredOwners, [undefined, undefined, undefined, undefined, undefined]);
   assert.deepEqual([...security.getTrustedWorkspaceRoots()], originalRoots);
   assert.throws(() => security.assertTrustedPath(fixture.settingsPath), /outside the trusted workspace/);
 });
@@ -228,8 +234,58 @@ test("an OS shell exception retains its actual error through the dedicated prelo
   const fixture = await settingsFixture(t);
   const error = new Error("Shell bridge disconnected");
   fixture.state.shellException = error;
-  await assert.rejects(fixture.open({ kind: "hook", hookKey: "profile-key" }), error);
-  assert.deepEqual(fixture.opened, [fixture.profileHook]);
+  await assert.rejects(fixture.open({ kind: "data" }), error);
+  assert.deepEqual(fixture.opened, [fixture.dataPath]);
+});
+
+test("hook opening routes through preferredFileOpenTarget across MiniCode editor, project opener, and projectless external targets", async t => {
+  const fixture = await settingsFixture(t);
+  const roots = [...security.getTrustedWorkspaceRoots()];
+
+  // 1. MiniCode internal editor returns { openInEditor: true, path, workspaceRoot } with captured owner params.
+  fixture.state.fileTarget = "minicode";
+  const builtIn = await fixture.open({
+    kind: "hook", hookKey: "profile-key",
+    editorWorkspaceRoot: fixture.workspace, sessionId: "hook-editor-session", conversationId: "",
+  });
+  assert.equal(builtIn.openInEditor, true);
+  assert.equal(builtIn.path, fixture.profileHook);
+  assert.equal(builtIn.workspaceRoot, fixture.workspace);
+  const editorReq = fixture.requests.at(-1).url;
+  assert.equal(editorReq.searchParams.get("hook_key"), "profile-key");
+  assert.equal(editorReq.searchParams.get("editor_workspace_root"), fixture.workspace);
+  assert.equal(editorReq.searchParams.get("session_id"), "hook-editor-session");
+  assert.equal(editorReq.searchParams.get("conversation_id"), "");
+  assert.deepEqual(fixture.opened, []);
+  assert.deepEqual(fixture.preferredOpened, []);
+
+  // 2. MiniCode target requires an editor workspace owner when window has no active workspace.
+  await assert.rejects(
+    fixture.open({ kind: "hook", hookKey: "profile-key", editorWorkspaceRoot: "", sessionId: "hook-editor-session", conversationId: "" }),
+    /editor workspace owner is required/i,
+  );
+  const noOwnerReq = fixture.requests.at(-1).url;
+  assert.equal(noOwnerReq.searchParams.has("editor_workspace_root"), false);
+  assert.equal(noOwnerReq.searchParams.has("session_id"), false);
+
+  // 3. External opener (even without editorWorkspaceRoot) routes via openInTarget using project owner for project hooks.
+  fixture.state.fileTarget = "cursor";
+  assert.equal(await fixture.open({ kind: "hook", hookKey: "project-key", editorWorkspaceRoot: "", sessionId: "hook-editor-session", conversationId: "" }), true);
+  assert.equal(fixture.preferredOwners.at(-1), fixture.projectRoot);
+  assert.deepEqual(fixture.preferredOpened.at(-1), { id: "cursor", path: fixture.projectHook });
+  assert.deepEqual(fixture.opened, []);
+
+  // 4. System default target also flows through fileOpenTarget("system") -> openInTarget rather than bypassing preferences.
+  fixture.state.fileTarget = "system";
+  assert.equal(await fixture.open({ kind: "hook", hookKey: "profile-key" }), true);
+  assert.deepEqual(fixture.preferredOpened.at(-1), { id: "system", path: fixture.profileHook });
+  assert.deepEqual(fixture.opened, []);
+
+  // 5. Remote window still rejects local hook opening before fetching.
+  fixture.record.remoteHostId = "connected-host";
+  await assert.rejects(fixture.open({ kind: "hook", hookKey: "profile-key" }), /Remote settings paths cannot be opened/);
+  assert.equal(security.isReadablePath(fixture.profileHook), false);
+  assert.deepEqual([...security.getTrustedWorkspaceRoots()], roots);
 });
 
 test("project opening uses the catalog file and its workspace preference without granting its ancestor directory", async t => {

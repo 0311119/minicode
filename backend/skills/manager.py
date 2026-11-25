@@ -106,6 +106,8 @@ class SkillManager:
         """Publish a discovered workspace catalog without changing its owner."""
         self._loader = snapshot._loader
         self._discovered = snapshot._discovered
+        if self.runtime_roots is not None:
+            self._runtime_roots_revision = self.runtime_roots.revision
 
     def snapshot(self, project_root: Path | str | None | object = _KEEP_PROJECT_ROOT, *, role_config: dict[str, Any] | None = None, role_features: dict[str, bool] | None = None, config_stack: Any = None, force_reload: bool = False, discovery_cache: SkillDiscoveryCache | None = None) -> SkillManager:
         """Capture discovery for a task without rebinding the window's loader."""

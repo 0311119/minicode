@@ -42,11 +42,16 @@ def test_hook_switch_changes_the_registry_used_at_turn_admission(monkeypatch, tm
     monkeypatch.setattr(hook_service, "run_config_change_hook", AsyncMock(return_value=None))
     monkeypatch.setattr("backend.workspace.recent_projects.RecentProjectStore", lambda: SimpleNamespace(list=lambda: []))
     hook = hook_service.hook_settings()["hooks"][0]
+    assert hook["trust_status"] == "untrusted"
+    assert hook["trusted_hash"] is None
+    assert manager(None).snapshot.executable_entries == ()
+
     asyncio.run(hook_service.update_hook_settings([{"key": hook["key"], "enabled": False}]))
     assert manager(None).snapshot.executable_entries == ()
     assert hook_service.hook_settings()["hooks"][0]["enabled"] is False
     asyncio.run(hook_service.update_hook_settings([{"key": hook["key"], "enabled": True, "trusted_hash": hook["current_hash"]}]))
     assert len(manager(None).snapshot.executable_entries) == 1
+    assert hook_service.hook_settings()["hooks"][0]["trust_status"] == "trusted"
 
     settings = json.loads(path.read_text())
     settings["hooks"]["pre_tool_use"][0]["hooks"][0]["command"] = "echo changed"
@@ -54,6 +59,69 @@ def test_hook_switch_changes_the_registry_used_at_turn_admission(monkeypatch, tm
     with pytest.raises(ValueError, match="changed since the trust request"):
         asyncio.run(hook_service.update_hook_settings([{"key": hook["key"], "trusted_hash": hook["current_hash"]}]))
     assert hook_service.hook_settings()["hooks"][0]["trust_status"] == "modified"
+    assert manager(None).snapshot.executable_entries == ()
+
+
+def test_discovered_custom_hooks_require_explicit_hash_trust_even_when_workspace_trusted(tmp_path):
+    user_settings = tmp_path / "user-settings.json"
+    project_root = tmp_path / "project"
+    project_hooks = project_root / ".minicode" / "hooks.json"
+    project_hooks.parent.mkdir(parents=True)
+    user_cfg = {"hooks": {"user_prompt_submit": [{"hooks": [{"type": "command", "command": "echo user"}]}]}}
+    project_cfg = {"hooks": {"stop": [{"hooks": [{"type": "command", "command": "echo project"}]}]}}
+    managed_cfg = {"hooks": {"pre_tool_use": [{"hooks": [{"type": "command", "command": "echo managed"}]}]}}
+    project_hooks.write_text(json.dumps(project_cfg), encoding="utf-8")
+
+    def build_stack(states):
+        user_payload = {**user_cfg}
+        if states:
+            user_payload["hooks"] = {**user_cfg["hooks"], "state": states}
+        return ConfigLayerStack((
+            ConfigLayer(ConfigLayerSource("system", file=str(tmp_path / "managed.toml")), managed_cfg),
+            ConfigLayer(ConfigLayerSource("user", file=str(user_settings)), user_payload),
+            ConfigLayer(ConfigLayerSource("project", project_config_folder=str(project_hooks.parent)), {}),
+        ))
+
+    untrusted_snapshot = discover_hook_snapshot(
+        config_stack=build_stack({}),
+        workspace_root=project_root,
+        workspace_trusted=True,
+        plugin_sources=[{"plugin_id": "demo@local", "source_path": str(tmp_path / "plugin/hooks.json"),
+                         "hooks": {"session_start": [{"hooks": [{"type": "command", "command": "echo plugin"}]}]}}],
+    )
+    by_source = {entry.source.value: entry for entry in untrusted_snapshot.entries}
+    assert by_source["system"].trust_status.value == "managed"
+    assert by_source["system"].executable is True
+    for custom_source in ("user", "project", "plugin"):
+        assert by_source[custom_source].trust_status.value == "untrusted"
+        assert by_source[custom_source].executable is False
+    assert [entry.source.value for entry in untrusted_snapshot.executable_entries] == ["system"]
+
+    trusted_states = {
+        entry.key: {"enabled": True, "trusted_hash": entry.current_hash}
+        for entry in untrusted_snapshot.entries
+        if not entry.is_managed
+    }
+    trusted_snapshot = discover_hook_snapshot(
+        config_stack=build_stack(trusted_states),
+        workspace_root=project_root,
+        workspace_trusted=True,
+        plugin_sources=[{"plugin_id": "demo@local", "source_path": str(tmp_path / "plugin/hooks.json"),
+                         "hooks": {"session_start": [{"hooks": [{"type": "command", "command": "echo plugin"}]}]}}],
+    )
+    assert len(trusted_snapshot.executable_entries) == 4
+    assert {entry.trust_status.value for entry in trusted_snapshot.entries if not entry.is_managed} == {"trusted"}
+
+    project_hooks.write_text(json.dumps({"hooks": {"stop": [{"hooks": [{"type": "command", "command": "echo edited"}]}]}}), encoding="utf-8")
+    modified_snapshot = discover_hook_snapshot(
+        config_stack=build_stack(trusted_states),
+        workspace_root=project_root,
+        workspace_trusted=True,
+        plugin_sources=[],
+    )
+    project_entry = next(entry for entry in modified_snapshot.entries if entry.source.value == "project")
+    assert project_entry.trust_status.value == "modified"
+    assert project_entry.executable is False
 
 
 def test_config_controls_write_the_fields_consumed_by_permission_and_model_policy(monkeypatch):

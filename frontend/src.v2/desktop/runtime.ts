@@ -376,7 +376,7 @@ export type ManagedSettingsTarget = { kind: "config"; hostId?: string; workspace
     editorWorkspaceRoot?: string; sessionId?: string; conversationId?: string }
   | { kind: "import-item"; importId: string; itemId: string; workspaceRoot?: string; sessionId?: string; conversationId?: string }
   | { kind: "data"; workspaceRoot?: string }
-  | { kind: "hook"; hookKey: string; workspaceRoot?: string };
+  | { kind: "hook"; hookKey: string; workspaceRoot?: string; editorWorkspaceRoot?: string; sessionId?: string; conversationId?: string };
 export type ManagedSettingsOpenResult = true | { openInEditor: true; path: string; workspaceRoot: string };
 // The backend opener registers the exact file. This map only retains its editor route.
 const registeredSettingsEditorRoutes = new Map<string, WorkspaceRequestOwner>();
@@ -1202,7 +1202,7 @@ export const revealRegisteredSkill = (request: { path: string; workspaceRoot: st
 };
 export const openManagedSettingsTarget = (request: ManagedSettingsTarget) => {
   if (!requireDesktopShell("打开配置和应用数据")) return undefined;
-  const owner = request.kind === "config" ? workspaceViewRoot() : request.workspaceRoot ?? workspaceViewRoot();
+  const owner = request.kind === "config" || request.kind === "hook" ? workspaceViewRoot() : request.workspaceRoot ?? workspaceViewRoot();
   const sameHost = request.kind !== "config" || (request.hostId ?? runtime()?.remoteHost?.id ?? "local") === (runtime()?.remoteHost?.id ?? "local");
   return (async () => {
     const { useAppStore } = await import("../stores");
@@ -1211,7 +1211,9 @@ export const openManagedSettingsTarget = (request: ManagedSettingsTarget) => {
     const capturedRequest = request.kind === "config"
       ? sameHost ? { ...request, editorWorkspaceRoot: owner, sessionId, conversationId: useAppStore.getState().conversationId ?? "" }
         : { kind: "config" as const, hostId: request.hostId, workspaceRoot: null, scopeId: request.scopeId }
-      : request.kind === "import-item" ? { ...request, sessionId, conversationId: useAppStore.getState().conversationId ?? "" } : request;
+      : request.kind === "hook"
+        ? { ...request, editorWorkspaceRoot: owner, sessionId, conversationId: useAppStore.getState().conversationId ?? "" }
+        : request.kind === "import-item" ? { ...request, sessionId, conversationId: useAppStore.getState().conversationId ?? "" } : request;
     const result = await desktop()!.settings.openTarget(capturedRequest);
     if (result === true) return true as const;
     const state = useAppStore.getState();
@@ -1221,6 +1223,7 @@ export const openManagedSettingsTarget = (request: ManagedSettingsTarget) => {
     }
     registeredSettingsEditorRoutes.set(registeredSettingsEditorKey(result.path, owner), { session_id: sessionId!, conversation_id: "" });
     state.openEditorFile(result.path, undefined, { exact: true, preview: false });
+    if (useAppStore.getState().settingsOpen) useAppStore.setState({ settingsOpen: false });
     return true as const;
   })();
 };
