@@ -71,7 +71,11 @@ async def execute_environment_hook(entry, *, event, json_input, event_name, runt
     result = await runner.run(command, cwd=scope.cwd_uri, argv=argv, keep_stdin_open=True,
         cancel_event=context.cancel_event, stream_callback=collect, process_ready_callback=send_input)
     if result.timed_out:
-        raise HookExecutionError("environment command hook timed out")
+        error = HookExecutionError("environment command hook timed out")
+        if result.cleanup_pending:
+            error.cleanup_pending = True
+            error.cleanup_reason = result.cleanup_reason
+        raise error
     if result.cancelled:
         raise HookExecutionError("environment command hook cancelled")
     if result.execution_error:

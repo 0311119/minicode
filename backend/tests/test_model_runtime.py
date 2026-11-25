@@ -710,7 +710,11 @@ def test_anthropic_catalog_thinking_levels_match_transport_without_constructing_
     assert model_thinking_levels(model) == ("off", "high")
     assert model_thinking_levels(model, configured_reasoning_effort="medium") == ("off", "high")
     declared = replace(model, reasoning_effort_levels=("low", "medium", "high"))
-    assert model_thinking_levels(declared) == ("low", "medium", "high")
+    assert model_thinking_levels(declared) == ("off", "low", "medium", "high")
+    suppressed = replace(declared, thinking_level_map={"off": None})
+    assert model_thinking_levels(suppressed) == ("low", "medium", "high")
+    openai_declared = replace(_model(), api="openai-responses", reasoning_effort_levels=("low", "high"))
+    assert model_thinking_levels(openai_declared) == ("low", "high")
 
 
 def test_modern_pi_api_key_login_persists_and_resolves_without_exposing_secret() -> None:

@@ -1,19 +1,133 @@
 from __future__ import annotations
 import asyncio
 import json
+import logging
 import os
 import shutil
 import sys
 import subprocess
 import codecs
 import shlex
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+import anyio
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from backend.runtime_env import sanitized_subprocess_env
-from backend.subprocesses import spawn_exec, terminate_process_tree
+from backend.subprocesses import signal_process_group, spawn_exec, terminate_process_tree
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _WorkspaceSetupOperation:
+    root_key: str
+    action: str
+    state: Literal["running", "cleaning_up", "cleanup_unconfirmed"] = "running"
+    pid: int | None = None
+    cleanup_task: asyncio.Task[None] | None = None
+    cleanup_reason: str = ""
+    cleanup_receipt: dict[str, Any] | None = None
+
+    def to_status_dict(self) -> dict[str, Any]:
+        return {
+            "root": self.root_key,
+            "action": self.action,
+            "state": self.state,
+            "pid": self.pid,
+            "cleanup_reason": self.cleanup_reason,
+            "cleanup_receipt": dict(self.cleanup_receipt) if self.cleanup_receipt is not None else None,
+        }
+
+
+_WORKSPACE_SETUP_OPERATIONS: dict[str, _WorkspaceSetupOperation] = {}
+_ACTIVE_CLEANUP_TASKS: set[asyncio.Task[None]] = set()
+
+
+def environment_setup_operation_state(root: Path) -> dict[str, Any] | None:
+    """Return the active or unconfirmed setup teardown status for ``root``."""
+    op = _WORKSPACE_SETUP_OPERATIONS.get(str(Path(root).resolve()))
+    return op.to_status_dict() if op is not None else None
+
+
+async def shutdown_environment_setups() -> None:
+    """Await any in-flight workspace setup teardown tasks on host shutdown."""
+    pending = tuple(task for task in _ACTIVE_CLEANUP_TASKS if not task.done())
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+def _has_live_process_or_group(process: Any) -> bool:
+    if getattr(process, "returncode", None) is None:
+        return True
+    pid = getattr(process, "pid", None)
+    if os.name == "nt" or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        return signal_process_group(pid, 0)
+    except (PermissionError, OSError, ValueError):
+        return True
+
+
+def _unconfirmed_setup_receipt(pid: int | None, reason: str) -> dict[str, Any]:
+    return {
+        "resource_kind": "process",
+        "resource_id": str(pid) if pid is not None else "",
+        "reason": reason,
+        "requested": True,
+        "acknowledged": True,
+        "completed": False,
+        "pending": 1,
+        "manual_recovery_required": True,
+    }
+
+
+async def _cleanup_setup_process(op: _WorkspaceSetupOperation, process: Any) -> None:
+    op.state = "cleaning_up"
+    pid = getattr(process, "pid", None)
+    reaped = False
+    reason = ""
+    try:
+        reaped = bool(await terminate_process_tree(process))
+        if not reaped:
+            reason = f"subprocess_tree_survived_kill:pid={pid}"
+    except asyncio.CancelledError as error:
+        reason = f"cleanup_cancelled:pid={pid}"
+        op.state = "cleanup_unconfirmed"
+        op.cleanup_reason = reason
+        op.cleanup_receipt = _unconfirmed_setup_receipt(pid, reason)
+        logger.warning(
+            "Workspace environment setup cleanup was cancelled before completion (root=%s pid=%s)",
+            op.root_key,
+            pid,
+            exc_info=error,
+        )
+        raise
+    except Exception as error:
+        reason = f"{type(error).__name__}: {error}"
+        logger.warning(
+            "Workspace environment setup cleanup raised an error (root=%s pid=%s): %s",
+            op.root_key,
+            pid,
+            error,
+        )
+    if reaped:
+        if _WORKSPACE_SETUP_OPERATIONS.get(op.root_key) is op:
+            _WORKSPACE_SETUP_OPERATIONS.pop(op.root_key, None)
+        return
+    reason = reason or f"subprocess_tree_survived_kill:pid={pid}"
+    op.state = "cleanup_unconfirmed"
+    op.cleanup_reason = reason
+    op.cleanup_receipt = _unconfirmed_setup_receipt(pid, reason)
+    logger.warning(
+        "Workspace environment setup cleanup could not be confirmed (root=%s pid=%s reason=%s)",
+        op.root_key,
+        pid,
+        reason,
+    )
 
 
 class EnvironmentSetupRequest(BaseModel):
@@ -92,6 +206,24 @@ def environment_setup_response(root: Path, request: EnvironmentSetupRequest):
         raise HTTPException(
             status_code=409, detail="当前项目尚不具备此初始化条件，请刷新环境信息。"
         )
+    root_key = str(Path(root).resolve())
+    existing = _WORKSPACE_SETUP_OPERATIONS.get(root_key)
+    if existing is not None:
+        if existing.state == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="当前工作区已有正在执行的环境初始化任务，请等待完成或取消后再试。",
+            )
+        if existing.state == "cleaning_up":
+            raise HTTPException(
+                status_code=409,
+                detail="上一次环境初始化仍在清理中，请等待清理完成后再重试。",
+            )
+        raise HTTPException(
+            status_code=409,
+            detail=f"上一次环境初始化清理未确认完成（{existing.cleanup_reason or f'pid={existing.pid}'}），请先确认相关进程已退出。",
+        )
+
     command = commands[request.action]
     if os.name == "nt" and Path(command[0]).suffix.lower() in {".cmd", ".bat"}:
         command = [
@@ -101,17 +233,27 @@ def environment_setup_response(root: Path, request: EnvironmentSetupRequest):
             "/c",
             '"' + subprocess.list2cmdline(command) + '"',
         ]
+    op = _WorkspaceSetupOperation(root_key=root_key, action=request.action)
+    _WORKSPACE_SETUP_OPERATIONS[root_key] = op
 
     async def run():
-        process = await spawn_exec(
-            *command,
-            cwd=root,
-            env=sanitized_subprocess_env(),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
+        process = None
+        spawn_task: asyncio.Task[Any] | None = None
+        clean_exit = False
         try:
+            spawn_task = asyncio.create_task(
+                spawn_exec(
+                    *command,
+                    cwd=root,
+                    env=sanitized_subprocess_env(),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                ),
+                name=f"workspace-env-setup-spawn-{request.action}",
+            )
+            process = await asyncio.shield(spawn_task)
+            op.pid = getattr(process, "pid", None)
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             while chunk := await process.stdout.read(4096):
                 yield (
@@ -123,8 +265,27 @@ def environment_setup_response(root: Path, request: EnvironmentSetupRequest):
                 yield json.dumps({"output": final_text}, ensure_ascii=False) + "\n"
             code = await process.wait()
             yield json.dumps({"exit_code": code}) + "\n"
+            clean_exit = not _has_live_process_or_group(process)
         finally:
-            if process.returncode is None:
-                await terminate_process_tree(process)
+            if process is None and spawn_task is not None:
+                with anyio.CancelScope(shield=True):
+                    with suppress(BaseException):
+                        process = await asyncio.shield(spawn_task)
+                        op.pid = getattr(process, "pid", None)
+            if process is None or clean_exit:
+                if _WORKSPACE_SETUP_OPERATIONS.get(root_key) is op:
+                    _WORKSPACE_SETUP_OPERATIONS.pop(root_key, None)
+            else:
+                op.state = "cleaning_up"
+                if op.cleanup_task is None:
+                    cleanup_task = asyncio.create_task(
+                        _cleanup_setup_process(op, process),
+                        name=f"workspace-env-setup-cleanup-{getattr(process, 'pid', 'unknown')}",
+                    )
+                    op.cleanup_task = cleanup_task
+                    _ACTIVE_CLEANUP_TASKS.add(cleanup_task)
+                    cleanup_task.add_done_callback(_ACTIVE_CLEANUP_TASKS.discard)
+                with anyio.CancelScope(shield=True):
+                    await asyncio.shield(op.cleanup_task)
 
     return StreamingResponse(run(), media_type="application/x-ndjson")

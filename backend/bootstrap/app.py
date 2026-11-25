@@ -437,6 +437,12 @@ class AppBootstrap:
                 logger.info("Preview processes stopped")
             except Exception as exc:
                 logger.debug("Preview shutdown error (harmless): %s", exc)
+            try:
+                from backend.workspace.environment_setup import shutdown_environment_setups
+
+                await shutdown_environment_setups()
+            except Exception as exc:
+                logger.debug("Environment setup shutdown error (harmless): %s", exc)
         finally:
             # The hook manager is process-global. Leaving a test/application
             # instance installed leaks hooks into the next bootstrap and can

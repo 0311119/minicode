@@ -382,11 +382,16 @@ def _responses_reasoning_effort(
 ) -> str:
     del has_tools
     wire_model = str(model or settings.model or "").strip()
+    levels = _declared_reasoning_effort_levels_for_model(settings, wire_model)
+    raw_effort = settings.reasoning_effort if effort is None else effort
+    if str(raw_effort or "").strip().lower() == "off":
+        resolved = reasoning_effort_levels(wire_model, settings.wire_api, levels)
+        return "none" if "none" in resolved else ""
     selected = normalize_reasoning_effort(
         wire_model,
         settings.wire_api,
-        settings.reasoning_effort if effort is None else effort,
-        _declared_reasoning_effort_levels_for_model(settings, wire_model),
+        raw_effort,
+        levels,
         getattr(settings, "default_reasoning_effort", ""),
     )
     return reasoning_effort_wire_value(wire_model, selected)
@@ -408,9 +413,9 @@ def _chat_reasoning_effort(
     levels = _declared_reasoning_effort_levels_for_model(settings, wire_model)
     if not levels:
         return ""
-    if disable_reasoning:
-        return "none" if "none" in levels else ""
     requested = str(settings.reasoning_effort or "").strip().lower()
+    if disable_reasoning or requested == "off":
+        return "none" if "none" in levels else ""
     if not requested:
         requested = (
             str(getattr(settings, "default_reasoning_effort", "") or "").strip().lower()
@@ -429,7 +434,7 @@ def _chat_thinking_control(
     requested = str(settings.reasoning_effort or "").strip().lower()
     if (
         re.match(r"^glm(?:[-_.]|$)", wire_model)
-        and (disable_reasoning or requested in {"none", "minimal"})
+        and (disable_reasoning or requested in {"off", "none", "minimal"})
     ):
         return {"type": "disabled"}
     return None
@@ -2654,6 +2659,16 @@ class OpenAIAdapter(LLMAdapter):
             reasoning_effort_levels=policy.wire_levels,
         )
 
+    def _reasoning_explicitly_off(self, *, model: str | None = None) -> bool:
+        selected_model = str(self._settings.model or "").strip()
+        wire_model = str(model or selected_model).strip()
+        if selected_model and wire_model != selected_model:
+            return False
+        policy = getattr(self, "_reasoning_policy", None)
+        if isinstance(policy, ReasoningPolicy):
+            return policy.level == "off" and not policy.wire_level
+        return str(self._settings.reasoning_effort or "").strip().lower() == "off"
+
     @property
     def native_context_origin(self) -> str:
         return responses_context_origin(_normalized_openai_base_url(self._settings.base_url)) if self._settings.wire_api == "responses" else ""
@@ -3630,9 +3645,15 @@ class OpenAIAdapter(LLMAdapter):
             messages=messages,
             tools=responses_tools,
         )
-        reasoning_request = _responses_reasoning_request(
-            self._settings,
-            has_tools=has_response_tools,
+        explicitly_off = self._reasoning_explicitly_off(model=model)
+        reasoning_request = (
+            _responses_disabled_reasoning_request(self._settings, model=model)
+            if explicitly_off
+            else _responses_reasoning_request(
+                self._settings,
+                model=model,
+                has_tools=has_response_tools,
+            )
         )
         include_request = _responses_include_request(
             self._settings,
@@ -3681,7 +3702,12 @@ class OpenAIAdapter(LLMAdapter):
             kwargs["reasoning"] = reasoning_request
         if include_request:
             kwargs["include"] = include_request
-        self._apply_model_request_options(kwargs, model=model, responses=True)
+        self._apply_model_request_options(
+            kwargs,
+            model=model,
+            responses=True,
+            disable_reasoning=explicitly_off,
+        )
         if (uses_sequential_cutoff_summaries
                 and "reasoning" in kwargs and "summary" in kwargs["reasoning"]):
             kwargs["stream_options"] = {"reasoning_summary_delivery": "sequential_cutoff"}
@@ -5630,7 +5656,11 @@ class OpenAIAdapter(LLMAdapter):
             if prompt_cache_retention:
                 kwargs["prompt_cache_retention"] = prompt_cache_retention
 
-        if side_options is not None and side_options.disable_reasoning:
+        explicitly_off = (
+            (side_options is not None and side_options.disable_reasoning)
+            or self._reasoning_explicitly_off(model=model)
+        )
+        if explicitly_off:
             disabled_reasoning = _responses_disabled_reasoning_request(
                 self._settings,
                 model=model,
@@ -5646,7 +5676,7 @@ class OpenAIAdapter(LLMAdapter):
                 kwargs["reasoning"] = reasoning_request
 
         self._apply_model_request_options(kwargs, model=model, responses=True,
-            disable_reasoning=side_options is not None and side_options.disable_reasoning)
+            disable_reasoning=explicitly_off)
         side_pool = None
         websocket_options = {}
         if context is not None and self._settings.responses_websocket:
@@ -6555,22 +6585,26 @@ class OpenAIAdapter(LLMAdapter):
             kwargs[_chat_max_tokens_field(self._settings, model=model)] = configured_or_requested_max_tokens
         if self._settings.seed is not None:
             kwargs["seed"] = self._settings.seed
+        disable_reasoning = (
+            (side_options is not None and side_options.disable_reasoning)
+            or self._reasoning_explicitly_off(model=model)
+        )
         reasoning_effort = _chat_reasoning_effort(
             self._settings,
             model=model,
-            disable_reasoning=side_options is not None and side_options.disable_reasoning,
+            disable_reasoning=disable_reasoning,
         )
         if reasoning_effort:
             kwargs["reasoning_effort"] = reasoning_effort
         thinking_control = _chat_thinking_control(
             self._settings,
             model=model,
-            disable_reasoning=side_options is not None and side_options.disable_reasoning,
+            disable_reasoning=disable_reasoning,
         )
         if thinking_control is not None:
             kwargs["thinking"] = thinking_control
         self._apply_model_request_options(kwargs, model=model, responses=False,
-            disable_reasoning=side_options is not None and side_options.disable_reasoning)
+            disable_reasoning=disable_reasoning)
         if request_metadata:
             kwargs["metadata"] = request_metadata
             kwargs["store"] = False

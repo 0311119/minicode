@@ -62,6 +62,14 @@ class ExecutorClient:
         if self.on_idle is not None:
             self.on_idle()
 
+    def _record_transport_receipt(self, receipt: TransportCloseReceipt) -> TransportCloseReceipt:
+        self.transport_receipts.append(receipt)
+        if not receipt.cleanup_completed:
+            self.cleanup_errors.append(
+                RuntimeError(receipt.cleanup_error or f"executor {receipt.kind} transport cleanup was not confirmed")
+            )
+        return receipt
+
     def retain_cleanup(self, operation: Awaitable[None]) -> None:
         task = asyncio.create_task(operation, name="executor-resource-cleanup")
         self.cleanup_tasks.add(task)
@@ -130,7 +138,7 @@ class ExecutorClient:
             transport = await asyncio.shield(launch)
         except asyncio.CancelledError:
             transport = await launch
-            self.transport_receipts.append(await transport.close())
+            self._record_transport_receipt(await transport.close())
             raise
         rpc = RpcConnection(transport, on_notification=lambda method, params: self._notification(rpc, method, params),
                             on_disconnect=self._disconnected, inbound_request=lambda method, params: self._inbound(rpc, method, params))
@@ -153,7 +161,7 @@ class ExecutorClient:
                 self.environment_info = response["environmentInfo"]
             return rpc
         except BaseException:
-            self.transport_receipts.append(await rpc.close())
+            self._record_transport_receipt(await rpc.close())
             raise
         finally:
             if self.connecting_connection is rpc:
@@ -173,7 +181,7 @@ class ExecutorClient:
         old = self.connection
         try:
             if old is not None:
-                self.transport_receipts.append(await old.close())
+                self._record_transport_receipt(await old.close())
             async with asyncio.timeout(SESSION_RECOVERY_TIMEOUT):
                 while True:
                     try:
@@ -184,7 +192,7 @@ class ExecutorClient:
                                 if process.accepted:
                                     await process.recover(rpc)
                         except BaseException:
-                            self.transport_receipts.append(await rpc.close())
+                            self._record_transport_receipt(await rpc.close())
                             raise
                         finally:
                             self.connecting_connection = None
@@ -237,7 +245,7 @@ class ExecutorClient:
                 info = await rpc.request("environment/info", None)
         except TimeoutError as error:
             self.failure = error
-            self.transport_receipts.append(await rpc.close())
+            self._record_transport_receipt(await rpc.close())
             self._disconnected(rpc, ExecutorDisconnected("environment/info timed out"))
             raise
         self.environment_info = info
@@ -259,7 +267,7 @@ class ExecutorClient:
         except Exception as error:
             self.failure = error
             if isinstance(error, TimeoutError):
-                self.transport_receipts.append(await rpc.close())
+                self._record_transport_receipt(await rpc.close())
             return {"status": "disconnected", "error": str(error)}
 
     async def _close(self) -> list[TransportCloseReceipt]:
@@ -282,7 +290,7 @@ class ExecutorClient:
         while self.cleanup_tasks:
             await asyncio.gather(*tuple(self.cleanup_tasks), return_exceptions=True)
         if self.connection is not None:
-            self.transport_receipts.append(await self.connection.close())
+            self._record_transport_receipt(await self.connection.close())
         if self.cleanup_errors:
             raise ExceptionGroup("executor resource cleanup was not confirmed", self.cleanup_errors)
         return self.transport_receipts

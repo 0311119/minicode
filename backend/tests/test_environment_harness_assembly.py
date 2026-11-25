@@ -198,3 +198,88 @@ async def test_sdk_session_and_fork_keep_actual_attachment_after_same_id_registr
             await child.aclose()
         await parent.aclose()
         runtime.close(release_lease=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executor_host", ["local"], indirect=True)
+@pytest.mark.parametrize("stage", ["process/start", "process/write", "body", "ok"])
+async def test_environment_hook_deadline_covers_start_write_and_body_and_retains_late_cleanup(
+    executor_host, tmp_path, stage
+):
+    import asyncio
+    import shutil
+    import sys
+    import time
+    from backend.agent.environment_selection import EnvironmentConfigState
+    from backend.hooks.environment import with_tool_environment_hooks
+    from backend.tests.test_environments import PEER
+    from backend.tests.test_hooks_contract import _python_hook_command
+
+    host = executor_host
+    peer = tmp_path / "delayed_peer.py"
+    peer_text = PEER.read_text(encoding="utf-8")
+    if stage in {"process/start", "process/write"}:
+        peer_text = peer_text.replace(
+            "def call(method, params):\n",
+            f"def call(method, params):\n    if method == {stage!r}:\n        __import__('time').sleep(0.7)\n",
+        )
+    if os.name != "nt":
+        peer_text = peer_text.replace("else {}))", 'else {"start_new_session": True}))')
+        peer_text = peer_text.replace(
+            'state["child"].terminate()',
+            '__import__("os").killpg(state["child"].pid, __import__("signal").SIGTERM)',
+        )
+    peer.write_text(peer_text, encoding="utf-8")
+    script = host.workspace / "hook.py"
+    script.write_text(
+        "import sys,time\nfrom pathlib import Path\n"
+        "sys.stdin.readline()\n"
+        + ("time.sleep(0.7)\n" if stage == "body" else "")
+        + "Path('completed').write_text('hook completed')\n"
+        "print('{}', flush=True)\n",
+        encoding="utf-8",
+    )
+    command, _shell = _python_hook_command(script)
+    shell_name = "powershell" if sys.platform == "win32" else "bash"
+    shell_path = shutil.which("powershell" if sys.platform == "win32" else "bash") or shutil.which("sh")
+    assert shell_path
+    host.manager.upsert(
+        {
+            "id": "delayed",
+            "program": sys.executable,
+            "args": [str(peer)],
+            "cwd": str(host.workspace),
+            "env": {"MINICODE_TEST_SHELL_NAME": shell_name, "MINICODE_TEST_SHELL_PATH": shell_path},
+        }
+    )
+    hook_timeout = 3.0 if stage == "ok" else 0.2
+    config = replace(
+        host.environments.primary().config,
+        environment_hooks={
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": hook_timeout}]}]
+        },
+    )
+    cwd = host.workspace.as_uri()
+    request = TurnEnvironmentRequest("delayed", cwd, (cwd,), EnvironmentConfigState.ready(config))
+    await host.owner.update_selections((TurnEnvironmentSelection.from_request(request),))
+    async with await host.owner.snapshot() as snapshot:
+        host.context.run_context.turn_environments = snapshot
+        hook_manager = with_tool_environment_hooks(host.context, snapshot.turn_environments())
+        started = time.monotonic()
+        result = await asyncio.wait_for(hook_manager.run_pre_tool("Bash", {"command": "echo audit"}), timeout=4.5)
+        elapsed = time.monotonic() - started
+        if stage == "ok":
+            assert not result.failed, result
+            assert (host.workspace / "completed").exists()
+        else:
+            assert result.failed
+            assert any("timed out" in err for err in result.errors), result
+            assert elapsed < 0.55, elapsed
+            assert not (host.workspace / "completed").exists()
+        delayed_env = host.manager.get_environment("delayed")
+        assert delayed_env is not None
+        async with asyncio.timeout(3.5):
+            while delayed_env.client.cleanup_tasks:
+                await asyncio.gather(*tuple(delayed_env.client.cleanup_tasks), return_exceptions=True)
+        assert not delayed_env.client.processes
+        assert not (host.workspace / "completed").exists() if stage != "ok" else True

@@ -355,3 +355,178 @@ async def test_environment_stream_cancellation_stops_its_owned_process(
     assert "ready" in await anext(response.body_iterator)
     await response.body_iterator.aclose()
     assert process.returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_environment_setup_disconnect_kills_sigterm_resistant_tree_and_blocks_overlapping_retry(
+    tmp_path, monkeypatch
+):
+    import os
+    import signal
+    import socket
+    import sys
+    import httpx
+    import psutil
+    import uvicorn
+    from fastapi import FastAPI
+    from backend.workspace import environment_setup
+    from backend.workspace.api import create_workspace_router
+
+    def is_pid_alive(pid: int) -> bool:
+        try:
+            proc = psutil.Process(pid)
+            return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+
+    async def wait_until(predicate, timeout: float = 8.0) -> None:
+        async with asyncio.timeout(timeout):
+            while not predicate():
+                await asyncio.sleep(0.02)
+
+    root = (tmp_path / "workspace").resolve()
+    root.mkdir()
+    root_unconfirmed = (tmp_path / "workspace-unconfirmed").resolve()
+    root_unconfirmed.mkdir()
+    marker = root / "child.json"
+    marker2 = root_unconfirmed / "child.json"
+    resistant_script = (
+        "import json,os,signal,subprocess,sys,time\n"
+        "from pathlib import Path\n"
+        "if os.name != 'nt':\n"
+        "    signal.signal(signal.SIGTERM, lambda *_: None)\n"
+        "child = subprocess.Popen([sys.executable, '-u', '-c', "
+        "\"import os,signal,time; os.name!='nt' and signal.signal(signal.SIGTERM, lambda *_: None); time.sleep(60)\"])\n"
+        "Path('child.json').write_text(json.dumps({'pid': os.getpid(), 'pgid': os.getpgrp() if os.name!='nt' else os.getpid(), 'child': child.pid}))\n"
+        "print('OWNED_SETUP_READY', flush=True)\n"
+        "while True:\n"
+        "    time.sleep(0.1)\n"
+    )
+    (root / "install.py").write_text(resistant_script, encoding="utf-8")
+    (root_unconfirmed / "install.py").write_text(resistant_script, encoding="utf-8")
+    current_command = [sys.executable, "-u", str(root / "install.py")]
+    current_commands_by_root = {
+        str(root): current_command,
+        str(root_unconfirmed): [sys.executable, "-u", str(root_unconfirmed / "install.py")],
+    }
+    monkeypatch.setattr(
+        environment_setup,
+        "environment_commands",
+        lambda path: {"node_dependencies": list(current_commands_by_root[str(Path(path).resolve())])},
+    )
+    monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda path: Path(path).resolve() in {root, root_unconfirmed})
+    monkeypatch.setattr("backend.api._state.bootstrap", None)
+
+    cleanup_started = asyncio.Event()
+    original_terminate = environment_setup.terminate_process_tree
+    force_unconfirmed_root = False
+
+    async def traced_terminate(process):
+        cleanup_started.set()
+        if force_unconfirmed_root:
+            return False
+        return await original_terminate(process)
+
+    monkeypatch.setattr(environment_setup, "terminate_process_tree", traced_terminate)
+
+    app = FastAPI()
+    app.include_router(create_workspace_router())
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+    serving = asyncio.create_task(server.serve(sockets=[listener]))
+    try:
+        await wait_until(lambda: server.started)
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=15) as client:
+            params = {"workspace_root": str(root)}
+            async with client.stream(
+                "POST",
+                "/api/workspace/environment/setup",
+                params=params,
+                json={"action": "node_dependencies"},
+            ) as response:
+                assert response.status_code == 200
+                async for line in response.aiter_lines():
+                    if "OWNED_SETUP_READY" in line:
+                        break
+                await wait_until(marker.exists)
+                pids = json.loads(marker.read_text(encoding="utf-8"))
+                assert is_pid_alive(pids["pid"]) and is_pid_alive(pids["child"])
+
+            await wait_until(cleanup_started.is_set, timeout=2.0)
+            overlap = await client.post(
+                "/api/workspace/environment/setup",
+                params=params,
+                json={"action": "node_dependencies"},
+            )
+            assert overlap.status_code == 409, overlap.text
+            assert environment_setup.environment_setup_operation_state(root)["state"] in {"running", "cleaning_up"}
+
+            await wait_until(
+                lambda: not is_pid_alive(pids["pid"])
+                and not is_pid_alive(pids["child"])
+                and environment_setup.environment_setup_operation_state(root) is None,
+                timeout=8.0,
+            )
+
+            current_commands_by_root[str(root)] = [sys.executable, "-u", "-c", "print('CLEAN_RETRY_OK')"]
+            retry_ok = await client.post(
+                "/api/workspace/environment/setup",
+                params=params,
+                json={"action": "node_dependencies"},
+            )
+            assert retry_ok.status_code == 200, retry_ok.text
+            assert json.loads(retry_ok.text.splitlines()[-1]) == {"exit_code": 0}
+            assert environment_setup.environment_setup_operation_state(root) is None
+
+            force_unconfirmed_root = True
+            cleanup_started.clear()
+            params2 = {"workspace_root": str(root_unconfirmed)}
+            async with client.stream(
+                "POST",
+                "/api/workspace/environment/setup",
+                params=params2,
+                json={"action": "node_dependencies"},
+            ) as response2:
+                assert response2.status_code == 200
+                async for line in response2.aiter_lines():
+                    if "OWNED_SETUP_READY" in line:
+                        break
+                await wait_until(marker2.exists)
+                pids2 = json.loads(marker2.read_text(encoding="utf-8"))
+
+            await wait_until(
+                lambda: (environment_setup.environment_setup_operation_state(root_unconfirmed) or {}).get("state")
+                == "cleanup_unconfirmed",
+                timeout=3.0,
+            )
+            retained = environment_setup.environment_setup_operation_state(root_unconfirmed)
+            assert retained is not None
+            assert retained["cleanup_receipt"]["manual_recovery_required"] is True
+            assert retained["cleanup_receipt"]["completed"] is False
+            blocked = await client.post(
+                "/api/workspace/environment/setup",
+                params=params2,
+                json={"action": "node_dependencies"},
+            )
+            assert blocked.status_code == 409, blocked.text
+    finally:
+        for file_path in (marker, marker2):
+            if file_path.exists():
+                info = json.loads(file_path.read_text(encoding="utf-8"))
+                if os.name != "nt":
+                    try:
+                        os.killpg(info["pgid"], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    for key in ("child", "pid"):
+                        try:
+                            psutil.Process(info[key]).kill()
+                        except psutil.NoSuchProcess:
+                            pass
+        environment_setup._WORKSPACE_SETUP_OPERATIONS.clear()
+        server.should_exit = True
+        await asyncio.wait_for(serving, 8.0)
+        listener.close()

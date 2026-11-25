@@ -277,17 +277,36 @@ async def terminate_process_tree(
             # Pi and Codex give cooperative processes a bounded grace period
             # before forcing the process group down. This lets git, databases,
             # and build tools flush their own transactional state.
+            loop = asyncio.get_running_loop()
+
+            def _poll_direct_child() -> None:
+                if not isinstance(proc, asyncio.subprocess.Process) and hasattr(proc, "poll"):
+                    with suppress(Exception):
+                        proc.poll()
+
             signal_process_group(pid, signal.SIGTERM)
-            deadline = asyncio.get_running_loop().time() + 3.0
-            while asyncio.get_running_loop().time() < deadline:
+            deadline = loop.time() + 3.0
+            while loop.time() < deadline:
                 await asyncio.sleep(0.05)
+                _poll_direct_child()
                 if not signal_process_group(pid, 0):
                     break
             else:
                 signal_process_group(pid, signal.SIGKILL)
-                await asyncio.sleep(0.05)
-                if signal_process_group(pid, 0):
-                    tree_reaped = False
+                with suppress(Exception):
+                    if isinstance(proc, asyncio.subprocess.Process) or inspect.iscoroutinefunction(proc.wait):
+                        await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=0.2)
+                    else:
+                        await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=0.2)
+                kill_deadline = loop.time() + 0.5
+                while True:
+                    _poll_direct_child()
+                    if not signal_process_group(pid, 0):
+                        break
+                    if loop.time() >= kill_deadline:
+                        tree_reaped = False
+                        break
+                    await asyncio.sleep(0.02)
     except ProcessLookupError:
         # The group is already gone; only the direct child still needs reaping.
         pass

@@ -482,3 +482,144 @@ async def test_source_executable_interop_with_new_python_client(tmp_path):
     finally:
         receipts = await manager.close()
     assert receipts[0][-1].kind == "stdio" and receipts[0][-1].exit_code == 0 and not receipts[0][-1].forced
+
+
+@pytest.mark.asyncio
+async def test_stdio_transport_close_reaps_inherited_pipe_descendant_after_launcher_exits(tmp_path):
+    import signal
+    import psutil
+
+    def is_pid_alive(pid: int) -> bool:
+        try:
+            proc = psutil.Process(pid)
+            return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+
+    marker = tmp_path / "marker.json"
+    peer = tmp_path / "descendant_peer.py"
+    peer.write_text(
+        "import json,os,subprocess,sys\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "\"import os,signal,time; os.name!='nt' and signal.signal(signal.SIGTERM, lambda *_: None); time.sleep(60)\"])\n"
+        "Path(sys.argv[1]).write_text(json.dumps({'launcher': os.getpid(), 'child': child.pid, "
+        "'pgid': os.getpgrp() if os.name != 'nt' else os.getpid()}))\n"
+        "for line in sys.stdin:\n"
+        "    message = json.loads(line)\n"
+        "    if message.get('method') == 'initialize':\n"
+        "        print(json.dumps({'id': message['id'], 'result': {'sessionId': 'stdio-descendant'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    configure(tmp_path, [{"id": "test", "program": sys.executable, "args": [str(peer), str(marker)]}])
+    manager = EnvironmentManager(tmp_path, environ={"CODEX_EXEC_SERVER_URL": "none"})
+    environment = manager.get_environment("test")
+    ids = None
+    try:
+        await environment.wait_until_ready()
+        ids = json.loads(marker.read_text(encoding="utf-8"))
+        assert is_pid_alive(ids["child"])
+        receipts = await asyncio.wait_for(manager.close(), timeout=6.0)
+        receipt = receipts[0][-1]
+        assert receipt.kind == "stdio"
+        assert receipt.forced is True
+        assert receipt.cleanup_completed is True
+        assert receipt.cleanup_error == ""
+        assert not is_pid_alive(ids["launcher"])
+        assert not is_pid_alive(ids["child"])
+        assert environment.client.cleanup_errors == []
+    finally:
+        if ids is not None:
+            if os.name != "nt":
+                try:
+                    os.killpg(ids["pgid"], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                for key in ("child", "launcher"):
+                    try:
+                        psutil.Process(ids[key]).kill()
+                    except psutil.NoSuchProcess:
+                        pass
+
+
+@pytest.mark.asyncio
+async def test_stdio_transport_close_surfaces_unconfirmed_descendant_cleanup_and_bounds_startup_close(tmp_path, monkeypatch):
+    import signal
+    import psutil
+    from backend.environments import transport as transport_mod
+
+    monkeypatch.setattr(transport_mod, "STDIO_TERMINATION_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(transport_mod, "STDIO_KILL_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(transport_mod, "STDIO_STDERR_DRAIN_SECONDS", 0.05)
+
+    marker = tmp_path / "stuck-marker.json"
+    peer = tmp_path / "stuck_peer.py"
+    peer.write_text(
+        "import json,os,subprocess,sys,time\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(60)\"])\n"
+        "Path(sys.argv[1]).write_text(json.dumps({'launcher': os.getpid(), 'child': child.pid, "
+        "'pgid': os.getpgrp() if os.name != 'nt' else os.getpid()}))\n"
+        "for line in sys.stdin:\n"
+        "    message = json.loads(line)\n"
+        "    if message.get('method') == 'initialize':\n"
+        "        print(json.dumps({'id': message['id'], 'result': {'sessionId': 'stdio-stuck'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    configure(tmp_path, [{"id": "test", "program": sys.executable, "args": [str(peer), str(marker)]}])
+    manager = EnvironmentManager(tmp_path, environ={"CODEX_EXEC_SERVER_URL": "none"})
+    environment = manager.get_environment("test")
+
+    async def fail_signal(self, *, force: bool) -> str:
+        return "permission denied during forced teardown"
+
+    monkeypatch.setattr(transport_mod.StdioTransport, "_terminate_tree", fail_signal)
+    ids = None
+    try:
+        await environment.wait_until_ready()
+        ids = json.loads(marker.read_text(encoding="utf-8"))
+        with pytest.raises(ExceptionGroup, match="environment host close was not confirmed"):
+            await asyncio.wait_for(manager.close(), timeout=3.0)
+        receipt = environment.client.transport_receipts[-1]
+        assert receipt.cleanup_completed is False
+        assert receipt.cleanup_error
+        assert environment.client.cleanup_errors
+    finally:
+        if ids is not None:
+            if os.name != "nt":
+                try:
+                    os.killpg(ids["pgid"], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                for key in ("child", "launcher"):
+                    try:
+                        psutil.Process(ids[key]).kill()
+                    except psutil.NoSuchProcess:
+                        pass
+
+    launch_dir = tmp_path / "launch-cancel"
+    launch_dir.mkdir()
+    slow_peer = launch_dir / "slow_init_peer.py"
+    slow_peer.write_text(
+        "import json,os,sys,time\n"
+        "for line in sys.stdin:\n"
+        "    message = json.loads(line)\n"
+        "    if message.get('method') == 'initialize':\n"
+        "        time.sleep(5)\n"
+        "        print(json.dumps({'id': message['id'], 'result': {'sessionId': 'slow'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    configure(launch_dir, [{"id": "slow", "program": sys.executable, "args": [str(slow_peer)]}], default="slow")
+    slow_manager = EnvironmentManager(launch_dir, environ={"CODEX_EXEC_SERVER_URL": "none"})
+    slow_env = slow_manager.get_environment("slow")
+    monkeypatch.undo()
+    monkeypatch.setattr(transport_mod, "STDIO_TERMINATION_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(transport_mod, "STDIO_KILL_WAIT_SECONDS", 0.05)
+    connect_task = asyncio.create_task(slow_env.wait_until_ready())
+    await asyncio.sleep(0.05)
+    close_receipts = await asyncio.wait_for(slow_manager.close(), timeout=3.0)
+    assert slow_env.closed is True
+    assert close_receipts is not None
+    await asyncio.gather(connect_task, return_exceptions=True)

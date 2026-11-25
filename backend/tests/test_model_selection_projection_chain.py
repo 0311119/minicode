@@ -183,3 +183,101 @@ def test_draft_api_publishes_resolved_off_and_retains_raw_configuration(draft_ca
     assert payload["wire_reasoning_effort"] == ""
     assert payload["default_model_selection"]["reasoning_effort"] == "off"
     assert disk_snapshot(draft_catalog.root) == before
+
+
+@pytest.mark.parametrize("declared_levels", [("low", "high"), ("low", "medium", "high")])
+def test_anthropic_multilevel_models_retain_off_across_catalog_ws_and_restore(tmp_path, declared_levels):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    settings = {
+        "llm": {
+            "provider": "anthropic",
+            "anthropic": {
+                "model": "multi-claude",
+                "available_models": ["multi-claude"],
+                "reasoning_effort": "high",
+                "thinking_budget": 2048,
+                "model_metadata": {
+                    "multi-claude": {
+                        "reasoning_effort_levels": list(declared_levels),
+                        "default_reasoning_effort": "high",
+                    }
+                },
+            },
+        }
+    }
+    catalog = ModelRuntime(settings_snapshot=settings, provider_configs={}, cwd=tmp_path)
+    try:
+        model = catalog.get_model("anthropic", "multi-claude")
+        assert model_thinking_levels(model) == ("off", *declared_levels)
+        provider_meta = catalog.provider_payload("anthropic", "multi-claude")
+        assert provider_meta["reasoning_effort_levels"] == ["off", *declared_levels]
+
+        saved_selection = {
+            "provider": "anthropic",
+            "model": "multi-claude",
+            "reasoning_effort": "high",
+            "selection_mode": "model",
+        }
+        config = AppConfig(
+            llm=LLMSettings(
+                api_key="fixture",
+                provider="anthropic",
+                model="multi-claude",
+                wire_api="anthropic",
+                reasoning_effort="high",
+                reasoning_effort_levels=declared_levels,
+                thinking_budget=2048,
+            )
+        )
+        host = ProjectionHost(catalog, config, tmp_path)
+        host._provider_override_active = False
+        host._resolve_llm_provider = lambda _s=None: "anthropic"
+        host._resolve_available_models = lambda _p, _s=None: ["multi-claude"]
+        host._resolve_models_source = lambda _p, _s=None: "configured"
+        host.refresh_llm_selection = lambda **_kwargs: None
+        host.conversation_repo = SimpleNamespace(
+            get_conversation_summary=lambda _owner: SimpleNamespace(id="visible-owner", model_selection=dict(saved_selection)),
+            update_model_selection=lambda _cid, **kw: saved_selection.update(
+                provider=kw["provider"],
+                model=kw["model"],
+                reasoning_effort=kw["reasoning_effort"],
+                selection_mode=kw["selection_mode"],
+            ),
+        )
+        host.emit_command_error = AsyncMock()
+
+        ok = asyncio.run(
+            host.set_selected_model(
+                "multi-claude",
+                manual_override=True,
+                conversation_id="visible-owner",
+                reasoning_effort="off",
+            )
+        )
+        assert ok is True
+        assert saved_selection["reasoning_effort"] == "off"
+        assert host.config.llm.reasoning_effort == "off"
+
+        payload = host._llm_selection_payload(config_snapshot=host.config)
+        restored = runtime_projection(payload)
+        assert payload["reasoning_effort"] == "off"
+        assert payload["effective_reasoning_effort"] == "off"
+        assert payload["reasoning_effort_levels"] == ["off", *declared_levels]
+        assert payload["reasoning_effort_supported"] is True
+        assert restored["effective_reasoning_effort"] == "off"
+        assert restored["reasoning_effort_levels"] == ["off", *declared_levels]
+
+        ok_high = asyncio.run(
+            host.set_selected_model(
+                "multi-claude",
+                manual_override=True,
+                conversation_id="visible-owner",
+                reasoning_effort="high",
+            )
+        )
+        assert ok_high is True
+        assert saved_selection["reasoning_effort"] == "high"
+    finally:
+        catalog.retire()

@@ -72,3 +72,38 @@ def test_side_query_disables_thinking_without_changing_model(small_model):
     assert payload["thinking"] == {"type": "disabled"}
     assert "output_config" not in payload
     assert payload["model"] == ("claude-sonnet-4-6" if small_model else "claude-opus-4-6")
+
+
+@pytest.mark.parametrize("declared_levels", [("low", "high"), ("low", "medium", "high")])
+def test_multilevel_anthropic_model_accepts_off_without_losing_levels(declared_levels):
+    from backend.llm.model_selection import apply_model_thinking_level, model_thinking_levels
+    from backend.llm.provider_contracts import ModelDefinition
+
+    model = ModelDefinition(
+        provider="anthropic",
+        id="multi-claude",
+        name="Multi Claude",
+        api="anthropic-messages",
+        base_url="https://api.anthropic.com",
+        reasoning=True,
+        reasoning_effort_levels=declared_levels,
+        default_reasoning_effort="high",
+    )
+    adapter = AnthropicAdapter(
+        "fixture",
+        model="multi-claude",
+        max_tokens=2000,
+        thinking_budget=1234,
+        reasoning_effort="high",
+        reasoning_effort_levels=declared_levels,
+    )
+    assert model_thinking_levels(model, adapter) == ("off", *declared_levels)
+    apply_model_thinking_level(adapter, model, "off")
+    off_payload = capture_request(adapter)
+    assert off_payload["thinking"] == {"type": "disabled"}
+    assert "output_config" not in off_payload
+
+    apply_model_thinking_level(adapter, model, "high")
+    high_payload = capture_request(adapter)
+    assert high_payload["thinking"] == {"type": "enabled", "budget_tokens": 1234}
+    assert high_payload["output_config"] == {"effort": "high"}

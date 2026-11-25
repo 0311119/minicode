@@ -63,19 +63,27 @@ def model_thinking_levels(
         return ("off",)
     supported = getattr(adapter, "supported_reasoning_efforts", None)
     adapter_levels = tuple(dict.fromkeys(supported())) if callable(supported) else ()
-    if adapter is None and getattr(model, "api", "") == "anthropic-messages":
-        declared = tuple(getattr(model, "reasoning_effort_levels", ()) or ())
-        adapter_levels = tuple(dict.fromkeys(("off", *declared))) if declared else ("off", "high")
-    if adapter_levels == ("off", "high"):
-        return adapter_levels
-    declared = tuple(
+    is_anthropic = getattr(model, "api", "") == "anthropic-messages"
+    raw_declared = tuple(
         str(value).strip().lower()
-        for value in (
-            getattr(model, "reasoning_effort_levels", ())
-            or adapter_levels
-            or ()
-        )
+        for value in (getattr(model, "reasoning_effort_levels", ()) or ())
         if str(value).strip()
+    )
+    anthropic_levels: tuple[str, ...] = ()
+    if is_anthropic:
+        anthropic_levels = (
+            tuple(dict.fromkeys(("off", *raw_declared)))
+            if raw_declared
+            else (adapter_levels or ("off", "high"))
+        )
+        if adapter is None:
+            adapter_levels = anthropic_levels
+    if adapter_levels == ("off", "high") and not raw_declared:
+        return adapter_levels
+    declared = (
+        anthropic_levels
+        if is_anthropic and raw_declared
+        else raw_declared or adapter_levels
     )
     mapping = getattr(model, "thinking_level_map", None)
     if isinstance(mapping, Mapping):
@@ -160,7 +168,7 @@ def apply_model_thinking_level(adapter: Any, model: Any, requested: Any) -> str:
         and "off" in mapping
         and mapping.get("off") is not None
     ):
-        wire_effort = ""
+        wire_effort = "none" if "none" in declared_provider_levels else ""
     apply_policy = getattr(adapter, "apply_reasoning_policy", None)
     if not callable(apply_policy):
         raise TypeError("LLM adapter does not implement MiniCode reasoning policy")

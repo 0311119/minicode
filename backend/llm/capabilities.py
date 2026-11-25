@@ -151,6 +151,28 @@ def capabilities_from_openai_settings(
         and not settings.context_window_verified
     ):
         limitations.append("context_window_fallback_unverified")
+    wire_map = reasoning_effort_wire_map(model)
+    if dedicated_image_model:
+        wire_effort = ""
+        wire_levels: tuple[str, ...] = ()
+    else:
+        if effective_effort == "off":
+            wire_effort = wire_map.get("off", "none" if "none" in effort_levels else "")
+        else:
+            wire_effort = wire_map.get(effective_effort, effective_effort)
+        wire_levels = tuple(
+            dict.fromkeys(
+                value
+                for level in effort_levels
+                if (
+                    value := (
+                        wire_map.get("off", "")
+                        if level == "off"
+                        else wire_map.get(level, level)
+                    )
+                )
+            )
+        )
     return ProviderCapabilities(
         provider=provider,
         model=model,
@@ -169,9 +191,9 @@ def capabilities_from_openai_settings(
         reasoning_effort_levels=() if dedicated_image_model else effort_levels,
         configured_reasoning_effort=configured_effort,
         effective_reasoning_effort="" if dedicated_image_model else effective_effort,
-        wire_reasoning_effort="" if dedicated_image_model else reasoning_effort_wire_value(model, effective_effort),
-        wire_reasoning_effort_levels=() if dedicated_image_model else tuple(dict.fromkeys(reasoning_effort_wire_value(model, level) for level in effort_levels)),
-        reasoning_effort_wire_map=reasoning_effort_wire_map(model),
+        wire_reasoning_effort=wire_effort,
+        wire_reasoning_effort_levels=wire_levels,
+        reasoning_effort_wire_map=wire_map,
         reasoning_effort_supported=(
             False if dedicated_image_model else bool(effort_levels)
         ),

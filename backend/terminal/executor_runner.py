@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+from contextlib import suppress
 import inspect
 import os
 import tempfile
@@ -259,9 +260,54 @@ class ExecutorCommandRunner:
             self.pump = asyncio.create_task(drain(handle.subscribe_events()), name=f"executor-command-output-{handle.process_id}")
 
         cancel_waiter = None
+        loop = asyncio.get_running_loop()
+        clock = elicitations.active_time if elicitations is not None else loop.time
+        deadline = (clock() + self.policy.timeout) if self.policy.timeout else None
+
+        def remaining_timeout() -> float | None:
+            return None if deadline is None else max(0.0, deadline - clock())
+
+        async def await_bounded(coro):
+            nonlocal cancelled, timed_out
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                if inspect.iscoroutine(coro):
+                    coro.close()
+                return None, False
+            budget = remaining_timeout()
+            if budget is not None and budget <= 0.0:
+                timed_out = True
+                if inspect.iscoroutine(coro):
+                    coro.close()
+                return None, False
+            task = asyncio.create_task(coro)
+            try:
+                waiting = {task, *({cancel_waiter} if cancel_waiter is not None else set())}
+                done, _ = (
+                    await elicitations.wait_any(waiting, remaining_timeout())
+                    if elicitations is not None
+                    else await asyncio.wait(
+                        waiting,
+                        timeout=remaining_timeout(),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                )
+                if task not in done:
+                    cancelled = cancel_waiter is not None and cancel_waiter in done
+                    timed_out = not cancelled
+                    return None, False
+                return task.result(), True
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await task
+
         try:
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError
+            if cancel_event is not None:
+                cancel_waiter = asyncio.create_task(cancel_event.wait())
             identity = process_id or uuid4().hex
             network = self.policy.network_policy
             network_kwargs = {}
@@ -299,34 +345,65 @@ class ExecutorCommandRunner:
                         "network_decider": self.network_lease.decide, "network_observer": network_observer}
                 else:
                     network_kwargs = {"managed_network_policy": network, "network_decider": decider, "network_observer": network_observer}
-            self.handle = await self.environment.process.start(list(argv), cwd,
-                sandbox=self.policy.scope.process_sandbox_context(enforce_managed_network=network is not None), env=self.policy.env_overrides,
-                env_policy=self.policy.env_policy_wire(), tty=tty, pipe_stdin=keep_stdin_open and not tty,
-                process_observer=observe_process, process_id=identity, **network_kwargs)
-            startup_completed = True
-            if process_ready_callback is not None:
-                await process_ready_callback(self.process)
-            if self.process.pid is not None and process_started_callback is not None:
-                await process_started_callback(self.process.pid)
-            elif executor_started_callback is not None:
-                await executor_started_callback(self.handle.process_id)
-            if cancel_event is not None:
-                cancel_waiter = asyncio.create_task(cancel_event.wait())
-            waiting = {self.pump, *({cancel_waiter} if cancel_waiter is not None else set())}
-            done, _ = (await elicitations.wait_any(waiting, self.policy.timeout or None) if elicitations is not None else
-                await asyncio.wait(waiting, timeout=self.policy.timeout or None, return_when=asyncio.FIRST_COMPLETED))
-            if self.pump not in done:
-                cancelled = cancel_waiter is not None and cancel_waiter in done
-                timed_out = not cancelled
-                await self.handle.aclose()
-            await self.pump
-            if not self.handle.exited or self.handle.exit_code is None:
-                raise ExecutorProtocolError("executor closed a command without an observed exit code")
+            started_handle, ok = await await_bounded(
+                self.environment.process.start(
+                    list(argv),
+                    cwd,
+                    sandbox=self.policy.scope.process_sandbox_context(enforce_managed_network=network is not None),
+                    env=self.policy.env_overrides,
+                    env_policy=self.policy.env_policy_wire(),
+                    tty=tty,
+                    pipe_stdin=keep_stdin_open and not tty,
+                    process_observer=observe_process,
+                    process_id=identity,
+                    **network_kwargs,
+                )
+            )
+            if ok:
+                self.handle = started_handle
+                startup_completed = True
+                if process_ready_callback is not None:
+                    _, ok = await await_bounded(process_ready_callback(self.process))
+                if ok and self.process.pid is not None and process_started_callback is not None:
+                    _, ok = await await_bounded(process_started_callback(self.process.pid))
+                elif ok and executor_started_callback is not None:
+                    _, ok = await await_bounded(executor_started_callback(self.handle.process_id))
+                if not ok:
+                    receipt = await self.handle.aclose()
+                    if receipt["closed"]:
+                        await self.pump
+                    elif self.pump is not None and not self.pump.done():
+                        self.pump.cancel()
+                        await asyncio.gather(self.pump, return_exceptions=True)
+                else:
+                    budget = remaining_timeout()
+                    if budget is not None and budget <= 0.0:
+                        done = set()
+                    else:
+                        waiting = {self.pump, *({cancel_waiter} if cancel_waiter is not None else set())}
+                        done, _ = (
+                            await elicitations.wait_any(waiting, budget)
+                            if elicitations is not None
+                            else await asyncio.wait(waiting, timeout=budget, return_when=asyncio.FIRST_COMPLETED)
+                        )
+                    if self.pump not in done:
+                        cancelled = cancel_waiter is not None and cancel_waiter in done
+                        timed_out = not cancelled
+                        await self.handle.aclose()
+                    await self.pump
+                    if not timed_out and not cancelled and (not self.handle.exited or self.handle.exit_code is None):
+                        raise ExecutorProtocolError("executor closed a command without an observed exit code")
         except asyncio.CancelledError:
             cancelled = True
-            if self.handle is not None:
+            pending_start = (
+                not startup_completed
+                and self.handle is not None
+                and getattr(self.handle, "start_task", None) is not None
+                and not self.handle.start_task.done()
+            )
+            if self.handle is not None and not pending_start:
                 await self.handle.aclose()
-            if self.pump is not None:
+            if startup_completed and self.pump is not None:
                 await self.pump
         except ExecutorRpcError as error:
             execution_error = error
@@ -348,15 +425,29 @@ class ExecutorCommandRunner:
             if not startup_completed and self.pump is not None:
                 self.pump.cancel()
                 await asyncio.gather(self.pump, return_exceptions=True)
+            pending_remote_start = (
+                not startup_completed
+                and self.handle is not None
+                and getattr(self.handle, "start_task", None) is not None
+                and not self.handle.start_task.done()
+                and hasattr(getattr(self.handle, "client", None), "retain_cleanup")
+            )
             try:
                 try:
-                    close_completed = await self.cleanup()
-                    if not close_completed and execution_error is not None:
-                        execution_error.cleanup_pending = True
-                        execution_error.cleanup_reason = "executor_process_close_unconfirmed"
-                        if self.process_cleanup_failure:
-                            execution_error.cleanup_failure = self.process_cleanup_failure
-                            execution_error.add_note(self.process_cleanup_failure)
+                    if pending_remote_start:
+                        self.handle.client.retain_cleanup(self.cleanup())
+                        close_completed = False
+                        if execution_error is not None:
+                            execution_error.cleanup_pending = True
+                            execution_error.cleanup_reason = "executor_process_close_unconfirmed"
+                    else:
+                        close_completed = await self.cleanup()
+                        if not close_completed and execution_error is not None:
+                            execution_error.cleanup_pending = True
+                            execution_error.cleanup_reason = "executor_process_close_unconfirmed"
+                            if self.process_cleanup_failure:
+                                execution_error.cleanup_failure = self.process_cleanup_failure
+                                execution_error.add_note(self.process_cleanup_failure)
                 except Exception as error:
                     if execution_error is not None and error is not execution_error:
                         error = ExceptionGroup(f"{execution_error}; executor cleanup also reported errors", [execution_error, error])

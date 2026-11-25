@@ -114,3 +114,136 @@ def test_lookalike_does_not_inherit_default_or_ultra_mapping_but_keeps_context_m
     assert reasoning_effort_wire_map("global.openai.gpt-6.1-sol") == {"ultra": "xhigh"}
     assert normalize_reasoning_effort("global.openai.gpt-6.1-sol", "responses", "") == "low"
     assert normalize_reasoning_effort("gpt-6.1-sol", "responses", "", (), "bogus") == "low"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wire_api", ["responses", "chat"])
+@pytest.mark.parametrize("entry_mode", ["policy_off", "cold_off"])
+async def test_openai_explicit_off_does_not_reactivate_declared_default(wire_api, entry_mode):
+    from backend.llm.capabilities import capabilities_from_openai_settings
+    from backend.llm.model_selection import apply_model_thinking_level
+    from backend.llm.provider_contracts import ModelDefinition
+
+    requests = []
+
+    async def respond(request):
+        requests.append(json.loads(request.content))
+        if wire_api == "responses":
+            event = {
+                "type": "response.completed",
+                "response": {
+                    "id": "fixture",
+                    "status": "completed",
+                    "model": "custom-model",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "Done", "annotations": []}],
+                        }
+                    ],
+                },
+            }
+        else:
+            event = {
+                "id": "fixture",
+                "object": "chat.completion.chunk",
+                "model": "custom-model",
+                "choices": [{"index": 0, "delta": {"content": "Done"}, "finish_reason": "stop"}],
+            }
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=("data: " + json.dumps(event) + "\n\ndata: [DONE]\n\n").encode(),
+        )
+
+    model_def = ModelDefinition(
+        provider="custom",
+        id="custom-model",
+        name="Custom Model",
+        api="openai-responses" if wire_api == "responses" else "openai-completions",
+        base_url="https://example.test/v1",
+        reasoning=True,
+        reasoning_effort_levels=("off", "low", "high"),
+        default_reasoning_effort="low",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        settings = LLMSettings(
+            api_key="fixture",
+            provider="custom",
+            base_url="https://example.test/v1",
+            model="custom-model",
+            wire_api=wire_api,
+            reasoning_effort="low" if entry_mode == "policy_off" else "off",
+            reasoning_effort_levels=("off", "low", "high"),
+            default_reasoning_effort="low",
+        )
+        caps = capabilities_from_openai_settings(
+            LLMSettings(
+                api_key="fixture",
+                provider="custom",
+                base_url="https://example.test/v1",
+                model="custom-model",
+                wire_api=wire_api,
+                reasoning_effort="off",
+                reasoning_effort_levels=("off", "low", "high"),
+                default_reasoning_effort="low",
+            ),
+            provider="custom",
+        )
+        assert caps.effective_reasoning_effort == "off"
+        assert caps.wire_reasoning_effort == ""
+
+        adapter = OpenAIAdapter(settings, http_client=client)
+        if entry_mode == "policy_off":
+            apply_model_thinking_level(adapter, model_def, "off")
+        try:
+            _ = [event async for event in adapter.stream_chat([LLMMessage(role="user", content="stream off")])]
+            assert await adapter.simple_chat([LLMMessage(role="user", content="simple off")]) == "Done"
+            apply_model_thinking_level(adapter, model_def, "high")
+            _ = [event async for event in adapter.stream_chat([LLMMessage(role="user", content="stream high")])]
+        finally:
+            await adapter.aclose()
+
+        # Model explicitly supporting "none" maps off -> "none"; unset still uses default "low".
+        none_model = ModelDefinition(
+            provider="custom",
+            id="custom-model",
+            name="Custom Model",
+            api=model_def.api,
+            base_url="https://example.test/v1",
+            reasoning=True,
+            reasoning_effort_levels=("off", "none", "low", "high"),
+            default_reasoning_effort="low",
+        )
+        none_adapter = OpenAIAdapter(
+            LLMSettings(
+                api_key="fixture",
+                provider="custom",
+                base_url="https://example.test/v1",
+                model="custom-model",
+                wire_api=wire_api,
+                reasoning_effort="",
+                reasoning_effort_levels=("off", "none", "low", "high"),
+                default_reasoning_effort="low",
+            ),
+            http_client=client,
+        )
+        try:
+            _ = [event async for event in none_adapter.stream_chat([LLMMessage(role="user", content="unset default")])]
+            apply_model_thinking_level(none_adapter, none_model, "off")
+            _ = [event async for event in none_adapter.stream_chat([LLMMessage(role="user", content="explicit none")])]
+        finally:
+            await none_adapter.aclose()
+
+    def effort_of(payload):
+        return payload.get("reasoning", {}).get("effort") if wire_api == "responses" else payload.get("reasoning_effort")
+
+    assert len(requests) == 5
+    assert effort_of(requests[0]) is None
+    assert effort_of(requests[1]) is None
+    assert effort_of(requests[2]) == "high"
+    assert effort_of(requests[3]) == "low"
+    assert effort_of(requests[4]) == "none"
