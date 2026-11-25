@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from backend.agent.context import ContextBuilder
 from backend.agent.tool_execution import _force_artifact_for_oversized_tool_result
 from backend.artifact.store import ArtifactStore
@@ -92,3 +94,96 @@ def test_artifact_backed_tool_result_keeps_pi_preview_without_double_persistence
     assert not model_content.startswith("<persisted-output>")
     assert artifact_result.artifact_id in model_content
     assert "0100:" in model_content
+    assert "--- artifact preview ---" in model_content
+
+
+@pytest.mark.asyncio
+async def test_read_file_truncation_avoids_duplicate_preview_in_history_and_cold_restore(tmp_path) -> None:
+    from backend.agent.environment_runtime import resolve_environment_config, thread_environment_defaults
+    from backend.agent.environment_selection import TurnEnvironmentRequest, TurnEnvironmentSelection, ThreadEnvironments
+    from backend.agent.run_context import RunContext
+    from backend.agent.state import AgentState
+    from backend.config_layers import ConfigLayerStack
+    from backend.environments import EnvironmentManager
+    from backend.tests.test_environments import configure
+    from backend.tools.read_file import ReadFileTool
+    from backend.workspace.executor_local import LocalExecutionEnvironmentBackend
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    lines = [f"LINE_{idx:04d} audit boundary data" for idx in range(1, 2501)]
+    (workspace / "long_lines.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (workspace / "byte_heavy.txt").write_text("\n".join("B" * 200 for _ in range(400)), encoding="utf-8")
+    (workspace / "giant_single.txt").write_text("X" * 60_000, encoding="utf-8")
+    (workspace / "short.txt").write_text("short one\nshort two\n", encoding="utf-8")
+
+    store = ArtifactStore(storage_dir=tmp_path / "artifacts")
+    tool = ReadFileTool(store)
+    ctx = ToolExecutionContext(permission=PermissionContext(), workspace_root=workspace)
+
+    # 1. Local ReadFileTool on 2500 lines
+    res = await tool.execute({"file_path": "long_lines.txt"}, ctx)
+    assert not res.is_error and res.artifact_id and res.artifact_preview
+    builder = ContextBuilder(workspace_root=workspace)
+    builder.append_assistant_tool_calls([
+        ToolCallEvent(id="call-local-long", name="read_file", arguments={"file_path": "long_lines.txt"}),
+    ])
+    builder.append_tool_result("call-local-long", "read_file", res, workspace_root=workspace)
+    model_text = str(builder._history[-1].content or "")
+    assert model_text.count("LINE_0001 audit boundary data") == 1
+    assert model_text.count("LINE_1312 audit boundary data") == 1
+    assert "--- artifact preview ---" not in model_text
+    assert "content_hash:" in model_text
+    assert store.get(res.artifact_id) == (workspace / "long_lines.txt").read_text(encoding="utf-8")
+
+    # Cold restore keeps the deduplicated single preview
+    cold = ContextBuilder(workspace_root=workspace)
+    cold.load_snapshot(builder.export_snapshot())
+    rendered = cold._render_prompt_messages(AgentState(user_message="check", workspace_root=workspace), workspace)
+    cold_tool = next(m for m in rendered if m.tool_call_id == "call-local-long")
+    assert cold_tool.content.count("LINE_0001 audit boundary data") == 1
+    assert "--- artifact preview ---" not in cold_tool.content
+
+    # Byte truncation, single giant line, and short file
+    res_bytes = await tool.execute({"file_path": "byte_heavy.txt"}, ctx)
+    bytes_ctx_str = res_bytes.to_context_string()
+    assert res_bytes.artifact_id
+    assert "--- artifact preview ---" not in bytes_ctx_str
+    assert len(bytes_ctx_str.encode("utf-8")) < 60_000
+    assert bytes_ctx_str.count("     1→" + ("B" * 200)) == 1
+    res_single = await tool.execute({"file_path": "giant_single.txt"}, ctx)
+    assert "exceeds" in res_single.to_context_string() and "--- artifact preview ---" not in res_single.to_context_string()
+    res_short = await tool.execute({"file_path": "short.txt"}, ctx)
+    assert not res_short.artifact_id and res_short.to_context_string().count("short one") == 1
+
+    # 2. Executor ReadFileTool path via local ExecutionEnvironment
+    config_dir = tmp_path / "envcfg"
+    config_dir.mkdir()
+    configure(config_dir, [], default="local", include_local=True)
+    manager = EnvironmentManager(config_dir, local_backend=LocalExecutionEnvironmentBackend())
+    stack = ConfigLayerStack(layers=())
+    perm = PermissionContext(mode="bypass", sandbox_mode="danger-full-access", workspace_root=workspace)
+    owner = ThreadEnvironments(manager, thread_environment_defaults(perm, stack), resolve_config=resolve_environment_config)
+    await owner.update_selections((TurnEnvironmentSelection.from_request(TurnEnvironmentRequest("local", workspace.as_uri(), (workspace.as_uri(),))),))
+    snapshot = await owner.snapshot()
+    try:
+        exec_env = snapshot.primary()
+        exec_ctx = ToolExecutionContext(
+            permission=PermissionContext(mode="bypass", sandbox_mode="danger-full-access", workspace_root=workspace,
+                                         environment_scope=exec_env.permission_scope),
+            run_context=RunContext(turn_environments=snapshot),
+            turn_environment=exec_env,
+            workspace_root=workspace,
+        )
+        exec_res = await tool.execute({"file_path": "long_lines.txt"}, exec_ctx)
+        assert not exec_res.is_error and exec_res.artifact_id and exec_res.artifact_preview
+        exec_ctx_str = exec_res.to_context_string()
+        assert exec_ctx_str.count("LINE_0001 audit boundary data") == 1
+        assert "--- artifact preview ---" not in exec_ctx_str
+        assert "content_hash:" in exec_ctx_str
+        exec_single = await tool.execute({"file_path": "giant_single.txt"}, exec_ctx)
+        assert "exceeds" in exec_single.to_context_string() and "--- artifact preview ---" not in exec_single.to_context_string()
+    finally:
+        await snapshot.aclose()
+        await owner.aclose()
+        await manager.close()

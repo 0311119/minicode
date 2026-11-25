@@ -5216,13 +5216,17 @@ class SessionAgentRunnerMixin:
                 if consumed_steer is not None
                 else user_message
             )
-            from backend.agent.turn_input import ScheduledInputCommand
+            from backend.agent.turn_input import RealtimeDelegationCommand, ScheduledInputCommand
 
             host_input = (consumed_steer.original_command if consumed_steer is not None
                 else run_context.initial_scheduled_input)
             admitted_input = consumed_steer.original_command.data if consumed_steer is not None else run_metadata
             source_key = "_submitted_content" if consumed_steer is not None else "submitted_content"
-            public_admitted_content = host_input.public_content if isinstance(host_input, ScheduledInputCommand) else admitted_content
+            public_admitted_content = (
+                host_input.public_content
+                if isinstance(host_input, (ScheduledInputCommand, RealtimeDelegationCommand))
+                else admitted_content
+            )
             if "_app_turn_input" in admitted_input:
                 public_admitted_content = admitted_input[source_key]
             admitted_client_command_id = str(

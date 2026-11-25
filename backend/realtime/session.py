@@ -6,8 +6,9 @@ from dataclasses import replace
 from datetime import datetime, timezone
 
 from backend.agent.message import AgentEvent, UserCommand
+from backend.agent.turn_input import RealtimeDelegationCommand
 from backend.config import load_config
-from backend.realtime.protocol import Start
+from backend.realtime.protocol import Start, handoff_delegation_fragment
 from backend.realtime.runtime import RealtimeRuntime
 from backend.realtime.transport import RealtimeConfig
 
@@ -143,14 +144,27 @@ async def start_runtime(session, params: Start, *, desktop_voice=None):
 
     async def delegate(prompt, delegation):
         running = session.running_agent_task_for(conversation_id)
-        data = {"conversation_id": conversation_id, "content": prompt,
-            "assistant_message_id": delegation.assistant_message_id, "user_message_id": delegation.user_message_id}
+        wrapped = handoff_delegation_fragment(prompt, delegation.transcript_delta)
+        data = {
+            "conversation_id": conversation_id,
+            "content": wrapped,
+            "assistant_message_id": delegation.assistant_message_id,
+            "user_message_id": delegation.user_message_id,
+        }
+        steered = running is not None
         if running is not None:
             state = session._conversation_streams[conversation_id]
             data.update(streaming_behavior="steer", expected_turn_id=state["turn_id"])
             delegation.turn_id = state["turn_id"]
         with session.event_outbox.bind_client_command("", ""), session.event_outbox.bind_connection_generation(None):
-            await session.command_dispatcher._handle_command(UserCommand(type="user_message", data=data))
+            await session.command_dispatcher._handle_command(
+                RealtimeDelegationCommand(type="user_message", data=data, public_content=prompt)
+            )
+        if not steered and delegation.turn_id is None:
+            stream_state = session._conversation_streams.get(conversation_id)
+            if isinstance(stream_state, dict) and stream_state.get("turn_id"):
+                delegation.turn_id = stream_state["turn_id"]
+        return steered
 
     async def record_tail(text, identity):
         from backend.agent.context import ContextBuilder

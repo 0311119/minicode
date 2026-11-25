@@ -28,7 +28,7 @@ from uuid import uuid4
 from filelock import FileLock, Timeout
 
 from backend.agent.message import UserCommand
-from backend.agent.turn_input import ScheduledInputCommand
+from backend.agent.turn_input import RealtimeDelegationCommand, ScheduledInputCommand
 from backend.atomic_io import atomic_write_text, canonical_file_path_key, file_mutation_locks
 from backend.ws.client_command_log import CLIENT_COMMAND_DEDUP_MAX_AGE_SECONDS, RECENT_CLIENT_COMMAND_IDS_MAX, _clean_command_id
 
@@ -218,6 +218,8 @@ class DurableUserMessageQueue:
                 "turn_trigger": command.turn_trigger, "public_content": command.public_content,
                 "task_id": command.task_id, "scheduled_run_id": command.scheduled_run_id,
             }
+        elif isinstance(command, RealtimeDelegationCommand):
+            result["host_realtime_delegation"] = {"public_content": command.public_content}
         return result
 
     @staticmethod
@@ -230,6 +232,9 @@ class DurableUserMessageQueue:
         host_input = payload.get("host_scheduled_input")
         if host_input is not None:
             return ScheduledInputCommand(type="user_message", data=dict(data), **host_input)
+        realtime_input = payload.get("host_realtime_delegation")
+        if realtime_input is not None:
+            return RealtimeDelegationCommand(type="user_message", data=dict(data), **realtime_input)
         return UserCommand(type="user_message", data=dict(data))
 
     @staticmethod

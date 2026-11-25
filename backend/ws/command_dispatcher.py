@@ -1823,11 +1823,17 @@ class SessionCommandDispatcher:
                 for key in ("primary_file", "active_tab_path")
                 if str(command.data.get(key) or "").strip()
             }
-            from backend.agent.turn_input import ScheduledInputCommand, user_input_origin_from_trigger
+            from backend.agent.turn_input import (
+                RealtimeDelegationCommand,
+                ScheduledInputCommand,
+                user_input_origin_from_trigger,
+            )
 
             if isinstance(command, ScheduledInputCommand):
                 message_metadata["input_origin"] = user_input_origin_from_trigger(command.turn_trigger)
                 message_metadata["_source_responses_metadata"] = {"turn_trigger": command.turn_trigger}
+                message_metadata["_host_scheduled_input"] = command
+            elif isinstance(command, RealtimeDelegationCommand):
                 message_metadata["_host_scheduled_input"] = command
             elif editing_user_message:
                 message_metadata["_source_responses_metadata"] = {"turn_trigger": "edit_user_message"}

@@ -26,6 +26,9 @@ class Delegation:
     final_sent: bool = False
     final_text: str = ""
     final_item_id: str = ""
+    transcript_delta: str = ""
+    superseded: bool = False
+    steered: bool = False
 
 
 class RealtimeRuntime:
@@ -54,6 +57,9 @@ class RealtimeRuntime:
         self.last_user_item_id = ""
         self.last_handoff_user_item_id = ""
         self.transcript_tail: list[dict] = []
+        self.active_handoff_id: str | None = None
+        self._promoted_items: set[tuple[str, str]] = set()
+        self._admission_lock = asyncio.Lock()
 
     def launch(self):
         self.active = True
@@ -214,6 +220,22 @@ class RealtimeRuntime:
         else:
             logger.debug("Realtime event type %s has no Source projection", kind)
 
+    def _format_pending_transcript_delta(self) -> tuple[str, set[str]]:
+        captured_ids: set[str] = set()
+        lines: list[str] = []
+        for item in self.transcript_tail:
+            item_id = item.get("id")
+            if item_id:
+                captured_ids.add(item_id)
+            text = str(item.get("text") or "").strip()
+            if text:
+                lines.append(f"{item['role']}: {text}")
+        for role, item in self.transcripts.items():
+            text = str(item.get("text") or "").strip()
+            if text and item.get("id") not in captured_ids:
+                lines.append(f"{role}: {text}")
+        return "\n".join(lines), captured_ids
+
     async def _handoff(self, identity: str, prompt: str, original: dict):
         if any(item.identity == identity for item in self.delegations):
             return
@@ -223,15 +245,68 @@ class RealtimeRuntime:
             return
         user_item = self.transcripts.get("user")
         user_id = user_item["id"] if user_item is not None else self.last_user_item_id
-        delegation = Delegation(identity, "assistant_" + str(new_uuid7()), user_id or "user_" + str(new_uuid7()))
+        transcript_delta, captured_ids = self._format_pending_transcript_delta()
+        delegation = Delegation(
+            identity,
+            "assistant_" + str(new_uuid7()),
+            user_id or "user_" + str(new_uuid7()),
+            transcript_delta=transcript_delta,
+        )
         self.last_handoff_user_item_id = user_id
         self.delegations.append(delegation)
-        self.transcript_tail.clear()
-        self._admit(prompt, delegation)
+        self._admit(prompt, delegation, captured_ids)
 
-    def _admit(self, prompt, delegation):
+    def _admit(self, prompt, delegation, captured_ids=None):
+        captured = set(captured_ids or ())
+
         async def admit():
-            await self.delegate(prompt, delegation)
+            async with self._admission_lock:
+                steered_result = await self.delegate(prompt, delegation)
+                if captured:
+                    self.transcript_tail = [item for item in self.transcript_tail if item.get("id") not in captured]
+                existing_active = next(
+                    (
+                        item
+                        for item in self.delegations
+                        if item.identity == self.active_handoff_id
+                        and item is not delegation
+                        and not item.final_sent
+                        and not item.superseded
+                    ),
+                    None,
+                )
+                if existing_active is None:
+                    existing_active = next(
+                        (
+                            item
+                            for item in self.delegations
+                            if item is not delegation
+                            and not item.final_sent
+                            and not item.superseded
+                            and (
+                                bool(steered_result)
+                                or (delegation.turn_id is not None and item.turn_id == delegation.turn_id)
+                            )
+                        ),
+                        None,
+                    )
+                if existing_active is not None and (
+                    bool(steered_result)
+                    or (delegation.turn_id is not None and existing_active.turn_id == delegation.turn_id)
+                ):
+                    if self.connection.version == "v2":
+                        delegation.steered = True
+                        delegation.final_sent = True
+                        self.active_handoff_id = existing_active.identity
+                        async with self.write_lock:
+                            await self.connection.acknowledge_steer(delegation.identity)
+                    else:
+                        existing_active.superseded = True
+                        existing_active.final_sent = True
+                        self.active_handoff_id = delegation.identity
+                else:
+                    self.active_handoff_id = delegation.identity
+
         task = asyncio.create_task(admit(), name=f"realtime-delegation:{delegation.identity}")
         self.track_admission(task)
         self.admissions.add(task)
@@ -248,33 +323,55 @@ class RealtimeRuntime:
         message_id = str(data.get("message_id") or data.get("assistant_message_id") or "")
         turn_id = str(data.get("turn_id") or data.get("run_id") or "")
         for delegation in self.delegations:
-            if delegation.final_sent:
-                continue
-            if message_id == delegation.assistant_message_id and turn_id:
+            if not delegation.final_sent and not delegation.superseded and message_id == delegation.assistant_message_id and turn_id:
                 delegation.turn_id = turn_id
-            if delegation.turn_id is None or turn_id != delegation.turn_id:
-                continue
-            if kind == "agent_message.delta" and data.get("source") == "commentary":
-                text = str(data.get("delta") or data.get("content") or "")
-                if text:
-                    async with self.write_lock:
-                        await self.connection.handoff(delegation.identity, text, final=False)
-            elif kind == "agent.progress" and self.params.backend_reasoning_status and self.connection.version == "v3":
-                text = str(data.get("message") or "").encode("utf-8")[:256].decode("utf-8", errors="ignore")
-                if text:
-                    await self.connection.send({"type": "delegation.context.append", "delegation_item_id": delegation.identity,
-                        "channel": "commentary", "content": [{"type": "input_text", "text": "[STATUS] " + text}]})
-            elif kind == "item.completed" and item.get("type") == "agent_message" and item.get("source") in FINAL_TEXT_SOURCES:
-                text = str(item.get("text") or "")
-                if text:
-                    delegation.final_text, delegation.final_item_id = text, item["id"]
-            elif kind == "done" and data.get("status") in {"completed", "partial"}:
-                if delegation.final_text:
-                    delegation.final_sent = True
-                    async with self.write_lock:
-                        await self.connection.handoff(delegation.identity, delegation.final_text, final=True)
+
+        candidates = [
+            delegation
+            for delegation in self.delegations
+            if not delegation.final_sent
+            and not delegation.superseded
+            and delegation.turn_id is not None
+            and turn_id == delegation.turn_id
+        ]
+        if not candidates:
+            return
+        active_candidate = next((d for d in candidates if d.identity == self.active_handoff_id), None)
+        delegation = active_candidate or candidates[-1]
+        if self.connection.version == "v2" and self.active_handoff_id and delegation.identity != self.active_handoff_id:
+            return
+
+        if kind == "agent_message.delta" and data.get("source") == "commentary":
+            text = str(data.get("delta") or data.get("content") or "")
+            if text:
+                async with self.write_lock:
+                    await self.connection.handoff(delegation.identity, text, final=False)
+        elif kind == "agent.progress" and self.params.backend_reasoning_status and self.connection.version == "v3":
+            text = str(data.get("message") or "").encode("utf-8")[:256].decode("utf-8", errors="ignore")
+            if text:
+                await self.connection.send({"type": "delegation.context.append", "delegation_item_id": delegation.identity,
+                    "channel": "commentary", "content": [{"type": "input_text", "text": "[STATUS] " + text}]})
+        elif kind == "item.completed" and item.get("type") == "agent_message" and item.get("source") in FINAL_TEXT_SOURCES:
+            text = str(item.get("text") or "")
+            if text:
+                delegation.final_text, delegation.final_item_id = text, item["id"]
+        elif kind == "done":
+            status = data.get("status")
+            if status in {"completed", "partial"} and delegation.final_text:
+                delegation.final_sent = True
+                if self.active_handoff_id == delegation.identity:
+                    self.active_handoff_id = None
+                async with self.write_lock:
+                    await self.connection.handoff(delegation.identity, delegation.final_text, final=True)
+                promoted_key = (turn_id, delegation.final_item_id)
+                if promoted_key not in self._promoted_items:
+                    self._promoted_items.add(promoted_key)
                     await self._item(self._record("bemItemPromoted", turnId=turn_id,
                         itemId=delegation.final_item_id, presentation={"type": "wholeItem"}))
+            elif status is not None:
+                delegation.final_sent = True
+                if self.active_handoff_id == delegation.identity:
+                    self.active_handoff_id = None
 
     async def append_audio(self, audio):
         if not self.started or not self.active:

@@ -363,3 +363,34 @@ def test_apply_patch_validate_input_requires_patch():
     assert tool.validate_input({}) != ""
     assert tool.validate_input({"patch": ""}) != ""
     assert tool.validate_input({"patch": "*** Begin Patch\n*** End Patch"}) == ""
+
+
+@pytest.mark.asyncio
+async def test_executor_diff_preview_propagates_disconnect_and_suppresses_patch_errors(monkeypatch, tmp_path):
+    from backend.environments.errors import ExecutorDisconnected
+    from backend.workspace import executor_tool_io
+
+    class _FakeService:
+        def __init__(self, _ctx):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(executor_tool_io, "ExecutorWorkspaceService", _FakeService)
+
+    async def raise_patch_error(_service, _patch):
+        raise ApplyPatchError("Update File 'missing.txt': file does not exist.")
+
+    monkeypatch.setattr(executor_tool_io, "plan_executor_patch", raise_patch_error)
+    assert await executor_tool_io.generate_executor_tool_diff("apply_patch", {"patch": "*** Begin Patch\n*** End Patch"}, None) is None
+
+    async def raise_disconnect(_service, _patch):
+        raise ExecutorDisconnected("lost peer")
+
+    monkeypatch.setattr(executor_tool_io, "plan_executor_patch", raise_disconnect)
+    with pytest.raises(ExecutorDisconnected):
+        await executor_tool_io.generate_executor_tool_diff("apply_patch", {"patch": "*** Begin Patch\n*** End Patch"}, None)

@@ -10,10 +10,16 @@ from pathspec.gitignore import GitIgnoreSpec
 from io import IncrementalNewlineDecoder, StringIO
 from itertools import islice
 
+from backend.async_cleanup import to_thread_cancel_safe
 from backend.atomic_io import normalize_text_newlines, preserve_text_line_endings
-from backend.environments.errors import ExecutorError
+from backend.environments.errors import ExecutorError, ExecutorRpcError
 from backend.permissions.review import build_structured_diff_payload, generate_unified_diff
 from backend.tools.base import ToolResult, truncate_text_head
+from backend.tools.view_image import (
+    VIEW_IMAGE_UNSUPPORTED_MESSAGE,
+    context_supports_image_inputs,
+    verify_and_classify_image,
+)
 from backend.tools.file_tools_common import (
     MAX_FILE_READ_BYTES, READ_FILE_MAX_BYTES, READ_FILE_MAX_LINES, _add_line_numbers,
     _generate_limited_unified_diff,
@@ -75,8 +81,14 @@ async def executor_read_file(tool, args: dict, context) -> ToolResult:
                 raw = await service.read_bytes(path)
                 suffix = path.suffix.lower()
                 if suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
-                    media_type = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}[suffix]
-                    return ToolResult(content=f"Image {file_path} ({suffix.lstrip('.')}, {len(raw) // 1024}KB).",
+                    if not context_supports_image_inputs(context):
+                        return tool._error_result(VIEW_IMAGE_UNSUPPORTED_MESSAGE)
+                    media_type = await to_thread_cancel_safe(
+                        verify_and_classify_image,
+                        raw,
+                        fallback_path=path.native,
+                    )
+                    return ToolResult(content=f"Image {file_path} ({media_type}, {len(raw) // 1024}KB).",
                                       images=[{"media_type": media_type, "data": base64.b64encode(raw).decode("ascii")}])
                 if suffix == ".pdf":
                     import fitz
@@ -106,7 +118,28 @@ async def executor_read_file(tool, args: dict, context) -> ToolResult:
             if not bounded.truncated:
                 return tool._success_result(numbered + "\n\n" + "\n".join(labels))
             artifact_id = tool._artifact_store.save(content=content, source=f"read_file({file_path})", type="text")
-            preview = bounded.content + f"\n\n[Full content available via read_artifact('{artifact_id}').]"
+            returned_start = start if focused else 1
+            if bounded.first_line_exceeds_limit:
+                preview = (
+                    f"[Line {returned_start} exceeds {READ_FILE_MAX_BYTES} byte limit. "
+                    f"Use read_artifact('{artifact_id}') or a focused start_line/end_line read.]"
+                )
+            else:
+                preview = bounded.content
+                end_line_shown = returned_start + bounded.output_lines - 1
+                next_offset = end_line_shown + 1
+                total_label = (returned_start + len(content.splitlines()) - 1) if content.splitlines() else returned_start
+                if bounded.truncated_by == "lines":
+                    preview += (
+                        f"\n\n[Showing lines {returned_start}-{end_line_shown} of {total_label}. "
+                        f"Use start_line={next_offset} to continue.]"
+                    )
+                else:
+                    preview += (
+                        f"\n\n[Showing lines {returned_start}-{end_line_shown} of {total_label} "
+                        f"({READ_FILE_MAX_BYTES} byte limit). Use start_line={next_offset} to continue.]"
+                    )
+            preview += f"\n\n[Full content available via read_artifact('{artifact_id}').]"
             return tool._success_result(preview + "\n\n" + "\n".join(labels), artifact_id=artifact_id, artifact_preview=preview)
     except (OSError, ValueError, ExecutorError, ImportError) as error:
         return tool._error_result(f"Failed to read file {file_path}: {error}")
@@ -175,24 +208,31 @@ async def generate_executor_tool_diff(tool_name: str, args: dict, context) -> di
     if tool_name not in {"write_file", "edit_file", "apply_patch"}:
         return None
     async with ExecutorWorkspaceService(context) as service:
-        if tool_name == "apply_patch":
-            plans, expected = await plan_executor_patch(service, args["patch"])
-            args["_expected_hashes"] = expected
-            return executor_changes_diff(service, plans)
-        path = service.resolve(args.get("file_path") or args.get("path") or "")
-        previous = await _current_text(service, path)
-        # Preserve the actual read-time guard. Reading for approval does not
-        # silently bless a file the model has not read or a stale earlier read.
-        args["expected_hash"] = executor_read_hash(context, path.uri) or ""
-        if tool_name == "write_file":
-            updated = args["content"]
-        else:
-            from backend.tools.edit_file import prepare_edit_content
+        try:
+            if tool_name == "apply_patch":
+                plans, expected = await plan_executor_patch(service, args["patch"])
+                args["_expected_hashes"] = expected
+                return executor_changes_diff(service, plans)
+            path = service.resolve(args.get("file_path") or args.get("path") or "")
+            previous = await _current_text(service, path)
+            # Preserve the actual read-time guard. Reading for approval does not
+            # silently bless a file the model has not read or a stale earlier read.
+            args["expected_hash"] = executor_read_hash(context, path.uri) or ""
+            if tool_name == "write_file":
+                updated = args["content"]
+            else:
+                from backend.tools.edit_file import prepare_edit_content
 
-            if previous is None:
-                raise FileNotFoundError(path.uri)
-            updated, _ = prepare_edit_content(previous, args["old_string"], args["new_string"],
-                file_path=service.display(path), replace_all=args.get("replace_all", False))
+                if previous is None:
+                    raise FileNotFoundError(path.uri)
+                updated, _ = prepare_edit_content(previous, args["old_string"], args["new_string"],
+                    file_path=service.display(path), replace_all=args.get("replace_all", False))
+        except (OSError, ValueError, ExecutorRpcError):
+            # Expected validation, filesystem, or RPC file-check errors belong
+            # to tool execution so the model receives an actionable error result
+            # instead of aborting the turn. Protocol disconnects/closed/cancellations
+            # continue propagating untouched.
+            return None
         display = service.display(path)
         patch = generate_unified_diff(display, previous or "", updated)
         payload = build_structured_diff_payload(display, patch, status="added" if previous is None else "modified",

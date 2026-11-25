@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+import hashlib
 import html
 import inspect
 import json
@@ -79,6 +81,49 @@ if TYPE_CHECKING:
     from backend.permissions.context import ToolExecutionContext
 
 logger = logging.getLogger(__name__)
+
+_SANITIZED_IMAGE_CACHE: OrderedDict[tuple[str, str], bool] = OrderedDict()
+_SANITIZED_IMAGE_CACHE_MAX = 512
+
+
+def _is_valid_prompt_image_entry(image: Any) -> bool:
+    if not isinstance(image, dict):
+        return False
+    raw_data = image.get("data")
+    if not isinstance(raw_data, str) or not raw_data.strip():
+        return False
+    media_type = str(image.get("media_type") or "").strip().lower()
+    digest = hashlib.sha256(raw_data.encode("utf-8", errors="ignore")).hexdigest()
+    key = (media_type, digest)
+    cached = _SANITIZED_IMAGE_CACHE.get(key)
+    if cached is not None:
+        _SANITIZED_IMAGE_CACHE.move_to_end(key)
+        return cached
+    import base64
+    from backend.tools.view_image import verify_and_classify_image
+
+    valid = False
+    try:
+        decoded = base64.b64decode(raw_data, validate=True)
+        verify_and_classify_image(decoded)
+        valid = True
+    except Exception:
+        valid = False
+    _SANITIZED_IMAGE_CACHE[key] = valid
+    if len(_SANITIZED_IMAGE_CACHE) > _SANITIZED_IMAGE_CACHE_MAX:
+        _SANITIZED_IMAGE_CACHE.popitem(last=False)
+    return valid
+
+
+def _sanitize_prompt_images(images: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    valid: list[dict[str, Any]] = []
+    dropped = 0
+    for image in images:
+        if _is_valid_prompt_image_entry(image):
+            valid.append(image)
+        else:
+            dropped += 1
+    return valid, dropped
 
 # ContextBuilder owns model history and its projection, while plan ownership,
 # UI state and task provenance belong to the enclosing conversation.
@@ -1751,6 +1796,15 @@ class ContextBuilder:
                         )
                 plan = replace(plan, inlined_texts=inlined_texts, text_hints=hints)
                 message = replace(message, documents=[], content=self._with_attachment_text_fallback(message.content, plan))
+            if message.images and supports_images:
+                valid_images, dropped_invalid = _sanitize_prompt_images(message.images)
+                if dropped_invalid:
+                    note = "[omitted invalid image: image could not be decoded as a supported image]"
+                    message = replace(
+                        message,
+                        images=valid_images,
+                        content=(message.content + "\n\n" + note) if message.content else note,
+                    )
             if message.images and not supports_images:
                 # Keep canonical pixels/refs in history. Like Codex for_prompt,
                 # unsupported media is omitted only from this model's request.

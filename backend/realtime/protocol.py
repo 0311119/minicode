@@ -130,10 +130,33 @@ def text_message(version: str, text: str, role: str) -> dict:
         "content": [{"type": "output_text" if role == "assistant" else "input_text", "text": text}]}}
 
 
+def _bound_xml_field(text: str, *, limit: int = 4096) -> str:
+    raw = str(text or "")
+    escaped_full = escape(raw, quote=False)
+    if len(escaped_full.encode("utf-8")) <= limit:
+        return escaped_full
+    ellipsis = "…"
+    budget = max(0, limit - len(ellipsis.encode("utf-8")))
+    kept: list[str] = []
+    used = 0
+    for ch in reversed(raw):
+        width = len(escape(ch, quote=False).encode("utf-8"))
+        if used + width > budget:
+            break
+        kept.append(ch)
+        used += width
+    return escape(ellipsis + "".join(reversed(kept)), quote=False)
+
+
 def transcript_tail_fragment(transcript: str) -> str:
     instruction = "The user just ended their realtime session. Here is the remaining handoff/transcript tail. You probably do not have to do anything; acknowledge the handoff unless the transcript itself asks for something."
-    escaped = escape(transcript, quote=False).encode("utf-8")
-    if len(escaped) > 4096:
-        escaped = "…".encode() + escaped[-4093:].decode("utf-8", errors="ignore").encode()
-    return ("<realtime_delegation>\n  <source>transcript_tail_flush</source>\n  <input>" + instruction
-        + "</input>\n  <transcript_delta>" + escaped.decode() + "</transcript_delta>\n</realtime_delegation>")
+    return ("<realtime_delegation>\n  <source>transcript_tail_flush</source>\n  <input>" + _bound_xml_field(instruction)
+        + "</input>\n  <transcript_delta>" + _bound_xml_field(transcript) + "</transcript_delta>\n</realtime_delegation>")
+
+
+def handoff_delegation_fragment(prompt: str, transcript: str = "") -> str:
+    lines = ["<realtime_delegation>", f"  <input>{_bound_xml_field(prompt)}</input>"]
+    if str(transcript or "").strip():
+        lines.append(f"  <transcript_delta>{_bound_xml_field(transcript)}</transcript_delta>")
+    lines.append("</realtime_delegation>")
+    return "\n".join(lines)

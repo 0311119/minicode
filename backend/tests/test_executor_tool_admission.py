@@ -371,3 +371,83 @@ def test_environment_identity_is_part_of_authorization_but_raw_arguments_stay_se
     second = FinalExecutableToolRequest.freeze(call, environment_identity={"environment_id": "two", "registration": 2})
     assert first.digest != second.digest and first.arguments_digest == second.arguments_digest
     assert first.matches_arguments(call.arguments) and second.matches_arguments(call.arguments)
+
+
+@pytest.mark.asyncio
+async def test_executor_apply_patch_validation_errors_in_preview_become_model_tool_errors(executor_host):
+    from backend.tools.apply_patch import ApplyPatchTool
+
+    host = executor_host
+    host.registry.register(ApplyPatchTool())
+    (host.workspace / "existing.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    (host.workspace / "blocker").write_text("regular file\n", encoding="utf-8")
+
+    # 1. Missing target file in Update File alongside an Add File that must not be written
+    missing_patch = (
+        "*** Begin Patch\n"
+        "*** Add File: invalid-should-not-exist.txt\n"
+        "+should not exist\n"
+        "*** Update File: absent.txt\n"
+        "@@\n"
+        "-old\n"
+        "+new\n"
+        "*** End Patch"
+    )
+    _, result, _ = await batch(host, "apply_patch", {"patch": missing_patch})
+    assert result["is_error"], result
+    assert "does not exist" in result["summary"]
+    assert not (host.workspace / "invalid-should-not-exist.txt").exists()
+
+    # 2. Regular file used as parent directory triggers NotADirectoryError during diff preview
+    parent_patch = (
+        "*** Begin Patch\n"
+        "*** Add File: parent-invalid-good.txt\n"
+        "+should not be written\n"
+        "*** Add File: blocker/child.txt\n"
+        "+nested\n"
+        "*** End Patch"
+    )
+    _, result_parent, _ = await batch(host, "apply_patch", {"patch": parent_patch})
+    assert result_parent["is_error"], result_parent
+    assert not (host.workspace / "parent-invalid-good.txt").exists()
+
+    # 3. Hunk mismatch and duplicate target path
+    hunk_mismatch = (
+        "*** Begin Patch\n"
+        "*** Update File: existing.txt\n"
+        "@@\n"
+        "-missing line\n"
+        "+replacement\n"
+        "*** End Patch"
+    )
+    _, result_hunk, _ = await batch(host, "apply_patch", {"patch": hunk_mismatch})
+    assert result_hunk["is_error"], result_hunk
+
+    duplicate_patch = (
+        "*** Begin Patch\n"
+        "*** Update File: existing.txt\n"
+        "@@\n"
+        "-alpha\n"
+        "+alpha1\n"
+        "*** Update File: existing.txt\n"
+        "@@\n"
+        "-beta\n"
+        "+beta1\n"
+        "*** End Patch"
+    )
+    _, result_dup, _ = await batch(host, "apply_patch", {"patch": duplicate_patch})
+    assert result_dup["is_error"], result_dup
+    assert (host.workspace / "existing.txt").read_text(encoding="utf-8") == "alpha\nbeta\n"
+
+    # 4. Control: valid patch in same host succeeds after failed attempts
+    valid_patch = (
+        "*** Begin Patch\n"
+        "*** Update File: existing.txt\n"
+        "@@\n"
+        "-alpha\n"
+        "+gamma\n"
+        "*** End Patch"
+    )
+    _, result_ok, _ = await batch(host, "apply_patch", {"patch": valid_patch})
+    assert not result_ok["is_error"], result_ok
+    assert (host.workspace / "existing.txt").read_text(encoding="utf-8") == "gamma\nbeta\n"

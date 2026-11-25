@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from backend.agent.execution_journal import ExecutionJournal
     from backend.agent.provider_lifecycle import ProviderLifecycleRuntime
     from backend.agent.runtime import AgentRuntime
-    from backend.agent.turn_input import ScheduledInputCommand, TurnInputQueue
+    from backend.agent.turn_input import RealtimeDelegationCommand, ScheduledInputCommand, TurnInputQueue
     from backend.conversations.repository import ConversationRepository
     from backend.hooks.manager import HookManager
     from backend.llm.base import LLMTurnContext
@@ -175,7 +175,7 @@ class RunContext:
     active_final_output_json_schema: dict[str, Any] | None = None
     conversation_revision: int | None = None
     close_turn_inputs: Callable[[], None] | None = None
-    initial_scheduled_input: ScheduledInputCommand | None = None
+    initial_scheduled_input: ScheduledInputCommand | RealtimeDelegationCommand | None = None
     persist_consumed_turn_input: Callable[..., Any] | None = None
     acknowledge_consumed_turn_input: Callable[..., Any] | None = None
     previous_turn_aborted: bool = False

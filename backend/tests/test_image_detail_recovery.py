@@ -225,3 +225,148 @@ async def test_view_image_execution_validation_and_public_projection(tmp_path) -
     assert not guardian_res.is_error
     assert guardian_res.images[0]["detail"] == "original"
     assert guardian_res.images[0]["media_type"] == "image/png"
+
+
+@pytest.mark.asyncio
+async def test_read_file_validates_images_on_local_executor_and_cold_restore(tmp_path) -> None:
+    import base64
+    from io import BytesIO
+    from types import SimpleNamespace
+    from PIL import Image
+    from backend.agent.context import ContextBuilder
+    from backend.agent.state import AgentState
+    from backend.artifact.store import ArtifactStore
+    from backend.llm.base import LLMMessage, ToolCallEvent
+    from backend.llm.capabilities import ProviderCapabilities
+    from backend.permissions.context import PermissionContext, ToolExecutionContext
+    from backend.tools.read_file import ReadFileTool
+    from backend.tools.view_image import VIEW_IMAGE_UNSUPPORTED_MESSAGE, ViewImageTool
+    from backend.workspace.executor_service import uses_executor_io
+
+    png_buf = BytesIO()
+    Image.new("RGB", (6, 6), "red").save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+    jpeg_buf = BytesIO()
+    Image.new("RGB", (6, 6), "blue").save(jpeg_buf, format="JPEG")
+    jpeg_bytes = jpeg_buf.getvalue()
+
+    (tmp_path / "valid.png").write_bytes(png_bytes)
+    (tmp_path / "bad.png").write_text("THIS_IS_NOT_IMAGE", encoding="utf-8")
+    (tmp_path / "empty.png").write_bytes(b"")
+    (tmp_path / "mislabeled.png").write_bytes(jpeg_bytes)
+
+    vision_exec = SimpleNamespace(
+        model_info=SimpleNamespace(input=("text", "image"), supports_image_detail_original=False),
+        config=SimpleNamespace(llm=SimpleNamespace(input_modalities=("text", "image"), supports_image_detail_original=False)),
+    )
+    vision_ctx = ToolExecutionContext(
+        permission=PermissionContext(),
+        workspace_root=tmp_path,
+        model_execution=vision_exec,
+        llm=SimpleNamespace(capabilities=ProviderCapabilities(vision=True)),
+    )
+    no_vision_ctx = ToolExecutionContext(
+        permission=PermissionContext(),
+        workspace_root=tmp_path,
+        llm=SimpleNamespace(capabilities=ProviderCapabilities(vision=False)),
+    )
+
+    assert not uses_executor_io(vision_ctx)
+    reader = ReadFileTool(ArtifactStore(storage_dir=tmp_path / "artifacts"))
+
+    bad_local = await reader.execute({"file_path": "bad.png"}, vision_ctx)
+    assert bad_local.is_error and bad_local.images == []
+    empty_local = await reader.execute({"file_path": "empty.png"}, vision_ctx)
+    assert empty_local.is_error and empty_local.images == []
+    denied_local = await reader.execute({"file_path": "valid.png"}, no_vision_ctx)
+    assert denied_local.is_error and VIEW_IMAGE_UNSUPPORTED_MESSAGE in denied_local.content
+
+    mislabeled_local = await reader.execute({"file_path": "mislabeled.png"}, vision_ctx)
+    assert not mislabeled_local.is_error and mislabeled_local.images[0]["media_type"] == "image/jpeg"
+    with Image.open(BytesIO(base64.b64decode(mislabeled_local.images[0]["data"]))) as im:
+        im.verify()
+
+    ok_local = await reader.execute({"file_path": "valid.png"}, vision_ctx)
+    assert not ok_local.is_error and ok_local.images[0]["media_type"] == "image/png"
+    assert ViewImageTool  # keeps consistency check with view_image contract
+
+    # Executor ReadFileTool path via local ExecutionEnvironment
+    from backend.agent.environment_runtime import resolve_environment_config, thread_environment_defaults
+    from backend.agent.environment_selection import TurnEnvironmentRequest, TurnEnvironmentSelection, ThreadEnvironments
+    from backend.agent.run_context import RunContext
+    from backend.config_layers import ConfigLayerStack
+    from backend.environments import EnvironmentManager
+    from backend.tests.test_environments import configure
+    from backend.workspace.executor_local import LocalExecutionEnvironmentBackend
+
+    config_dir = tmp_path / "execfg"
+    config_dir.mkdir()
+    configure(config_dir, [], default="local", include_local=True)
+    manager = EnvironmentManager(config_dir, local_backend=LocalExecutionEnvironmentBackend())
+    stack = ConfigLayerStack(layers=())
+    base_perm = PermissionContext(mode="bypass", sandbox_mode="danger-full-access", workspace_root=tmp_path)
+    owner = ThreadEnvironments(manager, thread_environment_defaults(base_perm, stack), resolve_config=resolve_environment_config)
+    await owner.update_selections((TurnEnvironmentSelection.from_request(TurnEnvironmentRequest("local", tmp_path.as_uri(), (tmp_path.as_uri(),))),))
+    snapshot = await owner.snapshot()
+    try:
+        exec_env = snapshot.primary()
+        exec_perm = PermissionContext(
+            mode="bypass",
+            sandbox_mode="danger-full-access",
+            workspace_root=tmp_path,
+            environment_scope=exec_env.permission_scope,
+        )
+        exec_vision_ctx = ToolExecutionContext(
+            permission=exec_perm,
+            run_context=RunContext(turn_environments=snapshot),
+            turn_environment=exec_env,
+            workspace_root=tmp_path,
+            model_execution=vision_exec,
+            llm=SimpleNamespace(capabilities=ProviderCapabilities(vision=True)),
+        )
+        exec_no_vision_ctx = ToolExecutionContext(
+            permission=exec_perm,
+            run_context=RunContext(turn_environments=snapshot),
+            turn_environment=exec_env,
+            workspace_root=tmp_path,
+            llm=SimpleNamespace(capabilities=ProviderCapabilities(vision=False)),
+        )
+        assert uses_executor_io(exec_vision_ctx) is True
+        bad_exec = await reader.execute({"file_path": "bad.png"}, exec_vision_ctx)
+        assert bad_exec.is_error and bad_exec.images == []
+        denied_exec = await reader.execute({"file_path": "valid.png"}, exec_no_vision_ctx)
+        assert denied_exec.is_error and VIEW_IMAGE_UNSUPPORTED_MESSAGE in denied_exec.content
+        mislabeled_exec = await reader.execute({"file_path": "mislabeled.png"}, exec_vision_ctx)
+        assert not mislabeled_exec.is_error and mislabeled_exec.images[0]["media_type"] == "image/jpeg"
+        ok_exec = await reader.execute({"file_path": "valid.png"}, exec_vision_ctx)
+        assert not ok_exec.is_error and ok_exec.images[0]["media_type"] == "image/png"
+    finally:
+        await snapshot.aclose()
+        await owner.aclose()
+        await manager.close()
+
+    # Cold-restore defense against corrupted image bytes previously persisted in history
+    corrupted_b64 = base64.b64encode(b"THIS_IS_NOT_IMAGE").decode("ascii")
+    builder = ContextBuilder(workspace_root=tmp_path)
+    builder._llm = SimpleNamespace(capabilities=ProviderCapabilities(vision=True), model_id=lambda: "vision-model")
+    builder.append_assistant_tool_calls([
+        ToolCallEvent(id="call-bad-hist", name="read_file", arguments={"file_path": "valid.png"}),
+    ])
+    builder._history_store.append(LLMMessage(
+        role="tool",
+        tool_call_id="call-bad-hist",
+        name="read_file",
+        content="historical content",
+        images=[
+            {"media_type": "image/png", "data": corrupted_b64},
+            {"media_type": "image/png", "data": base64.b64encode(png_bytes).decode("ascii")},
+        ],
+    ))
+    restored = ContextBuilder(workspace_root=tmp_path)
+    restored._llm = SimpleNamespace(capabilities=ProviderCapabilities(vision=True), model_id=lambda: "vision-model")
+    restored.load_snapshot(builder.export_snapshot())
+    rendered = restored._render_prompt_messages(AgentState(user_message="inspect", workspace_root=tmp_path), tmp_path)
+    tool_msg = next(msg for msg in rendered if msg.tool_call_id == "call-bad-hist")
+    assert len(tool_msg.images) == 1
+    assert base64.b64decode(tool_msg.images[0]["data"]) == png_bytes
+    assert "omitted invalid image" in tool_msg.content

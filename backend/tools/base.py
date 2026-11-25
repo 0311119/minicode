@@ -174,14 +174,16 @@ class ToolResult:
             parts.append(f"[{', '.join(meta_parts)}]")
         if self.source_url and self.evidence_type == "fetched":
             parts.append(f"Source: {self.source_url}")
-        if self.content_preview:
+        if self.content_preview and self.content_preview.strip() not in self.content:
             parts.append(f"--- content preview ---\n{self.content_preview}")
-        elif self.artifact_preview:
+        elif self.artifact_preview and self.artifact_preview.strip() not in self.content:
             parts.append(f"--- artifact preview ---\n{self.artifact_preview}")
         if self.artifact_id:
-            parts.append(
-                f"Full result saved as artifact. Use read_artifact('{self.artifact_id}') if more detail is needed."
-            )
+            rendered = "\n".join(parts)
+            if f"read_artifact('{self.artifact_id}')" not in rendered and f'read_artifact("{self.artifact_id}")' not in rendered:
+                parts.append(
+                    f"Full result saved as artifact. Use read_artifact('{self.artifact_id}') if more detail is needed."
+                )
         return "\n".join(parts)
 
 

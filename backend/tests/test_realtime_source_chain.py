@@ -525,3 +525,247 @@ def test_session_summary_and_lightweight_capability_updates_include_realtime_pro
     assert updated["realtime"]["enabled"] is True
     assert updated["realtime"]["configured"] is True
     assert updated["realtime"]["transports"] == ["websocket"]
+
+
+def test_realtime_delegation_fragment_bounds_utf8_and_xml_entities():
+    from backend.realtime.protocol import handoff_delegation_fragment
+
+    fragment = handoff_delegation_fragment("pick <amber & gold>", "user: earlier <blue>\nassistant: noted & saved")
+    assert "<realtime_delegation>" in fragment
+    assert "<input>pick &lt;amber &amp; gold&gt;</input>" in fragment
+    assert "<transcript_delta>user: earlier &lt;blue&gt;\nassistant: noted &amp; saved</transcript_delta>" in fragment
+
+    no_delta = handoff_delegation_fragment("just prompt", "")
+    assert "<transcript_delta>" not in no_delta
+
+    oversized = handoff_delegation_fragment("p", ("<" + "测" * 20) * 150)
+    delta_inner = oversized.split("<transcript_delta>", 1)[1].split("</transcript_delta>", 1)[0]
+    assert len(delta_inner.encode("utf-8")) <= 4096
+    assert delta_inner.startswith("…")
+    assert "&lt;" not in delta_inner or not delta_inner.startswith("lt;")
+
+
+@pytest.mark.asyncio
+async def test_realtime_handoff_carries_prior_transcript_and_preserves_tail_on_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda _root: True)
+    from backend.realtime import session as module
+    from backend.ws import agent_runner
+    from backend.conversations.repository import ConversationRepository
+
+    async with peer() as remote:
+        # 1. Verify failed delegate() does not clear transcript_tail
+        async def failing_delegate(_prompt, _delegation):
+            raise RuntimeError("injected handoff admission failure")
+
+        failing_rt = RealtimeRuntime(
+            RealtimeConfig(remote.base_url, {}),
+            Start(threadId="fail-thread", outputModality="audio"),
+            emit=lambda _p: asyncio.sleep(0),
+            commit=lambda _i: asyncio.sleep(0),
+            delegate=failing_delegate,
+            record_tail=lambda _t, _i: asyncio.sleep(0),
+            track_admission=lambda _t: None,
+            startup_context="",
+            active_changed=lambda: None,
+        )
+        failing_rt.launch()
+        await until(lambda: failing_rt.started)
+        try:
+            await remote.socket.send(json.dumps({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "KEEP_THIS_PRIOR_SPEECH",
+            }))
+            await until(lambda: len(failing_rt.transcript_tail) == 1)
+            await remote.socket.send(json.dumps({
+                "type": "conversation.item.done",
+                "item": {
+                    "type": "function_call",
+                    "id": "fail-call",
+                    "call_id": "fail-handoff",
+                    "name": "background_agent",
+                    "arguments": '{"prompt":"RUN_FAIL"}',
+                },
+            }))
+            await until(lambda: not failing_rt.admissions)
+            assert any(item["text"] == "KEEP_THIS_PRIOR_SPEECH" for item in failing_rt.transcript_tail)
+        finally:
+            await failing_rt.aclose()
+
+    # 2. End-to-end WS + start_runtime + FinalModel verifying prior transcript enters model request cleanly
+    async with peer() as remote:
+        config = AppConfig(llm=LLMSettings(api_key="", provider="custom", base_url=remote.base_url,
+            model="isolated-script-model", wire_api="chat"))
+        model = FinalModel()
+        monkeypatch.setattr(module, "load_config", lambda **_: config)
+        monkeypatch.setattr(agent_runner, "load_config", lambda **_: config)
+        monkeypatch.setattr(agent_runner, "_get_or_create_session_llm", lambda *_args, **_kwargs: model)
+        connection = _connection(tmp_path, "realtime-prior-context")
+        connection.update(config=config, llm=model)
+        manager = WebSocketManager()
+        session, _ = await manager.connect(**connection)
+        monkeypatch.setattr(session, "_model_runtime_for_conversation", lambda _owner: None)
+        monkeypatch.setattr(session, "_resolve_available_models", lambda *_args: [])
+        monkeypatch.setattr(session, "_resolve_llm_provider", lambda *_args: "custom")
+        monkeypatch.setattr(session, "_conversation_tool_registry", lambda *_args, **_kwargs: session.tool_registry)
+        conv = session.conversation_repo.create_conversation(workspace_root=str(tmp_path), permission_mode="bypass", memory_mode="disabled")
+        model.owner = conv.id
+        session.active_conversation_id = conv.id
+        monkeypatch.setattr(module, "capture_config", lambda *_args, **_kwargs:
+            RealtimeConfig(remote.base_url, {"Authorization": "Bearer isolated-realtime"}, configured=True))
+        try:
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/start", data={
+                "threadId": conv.id, "conversation_id": conv.id, "outputModality": "audio", "flushTranscriptTailOnSessionEnd": True,
+                "client_command_id": "live-prior-start"}), session.connection_generation)
+            owner = thread_runtime(session, conv.id)
+            await until(lambda: owner.realtime_runtime.started)
+            await remote.socket.send(json.dumps({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "R9_PRIOR_CONTEXT <amber & gold>",
+            }))
+            await remote.socket.send(json.dumps({
+                "type": "response.output_audio_transcript.done",
+                "transcript": "R9_PRIOR_ASSISTANT: noted",
+            }))
+            await until(lambda: len(owner.realtime_runtime.transcript_tail) == 2)
+            await remote.socket.send(json.dumps({
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "R9_HANDOFF: read evidence",
+            }))
+            await until(lambda: len(owner.realtime_runtime.transcript_tail) == 3)
+            handoff_pkt = {
+                "type": "conversation.item.done",
+                "item": {
+                    "type": "function_call",
+                    "id": "call-prior-1",
+                    "call_id": "handoff-prior-1",
+                    "name": "background_agent",
+                    "arguments": '{"prompt":"R9_HANDOFF: read evidence"}',
+                },
+            }
+            await remote.socket.send(json.dumps(handoff_pkt))
+            await remote.socket.send(json.dumps(handoff_pkt))
+            await until(lambda: any(v.get("item", {}).get("call_id") == "handoff-prior-1" for v in remote.messages), seconds=30)
+            await until(lambda: session.running_agent_task_for(conv.id) is None, seconds=30)
+
+            assert len(model.inputs) == 1
+            joined = "\n".join(str(m.content) for m in model.inputs[0] if m.role == "user")
+            assert "<realtime_delegation>" in joined
+            assert "<input>R9_HANDOFF: read evidence</input>" in joined
+            assert "R9_PRIOR_CONTEXT &lt;amber &amp; gold&gt;" in joined
+            assert "R9_PRIOR_ASSISTANT: noted" in joined
+            assert joined.index("R9_PRIOR_CONTEXT") < joined.index("R9_PRIOR_ASSISTANT")
+
+            # Stop session with no new speech: tail flush must not re-inject already-handed-off items
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/stop", data={
+                "threadId": conv.id, "conversation_id": conv.id, "client_command_id": "live-prior-stop"}), session.connection_generation)
+            cold = ConversationRepository(session.conversation_repo._base_dir).get_conversation(conv.id)
+            assert not any("<realtime_delegation>" in m.get("content", "") for m in cold.transcript)
+            tail_items = [m for m in cold.context_snapshot["history"] if m.get("content_kind") == "realtime_conversation.delegation"]
+            assert tail_items == []
+        finally:
+            await _release_session(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["v2", "v3"])
+async def test_realtime_active_steer_acknowledges_and_emits_unique_final_and_promotion(tmp_path, monkeypatch, version):
+    monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda _root: True)
+    from backend.realtime import session as module
+    from backend.ws import agent_runner
+    from backend.conversations.repository import ConversationRepository
+
+    async with peer(version) as remote:
+        config = AppConfig(llm=LLMSettings(api_key="", provider="custom", base_url=remote.base_url,
+            model="isolated-script-model", wire_api="chat"))
+        model = FinalModel()
+        model.gate = asyncio.Event()
+        monkeypatch.setattr(module, "load_config", lambda **_: config)
+        monkeypatch.setattr(agent_runner, "load_config", lambda **_: config)
+        monkeypatch.setattr(agent_runner, "_get_or_create_session_llm", lambda *_args, **_kwargs: model)
+        connection = _connection(tmp_path, f"realtime-steer-{version}")
+        connection.update(config=config, llm=model)
+        manager = WebSocketManager()
+        session, _ = await manager.connect(**connection)
+        monkeypatch.setattr(session, "_model_runtime_for_conversation", lambda _owner: None)
+        monkeypatch.setattr(session, "_resolve_available_models", lambda *_args: [])
+        monkeypatch.setattr(session, "_resolve_llm_provider", lambda *_args: "custom")
+        monkeypatch.setattr(session, "_conversation_tool_registry", lambda *_args, **_kwargs: session.tool_registry)
+        conv = session.conversation_repo.create_conversation(workspace_root=str(tmp_path), permission_mode="bypass", memory_mode="disabled")
+        model.owner = conv.id
+        session.active_conversation_id = conv.id
+        monkeypatch.setattr(module, "capture_config", lambda *_args, **_kwargs:
+            RealtimeConfig(remote.base_url, {"Authorization": "Bearer isolated-realtime"}, version=version, configured=True))
+        try:
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/start", data={
+                "threadId": conv.id, "conversation_id": conv.id, "version": version, "outputModality": "audio",
+                "client_command_id": "live-steer-start"}), session.connection_generation)
+            owner = thread_runtime(session, conv.id)
+            rt = owner.realtime_runtime
+            await until(lambda: rt.started)
+
+            first_pkt = (
+                {"type": "delegation.created", "item": {"type": "delegation", "target": "client", "id": "del-first",
+                    "content": [{"type": "input_text", "text": "FIRST_TASK"}]}}
+                if version == "v3"
+                else {"type": "conversation.item.done", "item": {"type": "function_call", "id": "fc-1",
+                    "call_id": "del-first", "name": "background_agent", "arguments": '{"prompt":"FIRST_TASK"}'}}
+            )
+            await remote.socket.send(json.dumps(first_pkt))
+            await until(lambda: len(model.inputs) == 1)
+
+            steer_pkt = (
+                {"type": "delegation.created", "item": {"type": "delegation", "target": "client", "id": "del-steer",
+                    "content": [{"type": "input_text", "text": "STEER_AMBER"}]}}
+                if version == "v3"
+                else {"type": "conversation.item.done", "item": {"type": "function_call", "id": "fc-2",
+                    "call_id": "del-steer", "name": "background_agent", "arguments": '{"prompt":"STEER_AMBER"}'}}
+            )
+            await remote.socket.send(json.dumps(steer_pkt))
+            await until(lambda: len(rt.delegations) == 2 and not rt.admissions)
+
+            if version == "v2":
+                # Steered second handoff must receive immediate steer ack + response.create BEFORE turn completes
+                await until(lambda: any(
+                    m.get("item", {}).get("type") == "function_call_output"
+                    and m.get("item", {}).get("call_id") == "del-steer"
+                    and "steer the previous background agent task" in m.get("item", {}).get("output", "")
+                    for m in remote.messages
+                ))
+                assert any(m.get("type") == "response.create" for m in remote.messages)
+                assert rt.active_handoff_id == "del-first"
+            else:
+                assert rt.active_handoff_id == "del-steer"
+
+            model.gate.set()
+            await until(lambda: session.running_agent_task_for(conv.id) is None, seconds=30)
+            await until(lambda: all(d.final_sent for d in rt.delegations))
+
+            if version == "v2":
+                finals = [
+                    m for m in remote.messages
+                    if m.get("item", {}).get("type") == "function_call_output"
+                    and "Background agent finished" in m.get("item", {}).get("output", "")
+                ]
+                assert [m["item"]["call_id"] for m in finals] == ["del-first"]
+                backend_msgs = [
+                    m for m in remote.messages
+                    if m.get("item", {}).get("type") == "message"
+                    and "[BACKEND]" in json.dumps(m)
+                ]
+                assert len(backend_msgs) == 1
+            else:
+                appends = [m for m in remote.messages if m.get("type") == "delegation.context.append"]
+                assert appends
+                assert all(m.get("delegation_item_id") == "del-steer" for m in appends)
+
+            cold = ConversationRepository(session.conversation_repo._base_dir).get_conversation(conv.id)
+            promotions = [
+                b["item"]
+                for msg in cold.transcript
+                for b in msg.get("blocks", [])
+                if b.get("type") == "realtime" and b["item"].get("type") == "bemItemPromoted"
+            ]
+            assert len(promotions) == 1
+        finally:
+            model.gate.set()
+            await _release_session(session)

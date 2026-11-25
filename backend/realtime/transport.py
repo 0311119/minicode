@@ -218,6 +218,19 @@ class RealtimeConnection:
         if self.response_pending:
             await self.request_response()
 
+    async def acknowledge_steer(self, identity: str):
+        if self.version != "v2":
+            return
+        await self.send({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "function_call_output",
+                "call_id": identity,
+                "output": "This was sent to steer the previous background agent task.",
+            },
+        })
+        await self.request_response()
+
     async def handoff(self, identity: str, text: str, *, final: bool):
         if self.version == "v2" and text and not text.startswith("[BACKEND] "):
             text = "[BACKEND] " + text

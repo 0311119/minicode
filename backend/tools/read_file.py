@@ -157,28 +157,34 @@ class ReadFileTool(BaseTool):
             f"PDF {file_path} ({page_count} page(s), {file_size // 1024}KB):\n\n{body}"
         )
 
-    def _read_image(self, path: Path, file_path: str, file_size: int) -> ToolResult:
-        """Return an image as a base64 tool_result image block.
+    def _read_image(
+        self,
+        path: Path,
+        file_path: str,
+        file_size: int,
+        context: ToolExecutionContext | None = None,
+    ) -> ToolResult:
+        """Return a decoded, model-admitted image as a base64 tool_result block."""
+        import base64
+        from backend.tools.view_image import (
+            VIEW_IMAGE_UNSUPPORTED_MESSAGE,
+            context_supports_image_inputs,
+            verify_and_classify_image,
+        )
 
-        An image content block lets the model actually see the image; the
-        adapter renders ToolResult.images as provider image blocks.
-        """
-        ext = path.suffix.lower()
-        media_type = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".gif": "image/gif",
-            ".webp": "image/webp",
-        }.get(ext, "image/png")
+        if not context_supports_image_inputs(context):
+            return self._error_result(VIEW_IMAGE_UNSUPPORTED_MESSAGE)
         try:
             raw = path.read_bytes()
         except OSError as exc:
             return self._error_result(f"Failed to read image {file_path}: {exc}")
-        import base64
+        try:
+            media_type = verify_and_classify_image(raw, fallback_path=path)
+        except ValueError as exc:
+            return self._error_result(f"Failed to read image {file_path}: {exc}")
 
         return ToolResult(
-            content=f"Image {file_path} ({ext.lstrip('.')}, {file_size // 1024}KB).",
+            content=f"Image {file_path} ({media_type}, {file_size // 1024}KB).",
             images=[
                 {
                     "media_type": media_type,
@@ -238,7 +244,7 @@ class ReadFileTool(BaseTool):
             return self._read_pdf_text(path, file_path, file_size)
 
         if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
-            return self._read_image(path, file_path, file_size)
+            return self._read_image(path, file_path, file_size, context)
 
         line_offset = start_line - 1 if has_line_range else 0
         full_file_hash = ""

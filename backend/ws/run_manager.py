@@ -27,7 +27,7 @@ from backend.agent.conversation_query_guard import (
     conversation_query_guards,
 )
 from backend.agent.model_execution import ModelExecutionSnapshot
-from backend.agent.turn_input import ScheduledInputCommand, TurnInput, TurnInputQueue
+from backend.agent.turn_input import RealtimeDelegationCommand, ScheduledInputCommand, TurnInput, TurnInputQueue
 from backend.async_cleanup import (
     CANCELLATION_DRAIN_TIMEOUT_SECONDS,
     await_with_deadline,
@@ -487,7 +487,7 @@ class SessionRunManager:
                     "message_id": str(data.get("assistant_message_id") or ""),
                     "user_message_id": str(data.get("user_message_id") or ""),
                     **project_public_user_input({**data,
-                        "content": command.public_content if isinstance(command, ScheduledInputCommand) else str(data.get("content") or ""),
+                        "content": command.public_content if isinstance(command, (ScheduledInputCommand, RealtimeDelegationCommand)) else str(data.get("content") or ""),
                         "attachments": [dict(item) for item in data.get("attachments", [])],
                     }),
                     "position": position,
@@ -701,7 +701,7 @@ class SessionRunManager:
                     "user_message_id": item.user_message_id,
                     "target_message_id": item.target_message_id,
                     **project_public_user_input({**item.original_command.data,
-                        "content": item.original_command.public_content if isinstance(item.original_command, ScheduledInputCommand) else item.content,
+                        "content": item.original_command.public_content if isinstance(item.original_command, (ScheduledInputCommand, RealtimeDelegationCommand)) else item.content,
                         "attachments": [dict(attachment) for attachment in item.attachments],
                     }),
                     "position": position,

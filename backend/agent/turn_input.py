@@ -37,6 +37,13 @@ class ScheduledInputCommand(UserCommand):
     scheduled_run_id: str = ""
 
 
+@dataclass
+class RealtimeDelegationCommand(UserCommand):
+    """Host-admitted realtime delegation keeping wrapped model input separate from transcript."""
+
+    public_content: str = ""
+
+
 def user_input_origin_from_trigger(trigger: str | None) -> Literal["user", "heartbeat"]:
     """Match Source UserInputOrigin for one host-admitted input."""
     return "heartbeat" if trigger == "automation_heartbeat_scheduled" else "user"
