@@ -491,3 +491,261 @@ def test_mcp_commands_reject_stale_workspace_owner_even_within_same_conversation
         assert refreshed == []
 
     asyncio.run(scenario())
+
+
+def test_mcp_restart_rotates_target_conversation_thread_pool_without_affecting_peer_conversation(tmp_path) -> None:
+    """Explicit mcp.restart must rotate the target conversation's real thread pool producer."""
+    import socket
+    from unittest.mock import AsyncMock
+    import pytest
+    import uvicorn
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse, Response
+
+    from backend.environments import EnvironmentManager
+    from backend.workspace.executor_local import LocalExecutionEnvironmentBackend
+    from backend.feature_flags import FeatureFlags
+    from backend.mcp.connections import MCPConnectionPool
+    from backend.mcp.environment_runtime import MCPEnvironmentRuntime
+    from backend.ws.execution_context import ConversationExecutionRegistry
+    from backend.ws.handlers.mcp import handle_mcp_restart
+
+    class _Peer:
+        def __init__(self) -> None:
+            self.app = FastAPI()
+            self.sessions: dict[str, dict[str, Any]] = {}
+            self.deleted_sessions: list[str] = []
+            self.seq = 0
+            self.hold_started = asyncio.Event()
+            self.release_hold = asyncio.Event()
+
+            async def handle(request):
+                sid = request.headers.get("mcp-session-id", "")
+                if request.method == "DELETE":
+                    if sid in self.sessions:
+                        self.sessions[sid]["deleted"] = True
+                    self.deleted_sessions.append(sid)
+                    return Response(status_code=200)
+                if request.method == "GET":
+                    return Response(status_code=404 if sid not in self.sessions or self.sessions[sid]["deleted"] else 202)
+                body = await request.json()
+                method = body.get("method")
+                rid = body.get("id")
+                params = body.get("params") or {}
+                if method == "initialize":
+                    self.seq += 1
+                    sid = f"pool-sess-{self.seq}"
+                    self.sessions[sid] = {"deleted": False}
+                if sid not in self.sessions or self.sessions[sid]["deleted"]:
+                    return Response(status_code=404)
+                if rid is None:
+                    return Response(status_code=202)
+                if method == "initialize":
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                                "serverInfo": {"name": "r17", "version": "1.0"},
+                                "capabilities": {"tools": {}, "resources": {}},
+                            },
+                        },
+                        headers={"Mcp-Session-Id": sid},
+                    )
+                if method == "tools/list":
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "tools": [
+                                    {"name": "echo", "description": "echo", "inputSchema": {"type": "object", "properties": {}}},
+                                    {"name": "hold", "description": "hold", "inputSchema": {"type": "object", "properties": {}}},
+                                ]
+                            },
+                        }
+                    )
+                if method == "resources/read":
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {"contents": [{"uri": params["uri"], "mimeType": "text/plain", "text": f"res:{sid}"}]},
+                        }
+                    )
+                if method == "tools/call":
+                    tool_name = params.get("name")
+                    if tool_name == "hold":
+                        self.hold_started.set()
+                        await self.release_hold.wait()
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {"content": [{"type": "text", "text": f"{tool_name}:{sid}"}], "isError": False},
+                        }
+                    )
+                return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}})
+
+            handle.__annotations__ = {"request": Request, "return": Response}
+            self.app.add_api_route("/mcp", handle, methods=["GET", "POST", "DELETE"])
+
+    async def scenario() -> None:
+        peer = _Peer()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(128)
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(peer.app, host="127.0.0.1", port=port, log_level="warning"))
+        serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+        while not server.started:
+            await asyncio.sleep(0.01)
+
+        ws_a = tmp_path / "ws-shared"
+        ws_a.mkdir()
+        config_path = tmp_path / "user-mcp.json"
+        config_path.write_text(
+            json.dumps({"servers": {"r17": {"transport": "http", "url": f"http://127.0.0.1:{port}/mcp", "required": True, "startup_timeout_sec": 5, "tool_timeout_sec": 5}}}),
+            encoding="utf-8",
+        )
+        host_manager = MCPServerManager(config_path=config_path, workspace_root=ws_a)
+        environments = EnvironmentManager(tmp_path / "envs", local_backend=LocalExecutionEnvironmentBackend())
+        registry = ConversationExecutionRegistry()
+        runtime_a = registry.thread_runtime("store-1", "conv-a")
+        runtime_b = registry.thread_runtime("store-1", "conv-b")
+        runtime_a.mcp_connections = MCPConnectionPool()
+        runtime_b.mcp_connections = MCPConnectionPool()
+
+        def make_session(conv_id: str) -> Any:
+            events: list[Any] = []
+            payloads: list[Any] = []
+
+            async def send_event(ev: Any) -> None:
+                events.append(ev)
+
+            async def send_payload(pl: dict[str, Any], **_kw: Any) -> None:
+                payloads.append(pl)
+
+            return SimpleNamespace(
+                session_id=f"sess-{conv_id}",
+                active_conversation_id=conv_id,
+                mcp_manager=host_manager,
+                execution_contexts=registry,
+                conversation_repo=SimpleNamespace(store_instance_id=lambda: "store-1"),
+                is_connected=True,
+                events=events,
+                payloads=payloads,
+                send_event=send_event,
+                send_payload=send_payload,
+                refresh_tool_registry_if_mcp_changed=lambda **_kw: True,
+            )
+
+        session_a = make_session("conv-a")
+        session_b = make_session("conv-b")
+        step_managers: list[MCPServerManager] = []
+
+        async def run_step(runtime: Any) -> tuple[MCPServerManager, Any, str]:
+            env_rt = MCPEnvironmentRuntime(environments, None, local_cwd=ws_a.as_uri(), connection_pool=runtime.mcp_connections)
+            mgr = MCPServerManager(
+                config_path=config_path,
+                workspace_root=ws_a,
+                environment_runtime=env_rt,
+                feature_flags=FeatureFlags({"mcp_roots": False, "mcp_elicitation": False}),
+            )
+            step_managers.append(mgr)
+            await mgr.start_all()
+            conn = runtime.mcp_connections.active["r17"]
+            sid = conn.client.http_session_id
+            assert sid
+            return mgr, conn, sid
+
+        try:
+            await host_manager.start_all()
+
+            # Complete initial turns for both A and B sharing workspace_a + same HTTP MCP URL.
+            mgr_a1, conn_a1, sid_a1 = await run_step(runtime_a)
+            assert (await conn_a1.client.call_tool("echo", {})).text == f"echo:{sid_a1}"
+            assert (await conn_a1.client.read_resource("audit://x"))[0]["text"] == f"res:{sid_a1}"
+            await mgr_a1.stop_all()
+
+            mgr_b1, conn_b1, sid_b1 = await run_step(runtime_b)
+            assert (await conn_b1.client.call_tool("echo", {})).text == f"echo:{sid_b1}"
+            await mgr_b1.stop_all()
+            assert conn_a1 is not conn_b1 and sid_a1 != sid_b1
+
+            # 1. Healthy restart for A must retire conn_a1 and delete sid_a1, leaving B untouched.
+            await handle_mcp_restart(session_a, {"name": "r17", "conversation_id": "conv-a", "workspace_root": str(ws_a)})
+            last_result = session_a.events[-1]
+            assert last_result.data["level"] == "info"
+            assert last_result.data["data"]["connection_status"] == "connected"
+            assert sid_a1 in peer.deleted_sessions
+            assert "r17" not in runtime_a.mcp_connections.active
+            assert conn_a1.retired and conn_a1.closed
+
+            mgr_a2, conn_a2, sid_a2 = await run_step(runtime_a)
+            assert conn_a2 is not conn_a1 and sid_a2 != sid_a1
+            assert (await conn_a2.client.call_tool("echo", {})).text == f"echo:{sid_a2}"
+            await mgr_a2.stop_all()
+
+            # B still keeps its original connection and session id.
+            assert runtime_b.mcp_connections.active["r17"] is conn_b1
+            assert conn_b1.client.http_session_id == sid_b1
+            assert (await conn_b1.client.call_tool("echo", {})).text == f"echo:{sid_b1}"
+
+            # 2. Expired session on peer + explicit restart rotates A again without 404 retry.
+            peer.sessions[sid_a2]["deleted"] = True
+            await handle_mcp_restart(session_a, {"name": "r17", "conversation_id": "conv-a", "workspace_root": str(ws_a)})
+            assert session_a.events[-1].data["level"] == "info"
+            assert conn_a2.retired and conn_a2.closed
+
+            mgr_a3, conn_a3, sid_a3 = await run_step(runtime_a)
+            assert conn_a3 is not conn_a2 and sid_a3 != sid_a2
+            assert (await conn_a3.client.call_tool("echo", {})).text == f"echo:{sid_a3}"
+            assert (await conn_a3.client.read_resource("audit://x"))[0]["text"] == f"res:{sid_a3}"
+
+            # 3. Stale conversation/workspace owner must be rejected without rotating conn_a3.
+            await handle_mcp_restart(session_a, {"name": "r17", "conversation_id": "conv-wrong", "workspace_root": str(ws_a)})
+            assert session_a.events[-1].data["level"] == "error"
+            assert runtime_a.mcp_connections.active["r17"] is conn_a3
+
+            # 4a. In-flight cancellable tool call during restart is cancelled and replaced cleanly.
+            inflight = asyncio.create_task(conn_a3.client.call_tool("hold", {}))
+            await asyncio.wait_for(peer.hold_started.wait(), 2.0)
+            await handle_mcp_restart(session_a, {"name": "r17", "conversation_id": "conv-a", "workspace_root": str(ws_a)})
+            assert session_a.events[-1].data["level"] == "info"
+            assert conn_a3.closed and "r17" not in runtime_a.mcp_connections.active
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(inflight, 2.0)
+            peer.release_hold.set()
+            await mgr_a3.stop_all()
+
+            # 4b. Cleanup-pending failure on thread pool restart must surface error instead of info.
+            mgr_a4, conn_a4, _sid_a4 = await run_step(runtime_a)
+            orig_close = conn_a4.client.close
+            conn_a4.client.close = AsyncMock(return_value=False)
+            conn_a4.client._cleanup_pending = True
+            conn_a4.client._cleanup_reason = "active_requests_pending"
+            await handle_mcp_restart(session_a, {"name": "r17", "conversation_id": "conv-a", "workspace_root": str(ws_a)})
+            err_result = session_a.events[-1]
+            assert err_result.data["level"] == "error"
+            runtime_errors = err_result.data["data"]["runtime_errors"]
+            assert any(
+                item["phase"] == "thread_runtime_restart" and "active_requests_pending" in item["message"]
+                for item in runtime_errors
+            )
+            conn_a4.client._cleanup_pending = False
+            conn_a4.client.close = orig_close
+            await mgr_a4.stop_all()
+        finally:
+            peer.release_hold.set()
+            await asyncio.gather(*(mgr.stop_all() for mgr in step_managers), return_exceptions=True)
+            await host_manager.stop_all()
+            await runtime_a.mcp_connections.aclose()
+            await runtime_b.mcp_connections.aclose()
+            await environments.close()
+            server.should_exit = True
+            await asyncio.gather(serve_task, return_exceptions=True)
+            sock.close()
+
+    asyncio.run(scenario())

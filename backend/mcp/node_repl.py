@@ -102,7 +102,7 @@ class NodeReplMCPClient(MCPClient):
         await self.thread_lease.aclose()
 
 
-@dataclass
+@dataclass(eq=False)
 class _Companion:
     key: str
     config: object
@@ -158,6 +158,7 @@ class NodeReplCompanions:
 
     def __init__(self):
         self.instances: dict[str, _Companion] = {}
+        self._retired: set[_Companion] = set()
         self.active_key = None
         self.lock = asyncio.Lock()
 
@@ -198,10 +199,12 @@ class NodeReplCompanions:
                         await self._close(previous)
             self.active_key = key
             returning = self.instances.get(key)
-            if returning is not None and returning.connection is not None and returning.connection.closed:
+            if returning is not None and returning.connection is not None and returning.connection.disconnected:
                 returning.retired = True
                 if returning.views == 0:
                     await self._close(returning)
+                else:
+                    self._retired.add(returning)
                 if self.instances.get(key) is returning:
                     self.instances.pop(key)
             if returning is not None and returning.retired and returning.views == 0:
@@ -217,11 +220,17 @@ class NodeReplCompanions:
             key = config.source.removeprefix(self.source_prefix) if config is not None else self.active_key
             if key is None:
                 return
-            companion = self.instances[key]
+            companion = self.instances.get(key)
+            if companion is None:
+                return
             companion.retired = True
             self.active_key = None
             if companion.views == 0:
                 await self._close(companion)
+            else:
+                self._retired.add(companion)
+                if self.instances.get(key) is companion:
+                    self.instances.pop(key)
 
     def client_for(self, config, *, on_disconnect, on_tools_changed):
         companion = self.instances[config.source.removeprefix(self.source_prefix)]
@@ -246,16 +255,18 @@ class NodeReplCompanions:
 
     async def _close(self, companion):
         if companion.closed:
+            self._retired.discard(companion)
             return
         if companion.connection is not None:
             await companion.connection.aclose()
         companion.closed = True
+        self._retired.discard(companion)
         if self.instances.get(companion.key) is companion:
             self.instances.pop(companion.key)
 
     async def aclose(self) -> None:
         async with self.lock:
-            for companion in tuple(self.instances.values()):
+            for companion in tuple(set(self.instances.values()) | self._retired):
                 companion.retired = True
                 await self._close(companion)
             self.active_key = None

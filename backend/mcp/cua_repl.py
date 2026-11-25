@@ -338,10 +338,12 @@ class CuaReplCompanions(NodeReplCompanions):
                     await self._close(old)
             self.active_key = key
             returning = self.instances.get(key)
-            if returning is not None and returning.connection is not None and returning.connection.closed:
+            if returning is not None and returning.connection is not None and returning.connection.disconnected:
                 returning.retired = True
                 if returning.views == 0:
                     await self._close(returning)
+                else:
+                    self._retired.add(returning)
                 if self.instances.get(key) is returning:
                     self.instances.pop(key)
             if key not in self.instances:

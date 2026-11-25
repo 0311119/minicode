@@ -268,3 +268,161 @@ async def test_cua_rejects_raw_or_external_browser_actions_without_inventing_sur
             assert broker.result_meta == broker.cleanup_receipt == {}
     finally:
         await case.close()
+
+
+@pytest.mark.asyncio
+async def test_handler_cancelled_error_from_approval_interrupt_writes_cancel_error_and_keeps_transport_alive(
+    monkeypatch, tmp_path
+):
+    from backend.tests.embedded_browser_fixture import ORIGIN
+
+    case = OwnedBrowser(monkeypatch, tmp_path)
+    case.subjects = (ORIGIN,)
+
+    async def cancel_returning_approve(_request_id):
+        return {"action": "cancel"}
+
+    case.context = replace(case.context, approval_handler=cancel_returning_approve)
+    try:
+        async with dispatcher(case) as (broker, process):
+            # Case 1: handler itself raises asyncio.CancelledError (as browser_approval does on {"action": "cancel"})
+            # without scope.cancel_called being triggered first.
+            await process.publish("cancel-host-one")
+            response = await asyncio.wait_for(process.responses.get(), 1)
+            assert response["id"] == "cancel-host-one"
+            assert response["error"]["code"] == -32800
+            assert "cancelled" in response["error"]["message"].lower()
+
+            # Followup host request over the exact same stdio transport must still work!
+            case.subjects = ()
+            await process.publish("followup-host-two")
+            followup = await asyncio.wait_for(process.responses.get(), 1)
+            assert followup["id"] == "followup-host-two"
+            assert followup["result"]["value"] == "original browser result"
+
+            # finish() must settle cleanly without turning the healthy cancellation into BaseExceptionGroup.
+            await asyncio.wait_for(broker.finish(), 1)
+            assert not case.context.pending_cleanup_tasks
+    finally:
+        await case.close()
+
+
+@pytest.mark.asyncio
+async def test_disconnected_pool_connection_and_cua_companion_are_retired_and_replaced(tmp_path):
+    from unittest.mock import AsyncMock
+    from backend.mcp.connections import MCPConnectionPool
+    from backend.mcp.node_repl import NodeReplCompanions
+
+    # 1. MCPConnectionPool retires and replaces a dead started connection whose client disconnected.
+    pool = MCPConnectionPool()
+    created_clients = []
+
+    def make_capture():
+        def capture():
+            client = SimpleNamespace(
+                connected=True,
+                instructions="inst",
+                tool_catalog_cacheable=False,
+                _http_recovering=False,
+                connect=AsyncMock(),
+                list_tools=AsyncMock(return_value=[]),
+                close=AsyncMock(return_value=True),
+            )
+            created_clients.append(client)
+
+            async def factory(_conn):
+                return client
+
+            async def close(c):
+                if c is not None:
+                    await c.close()
+
+            return factory, close
+
+        return capture
+
+    view1 = pool.acquire(
+        name="demo",
+        identity=("demo", 1),
+        catalog_identity=("demo", 1),
+        capture=make_capture(),
+        on_disconnect=AsyncMock(),
+        on_tools_changed=AsyncMock(),
+    )
+    first_conn = view1.connection
+    await view1.wait_for_startup()
+    assert len(created_clients) == 1
+    assert not first_conn.disconnected
+
+    # Simulate transport disconnect without closing the MCPConnection itself.
+    created_clients[0].connected = False
+    assert first_conn.disconnected
+
+    await view1.aclose()
+    view2 = pool.acquire(
+        name="demo",
+        identity=("demo", 1),
+        catalog_identity=("demo", 1),
+        capture=make_capture(),
+        on_disconnect=AsyncMock(),
+        on_tools_changed=AsyncMock(),
+    )
+    second_conn = view2.connection
+    assert second_conn is not first_conn
+    await view2.wait_for_startup()
+    assert len(created_clients) == 2
+    assert first_conn.retired
+    created_clients[0].close.assert_awaited_once()
+    await view2.aclose()
+    await pool.aclose()
+
+    # 2. Companion owner retires and replaces a disconnected companion (with 0 views and with active view).
+    class _FakeCompanionClient:
+        def __init__(self, _config, _attachment, _network, **_kwargs):
+            self.connected = True
+            self.instructions = ""
+            self.tool_catalog_cacheable = False
+            self.list_tools = AsyncMock(return_value=[])
+            self.close_thread = AsyncMock()
+
+    scope = SimpleNamespace(identity=lambda: {"scope": "companion"})
+    attachment = SimpleNamespace(
+        is_remote=False,
+        environment=object(),
+        permission_scope=scope,
+        config=SimpleNamespace(
+            mcp_policy=None,
+            shell_environment_policy=SimpleNamespace(
+                inherit="core",
+                ignore_default_excludes=False,
+                exclude=(),
+                set_values={},
+                include_only=(),
+            ),
+        ),
+        selection=SimpleNamespace(cwd=tmp_path.as_uri(), environment_id="local"),
+    )
+    monkeypatch_node = shutil.which("node") if "shutil" in globals() else __import__("shutil").which("node")
+    if monkeypatch_node is not None:
+        companions = NodeReplCompanions()
+        companions.client_type = _FakeCompanionClient
+        cfg1 = await companions.admit(attachment, None)
+        client1, comp_view1 = companions.client_for(
+            cfg1, on_disconnect=AsyncMock(), on_tools_changed=AsyncMock()
+        )
+        # Mark underlying startup task done as if connect() finished, then drop client.connected.
+        comp1 = companions.instances[companions.active_key]
+        done_task = asyncio.get_running_loop().create_future()
+        done_task.set_result(SimpleNamespace(client=client1, tools=[], instructions=""))
+        comp1.connection.task = done_task
+        client1.connected = False
+        assert comp1.connection.disconnected
+
+        cfg2 = await companions.admit(attachment, None)
+        comp2 = companions.instances[companions.active_key]
+        assert comp2 is not comp1
+        assert comp1.retired and comp1 in companions._retired
+        await comp_view1.aclose()
+        client1.close_thread.assert_awaited_once()
+        assert comp1.closed and comp1 not in companions._retired
+        await companions.aclose()

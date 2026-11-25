@@ -174,6 +174,11 @@ async def executor_stdio_client(lease, argv: list[str], cwd_uri: str, *, env: di
                     try:
                         result = await cua_host_request_handler(request.params, cancellation)
                         response = types.JSONRPCResponse(jsonrpc="2.0", id=request.id, result=result)
+                    except anyio.get_cancelled_exc_class():
+                        if scope.cancel_called or group.cancel_scope.cancel_called:
+                            raise
+                        response = types.JSONRPCError(jsonrpc="2.0", id=request.id,
+                            error=types.ErrorData(code=-32800, message="The original CUA host request was cancelled"))
                     except Exception as error:
                         response = types.JSONRPCError(jsonrpc="2.0", id=request.id,
                             error=types.ErrorData(code=-32000, message=str(error)))

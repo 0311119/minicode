@@ -163,3 +163,290 @@ def test_close_exposes_pending_cleanup_when_request_misses_deadline(
         await asyncio.gather(pending, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+class _LoopbackHttpMcpPeer:
+    """Real loopback Streamable HTTP MCP ASGI server for 404 session-expiry tests."""
+
+    def __init__(self) -> None:
+        from fastapi import FastAPI, Request
+        from fastapi.responses import JSONResponse, Response
+
+        self.app = FastAPI()
+        self.sessions: dict[str, dict[str, object]] = {}
+        self.deleted_sessions: list[str] = []
+        self.initialize_count = 0
+        self.next_session_seq = 0
+        self.fail_next_initialize_404 = False
+        self.reject_subscribe_once = False
+        self.reinit_delay = 0.0
+        self.reinit_entered = asyncio.Event()
+        self.requests: list[dict[str, object]] = []
+
+        @self.app.api_route("/mcp", methods=["GET", "POST", "DELETE"])
+        async def handle(request: Request) -> Response:
+            sid = request.headers.get("mcp-session-id", "")
+            if request.method == "DELETE":
+                if sid in self.sessions:
+                    self.sessions[sid]["deleted"] = True
+                self.deleted_sessions.append(sid)
+                self.requests.append({"method": "DELETE", "sid": sid})
+                return Response(status_code=200)
+            if request.method == "GET":
+                if sid not in self.sessions or self.sessions[sid]["deleted"]:
+                    return Response(status_code=404)
+                return Response(status_code=202)
+            body = await request.json()
+            rpc_method = body.get("method")
+            rid = body.get("id")
+            params = body.get("params") or {}
+            if rpc_method == "initialize":
+                self.initialize_count += 1
+                if self.reinit_delay > 0 and self.initialize_count > 1:
+                    self.reinit_entered.set()
+                    await asyncio.sleep(self.reinit_delay)
+                if self.fail_next_initialize_404:
+                    self.fail_next_initialize_404 = False
+                    self.requests.append({"method": "initialize", "sid": "", "status": 404})
+                    return Response(status_code=404)
+                self.next_session_seq += 1
+                sid = f"sess-{self.next_session_seq}"
+                self.sessions[sid] = {"deleted": False, "subscriptions": set()}
+            self.requests.append({"method": rpc_method, "sid": sid, "rid": rid, "params": params})
+            if sid not in self.sessions or self.sessions[sid]["deleted"]:
+                return Response(status_code=404)
+            if rid is None:
+                return Response(status_code=202)
+            if rpc_method == "initialize":
+                result = {
+                    "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                    "serverInfo": {"name": "loopback-http-mcp", "version": "1.0"},
+                    "capabilities": {"tools": {}, "resources": {"subscribe": True}},
+                }
+                return JSONResponse(
+                    {"jsonrpc": "2.0", "id": rid, "result": result},
+                    headers={"Mcp-Session-Id": sid},
+                )
+            if rpc_method == "tools/list":
+                result = {
+                    "tools": [
+                        {
+                            "name": name,
+                            "description": name,
+                            "inputSchema": {"type": "object", "properties": {}},
+                        }
+                        for name in (
+                            "echo",
+                            "rpc_error",
+                            "fake_200_terminated",
+                            "tool_is_error",
+                            "auth_401",
+                        )
+                    ]
+                }
+                return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": result})
+            if rpc_method == "resources/subscribe":
+                if self.reject_subscribe_once:
+                    self.reject_subscribe_once = False
+                    return JSONResponse(
+                        {"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "subscribe refused"}}
+                    )
+                self.sessions[sid]["subscriptions"].add(params["uri"])
+                return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {}})
+            if rpc_method == "resources/read":
+                uri = params["uri"]
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {"contents": [{"uri": uri, "mimeType": "text/plain", "text": f"read:{uri}:{sid}"}]},
+                    }
+                )
+            if rpc_method == "tools/call":
+                name = params.get("name")
+                args = params.get("arguments") or {}
+                if name == "echo":
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {"content": [{"type": "text", "text": f"echo:{args.get('x', '')}:{sid}"}], "isError": False},
+                        }
+                    )
+                if name == "rpc_error":
+                    return JSONResponse(
+                        {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid tool params"}}
+                    )
+                if name == "fake_200_terminated":
+                    return JSONResponse(
+                        {"jsonrpc": "2.0", "id": rid, "error": {"code": 32600, "message": "Session terminated"}}
+                    )
+                if name == "tool_is_error":
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {"content": [{"type": "text", "text": "tool business error"}], "isError": True},
+                        }
+                    )
+                if name == "auth_401":
+                    return Response(status_code=401)
+            return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}})
+
+    def expire_session(self, sid: str) -> None:
+        self.sessions[sid]["deleted"] = True
+
+
+async def _start_loopback_peer():
+    import socket
+    import uvicorn
+
+    peer = _LoopbackHttpMcpPeer()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(128)
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(peer.app, host="127.0.0.1", port=port, log_level="warning"))
+    task = asyncio.create_task(server.serve(sockets=[sock]))
+    while not server.started:
+        await asyncio.sleep(0.01)
+
+    async def stop() -> None:
+        server.should_exit = True
+        await asyncio.gather(task, return_exceptions=True)
+        sock.close()
+
+    return peer, f"http://127.0.0.1:{port}/mcp", stop
+
+
+def test_http_session_expiry_real_404_recovers_concurrent_calls_and_resources_with_single_reinit() -> None:
+    async def scenario() -> None:
+        peer, url, stop = await _start_loopback_peer()
+        client_a = MCPClient("srv", transport=MCPTransport.HTTP, url=url, startup_timeout=5.0, tool_timeout=5.0)
+        client_b = MCPClient("srv", transport=MCPTransport.HTTP, url=url, startup_timeout=5.0, tool_timeout=5.0)
+        try:
+            await client_a.connect()
+            await client_b.connect()
+            sid_a1 = client_a.http_session_id
+            sid_b1 = client_b.http_session_id
+            assert sid_a1 and sid_b1 and sid_a1 != sid_b1
+            assert peer.initialize_count == 2
+
+            assert await client_a.subscribe_resource("audit://res/1") is True
+            assert (await client_a.call_tool("echo", {"x": "warm"})).text == f"echo:warm:{sid_a1}"
+
+            # Expire only chat A's HTTP session on the peer; chat B remains valid.
+            peer.expire_session(sid_a1)
+
+            res1, res2, read_res = await asyncio.gather(
+                client_a.call_tool("echo", {"x": "c1"}),
+                client_a.call_tool("echo", {"x": "c2"}),
+                client_a.read_resource("audit://res/1"),
+            )
+            sid_a2 = client_a.http_session_id
+            assert sid_a2 and sid_a2 != sid_a1
+            # Single-flight re-init across all 3 concurrent expired requests!
+            assert peer.initialize_count == 3
+            assert not res1.is_error and res1.text == f"echo:c1:{sid_a2}"
+            assert not res2.is_error and res2.text == f"echo:c2:{sid_a2}"
+            assert read_res[0]["text"] == f"read:audit://res/1:{sid_a2}"
+            assert client_a.list_resource_subscriptions() == ["audit://res/1"]
+
+            # Next normal turn keeps using sid_a2 without re-initializing.
+            assert (await client_a.call_tool("echo", {"x": "next"})).text == f"echo:next:{sid_a2}"
+            assert peer.initialize_count == 3
+
+            # Chat B is untouched and still uses sid_b1.
+            assert client_b.http_session_id == sid_b1
+            assert (await client_b.call_tool("echo", {"x": "b"})).text == f"echo:b:{sid_b1}"
+
+            # If restoring a subscription fails after recovery, do not falsely report subscribed.
+            peer.expire_session(sid_a2)
+            peer.reject_subscribe_once = True
+            after_refuse = await client_a.call_tool("echo", {"x": "after-sub-fail"})
+            sid_a3 = client_a.http_session_id
+            assert sid_a3 and sid_a3 != sid_a2
+            assert not after_refuse.is_error and after_refuse.text == f"echo:after-sub-fail:{sid_a3}"
+            assert client_a.list_resource_subscriptions() == []
+            assert "audit://res/1" in client_a._subscription_restore_errors
+        finally:
+            await client_a.close()
+            await client_b.close()
+            await stop()
+
+    asyncio.run(scenario())
+
+
+def test_http_non_expiry_errors_and_unsessioned_404_never_trigger_reinit() -> None:
+    async def scenario() -> None:
+        peer, url, stop = await _start_loopback_peer()
+        client = MCPClient("srv", transport=MCPTransport.HTTP, url=url, startup_timeout=5.0, tool_timeout=5.0)
+        unsessioned = MCPClient("srv", transport=MCPTransport.HTTP, url=url, startup_timeout=2.0, tool_timeout=2.0)
+        try:
+            await client.connect()
+            sid1 = client.http_session_id
+            assert peer.initialize_count == 1
+
+            rpc_err = await client.call_tool("rpc_error", {})
+            assert rpc_err.is_error and "-32602" in rpc_err.text
+            fake_200 = await client.call_tool("fake_200_terminated", {})
+            assert fake_200.is_error and "Session terminated" in fake_200.text
+            is_err = await client.call_tool("tool_is_error", {})
+            assert is_err.is_error and is_err.text == "tool business error"
+            assert peer.initialize_count == 1
+            assert client.http_session_id == sid1
+
+            # HTTP 401 terminates the transport cleanly and must NOT trigger session-expiry reinit.
+            auth_err = await client.call_tool("auth_401", {})
+            assert auth_err.is_error
+            assert peer.initialize_count == 1
+
+            # 404 without an established Mcp-Session-Id (initial handshake 404) must fail instead of looping.
+            peer.fail_next_initialize_404 = True
+            with pytest.raises(Exception):
+                await unsessioned.connect()
+            assert peer.initialize_count == 2
+        finally:
+            await client.close()
+            await unsessioned.close()
+            await stop()
+
+    asyncio.run(scenario())
+
+
+def test_http_session_expiry_respects_timeout_budget_and_cancellation() -> None:
+    async def scenario() -> None:
+        peer, url, stop = await _start_loopback_peer()
+        client = MCPClient("srv", transport=MCPTransport.HTTP, url=url, startup_timeout=5.0, tool_timeout=0.25)
+        client2 = MCPClient("srv", transport=MCPTransport.HTTP, url=url, startup_timeout=5.0, tool_timeout=5.0)
+        try:
+            await client.connect()
+            sid1 = client.http_session_id
+            peer.expire_session(sid1)
+            peer.reinit_delay = 0.6
+            timed_out = await client.call_tool("echo", {"x": "timeout"})
+            assert timed_out.is_error
+            assert timed_out.text == "Tool call timed out"
+
+            # Separate connected client tests explicit cancel_event cancellation mid-recovery.
+            peer.reinit_delay = 0.0
+            await client2.connect()
+            sid2 = client2.http_session_id
+            assert sid2
+            peer.reinit_entered.clear()
+            peer.reinit_delay = 1.0
+            peer.expire_session(sid2)
+            cancel_event = asyncio.Event()
+            task = asyncio.create_task(
+                client2.call_tool("echo", {"x": "cancel"}, request_owner={"cancel_event": cancel_event})
+            )
+            await asyncio.wait_for(peer.reinit_entered.wait(), 2.0)
+            cancel_event.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2.0)
+        finally:
+            await client.close()
+            await client2.close()
+            await stop()
+
+    asyncio.run(scenario())

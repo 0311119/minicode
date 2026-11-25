@@ -26,10 +26,12 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import anyio
+import httpx
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
+from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp.shared.message import ServerMessageMetadata, SessionMessage
 from mcp.shared.exceptions import McpError
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -71,6 +73,7 @@ sample_interaction_handler: ContextVar[Any] = ContextVar("mcp_sample_interaction
 _NativeCallToolResult = RootModel[dict[str, Any]]
 _callback_owner: ContextVar[tuple[bool, dict[str, Any] | None] | None] = ContextVar("mcp_callback_owner", default=None)
 _active_server_request: ContextVar["_ConcurrentServerRequest | None"] = ContextVar("mcp_active_server_request", default=None)
+_current_request_id_sink: ContextVar[list[Any] | None] = ContextVar("mcp_current_request_id_sink", default=None)
 
 
 class _ServerRequestCancelled(BaseException):
@@ -234,6 +237,7 @@ class _LifecycleClientSession(ClientSession):
         self._spawned_responder_ids: set[int] = set()
         self._request_elicitation_clocks: dict[Any, ElicitationService] = {}
         self._owner_server_requests: dict[Any, set[_ConcurrentServerRequest]] = {}
+        self._shield_response_drain = False
 
     def _in_flight_keys(self, request_id: Any) -> tuple[Any, ...]:
         normalized = self._normalize_request_id(request_id)
@@ -361,6 +365,9 @@ class _LifecycleClientSession(ClientSession):
 
         request_id = self._request_id
         normalized_id = self._normalize_request_id(request_id)
+        id_sink = _current_request_id_sink.get()
+        if id_sink is not None:
+            id_sink.append(normalized_id)
         cancellable_request = not isinstance(request.root, types.InitializeRequest)
         current_task = asyncio.current_task()
         if cancellable_request and current_task is not None:
@@ -576,6 +583,16 @@ class _LifecycleClientSession(ClientSession):
         try:
             await super()._receive_loop()
         finally:
+            if self._shield_response_drain and self._response_streams:
+                with anyio.CancelScope(shield=True):
+                    for rid, stream in list(self._response_streams.items()):
+                        error = types.ErrorData(code=types.CONNECTION_CLOSED, message="Connection closed")
+                        try:
+                            await stream.send(types.JSONRPCError(jsonrpc="2.0", id=rid, error=error))
+                            await stream.aclose()
+                        except Exception:
+                            pass
+                    self._response_streams.clear()
             await self.cancel_all_server_requests(reason="mcp_elicitation_connection_closed")
             self._transport_closed.set()
 
@@ -989,12 +1006,31 @@ class MCPClient:
         self._cleanup_reason = ""
         self._cleanup_requested_at: float | None = None
         self._cleanup_completed_at: float | None = None
+        self._http_generation_seq = itertools.count(1)
+        self._http_session_generation = 0
+        self._pending_http_generation: int | None = None
+        self._http_get_session_id: Callable[[], str | None] | None = None
+        self._http_expired_generations: set[int] = set()
+        self._http_404_requests: set[tuple[int, Any]] = set()
+        self._http_session_recovery_lock = asyncio.Lock()
+        self._http_recovering = False
+        self._subscription_restore_errors: dict[str, str] = {}
         if execution_binding is not None:
             self._execution_binding = replace(execution_binding, lease=execution_binding.lease.clone())
 
     @property
     def connected(self) -> bool:
         return self._connected
+
+    @property
+    def http_session_id(self) -> str | None:
+        getter = self._http_get_session_id
+        if getter is None or not self._connected:
+            return None
+        try:
+            return getter()
+        except Exception:
+            return None
 
     def _feature_enabled(self, name: str) -> bool:
         return self._feature_flags.enabled(name) if self._feature_flags is not None else feature_enabled(name)
@@ -1038,17 +1074,24 @@ class MCPClient:
             raise RuntimeError(f"MCP server '{self.server_name}' still owns pending cleanup")
         self._closing = False
         self._disconnect_notified = False
+        await self._start_sdk_lifecycle(timeout=self._startup_timeout)
+
+    async def _start_sdk_lifecycle(self, *, timeout: float) -> None:
         self._loop = asyncio.get_running_loop()
         ready: asyncio.Future[None] = self._loop.create_future()
         self._close_event = asyncio.Event()
-        self._lifecycle_task = asyncio.create_task(
+        self._pending_http_generation = (
+            next(self._http_generation_seq) if self._transport == MCPTransport.HTTP else None
+        )
+        lifecycle_task = asyncio.create_task(
             self._run_sdk_lifecycle(ready, self._close_event),
             name=f"mcp-session-{self.server_name}",
         )
+        self._lifecycle_task = lifecycle_task
         try:
             await asyncio.wait_for(
                 asyncio.shield(ready),
-                timeout=self._startup_timeout,
+                timeout=timeout,
             )
         except BaseException:
             if ready.done():
@@ -1056,16 +1099,22 @@ class MCPClient:
                     ready.exception()
             else:
                 ready.add_done_callback(lambda fut: fut.exception() if not fut.cancelled() else None)
-            self._closing = True
-            self._close_event.set()
+            was_recovering = self._http_recovering
+            if not was_recovering:
+                self._closing = True
+            if self._close_event is not None:
+                self._close_event.set()
             receipt = await cancel_and_drain_receipt(
-                [self._lifecycle_task], timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+                [lifecycle_task], timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
                 label=f"MCP {self.server_name} startup lifecycle",
             )
             self._cleanup_pending = not receipt.completed
-            self._cleanup_reason = "startup_lifecycle_pending" if receipt.pending else ""
-            if receipt.completed:
+            if receipt.pending:
+                self._cleanup_reason = "startup_lifecycle_pending"
+            if receipt.completed and self._lifecycle_task is lifecycle_task:
                 self._lifecycle_task = None
+                self._close_event = None
+                self._http_get_session_id = None
             raise
 
     async def _run_sdk_lifecycle(
@@ -1073,10 +1122,14 @@ class MCPClient:
         ready: asyncio.Future[None],
         close_event: asyncio.Event,
     ) -> None:
+        current_task = asyncio.current_task()
+        http_generation = self._pending_http_generation
         try:
             transport_context = await self._sdk_transport_context()
             async with transport_context as streams:
                 read_stream, write_stream = streams[0], streams[1]
+                if self._transport == MCPTransport.HTTP and len(streams) > 2 and callable(streams[2]):
+                    self._http_get_session_id = streams[2]
                 transport_closed = asyncio.Event()
                 elicitation_callback = (
                     self._sdk_elicitation_callback
@@ -1099,6 +1152,8 @@ class MCPClient:
                     self._session = session
                     initialized = await session.initialize()
                     self._apply_initialize_result(initialized)
+                    if http_generation is not None:
+                        self._http_session_generation = http_generation
                     self._connected = True
                     if not ready.done():
                         ready.set_result(None)
@@ -1130,7 +1185,7 @@ class MCPClient:
             mapped = self._map_connection_error(exc)
             if not ready.done():
                 ready.set_exception(mapped)
-            elif self._closing:
+            elif self._closing or self._http_recovering:
                 if _is_benign_shutdown_stream_error(exc):
                     logger.debug("[MCP:%s] absorbed late transport stream error during close: %s", self.server_name, exc)
                     return
@@ -1142,8 +1197,10 @@ class MCPClient:
                 logger.warning("[MCP:%s] session ended: %s", self.server_name, mapped)
                 await self._notify_disconnect()
         finally:
-            self._connected = False
-            self._session = None
+            if self._lifecycle_task is current_task:
+                self._connected = False
+                self._session = None
+                self._http_get_session_id = None
             await self._close_oauth_callback()
 
     async def _close_oauth_callback(self) -> bool:
@@ -1159,7 +1216,45 @@ class MCPClient:
         self._oauth_callback = None
         return True
 
+    def _wrap_http_client_factory(
+        self,
+        generation: int | None,
+        base_factory: Callable[..., httpx.AsyncClient],
+    ) -> Callable[..., httpx.AsyncClient]:
+        def create_client(*, headers=None, timeout=None, auth=None) -> httpx.AsyncClient:
+            http_client = base_factory(headers=headers, timeout=timeout, auth=auth)
+            if generation is not None and generation > 0:
+                async def _observe_http_response(response: httpx.Response) -> None:
+                    req = response.request
+                    if (
+                        response.status_code == 404
+                        and req is not None
+                        and req.method.upper() == "POST"
+                        and bool(req.headers.get("mcp-session-id"))
+                    ):
+                        self._http_expired_generations.add(generation)
+                        try:
+                            payload = json.loads(req.content)
+                        except Exception:
+                            payload = None
+                        if isinstance(payload, dict) and payload.get("id") is not None:
+                            rid = payload["id"]
+                            if isinstance(rid, str):
+                                try:
+                                    rid = int(rid)
+                                except ValueError:
+                                    pass
+                            self._http_404_requests.add((generation, rid))
+
+                hooks = list(http_client.event_hooks.get("response") or [])
+                hooks.append(_observe_http_response)
+                http_client.event_hooks["response"] = hooks
+            return http_client
+
+        return create_client
+
     async def _sdk_transport_context(self) -> Any:
+        http_generation = self._pending_http_generation
         binding = self._execution_binding
         if binding is not None and binding.environment_id != "local":
             if self._transport == MCPTransport.STDIO:
@@ -1173,8 +1268,11 @@ class MCPClient:
 
             return streamablehttp_client(self._url, headers=await self._resolved_http_headers(),
                 timeout=self._request_timeout, sse_read_timeout=max(self._request_timeout, self._tool_timeout),
-                auth=await self._http_oauth_auth(), httpx_client_factory=executor_mcp_http_client_factory(
-                    binding.lease, bearer_token_env_var=binding.bearer_token_env_var))
+                auth=await self._http_oauth_auth(),
+                httpx_client_factory=self._wrap_http_client_factory(
+                    http_generation,
+                    executor_mcp_http_client_factory(binding.lease, bearer_token_env_var=binding.bearer_token_env_var),
+                ))
         if self._transport == MCPTransport.STDIO:
             command = sys.executable if self._command == "python" else self._command
             # Local MCP processes receive the platform core plus variables and
@@ -1209,6 +1307,10 @@ class MCPClient:
                 timeout=self._request_timeout,
                 sse_read_timeout=max(self._request_timeout, self._tool_timeout),
                 auth=await self._http_oauth_auth(),
+                httpx_client_factory=self._wrap_http_client_factory(
+                    http_generation,
+                    create_mcp_http_client,
+                ),
             )
         if self._transport == MCPTransport.WEBSOCKET:
             if not self._feature_enabled("mcp_websocket_transport"):
@@ -1332,27 +1434,227 @@ class MCPClient:
         self._server_info = _model_dict(server_info) or dict(raw.get("serverInfo") or {})
         self._set_server_instructions(getattr(result, "instructions", raw.get("instructions", "")))
 
+    async def _wait_for_http_recovery(self, *, deadline: float | None = None) -> None:
+        if self._connected or not (self._http_recovering or self._http_session_recovery_lock.locked()):
+            return
+        if deadline is None:
+            async with self._http_session_recovery_lock:
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out waiting for HTTP session recovery on '{self.server_name}'")
+        async with asyncio.timeout(remaining):
+            async with self._http_session_recovery_lock:
+                return
+
+    def _is_expired_http_session_error(
+        self,
+        exc: BaseException,
+        generation: int,
+        *,
+        request_id: Any = None,
+    ) -> bool:
+        if self._transport != MCPTransport.HTTP or self._closing:
+            return False
+        if generation <= 0 or generation not in self._http_expired_generations:
+            return False
+        if request_id is not None:
+            if (generation, request_id) not in self._http_404_requests:
+                return False
+            if isinstance(exc, McpError) and exc.error.code in {32600, types.CONNECTION_CLOSED}:
+                return True
+            return isinstance(exc, (anyio.ClosedResourceError, anyio.EndOfStream, ConnectionError))
+        return (
+            isinstance(exc, McpError)
+            and exc.error.code == 32600
+            and exc.error.message == "Session terminated"
+        )
+
+    async def _close_expired_http_lifecycle(self, *, deadline: float | None = None) -> None:
+        self._connected = False
+        session = self._session
+        if isinstance(session, _LifecycleClientSession):
+            session._shield_response_drain = True
+            await session.cancel_all_server_requests(reason="mcp_http_session_expired")
+        if self._close_event is not None:
+            self._close_event.set()
+        task = self._lifecycle_task
+        if task is not None:
+            wait_budget = CANCELLATION_DRAIN_TIMEOUT_SECONDS
+            if deadline is not None:
+                wait_budget = max(0.05, min(wait_budget, deadline - time.monotonic()))
+            try:
+                done, _ = await asyncio.wait({task}, timeout=wait_budget)
+            except asyncio.CancelledError:
+                with anyio.CancelScope(shield=True):
+                    receipt = await cancel_and_drain_receipt(
+                        [task],
+                        timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+                        label=f"MCP {self.server_name} expired HTTP lifecycle",
+                    )
+                    if receipt.pending:
+                        self._cleanup_pending = True
+                        self._cleanup_reason = "http_recovery_lifecycle_pending"
+                    elif self._lifecycle_task is task:
+                        self._lifecycle_task = None
+                        self._close_event = None
+                        self._session = None
+                        self._http_get_session_id = None
+                raise
+            if not done:
+                receipt = await cancel_and_drain_receipt(
+                    [task],
+                    timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+                    label=f"MCP {self.server_name} expired HTTP lifecycle",
+                )
+                if receipt.pending:
+                    self._cleanup_pending = True
+                    self._cleanup_reason = "http_recovery_lifecycle_pending"
+                    raise ConnectionError(
+                        f"MCP server '{self.server_name}' expired HTTP session cleanup is still pending"
+                    )
+            elif not task.cancelled():
+                task.result()
+        if not await self._close_oauth_callback():
+            raise ConnectionError(
+                f"MCP server '{self.server_name}' OAuth callback close is still pending"
+            )
+        if self._lifecycle_task is task:
+            self._lifecycle_task = None
+            self._close_event = None
+            self._session = None
+            self._http_get_session_id = None
+
+    async def _recover_expired_http_session(
+        self,
+        failed_generation: int,
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        async with self._http_session_recovery_lock:
+            if self._closing:
+                raise ConnectionError(f"MCP server '{self.server_name}' is closing")
+            if self._cleanup_pending:
+                raise RuntimeError(f"MCP server '{self.server_name}' still owns pending cleanup")
+            if (
+                self._http_session_generation != failed_generation
+                and self._connected
+                and self._session is not None
+            ):
+                return
+            if deadline is not None and deadline - time.monotonic() <= 0:
+                raise TimeoutError(
+                    f"Timed out before recovering expired HTTP session on '{self.server_name}'"
+                )
+            old_subscriptions = sorted(self._subscribed_resources)
+            self._subscribed_resources.clear()
+            self._subscription_restore_errors.clear()
+            self._http_recovering = True
+            try:
+                await self._close_expired_http_lifecycle(deadline=deadline)
+                connect_timeout = self._startup_timeout
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out while recovering expired HTTP session on '{self.server_name}'"
+                        )
+                    connect_timeout = min(connect_timeout, remaining)
+                await self._start_sdk_lifecycle(timeout=connect_timeout)
+                for uri in old_subscriptions:
+                    if not self._server_capabilities.resources_subscribe:
+                        self._subscription_restore_errors[uri] = "server does not support resource subscriptions"
+                        continue
+                    try:
+                        restore_timeout: float | None = None
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError("Timed out while restoring resource subscription")
+                            restore_timeout = remaining
+                        await self._send_request(
+                            "resources/subscribe",
+                            {"uri": uri},
+                            timeout_override=restore_timeout,
+                        )
+                        self._subscribed_resources.add(uri)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self._subscription_restore_errors[uri] = str(exc)
+                        logger.warning(
+                            "[MCP:%s] failed to restore resource subscription %s after HTTP session expiry: %s",
+                            self.server_name,
+                            uri,
+                            exc,
+                        )
+            finally:
+                self._http_recovering = False
+
     async def _request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         task = asyncio.current_task()
         self._active_request_tasks.add(task)
         try:
-            return await self._send_request(method, params)
+            budget = (
+                self._tool_request_timeout_seconds(params or {})
+                if method in {"tools/call", "resources/list", "resources/templates/list", "resources/read"}
+                else self._request_timeout
+            )
+            deadline = time.monotonic() + budget
+            for attempt in (0, 1):
+                await self._wait_for_http_recovery(deadline=deadline)
+                generation = self._http_session_generation
+                timeout_override: float | None = None
+                if attempt > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out while waiting for response to {method} after {budget} seconds."
+                        )
+                    timeout_override = remaining
+                id_sink: list[Any] = []
+                sink_token = _current_request_id_sink.set(id_sink)
+                try:
+                    return await self._send_request(method, params, timeout_override=timeout_override)
+                except Exception as exc:
+                    request_id = id_sink[-1] if id_sink else None
+                    if attempt == 0 and self._is_expired_http_session_error(
+                        exc, generation, request_id=request_id
+                    ):
+                        await self._recover_expired_http_session(generation, deadline=deadline)
+                        continue
+                    raise
+                finally:
+                    _current_request_id_sink.reset(sink_token)
+            raise RuntimeError(f"Unexpected retry fallthrough for MCP request {method}")
         finally:
             self._active_request_tasks.discard(task)
 
-    async def _send_request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _send_request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout_override: float | None = None,
+    ) -> dict[str, Any]:
         session = self._session
         if session is None:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         params = params or {}
         if method == "tools/list":
-            result = await session.list_tools(cursor=params.get("cursor"))
+            if timeout_override is not None:
+                async with asyncio.timeout(timeout_override):
+                    result = await session.list_tools(cursor=params.get("cursor"))
+            else:
+                result = await session.list_tools(cursor=params.get("cursor"))
         elif method == "tools/call":
             # Source CallToolResult owns arbitrary content Values and preserves
             # unknown block kinds. Use the SDK framing/lifecycle with that
             # native result shape instead of narrowing it to the SDK's union.
             meta = params.get("_meta")
             timeout = self._tool_request_timeout_seconds(params)
+            if timeout_override is not None:
+                timeout = min(timeout, timeout_override)
             request = types.ClientRequest(types.CallToolRequest(params=types.CallToolRequestParams(
                 name=params["name"], arguments=params.get("arguments"),
                 _meta=types.RequestParams.Meta(**meta) if meta else None,
@@ -1372,6 +1674,8 @@ class MCPClient:
                     )
         elif method in {"resources/list", "resources/templates/list", "resources/read"}:
             timeout = self._tool_request_timeout_seconds(params)
+            if timeout_override is not None:
+                timeout = min(timeout, timeout_override)
             cursor = params.get("cursor")
             try:
                 if callable(getattr(session, "send_request", None)):
@@ -1415,14 +1719,30 @@ class MCPClient:
                     ) from exc
                 raise
         elif method == "resources/subscribe":
-            result = await session.subscribe_resource(AnyUrl(str(params["uri"])))
+            if timeout_override is not None:
+                async with asyncio.timeout(timeout_override):
+                    result = await session.subscribe_resource(AnyUrl(str(params["uri"])))
+            else:
+                result = await session.subscribe_resource(AnyUrl(str(params["uri"])))
         elif method == "resources/unsubscribe":
-            result = await session.unsubscribe_resource(AnyUrl(str(params["uri"])))
+            if timeout_override is not None:
+                async with asyncio.timeout(timeout_override):
+                    result = await session.unsubscribe_resource(AnyUrl(str(params["uri"])))
+            else:
+                result = await session.unsubscribe_resource(AnyUrl(str(params["uri"])))
         elif method == "prompts/list":
-            result = await session.list_prompts(cursor=params.get("cursor"))
+            if timeout_override is not None:
+                async with asyncio.timeout(timeout_override):
+                    result = await session.list_prompts(cursor=params.get("cursor"))
+            else:
+                result = await session.list_prompts(cursor=params.get("cursor"))
         elif method == "prompts/get":
             arguments = {str(k): str(v) for k, v in dict(params.get("arguments") or {}).items()}
-            result = await session.get_prompt(str(params.get("name") or ""), arguments)
+            if timeout_override is not None:
+                async with asyncio.timeout(timeout_override):
+                    result = await session.get_prompt(str(params.get("name") or ""), arguments)
+            else:
+                result = await session.get_prompt(str(params.get("name") or ""), arguments)
         else:
             raise ValueError(f"Unsupported MCP facade operation: {method}")
         return _bounded_response(self.server_name, method, result)
@@ -1480,6 +1800,7 @@ class MCPClient:
         raise ConnectionError(f"MCP server '{self.server_name}' exceeded pagination limit")
 
     async def list_tools(self, *, publish: bool = True) -> list[MCPToolDef]:
+        await self._wait_for_http_recovery()
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.tools:
@@ -1553,7 +1874,7 @@ class MCPClient:
         request_owner: dict[str, Any] | None = None,
         request_meta: dict[str, Any] | None = None,
     ) -> MCPCallResult:
-        if not self._connected:
+        if not self._connected and not (self._http_recovering or self._http_session_recovery_lock.locked()):
             return self._tool_error(f"MCP server '{self.server_name}' is not connected")
         if self._requires_read_only_tools and tool_name not in self._read_only_tools:
             return self._tool_error("This MCP connection only allows read-only tools")
@@ -1696,7 +2017,7 @@ class MCPClient:
                 self._active_tool_request_owners.pop(owner_key, None)
 
     async def list_resources(self, *, request_owner: dict[str, Any] | None = None) -> list[MCPResourceDef]:
-        if not self._connected:
+        if not self._connected and not (self._http_recovering or self._http_session_recovery_lock.locked()):
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return []
@@ -1710,7 +2031,7 @@ class MCPClient:
     async def list_resources_page(
         self, cursor: str | None = None, *, request_owner: dict[str, Any] | None = None,
     ) -> tuple[list[MCPResourceDef], str | None]:
-        if not self._connected:
+        if not self._connected and not (self._http_recovering or self._http_session_recovery_lock.locked()):
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return [], None
@@ -1724,7 +2045,7 @@ class MCPClient:
     async def list_resources_result(
         self, cursor: str | None = None, *, request_owner: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if not self._connected:
+        if not self._connected and not (self._http_recovering or self._http_session_recovery_lock.locked()):
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return {"resources": []}
@@ -1739,7 +2060,7 @@ class MCPClient:
     async def list_all_resource_items(
         self, *, templates: bool = False, request_owner: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        if not self._connected:
+        if not self._connected and not (self._http_recovering or self._http_session_recovery_lock.locked()):
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return []
@@ -1777,7 +2098,7 @@ class MCPClient:
     async def list_resource_templates(
         self, *, request_owner: dict[str, Any] | None = None,
     ) -> list[MCPResourceTemplateDef]:
-        if not self._connected:
+        if not self._connected and not (self._http_recovering or self._http_session_recovery_lock.locked()):
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return []
@@ -1791,7 +2112,7 @@ class MCPClient:
     async def list_resource_templates_page(
         self, cursor: str | None = None, *, request_owner: dict[str, Any] | None = None,
     ) -> tuple[list[MCPResourceTemplateDef], str | None]:
-        if not self._connected:
+        if not self._connected and not (self._http_recovering or self._http_session_recovery_lock.locked()):
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return [], None
@@ -1805,7 +2126,7 @@ class MCPClient:
     async def list_resource_templates_result(
         self, cursor: str | None = None, *, request_owner: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if not self._connected:
+        if not self._connected and not (self._http_recovering or self._http_session_recovery_lock.locked()):
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return {"resourceTemplates": []}
@@ -1846,7 +2167,7 @@ class MCPClient:
     async def read_resource_result(
         self, uri: str, *, request_owner: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if not self._connected:
+        if not self._connected and not (self._http_recovering or self._http_session_recovery_lock.locked()):
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         return await self._run_owned_resource_request(
             "resources/read",
@@ -1855,6 +2176,7 @@ class MCPClient:
         )
 
     async def subscribe_resource(self, uri: str) -> bool:
+        await self._wait_for_http_recovery()
         if not self._connected or not self._server_capabilities.resources_subscribe:
             return False
         await self._request("resources/subscribe", {"uri": uri})
@@ -1862,6 +2184,7 @@ class MCPClient:
         return True
 
     async def unsubscribe_resource(self, uri: str) -> bool:
+        await self._wait_for_http_recovery()
         if not self._connected or not self._server_capabilities.resources_subscribe:
             return False
         await self._request("resources/unsubscribe", {"uri": uri})
@@ -1877,6 +2200,7 @@ class MCPClient:
         return result
 
     async def list_prompts(self) -> list[MCPPromptDef]:
+        await self._wait_for_http_recovery()
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.prompts:
@@ -1918,6 +2242,7 @@ class MCPClient:
         return prompts
 
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> str:
+        await self._wait_for_http_recovery()
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         result = await self._request("prompts/get", {"name": name, "arguments": arguments or {}})

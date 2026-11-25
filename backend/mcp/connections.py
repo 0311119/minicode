@@ -144,6 +144,18 @@ class MCPConnection:
     def catalog_cache(self):
         return self.tool_catalog.cache
 
+    @property
+    def disconnected(self) -> bool:
+        if self.closed or self.retired:
+            return True
+        if self.task is not None and self.task.done():
+            if self.startup_error is not None or self.task.cancelled():
+                return True
+            if bool(getattr(self.client, "_http_recovering", False)):
+                return False
+            return self.client is None or not bool(getattr(self.client, "connected", False))
+        return False
+
     def acquire(self, *, on_disconnect, on_tools_changed, on_release=None,
             refresh_tool_list=True, refresh_timeout=30.0) -> MCPConnectionView:
         view = MCPConnectionView(self, on_disconnect, on_tools_changed, on_release,
@@ -398,6 +410,9 @@ class MCPConnectionPool:
             raise RuntimeError("The receiving thread's MCP connection owner is closed")
         previous = self.active.get(name)
         connection = self.connections.get(identity)
+        if connection is not None and connection.disconnected:
+            self._retire(connection)
+            connection = None
         if connection is None or connection.closed or connection.retired:
             factory, close = capture()
             connection = MCPConnection(factory=factory, close=close, identity=identity)
@@ -430,11 +445,30 @@ class MCPConnectionPool:
         context = self.catalog_cache.context(identity)
         return context.get() if context is not None else None
 
-    async def restart(self, name: str) -> None:
-        connection = self.active.pop(name, None)
-        if connection is not None:
-            self._retire(connection)
-            await connection.aclose()
+    async def restart(self, name: str) -> bool:
+        connection = self.active.get(name)
+        if connection is None:
+            return False
+        client = connection.client
+        if client is not None and callable(getattr(client, "close", None)):
+            closed = await client.close()
+            if not closed:
+                self.active.pop(name, None)
+                self._retire(connection)
+                status = getattr(client, "cleanup_status", None) or {}
+                reason = str(status.get("reason") or "cleanup_pending")
+                raise RuntimeError(
+                    f"MCP server '{name}' is still shutting down and cannot restart ({reason})"
+                )
+        self.active.pop(name, None)
+        connection.retired = True
+        if self.connections.get(connection.identity) is connection:
+            self.connections.pop(connection.identity)
+        self._retired.add(connection)
+        await connection.aclose()
+        if not connection.views:
+            self._retired.discard(connection)
+        return True
 
     async def reconnect(self, name: str, failed: MCPConnection) -> None:
         """All observers of one dead transport join one replacement generation."""

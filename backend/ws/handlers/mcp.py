@@ -29,6 +29,7 @@ from backend.services.mcp_service import (
     remove_mcp_server,
     reject_project_mcp,
     restart_mcp_server,
+    _require_connectable_server,
     toggle_mcp_server,
     update_mcp_server,
 )
@@ -888,8 +889,77 @@ async def handle_mcp_restart(session: "WebSocketSession", data: dict[str, Any]) 
         session,
         data,
         command="mcp.restart",
-        invoke=lambda mgr, payload: restart_mcp_server(mgr, payload.get("name", "")),
+        invoke=lambda mgr, payload: _restart_mcp_for_command(session, mgr, payload),
     )
+
+
+def _mcp_command_conversation_id(session: "WebSocketSession", data: dict[str, Any]) -> str | None:
+    conversation_id = str(
+        data.get("owner_conversation_id")
+        or data.get("ownerConversationId")
+        or data.get("conversation_id")
+        or getattr(session, "active_conversation_id", "")
+        or ""
+    ).strip()
+    return conversation_id or None
+
+
+def _target_thread_runtime(session: "WebSocketSession", conversation_id: str | None) -> Any | None:
+    if not conversation_id:
+        return None
+    registry = getattr(session, "execution_contexts", None) or getattr(
+        getattr(session, "ws_manager", None), "execution_contexts", None
+    )
+    if registry is None:
+        return None
+    context_for = getattr(registry, "context_for", None)
+    if callable(context_for):
+        context = context_for(conversation_id)
+        if context is not None:
+            host = getattr(context, "host", None)
+            if host is not None and host is not session:
+                return None
+            return getattr(context, "thread_runtime", None)
+    repo = getattr(session, "conversation_repo", None)
+    store_fn = getattr(repo, "store_instance_id", None)
+    store_id = store_fn() if callable(store_fn) else None
+    thread_runtime_for = getattr(registry, "thread_runtime_for", None)
+    if store_id and callable(thread_runtime_for):
+        return thread_runtime_for(store_id, conversation_id)
+    return None
+
+
+async def _restart_mcp_for_command(
+    session: "WebSocketSession",
+    manager: Any,
+    payload: dict[str, Any],
+) -> list[dict[str, Any]]:
+    server_name = str(payload.get("name") or "").strip()
+    if not server_name:
+        return await restart_mcp_server(manager, server_name)
+    if callable(getattr(manager, "get_all_status", None)):
+        _require_connectable_server(manager, server_name)
+    thread_runtime = _target_thread_runtime(session, _mcp_command_conversation_id(session, payload))
+    thread_error: Exception | None = None
+    if thread_runtime is not None:
+        try:
+            mcp_connections = getattr(thread_runtime, "mcp_connections", None)
+            if mcp_connections is not None:
+                await mcp_connections.restart(server_name)
+            if server_name == "node_repl":
+                companions = getattr(thread_runtime, "node_repl_companions", None)
+                if companions is not None:
+                    await companions.retire()
+            elif server_name == "cua_repl":
+                companions = getattr(thread_runtime, "cua_repl_companions", None)
+                if companions is not None:
+                    await companions.retire()
+        except Exception as exc:
+            thread_error = exc
+    servers = await restart_mcp_server(manager, server_name)
+    if thread_error is not None:
+        raise MCPConfigApplyError("thread_runtime_restart", thread_error) from thread_error
+    return servers
 
 
 async def _handle_project_mcp_decision(
