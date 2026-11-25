@@ -213,3 +213,76 @@ async def test_environment_refresh_scopes_parent_before_registry_and_keeps_same_
             await task
         for current in prepared:
             await current.aclose()
+
+
+@pytest.mark.asyncio
+async def test_executor_skill_read_enforces_package_containment_before_file_open(tmp_path):
+    from types import SimpleNamespace
+    from backend.skills.environment_catalog import ExecutorCapabilityRoot, ExecutorRootDiscovery
+    from backend.workspace.executor_local_fs import LocalExecutorFileSystem
+
+    skills_root = tmp_path / "skills"
+    package_dir = skills_root / "owned-skill"
+    (package_dir / "nested").mkdir(parents=True)
+    document = "---\nname: owned-skill\ndescription: Owned fixture\n---\nMain instructions.\n"
+    (package_dir / "SKILL.md").write_text(document, encoding="utf-8")
+    (package_dir / "nested" / "reference.txt").write_text("legitimate package reference", encoding="utf-8")
+    outside = tmp_path / "outside-package.txt"
+    outside.write_text("OUTSIDE_SECRET_MARKER", encoding="utf-8")
+
+    fs = LocalExecutorFileSystem()
+    try:
+        root = ExecutorCapabilityRoot(
+            "owned-auth", "local", skills_root.as_uri(), SimpleNamespace(filesystem=fs), None, "macos", True, False
+        )
+        discovery = ExecutorRootDiscovery(
+            root,
+            {"skills": [{"instructions": {"path": (package_dir / "SKILL.md").as_uri(), "contents": document}}]},
+        )
+        catalog = ExecutorSkillCatalog((discovery,))
+        tool = ReadSkillTool(catalog)
+        pkg = catalog.entries[0].package
+
+        ok = await tool.execute({"package": pkg, "resource": f"{pkg}/nested/reference.txt"})
+        assert not ok.is_error
+        payload = json.loads(ok.content)
+        assert payload["contents"] == "legitimate package reference"
+        assert payload["skill_root"] == str(package_dir.resolve())
+
+        for escaped in (
+            "../outside-package.txt",
+            f"file:{outside}",
+            outside.as_uri(),
+            "%2e%2e/outside-package.txt",
+            "~/outside-package.txt",
+            "nested/%2e%2e/%2e%2e/outside-package.txt",
+        ):
+            res = await tool.execute({"package": pkg, "resource": f"{pkg}/{escaped}"})
+            assert res.is_error, escaped
+            assert "OUTSIDE_SECRET_MARKER" not in res.content
+            assert "does not match its package" in res.content
+
+        class FakeWindowsFs:
+            read_calls = 0
+
+            async def read_file_text(self, *_args, **_kwargs):
+                self.read_calls += 1
+                raise AssertionError("Must reject Windows escape before filesystem read")
+
+        win_fs = FakeWindowsFs()
+        win_root = ExecutorCapabilityRoot(
+            "win-auth", "win", "file:///C:/audit/skills", SimpleNamespace(filesystem=win_fs), None, "windows", True, False
+        )
+        win_discovery = ExecutorRootDiscovery(
+            win_root,
+            {"skills": [{"instructions": {"path": "file:///C:/audit/skills/owned-skill/SKILL.md", "contents": document}}]},
+        )
+        win_catalog = ExecutorSkillCatalog((win_discovery,))
+        win_tool = ReadSkillTool(win_catalog)
+        win_pkg = win_catalog.entries[0].package
+        for win_escape in ("..\\..\\outside-package.txt", "C:\\audit\\outside-package.txt", "C:/audit/outside-package.txt"):
+            res = await win_tool.execute({"package": win_pkg, "resource": f"{win_pkg}/{win_escape}"})
+            assert res.is_error, win_escape
+        assert win_fs.read_calls == 0
+    finally:
+        await fs.close()

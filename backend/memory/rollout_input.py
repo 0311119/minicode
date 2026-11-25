@@ -51,25 +51,41 @@ def _message_items(message: dict) -> Iterable[dict]:
         yield {"type": "function_call_output", "call_id": message.get("tool_call_id"), "output": message.get("content", "")}
         return
     blocks = message.get("blocks", ())
+    terminal_status = str(message.get("terminal_status") or message.get("status") or "").strip().lower()
     if role == "assistant" and blocks:
+        yielded_answer = False
         for block in blocks:
             kind = block.get("type")
             if kind == "tool_call":
                 yield from _tool_items(block["record"])
             elif kind == "text" or kind == "process" and block.get("source") in {"model_commentary", "model_preamble", "post_tool"}:
                 source = block.get("source", "")
-                if source in {"model_final", "model_commentary", "model_preamble", "post_tool", "async", "retained", ""} and block.get("content"):
-                    yield _message("assistant", block["content"], phase="commentary"
-                        if source in {"model_commentary", "model_preamble", "post_tool"} else "final_answer")
+                if source in {"model_final", "partial", "reply", "model_commentary", "model_preamble", "post_tool", "async", "retained", ""} and block.get("content"):
+                    if source in {"model_commentary", "model_preamble", "post_tool"}:
+                        phase = "commentary"
+                    elif source == "partial" or block.get("status") in {"partial", "cancelled", "interrupted"} or (source == "" and terminal_status in {"partial", "cancelled", "interrupted"}):
+                        phase = "partial"
+                        yielded_answer = True
+                    else:
+                        phase = "final_answer"
+                        yielded_answer = True
+                    yield _message("assistant", block["content"], phase=phase)
             elif kind == "progress" and block.get("subagentId") and block.get("detail"):
                 yield _message("user", _json({key: block[key] for key in ("subagentId", "subagentName", "subagentStatus", "detail") if key in block}),
                     content_kind="multi_agent.notification", input_origin="agent")
+        fallback_content = str(message.get("content") or "")
+        if not yielded_answer and fallback_content:
+            fallback_phase = "partial" if terminal_status in {"partial", "cancelled", "interrupted"} or message.get("phase") == "partial" else (message.get("phase") or "final_answer")
+            yield _message("assistant", fallback_content, phase=fallback_phase)
         return
     content = str(message.get("content") or "")
     if role == "user" and _excluded_context(content):
         return
     metadata = message.get("metadata") or {}
-    item = _message(role, content, phase=message.get("phase", ""),
+    phase = message.get("phase", "")
+    if role == "assistant" and not phase and terminal_status in {"partial", "cancelled", "interrupted"}:
+        phase = "partial"
+    item = _message(role, content, phase=phase,
         content_kind=message.get("content_kind", metadata.get("content_kind", "")),
         input_origin=message.get("input_origin", metadata.get("input_origin", "")))
     for attachment in message.get("attachments", ()):
@@ -145,7 +161,8 @@ def serialize_tiered_input(transcript: list[dict], *, max_bytes: int) -> str:
         text = redact_secrets(text)
         if tier == 5 and kind == "function_call_output":
             text = truncate_middle_bytes(text, 8_000 - 96)
-        rows.append((tier, f"[{_LABELS[tier]}]\n{truncate_middle_bytes(text, 10_000 - 96)}\n"))
+        label = "assistant partial" if tier == 1 and item.get("phase") == "partial" else _LABELS[tier]
+        rows.append((tier, f"[{label}]\n{truncate_middle_bytes(text, 10_000 - 96)}\n"))
     remaining = max(0, max_bytes - len(_OMITTED))
     selected = [None] * len(rows)
     for tier in range(len(_LABELS)):

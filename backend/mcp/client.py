@@ -966,12 +966,41 @@ class MCPClient:
                     _NativeCallToolResult,
                     request_read_timeout_seconds=timedelta(seconds=timeout),
                 )
-        elif method == "resources/list":
-            result = await session.list_resources(cursor=params.get("cursor"))
-        elif method == "resources/templates/list":
-            result = await session.list_resource_templates(cursor=params.get("cursor"))
-        elif method == "resources/read":
-            result = await session.read_resource(AnyUrl(str(params["uri"])))
+        elif method in {"resources/list", "resources/templates/list", "resources/read"}:
+            timeout = self._tool_request_timeout_seconds(params)
+            cursor = params.get("cursor")
+            try:
+                async with asyncio.timeout(timeout):
+                    if callable(getattr(session, "send_request", None)):
+                        paginated = types.PaginatedRequestParams(cursor=cursor) if cursor is not None else None
+                        if method == "resources/list":
+                            request = types.ClientRequest(types.ListResourcesRequest(params=paginated))
+                            result_type = types.ListResourcesResult
+                        elif method == "resources/templates/list":
+                            request = types.ClientRequest(types.ListResourceTemplatesRequest(params=paginated))
+                            result_type = types.ListResourceTemplatesResult
+                        else:
+                            request = types.ClientRequest(
+                                types.ReadResourceRequest(params=types.ReadResourceRequestParams(uri=AnyUrl(str(params["uri"]))))
+                            )
+                            result_type = types.ReadResourceResult
+                        result = await session.send_request(
+                            request,
+                            result_type,
+                            request_read_timeout_seconds=timedelta(seconds=timeout),
+                        )
+                    elif method == "resources/list":
+                        result = await session.list_resources(cursor=cursor)
+                    elif method == "resources/templates/list":
+                        result = await session.list_resource_templates(cursor=cursor)
+                    else:
+                        result = await session.read_resource(AnyUrl(str(params["uri"])))
+            except TimeoutError as exc:
+                if not str(exc):
+                    raise TimeoutError(
+                        f"Timed out while waiting for response to {method} after {timeout} seconds."
+                    ) from exc
+                raise
         elif method == "resources/subscribe":
             result = await session.subscribe_resource(AnyUrl(str(params["uri"])))
         elif method == "resources/unsubscribe":

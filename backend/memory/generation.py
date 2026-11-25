@@ -520,13 +520,34 @@ class MemoryGenerationCoordinator:
                 continue
             content = self._strip_injected_fragments(str(raw_message.get("content") or ""))
             item: dict[str, Any] = {"role": role, "content": content}
+            raw_calls: list[dict[str, Any]] = []
+            seen_call_ids: dict[str, int] = {}
             tool_calls = raw_message.get("tool_calls")
+            candidates: list[dict[str, Any]] = []
             if isinstance(tool_calls, list):
-                item["tool_calls"] = [
-                    self._filtered_tool_call(call)
-                    for call in tool_calls
-                    if isinstance(call, dict)
-                ]
+                candidates.extend(call for call in tool_calls if isinstance(call, dict))
+            blocks = raw_message.get("blocks")
+            if isinstance(blocks, list):
+                for block in blocks:
+                    if isinstance(block, dict) and block.get("type") == "tool_call":
+                        record = block.get("record")
+                        if isinstance(record, dict):
+                            candidates.append(record)
+            for call in candidates:
+                raw_id = call.get("id") or call.get("tool_call_id")
+                call_id = str(raw_id) if raw_id is not None and str(raw_id) else ""
+                if call_id and call_id in seen_call_ids:
+                    prev_idx = seen_call_ids[call_id]
+                    prev_status = str(raw_calls[prev_idx].get("status") or "").strip().lower()
+                    curr_status = str(call.get("status") or "").strip().lower()
+                    if prev_status in {"pending", "running"} and curr_status not in {"pending", "running"}:
+                        raw_calls[prev_idx] = call
+                    continue
+                if call_id:
+                    seen_call_ids[call_id] = len(raw_calls)
+                raw_calls.append(call)
+            if raw_calls:
+                item["tool_calls"] = [self._filtered_tool_call(call) for call in raw_calls]
             filtered.append(item)
         serialized = json.dumps(filtered, ensure_ascii=False, separators=(",", ":"))
         budget = self._phase1_input_char_budget()
@@ -541,20 +562,23 @@ class MemoryGenerationCoordinator:
 
     @staticmethod
     def _filtered_tool_call(call: dict[str, Any]) -> dict[str, Any]:
+        status = str(call.get("status") or "")
         filtered: dict[str, Any] = {
             "name": str(call.get("name") or call.get("tool_name") or ""),
-            "status": str(call.get("status") or ""),
+            "status": status,
         }
-        arguments = call.get("arguments")
-        if arguments is None:
-            arguments = call.get("input")
-        if arguments is not None:
-            filtered["arguments"] = _sanitize_rollout_value(arguments)
-        output = call.get("output")
-        if output is None:
-            output = call.get("result")
-        if output is not None:
-            filtered["output"] = _sanitize_rollout_value(output)
+        call_id = call.get("id") or call.get("tool_call_id")
+        if call_id is not None and str(call_id):
+            filtered["call_id"] = str(call_id)
+        for key in ("arguments", "args", "input"):
+            if call.get(key) is not None:
+                filtered["arguments"] = _sanitize_rollout_value(call[key])
+                break
+        if status.strip().lower() not in {"pending", "running"}:
+            for key in ("output", "result", "summary"):
+                if call.get(key) is not None:
+                    filtered["output"] = _sanitize_rollout_value(call[key])
+                    break
         return filtered
 
     def _phase1_input_char_budget(self) -> int:

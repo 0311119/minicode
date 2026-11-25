@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from urllib.parse import unquote, urlsplit
 
 import yaml
 
@@ -314,12 +316,21 @@ class ExecutorSkillCatalog:
         requested = resource or entry.main_resource
         prefix = package.rstrip("/") + "/"
         relative = requested.removeprefix(prefix)
-        if not requested.startswith(prefix) or any(part in {"", ".", ".."} for part in relative.split("/")):
+        if not requested.startswith(prefix) or not relative or "\\" in relative or "\0" in relative:
+            raise ValueError("executor skill resource does not match its package")
+        if urlsplit(relative).scheme or re.match(r"^[A-Za-z]:", relative) or relative == "~" or relative.startswith("~/"):
+            raise ValueError("executor skill resource does not match its package")
+        for part in relative.split("/"):
+            decoded = unquote(part)
+            if part in {"", ".", ".."} or decoded in {"", ".", ".."} or "/" in decoded or "\\" in decoded or "\0" in decoded:
+                raise ValueError("executor skill resource does not match its package")
+        root = self.roots[entry.authority_id]
+        package_root = root.uri(entry.main_path).parent
+        path = package_root.joinpath(relative)
+        if not path.is_relative_to(package_root) or path == package_root:
             raise ValueError("executor skill resource does not match its package")
         if requested == entry.main_resource and entry.instructions is not None:
             return entry, requested, entry.instructions
-        root = self.roots[entry.authority_id]
-        path = root.uri(entry.main_path).parent.joinpath(relative)
         contents = await _read_text(root, path.uri)
         return entry, requested, contents
 

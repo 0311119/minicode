@@ -310,3 +310,135 @@ async def test_dual_write_retains_provider_owner_until_both_workers_settle(memor
     finally:
         release_second.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_v2_tiered_input_retains_partial_max_output_cancelled_and_reply_while_excluding_thinking(
+    tmp_path: Path,
+) -> None:
+    from backend.agent.turn_state import AgentTurnState
+    from backend.memory.rollout_input import _message_items
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    repository = ConversationRepository(tmp_path / "conversations")
+
+    # 1. Max-output truncated partial turn.
+    max_turn = AgentTurnState(now_ms=lambda: 1_000)
+    max_turn.append_thinking("INTERNAL_THINKING_MUST_NOT_LEAK_1")
+    max_turn.complete_agent_message(
+        {
+            "id": "partial-max-1",
+            "text": "MAX_OUTPUT_PARTIAL_ANSWER_KEEP",
+            "source": "partial",
+            "status": "partial",
+        },
+        finish_reason="length",
+    )
+    max_snapshot = max_turn.finalize(terminal_status="partial")
+
+    # 2. User-cancelled streaming turn with non-empty accumulated answer delta.
+    cancel_turn = AgentTurnState(now_ms=lambda: 2_000)
+    cancel_turn.append_thinking("INTERNAL_THINKING_MUST_NOT_LEAK_2")
+    cancel_turn.start_agent_message("cancel-msg-1", {"phase": "final_answer"})
+    cancel_turn.append_agent_message_delta("cancel-msg-1", "CANCELLED_STREAM_PARTIAL_KEEP")
+    cancel_snapshot = cancel_turn.finalize(terminal_status="cancelled")
+
+    # 3. Normal reply source + noisy tier-3 commentary to verify tier-1 partial priority.
+    reply_turn = AgentTurnState(now_ms=lambda: 3_000)
+    reply_turn.complete_agent_message(
+        {
+            "id": "commentary-1",
+            "text": "VERBOSE_COMMENTARY_DROP " * 200,
+            "source": "model_commentary",
+            "status": "completed",
+        }
+    )
+    reply_turn.complete_agent_message(
+        {
+            "id": "reply-1",
+            "text": "DIRECT_REPLY_ANSWER_KEEP",
+            "source": "reply",
+            "status": "completed",
+        }
+    )
+    reply_snapshot = reply_turn.finalize(terminal_status="completed")
+
+    record = repository.create_conversation(
+        workspace_root=str(workspace),
+        transcript=[
+            {"id": "u1", "role": "user", "content": "Answer step one."},
+            {
+                "id": "a1",
+                "role": "assistant",
+                "content": max_snapshot.content,
+                "blocks": max_snapshot.blocks,
+                "terminal_status": "partial",
+            },
+            {"id": "u2", "role": "user", "content": "Answer step two."},
+            {
+                "id": "a2",
+                "role": "assistant",
+                "content": cancel_snapshot.content,
+                "blocks": cancel_snapshot.blocks,
+                "terminal_status": "cancelled",
+            },
+            {"id": "u3", "role": "user", "content": "Answer step three."},
+            {
+                "id": "a3",
+                "role": "assistant",
+                "content": reply_snapshot.content,
+                "blocks": reply_snapshot.blocks,
+                "terminal_status": "completed",
+            },
+            {
+                "id": "a4",
+                "role": "assistant",
+                "content": "FALLBACK_PARTIAL_CONTENT_KEEP",
+                "blocks": [{"type": "thinking", "content": "THINKING_ONLY_BLOCK"}],
+                "terminal_status": "partial",
+            },
+        ],
+    )
+    cold = ConversationRepository(tmp_path / "conversations").get_conversation(record.id)
+    assert cold is not None
+
+    max_items = list(_message_items(cold.transcript[1]))
+    assert [item["phase"] for item in max_items] == ["partial"]
+    cancel_items = list(_message_items(cold.transcript[3]))
+    assert [item["phase"] for item in cancel_items] == ["partial"]
+    reply_items = list(_message_items(cold.transcript[5]))
+    assert [item["phase"] for item in reply_items] == ["commentary", "final_answer"]
+    fallback_items = list(_message_items(cold.transcript[6]))
+    assert [item["phase"] for item in fallback_items] == ["partial"]
+
+    rendered = serialize_tiered_input(cold.transcript, max_bytes=1_500)
+    assert len(rendered.encode("utf-8")) <= 1_500
+    assert "MAX_OUTPUT_PARTIAL_ANSWER_KEEP" in rendered
+    assert "CANCELLED_STREAM_PARTIAL_KEEP" in rendered
+    assert "DIRECT_REPLY_ANSWER_KEEP" in rendered
+    assert "FALLBACK_PARTIAL_CONTENT_KEEP" in rendered
+    assert "VERBOSE_COMMENTARY_DROP" not in rendered
+    assert "INTERNAL_THINKING_MUST_NOT_LEAK_1" not in rendered
+    assert "INTERNAL_THINKING_MUST_NOT_LEAK_2" not in rendered
+    assert "THINKING_ONLY_BLOCK" not in rendered
+    assert "[assistant partial]" in rendered
+    assert "[assistant final]" in rendered
+    partial_sections = [
+        section.split("\n", 1)[0]
+        for section in rendered.split("[assistant partial]\n")[1:]
+    ]
+    partial_text = "\n".join(partial_sections)
+    final_sections = [
+        section.split("\n", 1)[0]
+        for section in rendered.split("[assistant final]\n")[1:]
+    ]
+    final_text = "\n".join(final_sections)
+    for token in (
+        "MAX_OUTPUT_PARTIAL_ANSWER_KEEP",
+        "CANCELLED_STREAM_PARTIAL_KEEP",
+        "FALLBACK_PARTIAL_CONTENT_KEEP",
+    ):
+        assert token in partial_text
+        assert token not in final_text
+    assert "DIRECT_REPLY_ANSWER_KEEP" in final_text
+    assert "DIRECT_REPLY_ANSWER_KEEP" not in partial_text

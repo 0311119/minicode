@@ -689,16 +689,6 @@ class RunCommandTool(BaseTool):
                             if Path(argv[0]).stem in {"pwsh", "powershell"} else "")
                     if hint:
                         result.content += "\n\n" + hint
-            if bg_cmd.status != "running":
-                await self._reconcile_turn_diff_after_command(
-                    command=command,
-                    args=original_tool_args or {"command": command, "cwd": cwd},
-                    cwd=cwd,
-                    powershell=Path(argv[0]).stem in {"pwsh", "powershell"},
-                    policy=policy,
-                    sandbox_unavailable=False,
-                    context=context,
-                )
             return result
 
         if bg_cmd.status != "running":
@@ -707,15 +697,6 @@ class RunCommandTool(BaseTool):
             result = MonitorTool()._command_snapshot(background_manager, bg_cmd.command_id,
                 {"output_mode": "head_tail", "max_chars": max_chars}, conversation_id=conversation_id)
             result.runtime_metadata.update(command_id=bg_cmd.command_id, process_status=bg_cmd.status, exit_code=bg_cmd.exit_code)
-            await self._reconcile_turn_diff_after_command(
-                command=command,
-                args=original_tool_args or {"command": command, "cwd": cwd},
-                cwd=cwd,
-                powershell=Path(argv[0]).stem in {"pwsh", "powershell"},
-                policy=policy,
-                sandbox_unavailable=False,
-                context=context,
-            )
             return result
 
         sandbox_label = (
@@ -832,86 +813,7 @@ class RunCommandTool(BaseTool):
             self._foreground_result, result, command, timeout, context, policy,
             escalated, cleanup_receipt, max_chars, powershell,
         )
-        await self._reconcile_turn_diff_after_command(
-            command=command,
-            args=original_tool_args or {"command": command, "cwd": cwd},
-            cwd=cwd,
-            powershell=powershell,
-            policy=policy,
-            sandbox_unavailable=result.sandbox_unavailable,
-            context=context,
-        )
         return tool_result
-
-    async def _reconcile_turn_diff_after_command(
-        self,
-        *,
-        command: str,
-        args: dict[str, Any],
-        cwd: str | Path | None,
-        powershell: bool,
-        policy: SandboxPolicy,
-        sandbox_unavailable: bool,
-        context: Any,
-    ) -> None:
-        if context is None or (sandbox_unavailable and not policy.disable_os_sandbox):
-            return
-        if self.is_read_only(args):
-            return
-        from backend.agent.command_actions import parse_command_actions
-        from backend.agent.turn_diff_tracker import TurnDiffTracker
-        from backend.permissions.environment_command import EnvironmentCommandPolicy
-
-        cwd_str = str(cwd or (getattr(context, "workspace_root", None) if context is not None else None) or Path.cwd())
-        actions = parse_command_actions(command, cwd_str, powershell=powershell)
-        if actions and all(action.get("type") in {"read", "list_files", "search"} for action in actions):
-            return
-        tracker = getattr(context, "turn_diff_tracker", None)
-        if not isinstance(tracker, TurnDiffTracker):
-            run_context = getattr(context, "run_context", None)
-            tracker = getattr(run_context, "turn_diff_tracker", None) if run_context is not None else None
-        if not isinstance(tracker, TurnDiffTracker):
-            return
-        async with tracker.lock:
-            had_diff = tracker.has_unified_diff()
-            if isinstance(policy, EnvironmentCommandPolicy):
-                if not tracker._valid:
-                    return
-                if not tracker._baseline_by_path and not tracker._current_by_path:
-                    return
-                tracker.invalidate()
-                changed = True
-            else:
-                raw_workspace_root = getattr(context, "workspace_root", None)
-                workspace_path = Path(raw_workspace_root) if raw_workspace_root else None
-                changed = tracker.reconcile_local_paths(workspace_path)
-            if not changed:
-                return
-            snapshot = tracker.snapshot()
-            if not had_diff and snapshot.unified_diff is None:
-                return
-            emit = getattr(context, "emit_event", None)
-            if emit is None:
-                return
-            from backend.agent.message import AgentEvent
-
-            metadata = getattr(context, "metadata", None) or {}
-            turn_id = str(
-                metadata.get("run_id")
-                or metadata.get("turn_id")
-                or metadata.get("assistant_message_id")
-                or ""
-            )
-            await emit(
-                "turn.diff.updated",
-                AgentEvent.turn_diff_updated(
-                    thread_id=str(getattr(context, "conversation_id", "") or ""),
-                    turn_id=turn_id,
-                    diff=snapshot.unified_diff or "",
-                    revision=snapshot.revision,
-                    tool_call_id=str(getattr(context, "tool_call_id", "") or "run_command"),
-                ).data,
-            )
 
     def _foreground_result(
         self,

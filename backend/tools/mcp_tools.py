@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -98,7 +99,9 @@ async def _list_resource_payload(manager, args, context, *, templates: bool, pre
     names = {name for name, _client in manager.iter_connected_clients()}
     if prepare_call is not None:
         names.update(manager.get_all_tools())
-    for name in sorted(names):
+    ordered_names = sorted(names)
+
+    async def _fetch_server(name: str) -> list[dict[str, Any]]:
         try:
             # Readiness is per server: one stale cached server must not keep
             # the healthy ones out of the aggregate listing.
@@ -106,12 +109,18 @@ async def _list_resource_payload(manager, args, context, *, templates: bool, pre
                 await prepare_call(name)
             client = manager.get_client(name)
             if client is None:
-                continue
+                return []
             # The full listing retains every original MCP resource field.
             items = await client.list_all_resource_items(templates=templates)
-            rows.extend({"server": name, **item} for item in items)
+            return [{"server": name, **item} for item in items]
         except (McpError, OSError, TimeoutError) as error:
             logger.warning("Failed to list MCP %s for %s: %s", key, name, error)
+            return []
+
+    if ordered_names:
+        batches = await asyncio.gather(*(_fetch_server(name) for name in ordered_names))
+        for batch in batches:
+            rows.extend(batch)
     return _resource_output({key: rows}, context)
 
 

@@ -1,5 +1,12 @@
 import asyncio
 import json
+from pathlib import Path
+import sys
+import time
+
+import pytest
+from mcp.shared.exceptions import McpError
+from mcp.types import ErrorData
 
 from backend.services.tool_registry_factory import build_tool_registry as _build_tool_registry
 from backend.artifact.store import ArtifactStore
@@ -7,8 +14,10 @@ from backend.mcp.client import MCPAuthenticationError, MCPClient, MCPServerCapab
 from backend.mcp.manager import ServerStatus, classify_mcp_phase
 from backend.mcp.manager import MCP_DEFAULT_TOOL_TIMEOUT_SECONDS
 from backend.tools.mcp_tools import (
+    ListMcpResourcesTool,
     ListMcpResourceNotificationsTool,
     ListMcpResourceTemplatesTool,
+    ReadMcpResourceTool,
     SubscribeMcpResourceTool,
     UnsubscribeMcpResourceTool,
 )
@@ -250,3 +259,158 @@ def test_mcp_authentication_error_uses_structured_phase() -> None:
     )
 
     assert phase == ("auth_required", False, True)
+
+
+def test_mcp_resource_operations_follow_tool_timeout_against_real_stdio_peer(tmp_path) -> None:
+    peer_script = tmp_path / "slow_resource_peer.py"
+    peer_script.write_text(
+        '''import json, queue, sys, threading
+delay = float(sys.argv[1])
+requests = queue.Queue()
+eof = threading.Event()
+
+def read_stdin():
+    try:
+        for line in sys.stdin:
+            requests.put(line)
+    finally:
+        eof.set()
+        requests.put(None)
+
+threading.Thread(target=read_stdin, daemon=True).start()
+while True:
+    line = requests.get()
+    if line is None:
+        break
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    method = req["method"]
+    if method == "initialize":
+        result = {"protocolVersion": req["params"]["protocolVersion"], "capabilities": {"tools": {}, "resources": {}}, "serverInfo": {"name": "slow", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": []}
+    else:
+        if eof.wait(delay):
+            break
+        if method == "resources/list":
+            result = {"resources": [{"uri": "mem://one", "name": "One"}]}
+        elif method == "resources/templates/list":
+            result = {"resourceTemplates": [{"uriTemplate": "mem://{id}", "name": "Tpl"}]}
+        elif method == "resources/read":
+            result = {"contents": [{"uri": "mem://one", "mimeType": "text/plain", "text": "ok-resource"}]}
+        else:
+            result = {}
+    if not eof.is_set():
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+''',
+        encoding="utf-8",
+    )
+
+    async def run() -> None:
+        for request_timeout, tool_timeout, expect_error in ((0.5, 0.04, True), (0.04, 0.5, False)):
+            for op in ("resources/list", "resources/templates/list", "resources/read"):
+                client = MCPClient(
+                    "slow",
+                    command=sys.executable,
+                    args=["-u", str(peer_script), "0.12"],
+                    workspace_root=tmp_path,
+                    request_timeout=request_timeout,
+                    tool_timeout=tool_timeout,
+                )
+                await client.connect()
+                try:
+                    mgr = type("Mgr", (), {
+                        "get_client": lambda _s, n, c=client: c if n == "slow" else None,
+                        "iter_connected_clients": lambda _s, c=client: [("slow", c)],
+                    })()
+                    started = time.monotonic()
+                    if op == "resources/list":
+                        res = await ListMcpResourcesTool(mgr).execute({"server": "slow"})
+                    elif op == "resources/templates/list":
+                        res = await ListMcpResourceTemplatesTool(mgr).execute({"server": "slow"})
+                    else:
+                        res = await ReadMcpResourceTool(mgr).execute({"server": "slow", "uri": "mem://one"})
+                    elapsed = time.monotonic() - started
+                    assert res.is_error is expect_error, (op, request_timeout, tool_timeout, res.content)
+                    if expect_error:
+                        assert elapsed < 0.11, (op, elapsed)
+                        assert "timed out" in res.content.lower(), res.content
+                    else:
+                        assert "mem://" in (res.native_tool_output or res.content)
+                finally:
+                    await client.close()
+
+    asyncio.run(run())
+
+
+def test_mcp_resource_aggregation_is_concurrent_resilient_paged_and_cancellable() -> None:
+    class _SlowPagedClient(_ResourceClient):
+        def __init__(self, name: str, *, delay: float = 0.15, fail: bool = False) -> None:
+            super().__init__()
+            self.server_name = name
+            self.delay = delay
+            self.fail = fail
+            self.active = False
+
+        async def _request(self, method, params=None):
+            if self.fail:
+                raise McpError(ErrorData(code=-32000, message=f"{self.server_name} failed"))
+            await asyncio.sleep(self.delay)
+            cursor = (params or {}).get("cursor")
+            if method == "resources/list":
+                return (
+                    {"resources": [{"uri": f"{self.server_name}://p1", "name": "P1"}], "nextCursor": "p2"}
+                    if cursor is None
+                    else {"resources": [{"uri": f"{self.server_name}://p2", "name": "P2"}]}
+                )
+            if method == "resources/templates/list":
+                return (
+                    {"resourceTemplates": [{"uriTemplate": f"{self.server_name}://t1/{{id}}", "name": "T1"}], "nextCursor": "p2"}
+                    if cursor is None
+                    else {"resourceTemplates": [{"uriTemplate": f"{self.server_name}://t2/{{id}}", "name": "T2"}]}
+                )
+            return {}
+
+    async def run() -> None:
+        clients = {
+            "a": _SlowPagedClient("a", delay=0.15),
+            "b": _SlowPagedClient("b", delay=0.15, fail=True),
+            "c": _SlowPagedClient("c", delay=0.15),
+        }
+        mgr = type("Mgr", (), {
+            "get_client": lambda _s, name: clients.get(name),
+            "iter_connected_clients": lambda _s: list(clients.items()),
+            "get_all_tools": lambda _s: {},
+        })()
+
+        started = time.monotonic()
+        resources = await ListMcpResourcesTool(mgr).execute({})
+        elapsed = time.monotonic() - started
+        assert not resources.is_error
+        items = json.loads(resources.native_tool_output)["resources"]
+        assert [(item["server"], item["uri"]) for item in items] == [
+            ("a", "a://p1"), ("a", "a://p2"), ("c", "c://p1"), ("c", "c://p2"),
+        ]
+        # Two pages sequentially per server (2 * 0.15 = 0.30s) run concurrently across servers (< 0.48s vs serial ~0.60s).
+        assert elapsed < 0.48, elapsed
+
+        templates = await ListMcpResourceTemplatesTool(mgr).execute({})
+        tpl_items = json.loads(templates.native_tool_output)["resourceTemplates"]
+        assert [(item["server"], item["uriTemplate"]) for item in tpl_items] == [
+            ("a", "a://t1/{id}"), ("a", "a://t2/{id}"), ("c", "c://t1/{id}"), ("c", "c://t2/{id}"),
+        ]
+
+        # Cancellation propagates cleanly without being swallowed.
+        slow_clients = {"a": _SlowPagedClient("a", delay=5.0), "b": _SlowPagedClient("b", delay=5.0)}
+        slow_mgr = type("Mgr", (), {
+            "get_client": lambda _s, name: slow_clients.get(name),
+            "iter_connected_clients": lambda _s: list(slow_clients.items()),
+        })()
+        task = asyncio.create_task(ListMcpResourcesTool(slow_mgr).execute({}))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())

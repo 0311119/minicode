@@ -110,3 +110,67 @@ def test_restore_contract_rejects_invalid_deferred_file_summaries(invalid_file):
     with pytest.raises(ValueError):
         validate_session_projection_payload({"type": "conversation.switched", "conversation_id": "conv-diff-contract",
                                              "conversation": {"id": "conv-diff-contract", "transcript": [message]}})
+
+
+@pytest.mark.asyncio
+async def test_shell_mutation_leaves_committed_patch_aggregate_intact_while_git_diff_tracks_disk(tmp_path):
+    import subprocess
+    from backend.agent.turn_diff_tracker import TurnDiffTracker
+    from backend.artifact.store import ArtifactStore
+    from backend.permissions.context import PermissionContext, ToolExecutionContext
+    from backend.sandbox import SandboxPolicy
+    from backend.tests.native_command_harness import configure_command_context, execute_command
+    from backend.tools.apply_patch import ApplyPatchTool
+    from backend.tools.command_tool import RunCommandTool
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    subprocess.run(["git", "init"], cwd=workspace, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=workspace, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=workspace, check=True, capture_output=True)
+    target = workspace / "a.py"
+    target.write_text("old\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.py"], cwd=workspace, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=workspace, check=True, capture_output=True)
+
+    tracker = TurnDiffTracker()
+    events = []
+    async def emit(kind, data):
+        events.append({"kind": kind, "data": data})
+
+    context = ToolExecutionContext(permission=PermissionContext(mode="bypass"), workspace_root=workspace)
+    context.turn_diff_tracker = tracker
+    context.emit_event = emit
+    context.conversation_id = "conv-harness-diff"
+    context.metadata["run_id"] = "turn-harness-diff"
+
+    patch_res = await ApplyPatchTool().execute({
+        "patch": "*** Begin Patch\n*** Update File: a.py\n@@\n-old\n+new\n*** End Patch"
+    }, context)
+    assert not patch_res.is_error
+    after_patch = tracker.snapshot()
+    assert after_patch.revision == 1
+    assert "-old\n+new" in (after_patch.unified_diff or "")
+    assert len(events) == 1
+
+    artifacts = ArtifactStore(storage_dir=tmp_path / "artifacts")
+    try:
+        cmd_tool = RunCommandTool(artifacts)
+        configure_command_context(cmd_tool, context, sandbox_policy=SandboxPolicy.bypass())
+        events.clear()
+        no_op = await execute_command(cmd_tool, {"command": "printf 'no-op\\n'"}, context)
+        assert not no_op.is_error
+        assert tracker.snapshot() == after_patch
+        assert [event for event in events if event["kind"] == "turn.diff.updated"] == []
+
+        write_cmd = await execute_command(cmd_tool, {"command": "printf 'shell-edited\\n' > a.py"}, context)
+        assert not write_cmd.is_error
+        assert target.read_text(encoding="utf-8") == "shell-edited\n"
+        # Turn patch aggregate stays on the committed patch (old -> new), decoupled from shell exec.
+        assert tracker.snapshot() == after_patch
+        assert [event for event in events if event["kind"] == "turn.diff.updated"] == []
+        # Independent workspace Git diff reflects real disk content (old -> shell-edited).
+        git_diff = subprocess.run(["git", "diff", "--", "a.py"], cwd=workspace, check=True, capture_output=True, text=True).stdout
+        assert "-old\n+shell-edited" in git_diff
+    finally:
+        artifacts.shutdown()

@@ -161,3 +161,41 @@ def test_memory_read_prompt_asks_for_the_citation_block_the_parser_expects(tmp_p
     example = prompt.split("<minicode-memory-citation>", 1)[1].split("</minicode-memory-citation>", 1)[0]
     parsed = parse_memory_citation([example])
     assert parsed is not None and parsed["entries"][0]["path"] == "MEMORY.md"
+
+
+def test_memory_manager_and_context_builder_inject_v1_budget_staleness_and_update_rules(
+    tmp_path: Path,
+) -> None:
+    from backend.agent.context import ContextBuilder
+    from backend.agent.state import AgentState
+    from backend.memory.manager import MemoryManager
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    memory = FileMemory(tmp_path / "memories")
+    (memory.memory_dir / "memory_summary.md").write_text(
+        "v1\n## Task\nPrefer .venv/bin/python for targeted pytest verification.",
+        encoding="utf-8",
+    )
+
+    builder = ContextBuilder(memory_manager=MemoryManager(memory), workspace_root=workspace)
+    messages = builder._render_prompt_messages(
+        AgentState(user_message="Check test command.", workspace_root=workspace),
+        workspace,
+    )
+    rendered = "\n".join(str(msg.content) for msg in messages)
+    memory_blocks = [str(msg.content) for msg in messages if "## MiniCode Memory" in str(msg.content)]
+    assert len(memory_blocks) == 1
+    memory_block = memory_blocks[0]
+    assert "Decision boundary:" in memory_block
+    assert "<= 4-6 search steps" in memory_block
+    assert "may be stale or outdated" in memory_block
+    assert "confirmed-current" in memory_block
+    assert "**only** when explicitly asked by the user" in memory_block
+    assert "extensions/ad_hoc/notes/" in memory_block
+    assert "MEMORY_SUMMARY BEGINS" in memory_block
+    assert "MEMORY_SUMMARY ENDS" in memory_block
+    assert "<minicode-memory-citation>" in memory_block
+    assert "codex" not in memory_block.replace(str(memory.memory_dir), "<owned>").lower()
+    assert "session_meta.payload.id" not in memory_block
+    assert "Decision boundary:" in rendered

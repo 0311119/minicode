@@ -452,3 +452,157 @@ def test_removing_selected_output_enqueues_forgetting(tmp_path: Path) -> None:
             (PHASE2_JOB_KIND,),
         ).fetchone()
     assert job == ("pending", 2, 1)
+
+
+@pytest.mark.asyncio
+async def test_v1_phase1_serializes_real_tool_args_results_blocks_and_pending_safety(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from backend.agent.turn_state import AgentTurnState
+    from backend.config import LLMSettings
+    from backend.llm.openai_adapter import OpenAIAdapter
+    from backend.memory.settings import MemorySettings, MemoryVersion
+    from backend.tests.guardian_http_fixture import http_endpoint, send_sse
+
+    memory_root = tmp_path / "memory"
+    monkeypatch.setattr("backend.memory.file_memory.MEMORY_DIR", memory_root)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    repository = ConversationRepository(tmp_path / "conversations")
+    turn = AgentTurnState(now_ms=lambda: 1_000)
+    turn.record_tool_call(
+        {
+            "id": "call-done-1",
+            "name": "run_command",
+            "args": {"command": "pytest -q backend/tests/test_memory_generation.py"},
+        }
+    )
+    turn.record_tool_result(
+        {
+            "id": "call-done-1",
+            "summary": "V1_EXACT_RESULT passed with token sk-v1secret1234567890abcdef",
+            "status": "success",
+            "exit_code": 0,
+        }
+    )
+    turn.record_tool_call(
+        {
+            "id": "call-pending-2",
+            "name": "run_command",
+            "args": {"command": "PENDING_ONLY_COMMAND"},
+        }
+    )
+    turn.complete_agent_message(
+        {
+            "id": "answer-1",
+            "text": "Verified V1 memory pipeline.",
+            "source": "model_final",
+            "status": "completed",
+        }
+    )
+    snapshot = turn.finalize(terminal_status="completed")
+
+    # Also test defensive edge cases in persisted transcripts: pending call with
+    # leftover summary must suppress output, and blocks-only tool calls must be kept.
+    persisted_tool_calls = list(snapshot.tool_calls or [])
+    for entry in persisted_tool_calls:
+        if entry.get("id") == "call-pending-2":
+            entry["status"] = "pending"
+            entry["summary"] = "STALE_PENDING_SUMMARY_MUST_NOT_LEAK"
+    persisted_blocks = list(snapshot.blocks or []) + [
+        {
+            "type": "tool_call",
+            "record": {
+                "id": "call-blocks-only-3",
+                "name": "read_file",
+                "args": {"path": "BLOCKS_ONLY_PATH.py"},
+                "status": "success",
+                "summary": "BLOCKS_ONLY_FILE_SUMMARY",
+            },
+        }
+    ]
+
+    record = repository.create_conversation(
+        workspace_root=str(workspace),
+        transcript=[
+            {"id": "user-1", "role": "user", "content": "Run memory tests."},
+            {
+                "id": "assistant-1",
+                "role": "assistant",
+                "content": snapshot.content,
+                "blocks": persisted_blocks,
+                "tool_calls": persisted_tool_calls,
+            },
+        ],
+    )
+    cold = ConversationRepository(tmp_path / "conversations").get_conversation(record.id)
+    assert cold is not None
+
+    async def respond(request: Any, reader: Any, writer: Any) -> None:
+        text = json.dumps(
+            {
+                "raw_memory": "Verified V1 extraction includes tool evidence.",
+                "rollout_summary": "V1 phase1 extraction.",
+                "rollout_slug": "v1-tool-evidence",
+            }
+        )
+        await send_sse(
+            writer,
+            [
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "v1-resp-1",
+                        "status": "completed",
+                        "output": [
+                            {
+                                "type": "message",
+                                "id": "v1-msg-1",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": text}],
+                            }
+                        ],
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    },
+                }
+            ],
+        )
+
+    async with http_endpoint(respond) as server:
+        adapter = OpenAIAdapter(
+            LLMSettings(
+                api_key="test-loopback-key",
+                provider="custom",
+                model="v1-memory-fixture",
+                base_url=server.url + "/v1",
+                wire_api="responses",
+                proxy_mode="direct",
+            )
+        )
+        try:
+            coordinator = MemoryGenerationCoordinator(
+                repository=repository,
+                llm=adapter,
+                workspace_root=workspace,
+                settings=MemorySettings(version=MemoryVersion.V1),
+            )
+            await coordinator._run_phase1(cold, startup_source=None)
+            assert len(server.requests) == 1
+            prompt_payload = json.dumps(server.requests[0].body.get("input"), ensure_ascii=False)
+        finally:
+            await adapter.aclose()
+
+    assert "pytest -q backend/tests/test_memory_generation.py" in prompt_payload
+    assert "V1_EXACT_RESULT passed" in prompt_payload
+    assert "sk-v1secret1234567890abcdef" not in prompt_payload
+    assert "[REDACTED_SECRET]" in prompt_payload
+    assert "PENDING_ONLY_COMMAND" in prompt_payload
+    assert "STALE_PENDING_SUMMARY_MUST_NOT_LEAK" not in prompt_payload
+    assert "call-done-1" in prompt_payload
+    assert "call-pending-2" in prompt_payload
+    assert "BLOCKS_ONLY_PATH.py" in prompt_payload
+    assert "BLOCKS_ONLY_FILE_SUMMARY" in prompt_payload
+    assert "call-blocks-only-3" in prompt_payload
