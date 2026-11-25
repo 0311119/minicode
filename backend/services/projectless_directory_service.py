@@ -62,3 +62,58 @@ def create_projectless_directory(base: str, prompt: str, *, date: datetime | Non
         trust_created_task_directory(task_directory)
         return ProjectlessDirectory(str(task_directory), str(outputs), str(directory))
     raise RuntimeError("Unable to create a unique projectless thread directory.")
+
+
+def verified_projectless_metadata(
+    *,
+    workspace_root: str,
+    execution_cwd: str,
+    output_dir: str,
+    browser_root: str,
+) -> tuple[str, str]:
+    """Validate and canonicalize inherited projectless outputs/browser_root provenance."""
+    if str(workspace_root or "").strip():
+        return "", ""
+    raw_cwd = str(execution_cwd or "").strip()
+    raw_out = str(output_dir or "").strip()
+    raw_root = str(browser_root or "").strip()
+    if not raw_cwd or not raw_out or not raw_root:
+        return "", ""
+    if any(value.startswith("file:") for value in (raw_cwd, raw_out, raw_root)):
+        return "", ""
+
+    cwd_path = Path(raw_cwd).expanduser()
+    out_path = Path(raw_out).expanduser()
+    root_path = Path(raw_root).expanduser()
+    if not (cwd_path.is_absolute() and out_path.is_absolute() and root_path.is_absolute()):
+        return "", ""
+
+    try:
+        if (
+            cwd_path.is_symlink()
+            or cwd_path.parent.is_symlink()
+            or out_path.is_symlink()
+            or root_path.is_symlink()
+        ):
+            return "", ""
+        resolved_root = root_path.resolve(strict=True)
+        resolved_cwd = cwd_path.resolve(strict=True)
+        resolved_out = out_path.resolve(strict=True)
+        if not (resolved_root.is_dir() and resolved_cwd.is_dir() and resolved_out.is_dir()):
+            return "", ""
+        if resolved_out != resolved_cwd / "outputs":
+            return "", ""
+        if resolved_cwd == resolved_root:
+            return "", ""
+        relative = resolved_cwd.relative_to(resolved_root)
+        probe = resolved_root
+        for part in relative.parts:
+            probe = probe / part
+            if probe.is_symlink():
+                return "", ""
+        if (resolved_cwd / "outputs").is_symlink():
+            return "", ""
+    except (OSError, RuntimeError, ValueError):
+        return "", ""
+
+    return str(resolved_out), str(resolved_root)

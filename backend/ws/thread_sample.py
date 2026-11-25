@@ -81,6 +81,25 @@ async def generate_sample(session, params: SampleParams, cancel: asyncio.Event, 
     request = host.capture_agent_run_request(params.thread_id, config=thread.model_config)
     model_runtime = host._model_runtime_for_conversation(params.thread_id)
     config, definition, model_info = sample_model_config(request, model_runtime, params)
+    from backend.memory.manager import MemoryManager
+    from backend.memory.settings import memory_policy_snapshot
+    from backend.tools.memory_tools import memory_tools_for_run
+
+    config = replace(config, memories=thread.capture_memory_settings(config.memories))
+    sample_memory_policy = memory_policy_snapshot(config)
+    sample_memory_manager = (
+        await asyncio.to_thread(
+            MemoryManager.for_workspace,
+            request.workspace_root,
+            version=config.memories.version,
+        )
+        if sample_memory_policy["enabled"] and sample_memory_policy["use_memories"]
+        else None
+    )
+    sample_tool_registry = memory_tools_for_run(
+        request.tool_registry,
+        sample_memory_manager.file_memory if sample_memory_manager is not None else None,
+    )
     sample_id = "sample-" + uuid4().hex
     capture = SampleCapture()
     run = RunContext(session_source="thread_sample", response_capture=capture, user_shell=deepcopy(thread.user_shell),
@@ -113,12 +132,12 @@ async def generate_sample(session, params: SampleParams, cancel: asyncio.Event, 
             llm=adapter, conversation_id=sample_id, workspace_root=request.workspace_root,
             developer_instructions=config.developer_instructions,
             skill_manager=request.skill_manager, skill_executor=request.skill_executor,
-            memory_manager=request.memory_manager)
+            memory_manager=sample_memory_manager)
         await asyncio.to_thread(builder.load_snapshot, record.context_snapshot)
         builder.auto_compaction_disabled = True
         run.mcp_servers_disabled = params.disable_mcp and bool(model_info.get("use_responses_lite")) and any(
             item.get("type") == "additional_tools" for message in builder._history for item in message.provider_items)
-        agent = AgentSession(llm=adapter, tool_registry=request.tool_registry, artifact_store=artifacts,
+        agent = AgentSession(llm=adapter, tool_registry=sample_tool_registry, artifact_store=artifacts,
             permission_checker=PermissionChecker(config.permissions), agent_settings=config.agent, token_budget=config.token_budget,
             context_builder=builder, approval_handler=capture.reject_interaction)
         active = host._extension_runtime_states.get(params.thread_id, {}).get("active_tool_names")
@@ -135,6 +154,7 @@ async def generate_sample(session, params: SampleParams, cancel: asyncio.Event, 
         interaction_token = sample_interaction_handler.set(capture.reject_interaction)
         scope.callback(sample_interaction_handler.reset, interaction_token)
         metadata = {"conversation_id": sample_id, "query_source": "thread_sample", "agent_mode": request.agent_mode,
+            "memory_settings": sample_memory_policy,
             "input_origin": user_input_origin_from_trigger(params.turn_trigger),
             "_source_responses_metadata": {**(params.responsesapi_client_metadata or {}), "thread_source": params.thread_source,
                 **({"turn_trigger": params.turn_trigger} if params.turn_trigger is not None else {})}}

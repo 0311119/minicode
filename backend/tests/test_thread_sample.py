@@ -273,3 +273,163 @@ async def test_actual_responses_adapter_captures_native_items_before_tool_decode
         finally:
             capture_response_items.reset(token)
             await adapter.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy,cold", [
+    ("disabled", False),
+    ("disabled", True),
+    ("use_off", False),
+    ("enabled", False),
+    ("enabled", True),
+])
+async def test_thread_sample_enforces_memory_policy_and_workspace_scope(tmp_path, monkeypatch, policy, cold):
+    from backend import config_helpers
+    from backend.config import load_config
+    from backend.feature_flags import FeatureFlags
+    from backend.memory.file_memory import FileMemory
+    from backend.memory.manager import MemoryManager
+    from backend.memory.settings import MemorySettings, MemoryVersion
+    from backend.permissions.checker import PermissionChecker
+    from backend.tools.memory_tools import memory_tools_for_run
+    from backend.ws.handler import WebSocketSession
+    from backend.ws.manager import WebSocketManager
+    from backend.ws.thread_sample import generate_sample
+
+    home = tmp_path / "host-config"
+    home.mkdir()
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    monkeypatch.setattr(config_helpers, "STATE_ROOT", home)
+    monkeypatch.setattr(config_helpers, "SETTINGS_FILE", home / "settings.json")
+    monkeypatch.setenv("MINICODE_SYSTEM_CONFIG_FILE", str(tmp_path / "absent-system.toml"))
+    monkeypatch.setenv("MINICODE_MANAGED_SETTINGS_DIR", str(managed))
+    monkeypatch.setenv("MINICODE_REQUIREMENTS_FILE", str(tmp_path / "absent-requirements.toml"))
+    monkeypatch.delenv("MINICODE_PROFILE", raising=False)
+    monkeypatch.delenv("MINICODE_FEATURE_MEMORIES", raising=False)
+    monkeypatch.setattr("backend.memory.file_memory.DATA_ROOT", tmp_path / "state")
+    monkeypatch.setattr("backend.memory.file_memory.MEMORY_DIR", tmp_path / "state" / "memory")
+    monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda path: str(tmp_path) in str(path))
+
+    (home / "settings.json").write_text(json.dumps({
+        "features": {"memories": policy != "disabled"},
+        "memories": {
+            "version": "v1",
+            "dual_write": False,
+            "generate_memories": False,
+            "use_memories": policy == "enabled",
+        },
+        "llm": {
+            "provider": "custom",
+            "custom": {
+                "base_url": "https://unused.invalid/v1",
+                "model": "sample-fixture",
+                "wire_api": "responses",
+                "api_key": "test",
+            },
+        },
+    }), encoding="utf-8")
+
+    ws_a = tmp_path / "ws-a"
+    ws_b = tmp_path / "ws-b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    FileMemory(version=MemoryVersion.V1).memory_dir.joinpath("memory_summary.md").write_text(
+        "v1\nGLOBAL_SECRET_SENTINEL: never leak when disabled or workspace-scoped.\n",
+        encoding="utf-8",
+    )
+    FileMemory.for_workspace(ws_a, version=MemoryVersion.V1).memory_dir.joinpath("memory_summary.md").write_text(
+        "v1\nPROJECT_A_MEMORY_SENTINEL: workspace A summary.\n",
+        encoding="utf-8",
+    )
+    FileMemory.for_workspace(ws_b, version=MemoryVersion.V1).memory_dir.joinpath("memory_summary.md").write_text(
+        "v1\nPROJECT_B_MEMORY_SENTINEL: workspace B summary.\n",
+        encoding="utf-8",
+    )
+
+    from backend.tests.test_conversation_window_follower import Socket
+
+    manager = WebSocketManager()
+    base_config = load_config(cwd=ws_a)
+    host_global_memory = MemoryManager.for_workspace(None, version=MemoryVersion.V1)
+    polluted_registry = memory_tools_for_run(ToolRegistry(), host_global_memory.file_memory)
+
+    def make_session(name: str):
+        session = WebSocketSession(
+            name, Socket(), None,
+            ArtifactStore(storage_dir=tmp_path / f"art-{name}"),
+            ToolRegistry(),
+            PermissionChecker(PermissionSettings()),
+            replace(
+                base_config,
+                llm=LLMSettings(provider="custom", model="sample-fixture", wire_api="responses", api_key="test"),
+                agent=AgentSettings(code_mode_only=False),
+                feature_flags=FeatureFlags(flags={"memories": policy != "disabled"}),
+                memories=MemorySettings(version=MemoryVersion.V1, generate_memories=False, use_memories=policy == "enabled"),
+            ),
+            memory_manager=host_global_memory,
+            ws_manager=manager,
+            mcp_manager=None,
+            window_instance_id=f"{name}-inst",
+            window_owner_id=f"{name}-owner",
+            window_binding_token=f"{name}-bind",
+        )
+        session.session_lifecycle.schedule_task_runtime_update = lambda: None
+        manager._sessions[name] = session
+        return session
+
+    owner = make_session("owner")
+    follower = make_session("follower")
+    record = owner.conversation_repo.create_conversation(workspace_root=str(ws_a))
+    other = owner.conversation_repo.create_conversation(workspace_root=str(ws_b))
+    owner.active_conversation_id = record.id
+    follower.active_conversation_id = other.id
+
+    record.execution_cwd = str(ws_a.resolve())
+    record.model_selection = {"provider": "custom", "model": "sample-fixture", "reasoning_effort": "low"}
+    record.transcript = [
+        {"id": "u1", "role": "user", "content": "hi", "turn_id": "turn-one"},
+        {"id": "a1", "role": "assistant", "content": "ok", "turn_id": "turn-one", "terminal_status": "completed"},
+    ]
+    ctx = ContextBuilder(conversation_id=record.id)
+    ctx._history = [LLMMessage("user", "hi"), LLMMessage("assistant", "ok")]
+    record.context_snapshot = ctx.export_snapshot()
+    record = owner.conversation_repo.save_conversation(record)
+
+    loaded = manager.execution_contexts.load(
+        record.id, owner, has_subscribers=True, is_active=False, now=asyncio.get_running_loop().time(),
+    )
+    if cold:
+        loaded.thread_runtime.model_config = None
+    else:
+        loaded.thread_runtime.model_config = owner.config
+
+    monkeypatch.setattr(owner, "_conversation_tool_registry", lambda *_a, **_kw: polluted_registry.fork())
+    monkeypatch.setattr(owner, "_model_runtime_for_conversation", lambda *_: None)
+    model = Model([StreamEvent(E.TEXT_CHUNK, "sample ok"), done()])
+    monkeypatch.setattr("backend.ws.thread_sample.create_session_llm", lambda *_a, **_kw: model)
+
+    try:
+        result = await generate_sample(
+            follower,
+            SampleParams(record.id, "turn-one", "sample check"),
+            asyncio.Event(),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert result["text"] == "sample ok"
+        rendered = "\n".join(str(msg.content) for msg in model.inputs)
+        schema_names = {
+            str(item.get("name") or item.get("function", {}).get("name") or "")
+            for item in (model.schemas or [])
+        }
+        assert "GLOBAL_SECRET_SENTINEL" not in rendered
+        assert "PROJECT_B_MEMORY_SENTINEL" not in rendered
+        if policy == "enabled":
+            assert "PROJECT_A_MEMORY_SENTINEL" in rendered
+            assert {"memory_list", "memory_read", "memory_search", "memory_add_ad_hoc_note"} <= schema_names
+        else:
+            assert "PROJECT_A_MEMORY_SENTINEL" not in rendered
+            assert not any(name.startswith("memory_") for name in schema_names)
+    finally:
+        await manager.shutdown(reason="sample-memory-test-complete")
+        manager.reset_for_tests()

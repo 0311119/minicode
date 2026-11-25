@@ -5048,8 +5048,12 @@ async def handle_context_fork(session: "WebSocketSession", data: dict[str, Any])
                 or getattr(source_conversation, "workspace_root", "")
                 or ""
             )
+            branch_execution_cwd = str(
+                getattr(source_conversation, "execution_cwd", "") or ""
+            ).strip()
+            branch_config_cwd = branch_execution_cwd or branch_workspace_root
             from backend.memory.settings import memory_settings_for_workspace
-            branch_memory_settings = memory_settings_for_workspace(branch_workspace_root)
+            branch_memory_settings = memory_settings_for_workspace(branch_config_cwd)
             parent_effective_memory_mode = (
                 "polluted"
                 if bool(getattr(source_conversation, "memory_polluted", False))
@@ -5072,7 +5076,7 @@ async def handle_context_fork(session: "WebSocketSession", data: dict[str, Any])
                 _, copied_plan_path = copy_plan_for_fork(
                     branch_snapshot,
                     branch_snapshot,
-                    branch_workspace_root or None,
+                    branch_config_cwd or None,
                 )
                 branch = session.conversation_repo.create_conversation(
                     conversation_id=branch_id,
@@ -5087,6 +5091,15 @@ async def handle_context_fork(session: "WebSocketSession", data: dict[str, Any])
                     transcript=copy.deepcopy(branch_transcript),
                     context_snapshot=branch_snapshot,
                     workspace_root=branch_workspace_root,
+                    execution_cwd=branch_execution_cwd,
+                    projectless_output_dir=(
+                        str(getattr(source_conversation, "projectless_output_dir", "") or "")
+                        if not branch_workspace_root else ""
+                    ),
+                    projectless_browser_root=(
+                        str(getattr(source_conversation, "projectless_browser_root", "") or "")
+                        if not branch_workspace_root else ""
+                    ),
                     git_branch=str(getattr(source_conversation, "git_branch", "") or ""),
                     worktree_path="",
                     # Context branches share the checkout but never own/delete the
@@ -5251,11 +5264,291 @@ async def handle_context_fork(session: "WebSocketSession", data: dict[str, Any])
     return True
 
 
+async def _resolve_side_query_model(
+    session: "WebSocketSession",
+    target: Any,
+    workspace_root: Path | None,
+) -> tuple[Any, Any]:
+    """Resolve the owner conversation's effective config, credentials, and dedicated LLM adapter."""
+    from backend.agent.model_execution import capture_model_config
+    from backend.config import load_config
+    from backend.llm.model_registry import create_session_llm
+    from backend.llm.model_selection import apply_model_thinking_level, config_with_model_budget
+    from backend.ws.agent_runner import (
+        _resolver_accepts_positional_arguments,
+        get_available_models,
+        get_llm_provider,
+    )
+
+    raw_config = await to_thread_cancel_safe(load_config, cwd=workspace_root)
+    config = capture_model_config(raw_config)
+    run_settings = (
+        config.config_layer_stack.effective_config()
+        if config.config_layer_stack is not None
+        else None
+    )
+    model_runtime_getter = getattr(session, "_model_runtime_for_conversation", None)
+    model_runtime = model_runtime_getter(target.id) if callable(model_runtime_getter) else None
+
+    provider_resolver = getattr(session, "_resolve_llm_provider", get_llm_provider)
+    config_provider = str(getattr(config.llm, "provider", "") or "").strip().lower()
+    resolved_provider = str(
+        provider_resolver(run_settings)
+        if _resolver_accepts_positional_arguments(provider_resolver, run_settings)
+        else provider_resolver()
+    ).strip().lower()
+    configured_provider = (
+        resolved_provider
+        if (
+            config_provider == "custom"
+            and not str(getattr(config.llm, "base_url", "") or "").strip()
+            and not str(getattr(config.llm, "model", "") or "").strip()
+            and resolved_provider
+        )
+        else config_provider or resolved_provider
+    )
+
+    selection = dict(getattr(target, "model_selection", {}) or {})
+    is_active = target.id == str(getattr(session, "active_conversation_id", "") or "").strip()
+    selected_provider = str(getattr(session, "provider", "") or "").strip() if is_active else ""
+    selected_model = str(getattr(session, "selected_model", "") or "").strip() if is_active else ""
+    preserve_provider_override = bool(
+        is_active
+        and getattr(session, "_provider_override_active", False)
+        and model_runtime is not None
+        and model_runtime.get_provider(selected_provider) is not None
+    )
+    run_provider = (
+        selection.get("provider")
+        or (selected_provider if preserve_provider_override else configured_provider)
+    )
+
+    if model_runtime is not None:
+        model_runtime.refresh(settings_snapshot=run_settings)
+        refresh_oauth = getattr(model_runtime, "refresh_oauth_credentials", None)
+        if callable(refresh_oauth):
+            await refresh_oauth(run_provider)
+        refresh_auth = getattr(model_runtime, "refresh_provider_auth", None)
+        if callable(refresh_auth):
+            await refresh_auth(run_provider)
+        run_available_models = [item.id for item in model_runtime.get_models(run_provider)]
+        if (
+            model_runtime.get_registered_provider_config(run_provider) is None
+            and run_provider not in {"openai", "anthropic", "custom"}
+            and model_runtime.get_provider(run_provider) is None
+        ):
+            raise RuntimeError(
+                "provider_error_type=model: "
+                f"Selected provider '{run_provider}' is unavailable in the active provider model catalog"
+            )
+    elif run_provider in {"openai", "anthropic", "custom"}:
+        models_resolver = getattr(session, "_resolve_available_models", get_available_models)
+        run_available_models = list(
+            models_resolver(run_provider, run_settings)
+            if _resolver_accepts_positional_arguments(models_resolver, run_provider, run_settings)
+            else models_resolver(run_provider)
+        )
+    else:
+        raise RuntimeError(
+            "provider_error_type=model: "
+            f"Selected provider '{run_provider}' is unavailable in the active provider model catalog"
+        )
+
+    provider_block = (
+        run_settings.get("llm", {}).get(run_provider, {})
+        if isinstance(run_settings, dict) and isinstance(run_settings.get("llm"), dict)
+        else {}
+    )
+    config_model = (
+        str(provider_block.get("model") or "").strip()
+        if isinstance(provider_block, dict)
+        else ""
+    ) or str(getattr(config.llm, "model", "") or "").strip()
+    if selection.get("model"):
+        run_model = str(selection["model"]).strip()
+    elif run_provider != selected_provider:
+        run_model = config_model
+    elif not (is_active and getattr(session, "_model_override_active", False)):
+        run_model = config_model or selected_model
+    else:
+        run_model = selected_model
+
+    if run_available_models and run_model and run_model not in run_available_models:
+        raise RuntimeError(
+            "provider_error_type=model: "
+            f"Selected model '{run_provider}/{run_model}' is unavailable in the active provider model catalog"
+        )
+    if not run_model:
+        raise RuntimeError(
+            f"provider_error_type=model: Provider '{run_provider}' requires an explicit model selection"
+        )
+
+    side_config = config_with_model_budget(
+        config,
+        model_runtime=model_runtime,
+        provider=run_provider,
+        model=run_model,
+    )
+    adapter = await to_thread_cancel_safe(
+        create_session_llm,
+        side_config,
+        model_override=run_model,
+        provider_override=run_provider,
+        model_runtime=model_runtime,
+    )
+    try:
+        definition = model_runtime.get_model(run_provider, run_model) if model_runtime is not None else None
+        effort = str(
+            selection.get("reasoning_effort")
+            or (provider_block.get("reasoning_effort") if isinstance(provider_block, dict) else "")
+            or getattr(side_config.llm, "reasoning_effort", "")
+            or ""
+        ).strip()
+        if effort:
+            apply_model_thinking_level(adapter, definition, effort)
+        return side_config, adapter
+    except Exception:
+        with suppress(Exception):
+            await adapter.aclose()
+        raise
+
+
+def _build_side_query_state(
+    session: "WebSocketSession",
+    target: Any,
+    workspace_root: Path | None,
+) -> Any:
+    """Copy or initialize AgentState authoritatively scoped to *target*."""
+    from backend.agent.state import AgentState
+
+    workspace_context = session.session_lifecycle.workspace_context_for_conversation(target)
+    live_state = getattr(session, "last_agent_state", None)
+    if live_state is not None and live_state.conversation_id == target.id:
+        state = copy.copy(live_state)
+        state.workspace_root = workspace_root
+        state.workspace_context = workspace_context
+        state.prompt_context = dict(state.prompt_context)
+        state.retrieved_chunks = list(state.retrieved_chunks)
+    else:
+        state = AgentState(
+            user_message="",
+            conversation_id=target.id,
+            workspace_root=workspace_root,
+            workspace_context=workspace_context,
+        )
+    state.prompt_context["collaboration_mode"] = (
+        "plan" if getattr(target, "permission_mode", "confirm") == "plan" else "default"
+    )
+    state.prompt_context["agent_mode"] = getattr(target, "agent_mode", "build")
+    state.prompt_context["conversation_type"] = getattr(target, "conversation_type", "main")
+    if not getattr(target, "workspace_root", "") and getattr(target, "projectless_output_dir", ""):
+        state.prompt_context["projectless_context"] = {
+            "cwd": str(workspace_root),
+            "output_directory": target.projectless_output_dir,
+            "browser_root": target.projectless_browser_root,
+        }
+    else:
+        state.prompt_context.pop("projectless_context", None)
+    return state
+
+
+async def _run_owner_scoped_side_query(
+    session: "WebSocketSession",
+    target: Any,
+    *,
+    query: str,
+    focus: str,
+) -> str:
+    """Execute a side_query using only the target conversation's owner-scoped context, config, memory, and model."""
+    from dataclasses import replace
+    from backend.agent.context import ContextBuilder
+    from backend.llm.base import LLMTurnContext
+    from backend.memory.manager import MemoryManager
+    from backend.memory.settings import memory_policy_snapshot
+    from backend.skills.manager import SkillManager
+
+    repo = session.conversation_repo
+    workspace_root = session.session_lifecycle.workspace_root_for_conversation(target)
+    side_config, side_adapter = await _resolve_side_query_model(session, target, workspace_root)
+    try:
+        ws_manager = getattr(session, "ws_manager", None)
+        if ws_manager is not None and getattr(ws_manager, "execution_contexts", None) is not None:
+            thread_runtime = ws_manager.execution_contexts.thread_runtime(
+                repo.store_instance_id(),
+                target.id,
+            )
+            side_config = replace(
+                side_config,
+                memories=thread_runtime.capture_memory_settings(side_config.memories),
+            )
+        side_memory_policy = memory_policy_snapshot(side_config)
+        side_memory_manager = (
+            await to_thread_cancel_safe(
+                MemoryManager.for_workspace,
+                workspace_root,
+                version=side_config.memories.version,
+            )
+            if side_memory_policy["enabled"] and side_memory_policy["use_memories"]
+            else None
+        )
+        skills = getattr(session, "skill_manager", None)
+        if isinstance(skills, SkillManager):
+            host_skills = skills
+            skills = host_skills.clone_host_catalog()
+            skills._is_snapshot = host_skills._is_snapshot
+            skills.runtime_roots = None
+
+        side_ctx = ContextBuilder(
+            token_budget=side_config.token_budget,
+            agent_settings=side_config.agent,
+            llm=side_adapter,
+            conversation_id=target.id,
+            workspace_root=workspace_root,
+            developer_instructions=side_config.developer_instructions,
+            skill_manager=skills,
+            skill_executor=getattr(session, "skill_executor", None),
+            memory_manager=side_memory_manager,
+        )
+        side_ctx.bind_llm_turn_context(LLMTurnContext(cost_session_id=target.id))
+
+        snapshot = dict(getattr(target, "context_snapshot", None) or {})
+        live_builder = getattr(session, "context_builder", None)
+        if (
+            not snapshot
+            and target.id == str(getattr(session, "active_conversation_id", "") or "").strip()
+            and isinstance(live_builder, ContextBuilder)
+            and getattr(live_builder, "_history", None)
+        ):
+            snapshot = live_builder.export_snapshot()
+        if snapshot:
+            await to_thread_cancel_safe(side_ctx.load_snapshot, snapshot)
+
+        state = _build_side_query_state(session, target, workspace_root)
+        return await side_ctx.side_query(
+            query,
+            focus=focus,
+            state=state,
+        )
+    finally:
+        with suppress(Exception):
+            await side_adapter.aclose()
+
+
 async def handle_context_side_query(session: "WebSocketSession", data: dict[str, Any]) -> bool:
     """Run a transient side query without modifying the main context."""
+    from backend.agent.context import ContextBuilder
+    from backend.ws.command_results import emit_command_error
+
     query = str(data.get("query") or "").strip()
     focus = str(data.get("focus") or "").strip()
-    conversation_id = str(getattr(session, "active_conversation_id", "") or "").strip()
+    requested_conversation_id = str(
+        data.get("owner_conversation_id")
+        or data.get("ownerConversationId")
+        or data.get("conversation_id")
+        or ""
+    ).strip()
+    active_conversation_id = str(getattr(session, "active_conversation_id", "") or "").strip()
+    conversation_id = requested_conversation_id or active_conversation_id
     if not query:
         await _emit_context_error(session, "A side query is required.", recoverable=True,
                                   conversation_id=conversation_id, command="context.side_query")
@@ -5268,28 +5561,122 @@ async def handle_context_side_query(session: "WebSocketSession", data: dict[str,
             command="context.side_query",
         )
         return True
-    try:
-        await session.conversation_runtime.wait_for_hydration(conversation_id)
-        if session.active_conversation_id != conversation_id:
-            raise RuntimeError("The active conversation changed while its context was loading")
-        ctx = session.context_builder
-        workspace_root = session.session_lifecycle.workspace_root_for_conversation()
-        state = getattr(session, "last_agent_state", None)
-        if state is None or state.conversation_id != conversation_id:
-            from backend.agent.state import AgentState
 
-            state = AgentState(user_message="", conversation_id=conversation_id, workspace_root=workspace_root)
+    repo = getattr(session, "conversation_repo", None)
+    if repo is None:
+        if requested_conversation_id and requested_conversation_id != active_conversation_id:
+            await emit_command_error(
+                session,
+                "context.side_query",
+                "Side query conversation owner is stale; switch back to the originating conversation and retry",
+                data={"conversation_id": requested_conversation_id, "reason": "stale_owner"},
+            )
+            return True
+        try:
+            await session.conversation_runtime.wait_for_hydration(conversation_id)
+            if session.active_conversation_id != conversation_id:
+                raise RuntimeError("The active conversation changed while its context was loading")
+            ctx = session.context_builder
+            workspace_root = session.session_lifecycle.workspace_root_for_conversation()
+            state = getattr(session, "last_agent_state", None)
+            if state is None or state.conversation_id != conversation_id:
+                from backend.agent.state import AgentState
+
+                state = AgentState(user_message="", conversation_id=conversation_id, workspace_root=workspace_root)
+            else:
+                state = copy.copy(state)
+                state.workspace_root = workspace_root
+                state.workspace_context = session.session_lifecycle.workspace_context_for_conversation()
+                state.prompt_context = dict(state.prompt_context)
+                state.retrieved_chunks = list(state.retrieved_chunks)
+            result = await ctx.side_query(
+                query,
+                focus=focus,
+                state=state,
+            )
+            await session.send_event(
+                AgentEvent(
+                    type="context_side_query_result",
+                    data={
+                        "query": query,
+                        "result": result,
+                        "focus": focus,
+                        "conversation_id": conversation_id,
+                    },
+                )
+            )
+        except Exception as exc:
+            logger.warning("Side query failed: %s", exc)
+            await _emit_context_error(
+                session,
+                f"Side query failed: {exc}",
+                recoverable=True,
+                conversation_id=conversation_id,
+                command="context.side_query",
+            )
+        return True
+
+    try:
+        target = await to_thread_cancel_safe(repo.get_conversation, conversation_id)
+        if target is None:
+            await _emit_context_error(
+                session,
+                f"Conversation not found: {conversation_id}",
+                recoverable=True,
+                conversation_id=conversation_id,
+                command="context.side_query",
+            )
+            return True
+        if "workspace_root" in data:
+            from backend.owner_scope import canonical_workspace_root
+
+            requested_ws = canonical_workspace_root(data["workspace_root"])
+            target_ws_candidates = {
+                canonical_workspace_root(str(getattr(target, "worktree_path", "") or getattr(target, "workspace_root", "") or "")),
+                canonical_workspace_root(str(getattr(target, "execution_cwd", "") or getattr(target, "workspace_root", "") or "")),
+            }
+            if requested_ws not in target_ws_candidates:
+                await emit_command_error(
+                    session,
+                    "context.side_query",
+                    "Side query workspace owner is stale; retry from the current workspace",
+                    data={"conversation_id": conversation_id, "reason": "stale_workspace"},
+                )
+                return True
+        runtime = getattr(session, "conversation_runtime", None)
+        if conversation_id == str(getattr(session, "active_conversation_id", "") or "").strip() and runtime is not None:
+            await runtime.wait_for_hydration(conversation_id)
+            target = await to_thread_cancel_safe(repo.get_conversation, conversation_id)
+            if target is None:
+                await _emit_context_error(
+                    session,
+                    f"Conversation not found: {conversation_id}",
+                    recoverable=True,
+                    conversation_id=conversation_id,
+                    command="context.side_query",
+                )
+                return True
+
+        live_builder = getattr(session, "context_builder", None)
+        if (
+            conversation_id == str(getattr(session, "active_conversation_id", "") or "").strip()
+            and live_builder is not None
+            and not isinstance(live_builder, ContextBuilder)
+        ):
+            workspace_root = session.session_lifecycle.workspace_root_for_conversation(target)
+            state = _build_side_query_state(session, target, workspace_root)
+            result = await live_builder.side_query(
+                query,
+                focus=focus,
+                state=state,
+            )
         else:
-            state = copy.copy(state)
-            state.workspace_root = workspace_root
-            state.workspace_context = session.session_lifecycle.workspace_context_for_conversation()
-            state.prompt_context = dict(state.prompt_context)
-            state.retrieved_chunks = list(state.retrieved_chunks)
-        result = await ctx.side_query(
-            query,
-            focus=focus,
-            state=state,
-        )
+            result = await _run_owner_scoped_side_query(
+                session,
+                target,
+                query=query,
+                focus=focus,
+            )
         await session.send_event(
             AgentEvent(
                 type="context_side_query_result",

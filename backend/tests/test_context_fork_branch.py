@@ -593,3 +593,299 @@ def test_context_ledger_keeps_original_owner_when_builder_mutates_session() -> N
 
     assert [event.type for event in events] == ["context_ledger"]
     assert events[0].data == {**ledger, "conversation_id": "conv-source"}
+
+
+def test_context_fork_preserves_nested_execution_cwd_and_verified_projectless_metadata(tmp_path: Path) -> None:
+    proj_a = tmp_path / "project-a"
+    nested = proj_a / "nested"
+    nested.mkdir(parents=True)
+    (proj_a / "evidence.txt").write_text("OUTER", encoding="utf-8")
+    (nested / "evidence.txt").write_text("NESTED", encoding="utf-8")
+
+    async def scenario() -> None:
+        repo = ConversationRepository(base_dir=tmp_path / "conversations")
+        source = repo.create_conversation(
+            conversation_id="conv_nested_src",
+            title="Nested",
+            workspace_root=str(proj_a),
+            execution_cwd=str(nested),
+            transcript=[{"id": "m1", "role": "assistant", "content": "ok"}],
+        )
+        ctx = ContextBuilder(token_budget=TokenBudget(), agent_settings=AgentSettings())
+        ctx.append_assistant("ok")
+        events: list[AgentEvent] = []
+
+        async def send_event(event: AgentEvent) -> None:
+            events.append(event)
+
+        session = _ready_session(
+            context_builder=ctx,
+            conversation_repo=repo,
+            active_conversation=source,
+            active_conversation_id=source.id,
+            fork_registry=ForkRegistry(session_id="fork-nested", root_dir=tmp_path / "forks"),
+            ws_manager=None,
+            send_event=send_event,
+            **_resource_stores(tmp_path),
+        )
+        await handle_context_fork(session, {"message_id": "m1", "create_branch": True, "activate": False})
+        branch_id = next(e for e in events if e.type == "context_forked").data["branch_conversation_id"]
+        reloaded = ConversationRepository(base_dir=tmp_path / "conversations").get_conversation(branch_id)
+        assert reloaded is not None
+        assert reloaded.workspace_root == str(proj_a)
+        assert reloaded.execution_cwd == str(nested.resolve())
+        assert session.session_lifecycle.workspace_root_for_conversation(reloaded) == nested.resolve()
+
+        # Projectless conversation fork keeps verified outputs/browser_root without creating a new task folder.
+        tasks_root = tmp_path / "tasks"
+        proj_less = repo.create_conversation(
+            conversation_id="conv_projless_src",
+            title="Projectless",
+            projectless_base=str(tasks_root),
+            initial_prompt="fork metadata",
+            transcript=[{"id": "p1", "role": "assistant", "content": "done"}],
+        )
+        before_task_dirs = sorted(p.name for p in Path(proj_less.projectless_browser_root).iterdir())
+        ctx_pl = ContextBuilder(token_budget=TokenBudget(), agent_settings=AgentSettings())
+        ctx_pl.append_assistant("done")
+        session.context_builder = ctx_pl
+        session.active_conversation = proj_less
+        session.active_conversation_id = proj_less.id
+        events.clear()
+        await handle_context_fork(session, {"message_id": "p1", "create_branch": True, "activate": False})
+        assert any(e.type == "context_forked" for e in events), [(e.type, e.data) for e in events]
+        pl_branch_id = next(e for e in events if e.type == "context_forked").data["branch_conversation_id"]
+        pl_reloaded = ConversationRepository(base_dir=tmp_path / "conversations").get_conversation(pl_branch_id)
+        assert pl_reloaded is not None
+        assert pl_reloaded.workspace_root == ""
+        assert pl_reloaded.execution_cwd == proj_less.execution_cwd
+        assert pl_reloaded.projectless_output_dir == proj_less.projectless_output_dir
+        assert pl_reloaded.projectless_browser_root == proj_less.projectless_browser_root
+        assert sorted(p.name for p in Path(proj_less.projectless_browser_root).iterdir()) == before_task_dirs
+
+        # Forged / symlinked / non-projectless metadata is stripped by the repository boundary.
+        fake_root = tmp_path / "other-tasks"
+        fake_root.mkdir()
+        forged_out = tmp_path / "outside-outputs"
+        forged_out.mkdir()
+        forged = repo.create_conversation(
+            workspace_root="",
+            execution_cwd=proj_less.execution_cwd,
+            projectless_output_dir=str(forged_out),
+            projectless_browser_root=str(tasks_root),
+        )
+        assert forged.projectless_output_dir == "" and forged.projectless_browser_root == ""
+
+        sym_link_out = tmp_path / "sym-outputs"
+        sym_link_out.symlink_to(proj_less.projectless_output_dir)
+        sym_forged = repo.create_conversation(
+            workspace_root="",
+            execution_cwd=proj_less.execution_cwd,
+            projectless_output_dir=str(sym_link_out),
+            projectless_browser_root=str(tasks_root),
+        )
+        assert sym_forged.projectless_output_dir == "" and sym_forged.projectless_browser_root == ""
+
+    asyncio.run(scenario())
+
+
+def test_context_side_query_owner_config_memory_and_provider_isolation(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from backend import config_helpers
+    from backend.llm.base import LLMAdapter, LLMMessage
+    from backend.memory.file_memory import FileMemory
+    from backend.memory.manager import MemoryManager
+    from backend.memory.settings import MemoryVersion
+
+    home = tmp_path / "host-config"
+    home.mkdir()
+    settings_path = home / "settings.json"
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    monkeypatch.setattr(config_helpers, "STATE_ROOT", home)
+    monkeypatch.setattr(config_helpers, "SETTINGS_FILE", settings_path)
+    monkeypatch.setenv("MINICODE_SYSTEM_CONFIG_FILE", str(tmp_path / "absent-system.toml"))
+    monkeypatch.setenv("MINICODE_MANAGED_SETTINGS_DIR", str(managed))
+    monkeypatch.setenv("MINICODE_REQUIREMENTS_FILE", str(tmp_path / "absent-requirements.toml"))
+    monkeypatch.delenv("MINICODE_PROFILE", raising=False)
+    monkeypatch.delenv("MINICODE_FEATURE_MEMORIES", raising=False)
+    monkeypatch.setattr("backend.memory.file_memory.DATA_ROOT", tmp_path / "state")
+    monkeypatch.setattr("backend.memory.file_memory.MEMORY_DIR", tmp_path / "state" / "memory")
+    monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda path: str(tmp_path) in str(path))
+
+    ws_a = tmp_path / "ws-a"
+    ws_b = tmp_path / "ws-b"
+    for root, dev, agents in (
+        (ws_a, "DEV_A_OLD", "AGENTS_A_UNIQUE"),
+        (ws_b, "DEV_B_SECRET", "AGENTS_B_SECRET"),
+    ):
+        (root / ".minicode").mkdir(parents=True)
+        (root / ".minicode" / "config.toml").write_text(f'developer_instructions = "{dev}"\n', encoding="utf-8")
+        (root / "AGENTS.md").write_text(f"{agents}\n", encoding="utf-8")
+
+    def write_settings(*, feat_memories: bool, use_memories: bool) -> None:
+        settings_path.write_text(json.dumps({
+            "developer_instructions": "GLOBAL_STALE_DEV",
+            "agent": {"compaction_keep_recent_tokens": 1},
+            "features": {"memories": feat_memories},
+            "memories": {"version": "v1", "dual_write": False, "use_memories": use_memories},
+            "llm": {
+                "provider": "custom",
+                "custom": {
+                    "base_url": "http://origin-a.invalid/v1",
+                    "model": "model-a",
+                    "available_models": ["model-a"],
+                    "api_key": "test-a",
+                },
+                "openai": {
+                    "base_url": "http://origin-b.invalid/v1",
+                    "model": "model-b",
+                    "available_models": ["model-b"],
+                    "api_key": "test-b",
+                },
+            },
+        }), encoding="utf-8")
+
+    write_settings(feat_memories=False, use_memories=False)
+    FileMemory(version=MemoryVersion.V1).memory_dir.joinpath("memory_summary.md").write_text(
+        "v1\nGLOBAL_MEMORY_LEAK_SENTINEL\n", encoding="utf-8",
+    )
+    FileMemory.for_workspace(ws_a, version=MemoryVersion.V1).memory_dir.joinpath("memory_summary.md").write_text(
+        "v1\nPROJECT_A_MEM_OK\n", encoding="utf-8",
+    )
+
+    calls: list[dict] = []
+
+    class RecordingAdapter(LLMAdapter):
+        def __init__(self, provider: str, model: str) -> None:
+            self._settings = LLMSettings(provider=provider, model=model, api_key="test")
+            self.closed = False
+
+        async def simple_chat(self, messages, **_kwargs):
+            return "unused"
+
+        async def compact_context(self, messages, **_kwargs):
+            calls.append({"op": "compact", "provider": self._settings.provider, "model": self._settings.model, "messages": list(messages), "adapter": self})
+            return "COMPACTED_SUMMARY"
+
+        async def side_query(self, messages, *, options, turn_context):
+            calls.append({"op": getattr(options, "operation", "side_query"), "provider": self._settings.provider, "model": self._settings.model, "messages": list(messages), "adapter": self})
+            return f"reply:{self._settings.provider}:{self._settings.model}"
+
+        async def stream_chat(self, *_args, **_kwargs):
+            if False:
+                yield None
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(
+        "backend.llm.model_registry.create_session_llm",
+        lambda config, model_override=None, provider_override=None, model_runtime=None: RecordingAdapter(
+            provider_override or config.llm.provider,
+            model_override or config.llm.model,
+        ),
+    )
+
+    repo = ConversationRepository(base_dir=tmp_path / "conversations")
+    ctx_a = ContextBuilder(token_budget=TokenBudget(), agent_settings=AgentSettings(compaction_keep_recent_tokens=1))
+    ctx_a.append_user("History in A only turn one with enough content for compaction threshold")
+    ctx_a.append_assistant("Answer in A only turn one explaining workspace details cleanly")
+    ctx_a.append_user("History in A second turn requesting verification of isolated owners")
+    ctx_a.append_assistant("Answer in A second turn summarizing verified state in workspace A")
+    conv_a = repo.create_conversation(
+        conversation_id="conv_side_a",
+        workspace_root=str(ws_a),
+        model_selection={"provider": "openai", "model": "model-b"},
+        context_snapshot=ctx_a.export_snapshot(),
+    )
+    ctx_b = ContextBuilder(token_budget=TokenBudget(), agent_settings=AgentSettings())
+    ctx_b.append_user("History in B secret")
+    conv_b = repo.create_conversation(
+        conversation_id="conv_side_b",
+        workspace_root=str(ws_b),
+        model_selection={"provider": "custom", "model": "model-a"},
+        context_snapshot=ctx_b.export_snapshot(),
+    )
+
+    # Window is parked on B, with window builder polluted by B's adapter and global memory/dev instructions.
+    stale_window_builder = ContextBuilder(
+        token_budget=TokenBudget(),
+        agent_settings=AgentSettings(),
+        llm=RecordingAdapter("custom", "model-a"),
+        memory_manager=MemoryManager.for_workspace(None, version=MemoryVersion.V1),
+        developer_instructions="GLOBAL_STALE_DEV",
+    )
+    stale_window_builder._history = [LLMMessage("user", "History in B secret")]
+
+    events: list[AgentEvent] = []
+
+    async def send_event(event: AgentEvent) -> None:
+        events.append(event)
+
+    session = _ready_session(
+        context_builder=stale_window_builder,
+        conversation_repo=repo,
+        active_conversation=conv_b,
+        active_conversation_id=conv_b.id,
+        send_event=send_event,
+        provider="custom",
+        selected_model="model-a",
+        _provider_override_active=True,
+        _model_override_active=True,
+    )
+
+    async def scenario() -> None:
+        # 1. Explicit conversation_id=A while window is on B uses A's history, AGENTS, dev, and openai/model-b.
+        await handle_context_side_query(session, {"conversation_id": conv_a.id, "query": "Check A"})
+        assert events[-1].type == "context_side_query_result"
+        assert events[-1].data["conversation_id"] == conv_a.id
+        assert events[-1].data["result"] == "reply:openai:model-b"
+        body = "\n".join(str(m.content) for m in calls[-1]["messages"])
+        assert "History in A only" in body and "DEV_A_OLD" in body and "AGENTS_A_UNIQUE" in body
+        assert "History in B secret" not in body and "DEV_B_SECRET" not in body and "AGENTS_B_SECRET" not in body
+        assert "GLOBAL_STALE_DEV" not in body and "GLOBAL_MEMORY_LEAK_SENTINEL" not in body
+        assert calls[-1]["adapter"].closed is True
+
+        # 2. Unknown conversation and mismatched workspace_root fail before any model call.
+        before_count = len(calls)
+        await handle_context_side_query(session, {"conversation_id": "conv-missing", "query": "Nope"})
+        assert events[-1].type == "command.result" and events[-1].data["level"] == "error"
+        assert len(calls) == before_count
+
+        await handle_context_side_query(session, {
+            "conversation_id": conv_a.id,
+            "workspace_root": str(ws_b),
+            "query": "Wrong workspace",
+        })
+        assert events[-1].type == "command.result" and events[-1].data["level"] == "error"
+        assert events[-1].data.get("data", {}).get("reason") == "stale_workspace"
+        assert len(calls) == before_count
+
+        # 3. Switching back to A while stale_window_builder still holds B's custom/model-a + updated config + focus.
+        session.active_conversation = conv_a
+        session.active_conversation_id = conv_a.id
+        (ws_a / ".minicode" / "config.toml").write_text('developer_instructions = "DEV_A_NEW"\n', encoding="utf-8")
+        await handle_context_side_query(session, {"query": "After return", "focus": "keep A focus"})
+        assert calls[-2]["op"] == "compact" and calls[-2]["provider"] == "openai" and calls[-2]["model"] == "model-b"
+        assert calls[-1]["op"] == "context_side_query" and calls[-1]["provider"] == "openai" and calls[-1]["model"] == "model-b"
+        body_new = "\n".join(str(m.content) for m in calls[-1]["messages"])
+        assert "DEV_A_NEW" in body_new and "DEV_A_OLD" not in body_new and "GLOBAL_STALE_DEV" not in body_new
+        assert "GLOBAL_MEMORY_LEAK_SENTINEL" not in body_new
+
+        # 4. use_memories=false omits all memories; enabled=true + use_memories=true injects workspace-A only.
+        write_settings(feat_memories=True, use_memories=False)
+        await handle_context_side_query(session, {"query": "Memory off check"})
+        body_mem_off = "\n".join(str(m.content) for m in calls[-1]["messages"])
+        assert "PROJECT_A_MEM_OK" not in body_mem_off and "GLOBAL_MEMORY_LEAK_SENTINEL" not in body_mem_off
+
+        write_settings(feat_memories=True, use_memories=True)
+        await handle_context_side_query(session, {"query": "Memory on check"})
+        body_mem_on = "\n".join(str(m.content) for m in calls[-1]["messages"])
+        assert "PROJECT_A_MEM_OK" in body_mem_on and "GLOBAL_MEMORY_LEAK_SENTINEL" not in body_mem_on
+
+        # Source records stay untouched by side queries.
+        assert repo.get_conversation(conv_a.id).to_dict() == conv_a.to_dict()
+        assert repo.get_conversation(conv_b.id).to_dict() == conv_b.to_dict()
+
+    asyncio.run(scenario())

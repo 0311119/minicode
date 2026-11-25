@@ -216,6 +216,8 @@ class ConversationRepository:
         workspace_root: str = "",
         execution_cwd: str = "",
         projectless_base: str = "",
+        projectless_output_dir: str = "",
+        projectless_browser_root: str = "",
         initial_prompt: str = "",
         git_branch: str = "",
         worktree_path: str = "",
@@ -311,6 +313,28 @@ class ConversationRepository:
                 "workspace_root": workspace_root, "worktree_path": worktree_path,
                 "context_snapshot": context_snapshot or {},
             })
+            resolved_execution_cwd = (
+                ExecutorPath.parse(execution_cwd).uri
+                if execution_cwd.startswith("file:")
+                else str(Path(execution_cwd).expanduser().resolve())
+                if execution_cwd
+                else ""
+            )
+            if projectless is not None:
+                persisted_output_dir = projectless.output_directory
+                persisted_browser_root = projectless.browser_root
+            elif not workspace_root and (projectless_output_dir or projectless_browser_root):
+                from backend.services.projectless_directory_service import verified_projectless_metadata
+
+                persisted_output_dir, persisted_browser_root = verified_projectless_metadata(
+                    workspace_root=workspace_root,
+                    execution_cwd=resolved_execution_cwd,
+                    output_dir=projectless_output_dir,
+                    browser_root=projectless_browser_root,
+                )
+            else:
+                persisted_output_dir = ""
+                persisted_browser_root = ""
             from backend.workspace.recent_projects import RecentProjectStore
             registered_project = (RecentProjectStore().project_for_root(workspace_root)
                 if workspace_root and not workspace_root.startswith("file:") else None)
@@ -332,10 +356,9 @@ class ConversationRepository:
                 context_snapshot=copy.deepcopy(dict(context_snapshot or {})),
                 workspace_root=workspace_root,
                 project_id=registered_project.path if registered_project is not None and registered_project.named else None,
-                execution_cwd=(ExecutorPath.parse(execution_cwd).uri
-                    if execution_cwd.startswith("file:") else str(Path(execution_cwd).expanduser().resolve()) if execution_cwd else ""),
-                projectless_output_dir=projectless.output_directory if projectless is not None else "",
-                projectless_browser_root=projectless.browser_root if projectless is not None else "",
+                execution_cwd=resolved_execution_cwd,
+                projectless_output_dir=persisted_output_dir,
+                projectless_browser_root=persisted_browser_root,
                 git_branch=git_branch,
                 worktree_path=worktree_path,
                 git_isolated=git_isolated,
