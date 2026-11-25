@@ -175,12 +175,32 @@ async def run_acp(spec, *, prompt, model, session_id, emit, approve, save_sessio
                 key = str(data.get("toolCallId") or "agent-tool")
                 previous = tools.get(key, {})
                 tools[key] = tool = {**previous, **data}
+                acp_kind = {
+                    "execute": "commandExecution",
+                    "edit": "fileChange",
+                    "delete": "fileChange",
+                    "move": "fileChange",
+                    "read": "fileRead",
+                    "search": "workspaceSearch",
+                    "fetch": "webSearch",
+                }.get(str(tool.get("kind") or "").strip().lower(), "")
+                tool_title = str(tool.get("title") or tool.get("kind") or "agent_tool")
                 if not previous:
-                    await emit(AgentEvent.tool_call(key, str(tool.get("title") or tool.get("kind") or "agent_tool"),
-                                                   tool.get("rawInput") if isinstance(tool.get("rawInput"), dict) else {}))
+                    await emit(AgentEvent.tool_call(
+                        key,
+                        tool_title,
+                        tool.get("rawInput") if isinstance(tool.get("rawInput"), dict) else {},
+                        activity_kind=acp_kind,
+                    ))
                 content = "\n".join(_content_text(c.get("content", c)) for c in tool.get("content", []))
                 if data.get("status") in {"completed", "failed"}:
-                    await emit(AgentEvent.tool_result(key, content[:60000] or str(tool.get("title") or ""), is_error=data["status"] == "failed"))
+                    await emit(AgentEvent.tool_result(
+                        key,
+                        content[:60000] or tool_title,
+                        is_error=data["status"] == "failed",
+                        tool_name=tool_title,
+                        activity_kind=acp_kind,
+                    ))
                 elif content and content != previous.get("_output"):
                     prior = previous.get("_output", "")
                     # ACP tool content is a replacement snapshot, not a delta.
@@ -190,8 +210,21 @@ async def run_acp(spec, *, prompt, model, session_id, emit, approve, save_sessio
                         await emit(AgentEvent.tool_output_delta(key, delta[:60000]))
                     tool["_output"] = content
             elif kind == "plan":
-                await emit(AgentEvent("turn.plan.updated", {"plan": [{"step": e.get("content", ""), "status": e.get("status", "pending")}
-                                                                      for e in data.get("entries", [])]}))
+                entries = data.get("entries") if isinstance(data.get("entries"), list) else []
+                normalized_plan = []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    raw_status = str(entry.get("status") or "").strip().lower()
+                    status_val = (
+                        "in_progress"
+                        if raw_status in {"inprogress", "in_progress"}
+                        else "completed"
+                        if raw_status in {"completed", "done"}
+                        else "pending"
+                    )
+                    normalized_plan.append({"step": str(entry.get("content") or ""), "status": status_val})
+                await emit(AgentEvent.turn_plan_updated(thread_id="", turn_id="", plan=normalized_plan))
             elif kind == "usage_update":
                 usage = {"input_tokens": int(data.get("inputTokens") or 0), "output_tokens": int(data.get("outputTokens") or 0)}
 

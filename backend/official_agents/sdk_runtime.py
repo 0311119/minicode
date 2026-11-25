@@ -69,29 +69,48 @@ async def _close_bridge(client: JsonRpcClient):
 
 
 def _agent_event(row: dict) -> AgentEvent | None:
-    kind, item_id = row.get("kind"), str(row.get("id") or "")
+    kind, item_id = row.get("kind"), str(row.get("id") or "").strip()
+    if kind in {"text_start", "text_delta", "text_end", "tool_start", "tool_output", "tool_end"} and not item_id:
+        return None
     if kind == "text_start":
         return AgentEvent.agent_message_started(item_id=item_id)
-    if kind == "text_delta" and row.get("text"):
-        return AgentEvent.agent_message_delta(row["text"], item_id=item_id)
+    if kind == "text_delta":
+        delta = str(row.get("text") or "")
+        return AgentEvent.agent_message_delta(delta, item_id=item_id) if delta else None
     if kind == "text_end":
         return AgentEvent.agent_message_completed(
-            row.get("text", ""), item_id=item_id,
+            str(row.get("text") or ""), item_id=item_id,
             source=row.get("source", "model_final"), status=row.get("status", "completed"),
         )
     if kind == "thinking":
+        lifecycle = str(row.get("lifecycle") or "delta").strip().lower()
+        text = str(row.get("text") or "")
+        if lifecycle == "delta" and not text:
+            return None
         return AgentEvent.thinking_chunk(
-            row.get("text", ""), item_id=item_id,
-            source="model_reasoning", lifecycle=row.get("lifecycle", "delta"),
+            text, item_id=item_id,
+            source="model_reasoning", lifecycle=lifecycle,
         )
     if kind == "tool_start":
-        return AgentEvent.tool_call(item_id, row.get("name", "tool"), row.get("args", {}))
+        args = row.get("args") if isinstance(row.get("args"), dict) else {}
+        return AgentEvent.tool_call(item_id, str(row.get("name") or "tool"), args)
     if kind == "tool_output":
-        return AgentEvent.tool_output_delta(item_id, row.get("text", ""), stream=row.get("stream", "stdout"))
+        text = str(row.get("text") or "")
+        if not text:
+            return None
+        return AgentEvent.tool_output_delta(item_id, text, stream=row.get("stream", "stdout"))
     if kind == "tool_end":
+        raw_status = str(row.get("status") or "").strip().lower()
+        if raw_status in {"completed", "finished", "ok", ""}:
+            normalized_status = "failed" if row.get("is_error") else "success"
+        elif raw_status in {"success", "failed", "blocked", "partial", "timeout", "cancelled"}:
+            normalized_status = raw_status
+        else:
+            normalized_status = "failed" if row.get("is_error") else "success"
         return AgentEvent.tool_result(
-            item_id, row.get("text", ""), is_error=row.get("status") == "failed",
-            status=row.get("status", "completed"),
+            item_id, str(row.get("text") or ""),
+            is_error=bool(row.get("is_error")) or normalized_status == "failed",
+            status=normalized_status,
         )
     return None
 

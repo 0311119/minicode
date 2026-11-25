@@ -28,8 +28,8 @@ async function voiceResponse<T>(response: Response): Promise<T> {
 }
 
 export async function listDictationRecordings(signal?: AbortSignal): Promise<DictationRecording[]> {
-  const result = await voiceResponse<{ recordings: DictationRecording[] }>(await voiceRequest("/api/voice/recordings", { signal }));
-  return result.recordings;
+  const result = await voiceResponse<{ recordings?: DictationRecording[] }>(await voiceRequest("/api/voice/recordings", { signal }));
+  return Array.isArray(result.recordings) ? result.recordings : [];
 }
 
 export async function saveDictationRecording(audio: Blob, metadata: {

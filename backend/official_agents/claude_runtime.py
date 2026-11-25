@@ -19,9 +19,25 @@ async def probe_claude(spec):
         return await client.request("probe", {"command": spec["command"], "cwd": spec["cwd"]}, timeout=60)
 
 
+_CLAUDE_ACTIVITY_KIND_MAP = {
+    "bash": "commandExecution",
+    "read": "fileRead",
+    "edit": "fileChange",
+    "write": "fileChange",
+    "multiedit": "fileChange",
+    "notebookedit": "fileChange",
+    "glob": "workspaceSearch",
+    "grep": "workspaceSearch",
+    "ls": "workspaceList",
+    "websearch": "webSearch",
+    "webfetch": "webSearch",
+}
+
+
 async def run_claude(spec, *, prompt, model, session_id, emit, approve, save_session):
     turn_key = uuid.uuid4().hex
     texts, open_items, announced_tools = {}, set(), set()
+    tool_names: dict[str, str] = {}
     message_number = 0
     message_ordinals = {}
 
@@ -72,15 +88,20 @@ async def run_claude(spec, *, prompt, model, session_id, emit, approve, save_ses
                     item_id = f"claude-{turn_key}-{message_number}-{event.get('index', 0)}"
                     if kind == "content_block_delta":
                         delta = event.get("delta") or {}
-                        if delta.get("type") == "text_delta" and delta.get("text"):
+                        if delta.get("type") == "text_delta":
+                            text_delta = str(delta.get("text") or "")
+                            if not text_delta:
+                                continue
                             if item_id not in texts:
                                 texts[item_id] = ""
                                 open_items.add(item_id)
                                 await emit(AgentEvent.agent_message_started(item_id=item_id))
-                            texts[item_id] += str(delta["text"])
-                            await emit(AgentEvent.agent_message_delta(str(delta["text"]), item_id=item_id))
-                        elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
-                            await emit(AgentEvent.thinking_chunk(str(delta["thinking"]), item_id=item_id, source="claude"))
+                            texts[item_id] += text_delta
+                            await emit(AgentEvent.agent_message_delta(text_delta, item_id=item_id))
+                        elif delta.get("type") == "thinking_delta":
+                            thinking_delta = str(delta.get("thinking") or "")
+                            if thinking_delta:
+                                await emit(AgentEvent.thinking_chunk(thinking_delta, item_id=item_id, source="claude"))
                     elif kind == "message_stop": await complete_messages()
                 elif message.get("type") == "assistant":
                     native_message = message.get("message") or {}
@@ -96,7 +117,11 @@ async def run_claude(spec, *, prompt, model, session_id, emit, approve, save_ses
                             tool_id = str(block.get("id") or "")
                             if tool_id and tool_id not in announced_tools:
                                 announced_tools.add(tool_id)
-                                await emit(AgentEvent.tool_call(tool_id, str(block.get("name") or "Claude tool"), block.get("input") or {}))
+                                name = str(block.get("name") or "Claude tool")
+                                tool_names[tool_id] = name
+                                activity_kind = _CLAUDE_ACTIVITY_KIND_MAP.get(name.strip().lower(), "")
+                                tool_args = block.get("input") if isinstance(block.get("input"), dict) else {}
+                                await emit(AgentEvent.tool_call(tool_id, name, tool_args, activity_kind=activity_kind))
                         elif block.get("type") == "text" and block.get("text"):
                             item_id = f"claude-{turn_key}-{ordinal}-{index}"
                             if item_id not in texts:
@@ -115,7 +140,15 @@ async def run_claude(spec, *, prompt, model, session_id, emit, approve, save_ses
                             output = "\n".join(str(part.get("text") or "") for part in output if isinstance(part, dict))
                         tool_id = str(block.get("tool_use_id") or "")
                         if tool_id:
-                            await emit(AgentEvent.tool_result(tool_id, str(output)[:60000], is_error=bool(block.get("is_error"))))
+                            name = tool_names.get(tool_id, "")
+                            activity_kind = _CLAUDE_ACTIVITY_KIND_MAP.get(name.strip().lower(), "") if name else ""
+                            await emit(AgentEvent.tool_result(
+                                tool_id,
+                                str(output)[:60000],
+                                is_error=bool(block.get("is_error")),
+                                tool_name=name,
+                                activity_kind=activity_kind,
+                            ))
                 elif message.get("type") == "result":
                     fallback = message.get("result")
                     if isinstance(fallback, str) and fallback and not texts:

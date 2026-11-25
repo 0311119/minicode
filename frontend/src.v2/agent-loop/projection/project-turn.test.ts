@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatTurnState } from "../../chat/cells/cellTypes";
+import { activityKindFromToolRecord } from "../../lib/turn-projection";
 import { projectChatTurnToAgentLoop } from "./project-turn";
 
 const baseTurn = (): ChatTurnState => ({
@@ -302,5 +303,20 @@ describe("agent-loop process detail projection", () => {
       "collaboration",
       "collaboration",
     ]);
+  });
+
+  it("maps official-agent tool names cleanly into canonical activity kinds", () => {
+    const base = { id: "t1", args: {}, status: "success" as const, startedAt: 1, finishedAt: 2 };
+    expect(activityKindFromToolRecord({ ...base, name: "commandExecution" })).toBe("commandExecution");
+    expect(activityKindFromToolRecord({ ...base, name: "Bash" })).toBe("commandExecution");
+    expect(activityKindFromToolRecord({ ...base, name: "fileChange" })).toBe("fileChange");
+    expect(activityKindFromToolRecord({ ...base, name: "Edit" })).toBe("fileChange");
+    expect(activityKindFromToolRecord({ ...base, name: "Write" })).toBe("fileChange");
+    expect(activityKindFromToolRecord({ ...base, name: "MultiEdit" })).toBe("fileChange");
+    expect(activityKindFromToolRecord({ ...base, name: "Read" })).toBe("fileRead");
+    expect(activityKindFromToolRecord({ ...base, name: "Glob" })).toBe("workspaceSearch");
+    expect(activityKindFromToolRecord({ ...base, name: "Grep" })).toBe("workspaceSearch");
+    expect(activityKindFromToolRecord({ ...base, name: "LS" })).toBe("workspaceList");
+    expect(activityKindFromToolRecord({ ...base, name: "mcpToolCall" })).toBe("mcpToolCall");
   });
 });

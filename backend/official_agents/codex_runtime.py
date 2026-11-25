@@ -17,6 +17,46 @@ from .transport import AgentProtocolError, await_client_response
 
 
 _RECONNECT_PROGRESS_RE = re.compile(r"^Reconnecting(?:\.\.\.|…)?\s+(\d+)\/(\d+)")
+_COMMAND_ACTION_TYPES = {"read", "search", "listFiles", "unknown"}
+
+
+def _normalize_plan_status(raw_status: Any) -> str:
+    value = str(raw_status or "").strip().lower()
+    if value in {"inprogress", "in_progress"}:
+        return "in_progress"
+    if value in {"completed", "done"}:
+        return "completed"
+    return "pending"
+
+
+def _sanitize_command_actions(raw_actions: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(raw_actions, (list, tuple)) or not raw_actions:
+        return None
+    sanitized: list[dict[str, Any]] = []
+    for action in raw_actions:
+        if not isinstance(action, dict):
+            continue
+        kind = str(action.get("type") or "").strip()
+        command = action.get("command")
+        if kind not in _COMMAND_ACTION_TYPES or not isinstance(command, str):
+            continue
+        item: dict[str, Any] = {"type": kind, "command": command}
+        if kind == "read":
+            name = action.get("name")
+            path = action.get("path")
+            if not isinstance(name, str) or not isinstance(path, str) or not path.strip():
+                continue
+            item["name"] = name
+            item["path"] = path
+        elif kind == "search":
+            for opt in ("query", "path"):
+                if opt in action and isinstance(action[opt], str):
+                    item[opt] = action[opt]
+        elif kind == "listFiles":
+            if "path" in action and isinstance(action["path"], str):
+                item["path"] = action["path"]
+        sanitized.append(item)
+    return sanitized or None
 
 
 def _codex_retry_progress_event(turn_id: str, retry_seq: int, data: dict[str, Any]) -> AgentEvent:
@@ -28,7 +68,7 @@ def _codex_retry_progress_event(turn_id: str, retry_seq: int, data: dict[str, An
     match = _RECONNECT_PROGRESS_RE.match(raw_message)
     if match:
         attempt = int(match.group(1))
-        max_retries = int(match.group(2))
+        max_retries = max(attempt, int(match.group(2)))
     error_info = err.get("codexErrorInfo")
     status_code: int | None = None
     provider_error_code = ""
@@ -172,8 +212,10 @@ async def run_codex(spec, *, prompt, model, session_id, emit, approve, save_sess
         active_text = {}
         finished_text = set()
         tools = set()
+        tool_types: dict[str, str] = {}
         usage = {}
         retry_seq = 0
+        diff_revision = 0
         try:
             while True:
                 message = await lease.notifications.get()
@@ -244,24 +286,97 @@ async def run_codex(spec, *, prompt, model, session_id, emit, approve, save_sess
                         event.data["item"]["phase"] = item["phase"]
                     await emit(event)
                     finished_text.add(item_id)
-                elif method in {"item/reasoning/summaryTextDelta", "item/reasoning/textDelta"} and data.get("delta"):
-                    await emit(AgentEvent.thinking_chunk(data["delta"], item_id=item_id, source="model"))
+                elif method == "item/reasoning/summaryTextDelta" and data.get("delta"):
+                    await emit(AgentEvent.thinking_chunk(
+                        data["delta"],
+                        item_id=item_id,
+                        source="provider",
+                        provider_reasoning_type="reasoning_summary_text",
+                    ))
+                elif method == "item/reasoning/textDelta" and data.get("delta"):
+                    await emit(AgentEvent.thinking_chunk(
+                        data["delta"],
+                        item_id=item_id,
+                        source="reasoning",
+                    ))
                 elif method == "item/started" and item.get("type") in {"commandExecution", "fileChange", "mcpToolCall", "webSearch"}:
                     tools.add(item_id)
+                    tool_type = str(item["type"])
+                    tool_types[item_id] = tool_type
                     args = {k: v for k, v in item.items() if k in {"command", "cwd", "changes", "server", "tool", "arguments", "query"}}
-                    await emit(AgentEvent.tool_call(item_id, item["type"], args))
+                    command_actions = _sanitize_command_actions(item.get("commandActions"))
+                    await emit(AgentEvent.tool_call(
+                        item_id,
+                        tool_type,
+                        args,
+                        activity_kind=tool_type,
+                        command_actions=command_actions,
+                    ))
                 elif method == "item/commandExecution/outputDelta" and data.get("delta"):
                     await emit(AgentEvent.tool_output_delta(item_id, data["delta"]))
                 elif method == "item/completed" and item_id in tools:
                     output = item.get("aggregatedOutput") or item.get("result") or item.get("status") or ""
-                    await emit(AgentEvent.tool_result(item_id, str(output)[:60000],
-                        is_error=item.get("status") in {"failed", "declined"} or item.get("exitCode", 0) not in (0, None)))
+                    tool_type = tool_types.get(item_id) or str(item.get("type") or "")
+                    command_actions = _sanitize_command_actions(item.get("commandActions"))
+                    duration_ms = item.get("durationMs")
+                    valid_duration = duration_ms if isinstance(duration_ms, int) and not isinstance(duration_ms, bool) and duration_ms >= 0 else None
+                    result_event = AgentEvent.tool_result(
+                        item_id,
+                        str(output)[:60000],
+                        is_error=item.get("status") in {"failed", "declined"} or item.get("exitCode", 0) not in (0, None),
+                        tool_name=tool_type,
+                        activity_kind=tool_type,
+                        command_actions=command_actions,
+                        duration_ms=valid_duration,
+                    )
+                    exit_code = item.get("exitCode")
+                    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+                        result_event.data["exit_code"] = exit_code
+                    await emit(result_event)
                 elif method == "turn/plan/updated":
-                    await emit(AgentEvent("turn.plan.updated", {"plan": data.get("plan", []), "explanation": data.get("explanation", "")}))
+                    raw_plan = data.get("plan") if isinstance(data.get("plan"), list) else []
+                    normalized_plan = [
+                        {
+                            "step": str(entry.get("step") or ""),
+                            "status": _normalize_plan_status(entry.get("status")),
+                        }
+                        for entry in raw_plan
+                        if isinstance(entry, dict)
+                    ]
+                    explanation = data.get("explanation")
+                    await emit(AgentEvent.turn_plan_updated(
+                        thread_id="",
+                        turn_id="",
+                        plan=normalized_plan,
+                        explanation=str(explanation) if isinstance(explanation, str) else None,
+                    ))
+                elif method == "turn/diff/updated":
+                    diff_text = data.get("diff")
+                    if isinstance(diff_text, str) or diff_text is None:
+                        diff_revision += 1
+                        await emit(AgentEvent.turn_diff_updated(
+                            thread_id="",
+                            turn_id="",
+                            diff=diff_text,
+                            revision=diff_revision,
+                        ))
                 elif method == "thread/tokenUsage/updated":
-                    total = (data.get("tokenUsage") or {}).get("last", {})
-                    usage = {"input_tokens": total.get("inputTokens", 0), "output_tokens": total.get("outputTokens", 0),
-                             "cache_read_input_tokens": total.get("cachedInputTokens", 0)}
+                    token_usage = data.get("tokenUsage") or {}
+                    total = token_usage.get("last") or {}
+                    input_tokens = int(total.get("inputTokens") or 0)
+                    output_tokens = int(total.get("outputTokens") or 0)
+                    cached_tokens = int(total.get("cachedInputTokens") or 0)
+                    reasoning_tokens = int(total.get("reasoningOutputTokens") or 0)
+                    usage = {
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
+                        "cache_read_input_tokens": cached_tokens,
+                        **({"reasoning_output_tokens": reasoning_tokens} if reasoning_tokens > 0 else {}),
+                    }
+                    limit = int(token_usage.get("modelContextWindow") or 0)
+                    used = int(total.get("totalTokens") or (input_tokens + output_tokens))
+                    if limit > 0 and used >= 0:
+                        await emit(AgentEvent("context_usage", {"used": used, "limit": limit}))
                 elif method == "turn/completed":
                     turn = data.get("turn", {})
                     if turn.get("id", turn_id) != turn_id:

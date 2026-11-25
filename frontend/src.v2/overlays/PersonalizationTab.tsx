@@ -132,7 +132,9 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
   </section>;
 
   const payload = memory.payload;
-  const enabled = payload?.feature_enabled === true && payload.memories.generate_memories && payload.memories.use_memories;
+  const lockedFields = Array.isArray(payload?.locked_fields) ? payload.locked_fields : [];
+  const memoriesConfig = payload?.memories;
+  const enabled = payload?.feature_enabled === true && Boolean(memoriesConfig?.generate_memories) && Boolean(memoriesConfig?.use_memories);
   const busy = memory.loading || memory.pending || memory.resetting;
   return <div className="personalization-tab">
     <section className="settings-section personalization-memory-section">
@@ -152,11 +154,11 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
       {!payload && memory.loading && <div className="personalization-loading" role="status"><LoaderCircle className="settings-spin" aria-hidden="true" />{tr("正在读取记忆设置…")}</div>}
       {memory.loadError && <div className="personalization-editor-error" role="alert"><span>{memory.loadError}</span><button type="button" className="settings-action-button" onClick={() => void loadMemory(hostId)} disabled={busy}>{tr("重试")}</button></div>}
       {memory.error && <p className="personalization-inline-error" role="alert">{memory.error}</p>}
-      {payload && !memory.loadError && <div className="personalization-memory-card">
+      {payload && memoriesConfig && !memory.loadError && <div className="personalization-memory-card">
         <div className="personalization-memory-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("启用 MiniCode 记忆功能")}</div><div className="settings-row-description">{tr("根据 {v0} 上的聊天创建记忆，并使用这些记忆为今后在 {v0} 上的聊天提供个性化体验。", { v0: selectedHost.displayName })}</div></div>
-          <button type="button" className="settings-toggle" role="switch" aria-label={tr("启用 MiniCode 记忆")} aria-checked={enabled} data-active={enabled} disabled={busy || payload.feature_locked || payload.locked_fields.some(field => field === "generate_memories" || field === "use_memories")} onClick={() => void updateMemory({ enabled: !enabled })}><span /></button></div>
+          <button type="button" className="settings-toggle" role="switch" aria-label={tr("启用 MiniCode 记忆")} aria-checked={enabled} data-active={enabled} disabled={busy || payload.feature_locked || lockedFields.some(field => field === "generate_memories" || field === "use_memories")} onClick={() => void updateMemory({ enabled: !enabled })}><span /></button></div>
         <div className="personalization-memory-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("允许从使用工具的聊天中生成记忆")}</div><div className="settings-row-description">{tr("从使用过 MCP 工具或网页搜索的聊天生成记忆")}</div></div>
-          <button type="button" className="settings-toggle" role="switch" aria-label={tr("允许从使用工具的聊天中生成记忆")} aria-checked={!payload.memories.disable_on_external_context} data-active={!payload.memories.disable_on_external_context} disabled={busy || !payload.feature_enabled || payload.locked_fields.includes("disable_on_external_context")} onClick={() => void updateMemory({ disable_on_external_context: !payload.memories.disable_on_external_context })}><span /></button></div>
+          <button type="button" className="settings-toggle" role="switch" aria-label={tr("允许从使用工具的聊天中生成记忆")} aria-checked={!memoriesConfig.disable_on_external_context} data-active={!memoriesConfig.disable_on_external_context} disabled={busy || !payload.feature_enabled || lockedFields.includes("disable_on_external_context")} onClick={() => void updateMemory({ disable_on_external_context: !memoriesConfig.disable_on_external_context })}><span /></button></div>
         <div className="personalization-memory-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("删除 MiniCode 记忆")}</div><div className="settings-row-description">{tr("删除 {v0} 上的全部 MiniCode 记忆", { v0: selectedHost.displayName })}</div></div><button type="button" className="settings-action-button" data-danger="true" disabled={busy} onClick={() => void resetMemory()}>{memory.resetting && <LoaderCircle className="settings-spin" aria-hidden="true" />}{tr("删除")}</button></div>
       </div>}
     </section>

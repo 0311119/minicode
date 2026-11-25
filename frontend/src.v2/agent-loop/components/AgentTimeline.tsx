@@ -1,4 +1,4 @@
-import { memo, useContext, useEffect, useId, useMemo } from "react";
+import { Fragment, memo, useContext, useEffect, useId, useMemo } from "react";
 import type React from "react";
 import { useShallow } from "zustand/react/shallow";
 import { PencilLine, TerminalSquare } from "../../lib/icons";
@@ -510,14 +510,14 @@ export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, sh
     <div className="chat-turn-process-stack agent-loop-timeline" onWheelCapture={(event) => {
       if (event.deltaY < 0) onHistoryStartReached?.();
     }}>
-      {groups.map((group) => {
+      {groups.flatMap((group) => {
         if (group.kind === "subagent_completion") {
-          return (
+          return [
             <SubagentCompletionGroup
               key={group.key}
               cells={group.cells as CollaborationCellState[]}
-            />
-          );
+            />,
+          ];
         }
         if (group.kind === "thinking") {
           return group.cells
@@ -527,7 +527,7 @@ export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, sh
             ))
             .map((cell) => cell.kind === "thinking" && cell.collapsible
               ? <CollapsibleThinkingCell key={cell.id} cell={cell} renderCell={renderCell} />
-              : renderCell({ key: cell.id, cell, className: "chat-turn-process-cell agent-loop-process-cell" }));
+              : <Fragment key={cell.id}>{renderCell({ cell, className: "chat-turn-process-cell agent-loop-process-cell" })}</Fragment>);
         }
         if (group.kind === "work") {
           const activeGroup = isRunning && group === groups.at(-1)
@@ -535,11 +535,15 @@ export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, sh
           const grouped = group.cells.length > 1 || activeGroup || group.cells.some(unfinishedWork)
             || group.cells.some(cell => workLabel(cell) === "Edit" && new Set(workFilePaths(cell)).size > 1);
           if (grouped && group.cells.some((cell) => cell.kind === "guardian_review" || workLabel(cell) !== undefined)) {
-            return <WorkGroup key={group.key} group={group} renderCell={renderCell} isRunning={activeGroup} thinkingStatus={thinkingStatus} expandWorkGroups={expandWorkGroups || showAllOpenWork} />;
+            return [<WorkGroup key={group.key} group={group} renderCell={renderCell} isRunning={activeGroup} thinkingStatus={thinkingStatus} expandWorkGroups={expandWorkGroups || showAllOpenWork} />];
           }
-          return withStableRenderKeys(group.cells).map(({ cell, key }) => renderCell({ key, cell, className: "chat-turn-process-cell agent-loop-process-cell" }));
+          return withStableRenderKeys(group.cells).map(({ cell, key }) => (
+            <Fragment key={key}>{renderCell({ cell, className: "chat-turn-process-cell agent-loop-process-cell" })}</Fragment>
+          ));
         }
-        return withStableRenderKeys(group.cells).map(({ cell, key }) => renderCell({ key, cell, className: "chat-turn-process-cell agent-loop-process-cell" }));
+        return withStableRenderKeys(group.cells).map(({ cell, key }) => (
+          <Fragment key={key}>{renderCell({ cell, className: "chat-turn-process-cell agent-loop-process-cell" })}</Fragment>
+        ));
       })}
     </div>
   );

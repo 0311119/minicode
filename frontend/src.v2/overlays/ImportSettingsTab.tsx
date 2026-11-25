@@ -132,13 +132,14 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
   const receiveState = (next: ImportState) => {
     setState(next);
     setProgress(current => {
-      const remote = next.import_progress;
+      const remote = next?.import_progress;
       if (!current) return remote?.status === "running" ? remote : null;
       if (current.status !== "running") return current;
       if (remote && (remote.id === current.id || remote.detection_id === current.detection_id)) {
         return importing ? { ...remote, status: "running" } : remote;
       }
-      const history = next.history.find(entry => entry.id === current.id);
+      const historyList = Array.isArray(next?.history) ? next.history : [];
+      const history = historyList.find(entry => entry.id === current.id);
       return !importing && history ? completedImport(history, history.id) : current;
     });
   };
@@ -210,8 +211,12 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
     catch (reason) { setSyncError(String(reason)); }
     finally { setSyncSaving(false); }
   };
-  const detectedProviders = state?.providers.filter(provider => detection?.items.some(item => item.provider_id === provider.id)) || [];
-  const connected = Boolean(state?.connected_provider_ids.length);
+  const stateProviders = Array.isArray(state?.providers) ? state.providers : [];
+  const stateHistory = Array.isArray(state?.history) ? state.history : [];
+  const detectionItems = Array.isArray(detection?.items) ? detection.items : [];
+  const detectionIssues = Array.isArray(detection?.issues) ? detection.issues : [];
+  const detectedProviders = stateProviders.filter(provider => detectionItems.some(item => item.provider_id === provider.id));
+  const connected = Array.isArray(state?.connected_provider_ids) && state.connected_provider_ids.length > 0;
   const closeSelection = () => {
     setSelection(null);
     void load();
@@ -220,9 +225,9 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
   const resultDialog = active && progress && <ImportedFilesDialog text={text} progress={progress} onClose={() => { setProgress(null); void load(); }} />;
   if (variant === "general-row") {
     const busy = importing || Boolean(state?.running_import);
-    const hasImports = detection?.items.some(item => item.supported) === true;
-    const latestResult = state?.history[0];
-    const latestImport = state?.history.find(history => history.results.some(result => result.status === "success"));
+    const hasImports = detectionItems.some(item => item.supported);
+    const latestResult = stateHistory[0];
+    const latestImport = stateHistory.find(history => Array.isArray(history.results) && history.results.some(result => result.status === "success"));
     const detectionFailed = Boolean(error) && !detection;
     const minutes = latestImport ? Math.floor((Date.now() - Date.parse(latestImport.completed_at)) / 60_000) : 0;
     const relativeTime = new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(
@@ -245,11 +250,13 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
       {error && detection && <p className="settings-import-error" role="alert">{error}</p>}
     </>;
   }
-  const syncFooterError = syncError || state?.sync.last_error || "";
+  const syncState = state?.sync;
+  const syncItemTypes = Array.isArray(syncState?.item_types) ? syncState.item_types : [];
+  const syncFooterError = syncError || syncState?.last_error || "";
   return <div className="settings-external-import">
-    {state && <section className="settings-group"><h3 className="settings-group-title">{text.syncTitle}</h3><div className="settings-card">
-      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{text.sync}</div><div className="settings-row-description">{state.sync.enabled ? text.syncDetail : text.paused}</div></div><button type="button" role="switch" className="settings-toggle" aria-label={text.sync} aria-checked={state.sync.enabled} data-active={state.sync.enabled} disabled={!connected || syncSaving} onClick={() => void saveSync(!state.sync.enabled, state.sync.item_types)}><span /></button></div>
-      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{text.content}</div><div className="settings-row-description">{connected ? state.sync.sync_all_categories ? text.syncAllCategories : state.sync.item_types.map(type => text.categories[type]).join("、") || text.noneSelected : text.afterImport}</div></div><button type="button" className="settings-action-button" disabled={!connected || syncSaving} onClick={() => { setSyncError(""); setCustomize(true); }}>{text.customize}</button></div>
+    {syncState && <section className="settings-group"><h3 className="settings-group-title">{text.syncTitle}</h3><div className="settings-card">
+      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{text.sync}</div><div className="settings-row-description">{syncState.enabled ? text.syncDetail : text.paused}</div></div><button type="button" role="switch" className="settings-toggle" aria-label={text.sync} aria-checked={syncState.enabled} data-active={syncState.enabled} disabled={!connected || syncSaving} onClick={() => void saveSync(!syncState.enabled, syncItemTypes)}><span /></button></div>
+      <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{text.content}</div><div className="settings-row-description">{connected ? syncState.sync_all_categories ? text.syncAllCategories : syncItemTypes.map(type => text.categories[type]).join("、") || text.noneSelected : text.afterImport}</div></div><button type="button" className="settings-action-button" disabled={!connected || syncSaving} onClick={() => { setSyncError(""); setCustomize(true); }}>{text.customize}</button></div>
       {syncFooterError && <div className="settings-card-footer"><p className="settings-import-sync-error" role="alert">{syncFooterError}</p></div>}
     </div></section>}
     <section className="settings-group">
@@ -258,25 +265,26 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
         <p className="settings-section-description">{text.detected}</p>
       </header> : <h3 className="settings-group-title">{text.title}</h3>}
       <div className="settings-card">
-        {importing || state?.running_import ? <div className="settings-row" role="status"><div className="settings-row-copy"><div className="settings-row-title">{text.importProgress}</div>{state?.running_import && <div className="settings-row-description">{state.running_import.item_types.map(type => text.categories[type]).join("、")}</div>}</div><LoaderCircle className="animate-spin" size={17} /></div> : loading ? <div className="settings-row" role="status"><div className="settings-row-copy"><div className="settings-row-title">{text.checking}</div><div className="settings-row-description">{text.checkingDetail}</div></div><LoaderCircle className="animate-spin" size={17} /></div> : error && !detection ? <div className="settings-row"><p role="alert">{error}</p><button type="button" className="settings-action-button" onClick={() => void load()}>{text.retry}</button></div> : detectedProviders.length === 0 ? <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{state?.history.length ? text.noNew : text.empty}</div><div className="settings-row-description">{text.emptyDetail}</div></div><button type="button" className="settings-action-button" disabled={loading || !state?.history.length} onClick={() => void load()}>{state?.history.length ? text.checkAgain : text.import}</button></div> : detectedProviders.map(source => <div className="settings-row" key={source.id}>
+        {importing || state?.running_import ? <div className="settings-row" role="status"><div className="settings-row-copy"><div className="settings-row-title">{text.importProgress}</div>{state?.running_import && <div className="settings-row-description">{(state.running_import.item_types ?? []).map(type => text.categories[type]).join("、")}</div>}</div><LoaderCircle className="animate-spin" size={17} /></div> : loading ? <div className="settings-row" role="status"><div className="settings-row-copy"><div className="settings-row-title">{text.checking}</div><div className="settings-row-description">{text.checkingDetail}</div></div><LoaderCircle className="animate-spin" size={17} /></div> : error && !detection ? <div className="settings-row"><p role="alert">{error}</p><button type="button" className="settings-action-button" onClick={() => void load()}>{text.retry}</button></div> : detectedProviders.length === 0 ? <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{stateHistory.length ? text.noNew : text.empty}</div><div className="settings-row-description">{text.emptyDetail}</div></div><button type="button" className="settings-action-button" disabled={loading || !stateHistory.length} onClick={() => void load()}>{stateHistory.length ? text.checkAgain : text.import}</button></div> : detectedProviders.map(source => <div className="settings-row" key={source.id}>
           <div className="settings-row-copy settings-import-source-copy">
             <span className="settings-import-source-icon" data-provider={source.id}><ImportProviderIcon provider={source.id as "claude" | "cursor"} size={40} /></span>
             <div className="settings-row-title">{source.name}</div>
           </div>
-          <button type="button" className="settings-action-button" disabled={!detection!.items.some(item => item.provider_id === source.id && item.supported)} aria-label={text.importFrom.replace("{provider}", source.name)} onClick={() => setSelection({ provider: source.id })}>{text.import}</button>
+          <button type="button" className="settings-action-button" disabled={!detectionItems.some(item => item.provider_id === source.id && item.supported)} aria-label={text.importFrom.replace("{provider}", source.name)} onClick={() => setSelection({ provider: source.id })}>{text.import}</button>
         </div>)}
       </div>
-      <ImportIssuesSummary issues={detection?.issues ?? []} text={text} isZh={locale !== "en-US"} />
+      <ImportIssuesSummary issues={detectionIssues} text={text} isZh={locale !== "en-US"} />
     </section>
     {error && detection && <p role="alert">{error}</p>}
-    {Boolean(state?.history.length) && <section className="settings-group"><h3 className="settings-group-title">{text.history}</h3><div className="settings-card">{(showAllHistory ? state!.history : state!.history.slice(0, 3)).map(history => {
+    {Boolean(stateHistory.length) && <section className="settings-group"><h3 className="settings-group-title">{text.history}</h3><div className="settings-card">{(showAllHistory ? stateHistory : stateHistory.slice(0, 3)).map(history => {
+      const historyResults = Array.isArray(history.results) ? history.results : [];
       const grouped = new Map<ItemType, ImportResult[]>();
-      for (const result of history.results) {
+      for (const result of historyResults) {
         const list = grouped.get(result.item_type);
         if (list) list.push(result); else grouped.set(result.item_type, [result]);
       }
       return <details key={history.id} className="settings-import-history">
-        <summary><span>{new Date(history.completed_at).toLocaleString(locale)}{history.automatic ? ` · ${text.automatic}` : ""}</span><span>{Object.entries(text.status).map(([status, label]) => { const count = history.results.filter(result => result.status === status).length; return count ? `${label} ${count}` : ""; }).filter(Boolean).join(" · ")}</span></summary>
+        <summary><span>{new Date(history.completed_at).toLocaleString(locale)}{history.automatic ? ` · ${text.automatic}` : ""}</span><span>{Object.entries(text.status).map(([status, label]) => { const count = historyResults.filter(result => result.status === status).length; return count ? `${label} ${count}` : ""; }).filter(Boolean).join(" · ")}</span></summary>
         <div className="settings-import-history-categories">
           {[...grouped].map(([itemType, results]) => <details key={itemType} className="settings-import-history-category">
             <summary>
@@ -294,10 +302,10 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
           {history.setup_errors?.map((message, index) => <p key={`setup-${index}`} role="alert">{message}</p>)}
         </div>
       </details>;
-    })}</div>{!showAllHistory && state!.history.length > 3 && <button type="button" className="settings-action-button" onClick={() => setShowAllHistory(true)}>{text.viewMore}</button>}</section>}
+    })}</div>{!showAllHistory && stateHistory.length > 3 && <button type="button" className="settings-action-button" onClick={() => setShowAllHistory(true)}>{text.viewMore}</button>}</section>}
     {active && selection && selectionDialog}
     {resultDialog}
-    {active && customize && state && <SyncSelectionDialog text={text} itemTypes={state.item_types} selected={state.sync.item_types} initialAllCategories={state.sync.sync_all_categories ?? false} busy={syncSaving} error={syncError} onChange={() => setSyncError("")} onClose={() => setCustomize(false)} onSave={(types, all) => void saveSync(state.sync.enabled, types, all)} />}
+    {active && customize && syncState && <SyncSelectionDialog text={text} itemTypes={Array.isArray(state?.item_types) ? state.item_types : []} selected={syncItemTypes} initialAllCategories={syncState.sync_all_categories ?? false} busy={syncSaving} error={syncError} onChange={() => setSyncError("")} onClose={() => setCustomize(false)} onSave={(types, all) => void saveSync(syncState.enabled, types, all)} />}
   </div>;
 }
 

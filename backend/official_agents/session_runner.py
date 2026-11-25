@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import json
 from pathlib import Path
 import time
+from typing import Any
 import uuid
 
 from backend.agent.execution_journal import execution_journal_owner, turn_input_consumption_id, turn_user_prompt_id
@@ -16,8 +17,51 @@ from backend.agent.turn_state import AgentTurnState
 from backend.async_cleanup import to_thread_cancel_safe
 from backend.llm.errors import sanitize_llm_error_message
 from backend.services.official_agents_service import get_official_agents_service
+from backend.ws.utils import (
+    build_conversation_summary,
+    build_conversation_summary_updated_payload,
+)
 from .runtime import run_official_turn
 from .session_store import OfficialSessionStore
+
+
+def _normalize_user_input_questions(raw_questions: Any) -> list[dict[str, Any]]:
+    """Normalize provider user-input prompts to the WebSocket control_request schema."""
+    if not isinstance(raw_questions, (list, tuple)):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for raw_item in raw_questions:
+        if not isinstance(raw_item, dict):
+            continue
+        question_text = str(raw_item.get("question") or "").strip()
+        if not question_text:
+            continue
+        question_id = str(raw_item.get("id") or f"q_{len(normalized) + 1}").strip() or f"q_{len(normalized) + 1}"
+        entry: dict[str, Any] = {
+            "id": question_id,
+            "header": str(raw_item.get("header") or ""),
+            "question": question_text,
+        }
+        if "isOther" in raw_item:
+            entry["isOther"] = bool(raw_item["isOther"])
+        if "isSecret" in raw_item:
+            entry["isSecret"] = bool(raw_item["isSecret"])
+        if isinstance(raw_item.get("options"), (list, tuple)):
+            clean_options = []
+            for option in raw_item["options"]:
+                if not isinstance(option, dict):
+                    continue
+                label = str(option.get("label") or "").strip()
+                if not label:
+                    continue
+                clean_options.append({
+                    "label": label,
+                    "description": str(option.get("description") or ""),
+                })
+            if clean_options:
+                entry["options"] = clean_options
+        normalized.append(entry)
+    return normalized
 
 
 async def run_official_conversation(host, *, conversation_id, binding, prompt, metadata, run_context, cancel_event, attachments=None):
@@ -90,14 +134,19 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
     completion = None
     final_conversation = None
     admitted_snapshot = None
+    latest_turn_diff: dict[str, Any] | None = None
+    new_summary: str | None = None
 
     def assistant_message(terminal="partial"):
         snapshot = state.finalize(terminal_status=terminal)
-        return {"id": assistant_id, "turn_id": record.run_id, "role": "assistant", "timestamp": timestamp,
-                "content": snapshot.content, "blocks": snapshot.blocks, "tool_calls": snapshot.tool_calls,
-                "usage": snapshot.usage, "terminal_status": terminal, "termination_reason": reason if terminal != "partial" else "run_in_progress",
-                "duration_ms": int((time.monotonic() - started) * 1000),
-                **({"failure_message": snapshot.run_failed_message, "failure_recoverable": True} if snapshot.run_failed_message else {})}
+        msg = {"id": assistant_id, "turn_id": record.run_id, "role": "assistant", "timestamp": timestamp,
+               "content": snapshot.content, "blocks": snapshot.blocks, "tool_calls": snapshot.tool_calls,
+               "usage": snapshot.usage, "terminal_status": terminal, "termination_reason": reason if terminal != "partial" else "run_in_progress",
+               "duration_ms": int((time.monotonic() - started) * 1000),
+               **({"failure_message": snapshot.run_failed_message, "failure_recoverable": True} if snapshot.run_failed_message else {})}
+        if latest_turn_diff is not None:
+            msg["metadata"] = {"turn_diff": dict(latest_turn_diff)}
+        return msg
 
     async def persist(terminal="partial"):
         nonlocal last_persist
@@ -106,10 +155,39 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
         last_persist = time.monotonic()
 
     async def emit(event):
-        nonlocal sequence
+        nonlocal sequence, latest_turn_diff
+        if event.type == "agent_message.delta" and not event.data.get("delta"):
+            return
+        if event.type in {"thinking", "thinking_delta"} and event.data.get("lifecycle", "delta") == "delta" and not event.data.get("content"):
+            return
+        if event.type == "tool_output_delta" and (not event.data.get("id") or not event.data.get("output")):
+            return
+        if event.type == "tool_call" and not isinstance(event.data.get("args"), dict):
+            event.data["args"] = {}
         sequence += 1
-        event.data.update(conversation_id=conversation_id, message_id=assistant_id,
-                          turn_id=record.run_id, task_id=metadata.get("_run_task_id", ""))
+        task_id = str(metadata.get("_run_task_id") or "").strip()
+        event.data.update(conversation_id=conversation_id, message_id=assistant_id, turn_id=record.run_id)
+        if task_id:
+            event.data["task_id"] = task_id
+        elif not str(event.data.get("task_id") or "").strip():
+            event.data.pop("task_id", None)
+        if event.type in {"turn.plan.updated", "turn.diff.updated"}:
+            event.data["thread_id"] = conversation_id
+        if event.type == "turn.diff.updated":
+            diff_value = event.data.get("diff")
+            if isinstance(diff_value, str) or diff_value is None:
+                diff_meta: dict[str, Any] = {
+                    "thread_id": conversation_id,
+                    "conversation_id": conversation_id,
+                    "message_id": assistant_id,
+                    "turn_id": record.run_id,
+                    "diff": diff_value,
+                    "truncated": False,
+                }
+                revision_value = event.data.get("revision")
+                if isinstance(revision_value, int) and not isinstance(revision_value, bool) and revision_value >= 0:
+                    diff_meta["revision"] = revision_value
+                latest_turn_diff = diff_meta
         if event.type == "agent_message.delta":
             key = event.data.get("item_id", "agent-message")
             open_messages[key] = open_messages.get(key, "") + event.data.get("delta", "")
@@ -123,7 +201,15 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
         elif event.type == "tool_output_delta":
             state.record_tool_output_delta(event.data)
         elif event.type in {"thinking", "thinking_delta"}:
-            state.append_thinking(event.data.get("content", ""), {"source": "model"})
+            thinking_text = str(event.data.get("content") or "")
+            if thinking_text:
+                thinking_meta = {
+                    key: event.data[key]
+                    for key in ("source", "visibility", "phase", "provider_reasoning_type", "item_id", "content_index")
+                    if key in event.data and event.data[key] not in (None, "")
+                }
+                thinking_meta.setdefault("source", "model")
+                state.append_thinking(thinking_text, thinking_meta)
         elif event.type == "agent.item":
             state.record_process_item(event.data)
         elif event.type == "agent.progress":
@@ -133,7 +219,7 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
         elif event.type == "error":
             state.record_error(event.data)
         should_persist_immediately = event.type in {
-            "item.completed", "tool_call", "tool_result", "error", "approval_request", "request_user_input",
+            "item.completed", "tool_call", "tool_result", "error", "approval_request", "request_user_input", "turn.diff.updated",
         } or (event.type == "agent.progress" and event.data.get("provider_state") == "reconnecting")
         if admitted and not terminal_delivery and should_persist_immediately:
             await persist()
@@ -144,8 +230,11 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
     async def approve(tool_name, args):
         request_id = "official_" + uuid.uuid4().hex
         if tool_name == "request_user_input":
+            questions = _normalize_user_input_questions((args or {}).get("questions", []))
+            if not questions:
+                return {"action": "reject", "answers": {}}
             event = AgentEvent("request_user_input", {"tool_call_id": request_id,
-                "questions": args.get("questions", []), "isBlocking": True})
+                "questions": questions, "isBlocking": True})
         elif conversation.permission_mode == "bypass":
             return {"action": "approve"}
         elif conversation.permission_mode == "plan":
@@ -198,11 +287,20 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
         run_context.publish_turn_started(record.run_id)
         for event_type in ("item.started", "item.completed"):
             await emit(AgentEvent(event_type, {"item": {"id": user_id, "type": "user_message", "message": user}}))
-        await emit(AgentEvent("command.result", {"command": "user_message", "level": "success", "message": "",
-            "client_command_id": metadata.get("client_command_id", ""), "data": {
+        client_command_id = str(metadata.get("client_command_id") or "").strip()
+        command_result_data: dict[str, Any] = {
+            "command": "user_message",
+            "level": "success",
+            "message": "",
+            "data": {
                 "admitted": True, "conversation_id": conversation_id, "user_message_id": user_id,
                 "assistant_message_id": assistant_id, "run_id": record.run_id,
-                **({"retry_from_message_id": metadata["retry_from_message_id"]} if metadata.get("retry_from_message_id") else {})}}))
+                **({"retry_from_message_id": metadata["retry_from_message_id"]} if metadata.get("retry_from_message_id") else {}),
+            },
+        }
+        if client_command_id:
+            command_result_data["client_command_id"] = client_command_id
+        await emit(AgentEvent("command.result", command_result_data))
         future = metadata.get("_turn_admission_future")
         if isinstance(future, asyncio.Future) and not future.done():
             future.set_result(None)
@@ -233,7 +331,7 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
         await stop()
     except Exception as exc:
         status, reason = "failed", "official_agent_error"
-        error = sanitize_llm_error_message(str(exc))
+        error = sanitize_llm_error_message(str(exc)) or exc.__class__.__name__ or "Official agent error"
         await emit(AgentEvent.error(error, recoverable=True, error_type="official_agent"))
     finally:
         unregister()
@@ -251,16 +349,41 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
             completion = completion_notification(status=status, last_agent_message=message["content"],
                 thread_source=conversation.thread_source,
                 has_pending_continuation=status != "cancelled" and bool(queued) and not queued[0]["paused"])
-            message["metadata"] = {"completion_notification": completion}
+            message.setdefault("metadata", {})["completion_notification"] = completion
+            if latest_turn_diff is not None:
+                message["metadata"]["turn_diff"] = dict(latest_turn_diff)
             message["completed_at"] = int(time.time() * 1000)
+            if message["content"]:
+                new_summary = build_conversation_summary(
+                    user_message=prompt,
+                    attachments=[],
+                    assistant_content=message["content"],
+                    compaction_summary=conversation.compaction_summary or "",
+                )
             from backend.conversations.context_delta import context_snapshot_delta
             completed_snapshot = {**admitted_snapshot, "history": [*admitted_snapshot["history"],
                 {"role": "assistant", "content": message["content"]}]}
             async with host._conversation_projection_lock(conversation_id):
                 final_conversation = await to_thread_cancel_safe(repo.commit_turn_projection,
                     conversation_id, assistant_message=message,
+                    summary=new_summary,
                     context_delta=context_snapshot_delta(admitted_snapshot, completed_snapshot),
                     source_user_message_ids=[user_id], source_run_id=record.run_id, return_record=False)
+            if (
+                final_conversation is not None
+                and conversation_id == getattr(host, "active_conversation_id", None)
+                and callable(getattr(host, "load_active_conversation_snapshot", None))
+            ):
+                hydration_generation = getattr(getattr(host, "conversation_runtime", None), "_hydration_generation", None)
+                committed_context = await asyncio.to_thread(repo.get_projection_context, conversation_id)
+                current_generation = getattr(getattr(host, "conversation_runtime", None), "_hydration_generation", None)
+                if committed_context is not None and hydration_generation == current_generation:
+                    committed_revision, committed_snapshot = committed_context
+                    host.load_active_conversation_snapshot(
+                        conversation_id,
+                        committed_snapshot,
+                        snapshot_revision=committed_revision,
+                    )
         terminal = await to_thread_cancel_safe(runtime.commit_terminal, record.run_id, status,
             terminal_reason=reason, error=error)
         await to_thread_cancel_safe(journal.append_terminal, status=status, reason=reason,
@@ -269,7 +392,8 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
         usage = state.finalize(terminal_status=status).usage
         done = AgentEvent.done(status=status, reason=reason, duration_ms=int((time.monotonic() - started) * 1000),
             **{k: v for k, v in usage.items() if k in {"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "reasoning_output_tokens"}})
-        done.data["completion_notification"] = completion
+        if completion is not None:
+            done.data["completion_notification"] = completion
         await emit(done)
         await emit(AgentEvent.session_state_changed(state="idle", conversation_id=conversation_id, reason=reason))
         host.run_manager.mark_terminal_status(conversation_id, status)
@@ -277,13 +401,25 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
         run_context.publish_turn_terminal({"status": status, "reason": reason, "turn_id": record.run_id})
         if final_conversation is not None:
             from backend.ws.conversation_activity import live_sessions
-            summary = {"type": "conversation.summary.updated", "conversation_id": conversation_id,
-                "revision": final_conversation.revision, "title": final_conversation.title,
-                "summary": final_conversation.summary, "updated_at": final_conversation.updated_at,
-                "has_unread_turn": final_conversation.has_unread_turn, "read_state": final_conversation.read_state}
-            receipt = {"type": "thread/readState/changed", "conversation_id": conversation_id,
-                "threadId": conversation_id, "readState": final_conversation.read_state, "revision": final_conversation.revision}
+            summary = build_conversation_summary_updated_payload(
+                final_conversation,
+                conversation_id=conversation_id,
+                fallback_title=conversation.title or "New chat",
+                summary_override=new_summary if new_summary is not None else None,
+            )
+            receipt = (
+                {
+                    "type": "thread/readState/changed",
+                    "conversation_id": conversation_id,
+                    "threadId": conversation_id,
+                    "readState": final_conversation.read_state,
+                    "revision": final_conversation.revision,
+                }
+                if final_conversation.read_state
+                else None
+            )
             for peer in live_sessions(host):
                 if peer.is_connected:
                     await peer.send_payload(summary, log_context="conversation.summary.updated")
-                    await peer.send_payload(receipt, log_context="thread/readState/changed")
+                    if receipt is not None:
+                        await peer.send_payload(receipt, log_context="thread/readState/changed")

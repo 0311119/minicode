@@ -74,6 +74,7 @@ from backend.ws.conversation_errors import emit_conversation_not_found
 from backend.ws.utils import (
     USER_INPUT_METADATA_KEYS,
     build_conversation_summary,
+    build_conversation_summary_updated_payload,
 )
 from backend.ws.stream_state import (
     create_stream_state,
@@ -6841,26 +6842,22 @@ class SessionAgentRunnerMixin:
                                     conversation.id, committed_snapshot, snapshot_revision=committed_revision,
                                 )
                         if updated_conversation is not None:
-                            conversation_summary_payload = {
-                                "type": "conversation.summary.updated",
-                                "conversation_id": conversation.id,
-                                "revision": updated_conversation.revision,
-                                "summary": new_summary if new_summary is not None else updated_conversation.summary,
-                                "title": getattr(updated_conversation, "title", conversation.title),
-                                "updated_at": getattr(updated_conversation, "updated_at", conversation.updated_at),
-                                "memory_mode": str(
+                            conversation_summary_payload = build_conversation_summary_updated_payload(
+                                updated_conversation,
+                                conversation_id=conversation.id,
+                                fallback_title=conversation.title,
+                                summary_override=new_summary if new_summary is not None else updated_conversation.summary,
+                                updated_at_override=getattr(updated_conversation, "updated_at", conversation.updated_at),
+                                memory_mode_override=str(
                                     getattr(
                                         updated_conversation,
                                         "memory_mode",
                                         "polluted" if memory_polluted else "enabled",
                                     )
                                 ),
-                                "memory_polluted": memory_polluted,
-                                "memory_pollution_sources": memory_pollution_sources,
-                                "has_unread_turn": updated_conversation.has_unread_turn,
-                                "read_state": updated_conversation.read_state,
-                                "thread_source": updated_conversation.thread_source,
-                            }
+                                memory_polluted_override=memory_polluted,
+                                memory_pollution_sources_override=memory_pollution_sources,
+                            )
                 except Exception:
                     logger.exception(
                         "Failed to atomically persist terminal conversation projection for %s",
@@ -6895,17 +6892,16 @@ class SessionAgentRunnerMixin:
                         goal=goal, source="turn_completed", revision=run_context.goal_accounting.revision),
                         log_context="goal.updated")
             if pollution_state_changed and conversation_summary_payload is None:
-                conversation_summary_payload = {
-                    "type": "conversation.summary.updated",
-                    "conversation_id": conversation.id,
-                    "revision": polluted_conversation.revision,
-                    "summary": polluted_conversation.summary or "",
-                    "title": polluted_conversation.title,
-                    "updated_at": memory_pollution_updated_at,
-                    "memory_mode": polluted_conversation.memory_mode,
-                    "memory_polluted": memory_polluted,
-                    "memory_pollution_sources": memory_pollution_sources,
-                }
+                conversation_summary_payload = build_conversation_summary_updated_payload(
+                    polluted_conversation,
+                    conversation_id=conversation.id,
+                    fallback_title=conversation.title,
+                    summary_override=polluted_conversation.summary or "",
+                    updated_at_override=memory_pollution_updated_at,
+                    memory_mode_override=polluted_conversation.memory_mode,
+                    memory_polluted_override=memory_polluted,
+                    memory_pollution_sources_override=memory_pollution_sources,
+                )
             # QueryEngine/TurnKernel already committed the canonical terminal.
             # Transcript and UI state are recoverable projections and may emit
             # their own persistence errors, but cannot rewrite the run result.

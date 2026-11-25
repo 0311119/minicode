@@ -47,7 +47,7 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
       return response.json();
     });
-    void Promise.all(reads).then(([next, managed, repositoryRules]) => { if (!controller.signal.aborted) { setRepositories((repositoryRules as { repositories: RepositoryPreference[] }).repositories); setPreferences(next as Preferences); setTrees((managed as { worktrees: ManagedWorktree[] }).worktrees); } })
+    void Promise.all(reads).then(([next, managed, repositoryRules]) => { if (!controller.signal.aborted) { setRepositories(Array.isArray((repositoryRules as { repositories?: RepositoryPreference[] })?.repositories) ? (repositoryRules as { repositories: RepositoryPreference[] }).repositories : []); setPreferences(next as Preferences); setTrees(Array.isArray((managed as { worktrees?: ManagedWorktree[] })?.worktrees) ? (managed as { worktrees: ManagedWorktree[] }).worktrees : []); } })
       .catch(reason => { if (!controller.signal.aborted) setError(describeError(reason)); });
     void Promise.allSettled(reads).then(() => {
       if (!controller.signal.aborted) setLoading(false);

@@ -169,16 +169,19 @@ async def run_pi(spec, *, prompt, model, session_id, emit, approve, save_session
                 elif kind == "message_update":
                     delta = value.get("assistantMessageEvent") or {}
                     item_id = f"pi-{turn_key}-{message_number}-{delta.get('contentIndex', 0)}"
-                    if delta.get("type") == "text_delta" and delta.get("delta"):
-                        if item_id not in texts:
-                            texts[item_id] = ""
-                            open_items.add(item_id)
-                            await emit(AgentEvent.agent_message_started(item_id=item_id))
-                        text = str(delta["delta"])
-                        texts[item_id] += text
-                        await emit(AgentEvent.agent_message_delta(text, item_id=item_id))
-                    elif delta.get("type") == "thinking_delta" and delta.get("delta"):
-                        await emit(AgentEvent.thinking_chunk(str(delta["delta"]), item_id=item_id, source="pi"))
+                    if delta.get("type") == "text_delta":
+                        text = str(delta.get("delta") or "")
+                        if text:
+                            if item_id not in texts:
+                                texts[item_id] = ""
+                                open_items.add(item_id)
+                                await emit(AgentEvent.agent_message_started(item_id=item_id))
+                            texts[item_id] += text
+                            await emit(AgentEvent.agent_message_delta(text, item_id=item_id))
+                    elif delta.get("type") == "thinking_delta":
+                        thinking_text = str(delta.get("delta") or "")
+                        if thinking_text:
+                            await emit(AgentEvent.thinking_chunk(thinking_text, item_id=item_id, source="pi"))
                 elif kind == "message_end":
                     message = value.get("message") or {}
                     if message.get("role") != "assistant": continue

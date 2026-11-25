@@ -167,7 +167,7 @@ export const activityKindFromToolRecord = (record: ToolCallRecord): TurnActivity
   // list_files historically arrived with the broad workspaceSearch metadata.
   // The operation name is the canonical discriminator for this one built-in,
   // so it must win before the broad declaration is accepted.
-  if (name === "list_files") return "workspaceList";
+  if (name === "list_files" || name === "ls") return "workspaceList";
   // Monitoring an existing process is not executing a new shell command.
   if (name === "monitor") return "genericTool";
   if (declared && declared !== "genericTool" && ACTIVITY_KINDS.has(declared as TurnActivityKind)) {
@@ -180,7 +180,7 @@ export const activityKindFromToolRecord = (record: ToolCallRecord): TurnActivity
   // fall back to a generic disclosure row after the result commits.
   const resultKind = String(record.resultKind || "").trim().toLowerCase();
   if (resultKind === "file") {
-    if (name === "list_files") return "workspaceList";
+    if (name === "list_files" || name === "ls") return "workspaceList";
     if (["grep_files", "glob_files", "search_files"].includes(name)) return "workspaceSearch";
     return "fileRead";
   }
@@ -192,12 +192,13 @@ export const activityKindFromToolRecord = (record: ToolCallRecord): TurnActivity
   // These are MiniCode's canonical built-in tool names. Older event streams
   // may omit both projection fields, but the exact name still identifies the
   // same built-in lifecycle and must not degrade into a generic row.
-  if (["read_file", "read_artifact"].includes(name)) return "fileRead";
-  if (["grep_files", "glob_files", "search_files"].includes(name)) return "workspaceSearch";
+  if (["read_file", "read_artifact", "read"].includes(name)) return "fileRead";
+  if (["grep_files", "glob_files", "search_files", "grep", "glob"].includes(name)) return "workspaceSearch";
   if (["web_fetch", "webfetch", "web_search", "websearch"].includes(name)) return "webSearch";
   if (["browser_control", "browser", "computer"].includes(name)) return "browser";
-  if (["run_command", "shell_command", "bash"].includes(name)) return "commandExecution";
-  if (["write_file", "edit_file", "apply_patch"].includes(name)) return "fileChange";
+  if (["run_command", "shell_command", "bash", "commandexecution"].includes(name)) return "commandExecution";
+  if (["write_file", "edit_file", "apply_patch", "filechange", "edit", "write", "multiedit", "notebookedit"].includes(name)) return "fileChange";
+  if (name === "mcptoolcall") return "mcpToolCall";
   return "genericTool";
 };
 

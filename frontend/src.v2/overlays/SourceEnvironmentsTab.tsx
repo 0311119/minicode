@@ -52,9 +52,9 @@ export function SourceEnvironmentsTab({ active = true, hideIntroDescription = fa
     if (!active) return;
     const controller = new AbortController();
     setProjectsStatus("loading"); setProjectsError("");
-    void environmentRequest<{ projects: Project[] }>({}, undefined, "", controller.signal).then(result => {
+    void environmentRequest<{ projects?: Project[] }>({}, undefined, "", controller.signal).then(result => {
       if (controller.signal.aborted) return;
-      setProjects(result.projects); setProjectsStatus("ready");
+      setProjects(Array.isArray(result?.projects) ? result.projects : []); setProjectsStatus("ready");
     }).catch(reason => { if (!controller.signal.aborted) { setProjectsError(String(reason)); setProjectsStatus("error"); } });
     return () => controller.abort();
   }, [active, recent, projectsRevision]);

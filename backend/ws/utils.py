@@ -9,6 +9,7 @@ These functions handle:
 """
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from html import escape
 
 from typing import Any
@@ -297,3 +298,88 @@ def build_summary_from_transcript(
         assistant_content=str(latest_assistant.get("content", "")),
         compaction_summary=compaction_summary,
     )
+
+
+def build_conversation_summary_updated_payload(
+    conversation: Any,
+    *,
+    conversation_id: str,
+    fallback_title: str = "New chat",
+    summary_override: str | None = None,
+    updated_at_override: str | None = None,
+    memory_mode_override: str | None = None,
+    memory_polluted_override: bool | None = None,
+    memory_pollution_sources_override: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Build a schema-complete ``conversation.summary.updated`` event payload."""
+    raw_summary = (
+        summary_override
+        if summary_override is not None
+        else getattr(conversation, "summary", "")
+    )
+    summary_text = "" if raw_summary is None else str(raw_summary)
+
+    raw_title = getattr(conversation, "title", "") or fallback_title or "New chat"
+    title_text = str(raw_title).strip() or "New chat"
+
+    raw_updated_at = str(
+        updated_at_override
+        or getattr(conversation, "updated_at", "")
+        or ""
+    ).strip()
+    updated_at = raw_updated_at
+    if updated_at:
+        try:
+            datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+        except ValueError:
+            updated_at = ""
+    if not updated_at:
+        updated_at = datetime.now(UTC).isoformat()
+
+    memory_polluted = bool(
+        memory_polluted_override
+        if memory_polluted_override is not None
+        else getattr(conversation, "memory_polluted", False)
+    )
+    raw_memory_mode = str(
+        memory_mode_override
+        if memory_mode_override is not None
+        else (getattr(conversation, "memory_mode", "") or "")
+    ).strip()
+    if raw_memory_mode not in {"enabled", "disabled", "polluted"}:
+        raw_memory_mode = "polluted" if memory_polluted else "enabled"
+
+    raw_sources = (
+        memory_pollution_sources_override
+        if memory_pollution_sources_override is not None
+        else getattr(conversation, "memory_pollution_sources", ())
+    )
+    memory_pollution_sources = [
+        cleaned
+        for item in (raw_sources or ())
+        if (cleaned := str(item or "").strip())
+    ]
+
+    payload: dict[str, Any] = {
+        "type": "conversation.summary.updated",
+        "conversation_id": str(conversation_id),
+        "summary": summary_text,
+        "title": title_text,
+        "updated_at": updated_at,
+        "memory_mode": raw_memory_mode,
+        "memory_polluted": memory_polluted,
+        "memory_pollution_sources": memory_pollution_sources,
+    }
+    revision = getattr(conversation, "revision", None)
+    if isinstance(revision, int) and not isinstance(revision, bool) and revision >= 0:
+        payload["revision"] = revision
+    has_unread_turn = getattr(conversation, "has_unread_turn", None)
+    if isinstance(has_unread_turn, bool):
+        payload["has_unread_turn"] = has_unread_turn
+    read_state = getattr(conversation, "read_state", None)
+    if isinstance(read_state, dict) and read_state:
+        payload["read_state"] = dict(read_state)
+    thread_source = str(getattr(conversation, "thread_source", "") or "").strip()
+    if thread_source:
+        payload["thread_source"] = thread_source
+    return payload

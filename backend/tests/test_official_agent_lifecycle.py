@@ -72,6 +72,11 @@ async def test_background_completion_broadcasts_unread_and_survives_reopen(tmp_p
                 and event.get("conversation_id") == conversation_id]
             assert summaries[-1]["title"] == "Background question"
             assert summaries[-1]["has_unread_turn"] is True
+            assert summaries[-1]["memory_mode"] == "enabled"
+            assert summaries[-1]["memory_polluted"] is False
+            assert summaries[-1]["memory_pollution_sources"] == []
+            assert "Background question" in summaries[-1]["summary"]
+            assert "Background answer" in summaries[-1]["summary"]
             assert receipts[-1]["readState"] == record.read_state
         assert len([event for event in socket.sent if event.get("type") == "done"
             and event.get("conversation_id") == conversation_id]) == 1
@@ -200,3 +205,111 @@ async def test_disable_during_session_preparation_never_starts_driver(tmp_path, 
   released.set()
   await finish_run(host,conversation_id)
   assert started == []
+
+
+@pytest.mark.asyncio
+async def test_official_turn_emits_schema_complete_summary_plan_diff_thinking_and_skips_empty_read_state(tmp_path, monkeypatch):
+    async with official_session(tmp_path, monkeypatch) as (host, socket, _, _, conversation_id):
+        async def driver(spec, *, emit, **kwargs):
+            await emit(AgentEvent.thinking_chunk(
+                "Plan step 1",
+                item_id="reason-1",
+                source="provider",
+                provider_reasoning_type="reasoning_summary_text",
+            ))
+            await emit(AgentEvent("agent_message.delta", {"item_id": "empty-msg", "delta": ""}))
+            await emit(AgentEvent.thinking_chunk("", item_id="empty-think", lifecycle="end"))
+            await emit(AgentEvent.tool_call("cmd-1", "commandExecution", {"command": "ls"}, activity_kind="commandExecution"))
+            res = AgentEvent.tool_result("cmd-1", "ok", tool_name="commandExecution", activity_kind="commandExecution", duration_ms=12)
+            res.data["exit_code"] = 0
+            await emit(res)
+            await emit(AgentEvent.turn_plan_updated(
+                thread_id="",
+                turn_id="",
+                plan=[{"step": "Verify", "status": "in_progress"}],
+                explanation="Testing",
+            ))
+            await emit(AgentEvent.turn_diff_updated(
+                thread_id="",
+                turn_id="",
+                diff="diff --git a/a.py b/a.py\n",
+                revision=1,
+            ))
+            await emit(AgentEvent("context_usage", {"used": 1200, "limit": 200000}))
+            await emit(AgentEvent.agent_message_completed("Final verified answer", item_id="ans-1"))
+            return {"status": "completed", "usage": {"input_tokens": 100, "output_tokens": 20}}
+
+        monkeypatch.setattr("backend.official_agents.session_runner.run_official_turn", driver)
+        await host.start_agent_run("Verify protocol", conversation_id=conversation_id,
+            metadata={"user_message_id": "proto-u1", "assistant_message_id": "proto-a1"})
+        await finish_run(host, conversation_id)
+
+        summary_events = [e for e in socket.sent if e.get("type") == "conversation.summary.updated" and e.get("conversation_id") == conversation_id]
+        assert summary_events
+        latest_summary = summary_events[-1]
+        assert latest_summary["memory_mode"] in {"enabled", "disabled", "polluted"}
+        assert isinstance(latest_summary["memory_polluted"], bool)
+        assert isinstance(latest_summary["memory_pollution_sources"], list)
+        assert latest_summary["title"] == "Verify protocol"
+        assert "Final verified answer" in latest_summary["summary"]
+        assert latest_summary["updated_at"]
+
+        # thread/readState/changed must only be emitted with a non-empty readState.
+        receipts = [e for e in socket.sent if e.get("type") == "thread/readState/changed" and e.get("conversation_id") == conversation_id]
+        assert all(isinstance(r.get("readState"), dict) and bool(r.get("readState")) for r in receipts)
+
+        plan_ev = next(e for e in socket.sent if e.get("type") == "turn.plan.updated")
+        assert plan_ev["thread_id"] == conversation_id
+        diff_ev = next(e for e in socket.sent if e.get("type") == "turn.diff.updated")
+        assert diff_ev["thread_id"] == conversation_id
+
+        # Wire envelope rejects empty-string task_id/turn_id/event_id; ensure none are emitted empty.
+        assert all(("task_id" not in e) or (isinstance(e["task_id"], str) and bool(e["task_id"].strip())) for e in socket.sent)
+        run_started = next(e for e in socket.sent if e.get("type") == "agent.run.started")
+        assert isinstance(run_started.get("task_id"), str) and bool(run_started["task_id"].strip())
+        run_completed = next(e for e in socket.sent if e.get("type") == "agent.run.completed")
+        assert run_completed.get("task_id") == run_started["task_id"]
+
+        fresh = type(host.conversation_repo)(host.conversation_repo.storage_root)
+        record = fresh.get_conversation(conversation_id)
+        stored_msg = record.transcript[-1]
+        assert stored_msg["metadata"]["turn_diff"]["thread_id"] == conversation_id
+        assert stored_msg["metadata"]["turn_diff"]["message_id"] == "proto-a1"
+        thinking_blocks = [b for b in stored_msg["blocks"] if b.get("type") == "thinking"]
+        assert thinking_blocks[0]["source"] == "provider"
+        assert thinking_blocks[0]["provider_reasoning_type"] == "reasoning_summary_text"
+
+
+def test_official_runtime_normalizers_enforce_ws_contracts():
+    from backend.official_agents.codex_runtime import _codex_retry_progress_event, _normalize_plan_status, _sanitize_command_actions
+    from backend.official_agents.sdk_runtime import _agent_event
+    from backend.official_agents.session_runner import _normalize_user_input_questions
+
+    assert _normalize_plan_status("inProgress") == "in_progress"
+    assert _normalize_plan_status("completed") == "completed"
+    assert _normalize_plan_status("unknown") == "pending"
+
+    retry_ev = _codex_retry_progress_event("t1", 1, {"error": {"message": "Reconnecting... 6/5"}})
+    assert retry_ev.data["retry_attempt"] == 6
+    assert retry_ev.data["max_retries"] == 6
+
+    actions = _sanitize_command_actions([
+        {"type": "read", "command": "cat a.py", "name": "a.py", "path": "a.py"},
+        {"type": "read", "command": "bad", "name": "x", "path": ""},
+        {"type": "futureType", "command": "noop"},
+    ])
+    assert actions == [{"type": "read", "command": "cat a.py", "name": "a.py", "path": "a.py"}]
+
+    questions = _normalize_user_input_questions([
+        {"question": "Pick one?", "header": None, "options": [{"label": "Yes"}, {"label": ""}]},
+        {"question": "   "},
+        "invalid",
+    ])
+    assert questions == [{"id": "q_1", "header": "", "question": "Pick one?", "options": [{"label": "Yes", "description": ""}]}]
+
+    assert _agent_event({"kind": "text_delta", "id": "m1", "text": ""}) is None
+    assert _agent_event({"kind": "thinking", "id": "th1", "lifecycle": "delta", "text": ""}) is None
+    assert _agent_event({"kind": "tool_output", "id": "t1", "text": ""}) is None
+    end_ev = _agent_event({"kind": "tool_end", "id": "t1", "text": "done", "status": "completed"})
+    assert end_ev is not None and end_ev.data["status"] == "success"
+

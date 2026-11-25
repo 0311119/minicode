@@ -1992,3 +1992,34 @@ it("retains terminal cleanup evidence and rejects malformed cleanup counters at 
   expect(normalizeInboundServerEvent({ ...event, lifecycle_cleanup_receipts: [] })).toBeNull();
   warn.mockRestore();
 });
+
+it("accepts complete official-agent turn and summary protocol frames without warnings", () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const frames: unknown[] = [
+    { type: "agent.run.started", conversation_id: "c1", message_id: "m1", turn_id: "t1", run_id: "t1", status: "running" },
+    { type: "item.started", conversation_id: "c1", message_id: "m1", turn_id: "t1", item: { id: "u1", type: "user_message", message: { id: "u1", role: "user", content: "hi" } } },
+    { type: "item.completed", conversation_id: "c1", message_id: "m1", turn_id: "t1", item: { id: "u1", type: "user_message", message: { id: "u1", role: "user", content: "hi" } } },
+    { type: "command.result", command: "user_message", level: "success", message: "", client_command_id: "cmd-1", data: { admitted: true, conversation_id: "c1" } },
+    { type: "session.state_changed", conversation_id: "c1", state: "working", reason: "official_agent_started" },
+    { type: "thinking_delta", conversation_id: "c1", message_id: "m1", content: "Checking repo", lifecycle: "delta", source: "provider", provider_reasoning_type: "reasoning_summary_text", item_id: "r1" },
+    { type: "tool_call", conversation_id: "c1", message_id: "m1", id: "tool-1", name: "commandExecution", args: { command: "pwd" }, activity_kind: "commandExecution" },
+    { type: "tool_output_delta", conversation_id: "c1", message_id: "m1", id: "tool-1", output: "/workspace\n", stream: "stdout" },
+    { type: "tool_result", conversation_id: "c1", message_id: "m1", id: "tool-1", summary: "/workspace", status: "success", tool_name: "commandExecution", activity_kind: "commandExecution", exit_code: 0, duration_ms: 15 },
+    { type: "turn.plan.updated", thread_id: "c1", conversation_id: "c1", turn_id: "t1", plan: [{ step: "Run checks", status: "in_progress" }], explanation: "Plan" },
+    { type: "turn.diff.updated", thread_id: "c1", conversation_id: "c1", turn_id: "t1", diff: "diff --git a/a.ts b/a.ts\n", revision: 1 },
+    { type: "context_usage", conversation_id: "c1", used: 1200, limit: 200000 },
+    { type: "control_request", request_id: "req-1", conversation_id: "c1", turn_id: "t1", message_id: "m1", request: { subtype: "request_user_input", tool_use_id: "req-1", isBlocking: true, questions: [{ id: "q1", header: "Choice", question: "Proceed?", options: [{ label: "Yes", description: "Continue" }] }] } },
+    { type: "agent_message.delta", conversation_id: "c1", message_id: "m1", item_id: "a1", delta: "Done." },
+    { type: "item.completed", conversation_id: "c1", message_id: "m1", item: { id: "a1", type: "agent_message", text: "Done.", status: "completed", source: "model_final" } },
+    { type: "agent.run.completed", conversation_id: "c1", message_id: "m1", turn_id: "t1", run_id: "t1", status: "completed" },
+    { type: "done", conversation_id: "c1", message_id: "m1", status: "completed", usage: { input_tokens: 100, output_tokens: 20, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, input_includes_cache_read: false } },
+    { type: "session.state_changed", conversation_id: "c1", state: "idle", reason: "completed" },
+    { type: "conversation.summary.updated", conversation_id: "c1", revision: 2, summary: "User: hi | Assistant: Done.", title: "hi", updated_at: "2026-11-25T00:00:00Z", memory_mode: "enabled", memory_polluted: false, memory_pollution_sources: [] },
+    { type: "thread/readState/changed", conversation_id: "c1", threadId: "c1", readState: { firstUnread: { type: "turn", turnId: "t1" } }, revision: 2 },
+  ];
+  for (const frame of frames) {
+    expect(normalizeInboundServerEvent(frame)).not.toBeNull();
+  }
+  expect(warn).not.toHaveBeenCalled();
+  warn.mockRestore();
+});

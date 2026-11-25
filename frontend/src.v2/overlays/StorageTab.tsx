@@ -61,11 +61,12 @@ export function StorageTab({ active = true }: { active?: boolean }) {
     if (reviewOpen && active) cancelRef.current!.focus({ preventScroll: true });
   }, [reviewOpen, active, confirming]);
   const categoryLabels = { chats: t("聊天"), archived: t("已归档聊天"), subagents: t("子智能体"), unclassified: t("未分类聊天"), worktrees: t("工作树"), visualizations: t("可视化内容"), other: t("其他") };
-  const chatCategories = usage?.categories.filter(({ name }) => isChatCategory(name))
-    .sort((left, right) => categoryOrder.indexOf(left.name) - categoryOrder.indexOf(right.name));
+  const usageCategories = Array.isArray(usage?.categories) ? usage.categories : [];
+  const chatCategories = usage ? usageCategories.filter(({ name }) => isChatCategory(name))
+    .sort((left, right) => categoryOrder.indexOf(left.name) - categoryOrder.indexOf(right.name)) : undefined;
   const categories = usage && [
     { name: "chats" as const, bytes: chatCategories!.reduce((sum, category) => sum + category.bytes, 0) },
-    ...usage.categories.filter(({ name }) => !isChatCategory(name))
+    ...usageCategories.filter(({ name }) => !isChatCategory(name))
       .sort((left, right) => categoryOrder.indexOf(left.name) - categoryOrder.indexOf(right.name)),
   ];
   useEffect(() => {
