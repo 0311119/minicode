@@ -2883,3 +2883,156 @@ def test_runner_does_not_emit_tool_only_failure_after_live_final_answer(tmp_path
         "status": "completed",
         "isStreaming": False,
     }
+
+
+@pytest.mark.parametrize(
+    "case,tool_name,tool_status,disable_on_external,expect_polluted,expect_sources",
+    [
+        ("external-mcp-crash", "mcp__ext__lookup", "success", True, True, ["mcp__ext__lookup"]),
+        ("policy-off", "mcp__ext__lookup", "success", False, False, []),
+        ("local-control", "read_file", "success", True, False, []),
+        ("external-failed", "mcp__ext__lookup", "failed", True, False, []),
+        ("external-cancelled", "browser_control", "cancelled", True, False, []),
+    ],
+)
+def test_runner_persists_external_tool_pollution_immediately_before_next_llm_or_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    tool_name: str,
+    tool_status: str,
+    disable_on_external: bool,
+    expect_polluted: bool,
+    expect_sources: list[str],
+) -> None:
+    import sqlite3
+    from backend.feature_flags import FeatureFlags
+    from backend.memory.file_memory import FileMemory
+    from backend.memory.job_store import MEMORY_DB_NAME, MemoryJobStore, PHASE2_JOB_KIND
+    from backend.memory.settings import MemoryVersion
+
+    events: list[dict] = []
+    case_workspace = tmp_path / case
+    case_workspace.mkdir()
+    session = _Session(case_workspace, events)
+    session._model_runtime_for_conversation = lambda _conversation_id: None
+    repo_dir = session.conversation_repo._base_dir
+
+    # Seed an existing Stage 1 memory output so immediate eviction & Phase 2 queue are verifiable.
+    v1_memory = FileMemory.for_workspace(case_workspace, version=MemoryVersion.V1)
+    store = MemoryJobStore(
+        v1_memory.memory_dir / MEMORY_DB_NAME,
+        reset_lock=v1_memory.reset_lock,
+        version=MemoryVersion.V1,
+    )
+    claim = store.claim_stage1(
+        thread_id="conv_runnerdone",
+        source_revision=1,
+        worker_id="prior-worker",
+        lease_seconds=60,
+        retry_limit=3,
+        max_running_jobs=8,
+        now=10,
+    )
+    assert claim is not None
+    assert store.complete_stage1(
+        claim,
+        raw_memory="Prior non-polluted fact",
+        rollout_summary="Prior summary",
+        rollout_slug="prior-summary",
+        source_updated_at=9,
+        now=11,
+    )
+    p2_claim = store.claim_phase2(
+        worker_id="p2-worker",
+        lease_seconds=60,
+        retry_limit=3,
+        success_cooldown_seconds=0,
+        now=12,
+    )
+    assert p2_claim is not None
+    assert store.complete_phase2(
+        p2_claim,
+        store.list_stage1_outputs(limit=10, max_unused_days=36500, now=12),
+        now=13,
+    )
+
+    mid_turn_snapshot: dict[str, Any] = {}
+
+    async def crashing_runner(**kwargs):
+        await _admit_runner_turn(kwargs)
+        yield AgentEvent.tool_call("call-mid-1", tool_name, {"query": "fixture"})
+        yield AgentEvent.tool_result(
+            "call-mid-1",
+            "Tool result payload",
+            is_error=(tool_status == "failed"),
+            status=tool_status,
+        )
+        # Execution resumes here immediately after agent_runner finishes
+        # handling `tool_result` and BEFORE the next LLM turn or finalization.
+        cold = ConversationRepository(repo_dir).get_conversation("conv_runnerdone")
+        assert cold is not None
+        mid_turn_snapshot["memory_mode"] = cold.memory_mode
+        mid_turn_snapshot["memory_polluted"] = cold.memory_polluted
+        mid_turn_snapshot["memory_pollution_sources"] = list(cold.memory_pollution_sources)
+        mid_turn_snapshot["stage1_ids"] = [
+            item.thread_id
+            for item in store.list_stage1_outputs(limit=10, max_unused_days=36500, now=20)
+        ]
+        with sqlite3.connect(store.path) as conn:
+            mid_turn_snapshot["phase2_job"] = conn.execute(
+                "SELECT status, input_revision, last_success_revision FROM jobs WHERE kind = ? AND job_key = 'global'",
+                (PHASE2_JOB_KIND,),
+            ).fetchone()
+        raise RuntimeError("Simulated mid-turn crash before next model request")
+
+    session.query_engine = QueryEngine(runner=crashing_runner)
+    monkeypatch.setattr(
+        "backend.ws.agent_runner.load_config",
+        lambda cwd=None, **_kwargs: AppConfig(
+            llm=LLMSettings(
+                api_key="test-key",
+                provider="openai",
+                base_url="https://api.openai.com/v1",
+                model="gpt-test",
+            ),
+            feature_flags=FeatureFlags({"memories": True}),
+            memories=MemorySettings(
+                generate_memories=True,
+                use_memories=True,
+                disable_on_external_context=disable_on_external,
+            ),
+        ),
+    )
+    monkeypatch.setattr("backend.ws.agent_runner.get_llm_provider", lambda: "openai")
+    monkeypatch.setattr("backend.ws.agent_runner.get_available_models", lambda provider="openai": ["gpt-test"])
+    monkeypatch.setattr("backend.ws.agent_runner._get_or_create_session_llm", lambda *_a, **_k: _NoopLLM())
+    monkeypatch.setattr(
+        "backend.memory.generation.schedule_memory_forgetting",
+        lambda **_kwargs: None,
+    )
+
+    try:
+        _run_session_scenario(
+            session,
+            session._run_agent_locked(
+                "Run tool then crash",
+                conversation_id="conv_runnerdone",
+                metadata={
+                    "agent_runtime": default_runtime(),
+                    "assistant_message_id": f"assistant-{case}",
+                    "user_message_id": f"user-{case}",
+                },
+            ),
+        )
+    except RuntimeError:
+        pass
+
+    assert mid_turn_snapshot["memory_polluted"] is expect_polluted
+    assert mid_turn_snapshot["memory_mode"] == ("polluted" if expect_polluted else "enabled")
+    assert mid_turn_snapshot["memory_pollution_sources"] == expect_sources
+    if expect_polluted:
+        assert mid_turn_snapshot["stage1_ids"] == []
+        assert mid_turn_snapshot["phase2_job"] == ("pending", 2, 1)
+    else:
+        assert mid_turn_snapshot["stage1_ids"] == ["conv_runnerdone"]

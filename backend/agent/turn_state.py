@@ -641,13 +641,13 @@ class AgentTurnState:
         self._replace_tool_call_record(project_public_tool_call(updated))
         return True
 
-    def record_tool_result(self, data: dict[str, Any]) -> None:
+    def record_tool_result(self, data: dict[str, Any]) -> dict[str, Any] | None:
         tool_id = str(data.get('id') or '').strip()
         if not tool_id:
-            return
+            return None
         existing_record = self._find_tool_call_record(tool_id, data)
         if existing_record is None:
-            return
+            return None
         updated_record = dict(existing_record)
         updated_record['status'] = str(data.get('status') or '') or (
             'failed' if bool(data.get('is_error')) else 'success'
@@ -749,7 +749,8 @@ class AgentTurnState:
             if data.get(source_key):
                 updated_record[target_key] = data.get(source_key)
         updated_record['finishedAt'] = data.get('completed_at_ms') or self._now_ms()
-        self._replace_tool_call_record(project_public_tool_call(updated_record))
+        projected = project_public_tool_call(updated_record)
+        self._replace_tool_call_record(projected)
 
         superseded_ids = {
             str(item).strip()
@@ -765,6 +766,7 @@ class AgentTurnState:
                 superseded_record['temporaryRemoved'] = True
                 superseded_record.pop('diff', None)
                 block['record'] = superseded_record
+        return projected
 
     def record_source_citation(self, data: dict[str, Any]) -> dict[str, Any] | None:
         if bool(data.get('is_error')):

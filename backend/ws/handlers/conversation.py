@@ -11,7 +11,7 @@ from typing import Any, TYPE_CHECKING
 
 from backend.agent.message import AgentEvent
 from backend.conversations.repository import AttachedThreadsExistError, ConversationLifecycleBusyError
-from backend.memory.pollution import pollution_sources_from_transcript
+from backend.memory.pollution import fork_memory_state
 from backend.async_cleanup import (
     CANCELLATION_DRAIN_TIMEOUT_SECONDS,
     _consume_task_result,
@@ -4903,8 +4903,17 @@ async def handle_context_fork(session: "WebSocketSession", data: dict[str, Any])
                 or ""
             )
             from backend.memory.settings import memory_settings_for_workspace
-            branch_pollution_sources = (pollution_sources_from_transcript(branch_transcript)
-                if memory_settings_for_workspace(branch_workspace_root).disable_on_external_context else [])
+            branch_memory_settings = memory_settings_for_workspace(branch_workspace_root)
+            parent_effective_memory_mode = (
+                "polluted"
+                if bool(getattr(source_conversation, "memory_polluted", False))
+                else getattr(source_conversation, "memory_mode", "enabled")
+            )
+            branch_memory_mode, branch_memory_polluted, branch_pollution_sources = fork_memory_state(
+                parent_effective_memory_mode,
+                branch_transcript,
+                memory_settings=branch_memory_settings,
+            )
             branch_snapshot = forked.export_snapshot()
             copied_plan_path = None
             branch = None
@@ -4922,12 +4931,8 @@ async def handle_context_fork(session: "WebSocketSession", data: dict[str, Any])
                 branch = session.conversation_repo.create_conversation(
                     conversation_id=branch_id,
                     title=f"{getattr(source_conversation, 'title', 'Conversation')} · 分支",
-                    memory_mode=(
-                        "polluted"
-                        if branch_pollution_sources
-                        else getattr(source_conversation, "memory_mode", "enabled")
-                    ),
-                    memory_polluted=bool(branch_pollution_sources),
+                    memory_mode=branch_memory_mode,
+                    memory_polluted=branch_memory_polluted,
                     memory_pollution_sources=branch_pollution_sources,
                     permission_mode=getattr(source_conversation, "permission_mode", "confirm"),
                     permission_deny_rules=list(getattr(source_conversation, "permission_deny_rules", []) or []),

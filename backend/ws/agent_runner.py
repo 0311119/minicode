@@ -5743,10 +5743,16 @@ class SessionAgentRunnerMixin:
                 call_id = str(payload.get("tool_call_id") or payload.get("id") or payload.get("step_id") or "")
                 payload.update(conversation_id=conversation.id, message_id=assistant_message_id,
                     turn_id=cell.parent.turn_id, task_id=run_task_id)
+                immediate_pollution: list[str] = []
                 if event_type == "tool_call":
                     turn_state.record_tool_call(payload)
                 elif event_type == "tool_result":
-                    turn_state.record_tool_result(payload)
+                    recorded_tool = turn_state.record_tool_result(payload)
+                    immediate_pollution = (
+                        pollution_sources_from_tool_calls([recorded_tool])
+                        if recorded_tool is not None
+                        else []
+                    )
                 elif event_type in {"tool_output_delta", "command_output_chunk"}:
                     turn_state.record_tool_output_delta({**payload, "id": call_id,
                         "output": payload.get("output", payload.get("content", ""))})
@@ -5764,6 +5770,11 @@ class SessionAgentRunnerMixin:
                         if tool_record is not None:
                             await to_thread_cancel_safe(self.conversation_repo.update_tool_call,
                                 conversation.id, message_id=assistant_message_id, tool_call=tool_record)
+                if immediate_pollution:
+                    await _persist_memory_pollution(
+                        immediate_pollution,
+                        allow_without_terminal_owner=True,
+                    )
                 await self.send_event(AgentEvent(type=event_type, data=payload))
                 return
             payload.setdefault("conversation_id", conversation.id)
@@ -5862,6 +5873,120 @@ class SessionAgentRunnerMixin:
         partial_persist_forced = False
         partial_persist_wake = asyncio.Event()
         partial_history_revision: int | None = None
+        initial_memory_polluted = bool(getattr(conversation, "memory_polluted", False))
+        initial_memory_pollution_sources = {
+            str(source).casefold()
+            for source in getattr(conversation, "memory_pollution_sources", [])
+        }
+        memory_polluted = initial_memory_polluted
+        memory_pollution_sources = list(
+            getattr(conversation, "memory_pollution_sources", [])
+        )
+        known_persisted_pollution_sources = set(initial_memory_pollution_sources)
+        persisted_memory_polluted = initial_memory_polluted
+        memory_pollution_updated_at = conversation.updated_at
+        polluted_conversation: Any = None
+        pollution_state_changed = False
+        memory_forgetting_scheduled = False
+        memory_pollution_persist_lock = asyncio.Lock()
+
+        async def _persist_memory_pollution(
+            sources: list[str],
+            *,
+            allow_without_terminal_owner: bool = False,
+        ) -> None:
+            nonlocal memory_polluted
+            nonlocal memory_pollution_sources
+            nonlocal known_persisted_pollution_sources
+            nonlocal persisted_memory_polluted
+            nonlocal memory_pollution_updated_at
+            nonlocal polluted_conversation
+            nonlocal pollution_state_changed
+            nonlocal memory_forgetting_scheduled
+            if not run_memory_policy["disable_on_external_context"] or not sources:
+                return
+            if allow_without_terminal_owner:
+                if not _owns_query_claim():
+                    return
+                if (
+                    run_metadata.get("_retry_projection") is not None
+                    and not run_metadata.get("_turn_admitted", False)
+                ):
+                    return
+            normalized_sources = [
+                str(source or "").strip().lower()
+                for source in sources
+                if str(source or "").strip()
+            ]
+            if not normalized_sources:
+                return
+            incoming_keys = {source.casefold() for source in normalized_sources}
+            async with memory_pollution_persist_lock:
+                needs_persist = (
+                    not persisted_memory_polluted
+                    or bool(incoming_keys - known_persisted_pollution_sources)
+                )
+                if needs_persist:
+                    memory_polluted = True
+                    mark_polluted = getattr(self.conversation_repo, "mark_memory_polluted", None)
+                    if callable(mark_polluted):
+                        try:
+                            async with self._conversation_projection_lock(conversation.id):
+                                updated = await to_thread_cancel_safe(
+                                    mark_polluted,
+                                    conversation.id,
+                                    normalized_sources,
+                                )
+                            if updated is not None:
+                                polluted_conversation = updated
+                                memory_polluted = bool(updated.memory_polluted)
+                                persisted_memory_polluted = memory_polluted
+                                memory_pollution_sources = list(updated.memory_pollution_sources)
+                                known_persisted_pollution_sources = {
+                                    str(source).casefold()
+                                    for source in memory_pollution_sources
+                                }
+                                memory_pollution_updated_at = updated.updated_at
+                                pollution_state_changed = (
+                                    not initial_memory_polluted
+                                    or known_persisted_pollution_sources != initial_memory_pollution_sources
+                                )
+                        except Exception:
+                            # A persistence failure must not let external content enter
+                            # generated facts during this turn.
+                            logger.exception(
+                                "Failed to persist memory isolation for conversation %s",
+                                conversation.id,
+                            )
+                if memory_polluted and run_memory_policy["enabled"] and not memory_forgetting_scheduled:
+                    memory_forgetting_scheduled = True
+                    try:
+                        from backend.memory.generation import (
+                            evict_thread_memory_outputs,
+                            schedule_memory_forgetting,
+                        )
+
+                        await to_thread_cancel_safe(
+                            evict_thread_memory_outputs,
+                            run_workspace_root,
+                            conversation.id,
+                        )
+                        memory_llm = _active_run_llm()
+                        memory_task = schedule_memory_forgetting(
+                            repository=self.conversation_repo,
+                            llm=memory_llm,
+                            workspace_root=run_workspace_root,
+                            conversation_id=conversation.id,
+                            token_budget=int(
+                                getattr(run_agent_session.token_budget, "total", 0) or 0
+                            ),
+                        )
+                        _lease_session_llm_for_task(self, memory_llm, memory_task)
+                    except Exception:
+                        logger.exception(
+                            "Failed to schedule memory forgetting for conversation %s",
+                            conversation.id,
+                        )
 
         def _remember_turn_diff(payload: dict[str, Any]) -> None:
             nonlocal latest_turn_diff
@@ -6402,8 +6527,15 @@ class SessionAgentRunnerMixin:
                     turn_state.record_tool_output_delta(event.data)
                 elif event.type == "tool_result":
                     tool_id = str(event.data.get("id") or "").strip()
-                    if tool_id:
-                        turn_state.record_tool_result(event.data)
+                    recorded_tool = turn_state.record_tool_result(event.data) if tool_id else None
+                    immediate_pollution = pollution_sources_from_tool_calls(
+                        [recorded_tool] if recorded_tool is not None else [event.data]
+                    )
+                    if immediate_pollution:
+                        await _persist_memory_pollution(
+                            immediate_pollution,
+                            allow_without_terminal_owner=True,
+                        )
                     await _maybe_emit_source_citation(event.data)
                 elif event.type == "agent.progress":
                     turn_state.record_progress(event.data)
@@ -6615,71 +6747,8 @@ class SessionAgentRunnerMixin:
             detected_pollution_sources = pollution_sources_from_tool_calls(
                 assistant_tool_calls
             )
-            memory_polluted = bool(getattr(conversation, "memory_polluted", False))
-            memory_pollution_sources = list(
-                getattr(conversation, "memory_pollution_sources", [])
-            )
-            memory_pollution_updated_at = conversation.updated_at
-            pollution_state_changed = False
             if terminal_projection_owned and run_memory_policy["disable_on_external_context"] and detected_pollution_sources:
-                previous_sources = {
-                    str(source).casefold()
-                    for source in getattr(
-                        conversation,
-                        "memory_pollution_sources",
-                        [],
-                    )
-                }
-                memory_polluted = True
-                try:
-                    polluted_conversation = await asyncio.to_thread(
-                        self.conversation_repo.mark_memory_polluted,
-                        conversation.id,
-                        detected_pollution_sources,
-                    )
-                    if polluted_conversation is not None:
-                        memory_polluted = bool(
-                            polluted_conversation.memory_polluted
-                        )
-                        next_sources = {
-                            str(source).casefold()
-                            for source in polluted_conversation.memory_pollution_sources
-                        }
-                        memory_pollution_sources = list(
-                            polluted_conversation.memory_pollution_sources
-                        )
-                        memory_pollution_updated_at = polluted_conversation.updated_at
-                        pollution_state_changed = (
-                            not bool(getattr(conversation, "memory_polluted", False))
-                            or next_sources != previous_sources
-                        )
-                except Exception:
-                    # A persistence failure must not let external content enter
-                    # generated facts during this turn.
-                    logger.exception(
-                        "Failed to persist memory isolation for conversation %s",
-                        conversation.id,
-                    )
-                if memory_polluted and run_memory_policy["enabled"]:
-                    try:
-                        from backend.memory.generation import schedule_memory_forgetting
-
-                        memory_llm = _active_run_llm()
-                        memory_task = schedule_memory_forgetting(
-                            repository=self.conversation_repo,
-                            llm=memory_llm,
-                            workspace_root=run_workspace_root,
-                            conversation_id=conversation.id,
-                            token_budget=int(
-                                getattr(run_agent_session.token_budget, "total", 0) or 0
-                            ),
-                        )
-                        _lease_session_llm_for_task(self, memory_llm, memory_task)
-                    except Exception:
-                        logger.exception(
-                            "Failed to schedule memory forgetting for conversation %s",
-                            conversation.id,
-                        )
+                await _persist_memory_pollution(detected_pollution_sources)
             run_manager = getattr(self, "run_manager", None)
             conversation_summary_payload: dict[str, Any] | None = None
             terminal_conversation_committed = False
@@ -6954,7 +7023,7 @@ class SessionAgentRunnerMixin:
                     await self.send_payload(build_goal_updated_payload(conversation_id=conversation.id,
                         goal=goal, source="turn_completed", revision=run_context.goal_accounting.revision),
                         log_context="goal.updated")
-            if pollution_state_changed and conversation_summary_payload is None:
+            if pollution_state_changed and conversation_summary_payload is None and polluted_conversation is not None:
                 conversation_summary_payload = build_conversation_summary_updated_payload(
                     polluted_conversation,
                     conversation_id=conversation.id,

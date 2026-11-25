@@ -80,3 +80,24 @@ def pollution_sources_from_transcript(transcript: Iterable[Any]) -> list[str]:
             if isinstance(record, dict):
                 records.append(record)
     return pollution_sources_from_tool_calls(records)
+
+
+def fork_memory_state(
+    parent_memory_mode: Any,
+    transcript: Iterable[Any],
+    *,
+    memory_settings: Any,
+) -> tuple[str, bool, list[str]]:
+    """Compute ``(memory_mode, memory_polluted, memory_pollution_sources)`` for a fork."""
+
+    disable_on_external = bool(getattr(memory_settings, "disable_on_external_context", False))
+    sources = pollution_sources_from_transcript(transcript) if disable_on_external else []
+    if sources:
+        return "polluted", True, sources
+    normalized_parent = str(parent_memory_mode or "").strip().lower()
+    if normalized_parent == "disabled":
+        return "disabled", False, []
+    if normalized_parent == "polluted" or normalized_parent != "enabled":
+        clean_mode = "enabled" if bool(getattr(memory_settings, "generate_memories", True)) else "disabled"
+        return clean_mode, False, []
+    return "enabled", False, []

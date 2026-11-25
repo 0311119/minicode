@@ -719,6 +719,26 @@ class ConversationRepository:
                     execution_cwd=resolved_cwd,
                     update_sidebar=False,
                 )
+            if transcript_override is not None and clone.conversation_type == "main":
+                from backend.memory.pollution import fork_memory_state
+                from backend.memory.settings import memory_settings_for_workspace
+
+                clone_workspace = clone.worktree_path or clone.workspace_root or ""
+                clone_memory_settings = memory_settings_for_workspace(clone_workspace)
+                parent_effective_mode = (
+                    "polluted"
+                    if bool(getattr(source, "memory_polluted", False))
+                    else source.memory_mode
+                )
+                (
+                    clone.memory_mode,
+                    clone.memory_polluted,
+                    clone.memory_pollution_sources,
+                ) = fork_memory_state(
+                    parent_effective_mode,
+                    clone.transcript,
+                    memory_settings=clone_memory_settings,
+                )
             # Claude Code forks never share a plan slug/file with the source.
             # Copy the plan before committing the clone so a filesystem error
             # cannot leave a half-created conversation that points at the

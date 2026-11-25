@@ -26,10 +26,13 @@ _REASONING_CONTROL_PREFIXES = (
     "<internal",
     "</internal",
     "<|",
-    "<minicode-memory-citation>",
 )
 _MEMORY_CITATION_OPEN = "<minicode-memory-citation>"
 _MEMORY_CITATION_CLOSE = "</minicode-memory-citation>"
+_MEMORY_CITATION_TAGS: tuple[tuple[str, str], ...] = (
+    ("<oai-mem-citation>", "</oai-mem-citation>"),
+    (_MEMORY_CITATION_OPEN, _MEMORY_CITATION_CLOSE),
+)
 
 
 class ThinkingStreamSanitizer:
@@ -38,7 +41,7 @@ class ThinkingStreamSanitizer:
     def __init__(self, *, hide_memory_citations: bool = True) -> None:
         self._pending = ""
         self._inside_reasoning = False
-        self._inside_memory_citation = False
+        self._active_memory_citation_tag: tuple[str, str] | None = None
         self._memory_citation_body = ""
         self.citations: list[str] = []
         # The Chat adapter must leave citations for the agent's usage recorder.
@@ -50,14 +53,17 @@ class ThinkingStreamSanitizer:
         self._escaped = False
 
     def _looks_like_control_prefix(self, value: str) -> bool:
-        lowered = value.lower()
-        if self._hide_memory_citations and _MEMORY_CITATION_OPEN.startswith(lowered):
+        if self._hide_memory_citations and any(
+            len(value) < len(open_tag) and open_tag.startswith(value)
+            for open_tag, _ in _MEMORY_CITATION_TAGS
+        ):
             return True
+        lowered = value.lower()
         if re.fullmatch(r"<\|[^|>]*\|?", value):
             return True
         lowered = re.sub(r"^<\s*(/?)\s*", r"<\1", lowered)
         for prefix in _REASONING_CONTROL_PREFIXES:
-            if prefix in {"<|", _MEMORY_CITATION_OPEN}:
+            if prefix == "<|":
                 continue
             if prefix.startswith(lowered):
                 return True
@@ -113,24 +119,23 @@ class ThinkingStreamSanitizer:
         visible: list[str] = []
 
         while self._pending:
-            if self._inside_memory_citation:
-                closing_index = self._pending.find(_MEMORY_CITATION_CLOSE)
+            if self._active_memory_citation_tag is not None:
+                open_tag, close_tag = self._active_memory_citation_tag
+                closing_index = self._pending.find(close_tag)
                 if closing_index >= 0:
                     self._memory_citation_body += self._pending[:closing_index]
                     if parse_memory_citation([self._memory_citation_body]) is not None:
                         self.citations.append(self._memory_citation_body)
                     else:
-                        visible.append(_MEMORY_CITATION_OPEN + self._memory_citation_body + _MEMORY_CITATION_CLOSE)
+                        visible.append(open_tag + self._memory_citation_body + close_tag)
                     self._memory_citation_body = ""
-                    self._pending = self._pending[
-                        closing_index + len(_MEMORY_CITATION_CLOSE):
-                    ]
-                    self._inside_memory_citation = False
+                    self._pending = self._pending[closing_index + len(close_tag):]
+                    self._active_memory_citation_tag = None
                     continue
                 keep = 0
-                max_length = min(len(self._pending), len(_MEMORY_CITATION_CLOSE))
+                max_length = min(len(self._pending), len(close_tag))
                 for length in range(max_length, 0, -1):
-                    if _MEMORY_CITATION_CLOSE.startswith(self._pending[-length:]):
+                    if close_tag.startswith(self._pending[-length:]):
                         keep = length
                         break
                 if keep:
@@ -204,11 +209,16 @@ class ThinkingStreamSanitizer:
                 self._pending = self._pending[special.end():]
                 continue
 
-            if self._hide_memory_citations and self._pending.startswith(_MEMORY_CITATION_OPEN):
-                self._pending = self._pending[len(_MEMORY_CITATION_OPEN):]
-                self._inside_memory_citation = True
-                self._memory_citation_body = ""
-                continue
+            if self._hide_memory_citations:
+                matched_tag = next(
+                    (pair for pair in _MEMORY_CITATION_TAGS if self._pending.startswith(pair[0])),
+                    None,
+                )
+                if matched_tag is not None:
+                    self._pending = self._pending[len(matched_tag[0]):]
+                    self._active_memory_citation_tag = matched_tag
+                    self._memory_citation_body = ""
+                    continue
 
             if self._looks_like_control_prefix(self._pending):
                 # The chunk may end inside a control tag; wait for more text.
@@ -224,13 +234,13 @@ class ThinkingStreamSanitizer:
     def finish(self) -> str:
         """Release text held while waiting for a tag that never completed."""
         visible = self._drain(final=True)
-        if self._inside_memory_citation:
-            tail = _MEMORY_CITATION_OPEN + self._memory_citation_body + self._pending
+        if self._active_memory_citation_tag is not None:
+            tail = self._active_memory_citation_tag[0] + self._memory_citation_body + self._pending
         else:
             tail = "" if self._inside_reasoning else self._pending
         self._pending = ""
         self._inside_reasoning = False
-        self._inside_memory_citation = False
+        self._active_memory_citation_tag = None
         self._memory_citation_body = ""
         self._fence = ""
         self._fence_closing = False

@@ -199,3 +199,103 @@ def test_memory_manager_and_context_builder_inject_v1_budget_staleness_and_updat
     assert "codex" not in memory_block.replace(str(memory.memory_dir), "<owned>").lower()
     assert "session_meta.payload.id" not in memory_block
     assert "Decision boundary:" in rendered
+
+
+def test_v2_oai_mem_citation_is_hidden_across_chunks_and_increments_usage_count(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+    from backend.agent.context import ContextBuilder
+    from backend.agent.stream_sanitizer import scrub_thinking_tags
+    from backend.memory.job_store import MEMORY_DB_NAME, MemoryJobStore
+    from backend.memory.manager import MemoryManager
+    from backend.memory.prompts import build_memory_read_prompt
+    from backend.memory.settings import MemoryVersion
+
+    monkeypatch.setattr("backend.memory.file_memory.DATA_ROOT", tmp_path / "data")
+    monkeypatch.setattr("backend.memory.file_memory.MEMORY_DIR", tmp_path / "data" / "memory")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    memory = FileMemory.for_workspace(workspace, version=MemoryVersion.V2)
+    summary = "v1\n## User Profile\nVerified.\n## What's in Memory\n- Prior rollout"
+    prompt = build_memory_read_prompt(memory.memory_dir, summary, version=MemoryVersion.V2)
+    assert "<oai-mem-citation>" in prompt and "</oai-mem-citation>" in prompt
+    example = prompt.split("<oai-mem-citation>", 1)[1].split("</oai-mem-citation>", 1)[0]
+    assert parse_memory_citation([example]) is not None
+
+    rollout_id = "019c6e27-e55b-73d1-87d8-4e01f1f75043"
+    body = (
+        "\n<citation_entries>\n"
+        "rollout_summaries/example.md:8-10|note=[used prior context]\n"
+        "</citation_entries>\n"
+        f"<rollout_ids>\n{rollout_id}\n{rollout_id}\nrollout-second\n</rollout_ids>\n"
+    )
+    citation = f"<oai-mem-citation>{body}</oai-mem-citation>"
+    fence = f"```xml\n{citation}\n```\n"
+    inline = f"`{citation}` "
+    invalid = "<oai-mem-citation>plain prose example</oai-mem-citation> "
+    mismatched = "<oai-mem-citation><rollout_ids>x</rollout_ids></minicode-memory-citation>"
+
+    # Chunk splits at single-character and mid-tag boundaries must strip valid V2 citations cleanly.
+    full = f"{fence}{inline}{invalid}Visible answer{citation} end"
+    for split_size in (1, 3, 7, len(full)):
+        sanitizer = ThinkingStreamSanitizer()
+        visible = "".join(
+            sanitizer.feed(full[index : index + split_size])
+            for index in range(0, len(full), split_size)
+        ) + sanitizer.finish()
+        assert visible == f"{fence}{inline}{invalid}Visible answer end"
+        assert sanitizer.citations == [body]
+        parsed = parse_memory_citation(sanitizer.citations)
+        assert parsed == {
+            "entries": [
+                {
+                    "path": "rollout_summaries/example.md",
+                    "line_start": 8,
+                    "line_end": 10,
+                    "note": "used prior context",
+                }
+            ],
+            "rollout_ids": [rollout_id, "rollout-second"],
+        }
+
+    # Unclosed or cross-matched citation tags must never swallow text or match the wrong closing tag.
+    unclosed = ThinkingStreamSanitizer()
+    assert unclosed.feed("Before <oai-mem-citation>unterminated") + unclosed.finish() == "Before <oai-mem-citation>unterminated"
+    assert unclosed.citations == []
+    mismatch_sanitizer = ThinkingStreamSanitizer()
+    assert mismatch_sanitizer.feed(mismatched) + mismatch_sanitizer.finish() == mismatched
+    assert mismatch_sanitizer.citations == []
+    assert scrub_thinking_tags(f"X{citation}Y<minicode-memory-citation>{body}</minicode-memory-citation>Z") == "XYZ"
+
+    # Parsed V2 citation rollout_ids drive real SQLite usage_count incrementing once per unique ID.
+    store = MemoryJobStore(memory.memory_dir / MEMORY_DB_NAME, reset_lock=memory.reset_lock, version=MemoryVersion.V2)
+    claim = store.claim_stage1(
+        thread_id=rollout_id,
+        source_revision=1,
+        worker_id="worker-v2",
+        lease_seconds=60,
+        retry_limit=3,
+        max_running_jobs=8,
+        now=100,
+    )
+    assert claim is not None
+    assert store.complete_stage1(
+        claim,
+        raw_memory="",
+        rollout_summary="Used prior context.",
+        rollout_slug="prior-context",
+        source_updated_at=90,
+        now=101,
+    )
+    builder = ContextBuilder(memory_manager=MemoryManager(memory), workspace_root=workspace)
+    parsed = parse_memory_citation([body])
+    assert parsed is not None
+    assert builder.record_memory_citation_usage(parsed["rollout_ids"]) == 1
+    with sqlite3.connect(store.path) as connection:
+        row = connection.execute(
+            "SELECT usage_count FROM stage1_outputs WHERE thread_id = ?",
+            (rollout_id,),
+        ).fetchone()
+    assert row == (1,)

@@ -719,3 +719,101 @@ def test_v2_source_disable_and_sole_deletion_emit_delete_diff_and_trigger_consol
     asyncio.run(coordinator._run_phase2())
     assert len(observed_diffs) == 3
     assert commit_without_changes_calls == 1
+
+
+def test_phase1_crash_recovery_marks_partial_external_transcript_polluted_without_blocking_explicit_reenable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from backend.memory.settings import MemorySettings
+
+    monkeypatch.setattr("backend.memory.file_memory.MEMORY_DIR", tmp_path / "memory")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    repository = ConversationRepository(tmp_path / "conversations")
+    stale_time = _iso(int(time.time()) - 7 * 60 * 60)
+
+    crashed = repository.create_conversation(
+        conversation_id="conv_crashed_partial",
+        workspace_root=str(workspace),
+        memory_mode="enabled",
+        transcript=[
+            {"id": "u-crash", "role": "user", "content": "Fetch external docs"},
+            {
+                "id": "a-crash",
+                "role": "assistant",
+                "content": "",
+                "terminal_status": "partial",
+                "termination_reason": "run_in_progress",
+                "tool_calls": [
+                    {"id": "tc-1", "name": "mcp__ext__docs", "status": "success"},
+                ],
+            },
+        ],
+    )
+    reenabled = repository.create_conversation(
+        conversation_id="conv_explicit_reenable",
+        workspace_root=str(workspace),
+        memory_mode="enabled",
+        transcript=[
+            {"id": "u-re", "role": "user", "content": "Explicitly re-enabled thread"},
+            {
+                "id": "a-re",
+                "role": "assistant",
+                "content": "Done",
+                "terminal_status": "completed",
+                "tool_calls": [
+                    {"id": "tc-2", "name": "web_search", "status": "success"},
+                ],
+            },
+        ],
+    )
+    for conv_id in (crashed.id, reenabled.id):
+        manifest_path = repository._manifest_path_for(conv_id)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["metadata"]["updated_at"] = stale_time
+        manifest["metadata"]["content_updated_at"] = stale_time
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Simulate an older Stage 1 output for the crashed conversation that must be evicted.
+    llm = _FakeLLM()
+
+    async def consolidate(**kwargs: Any) -> None:
+        root = Path(kwargs["memory_root"])
+        (root / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
+        (root / "memory_summary.md").write_text("v1\nRecovered memory\n", encoding="utf-8")
+
+    monkeypatch.setattr("backend.memory.generation.run_memory_consolidation_agent", consolidate)
+    coordinator = MemoryGenerationCoordinator(
+        repository=repository,
+        llm=llm,
+        workspace_root=workspace,
+        settings=MemorySettings(disable_on_external_context=True),
+    )
+    stale_claim = coordinator.store.claim_stage1(
+        thread_id=crashed.id,
+        source_revision=0,
+        worker_id="prior",
+        lease_seconds=60,
+        retry_limit=3,
+        max_running_jobs=8,
+    )
+    assert stale_claim is not None
+    assert coordinator.store.complete_stage1(
+        stale_claim,
+        raw_memory="old crashed fact",
+        rollout_summary="old summary",
+        rollout_slug="old",
+        source_updated_at=100,
+    )
+
+    asyncio.run(coordinator.run_startup(current_conversation_id="conv_active999"))
+
+    reloaded_crashed = repository.get_conversation(crashed.id)
+    assert reloaded_crashed is not None
+    assert reloaded_crashed.memory_mode == "polluted"
+    assert reloaded_crashed.memory_polluted is True
+    assert reloaded_crashed.memory_pollution_sources == ["mcp__ext__docs"]
+
+    outputs = coordinator.store.list_stage1_outputs(limit=10, max_unused_days=36500)
+    assert [item.thread_id for item in outputs] == [reenabled.id]

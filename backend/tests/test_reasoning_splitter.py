@@ -389,3 +389,26 @@ def test_streaming_sanitizer_still_removes_real_reasoning_blocks() -> None:
     sanitizer = ThinkingStreamSanitizer()
     out = "".join(sanitizer.feed(c) for c in text) + sanitizer.finish()
     assert out == "\nshown"
+
+
+def test_chat_adapter_preserves_code_examples_and_strips_v2_oai_mem_citation():
+    from backend.memory.citations import parse_memory_citation
+
+    body = "<citation_entries>rollout_summaries/example.md:8-10|note=[v2 actual]</citation_entries><rollout_ids>r-v2\nr-v2</rollout_ids>"
+    citation = f"<oai-mem-citation>{body}</oai-mem-citation>"
+    example = f"```xml\n<think>literal</think><|im_start|>{citation}\n```\n"
+    content = example + "<think>hidden</think>v2 answer" + citation
+    for chunks in ([content], list(content)):
+        lines = [_sse({"choices": [{"delta": {"content": chunk}, "finish_reason": None}]}) for chunk in chunks]
+        lines += [_sse({"choices": [{"delta": {}, "finish_reason": "stop"}]}), "data: [DONE]"]
+        events = asyncio.run(_collect_http(lines))
+        _, adapter_text = _reasoning_and_text(events)
+        assert adapter_text == example + "v2 answer" + citation
+        sanitizer = _ThinkingStreamSanitizer()
+        visible = "".join(sanitizer.feed(e.content) for e in events if e.type == StreamEventType.TEXT_CHUNK) + sanitizer.finish()
+        assert visible == example + "v2 answer"
+        assert sanitizer.citations == [body]
+        parsed = parse_memory_citation(sanitizer.citations)
+        assert parsed is not None
+        assert parsed["entries"][0]["note"] == "v2 actual"
+        assert parsed["rollout_ids"] == ["r-v2"]

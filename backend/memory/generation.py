@@ -30,6 +30,7 @@ from backend.memory.consolidation_agent import run_memory_consolidation_agent
 from backend.memory.file_memory import FileMemory
 from backend.memory.job_store import JobClaim, MEMORY_DB_NAME, MemoryJobStore, Stage1Output
 from backend.memory.paths import resolve_memory_path
+from backend.memory.pollution import pollution_sources_from_transcript
 from backend.memory.prompts import (
     STAGE1_SYSTEM_PROMPT,
     STAGE1_SYSTEM_PROMPT_V2,
@@ -221,6 +222,29 @@ def schedule_memory_startup(
     joined = asyncio.create_task(finish_versions(), name=f"memory-startup:{current_conversation_id}", context=contextvars.Context())
     _track_background_task(joined)
     return joined
+
+
+def evict_thread_memory_outputs(
+    workspace_root: Path | str | None,
+    conversation_id: str,
+) -> bool:
+    """Synchronously drop stored Stage 1 outputs and queue forgetting across versions."""
+    if not workspace_root or not conversation_id or memory_reset_in_progress():
+        return False
+    removed = False
+    for version in MemoryVersion:
+        root = FileMemory.workspace_memory_dir(workspace_root, version=version)
+        if not root.exists():
+            continue
+        memory = FileMemory(root, version=version, initialize=False)
+        store = MemoryJobStore(
+            root / MEMORY_DB_NAME,
+            reset_lock=memory.reset_lock,
+            version=version,
+        )
+        if store.remove_thread_output(conversation_id):
+            removed = True
+    return removed
 
 
 def schedule_memory_forgetting(
@@ -468,6 +492,22 @@ class MemoryGenerationCoordinator:
                     or self._generation_mode(conversation) != "enabled" or bool(getattr(conversation, "archived", False))):
                 await _to_thread_cancel_safe(self.store.abandon_stage1, claim)
                 return
+            if self.settings.disable_on_external_context:
+                partial_messages = [
+                    msg
+                    for msg in (getattr(conversation, "transcript", []) or [])
+                    if isinstance(msg, dict)
+                    and str(msg.get("terminal_status") or "").strip().lower() == "partial"
+                    and str(msg.get("termination_reason") or "").strip().lower() == "run_in_progress"
+                ]
+                crash_pollution = pollution_sources_from_transcript(partial_messages)
+                if crash_pollution:
+                    mark_polluted = getattr(self.repository, "mark_memory_polluted", None)
+                    if callable(mark_polluted):
+                        await _to_thread_cancel_safe(mark_polluted, str(conversation.id), crash_pollution)
+                    await _to_thread_cancel_safe(self.store.remove_thread_output, str(conversation.id))
+                    await _to_thread_cancel_safe(self.store.abandon_stage1, claim)
+                    return
             rollout = await _to_thread_cancel_safe(self._serialize_rollout, conversation)
             result = await self._extract_phase1(conversation, rollout, startup_source=startup_source)
             current = await _to_thread_cancel_safe(
