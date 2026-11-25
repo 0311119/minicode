@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import nullcontext
+import inspect
 import json
 import logging
 import math
@@ -10,6 +12,7 @@ from dataclasses import replace
 from mcp.shared.exceptions import McpError
 from typing import Any
 
+from backend.mcp.client import build_mcp_request_owner, mcp_request_owner
 from backend.permissions.context import ToolExecutionContext
 from backend.tools.base import (
     BaseTool,
@@ -73,6 +76,42 @@ def _resource_output(payload: dict, context: ToolExecutionContext | None) -> Too
     return ToolResult(text, native_tool_output=output)
 
 
+def _resource_request_owner(
+    manager: Any | None,
+    server_name: str,
+    context: ToolExecutionContext | None,
+) -> dict[str, Any] | None:
+    run_context = getattr(context, "run_context", None) if context is not None else None
+    effective_manager = (getattr(run_context, "mcp_manager", None) if run_context is not None else None) or manager
+    get_config = getattr(manager, "get_server_config", None)
+    server_config = get_config(server_name) if callable(get_config) and server_name else None
+    return build_mcp_request_owner(
+        context,
+        manager=effective_manager,
+        approval_config=server_config,
+    )
+
+
+async def _invoke_with_request_owner(
+    fn: Any,
+    *args: Any,
+    request_owner: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    try:
+        parameters = inspect.signature(fn).parameters.values()
+        accepts_owner = any(
+            param.name == "request_owner" or param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in parameters
+        )
+    except (TypeError, ValueError):
+        accepts_owner = False
+    if accepts_owner:
+        return await fn(*args, request_owner=request_owner, **kwargs)
+    with mcp_request_owner(request_owner) if request_owner is not None else nullcontext():
+        return await fn(*args, **kwargs)
+
+
 async def _list_resource_payload(manager, args, context, *, templates: bool, prepare_call=None) -> ToolResult:
     if manager is None:
         return ToolResult("MCP Manager is not initialized or connected.", is_error=True)
@@ -87,8 +126,13 @@ async def _list_resource_payload(manager, args, context, *, templates: bool, pre
         client = manager.get_client(server)
         if client is None:
             return ToolResult(f"MCP server is not connected: {server}", is_error=True)
+        owner = _resource_request_owner(manager, server, context)
         try:
-            result = await (client.list_resource_templates_result(cursor) if templates else client.list_resources_result(cursor))
+            result = await _invoke_with_request_owner(
+                client.list_resource_templates_result if templates else client.list_resources_result,
+                cursor,
+                request_owner=owner,
+            )
         except (McpError, OSError, TimeoutError) as error:
             return ToolResult(f"{'resources/templates/list' if templates else 'resources/list'} failed: {error}", is_error=True)
         payload = {"server": server, key: [{"server": server, **item} for item in result[key]]}
@@ -111,7 +155,12 @@ async def _list_resource_payload(manager, args, context, *, templates: bool, pre
             if client is None:
                 return []
             # The full listing retains every original MCP resource field.
-            items = await client.list_all_resource_items(templates=templates)
+            owner = _resource_request_owner(manager, name, context)
+            items = await _invoke_with_request_owner(
+                client.list_all_resource_items,
+                templates=templates,
+                request_owner=owner,
+            )
             return [{"server": name, **item} for item in items]
         except (McpError, OSError, TimeoutError) as error:
             logger.warning("Failed to list MCP %s for %s: %s", key, name, error)
@@ -280,8 +329,13 @@ class ReadMcpResourceTool(_McpResourceTool):
         client = self._mcp_manager.get_client(server)
         if client is None:
             return self._error_result(f"MCP server is not connected: {server}")
+        owner = _resource_request_owner(self._mcp_manager, server, context)
         try:
-            result = await client.read_resource_result(uri)
+            result = await _invoke_with_request_owner(
+                client.read_resource_result,
+                uri,
+                request_owner=owner,
+            )
         except (McpError, OSError, TimeoutError) as error:
             return self._error_result(f"resources/read failed: {error}")
         projected = _resource_output({"server": server, "uri": uri, **result}, context)

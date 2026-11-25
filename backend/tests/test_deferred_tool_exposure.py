@@ -817,3 +817,73 @@ def test_runtime_review_same_object_replacement_refreshes_only_visible_schemas()
     after = next(s for s in changed if s["function"]["name"] == deferred.name)
     assert before["function"]["parameters"]["required"] == ["changed_deferred_arg"]
     assert after["function"]["parameters"]["required"] == ["another_deferred_arg"]
+
+
+def test_tool_search_indexes_connector_name_and_lists_connector_display_source():
+    zircon = MCPToolProxy(
+        "codex_apps",
+        MCPToolDef(
+            name="fetch_item",
+            description="Read an existing item.",
+            input_schema={"type": "object", "properties": {"location": {"type": "string"}}},
+            annotations={"readOnlyHint": True},
+            meta={"connector_id": "audit-zircon", "connector_name": "Zircon"},
+        ),
+        None,
+    )
+    plain = MCPToolProxy(
+        "custom_srv",
+        MCPToolDef(
+            name="ping_srv",
+            description="Ping service.",
+            input_schema={"type": "object", "properties": {}},
+            annotations={"readOnlyHint": True},
+        ),
+        None,
+    )
+    hidden = MCPToolProxy(
+        "codex_apps",
+        MCPToolDef(
+            name="secret_action",
+            description="Restricted connector action.",
+            input_schema={"type": "object", "properties": {}},
+            annotations={"readOnlyHint": True},
+            meta={"connector_id": "audit-hidden", "connector_name": "HiddenConn"},
+        ),
+        None,
+    )
+    registry = ToolRegistry()
+    for item in (zircon, plain, hidden):
+        registry.register(item)
+
+    search = ToolSearchTool(registry)
+    policy = ToolsetPolicy.from_iterables(
+        disabled_tools=[hidden.name],
+        supports_search_tool=True,
+    )
+    description = search.model_description_for_policy(policy)
+    assert "- Zircon" in description
+    assert "- custom_srv" in description
+    assert "- codex_apps" not in description
+    assert "- HiddenConn" not in description
+
+    async def verify() -> None:
+        for query in ("Zircon", "item", "location"):
+            result = await search.execute({"query": query})
+            assert not result.is_error
+            assert "fetch_item" in search_names(result), (query, result.content)
+
+        # Disabled or denied connector tools stay excluded even when queried by connector display name.
+        checker = PermissionChecker(PermissionSettings())
+        denied_perm = PermissionContext(mode="bypass", tool_deny_rules=[hidden.name])
+        from backend.tools.tool_search import DeferredToolCatalog
+
+        filtered_catalog = DeferredToolCatalog(
+            registry,
+            toolset_policy=policy,
+            permission_checker=checker,
+            permission_context=denied_perm,
+        )
+        assert [entry.name for entry in filtered_catalog.search("HiddenConn", 8)] == []
+
+    asyncio.run(verify())

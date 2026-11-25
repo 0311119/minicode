@@ -751,3 +751,264 @@ def test_control_response_requires_pending_conversation_turn_and_message_owner()
         }
 
     asyncio.run(run())
+
+
+def test_mcp_resource_elicitation_owner_isolation_and_concurrent_tool_safety(tmp_path) -> None:
+    import json
+    import sys
+    import anyio
+    from mcp.shared.message import ServerMessageMetadata, SessionMessage
+    from backend.agent.conversation_query_guard import conversation_query_guards
+    from backend.agent.run_context import RunContext
+    from backend.feature_flags import FeatureFlags
+    from backend.mcp.client import MCPToolDef, _LifecycleClientSession
+    from backend.mcp.registry import MCPToolProxy
+    from backend.permissions.context import ToolExecutionContext
+    from backend.tools.mcp_tools import (
+        ListMcpResourceTemplatesTool,
+        ListMcpResourcesTool,
+        ReadMcpResourceTool,
+    )
+
+    peer_script = tmp_path / "resource_elicitation_peer.py"
+    peer_script.write_text(
+        '''import json, sys, threading, time
+lock = threading.Lock()
+pending = {}
+
+def send(val):
+    with lock:
+        print(json.dumps({"jsonrpc": "2.0", **val}), flush=True)
+
+def handle(req):
+    method = req["method"]
+    if method == "initialize":
+        result = {"protocolVersion": req["params"]["protocolVersion"], "capabilities": {"tools": {}, "resources": {}}, "serverInfo": {"name": "owned-peer", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "wait_tool", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}}]}
+    elif method == "tools/call":
+        time.sleep(0.22)
+        result = {"content": [{"type": "text", "text": "separate tool call complete"}]}
+    elif method in {"resources/read", "resources/list", "resources/templates/list"}:
+        if (req.get("params") or {}).get("uri") == "mem://slow-cancel":
+            time.sleep(0.35)
+            result = {"contents": [{"uri": "mem://slow-cancel", "text": "slow"}]}
+        else:
+            cb_id = "cb-" + str(req["id"])
+            ev, box = threading.Event(), {}
+            pending[cb_id] = (ev, box)
+            send({"id": cb_id, "method": "elicitation/create", "params": {
+                "mode": "form", "message": "Need resource answer", "requestedSchema": {
+                    "type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}}})
+            ev.wait(2)
+            if method == "resources/read":
+                result = {"contents": [{"uri": req["params"]["uri"], "text": json.dumps(box)}]}
+            elif method == "resources/list":
+                result = {"resources": [{"uri": "mem://owned", "name": json.dumps(box)}]}
+            else:
+                result = {"resourceTemplates": [{"uriTemplate": "mem://owned/{id}", "name": json.dumps(box)}]}
+    else:
+        result = {}
+    send({"id": req["id"], "result": result})
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if "method" not in msg:
+        entry = pending.pop(msg.get("id"), None)
+        if entry:
+            ev, box = entry
+            box.update(msg)
+            ev.set()
+    elif "id" in msg:
+        threading.Thread(target=handle, args=(msg,), daemon=True).start()
+''',
+        encoding="utf-8",
+    )
+
+    async def run() -> None:
+        guards = conversation_query_guards()
+        res_claim = guards.try_start("resource-conversation", owner_id="res-owner")
+        other_claim = guards.try_start("unrelated-conversation", owner_id="other-owner")
+        assert res_claim is not None and other_claim is not None
+        host_manager = object()
+
+        def make_session(sid: str):
+            return SimpleNamespace(
+                session_id=sid,
+                is_connected=True,
+                conversation_repo=SimpleNamespace(get_conversation=lambda cid: SimpleNamespace(id=cid)),
+                session_lifecycle=SimpleNamespace(workspace_root_for_conversation=lambda conv: tmp_path),
+            )
+
+        res_session = make_session("resource-session")
+        other_session = make_session("other-session")
+        bootstrap = object.__new__(AppBootstrap)
+        bootstrap.ws_manager = SimpleNamespace(iter_sessions=lambda: [res_session, other_session])
+        bootstrap.get_mcp_manager_for_workspace = lambda _root: host_manager
+
+        callbacks: list[dict] = []
+
+        async def handler(payload: dict) -> dict:
+            owner = payload["_minicode_owner"]
+            resolved_session, resolved_owner = bootstrap._resolve_mcp_request_session(payload)
+            callbacks.append({
+                "session_id": owner.get("session_id"),
+                "conversation_id": owner.get("conversation_id"),
+                "tool_call_id": owner.get("tool_call_id"),
+                "bootstrap_resolved_session": getattr(resolved_session, "session_id", None),
+                "bootstrap_owner_conversation": resolved_owner.get("conversation_id"),
+            })
+            return {"action": "accept", "content": {"answer": "OWNED_ANSWER"}}
+
+        client = MCPClient(
+            "owned-peer",
+            command=sys.executable,
+            args=["-u", str(peer_script)],
+            workspace_root=tmp_path,
+            feature_flags=FeatureFlags({"mcp_elicitation": True}),
+            elicitation_handler=handler,
+        )
+        await client.connect()
+        mgr = SimpleNamespace(get_client=lambda _name: client, iter_connected_clients=lambda: [("owned-peer", client)])
+
+        res_ctx = ToolExecutionContext(
+            permission=PermissionContext(mode="bypass"),
+            session_id="resource-session",
+            conversation_id="resource-conversation",
+            tool_call_id="resource-read-call",
+            workspace_root=tmp_path,
+            run_context=RunContext(mcp_manager=host_manager),
+            metadata={"conversation_run_generation": res_claim.generation},
+        )
+        other_ctx = ToolExecutionContext(
+            permission=PermissionContext(mode="bypass"),
+            session_id="other-session",
+            conversation_id="unrelated-conversation",
+            tool_call_id="other-tool-call",
+            workspace_root=tmp_path,
+            run_context=RunContext(mcp_manager=host_manager),
+            metadata={"conversation_run_generation": other_claim.generation},
+        )
+
+        try:
+            # 1. Exclusive resource read/list/templates route to resource-session and verify AppBootstrap resolution.
+            read_res = await ReadMcpResourceTool(mgr).execute({"server": "owned-peer", "uri": "mem://a"}, res_ctx)
+            assert not read_res.is_error
+            list_res = await ListMcpResourcesTool(mgr).execute({"server": "owned-peer"}, res_ctx)
+            assert not list_res.is_error
+            tpl_res = await ListMcpResourceTemplatesTool(mgr).execute({"server": "owned-peer"}, res_ctx)
+            assert not tpl_res.is_error
+            assert len(callbacks) == 3
+            for item in callbacks:
+                assert item["session_id"] == "resource-session"
+                assert item["conversation_id"] == "resource-conversation"
+                assert item["tool_call_id"] == "resource-read-call"
+                assert item["bootstrap_resolved_session"] == "resource-session"
+
+            # 2. Concurrent owned resource + unrelated tool B on stdio (no related_request_id) must reject ambiguously, never borrow tool B.
+            callbacks.clear()
+            proxy = MCPToolProxy("owned-peer", MCPToolDef("wait_tool", "Wait", annotations={"readOnlyHint": True}), client)
+            tool_task = asyncio.create_task(proxy.execute({}, context=other_ctx))
+            await asyncio.sleep(0.03)
+            concurrent_read = await ReadMcpResourceTool(mgr).execute({"server": "owned-peer", "uri": "mem://b"}, res_ctx)
+            tool_result = await tool_task
+            assert not tool_result.is_error and "separate tool call complete" in tool_result.content
+            assert not concurrent_read.is_error
+            wire_box = json.loads(json.loads(concurrent_read.native_tool_output)["contents"][0]["text"])
+            assert wire_box["error"]["code"] == -32002
+            assert callbacks == []
+
+            # 3. Concurrent unowned resource (context=None) + unrelated tool B must ALSO never borrow tool B.
+            tool_task2 = asyncio.create_task(proxy.execute({}, context=other_ctx))
+            await asyncio.sleep(0.03)
+            unowned_read = await ReadMcpResourceTool(mgr).execute({"server": "owned-peer", "uri": "mem://c"}, None)
+            tool_result2 = await tool_task2
+            assert not tool_result2.is_error
+            wire_box2 = json.loads(json.loads(unowned_read.native_tool_output)["contents"][0]["text"])
+            assert wire_box2["error"]["code"] == -32002
+            assert callbacks == []
+
+            # 4. Per-request resource cancellation isolates only that resource and lets concurrent tool B succeed.
+            cancel_event = asyncio.Event()
+            cancel_ctx = ToolExecutionContext(
+                permission=PermissionContext(mode="bypass"),
+                session_id="resource-session",
+                conversation_id="resource-conversation",
+                tool_call_id="resource-cancel-call",
+                workspace_root=tmp_path,
+                run_context=RunContext(mcp_manager=host_manager),
+                cancel_event=cancel_event,
+                metadata={"conversation_run_generation": res_claim.generation},
+            )
+            tool_task3 = asyncio.create_task(proxy.execute({}, context=other_ctx))
+            res_task = asyncio.create_task(
+                ReadMcpResourceTool(mgr).execute({"server": "owned-peer", "uri": "mem://slow-cancel"}, cancel_ctx)
+            )
+            await asyncio.sleep(0.03)
+            cancel_event.set()
+            with pytest.raises(asyncio.CancelledError):
+                await res_task
+            tool_result3 = await tool_task3
+            assert not tool_result3.is_error and "separate tool call complete" in tool_result3.content
+        finally:
+            await client.close()
+            guards.end(res_claim)
+            guards.end(other_claim)
+
+        # 5. Transport carrying ServerMessageMetadata(related_request_id) routes concurrently to exact resource owner.
+        server_write, client_read = anyio.create_memory_object_stream[SessionMessage](8)
+        client_write, server_read = anyio.create_memory_object_stream[SessionMessage](8)
+        seen_owners: list[dict] = []
+
+        async def correlated_handler(payload: dict) -> dict:
+            seen_owners.append(dict(payload["_minicode_owner"]))
+            return {"action": "accept", "content": {"answer": "CORRELATED"}}
+
+        mem_client = MCPClient(
+            "correlated-peer",
+            feature_flags=FeatureFlags({"mcp_elicitation": True}),
+            elicitation_handler=correlated_handler,
+        )
+        async with _LifecycleClientSession(
+            client_read,
+            client_write,
+            transport_closed=asyncio.Event(),
+            cancellation_tasks=mem_client._active_request_tasks,
+            elicitation_callback=mem_client._sdk_elicitation_callback,
+        ) as sdk:
+            mem_client._session = sdk
+            mem_client._connected = True
+            t_req = asyncio.create_task(
+                mem_client.call_tool("wait_tool", {}, request_owner={"session_id": "other-session", "conversation_id": "c-other", "tool_call_id": "t-b"})
+            )
+            t_wire = await server_read.receive()
+            r_req = asyncio.create_task(
+                mem_client.read_resource_result("mem://correlated", request_owner={"session_id": "resource-session", "conversation_id": "c-res", "tool_call_id": "r-a"})
+            )
+            r_wire = await server_read.receive()
+
+            await server_write.send(
+                SessionMessage(
+                    message=types.JSONRPCMessage(
+                        types.JSONRPCRequest(
+                            jsonrpc="2.0",
+                            id="srv-elicit-1",
+                            method="elicitation/create",
+                            params={"mode": "form", "message": "Ask resource owner", "requestedSchema": {"type": "object", "properties": {}}},
+                        )
+                    ),
+                    metadata=ServerMessageMetadata(related_request_id=r_wire.message.root.id),
+                )
+            )
+            cb_reply = await server_read.receive()
+            assert cb_reply.message.root.id == "srv-elicit-1"
+            assert seen_owners == [{"session_id": "resource-session", "conversation_id": "c-res", "tool_call_id": "r-a"}]
+
+            await server_write.send(SessionMessage(types.JSONRPCMessage(types.JSONRPCResponse(jsonrpc="2.0", id=r_wire.message.root.id, result={"contents": []}))))
+            await server_write.send(SessionMessage(types.JSONRPCMessage(types.JSONRPCResponse(jsonrpc="2.0", id=t_wire.message.root.id, result={"content": []}))))
+            await r_req
+            await t_req
+            await server_read.aclose()
+        await server_write.aclose()
+
+    asyncio.run(run())

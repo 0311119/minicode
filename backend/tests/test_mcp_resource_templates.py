@@ -414,3 +414,130 @@ def test_mcp_resource_aggregation_is_concurrent_resilient_paged_and_cancellable(
             await task
 
     asyncio.run(run())
+
+
+def test_mcp_resource_cancel_and_timeout_late_reply_keeps_connection_reusable(tmp_path) -> None:
+    import anyio
+    from mcp.shared.message import SessionMessage
+    from mcp import types
+    from backend.mcp.client import _LifecycleClientSession
+
+    peer_script = tmp_path / "late_reply_peer.py"
+    peer_script.write_text(
+        '''import json, sys, threading, time
+trace_path = sys.argv[1]
+delay = float(sys.argv[2])
+lock = threading.Lock()
+
+def log(msg):
+    with lock:
+        with open(trace_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(msg) + "\\n")
+
+def handle(req):
+    method = req["method"]
+    if method == "initialize":
+        result = {"protocolVersion": req["params"]["protocolVersion"], "capabilities": {"tools": {}, "resources": {}}, "serverInfo": {"name": "late", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "echo", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}}]}
+    else:
+        time.sleep(delay)
+        if method == "resources/read":
+            result = {"contents": [{"uri": req["params"]["uri"], "mimeType": "text/plain", "text": "late-read"}]}
+        elif method == "resources/list":
+            result = {"resources": [{"uri": "mem://late", "name": "Late"}]}
+        elif method == "resources/templates/list":
+            result = {"resourceTemplates": [{"uriTemplate": "mem://late/{id}", "name": "LateTpl"}]}
+        elif method == "tools/call":
+            result = {"content": [{"type": "text", "text": "late-tool"}]}
+        else:
+            result = {}
+    try:
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+    except Exception:
+        pass
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    log(msg)
+    if "id" in msg and "method" in msg:
+        threading.Thread(target=handle, args=(msg,), daemon=True).start()
+''',
+        encoding="utf-8",
+    )
+
+    async def run() -> None:
+        for interruption in ("cancel", "timeout"):
+            for op in ("resources/read", "resources/list", "resources/templates/list", "tools/call"):
+                trace_file = tmp_path / f"trace-{interruption}-{op.replace('/', '-')}.jsonl"
+                client = MCPClient(
+                    "late-peer",
+                    command=sys.executable,
+                    args=["-u", str(peer_script), str(trace_file), "0.32"],
+                    workspace_root=tmp_path,
+                    request_timeout=0.12 if interruption == "timeout" else 2.0,
+                    tool_timeout=0.12 if interruption == "timeout" else 2.0,
+                )
+                await client.connect()
+                try:
+                    call = {
+                        "resources/read": lambda: client.read_resource_result("mem://late"),
+                        "resources/list": lambda: client.list_resources_result(),
+                        "resources/templates/list": lambda: client.list_resource_templates_result(),
+                        "tools/call": lambda: client.call_tool("echo", {}),
+                    }[op]
+                    task = asyncio.create_task(call())
+                    if interruption == "cancel":
+                        await asyncio.sleep(0.05)
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await task
+                    else:
+                        if op == "tools/call":
+                            res = await task
+                            assert res.is_error
+                        else:
+                            with pytest.raises((McpError, TimeoutError)):
+                                await task
+
+                    await asyncio.sleep(0.35)
+                    assert client.connected is True, (interruption, op)
+                    tools = await client.list_tools()
+                    assert [t.name for t in tools] == ["echo"]
+                    assert client._session is not None
+                    assert client._session._retired_request_ids == {}
+                    trace = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines()]
+                    assert any(entry.get("method") == "notifications/cancelled" for entry in trace), (interruption, op, trace)
+                finally:
+                    await client.close()
+
+        # Verify real transport/unknown-ID error still disconnects and retired map is strictly bounded.
+        client = MCPClient("unknown-id-disconnect")
+        server_write, client_read = anyio.create_memory_object_stream[SessionMessage](4)
+        client_write, server_read = anyio.create_memory_object_stream[SessionMessage](4)
+        transport_closed = asyncio.Event()
+        async with _LifecycleClientSession(
+            client_read,
+            client_write,
+            transport_closed=transport_closed,
+            cancellation_tasks=client._active_request_tasks,
+            message_handler=client._sdk_message_handler,
+        ) as session:
+            client._session = session
+            client._connected = True
+            for i in range(2100):
+                session._retire_request_id(f"req-{i}")
+            assert len(session._retired_request_ids) <= 2048
+            await server_write.send(
+                SessionMessage(
+                    types.JSONRPCMessage(
+                        types.JSONRPCResponse(jsonrpc="2.0", id="never-issued-id", result={})
+                    )
+                )
+            )
+            await asyncio.wait_for(transport_closed.wait(), 1.0)
+            assert client.connected is False
+            await server_read.aclose()
+        await server_write.aclose()
+
+    asyncio.run(run())

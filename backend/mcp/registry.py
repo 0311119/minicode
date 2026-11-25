@@ -30,7 +30,7 @@ from jsonschema.exceptions import SchemaError
 from jsonschema.validators import validator_for
 
 from backend.artifact.store import ArtifactStore
-from backend.mcp.client import MCPCallResult, MCPClient, MCPToolDef
+from backend.mcp.client import MCPCallResult, MCPClient, MCPToolDef, build_mcp_request_owner
 from backend.permissions.patterns import legacy_mcp_allow_aliases, mcp_policy_identity
 from backend.tools.base import (
     BaseTool,
@@ -153,16 +153,6 @@ class MCPToolProxy(BaseTool):
             f"mcp__{server_name}__{tool_def.name}", self.name,
         )))
         self.description = tool_def.description
-        properties = tool_def.input_schema.get("properties")
-        self.search_hint = " ".join(part for part in (
-            self.name, tool_def.name, server_name, tool_def.title or "", tool_def.description,
-            *sorted(properties if isinstance(properties, dict) else ()),
-        ) if part.strip())
-        # Keep the qualified protocol name for execution and policy matching,
-        # while projecting MCP calls the same way Codex does in its activity UI.
-        self.activity_kind = "mcpToolCall"
-        self.display_label = f"{server_name}.{tool_def.name}"
-
         # Map MCP annotations/_meta to local capability hints (Phase 3.2).
         ann = getattr(tool_def, "annotations", {}) or {}
         meta = getattr(tool_def, "meta", {}) or {}
@@ -177,6 +167,15 @@ class MCPToolProxy(BaseTool):
         self._connector_name: str | None = (
             raw_connector_name.strip() if isinstance(raw_connector_name, str) and raw_connector_name.strip() else None
         )
+        properties = tool_def.input_schema.get("properties")
+        self.search_hint = " ".join(part for part in (
+            self.name, tool_def.name, server_name, self._connector_name or "", tool_def.title or "", tool_def.description,
+            *sorted(properties if isinstance(properties, dict) else ()),
+        ) if part.strip())
+        # Keep the qualified protocol name for execution and policy matching,
+        # while projecting MCP calls the same way Codex does in its activity UI.
+        self.activity_kind = "mcpToolCall"
+        self.display_label = f"{server_name}.{tool_def.name}"
         self._destructive_hint = ann.get("destructiveHint")
         self._open_world_hint = ann.get("openWorldHint")
         self._read_only_hint = ann.get("readOnlyHint")
@@ -242,6 +241,10 @@ class MCPToolProxy(BaseTool):
     @property
     def server_name(self) -> str:
         return self._server_name
+
+    @property
+    def connector_name(self) -> str | None:
+        return self._connector_name
 
     def invocation_source(self) -> dict[str, Any]:
         """The registered invocation identity, before any MCP result exists."""
@@ -533,58 +536,13 @@ class MCPToolProxy(BaseTool):
         browser_invocation = None
 
         try:
-            request_owner = None
-            if context is not None:
-                metadata = getattr(context, "metadata", {}) or {}
-                run_context = getattr(context, "run_context", None)
-                request_owner = {
-                    "session_id": str(
-                        getattr(run_context, "mcp_owner_session_id", "")
-                        or getattr(context, "session_id", "")
-                        or ""
-                    ),
-                    "conversation_id": str(getattr(context, "conversation_id", "") or ""),
-                    "tool_call_id": str(getattr(context, "tool_call_id", "") or ""),
-                    "turn_id": str(getattr(context, "turn_id", "") or metadata.get("turn_id") or ""),
-                    "task_id": str(getattr(context, "task_id", "") or ""),
-                    "run_id": str(metadata.get("run_id") or ""),
-                    "conversation_run_generation": metadata.get(
-                        "conversation_run_generation"
-                    ),
-                    "mcp_manager": (
-                        self._manager or getattr(run_context, "mcp_manager", None)
-                    ),
-                    "hook_manager": (
-                        run_context.hook_manager
-                        if run_context is not None
-                        else None
-                    ),
-                    "rollout_budget": metadata.get("_rollout_budget"),
-                    "deadline_monotonic": getattr(context, "deadline_monotonic", None),
-                    # Server-initiated MCP requests inherit the exact tool-call
-                    # owner.  Keeping the cancellation object here lets sampling
-                    # and elicitation stop with the originating turn instead of
-                    # outliving a cancelled tool call in the shared MCP client.
-                    "cancel_event": getattr(context, "cancel_event", None),
-                    "elicitation_service": run_context.elicitations if run_context is not None else None,
-                    "permission_context_provider": (
-                        run_context.permission_context_provider
-                        if run_context is not None and run_context.permission_context_provider is not None
-                        else lambda: context.permission
-                    ),
-                    # The prepared call publishes its actual sandbox authority;
-                    # Never alone does not preapprove an MCP permission prompt.
-                    "mcp_permission_profile": (
-                        context.sandbox_policy.resolve(cwd=context.workspace_root)
-                        if self.environment_id == "local" and self._permission_scope is None
-                        and context.sandbox_policy is not None else None
-                    ),
-                    "mcp_permission_scope": self._permission_scope,
-                }
-                request_owner.update({key: metadata[key] for key in ("message_id",) if key in metadata})
-            if self._approval_config is not None:
-                from backend.mcp.manager import _mcp_tool_timeout_seconds
-                request_owner = {**(request_owner or {}), "mcp_tool_timeout_sec": _mcp_tool_timeout_seconds(self._approval_config)}
+            request_owner = build_mcp_request_owner(
+                context,
+                manager=self._manager,
+                approval_config=self._approval_config,
+                permission_scope=self._permission_scope,
+                environment_id=self.environment_id,
+            )
             from backend.mcp.cua_browser_invocation import cua_browser_invocation
 
             browser_invocation = cua_browser_invocation(self, client, context, args)

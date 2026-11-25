@@ -156,7 +156,7 @@ class ToolSearchTool(BaseTool):
                 spec = policy.project_tool_spec(tool_specs[runtime.name] if tool_specs is not None else registry.get_tool_spec(runtime.name))
                 if spec.exposure not in {"deferred", "deferred_model_only"} or not policy.is_available(spec):
                     continue
-                source = getattr(runtime, "server_name", None)
+                source = getattr(runtime, "connector_name", None) or getattr(runtime, "server_name", None)
                 if source is not None:
                     sources.setdefault(source, None)
         return self._description(sources)

@@ -81,6 +81,65 @@ def mcp_request_owner(owner: dict[str, Any]):
         _request_owner.reset(token)
 
 
+def build_mcp_request_owner(
+    context: Any | None,
+    *,
+    manager: Any | None = None,
+    approval_config: Any | None = None,
+    permission_scope: Any | None = None,
+    environment_id: str = "local",
+) -> dict[str, Any] | None:
+    """Capture turn, session, cancellation, and permission ownership for one MCP call."""
+    request_owner: dict[str, Any] | None = None
+    if context is not None:
+        metadata = getattr(context, "metadata", {}) or {}
+        run_context = getattr(context, "run_context", None)
+        resolved_manager = manager if manager is not None else getattr(run_context, "mcp_manager", None)
+        sandbox_policy = getattr(context, "sandbox_policy", None)
+        permission_provider = (
+            run_context.permission_context_provider
+            if run_context is not None and getattr(run_context, "permission_context_provider", None) is not None
+            else lambda: getattr(context, "permission", None)
+        )
+        request_owner = {
+            "session_id": str(
+                getattr(run_context, "mcp_owner_session_id", "")
+                or getattr(context, "session_id", "")
+                or ""
+            ),
+            "conversation_id": str(getattr(context, "conversation_id", "") or ""),
+            "tool_call_id": str(getattr(context, "tool_call_id", "") or ""),
+            "turn_id": str(getattr(context, "turn_id", "") or metadata.get("turn_id") or ""),
+            "task_id": str(getattr(context, "task_id", "") or ""),
+            "run_id": str(metadata.get("run_id") or ""),
+            "conversation_run_generation": metadata.get("conversation_run_generation"),
+            "mcp_manager": resolved_manager,
+            "hook_manager": run_context.hook_manager if run_context is not None else None,
+            "rollout_budget": metadata.get("_rollout_budget"),
+            "deadline_monotonic": getattr(context, "deadline_monotonic", None),
+            # Server-initiated MCP requests inherit the exact invoking request owner.
+            "cancel_event": getattr(context, "cancel_event", None),
+            "elicitation_service": run_context.elicitations if run_context is not None else None,
+            "permission_context_provider": permission_provider,
+            # Publish actual sandbox authority without preapproving interactive prompts on Never alone.
+            "mcp_permission_profile": (
+                sandbox_policy.resolve(cwd=getattr(context, "workspace_root", None))
+                if environment_id == "local" and permission_scope is None and sandbox_policy is not None
+                else None
+            ),
+            "mcp_permission_scope": permission_scope,
+        }
+        request_owner.update({key: metadata[key] for key in ("message_id",) if key in metadata})
+    if approval_config is not None:
+        from backend.mcp.manager import _mcp_tool_timeout_seconds
+
+        request_owner = {
+            **(request_owner or {}),
+            "mcp_tool_timeout_sec": _mcp_tool_timeout_seconds(approval_config),
+        }
+    return request_owner
+
+
 def _sanitize_tool_schema_descriptions(schema: Any) -> None:
     """Project prose only; schema constraints and data literals are wire values."""
     if isinstance(schema, list):
@@ -126,8 +185,25 @@ class _LifecycleClientSession(ClientSession):
         self._cancellation_tasks = cancellation_tasks
         self._initialization_timeout = initialization_timeout
         self._request_owners: dict[Any, dict[str, Any]] = {}
-        self._tool_request_tasks: dict[Any, asyncio.Task[Any]] = {}
-        self._cancelled_tool_request_ids: set[Any] = set()
+        self._inflight_request_tasks: dict[Any, asyncio.Task[Any]] = {}
+        self._retired_request_ids: dict[Any, float] = {}
+        self._cancelled_tool_request_ids = self._retired_request_ids
+
+    def _retire_request_id(self, request_id: Any) -> None:
+        normalized = self._normalize_request_id(request_id)
+        now = time.monotonic()
+        self._retired_request_ids.pop(normalized, None)
+        self._retired_request_ids[normalized] = now
+        if len(self._retired_request_ids) > 256:
+            expired = [
+                rid for rid, retired_at in self._retired_request_ids.items()
+                if now - retired_at > 300.0
+            ]
+            for rid in expired:
+                self._retired_request_ids.pop(rid, None)
+            while len(self._retired_request_ids) > 2048:
+                oldest = next(iter(self._retired_request_ids))
+                self._retired_request_ids.pop(oldest, None)
 
     async def send_request(self, request: Any, result_type: Any, *args: Any, **kwargs: Any) -> Any:
         if isinstance(request.root, types.InitializeRequest):
@@ -138,21 +214,30 @@ class _LifecycleClientSession(ClientSession):
             if self._initialization_timeout is not None:
                 kwargs["request_read_timeout_seconds"] = self._initialization_timeout
         request_id = self._request_id
-        tool_request = isinstance(request.root, types.CallToolRequest)
-        if tool_request:
-            self._tool_request_tasks[request_id] = asyncio.current_task()
+        normalized_id = self._normalize_request_id(request_id)
+        cancellable_request = not isinstance(request.root, types.InitializeRequest)
+        if cancellable_request:
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self._inflight_request_tasks[normalized_id] = current_task
         owner = _request_owner.get()
         if owner is not None:
-            self._request_owners[request_id] = owner
+            self._request_owners[normalized_id] = owner
         try:
             return await super().send_request(request, result_type, *args, **kwargs)
-        except asyncio.CancelledError:
-            if tool_request:
-                if request_id in self._tool_request_tasks:
-                    self._cancelled_tool_request_ids.add(request_id)
+        except BaseException as exc:
+            timed_out = _is_timeout_error(exc)
+            if cancellable_request and (isinstance(exc, asyncio.CancelledError) or timed_out):
+                if normalized_id in self._inflight_request_tasks:
+                    self._retire_request_id(normalized_id)
+                if timed_out:
+                    reason = "The MCP request timed out"
+                elif isinstance(request.root, types.CallToolRequest):
+                    reason = "The owning MCP tool invocation was cancelled"
+                else:
+                    reason = "The MCP request was cancelled"
                 notification = asyncio.create_task(self.send_notification(types.ClientNotification(types.CancelledNotification(
-                    params=types.CancelledNotificationParams(requestId=request_id,
-                        reason="The owning MCP tool invocation was cancelled")))))
+                    params=types.CancelledNotificationParams(requestId=request_id, reason=reason)))))
                 self._cancellation_tasks.add(notification)
 
                 def settled(completed: asyncio.Task[Any]) -> None:
@@ -167,25 +252,27 @@ class _LifecycleClientSession(ClientSession):
                 notification.add_done_callback(settled)
             raise
         finally:
-            self._request_owners.pop(request_id, None)
-            self._tool_request_tasks.pop(request_id, None)
+            self._request_owners.pop(normalized_id, None)
+            self._inflight_request_tasks.pop(normalized_id, None)
 
     async def _handle_response(self, message: SessionMessage) -> None:
         request_id = self._normalize_request_id(message.message.root.id)
-        owner = self._tool_request_tasks.get(request_id)
-        if request_id in self._cancelled_tool_request_ids or owner is not None and owner.cancelling():
+        owner = self._inflight_request_tasks.get(request_id)
+        if request_id in self._retired_request_ids or (owner is not None and owner.cancelling()):
             # A server may acknowledge cancellation or finish the original
             # request after its local SDK response stream has been retired.
-            self._cancelled_tool_request_ids.discard(request_id)
-            self._tool_request_tasks.pop(request_id, None)
+            self._retired_request_ids.pop(request_id, None)
+            self._inflight_request_tasks.pop(request_id, None)
             return
         await super()._handle_response(message)
 
     async def _received_request(self, responder: Any) -> None:
         metadata = responder.message_metadata
-        correlated = (True, self._request_owners.get(metadata.related_request_id)) if (
-            isinstance(metadata, ServerMessageMetadata) and metadata.related_request_id is not None
-        ) else None
+        correlated = (
+            (True, self._request_owners.get(self._normalize_request_id(metadata.related_request_id)))
+            if isinstance(metadata, ServerMessageMetadata) and metadata.related_request_id is not None
+            else None
+        )
         token = _callback_owner.set(correlated)
         try:
             await super()._received_request(responder)
@@ -1226,39 +1313,117 @@ class MCPClient:
     def _tool_error(message: str) -> MCPCallResult:
         return MCPCallResult(content=[{"type": "text", "text": message}], is_error=True)
 
-    async def list_resources(self) -> list[MCPResourceDef]:
+    async def _run_owned_resource_request(
+        self,
+        operation_label: str,
+        operation: Callable[[], Awaitable[Any]],
+        *,
+        request_owner: dict[str, Any] | None = None,
+    ) -> Any:
+        effective_owner = request_owner if request_owner is not None else _request_owner.get()
+        owner_key = next(self._tool_owner_seq)
+        self._active_tool_request_owners[owner_key] = dict(effective_owner or {})
+        owner_token = _request_owner.set(dict(effective_owner) if effective_owner else None)
+        cancel_event = (
+            effective_owner.get("cancel_event")
+            if isinstance(effective_owner, dict)
+            else None
+        )
+        request_task: asyncio.Task[Any] | None = None
+        cancel_task: asyncio.Task[bool] | None = None
+        try:
+            if isinstance(cancel_event, asyncio.Event):
+                request_task = asyncio.create_task(operation())
+                self._active_request_tasks.add(request_task)
+                if effective_owner is not None and effective_owner.get("mcp_app_invocation_id"):
+                    self._app_request_tasks.add(request_task)
+                    request_task.add_done_callback(self._app_request_tasks.discard)
+                request_task.add_done_callback(self._active_request_tasks.discard)
+                request_task.add_done_callback(lambda _task: self._active_tool_request_owners.pop(owner_key, None))
+                cancel_task = asyncio.create_task(cancel_event.wait())
+                done, _ = await asyncio.wait(
+                    {request_task, cancel_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if cancel_task in done and cancel_event.is_set():
+                    await cancel_and_drain(
+                        [request_task],
+                        timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+                        label=f"MCP resource request {self.server_name}/{operation_label}",
+                    )
+                    raise asyncio.CancelledError
+                return request_task.result()
+            return await operation()
+        finally:
+            _request_owner.reset(owner_token)
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
+                await asyncio.gather(cancel_task, return_exceptions=True)
+            if request_task is None or request_task.done():
+                self._active_tool_request_owners.pop(owner_key, None)
+            elif not request_task.done():
+                await cancel_and_drain(
+                    [request_task],
+                    timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+                    label=f"MCP resource request {self.server_name}/{operation_label}",
+                )
+                self._active_tool_request_owners.pop(owner_key, None)
+
+    async def list_resources(self, *, request_owner: dict[str, Any] | None = None) -> list[MCPResourceDef]:
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return []
-        return self._parse_resources(await self._paged("resources/list", "resources"))
+        items = await self._run_owned_resource_request(
+            "resources/list",
+            lambda: self._paged("resources/list", "resources"),
+            request_owner=request_owner,
+        )
+        return self._parse_resources(items)
 
     async def list_resources_page(
-        self, cursor: str | None = None,
+        self, cursor: str | None = None, *, request_owner: dict[str, Any] | None = None,
     ) -> tuple[list[MCPResourceDef], str | None]:
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return [], None
-        items, next_cursor, _ = await self._page("resources/list", "resources", cursor)
+        items, next_cursor, _ = await self._run_owned_resource_request(
+            "resources/list",
+            lambda: self._page("resources/list", "resources", cursor),
+            request_owner=request_owner,
+        )
         return self._parse_resources(items), next_cursor
 
-    async def list_resources_result(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_resources_result(
+        self, cursor: str | None = None, *, request_owner: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return {"resources": []}
-        result = await self._request("resources/list", {"cursor": cursor} if cursor is not None else None)
+        result = await self._run_owned_resource_request(
+            "resources/list",
+            lambda: self._request("resources/list", {"cursor": cursor} if cursor is not None else None),
+            request_owner=request_owner,
+        )
         self._parse_resources(result["resources"])
         return result
 
-    async def list_all_resource_items(self, *, templates: bool = False) -> list[dict[str, Any]]:
+    async def list_all_resource_items(
+        self, *, templates: bool = False, request_owner: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return []
-        result = await self._paged("resources/templates/list" if templates else "resources/list",
-            "resourceTemplates" if templates else "resources")
+        method = "resources/templates/list" if templates else "resources/list"
+        result_key = "resourceTemplates" if templates else "resources"
+        result = await self._run_owned_resource_request(
+            method,
+            lambda: self._paged(method, result_key),
+            request_owner=request_owner,
+        )
         if templates:
             self._parse_resource_templates(result)
         else:
@@ -1283,31 +1448,46 @@ class MCPClient:
             )
         return resources
 
-    async def list_resource_templates(self) -> list[MCPResourceTemplateDef]:
+    async def list_resource_templates(
+        self, *, request_owner: dict[str, Any] | None = None,
+    ) -> list[MCPResourceTemplateDef]:
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return []
-        return self._parse_resource_templates(
-            await self._paged("resources/templates/list", "resourceTemplates")
+        items = await self._run_owned_resource_request(
+            "resources/templates/list",
+            lambda: self._paged("resources/templates/list", "resourceTemplates"),
+            request_owner=request_owner,
         )
+        return self._parse_resource_templates(items)
 
     async def list_resource_templates_page(
-        self, cursor: str | None = None,
+        self, cursor: str | None = None, *, request_owner: dict[str, Any] | None = None,
     ) -> tuple[list[MCPResourceTemplateDef], str | None]:
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return [], None
-        items, next_cursor, _ = await self._page("resources/templates/list", "resourceTemplates", cursor)
+        items, next_cursor, _ = await self._run_owned_resource_request(
+            "resources/templates/list",
+            lambda: self._page("resources/templates/list", "resourceTemplates", cursor),
+            request_owner=request_owner,
+        )
         return self._parse_resource_templates(items), next_cursor
 
-    async def list_resource_templates_result(self, cursor: str | None = None) -> dict[str, Any]:
+    async def list_resource_templates_result(
+        self, cursor: str | None = None, *, request_owner: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
         if not self._server_capabilities.resources:
             return {"resourceTemplates": []}
-        result = await self._request("resources/templates/list", {"cursor": cursor} if cursor is not None else None)
+        result = await self._run_owned_resource_request(
+            "resources/templates/list",
+            lambda: self._request("resources/templates/list", {"cursor": cursor} if cursor is not None else None),
+            request_owner=request_owner,
+        )
         self._parse_resource_templates(result["resourceTemplates"])
         return result
 
@@ -1331,14 +1511,22 @@ class MCPClient:
             )
         return templates
 
-    async def read_resource(self, uri: str) -> list[dict[str, Any]]:
-        result = await self.read_resource_result(uri)
+    async def read_resource(
+        self, uri: str, *, request_owner: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        result = await self.read_resource_result(uri, request_owner=request_owner)
         return [content for content in result.get("contents", []) if isinstance(content, dict)]
 
-    async def read_resource_result(self, uri: str) -> dict[str, Any]:
+    async def read_resource_result(
+        self, uri: str, *, request_owner: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if not self._connected:
             raise ConnectionError(f"MCP server '{self.server_name}' is not connected")
-        return await self._request("resources/read", {"uri": uri})
+        return await self._run_owned_resource_request(
+            "resources/read",
+            lambda: self._request("resources/read", {"uri": uri}),
+            request_owner=request_owner,
+        )
 
     async def subscribe_resource(self, uri: str) -> bool:
         if not self._connected or not self._server_capabilities.resources_subscribe:
