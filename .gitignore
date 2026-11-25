@@ -210,3 +210,6 @@ desktop/appshot-runtime/
 .DS_Store
 /.claude/worktrees/
 /frontend/output/
+
+# Local macOS arm64 network proxy runtime binary (keep locally, do not track in GitHub)
+/backend/network/resources/aarch64-apple-darwin/minicode-network
