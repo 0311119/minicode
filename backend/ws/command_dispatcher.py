@@ -25,7 +25,12 @@ from backend.ws.conversation_errors import emit_conversation_not_found
 from backend.ws.event_outbox import DurableResultDelivery, EventOutbox, capture_durable_results
 from backend.ws.conversation_stream import bind_response_origin
 from backend.ws.lifecycle_scope import bind_command_lifecycle_prefix
-from backend.ws.utils import normalize_attachment_payloads, normalize_permission_mode, normalize_user_input_metadata
+from backend.ws.utils import (
+    find_steer_configuration_mismatch,
+    normalize_attachment_payloads,
+    normalize_permission_mode,
+    normalize_user_input_metadata,
+)
 from backend.ws.turn_settings import PreparedTurnSettings
 from backend.agent.conversation_query_guard import ConversationTransition, conversation_query_guards
 
@@ -2275,30 +2280,16 @@ class SessionCommandDispatcher:
                         streaming_behavior = "follow_up"
                     if streaming_behavior == "steer":
                         stream_state = self._session._conversation_streams[target_conversation_id]
-                        changed_setting = ""
-                        if requested_agent_mode is not None and requested_agent_mode != stream_state.get("agent_mode"):
-                            changed_setting = "agent_mode"
-                        elif requested_permission_mode is not None and requested_permission_mode != accepted_conversation.permission_mode:
-                            changed_setting = "permission_mode"
-                        elif requested_workspace_root:
-                            from backend.services.workspace_service import parse_user_message_workspace_request, workspace_path_needs_activation
-
-                            if requested_workspace_root.startswith("file:"):
-                                from backend.services.workspace_service import conversation_execution_path
-                                from backend.workspace.executor_paths import ExecutorPath
-
-                                current_workspace = conversation_execution_path(accepted_conversation)
-                                if (not current_workspace.startswith("file:")
-                                        or ExecutorPath.parse(requested_workspace_root) != ExecutorPath.parse(current_workspace)):
-                                    changed_setting = "workspace_root"
-                            else:
-                                workspace_request = parse_user_message_workspace_request(
-                                    requested_workspace_root, conversation_id=target_conversation_id,
-                                )
-                                current_workspace = self._session.session_lifecycle.workspace_root_for_conversation(accepted_conversation)
-                                if (workspace_request.error_event is not None or current_workspace is None
-                                        or workspace_path_needs_activation(workspace_request.project_path, current_workspace)):
-                                    changed_setting = "workspace_root"
+                        changed_setting = find_steer_configuration_mismatch(
+                            self._session,
+                            target_conversation_id,
+                            command.data,
+                            stream_state=stream_state,
+                            accepted_conversation=accepted_conversation,
+                            requested_agent_mode=requested_agent_mode,
+                            requested_permission_mode=requested_permission_mode,
+                            requested_workspace_root=requested_workspace_root,
+                        )
                         if changed_setting:
                             await self._reject_steer(command, {
                                 "conversation_id": target_conversation_id, "expected_turn_id": expected_turn_id,

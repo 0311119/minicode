@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -400,3 +402,447 @@ async def test_official_agent_steer_degrades_to_fifo_followup_queue(windows):
     assert queue_steer_result["level"] == "error"
     assert "不支持中途引导" in queue_steer_result["message"]
     assert len(owner.run_manager.queued_user_messages(conversation.id)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mismatch_field", ["permission_mode", "agent_mode", "workspace_root"])
+async def test_queue_steer_rejects_execution_setting_mismatches_and_allows_matching_settings(
+    tmp_path, monkeypatch, mismatch_field
+):
+    from backend.llm.base import StreamEvent, StreamEventType, ToolCallEvent, UsageInfo
+    from backend.tests.test_user_input_presentation_chain import session_for
+    from backend.tools.base import BaseTool, ToolResult, ToolSchema
+
+    session, conversation, adapter = session_for(tmp_path, monkeypatch)
+    (tmp_path / "workspace/.git").mkdir()
+    other_workspace = tmp_path / "other-workspace"
+    (other_workspace / ".git").mkdir(parents=True)
+    attachment_workspace = str(other_workspace if mismatch_field == "workspace_root" else tmp_path / "workspace")
+    attachment_id = f"att_steer_{mismatch_field}"
+    session.attachment_store.save(
+        artifact_id=attachment_id,
+        content="Preserved attachment text",
+        metadata={
+            "file_name": "steer-note.txt",
+            "kind": "document",
+            "conversation_id": conversation.id,
+            "workspace_root": attachment_workspace,
+        },
+    )
+    attachment_ref = {
+        "artifact_id": attachment_id,
+        "file_name": "steer-note.txt",
+        "kind": "document",
+    }
+    entered, release = asyncio.Event(), asyncio.Event()
+    tools_seen: list[dict[str, str]] = []
+
+    class Gate(BaseTool):
+        name = "steer_gate"
+        read_only = True
+
+        def get_schema(self):
+            return ToolSchema(self.name, "Hold running turn", {"type": "object", "properties": {}})
+
+        async def execute(self, args, context=None):
+            tools_seen.append({"phase": "gate", "permission": context.permission.mode})
+            entered.set()
+            await release.wait()
+            return ToolResult("GATE_DONE")
+
+    class Observe(BaseTool):
+        name = "steer_observe"
+        read_only = True
+
+        def get_schema(self):
+            return ToolSchema(self.name, "Observe active settings", {"type": "object", "properties": {}})
+
+        async def execute(self, args, context=None):
+            tools_seen.append({
+                "phase": "observe",
+                "permission": context.permission.mode,
+                "agent_mode": str((session._conversation_streams.get(conversation.id) or {}).get("agent_mode") or ""),
+            })
+            return ToolResult("OBSERVE_DONE")
+
+    session.tool_registry.register(Gate())
+    session.tool_registry.register(Observe())
+    recorded_requests: list[list[dict[str, Any]]] = []
+
+    async def stream_with_followup(messages, tools=None, metadata=None):
+        recorded_requests.append([
+            {"role": item.role, "content": item.content}
+            for item in messages
+        ])
+        idx = len(recorded_requests)
+        if idx == 1:
+            yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=[ToolCallEvent("gate-1", "steer_gate", {})])
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls", usage=UsageInfo())
+        elif idx == 2:
+            yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=[ToolCallEvent("obs-1", "steer_observe", {})])
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls", usage=UsageInfo())
+        elif idx == 3:
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="RUNNING_TURN_DONE", phase="final_answer")
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="completed", usage=UsageInfo())
+        elif idx == 4:
+            yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=[ToolCallEvent("obs-2", "steer_observe", {})])
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls", usage=UsageInfo())
+        else:
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="NEXT_TURN_DONE", phase="final_answer")
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="completed", usage=UsageInfo())
+
+    monkeypatch.setattr(adapter, "stream_chat", stream_with_followup)
+
+    async def dispatch(kind, data):
+        await session.command_dispatcher._dispatch_client_command(
+            UserCommand(kind, {"conversation_id": conversation.id, **data}),
+            session.connection_generation,
+        )
+        await session.event_outbox.drain_delivery()
+
+    mismatch_values = {
+        "permission_mode": "confirm",
+        "agent_mode": "plan",
+        "workspace_root": str(other_workspace),
+    }
+
+    try:
+        await dispatch("user_message", {
+            "content": "INITIAL_TURN",
+            "client_command_id": "cmd-init",
+            "user_message_id": "u-init",
+            "assistant_message_id": "a-init",
+            "permission_mode": "bypass",
+            "agent_mode": "build",
+        })
+        await asyncio.wait_for(entered.wait(), 15)
+        turn_id = session._conversation_streams[conversation.id]["turn_id"]
+
+        await dispatch("user_message", {
+            "content": "MISMATCHED_QUEUED_PROMPT",
+            "client_command_id": "cmd-mismatch",
+            "user_message_id": "u-mismatch",
+            "assistant_message_id": "a-mismatch",
+            "streaming_behavior": "follow_up",
+            "attachments": [attachment_ref],
+            mismatch_field: mismatch_values[mismatch_field],
+        })
+        await dispatch("user_message", {
+            "content": "MATCHING_QUEUED_PROMPT",
+            "client_command_id": "cmd-match",
+            "user_message_id": "u-match",
+            "assistant_message_id": "a-match",
+            "streaming_behavior": "follow_up",
+            "permission_mode": "bypass",
+            **({"agent_mode": "build"} if mismatch_field != "agent_mode" else {}),
+        })
+
+        await dispatch("user_message.queue.steer", {
+            "message_id": "a-mismatch",
+            "expected_turn_id": turn_id,
+            "client_command_id": "cmd-steer-mismatch",
+        })
+        mismatch_result = next(
+            x for x in session.ws.messages
+            if x.get("type") == "command.result" and x.get("client_command_id") == "cmd-steer-mismatch"
+        )
+        assert mismatch_result["level"] == "error"
+        assert mismatch_result["data"]["reason"] == "steer_configuration_mismatch"
+        assert mismatch_result["data"]["field"] == mismatch_field
+        assert mismatch_result["data"]["admitted"] is False
+        assert mismatch_result["data"]["queued"] is True
+
+        queued_after_reject = session.run_manager.queued_user_messages(conversation.id)
+        assert [c.data["assistant_message_id"] for c in queued_after_reject] == ["a-mismatch", "a-match"]
+        assert queued_after_reject[0].data["content"] == "MISMATCHED_QUEUED_PROMPT"
+        assert [a["artifact_id"] for a in queued_after_reject[0].data["attachments"]] == [attachment_id]
+
+        await dispatch("user_message.queue.steer", {
+            "message_id": "a-match",
+            "expected_turn_id": turn_id,
+            "client_command_id": "cmd-steer-match",
+        })
+        match_result = next(
+            x for x in session.ws.messages
+            if x.get("type") == "command.result" and x.get("client_command_id") == "cmd-steer-match"
+        )
+        assert match_result["level"] == "success"
+        queued_after_match = session.run_manager.queued_user_messages(conversation.id)
+        assert [c.data["assistant_message_id"] for c in queued_after_match] == ["a-mismatch"]
+
+        release.set()
+        async with asyncio.timeout(25):
+            while (
+                session.running_agent_task_for(conversation.id) is not None
+                or session.run_manager.queued_user_messages(conversation.id)
+                or session.run_manager.is_queue_dispatching(conversation.id)
+                or session.run_manager.has_pending_lifecycle_cleanup(conversation.id)
+                or session.execution_cleanup_tasks
+            ):
+                await asyncio.sleep(0.01)
+        await session.event_outbox.drain_delivery()
+        await session.event_outbox.drain_persistence()
+
+        running_turn_req = json.dumps(recorded_requests[1], ensure_ascii=False)
+        assert "MATCHING_QUEUED_PROMPT" in running_turn_req
+        assert "MISMATCHED_QUEUED_PROMPT" not in running_turn_req
+        assert tools_seen[1]["permission"] == "bypass"
+        saved = session.conversation_repo.get_conversation(conversation.id)
+        if mismatch_field == "workspace_root":
+            assert len(recorded_requests) == 3
+            assert saved.workspace_root == conversation.workspace_root and saved.execution_cwd == str(tmp_path / "workspace")
+            assert any(
+                x.get("error_code") == "workspace_owner_mismatch"
+                for x in session.ws.messages
+            )
+        else:
+            assert len(recorded_requests) == 5
+            next_turn_req = json.dumps(recorded_requests[3], ensure_ascii=False)
+            assert "MISMATCHED_QUEUED_PROMPT" in next_turn_req
+            assert "Preserved attachment text" in next_turn_req
+            if mismatch_field == "permission_mode":
+                assert tools_seen[2]["permission"] == "confirm"
+                assert saved.permission_mode == "confirm"
+            else:
+                assert saved.agent_mode == "plan"
+                assert tools_seen[1]["agent_mode"] == "build"
+                assert tools_seen[2]["agent_mode"] == "plan"
+        assert sum(
+            1 for req in recorded_requests
+            if any(m["role"] == "user" and "MATCHING_QUEUED_PROMPT" in m["content"] for m in req)
+        ) >= 1
+    finally:
+        release.set()
+        await session.session_lifecycle.shutdown(reason="test-queue-steer-settings-cleanup")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queue_path", ["follow_up", "queue_add"])
+async def test_queue_steer_rejects_untrusted_app_context_and_preserves_reviewed_app_context(
+    tmp_path, monkeypatch, queue_path
+):
+    from backend.llm.base import StreamEvent, StreamEventType, ToolCallEvent, UsageInfo
+    from backend.tests.test_user_input_presentation_chain import session_for
+    from backend.tools.base import BaseTool, ToolResult, ToolSchema
+
+    session, owner, adapter = session_for(tmp_path, monkeypatch)
+    (tmp_path / "workspace/.git").mkdir()
+    other = session.conversation_repo.create_conversation(
+        title="foreground other",
+        workspace_root=str(tmp_path / "workspace"),
+        memory_mode="none",
+        permission_mode="bypass",
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Gate(BaseTool):
+        name = "app_gate"
+        read_only = True
+
+        def get_schema(self):
+            return ToolSchema(self.name, "Hold running turn", {"type": "object", "properties": {}})
+
+        async def execute(self, args, context=None):
+            entered.set()
+            await release.wait()
+            return ToolResult("APP_GATE_DONE")
+
+    session.tool_registry.register(Gate())
+    recorded_requests: list[list[dict[str, Any]]] = []
+
+    async def stream(messages, tools=None, metadata=None):
+        recorded_requests.append([
+            {
+                "role": item.role,
+                "content": item.content,
+                "provider_items": item.provider_items,
+                "native_tool_output": item.native_tool_output,
+                "content_metadata": item.content_metadata,
+            }
+            for item in messages
+        ])
+        idx = len(recorded_requests)
+        if idx == 1:
+            yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=[ToolCallEvent("gate-app", "app_gate", {})])
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls", usage=UsageInfo())
+        elif idx == 2:
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="TURN_1_DONE", phase="final_answer")
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="completed", usage=UsageInfo())
+        else:
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="TURN_2_DONE", phase="final_answer")
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="completed", usage=UsageInfo())
+
+    monkeypatch.setattr(adapter, "stream_chat", stream)
+
+    async def dispatch(kind, data, *, conversation_id=owner.id):
+        await session.command_dispatcher._dispatch_client_command(
+            UserCommand(kind, {"conversation_id": conversation_id, **data}),
+            session.connection_generation,
+        )
+        await session.event_outbox.drain_delivery()
+
+    untrusted_payload = {
+        "content": "USER_VISIBLE_UNTRUSTED",
+        "user_message_id": "u-app-untrusted",
+        "assistant_message_id": "a-app-untrusted",
+        "untrusted_app_message": {
+            "source": "visualization",
+            "sourceId": str(tmp_path / "workspace/chart.html"),
+            "text": "APP_GESTURE_SENTINEL",
+            "structuredContent": {"selected": "APP_SELECTED_SENTINEL"},
+        },
+        "mcp_app_model_context_attachments": [
+            {
+                "id": "audit-context",
+                "untrusted": True,
+                "kind": "context",
+                "sourceName": "Selected chart",
+                "text": "APP_CONTEXT_SENTINEL",
+                "imageAttachments": [],
+                "structuredContent": {"selected": "APP_ATTACHMENT_SENTINEL"},
+            }
+        ],
+    }
+    reviewed_payload = {
+        "content": "USER_VISIBLE_REVIEWED",
+        "user_message_id": "u-app-reviewed",
+        "assistant_message_id": "a-app-reviewed",
+        "mcp_app_model_context_attachments": [
+            {
+                "id": "reviewed-note",
+                "untrusted": False,
+                "kind": "message",
+                "sourceName": "Reviewed Note",
+                "text": "REVIEWED_ATTACHMENT_SENTINEL",
+                "imageAttachments": [],
+            }
+        ],
+    }
+    passive_payload = {
+        "content": "USER_VISIBLE_PASSIVE",
+        "user_message_id": "u-passive",
+        "assistant_message_id": "a-passive",
+        "message_id": "a-passive",
+        "passive_context": {
+            "key": "passive-key",
+            "items": [
+                {"type": "function_call", "name": "untrusted_input", "call_id": "p-call-1", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "p-call-1", "output": [{"type": "input_text", "text": "PASSIVE_SENTINEL"}]},
+            ],
+        },
+    }
+
+    try:
+        await dispatch("user_message", {
+            "content": "INITIAL_APP_TURN",
+            "client_command_id": "cmd-app-init",
+            "user_message_id": "u-init",
+            "assistant_message_id": "a-init",
+            "permission_mode": "bypass",
+            "agent_mode": "build",
+        })
+        await asyncio.wait_for(entered.wait(), 15)
+        turn_id = session._conversation_streams[owner.id]["turn_id"]
+
+        if queue_path == "follow_up":
+            await dispatch("user_message", {**untrusted_payload, "client_command_id": "q-untrusted", "streaming_behavior": "follow_up"})
+            await dispatch("user_message", {**reviewed_payload, "client_command_id": "q-reviewed", "streaming_behavior": "follow_up"})
+        else:
+            await dispatch("user_message.queue.add", {**untrusted_payload, "client_command_id": "q-untrusted", "message_id": "a-app-untrusted"})
+            await dispatch("user_message.queue.add", {**reviewed_payload, "client_command_id": "q-reviewed", "message_id": "a-app-reviewed"})
+        await dispatch("user_message.queue.add", {**passive_payload, "client_command_id": "q-passive"})
+
+        session.active_conversation_id = other.id
+
+        await dispatch("user_message.queue.steer", {
+            "message_id": "a-app-untrusted",
+            "expected_turn_id": turn_id,
+            "client_command_id": "steer-untrusted",
+        })
+        untrusted_res = next(
+            x for x in session.ws.messages
+            if x.get("type") == "command.result" and x.get("client_command_id") == "steer-untrusted"
+        )
+        assert untrusted_res["level"] == "error"
+        assert untrusted_res["data"]["reason"] == "app_context_requires_idle_turn"
+        assert untrusted_res["data"]["admitted"] is False and untrusted_res["data"]["queued"] is True
+
+        await dispatch("user_message.queue.steer", {
+            "message_id": "a-passive",
+            "expected_turn_id": turn_id,
+            "client_command_id": "steer-passive",
+        })
+        passive_res = next(
+            x for x in session.ws.messages
+            if x.get("type") == "command.result" and x.get("client_command_id") == "steer-passive"
+        )
+        assert passive_res["level"] == "error"
+        assert passive_res["data"]["reason"] == "app_context_requires_idle_turn"
+        await dispatch("user_message.queue.cancel", {"message_id": "a-passive", "client_command_id": "cancel-passive"})
+
+        assert [c.data["assistant_message_id"] for c in session.run_manager.queued_user_messages(owner.id)] == [
+            "a-app-untrusted",
+            "a-app-reviewed",
+        ]
+
+        await dispatch("user_message.queue.steer", {
+            "message_id": "a-app-reviewed",
+            "expected_turn_id": turn_id,
+            "client_command_id": "steer-reviewed",
+        })
+        reviewed_res = next(
+            x for x in session.ws.messages
+            if x.get("type") == "command.result" and x.get("client_command_id") == "steer-reviewed"
+        )
+        assert reviewed_res["level"] == "success"
+        assert [c.data["assistant_message_id"] for c in session.run_manager.queued_user_messages(owner.id)] == [
+            "a-app-untrusted",
+        ]
+
+        release.set()
+        async with asyncio.timeout(25):
+            while (
+                session.running_agent_task_for(owner.id) is not None
+                or session.run_manager.queued_user_messages(owner.id)
+                or session.run_manager.is_queue_dispatching(owner.id)
+                or session.run_manager.has_pending_lifecycle_cleanup(owner.id)
+                or session.execution_cleanup_tasks
+            ):
+                await asyncio.sleep(0.01)
+        await session.event_outbox.drain_delivery()
+        await session.event_outbox.drain_persistence()
+
+        assert len(recorded_requests) == 3
+        turn1_next = json.dumps(recorded_requests[1], ensure_ascii=False)
+        assert "# MCP app context:" in turn1_next
+        assert "REVIEWED_ATTACHMENT_SENTINEL" in turn1_next
+        assert "USER_VISIBLE_REVIEWED" in turn1_next
+        assert "APP_GESTURE_SENTINEL" not in turn1_next
+
+        turn2_req = json.dumps(recorded_requests[2], ensure_ascii=False)
+        assert "Respond to the user input in the context of our conversation." in turn2_req
+        for sentinel in (
+            "APP_GESTURE_SENTINEL",
+            "APP_SELECTED_SENTINEL",
+            "APP_CONTEXT_SENTINEL",
+            "APP_ATTACHMENT_SENTINEL",
+        ):
+            assert sentinel in turn2_req
+        untrusted_outputs = [
+            m for m in recorded_requests[2]
+            if m["role"] == "tool" and m.get("native_tool_output")
+            and "APP_GESTURE_SENTINEL" in json.dumps(m["native_tool_output"], ensure_ascii=False)
+        ]
+        assert len(untrusted_outputs) == 1
+
+        saved_owner = session.conversation_repo.get_conversation(owner.id)
+        saved_other = session.conversation_repo.get_conversation(other.id)
+        untrusted_user_msg = next(m for m in saved_owner.transcript if m.get("id") == "u-app-untrusted")
+        assert untrusted_user_msg["content"] == "USER_VISIBLE_UNTRUSTED"
+        reviewed_user_msg = next(m for m in saved_owner.transcript if m.get("id") == "u-app-reviewed")
+        assert reviewed_user_msg["content"] == "USER_VISIBLE_REVIEWED"
+        assert saved_other.transcript == []
+        assert session.active_conversation_id == other.id
+    finally:
+        release.set()
+        await session.session_lifecycle.shutdown(reason="test-queue-steer-app-cleanup")

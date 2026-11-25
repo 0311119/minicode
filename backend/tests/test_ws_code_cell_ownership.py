@@ -309,3 +309,248 @@ async def test_active_cell_trailing_stdout_flushes_while_process_and_parent_wait
             await asyncio.wait_for(asyncio.shield(cell.task), 5)
             parent_release.set()
             await asyncio.wait_for(task, 5)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_for_old_cell", [False, True])
+async def test_user_stop_on_later_turn_cancels_previous_turn_cells_without_affecting_other_threads_or_stale_stop(
+    tmp_path, monkeypatch, wait_for_old_cell
+):
+    from backend.conversations.repository import ConversationRepository
+    from backend.tests import test_ws_code_cell_ownership as ownership
+    from backend.tools.file_tools import WriteFileTool
+    from backend.ws.handlers.misc import handle_interrupt_command
+
+    monkeypatch.setenv("MINICODE_STATE_ROOT", str(tmp_path / "state"))
+    make_session = ownership.session_for
+
+    def with_files(*args):
+        session, conversation, adapter = make_session(*args)
+        (tmp_path / "workspace/.git").mkdir(exist_ok=True)
+        session.conversation_repo.update_permission_mode(conversation.id, "bypass")
+        session.permission_context = session.permission_checker.build_context(mode="bypass", sandbox_mode="danger-full-access")
+        session.tool_registry.register(WriteFileTool())
+        return session, conversation, adapter
+
+    monkeypatch.setattr(ownership, "session_for", with_files)
+    original_stream = ownership.CellModel.stream_chat
+
+    async def write_after_process(self, messages, tools=None, metadata=None):
+        if self.step == 0:
+            self.step += 1
+            yield StreamEvent(StreamEventType.TOOL_CALL, tool_calls=[ToolCallEvent("start-cell", "tool_exec", {
+                "code": "text('yielded'); await tools.held_process({}); text((await tools.write_file({file_path:'written-after-stop.txt',content:'effect after user stop'})).content);",
+                "yield_time_ms": 1,
+            })])
+            yield StreamEvent(StreamEventType.DONE, finish_reason="tool_calls")
+        else:
+            async for event in original_stream(self, messages, tools=tools, metadata=metadata):
+                yield event
+
+    monkeypatch.setattr(ownership.CellModel, "stream_chat", write_after_process)
+    async with ownership.ws_cell(tmp_path, monkeypatch) as (session, conversation, model, tool, store, cell):
+        other_conv = session.conversation_repo.create_conversation(
+            title="unrelated thread",
+            workspace_root=str(tmp_path / "workspace"),
+            memory_mode="none",
+            permission_mode="bypass",
+        )
+        other_store = session.conversation_runtime.code_store_for(other_conv.id)
+        other_running = asyncio.Event()
+        other_release = asyncio.Event()
+
+        async def other_cell_worker():
+            other_running.set()
+            await other_release.wait()
+
+        other_task = asyncio.create_task(other_cell_worker(), name="other-conv-cell")
+        other_store.cells["other-cell"] = type(cell)(
+            id="other-cell",
+            parent=cell.parent,
+            code="// unrelated thread",
+            allowed_names=frozenset(),
+            catalog=[],
+            registry=cell.registry,
+            policy=cell.policy,
+            task=other_task,
+        )
+        await asyncio.wait_for(other_running.wait(), 5)
+
+        entered = asyncio.Event()
+        step = 0
+
+        async def later_turn(messages, tools=None, metadata=None):
+            nonlocal step
+            step += 1
+            entered.set()
+            if wait_for_old_cell and step in {1, 2}:
+                yield StreamEvent(StreamEventType.TOOL_CALL, tool_calls=[ToolCallEvent(f"wait-old-cell-{step}", "tool_wait", {
+                    "cell_id": cell.id, "yield_time_ms": 0 if step == 1 else 30000,
+                })])
+                yield StreamEvent(StreamEventType.DONE, finish_reason="tool_calls")
+            else:
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(model, "stream_chat", later_turn)
+        try:
+            await session.start_agent_run(
+                "Continue and await pending work.",
+                conversation_id=conversation.id,
+                metadata={"assistant_message_id": "stopped-later-answer", "user_message_id": "later-user"},
+            )
+            task = session.run_manager.run_tasks[conversation.id]
+            await asyncio.wait_for(entered.wait(), 8)
+            if wait_for_old_cell:
+                async with asyncio.timeout(8):
+                    while not any(event.get("type") == "tool_call" and event.get("id") == "wait-old-cell-2" for event in session.ws.messages):
+                        await asyncio.sleep(0.005)
+                await asyncio.sleep(0.02)
+
+            identity = dict(session._conversation_streams[conversation.id])
+            await handle_interrupt_command(session, {
+                "conversation_id": conversation.id,
+                "turn_id": "stale-turn-id",
+                "message_id": identity["message_id"],
+            })
+            assert not task.done() and not cell.task.done()
+
+            await asyncio.wait_for(handle_interrupt_command(session, {
+                "conversation_id": conversation.id,
+                "turn_id": identity["turn_id"],
+                "message_id": identity["message_id"],
+            }), 10)
+            await session.event_outbox.drain_delivery()
+            await session.event_outbox.drain_persistence()
+
+            cold = ConversationRepository(tmp_path / "conversations").get_conversation(conversation.id)
+            after = next(row for row in cold.transcript if row["id"] == "stopped-later-answer")
+            assert task.done()
+            assert after.get("terminal_status") == "cancelled"
+            assert cell.task.done() and cell.status == "cancelled"
+            assert tool.process.returncode is not None and tool.finished.is_set()
+            assert store.live_tool_calls() == {}
+            assert store.pending_tasks() == set()
+            assert not other_task.done()
+
+            (tmp_path / "workspace/release").write_text("release after stop", encoding="utf-8")
+            await asyncio.sleep(0.05)
+            assert not (tmp_path / "workspace/written-after-stop.txt").exists()
+        finally:
+            other_release.set()
+            await asyncio.gather(other_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_name", ["PreToolUse", "PostToolUse"])
+async def test_tool_wait_is_exempt_from_hooks_while_leaf_tools_remain_governed(tmp_path, monkeypatch, event_name):
+    import json
+    import shlex
+    from backend.conversations.repository import ConversationRepository
+    from backend.hooks.manager import HookManager
+    from backend.tests import test_ws_code_cell_ownership as ownership
+    from backend.tools.file_tools import WriteFileTool
+
+    monkeypatch.setenv("MINICODE_STATE_ROOT", str(tmp_path / "state"))
+    make_session = ownership.session_for
+
+    def with_files(*args):
+        session, conversation, adapter = make_session(*args)
+        (tmp_path / "workspace/.git").mkdir(exist_ok=True)
+        session.conversation_repo.update_permission_mode(conversation.id, "bypass")
+        session.permission_context = session.permission_checker.build_context(mode="bypass", sandbox_mode="danger-full-access")
+        session.tool_registry.register(WriteFileTool())
+        return session, conversation, adapter
+
+    monkeypatch.setattr(ownership, "session_for", with_files)
+    hook_script = tmp_path / "owned_hook.py"
+    hook_log = tmp_path / "hook-invocations.jsonl"
+    hook_script.write_text("\n".join([
+        "import json, pathlib, sys",
+        "data = json.load(sys.stdin)",
+        "with pathlib.Path(__file__).with_name('hook-invocations.jsonl').open('a') as f:",
+        "    f.write(json.dumps(data) + '\\n')",
+        "if data['hook_event_name'] == 'PreToolUse':",
+        "    if data.get('tool_name') == 'write_file':",
+        "        print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': 'LEAF_BLOCKED'}}))",
+        "    else:",
+        "        print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': 'WAIT_SHOULD_NOT_RUN'}}))",
+        "else:",
+        "    if data.get('tool_name') == 'write_file':",
+        "        print(json.dumps({'decision': 'block', 'reason': 'LEAF_POST_RECORDED'}))",
+        "    else:",
+        "        print(json.dumps({'decision': 'block', 'reason': 'WAIT_POST_SHOULD_NOT_RUN'}))",
+    ]) + "\n", encoding="utf-8")
+
+    async with ownership.ws_cell(tmp_path, monkeypatch) as (session, conversation, model, tool, store, cell):
+        hook = HookManager.from_settings(
+            {
+                "hooks": {
+                    event_name: [
+                        {
+                            "matcher": "tool_wait|write_file",
+                            "hooks": [{
+                                "type": "command",
+                                "command": shlex.quote(sys.executable) + " " + shlex.quote(str(hook_script)),
+                                "shell": "bash",
+                            }],
+                        }
+                    ]
+                }
+            },
+            workspace_root=tmp_path / "workspace",
+        )
+        monkeypatch.setattr("backend.hooks.manager.load_hook_manager_for_workspace", lambda *args, **kwargs: hook)
+        if event_name == "PostToolUse":
+            (tmp_path / "workspace/release").write_text("release", encoding="utf-8")
+            await asyncio.wait_for(asyncio.shield(cell.task), 5)
+
+        requests: list[list[dict[str, Any]]] = []
+
+        async def next_turn(messages, tools=None, metadata=None):
+            requests.append([
+                {"role": item.role, "name": item.name, "content": item.content, "tool_call_id": item.tool_call_id}
+                for item in messages
+            ])
+            step = len(requests)
+            if step == 1:
+                yield StreamEvent(StreamEventType.TOOL_CALL, tool_calls=[ToolCallEvent(
+                    "leaf-exec",
+                    "tool_exec",
+                    {
+                        "code": "text((await tools.write_file({file_path:'leaf.txt',content:'leaf content'})).content);",
+                        "yield_time_ms": 5000,
+                    },
+                )])
+                yield StreamEvent(StreamEventType.DONE, finish_reason="tool_calls")
+            elif step == 2:
+                yield StreamEvent(StreamEventType.TOOL_CALL, tool_calls=[ToolCallEvent(
+                    "wait-with-hook",
+                    "tool_wait",
+                    {"cell_id": cell.id, "yield_time_ms": 0, "terminate": event_name == "PreToolUse"},
+                )])
+                yield StreamEvent(StreamEventType.DONE, finish_reason="tool_calls")
+            else:
+                yield StreamEvent(StreamEventType.TEXT_CHUNK, content="Inspected the wait result.", phase="final_answer")
+                yield StreamEvent(StreamEventType.DONE, finish_reason="stop", end_turn=True)
+
+        monkeypatch.setattr(model, "stream_chat", next_turn)
+        await session.start_agent_run(
+            "Execute leaf tool then inspect existing cell.",
+            conversation_id=conversation.id,
+            metadata={"assistant_message_id": "hook-wait-answer", "user_message_id": "hook-wait-user"},
+        )
+        await asyncio.wait_for(session.run_manager.run_tasks[conversation.id], 15)
+        await session.event_outbox.drain_delivery()
+        await session.event_outbox.drain_persistence()
+
+        invocations = [json.loads(line) for line in hook_log.read_text(encoding="utf-8").splitlines()] if hook_log.exists() else []
+        assert not any(row.get("tool_name") == "tool_wait" for row in invocations)
+        assert any(row.get("tool_name") == "write_file" for row in invocations)
+        assert cell.task.done() and tool.process.returncode is not None
+        if event_name == "PreToolUse":
+            assert not (tmp_path / "workspace/leaf.txt").exists()
+        else:
+            assert (tmp_path / "workspace/leaf.txt").exists()
+        wait_tool_messages = [m for m in requests[-1] if m["role"] == "tool" and m.get("tool_call_id") == "wait-with-hook"]
+        assert len(wait_tool_messages) == 1
+        assert "WAIT_POST_SHOULD_NOT_RUN" not in wait_tool_messages[0]["content"]
+        assert "WAIT_SHOULD_NOT_RUN" not in wait_tool_messages[0]["content"]

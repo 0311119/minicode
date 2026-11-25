@@ -383,3 +383,102 @@ def build_conversation_summary_updated_payload(
     if thread_source:
         payload["thread_source"] = thread_source
     return payload
+
+
+_UNSET_STEER_FIELD = object()
+
+
+def find_steer_configuration_mismatch(
+    session: Any,
+    conversation_id: str,
+    data: dict[str, Any],
+    *,
+    stream_state: dict[str, Any] | None = None,
+    accepted_conversation: Any | None = None,
+    requested_agent_mode: Any = _UNSET_STEER_FIELD,
+    requested_permission_mode: Any = _UNSET_STEER_FIELD,
+    requested_workspace_root: Any = _UNSET_STEER_FIELD,
+) -> str:
+    """Return the first execution setting on a steer payload that diverges from the active turn."""
+    if requested_agent_mode is _UNSET_STEER_FIELD:
+        requested_agent_mode = None
+        if "agent_mode" in data and "code_review" not in data:
+            raw_agent_mode = data.get("agent_mode")
+            if raw_agent_mode is not None and not (isinstance(raw_agent_mode, str) and not raw_agent_mode.strip()):
+                from backend.conversations.models import normalize_conversation_agent_mode
+
+                try:
+                    requested_agent_mode = normalize_conversation_agent_mode(raw_agent_mode)
+                except ValueError:
+                    return "agent_mode"
+
+    if requested_permission_mode is _UNSET_STEER_FIELD:
+        requested_permission_mode = None
+        raw_permission_mode = data.get("permission_mode")
+        if raw_permission_mode is not None and not (
+            isinstance(raw_permission_mode, str) and not raw_permission_mode.strip()
+        ):
+            requested_permission_mode = normalize_permission_mode(str(raw_permission_mode))
+            if requested_permission_mode is None:
+                return "permission_mode"
+
+    if requested_workspace_root is _UNSET_STEER_FIELD:
+        requested_workspace_root = str(data.get("workspace_root") or "").strip()
+
+    if requested_agent_mode is None and requested_permission_mode is None and not requested_workspace_root:
+        return ""
+
+    if stream_state is None:
+        stream_state = (getattr(session, "_conversation_streams", {}) or {}).get(conversation_id) or {}
+    if accepted_conversation is None and conversation_id and (
+        requested_permission_mode is not None
+        or requested_workspace_root
+        or stream_state.get("agent_mode") is None
+    ):
+        repo = getattr(session, "conversation_repo", None)
+        if repo is not None:
+            accepted_conversation = repo.get_execution_context(conversation_id)
+
+    active_agent_mode = stream_state.get("agent_mode")
+    if active_agent_mode is None and accepted_conversation is not None:
+        active_agent_mode = getattr(accepted_conversation, "agent_mode", None)
+    if requested_agent_mode is not None and requested_agent_mode != active_agent_mode:
+        return "agent_mode"
+    if (
+        requested_permission_mode is not None
+        and accepted_conversation is not None
+        and requested_permission_mode != accepted_conversation.permission_mode
+    ):
+        return "permission_mode"
+    if requested_workspace_root:
+        from backend.services.workspace_service import (
+            conversation_execution_path,
+            parse_user_message_workspace_request,
+            workspace_path_needs_activation,
+        )
+        from backend.workspace.executor_paths import ExecutorPath
+
+        if accepted_conversation is None:
+            return "workspace_root"
+        if requested_workspace_root.startswith("file:"):
+            current_workspace = conversation_execution_path(accepted_conversation)
+            try:
+                if (
+                    not current_workspace.startswith("file:")
+                    or ExecutorPath.parse(requested_workspace_root) != ExecutorPath.parse(current_workspace)
+                ):
+                    return "workspace_root"
+            except ValueError:
+                return "workspace_root"
+        else:
+            workspace_request = parse_user_message_workspace_request(
+                requested_workspace_root, conversation_id=conversation_id,
+            )
+            current_workspace = session.session_lifecycle.workspace_root_for_conversation(accepted_conversation)
+            if (
+                workspace_request.error_event is not None
+                or current_workspace is None
+                or workspace_path_needs_activation(workspace_request.project_path, current_workspace)
+            ):
+                return "workspace_root"
+    return ""

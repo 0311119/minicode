@@ -60,6 +60,9 @@ class ConversationRuntime:
             asyncio.Lock(),
         )
 
+    def get_code_store(self, conversation_id: str) -> CodeExecutionStore | None:
+        return self._code_stores.get(conversation_id)
+
     def code_store_for(self, conversation_id: str) -> CodeExecutionStore:
         return self._code_stores.setdefault(conversation_id, CodeExecutionStore())
 

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any, Callable
+
+from backend.atomic_io import await_task_despite_cancellation
 
 from backend.agent.message import AgentEvent
 from backend.agent.run_context import is_turn_suspension_cancel
@@ -142,6 +145,13 @@ async def terminal_boundary_events(
     from backend.async_cleanup import to_thread_cancel_safe
 
     code_execution = turn_kernel.run_context.code_execution
+    code_store = getattr(turn_kernel.run_context, "code_store", None)
+    is_user_interrupt = status == "cancelled" and (
+        reason in {"user_interrupted", "interrupted", "user_regenerated"}
+        or getattr(turn_kernel.run_context, "cancel_reason", "") in {"user_interrupted", "user_regenerated"}
+    )
+    if is_user_interrupt and code_store is not None:
+        await await_task_despite_cancellation(asyncio.ensure_future(code_store.interrupt_active_cells()))
     if code_execution is not None and status != "completed":
         await code_execution.aclose()
 

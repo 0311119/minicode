@@ -855,8 +855,137 @@ async def handle_user_message_queue_steer(session: "WebSocketSession", data: dic
                 level="warning", data={"conversation_id": conversation_id, "message_id": message_id})
             return True
         stream_state = session._conversation_streams[conversation_id]
-        steered = session.run_manager.enqueue_turn_steer(conversation_id, selected_command,
-            expected_turn_id=expected_turn_id, target_message_id=str(stream_state["message_id"]), queued_message_id=message_id)
+        from backend.async_cleanup import to_thread_cancel_safe
+        from backend.ws.utils import find_steer_configuration_mismatch
+
+        changed_setting = await to_thread_cancel_safe(
+            find_steer_configuration_mismatch,
+            session,
+            conversation_id,
+            selected_command.data,
+            stream_state=stream_state,
+        )
+        if changed_setting:
+            await emit_command_error(
+                session,
+                "user_message.queue.steer",
+                "Steering cannot change the running turn's execution settings; the queued message was retained for the next turn.",
+                data={
+                    "conversation_id": conversation_id,
+                    "message_id": message_id,
+                    "expected_turn_id": expected_turn_id,
+                    "active_turn_id": str(stream_state.get("turn_id") or ""),
+                    "reason": "steer_configuration_mismatch",
+                    "error_code": "steer_configuration_mismatch",
+                    "field": changed_setting,
+                    "admitted": False,
+                    "queued": True,
+                },
+            )
+            return True
+
+        promoted_command = selected_command
+        expected_queued_command: Any | None = None
+        selected_data = selected_command.data
+        passive_context = selected_data.get("passive_context")
+        if isinstance(passive_context, dict) and passive_context.get("items"):
+            await emit_command_error(
+                session,
+                "user_message.queue.steer",
+                "App context must wait until the current turn finishes; the queued message was retained.",
+                data={
+                    "conversation_id": conversation_id,
+                    "message_id": message_id,
+                    "expected_turn_id": expected_turn_id,
+                    "active_turn_id": str(stream_state.get("turn_id") or ""),
+                    "reason": "app_context_requires_idle_turn",
+                    "error_code": "app_context_requires_idle_turn",
+                    "admitted": False,
+                    "queued": True,
+                },
+            )
+            return True
+
+        has_app_fields = (
+            selected_data.get("untrusted_app_message") is not None
+            or bool(selected_data.get("mcp_app_model_context_attachments"))
+            or "_app_turn_input" in selected_data
+        )
+        if has_app_fields:
+            submitted_content = str(selected_data.get("_submitted_content", selected_data.get("content", "")))
+            app_turn_input = selected_data.get("_app_turn_input")
+            if app_turn_input is None:
+                from backend.conversations.visualization_passive_context import (
+                    build_untrusted_app_turn_input,
+                    normalize_turn_context,
+                )
+
+                try:
+                    turn_context = normalize_turn_context(selected_data)
+                    app_turn_input = await to_thread_cancel_safe(
+                        build_untrusted_app_turn_input,
+                        turn_context,
+                        prompt=submitted_content,
+                    )
+                except ValueError as exc:
+                    await emit_command_error(
+                        session,
+                        "user_message.queue.steer",
+                        str(exc),
+                        data={
+                            "conversation_id": conversation_id,
+                            "message_id": message_id,
+                            "expected_turn_id": expected_turn_id,
+                            "active_turn_id": str(stream_state.get("turn_id") or ""),
+                            "reason": "turn_context_rejected",
+                            "error_code": "turn_context_rejected",
+                            "admitted": False,
+                            "queued": True,
+                        },
+                    )
+                    return True
+            if app_turn_input is not None and app_turn_input.get("responseItems"):
+                await emit_command_error(
+                    session,
+                    "user_message.queue.steer",
+                    "App context must wait until the current turn finishes; the queued message was retained.",
+                    data={
+                        "conversation_id": conversation_id,
+                        "message_id": message_id,
+                        "expected_turn_id": expected_turn_id,
+                        "active_turn_id": str(stream_state.get("turn_id") or ""),
+                        "reason": "app_context_requires_idle_turn",
+                        "error_code": "app_context_requires_idle_turn",
+                        "admitted": False,
+                        "queued": True,
+                    },
+                )
+                return True
+            if app_turn_input is not None:
+                promoted_command = replace(
+                    selected_command,
+                    data={
+                        **selected_data,
+                        "content": app_turn_input["input"]["text"],
+                        "_submitted_content": submitted_content,
+                        "display_content": selected_data.get("display_content", submitted_content),
+                        "_app_turn_input": app_turn_input,
+                    },
+                )
+                expected_queued_command = selected_command
+
+        steered = session.run_manager.enqueue_turn_steer(
+            conversation_id,
+            promoted_command,
+            expected_turn_id=expected_turn_id,
+            target_message_id=str(stream_state["message_id"]),
+            queued_message_id=message_id,
+            **(
+                {"expected_queued_command": expected_queued_command}
+                if expected_queued_command is not None
+                else {}
+            ),
+        )
         if steered is None:
             rejection = session.run_manager.steer_target_rejection(conversation_id, expected_turn_id)
             if rejection is None:

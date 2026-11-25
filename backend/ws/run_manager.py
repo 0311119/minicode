@@ -619,17 +619,19 @@ class SessionRunManager:
         expected_turn_id: str,
         target_message_id: str = "",
         queued_message_id: str = "",
+        expected_queued_command: Any | None = None,
     ) -> TurnInput | None:
         if self.steer_target_rejection(conversation_id, expected_turn_id) is not None:
             return None
         queue = self._turn_input_queues[conversation_id]
+        expected_queued = expected_queued_command if expected_queued_command is not None else command
         return queue.enqueue_command(
             command,
             mode="steer",
             target_message_id=target_message_id,
             expected_turn_id=expected_turn_id,
             before_publish=(lambda _item: self.pop_queued_user_message(conversation_id, queued_message_id,
-                expected_turn_id=expected_turn_id, expected_command=command) is not None) if queued_message_id else None,
+                expected_turn_id=expected_turn_id, expected_command=expected_queued) is not None) if queued_message_id else None,
         )
 
     def enqueue_user_message_as_steer(
@@ -1446,6 +1448,7 @@ class SessionRunManager:
         tasks_to_wait: set[asyncio.Task[Any]] = set()
         persistence_tasks: set[asyncio.Task[None]] = set()
         pre_flush_errors: list[Exception] = []
+        interrupted_code_store_cids: set[str] = set()
         if reason in SUSPEND_CANCEL_REASONS:
             drain_persistence = getattr(
                 getattr(self._session, "event_outbox", None),
@@ -1490,6 +1493,8 @@ class SessionRunManager:
                 cancelled_any = True
                 if not task.done() and not task.cancelling():
                     task.cancel()
+            if reason in {"user_interrupted", "user_regenerated"} and cid and task is not None:
+                interrupted_code_store_cids.add(cid)
 
         active_task = self._active_run_task
         active_task_id = self._active_task_id
@@ -1530,6 +1535,24 @@ class SessionRunManager:
                 timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
                 label="agent run cancellation",
             )
+        conversation_runtime = getattr(self._session, "conversation_runtime", None)
+        if conversation_runtime is not None and interrupted_code_store_cids:
+            get_code_store = getattr(conversation_runtime, "get_code_store", None)
+            stores = [
+                store
+                for cid in sorted(interrupted_code_store_cids)
+                if callable(get_code_store) and (store := get_code_store(cid)) is not None
+            ]
+            if stores:
+                cell_results = await await_task_despite_cancellation(
+                    asyncio.gather(
+                        *(store.interrupt_active_cells() for store in stores),
+                        return_exceptions=True,
+                    )
+                )
+                pre_flush_errors.extend(
+                    result for result in cell_results if isinstance(result, Exception)
+                )
         self._session.session_lifecycle.schedule_task_runtime_update()
         errors = [
             *pre_flush_errors,

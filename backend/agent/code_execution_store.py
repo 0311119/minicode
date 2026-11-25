@@ -100,10 +100,39 @@ class CodeExecutionStore:
         def settled(done: asyncio.Task) -> None:
             # Failed retirement stays owned and is surfaced by session close.
             if not done.cancelled() and done.exception() is None:
-                self.retirements.pop(runtime)
+                self.retirements.pop(runtime, None)
                 self.runtimes.discard(runtime)
 
         task.add_done_callback(settled)
+
+    async def interrupt_active_cells(self) -> bool:
+        """Cancel all active code cells owned by this conversation and settle finished retirements."""
+        interrupted = False
+        runtimes = tuple(self.runtimes)
+        if runtimes:
+            closed_results = await asyncio.gather(*(runtime.aclose() for runtime in runtimes))
+            interrupted = any(closed_results)
+
+        remaining_cells = [
+            cell for cell in tuple(self.cells.values())
+            if cell.task is not None and not cell.task.done()
+        ]
+        for cell in remaining_cells:
+            interrupted = True
+            cell.cancel.set()
+            if not cell.task.cancelling():
+                cell.task.cancel()
+        if remaining_cells:
+            await asyncio.gather(*(cell.task for cell in remaining_cells), return_exceptions=True)
+
+        for runtime, task in list(self.retirements.items()):
+            if runtime.pending_tasks():
+                continue
+            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+            if task.done() and not task.cancelled() and task.exception() is None:
+                self.retirements.pop(runtime, None)
+                self.runtimes.discard(runtime)
+        return interrupted
 
     async def aclose(self, *, release_host: bool = True) -> None:
         await asyncio.gather(*(runtime.aclose() for runtime in tuple(self.runtimes)))
