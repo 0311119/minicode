@@ -450,3 +450,165 @@ def test_http_session_expiry_respects_timeout_budget_and_cancellation() -> None:
             await stop()
 
     asyncio.run(scenario())
+
+
+def test_http_recovery_through_manager_handles_sibling_trio_and_blocks_dispatched_side_effect_replay(tmp_path) -> None:
+    import json
+    import socket
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse, Response
+    import uvicorn
+    from backend.mcp.manager import MCPServerConfig, MCPServerManager, ServerStatus
+    from backend.tools.mcp_tools import ReadMcpResourceTool
+
+    class _SiblingPeer:
+        def __init__(self) -> None:
+            self.app = FastAPI()
+            self.sessions: dict[str, dict] = {}
+            self.next_seq = 0
+            self.initialize_count = 0
+            self.mutating_exec_count = 0
+            self.slow_404_entered = asyncio.Event()
+            self.release_slow_404 = asyncio.Event()
+            self.mutating_entered = asyncio.Event()
+            self.release_drop = asyncio.Event()
+
+            @self.app.get("/mcp")
+            async def sse_get(request: Request):
+                sid = request.headers.get("mcp-session-id", "")
+                if sid not in self.sessions or self.sessions[sid]["deleted"]:
+                    return Response(status_code=404)
+                return Response(status_code=405)
+
+            @self.app.delete("/mcp")
+            async def sse_delete(request: Request):
+                sid = request.headers.get("mcp-session-id", "")
+                if sid in self.sessions:
+                    self.sessions[sid]["deleted"] = True
+                return Response(status_code=200)
+
+            @self.app.post("/mcp")
+            async def rpc_post(request: Request):
+                sid = request.headers.get("mcp-session-id", "")
+                body = await request.json()
+                method = body.get("method")
+                rid = body.get("id")
+                params = body.get("params") or {}
+                if method == "initialize":
+                    self.initialize_count += 1
+                    self.next_seq += 1
+                    sid = f"trio-{self.next_seq}"
+                    self.sessions[sid] = {"deleted": False}
+                if sid not in self.sessions:
+                    return Response(status_code=404)
+                if self.sessions[sid]["deleted"]:
+                    if method == "tools/call" and params.get("name") == "fast_delayed_404":
+                        self.slow_404_entered.set()
+                        await self.release_slow_404.wait()
+                    return Response(status_code=404)
+                if rid is None:
+                    return Response(status_code=202)
+                if method == "initialize":
+                    return JSONResponse(
+                        {"jsonrpc": "2.0", "id": rid, "result": {
+                            "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                            "serverInfo": {"name": "trio-peer", "version": "1.0"},
+                            "capabilities": {"tools": {}, "resources": {}},
+                        }},
+                        headers={"Mcp-Session-Id": sid},
+                    )
+                if method == "tools/list":
+                    return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {"tools": [
+                        {"name": n, "description": n, "inputSchema": {"type": "object", "properties": {}}}
+                        for n in ("slow", "fast_delayed_404", "mutating_drop")
+                    ]}})
+                if method == "resources/read":
+                    uri = params["uri"]
+                    return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {
+                        "contents": [{"uri": uri, "mimeType": "text/plain", "text": f"res:{uri}:{sid}"}],
+                    }})
+                if method == "tools/call":
+                    name = params.get("name")
+                    if name in {"slow", "fast_delayed_404"}:
+                        return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {
+                            "content": [{"type": "text", "text": f"{name}:{sid}"}], "isError": False,
+                        }})
+                    if name == "mutating_drop":
+                        self.mutating_exec_count += 1
+                        self.mutating_entered.set()
+                        await self.release_drop.wait()
+                        return Response(status_code=500)
+                return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}})
+
+    async def scenario() -> None:
+        peer = _SiblingPeer()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(128)
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(peer.app, host="127.0.0.1", port=port, log_level="warning"))
+        srv_task = asyncio.create_task(server.serve(sockets=[sock]))
+        while not server.started:
+            await asyncio.sleep(0.01)
+
+        url = f"http://127.0.0.1:{port}/mcp"
+        cfg = MCPServerConfig("trio", source="user", transport="http", url=url, tool_timeout_sec=5.0)
+        cfg_path = tmp_path / "mcp.json"
+        cfg_path.write_text(json.dumps({"servers": {"trio": {"transport": "http", "url": url}}}), encoding="utf-8")
+        manager = MCPServerManager(
+            config_path=cfg_path,
+            workspace_root=tmp_path,
+            runtime_configs=(cfg,),
+            managed_settings_dir=tmp_path / "managed",
+            requirements_path=tmp_path / "requirements.toml",
+        )
+        try:
+            await manager.start_server(cfg)
+            assert manager._servers["trio"].status is ServerStatus.CONNECTED
+            client = manager.get_client("trio")
+            assert client is not None
+            sid1 = client.http_session_id
+            assert sid1 == "trio-1"
+
+            # Trigger session expiry with slow getting immediate 404, fast_delayed_404 holding 404 briefly,
+            # and ReadMcpResourceTool entering via manager.prepare_server_call + get_client mid-recovery.
+            peer.sessions[sid1]["deleted"] = True
+            read_tool = ReadMcpResourceTool(manager)
+            read_tool.prepare_call = manager.prepare_server_call
+
+            async def run_fast_and_read():
+                fast_task = asyncio.create_task(client.call_tool("fast_delayed_404", {}))
+                await asyncio.wait_for(peer.slow_404_entered.wait(), 3.0)
+                slow_task = asyncio.create_task(client.call_tool("slow", {}))
+                await asyncio.sleep(0.05)
+                peer.release_slow_404.set()
+                read_task = asyncio.create_task(read_tool.execute({"server": "trio", "uri": "trio://item/1"}))
+                return await asyncio.gather(slow_task, fast_task, read_task)
+
+            slow_res, fast_res, read_res = await run_fast_and_read()
+            sid2 = client.http_session_id
+            assert sid2 and sid2 != sid1
+            assert peer.initialize_count == 2
+            assert not slow_res.is_error and slow_res.text == f"slow:{sid2}"
+            assert not fast_res.is_error and fast_res.text == f"fast_delayed_404:{sid2}"
+            assert not read_res.is_error and f"res:trio://item/1:{sid2}" in read_res.content
+
+            # Dispatched mutating request that never received 404 must NOT replay if sibling triggers 404 recovery.
+            mut_task = asyncio.create_task(client.call_tool("mutating_drop", {}))
+            await asyncio.wait_for(peer.mutating_entered.wait(), 3.0)
+            peer.sessions[sid2]["deleted"] = True
+            sibling_res = await client.call_tool("slow", {})
+            peer.release_drop.set()
+            mut_res = await mut_task
+            assert not sibling_res.is_error
+            assert mut_res.is_error
+            assert peer.mutating_exec_count == 1
+        finally:
+            peer.release_slow_404.set()
+            peer.release_drop.set()
+            await manager.stop_all()
+            server.should_exit = True
+            await asyncio.gather(srv_task, return_exceptions=True)
+            sock.close()
+
+    asyncio.run(scenario())

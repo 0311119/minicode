@@ -466,7 +466,9 @@ class SubscribeMcpResourceTool(_McpBridgeTool):
         if not uri:
             return self._error_result("Missing required argument: uri")
         client = self._mcp_manager.get_client(server_name)
-        if client is None or not getattr(client, "connected", False):
+        if client is None or not (
+            getattr(client, "connected", False) or getattr(client, "is_http_recovering", False)
+        ):
             return self._error_result(f"MCP server is not connected: {server_name}")
         return server_name, uri, client
 
@@ -698,7 +700,9 @@ class GetMcpPromptTool(_McpBridgeTool):
         prompt_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
 
         client = self._mcp_manager.get_client(server_name)
-        if client is None or not getattr(client, "connected", False):
+        if client is None or not (
+            getattr(client, "connected", False) or getattr(client, "is_http_recovering", False)
+        ):
             return self._error_result(f"MCP server is not connected: {server_name}")
 
         rendered = await client.get_prompt(prompt_name, prompt_args)

@@ -17,7 +17,7 @@ import os
 import sys
 import time
 from collections.abc import AsyncGenerator
-from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -1012,6 +1012,10 @@ class MCPClient:
         self._http_get_session_id: Callable[[], str | None] | None = None
         self._http_expired_generations: set[int] = set()
         self._http_404_requests: set[tuple[int, Any]] = set()
+        self._http_dispatched_requests: set[tuple[int, Any]] = set()
+        self._http_counted_inflight: set[tuple[int, Any]] = set()
+        self._http_inflight_post_counts: dict[int, int] = {}
+        self._http_inflight_settled: dict[int, asyncio.Event] = {}
         self._http_session_recovery_lock = asyncio.Lock()
         self._http_recovering = False
         self._subscription_restore_errors: dict[str, str] = {}
@@ -1216,6 +1220,28 @@ class MCPClient:
         self._oauth_callback = None
         return True
 
+    @staticmethod
+    def _extract_session_post_request_id(request: Any) -> Any:
+        if (
+            request is None
+            or request.method.upper() != "POST"
+            or not bool(request.headers.get("mcp-session-id"))
+        ):
+            return None
+        try:
+            payload = json.loads(request.content)
+        except Exception:
+            return None
+        if not isinstance(payload, dict) or payload.get("id") is None:
+            return None
+        rid = payload["id"]
+        if isinstance(rid, str):
+            try:
+                return int(rid)
+            except ValueError:
+                return rid
+        return rid
+
     def _wrap_http_client_factory(
         self,
         generation: int | None,
@@ -1224,31 +1250,47 @@ class MCPClient:
         def create_client(*, headers=None, timeout=None, auth=None) -> httpx.AsyncClient:
             http_client = base_factory(headers=headers, timeout=timeout, auth=auth)
             if generation is not None and generation > 0:
+                async def _observe_http_request(request: httpx.Request) -> None:
+                    rid = self._extract_session_post_request_id(request)
+                    if rid is None:
+                        return
+                    key = (generation, rid)
+                    self._http_dispatched_requests.add(key)
+                    if key not in self._http_counted_inflight:
+                        self._http_counted_inflight.add(key)
+                        self._http_inflight_post_counts[generation] = (
+                            self._http_inflight_post_counts.get(generation, 0) + 1
+                        )
+                        settled = self._http_inflight_settled.setdefault(generation, asyncio.Event())
+                        settled.clear()
+
                 async def _observe_http_response(response: httpx.Response) -> None:
-                    req = response.request
-                    if (
-                        response.status_code == 404
-                        and req is not None
-                        and req.method.upper() == "POST"
-                        and bool(req.headers.get("mcp-session-id"))
+                    rid = self._extract_session_post_request_id(response.request)
+                    if response.status_code == 404 and (
+                        response.request is not None
+                        and response.request.method.upper() == "POST"
+                        and bool(response.request.headers.get("mcp-session-id"))
                     ):
                         self._http_expired_generations.add(generation)
-                        try:
-                            payload = json.loads(req.content)
-                        except Exception:
-                            payload = None
-                        if isinstance(payload, dict) and payload.get("id") is not None:
-                            rid = payload["id"]
-                            if isinstance(rid, str):
-                                try:
-                                    rid = int(rid)
-                                except ValueError:
-                                    pass
+                        if rid is not None:
                             self._http_404_requests.add((generation, rid))
+                    if rid is not None:
+                        key = (generation, rid)
+                        if key in self._http_counted_inflight:
+                            self._http_counted_inflight.discard(key)
+                            remaining = max(0, self._http_inflight_post_counts.get(generation, 0) - 1)
+                            self._http_inflight_post_counts[generation] = remaining
+                            if remaining == 0:
+                                settled = self._http_inflight_settled.setdefault(generation, asyncio.Event())
+                                settled.set()
 
-                hooks = list(http_client.event_hooks.get("response") or [])
-                hooks.append(_observe_http_response)
-                http_client.event_hooks["response"] = hooks
+                req_hooks = list(http_client.event_hooks.get("request") or [])
+                req_hooks.append(_observe_http_request)
+                http_client.event_hooks["request"] = req_hooks
+
+                resp_hooks = list(http_client.event_hooks.get("response") or [])
+                resp_hooks.append(_observe_http_response)
+                http_client.event_hooks["response"] = resp_hooks
             return http_client
 
         return create_client
@@ -1434,8 +1476,15 @@ class MCPClient:
         self._server_info = _model_dict(server_info) or dict(raw.get("serverInfo") or {})
         self._set_server_instructions(getattr(result, "instructions", raw.get("instructions", "")))
 
+    @property
+    def is_http_recovering(self) -> bool:
+        return bool(self._http_recovering or self._http_session_recovery_lock.locked())
+
+    async def wait_for_http_recovery(self, *, deadline: float | None = None) -> None:
+        await self._wait_for_http_recovery(deadline=deadline)
+
     async def _wait_for_http_recovery(self, *, deadline: float | None = None) -> None:
-        if self._connected or not (self._http_recovering or self._http_session_recovery_lock.locked()):
+        if self._connected or not self.is_http_recovering:
             return
         if deadline is None:
             async with self._http_session_recovery_lock:
@@ -1446,6 +1495,12 @@ class MCPClient:
         async with asyncio.timeout(remaining):
             async with self._http_session_recovery_lock:
                 return
+
+    @staticmethod
+    def _is_http_connection_close_error(exc: BaseException) -> bool:
+        if isinstance(exc, McpError) and exc.error.code in {32600, types.CONNECTION_CLOSED}:
+            return True
+        return isinstance(exc, (anyio.ClosedResourceError, anyio.EndOfStream, ConnectionError))
 
     def _is_expired_http_session_error(
         self,
@@ -1461,17 +1516,34 @@ class MCPClient:
         if request_id is not None:
             if (generation, request_id) not in self._http_404_requests:
                 return False
-            if isinstance(exc, McpError) and exc.error.code in {32600, types.CONNECTION_CLOSED}:
-                return True
-            return isinstance(exc, (anyio.ClosedResourceError, anyio.EndOfStream, ConnectionError))
+            return self._is_http_connection_close_error(exc)
         return (
             isinstance(exc, McpError)
             and exc.error.code == 32600
             and exc.error.message == "Session terminated"
         )
 
-    async def _close_expired_http_lifecycle(self, *, deadline: float | None = None) -> None:
+    async def _close_expired_http_lifecycle(
+        self,
+        *,
+        failed_generation: int | None = None,
+        deadline: float | None = None,
+    ) -> None:
         self._connected = False
+        if (
+            failed_generation is not None
+            and self._http_inflight_post_counts.get(failed_generation, 0) > 0
+        ):
+            settled = self._http_inflight_settled.get(failed_generation)
+            if settled is not None and not settled.is_set():
+                inflight_wait = 0.25
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    inflight_wait = max(0.0, min(inflight_wait, remaining))
+                if inflight_wait > 0:
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(inflight_wait):
+                            await settled.wait()
         session = self._session
         if isinstance(session, _LifecycleClientSession):
             session._shield_response_drain = True
@@ -1551,7 +1623,10 @@ class MCPClient:
             self._subscription_restore_errors.clear()
             self._http_recovering = True
             try:
-                await self._close_expired_http_lifecycle(deadline=deadline)
+                await self._close_expired_http_lifecycle(
+                    failed_generation=failed_generation,
+                    deadline=deadline,
+                )
                 connect_timeout = self._startup_timeout
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
@@ -1623,6 +1698,26 @@ class MCPClient:
                     ):
                         await self._recover_expired_http_session(generation, deadline=deadline)
                         continue
+                    if (
+                        attempt == 0
+                        and self._transport == MCPTransport.HTTP
+                        and not self._closing
+                        and not isinstance(exc, MCPAuthenticationError)
+                        and self._is_http_connection_close_error(exc)
+                        and (generation in self._http_expired_generations or self.is_http_recovering)
+                    ):
+                        if generation in self._http_expired_generations:
+                            await self._recover_expired_http_session(generation, deadline=deadline)
+                        else:
+                            await self._wait_for_http_recovery(deadline=deadline)
+                        confirmed_404 = (
+                            request_id is not None and (generation, request_id) in self._http_404_requests
+                        )
+                        never_dispatched = (
+                            request_id is None or (generation, request_id) not in self._http_dispatched_requests
+                        )
+                        if (confirmed_404 or never_dispatched) and self._connected:
+                            continue
                     raise
                 finally:
                     _current_request_id_sink.reset(sink_token)

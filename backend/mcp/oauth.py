@@ -30,6 +30,8 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from filelock import AsyncFileLock, FileLock
 from mcp.client.auth import OAuthClientProvider as SDKOAuthClientProvider
+from mcp.client.auth.utils import extract_field_from_www_auth
+from mcp.shared._httpx_utils import _AUTH_REDIRECT_LIMIT, next_request_within_origin
 
 from backend.atomic_io import atomic_write_text, file_mutation_locks
 from backend.security.credential_backend import load_credential_backend
@@ -460,21 +462,101 @@ class CredentialOAuthProvider(SDKOAuthClientProvider):
 
     async def async_auth_flow(self, request: Any):
         storage = self.context.storage
+        response: Any = None
+        step_up = False
+        sent_auth: str | None = None
+        force_auth = bool(self._force_authorization)
+
+        if force_auth:
+            async with self.context.lock:
+                self._initialized = False
+                await self._initialize()
+            request.headers.pop("Authorization", None)
+        else:
+            async with self.context.lock:
+                self._initialized = False
+                await self._initialize()
+                needs_refresh = not self.context.is_token_valid() and self.context.can_refresh_token()
+
+            if needs_refresh:
+                storage.refresh_lock_path.parent.mkdir(parents=True, exist_ok=True)
+                async with storage.refresh_lock:
+                    async with self.context.lock:
+                        # Re-read inside the lock: another manager/process may
+                        # have already refreshed these tokens while we waited.
+                        self._initialized = False
+                        await self._initialize()
+                        if not self.context.is_token_valid() and self.context.can_refresh_token():
+                            self.context.protocol_version = request.headers.get("MCP-Protocol-Version")
+                            refresh_request = await self._refresh_token()
+                            refresh_response = yield refresh_request
+                            for _ in range(_AUTH_REDIRECT_LIMIT):
+                                follow = next_request_within_origin(refresh_response)
+                                if follow is None:
+                                    break
+                                refresh_response = yield follow
+                            if not await self._handle_refresh_response(refresh_response):
+                                self._initialized = False
+
+            async with self.context.lock:
+                if self.context.is_token_valid():
+                    self._add_auth_header(request)
+                sent_auth = request.headers.get("Authorization")
+
+        # Do not hold storage.refresh_lock or self.context.lock across
+        # the peer's business HTTP response wait (slow JSON / SSE headers).
+        response = yield request
+        step_up = (
+            response.status_code == 403
+            and extract_field_from_www_auth(response, "error") == "insufficient_scope"
+        )
+        if response.status_code != 401 and not step_up:
+            return
+
         storage.refresh_lock_path.parent.mkdir(parents=True, exist_ok=True)
+        pending_retry: Any = None
         async with storage.refresh_lock:
-            # Re-read inside the lock: another manager/process may have rotated
-            # these tokens while this provider retained its previous context.
-            self._initialized = False
-            flow = super().async_auth_flow(request)
-            try:
-                outgoing = await anext(flow)
-                while True:
-                    response = yield outgoing
-                    outgoing = await flow.asend(response)
-            except StopAsyncIteration:
-                return
-            finally:
-                await flow.aclose()
+            if not force_auth:
+                async with self.context.lock:
+                    # Re-read inside the lock: another manager/process may
+                    # have rotated tokens during the concurrent 401 window.
+                    self._initialized = False
+                    await self._initialize()
+                    if (
+                        not step_up
+                        and self.context.is_token_valid()
+                        and self.context.current_tokens is not None
+                        and f"Bearer {self.context.current_tokens.access_token}" != sent_auth
+                    ):
+                        self._add_auth_header(request)
+                        pending_retry = request
+
+            if pending_retry is None:
+                if force_auth:
+                    async with self.context.lock:
+                        self._initialized = True
+                        self.context.clear_tokens()
+                flow = super().async_auth_flow(request)
+                fed_initial_response = False
+                try:
+                    outgoing = await anext(flow)
+                    while True:
+                        if outgoing is request:
+                            if not fed_initial_response:
+                                fed_initial_response = True
+                                outgoing = await flow.asend(response)
+                                continue
+                            pending_retry = outgoing
+                            break
+                        auth_response = yield outgoing
+                        outgoing = await flow.asend(auth_response)
+                except StopAsyncIteration:
+                    return
+                finally:
+                    await flow.aclose()
+
+        if pending_retry is not None:
+            yield pending_retry
 
 
 class LoopbackOAuthCallback:

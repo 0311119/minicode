@@ -152,3 +152,62 @@ async def test_manual_approval_projects_approved_review_ids_in_public_snapshot_a
 
     reprojected = project_public_conversation({"id": thread.id, "context_snapshot": view["context_snapshot"]}, include_transcript=False)
     assert reprojected["context_snapshot"]["guardian_approved_review_ids"] == ["review"]
+
+
+@pytest.mark.asyncio
+async def test_stale_guardian_host_cannot_approve_or_restore_history_after_clear_and_cold_unload(tmp_path):
+    from backend.agent.guardian.host import GuardianHostState
+    from backend.ws.manager import WebSocketManager
+
+    session, repository, host, thread, event = case(tmp_path, cold=False)
+    cleared = repository.clear_conversation(thread.id, context_snapshot={})
+    assert cleared is not None
+    cleared_revision = cleared.revision
+    # Even if a stale warm GuardianHostState survived in memory, persisted truth rejects the old denial.
+    assert "review" in host.evidence.review_ledger
+    await handle_approve_guardian_denied_action(session, {"threadId": thread.id, "conversation_id": thread.id, "event": event})
+
+    after = repository.get_conversation(thread.id)
+    assert after is not None
+    assert after.revision == cleared_revision
+    assert after.context_snapshot == {}
+    assert after.transcript == []
+    assert session.send_event.await_args.args[0].data["level"] == "error"
+    session.emit_command_result.assert_not_awaited()
+
+    # Cold session with no execution_contexts entry still purges cached _conversation_guardian_hosts on unload.
+    manager = WebSocketManager()
+    cold_host = GuardianHostState(thread.id)
+
+    class _ColdSession:
+        def __init__(self, hosts, lifecycle) -> None:
+            self._conversation_guardian_hosts = hosts
+            self.session_lifecycle = lifecycle
+
+    fake_session = _ColdSession(
+        {thread.id: cold_host},
+        SimpleNamespace(is_shutting_down=False),
+    )
+    manager._sessions["cold-win"] = fake_session
+    assert await manager.unload_conversation_execution(thread.id, reason="conversation_cleared") is True
+    assert thread.id not in fake_session._conversation_guardian_hosts
+
+    # New denial recorded after clear still approves normally.
+    fresh_builder = ContextBuilder(conversation_id=thread.id, workspace_root=tmp_path)
+    fresh_event = {**event, "id": "review-after-clear"}
+    fresh_record = {**denial(thread.id), "review_id": "review-after-clear", "assessment": fresh_event}
+    fresh_builder.guardian_evidence.review_ledger["review-after-clear"] = fresh_record
+    repository.save_context_snapshot(thread.id, fresh_builder.export_snapshot())
+    session.emit_command_result.reset_mock()
+    await handle_approve_guardian_denied_action(
+        session,
+        {"threadId": thread.id, "conversation_id": thread.id, "event": fresh_event},
+    )
+    final_record = repository.get_conversation(thread.id)
+    assert final_record is not None
+    assert final_record.context_snapshot["guardian_evidence"]["review_ledger"]["review-after-clear"]["manually_approved"] is True
+    session.emit_command_result.assert_awaited_once_with(
+        COMMAND,
+        "",
+        data={"conversation_id": thread.id, "review_id": "review-after-clear", "approval_recorded": True},
+    )

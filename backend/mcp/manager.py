@@ -2379,15 +2379,23 @@ class MCPServerManager:
         task = self._startup_tasks.get(server_name)
         if task is not None:
             await asyncio.shield(task)
-            return
-        lock = self._connection_locks.get(server_name)
-        if lock is not None:
-            async with lock:
-                pass
+        else:
+            lock = self._connection_locks.get(server_name)
+            if lock is not None:
+                async with lock:
+                    pass
+        state = self._servers.get(server_name)
+        if state is not None and state.client is not None and state.client.is_http_recovering:
+            await state.client.wait_for_http_recovery()
 
     def get_client(self, server_name: str) -> MCPClient | None:
         state = self._servers.get(server_name)
-        if state and state.status == ServerStatus.CONNECTED and state.client is not None and state.client.connected:
+        if (
+            state
+            and state.status == ServerStatus.CONNECTED
+            and state.client is not None
+            and (state.client.connected or state.client.is_http_recovering)
+        ):
             return state.client
         return None
 

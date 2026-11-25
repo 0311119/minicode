@@ -374,6 +374,13 @@ class WebSocketManager:
                 for context in self.execution_contexts.contexts_for_host(owner)))
 
     async def unload_conversation_execution(self, conversation_id: str, *, reason: str) -> bool:
+        for owner_session in self.resource_sessions():
+            guardian = owner_session.__dict__.get("_conversation_guardian_hosts", {}).pop(conversation_id, None)
+            if guardian is not None:
+                try:
+                    await guardian.aclose()
+                except Exception:
+                    logger.warning("Failed to close Guardian host for %s during %s", conversation_id, reason, exc_info=True)
         context = self.execution_contexts.context_for(conversation_id)
         if context is None:
             return True

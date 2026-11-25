@@ -16,6 +16,9 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
 
 from backend.mcp.oauth import OAuthTokens, TokenStore
 
@@ -208,5 +211,125 @@ def test_name_only_legacy_tokens_are_not_rebound_to_the_current_url(tmp_path, mo
         finally:
             await flow.aclose()
             await callback.close()
+
+    asyncio.run(scenario())
+
+
+def test_unauthenticated_http_mcp_does_not_serialize_cross_chat_slow_json_behind_oauth_lock(tmp_path: Path, monkeypatch):
+    import socket
+    from backend.mcp.manager import MCPServerConfig, MCPServerManager
+    from backend.tests.test_mcp_boundary_runtime import _actual_config
+
+    class _ConcurrentPeer:
+        def __init__(self) -> None:
+            self.app = FastAPI()
+            self.seq = 0
+            self.hold_entered = asyncio.Event()
+            self.release_hold = asyncio.Event()
+            self.b_completed_at: float | None = None
+            self.a_released_at: float | None = None
+
+            @self.app.get("/mcp")
+            async def get_mcp():
+                return Response(status_code=405)
+
+            @self.app.delete("/mcp")
+            async def del_mcp():
+                return Response(status_code=200)
+
+            @self.app.post("/mcp")
+            async def post_mcp(request: Request):
+                body = await request.json()
+                method = body.get("method")
+                rid = body.get("id")
+                params = body.get("params") or {}
+                if method == "initialize":
+                    self.seq += 1
+                    sid = f"oauth-free-{self.seq}"
+                    return JSONResponse(
+                        {"jsonrpc": "2.0", "id": rid, "result": {
+                            "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                            "serverInfo": {"name": "noauth-peer", "version": "1.0"},
+                            "capabilities": {"tools": {}},
+                        }},
+                        headers={"Mcp-Session-Id": sid},
+                    )
+                if rid is None:
+                    return Response(status_code=202)
+                if method == "tools/list":
+                    return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {"tools": [
+                        {"name": "hold_json", "description": "hold", "inputSchema": {"type": "object", "properties": {}}},
+                        {"name": "echo_b", "description": "echo", "inputSchema": {"type": "object", "properties": {}}},
+                    ]}})
+                if method == "tools/call":
+                    name = params.get("name")
+                    if name == "hold_json":
+                        self.hold_entered.set()
+                        await self.release_hold.wait()
+                        return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {
+                            "content": [{"type": "text", "text": "a:released"}], "isError": False,
+                        }})
+                    if name == "echo_b":
+                        self.b_completed_at = asyncio.get_running_loop().time()
+                        return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {
+                            "content": [{"type": "text", "text": "b:ok"}], "isError": False,
+                        }})
+                return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}})
+
+    async def scenario() -> None:
+        peer = _ConcurrentPeer()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(128)
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(peer.app, host="127.0.0.1", port=port, log_level="warning"))
+        srv_task = asyncio.create_task(server.serve(sockets=[sock]))
+        while not server.started:
+            await asyncio.sleep(0.01)
+
+        url = f"http://127.0.0.1:{port}/mcp"
+        cfg_a = MCPServerConfig("shared", source="user", transport="http", url=url, tool_timeout_sec=5.0, credential_policy="HostFallbackAllowed")
+        cfg_b = MCPServerConfig("shared", source="user", transport="http", url=url, tool_timeout_sec=5.0, credential_policy="HostFallbackAllowed")
+        cfg_path = _actual_config(tmp_path, monkeypatch, {"servers": {"shared": {"transport": "http", "url": url}}})
+        mgr_a = MCPServerManager(
+            config_path=cfg_path,
+            workspace_root=tmp_path,
+            runtime_configs=(cfg_a,),
+            managed_settings_dir=tmp_path / "managed",
+            requirements_path=tmp_path / "requirements.toml",
+        )
+        mgr_b = MCPServerManager(
+            config_path=cfg_path,
+            workspace_root=tmp_path,
+            runtime_configs=(cfg_b,),
+            managed_settings_dir=tmp_path / "managed",
+            requirements_path=tmp_path / "requirements.toml",
+        )
+        try:
+            await mgr_a.start_server(cfg_a)
+            await mgr_b.start_server(cfg_b)
+            client_a = mgr_a.get_client("shared")
+            client_b = mgr_b.get_client("shared")
+            assert client_a is not None and client_b is not None
+
+            call_a = asyncio.create_task(client_a.call_tool("hold_json", {}))
+            await asyncio.wait_for(peer.hold_entered.wait(), 3.0)
+
+            res_b = await asyncio.wait_for(client_b.call_tool("echo_b", {}), 3.0)
+            assert not res_b.is_error and res_b.text == "b:ok"
+            assert peer.b_completed_at is not None
+
+            peer.a_released_at = asyncio.get_running_loop().time()
+            peer.release_hold.set()
+            res_a = await asyncio.wait_for(call_a, 3.0)
+            assert not res_a.is_error and res_a.text == "a:released"
+            assert peer.b_completed_at < peer.a_released_at
+        finally:
+            peer.release_hold.set()
+            await mgr_a.stop_all()
+            await mgr_b.stop_all()
+            server.should_exit = True
+            await asyncio.gather(srv_task, return_exceptions=True)
+            sock.close()
 
     asyncio.run(scenario())

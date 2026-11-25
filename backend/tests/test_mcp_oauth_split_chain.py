@@ -216,7 +216,7 @@ async def test_sdk_login_waits_for_consent_beyond_the_normal_rpc_timeout(tmp_pat
             assert (await asyncio.wait_for(login.wait(), 5))["success"] is True
             await asyncio.wait_for(login._runtime, 5)
             client = manager.get_client(config.name)
-            assert client._session._session_read_timeout_seconds.total_seconds() == 1.0
+            assert client._session._default_read_timeout_seconds == 1.0
             assert (await client._session.list_tools()).tools[0].name == "local_echo"
         finally:
             await manager.stop_all()

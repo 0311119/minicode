@@ -391,6 +391,13 @@ async def _purge_conversation_runtime_state(
     interrupted = getattr(session, "_interrupted_conversation_ids", None)
     if isinstance(interrupted, set):
         interrupted.discard(owner)
+    guardian = session.__dict__.get("_conversation_guardian_hosts", {}).pop(owner, None)
+    if guardian is not None:
+        try:
+            await guardian.aclose()
+        except Exception as exc:
+            logger.warning("Failed to close Guardian host for cleared/deleted %s: %s", owner, exc)
+            errors.append("guardian_host")
     session.run_manager.forget_conversation(owner)
 
     from backend.agent.checkpoint import clear_checkpoints_for_conversation
@@ -3415,6 +3422,12 @@ async def _handle_conversation_truncate_claimed(
             data=outcome.data,
         )
         return True
+
+    for owner_session in _all_resource_sessions(session):
+        guardian = owner_session.__dict__.get("_conversation_guardian_hosts", {}).pop(request.conversation_id, None)
+        if guardian is not None:
+            with suppress(Exception):
+                await guardian.aclose()
 
     for owner_session in _all_live_sessions(session):
         if request.conversation_id != owner_session.active_conversation_id:
