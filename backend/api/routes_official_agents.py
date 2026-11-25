@@ -39,6 +39,11 @@ class LoginCode(BaseModel):
     code: str = Field(min_length=1, max_length=8192)
 
 
+class EnvSecretsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    env: dict[str, str]
+
+
 async def _call(name: str, *args):
     try:
         return await getattr(get_official_agents_service(), name)(*args)
@@ -134,6 +139,16 @@ async def refresh_official_agent_quota(connection_id: str):
 @router.post("/{connection_id}/install")
 async def install_official_agent(connection_id: str):
     return await _call("start", connection_id, "install")
+
+
+@router.post("/{connection_id}/uninstall")
+async def uninstall_official_agent(connection_id: str):
+    return await _call("uninstall_runtime", connection_id)
+
+
+@router.post("/{connection_id}/env")
+async def set_official_agent_env(connection_id: str, request: EnvSecretsInput):
+    return await _call("set_env_secrets", connection_id, request.env)
 
 
 @router.post("/{connection_id}/login")

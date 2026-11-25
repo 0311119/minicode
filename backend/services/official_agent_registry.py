@@ -264,6 +264,7 @@ class OfficialAgentRegistry:
         self._cached_at = 0.0
         self._catalog_lock = asyncio.Lock()
         self._install_locks = {}
+        self._size_cache: dict[tuple[str, int], int] = {}
         self._tasks = set()
         self._closed = False
 
@@ -564,6 +565,52 @@ class OfficialAgentRegistry:
             return list(_arguments(receipt)["args"])
         except (OSError, ValueError, KeyError, TypeError):
             return None
+
+    def managed_install_info(self, install_id: str, command: str | None = None) -> dict | None:
+        if not isinstance(install_id, str) or not re.fullmatch(r"[a-f0-9]{32}", install_id):
+            return None
+        receipt_path = self.root / "receipts" / (install_id + ".json")
+        install_dir = self.root / "installs" / install_id
+        try:
+            mtime_ns = receipt_path.stat().st_mtime_ns
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            recorded_command = receipt.get("command")
+            if not isinstance(recorded_command, str) or not recorded_command:
+                return None
+            if command and recorded_command != command:
+                return None
+            candidate = Path(recorded_command)
+            if not (candidate.is_file() and os.access(candidate, os.X_OK) and candidate.resolve().is_relative_to(install_dir.resolve())):
+                return None
+            cache_key = (install_id, mtime_ns)
+            size_bytes = self._size_cache.get(cache_key)
+            if size_bytes is None:
+                from backend.services.antigravity_installer import _directory_size_bytes
+                size_bytes = _directory_size_bytes(install_dir)
+                for old_key in [k for k in self._size_cache if k[0] == install_id]:
+                    self._size_cache.pop(old_key, None)
+                self._size_cache[cache_key] = size_bytes
+            return {
+                "install_id": install_id,
+                "agent_id": receipt.get("agent_id"),
+                "command": recorded_command,
+                "size_bytes": size_bytes,
+            }
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    async def uninstall_package(self, install_id: str) -> bool:
+        if not isinstance(install_id, str) or not re.fullmatch(r"[a-f0-9]{32}", install_id):
+            return False
+        for key in [k for k in self._size_cache if k[0] == install_id]:
+            self._size_cache.pop(key, None)
+        receipt_path = self.root / "receipts" / (install_id + ".json")
+        install_dir = self.root / "installs" / install_id
+        existed = receipt_path.exists() or install_dir.exists()
+        receipt_path.unlink(missing_ok=True)
+        if install_dir.exists():
+            await run_blocking_io(shutil.rmtree, install_dir, ignore_errors=True)
+        return bool(existed)
 
     async def connect_local(self, agent_id: str, service):
         if self._closed: raise OfficialAgentError("ACP 安装服务已关闭。", 503)

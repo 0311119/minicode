@@ -8,6 +8,7 @@ export type OfficialAgentProvider = {
   installation_url?: string;
   login_mode?: "browser" | "terminal" | "native";
   login_command?: string;
+  default_env_vars?: string[];
   runtime_kind?: "cli" | "sdk";
   supports_multi_account?: boolean;
   can_install_managed?: boolean;
@@ -68,7 +69,14 @@ export type OfficialAgentConnection = {
   enabled: boolean;
   can_run: boolean;
   state?: OfficialAgentConnectionState;
-  runtime: { available: boolean; version?: string | null; path?: string | null; installation_url?: string };
+  runtime: {
+    available: boolean;
+    version?: string | null;
+    path?: string | null;
+    installation_url?: string;
+    managed_installed?: boolean;
+    managed_size_bytes?: number | null;
+  };
   auth: {
     status: "unknown" | "signed_out" | "signed_in" | "error";
     label?: string;
@@ -76,6 +84,7 @@ export type OfficialAgentConnection = {
     message?: string;
     login_command?: string;
     methods?: OfficialAgentAuthMethod[];
+    configured_env_vars?: string[];
     supports_logout?: boolean;
   };
   models: OfficialAgentModel[];
@@ -98,6 +107,26 @@ export function consumeOpenAcpDirectoryRequest() {
   const requested = openAcpDirectoryRequested;
   openAcpDirectoryRequested = false;
   return requested;
+}
+
+export const runTerminalLoginCommandEvent = "minicode:terminal-run-login-command";
+let pendingTerminalLoginCommand: string | null = null;
+export function requestTerminalLoginCommand(command: string) {
+  const trimmed = command.trim();
+  if (!trimmed) return;
+  pendingTerminalLoginCommand = trimmed;
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(runTerminalLoginCommandEvent));
+}
+export function consumeTerminalLoginCommand() {
+  const cmd = pendingTerminalLoginCommand;
+  pendingTerminalLoginCommand = null;
+  return cmd;
+}
+
+export function formatManagedSize(bytes?: number | null): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${Math.round(bytes / (1024 * 1024))} MB`;
 }
 
 export function isOfficialAccountReady(connection: OfficialAgentConnection) {

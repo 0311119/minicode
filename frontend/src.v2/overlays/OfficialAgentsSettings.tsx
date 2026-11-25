@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ChevronDown, Copy, Download, RefreshCw, Trash2 } from "../lib/icons";
-import { focusDesktopWindow } from "../desktop/runtime";
+import { ChevronDown, Copy, Download, LockKeyhole, RefreshCw, Terminal, Trash2 } from "../lib/icons";
+import { focusDesktopWindow, isDesktop } from "../desktop/runtime";
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
 import { type OfficialAgentConnectionState, notifyOfficialAgentsChanged } from "../hooks/useOfficialAgentSelection";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import {
   consumeOpenAcpDirectoryRequest,
+  formatManagedSize,
   openAcpDirectoryEvent,
+  requestTerminalLoginCommand,
   type OfficialAgentQuota,
 } from "../protocol/official-agents";
 import { openAuthWebLink, openPreferredWebLink } from "../lib/open-preferred-target";
+import { visitNavigationRoot } from "../lib/page-navigation";
+import { useAppStore } from "../stores";
 import { SelectMenu } from "../components/SelectMenu";
 import { OfficialAccountIcon } from "../components/OfficialAccountIcon";
 import { MaskedEmail, OfficialQuotaMeter } from "../components/OfficialQuotaMeter";
@@ -25,6 +29,7 @@ type Provider = {
   installation_url?: string;
   login_mode?: "browser" | "terminal" | "native";
   login_command?: string;
+  default_env_vars?: string[];
   runtime_kind?: "cli" | "sdk";
   supports_multi_account?: boolean;
   can_install_managed?: boolean;
@@ -49,7 +54,14 @@ export type OfficialAgentConnection = {
   enabled: boolean;
   can_run: boolean;
   state?: OfficialAgentConnectionState;
-  runtime: { available: boolean; version?: string; path?: string; installation_url?: string };
+  runtime: {
+    available: boolean;
+    version?: string;
+    path?: string;
+    installation_url?: string;
+    managed_installed?: boolean;
+    managed_size_bytes?: number | null;
+  };
   auth: {
     status: "unknown" | "signed_out" | "signed_in" | "error";
     label?: string;
@@ -57,6 +69,7 @@ export type OfficialAgentConnection = {
     message?: string;
     login_command?: string;
     methods?: AuthMethod[];
+    configured_env_vars?: string[];
     supports_logout?: boolean;
   };
   models: { id: string; name: string; description?: string; reasoning_efforts?: string[] }[];
@@ -110,6 +123,7 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
   const [providers, setProviders] = useState<Provider[]>([]);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [codes, setCodes] = useState<Record<string, string>>({});
+  const [envDrafts, setEnvDrafts] = useState<Record<string, string>>({});
   const [editor, setEditor] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [registryOpen, setRegistryOpen] = useState(false);
@@ -343,6 +357,68 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
     }
   });
 
+  const uninstallRuntime = (connection: OfficialAgentConnection) => operate(connection.id, async (signal, current) => {
+    const sizeText = formatManagedSize(connection.runtime.managed_size_bytes);
+    const confirmed = await showConfirm({
+      title: tr("卸载托管运行时？"),
+      message: sizeText
+        ? tr("将删除 MiniCode 独立安装的“{name}”程序文件（释放 {size}），不会影响系统自有 CLI 或已有对话记录。", { name: connection.name, size: sizeText })
+        : tr("将删除 MiniCode 独立安装的“{name}”程序文件，不会影响系统自有 CLI 或已有对话记录。", { name: connection.name }),
+      confirmLabel: tr("卸载运行时"),
+      danger: true,
+    });
+    if (!current() || !confirmed) return;
+    setFeedback(prev => { const next = { ...prev }; delete next[connection.id]; return next; });
+    const result = await request<{ connection: OfficialAgentConnection }>(
+      `/${encodeURIComponent(connection.id)}/uninstall`,
+      { method: "POST", signal },
+    );
+    if (current()) {
+      setConnections(rows => rows.map(row => row.id === result.connection.id ? result.connection : row));
+      notifyOfficialAgentsChanged();
+      pushToast(tr("已卸载 {name} 托管运行时", { name: connection.name }), "success");
+    }
+  });
+
+  const saveEnvSecrets = async (connection: OfficialAgentConnection, envNames: string[]) => {
+    const env: Record<string, string> = {};
+    for (const envName of envNames) {
+      const value = (envDrafts[`${connection.id}:${envName}`] ?? "").trim();
+      if (value) env[envName] = value;
+    }
+    if (Object.keys(env).length === 0) {
+      if ((connection.auth.configured_env_vars?.length ?? 0) > 0) {
+        verifyConnection(connection);
+      }
+      return;
+    }
+    await operate(connection.id, async (signal, current) => {
+      setFeedback(prev => { const next = { ...prev }; delete next[connection.id]; return next; });
+      const saved = await request<{ connection: OfficialAgentConnection }>(
+        `/${encodeURIComponent(connection.id)}/env`,
+        { method: "POST", signal, body: JSON.stringify({ env }) },
+      );
+      if (!current()) return;
+      setConnections(rows => rows.map(row => row.id === saved.connection.id ? saved.connection : row));
+      setEnvDrafts(prev => {
+        const next = { ...prev };
+        for (const envName of envNames) delete next[`${connection.id}:${envName}`];
+        return next;
+      });
+      pushToast(tr("环境变量凭据已保存，正在验证…"), "info");
+      setVerifyingIds(prev => ({ ...prev, [connection.id]: true }));
+      pendingVerifications.current.set(connection.id, { baselineOpId: saved.connection.operation?.id, seenPending: false });
+      const refreshed = await request<{ connection: OfficialAgentConnection }>(
+        `/${encodeURIComponent(connection.id)}/refresh`,
+        { method: "POST", signal },
+      );
+      if (current()) {
+        setConnections(rows => rows.map(row => row.id === refreshed.connection.id ? refreshed.connection : row));
+        notifyOfficialAgentsChanged();
+      }
+    });
+  };
+
   const link = async (url: string) => {
     try { await openPreferredWebLink(url); }
     catch (reason) { if (activeRef.current) setError(messageOf(reason)); }
@@ -353,11 +429,37 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
     catch (reason) { if (activeRef.current) setError(messageOf(reason)); }
   };
 
-  const copyText = (text: string, messageKey: "已复制授权链接") => {
+  const copyText = (text: string, messageKey: "已复制授权链接" | "已复制登录命令" | "已复制环境变量") => {
     void navigator.clipboard?.writeText(text).then(() => {
       pushToast(tr(messageKey), "success");
     }).catch(() => {});
   };
+
+  const runTerminalLogin = (command: string) => {
+    const store = useAppStore.getState();
+    const canUseEmbeddedTerminal = isDesktop() && Boolean(store.workingDirectory?.trim()) && Boolean(store.conversationId?.trim());
+    if (canUseEmbeddedTerminal) {
+      requestTerminalLoginCommand(command);
+      visitNavigationRoot("home");
+      store.openTerminal();
+      return;
+    }
+    void navigator.clipboard?.writeText(command).catch(() => {});
+    pushToast(tr("已复制登录命令，请先打开项目目录再试或在系统终端运行"), "info");
+  };
+
+  const renderTerminalActions = (command: string) => (
+    <div className="official-agent-actions">
+      <button type="button" className="settings-action-button" onClick={() => runTerminalLogin(command)}>
+        <Terminal size={12} aria-hidden="true" />
+        <span>{tr("在内置终端登录")}</span>
+      </button>
+      <button type="button" className="settings-action-button" onClick={() => copyText(command, "已复制登录命令")}>
+        <Copy size={12} aria-hidden="true" />
+        <span>{tr("复制命令")}</span>
+      </button>
+    </div>
+  );
 
   const consent = (connection: OfficialAgentConnection, action: "accept" | "decline") => {
     const operation = connection.operation;
@@ -469,6 +571,7 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
       const connectionFeedback = feedback[connection.id];
       const rawAccountIdentity = connection.auth.label && connection.auth.label !== connection.name ? connection.auth.label : "";
       const planLabel = connection.quota?.plan || connection.auth.plan;
+      const managedSizeLabel = formatManagedSize(connection.runtime.managed_size_bytes);
 
       return <section key={connection.id} className="settings-group official-agent-card" aria-label={connection.name}>
         <div className="official-agent-summary">
@@ -542,6 +645,17 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
                 {isVerifying && <RefreshCw size={12} className="official-agent-spin" aria-hidden="true" />}
                 <span>{tr(isVerifying ? "正在验证…" : "验证连接")}</span>
               </button>
+              {connection.runtime.managed_installed && (
+                <button
+                  type="button"
+                  className="settings-action-button official-agent-action-danger"
+                  disabled={locked}
+                  onClick={() => void uninstallRuntime(connection)}
+                >
+                  <Trash2 size={12} aria-hidden="true" />
+                  <span>{managedSizeLabel ? tr("卸载运行时（{size}）", { size: managedSizeLabel }) : tr("卸载运行时")}</span>
+                </button>
+              )}
               <button type="button" className="settings-action-button" disabled={locked} onClick={() => setEditor(editor === connection.id ? null : connection.id)}>
                 {tr("编辑")}
               </button>
@@ -554,15 +668,92 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
             <div className="official-agent-operation">
               <p>{tr("在终端运行以下命令，然后验证连接。")}</p>
               <code>{loginCommand}</code>
+              {renderTerminalActions(loginCommand)}
             </div>
           )}
-          {connection.runtime.available && !authenticated && connection.auth.methods?.map(method => <div key={method.id} className="official-agent-operation">
-            <div className="settings-row-title">{method.name}</div>{method.description && <p>{method.description}</p>}
-            {method.type === "agent" && <button type="button" className="settings-action-button" disabled={locked}
-              onClick={() => void saveConnection(connection.id, `${endpoint}/login`, { method_id: method.id })}>{tr("登录")}</button>}
-            {method.type === "terminal" && <><p>{tr("在终端运行以下命令，然后验证连接。")}</p><code>{method.command}</code></>}
-            {method.type === "env_var" && <><p>{tr("配置以下环境变量，然后验证连接。")}</p><code>{method.env_var_names?.join(", ")}</code>{method.link && <button type="button" className="settings-action-button" onClick={() => void link(method.link!)}>{tr("配置说明")}</button>}</>}
-          </div>)}
+          {connection.runtime.available && !authenticated && connection.auth.methods?.map(method => {
+            const envNames = method.env_var_names ?? [];
+            const configuredSet = new Set(connection.auth.configured_env_vars ?? []);
+            return (
+              <div key={method.id} className="official-agent-operation">
+                <div className="settings-row-title">{method.name}</div>{method.description && <p>{method.description}</p>}
+                {method.type === "agent" && <button type="button" className="settings-action-button" disabled={locked}
+                  onClick={() => void saveConnection(connection.id, `${endpoint}/login`, { method_id: method.id })}>{tr("登录")}</button>}
+                {method.type === "terminal" && (
+                  <>
+                    <p>{tr("在终端运行以下命令，然后验证连接。")}</p>
+                    <code>{method.command}</code>
+                    {method.command && renderTerminalActions(method.command)}
+                  </>
+                )}
+                {method.type === "env_var" && (
+                  <>
+                    <p>{tr("配置以下环境变量，然后验证连接。")}</p>
+                    <code>{envNames.join(", ")}</code>
+                    {envNames.length > 0 && (
+                      <div className="official-agent-env-form">
+                        {envNames.map(envName => {
+                          const draftKey = `${connection.id}:${envName}`;
+                          const configured = configuredSet.has(envName);
+                          return (
+                            <label key={envName} className="official-agent-env-field">
+                              {(envNames.length > 1 || configured) && (
+                                <span className="official-agent-env-label">
+                                  {envNames.length > 1 && <span>{envName}</span>}
+                                  {configured && <span className="official-agent-env-saved">{tr("已配置（输入新值覆盖）")}</span>}
+                                </span>
+                              )}
+                              <input
+                                type="password"
+                                autoComplete="off"
+                                spellCheck={false}
+                                className="settings-input"
+                                aria-label={envName}
+                                disabled={locked}
+                                placeholder={configured ? tr("已配置（输入新值覆盖）") : envName}
+                                value={envDrafts[draftKey] ?? ""}
+                                onChange={e => setEnvDrafts(prev => ({ ...prev, [draftKey]: e.target.value }))}
+                                onKeyDown={e => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void saveEnvSecrets(connection, envNames);
+                                  }
+                                }}
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <div className="official-agent-actions">
+                      {envNames.length > 0 && (
+                        <button
+                          type="button"
+                          className="settings-action-button"
+                          disabled={locked}
+                          onClick={() => void saveEnvSecrets(connection, envNames)}
+                        >
+                          <LockKeyhole size={12} aria-hidden="true" />
+                          <span>{tr("保存并验证")}</span>
+                        </button>
+                      )}
+                      {envNames.length > 0 && (
+                        <button type="button" className="settings-action-button" onClick={() => copyText(envNames.join(" "), "已复制环境变量")}>
+                          <Copy size={12} aria-hidden="true" />
+                          <span>{tr("复制变量名")}</span>
+                        </button>
+                      )}
+                      {method.link && (
+                        <button type="button" className="settings-action-button" onClick={() => void link(method.link!)}>
+                          {tr("配置说明")}
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
           {editor === connection.id && <form className="official-agent-editor" onSubmit={event => {
             event.preventDefault();
             void saveConnection(connection.id, endpoint, {

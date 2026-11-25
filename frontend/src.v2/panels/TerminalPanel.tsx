@@ -12,6 +12,7 @@ import { useShallow } from "zustand/react/shallow";
 import { desktop, isDesktop, ptyAckExit, ptyClear, ptyKill, ptyList, ptyResize, ptyRestart, ptySnapshot, ptySpawn, ptyWrite } from "../desktop/runtime";
 import type { TerminalSessionInfo } from "../stores/types";
 import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
+import { consumeTerminalLoginCommand, runTerminalLoginCommandEvent } from "../protocol/official-agents";
 import { terminalFontFamily as themeTerminalFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
 import { terminalSessionLabel } from "../lib/terminal-session-title";
 import "./TerminalPanel.css";
@@ -212,6 +213,8 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const [terminatingSessionIds, setTerminatingSessionIds] = useState<Set<string>>(() => new Set());
   const terminatingSessionIdsRef = useRef(new Set<string>());
   const autoCreateAttemptedRef = useRef(false);
+  const pendingLoginCommandRef = useRef<string | null>(null);
+  const pendingLoginTimerRef = useRef<number | null>(null);
 
   const activeSession = terminalSessions.find((session) => (
     session.id === activeTerminalSessionId && session.conversationId === conversationId
@@ -415,6 +418,59 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       document.removeEventListener("visibilitychange", onVisibilityFit);
     };
   }, []);
+
+  useEffect(() => {
+    const queueFromGlobal = () => {
+      const cmd = consumeTerminalLoginCommand();
+      if (cmd) pendingLoginCommandRef.current = cmd;
+      setLoginTrigger(value => value + 1);
+    };
+    const initial = consumeTerminalLoginCommand();
+    if (initial) pendingLoginCommandRef.current = initial;
+    window.addEventListener(runTerminalLoginCommandEvent, queueFromGlobal);
+    return () => {
+      window.removeEventListener(runTerminalLoginCommandEvent, queueFromGlobal);
+      if (pendingLoginTimerRef.current !== null) {
+        window.clearTimeout(pendingLoginTimerRef.current);
+        pendingLoginTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const [loginTrigger, setLoginTrigger] = useState(0);
+
+  useEffect(() => {
+    const cmd = pendingLoginCommandRef.current;
+    if (!cmd) return;
+    const state = useAppStore.getState();
+    const owner = state.conversationId || "";
+    if (!isDesktop() || !owner || !state.workingDirectory) return;
+    if (!visible || !terminalReady || booting || loadedConversationId !== conversationId) return;
+    const runningSession = (state.activeTerminalSessionId
+      ? state.terminalSessions.find(s => s.id === state.activeTerminalSessionId && s.status === "running" && s.conversationId === owner)
+      : undefined)
+      ?? state.terminalSessions.find(s => s.status === "running" && s.conversationId === owner);
+    if (!runningSession) {
+      if (!creatingRef.current && termRef.current) {
+        autoCreateAttemptedRef.current = true;
+        void createSession();
+      }
+      return;
+    }
+    pendingLoginCommandRef.current = null;
+    if (state.activeTerminalSessionId !== runningSession.id) {
+      state.setActiveTerminalSession(runningSession.id);
+    }
+    if (pendingLoginTimerRef.current !== null) {
+      window.clearTimeout(pendingLoginTimerRef.current);
+    }
+    pendingLoginTimerRef.current = window.setTimeout(() => {
+      pendingLoginTimerRef.current = null;
+      if (!isCurrentConversation(owner)) return;
+      writeToSession(runningSession.id, `${cmd}\r`);
+      termRef.current?.focus?.();
+    }, 200);
+  }, [visible, terminalReady, booting, autoCreating, loadedConversationId, conversationId, terminalSessions, activeTerminalSessionId, loginTrigger]);
 
   useEffect(() => {
     if (terminalSessions.length > 0) {

@@ -5,10 +5,10 @@ import {
 import { createPortal } from "react-dom";
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
 import type { DesktopPetState } from "../desktop/runtime";
-import { desktop } from "../desktop/runtime";
+import { desktop, isDesktop } from "../desktop/runtime";
 import {
   ChevronLeft, ChevronRight, Copy, Download, ExternalLink, LockKeyhole, LogIn,
-  LogOut, Plus, RefreshCw, SlidersHorizontal, Trash2, UserRound, XCircle,
+  LogOut, Plus, RefreshCw, SlidersHorizontal, Terminal, Trash2, UserRound, XCircle,
 } from "../lib/icons";
 import { MenuSourceIcon } from "../lib/menu-source-icons";
 import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
@@ -19,7 +19,16 @@ import { MaskedEmail, OfficialQuotaMeter } from "../components/OfficialQuotaMete
 import { formatQuotaInlineChip, useQuotaDisplayMode } from "../lib/official-quota";
 import { useOfficialAccounts } from "../hooks/useOfficialAccounts";
 import { useOfficialAgentSelection } from "../hooks/useOfficialAgentSelection";
-import { isOfficialAccountReady, requestOpenAcpDirectory, type OfficialAgentConnection, type OfficialAgentProvider } from "../protocol/official-agents";
+import {
+  formatManagedSize,
+  isOfficialAccountReady,
+  requestOpenAcpDirectory,
+  requestTerminalLoginCommand,
+  type OfficialAgentAuthMethod,
+  type OfficialAgentConnection,
+  type OfficialAgentProvider,
+} from "../protocol/official-agents";
+import { showConfirm } from "../overlays/DialogService";
 import { pushToast } from "../overlays/ToastContainer";
 import { SourcePetIcon } from "../pets/SourcePetIcon";
 import { useAppStore } from "../stores";
@@ -218,7 +227,10 @@ export function ProfileAccountMenu({
     addAccount,
     installRuntime,
     installProviderRuntime,
+    uninstallRuntime,
     loginWithMethod,
+    saveEnvSecrets,
+    saveProviderEnvSecrets,
     verify,
     refreshQuota,
     logout,
@@ -237,6 +249,7 @@ export function ProfileAccountMenu({
   const [view, setView] = useState<MenuView>({ kind: "root" });
   const [placed, setPlaced] = useState(position);
   const [codes, setCodes] = useState<Record<string, string>>({});
+  const [envDrafts, setEnvDrafts] = useState<Record<string, string>>({});
   const [verifyingIds, setVerifyingIds] = useState<Record<string, boolean>>({});
   const [verifyFeedback, setVerifyFeedback] = useState<Record<string, VerifyFeedback>>({});
   const [quotaMode] = useQuotaDisplayMode();
@@ -258,7 +271,14 @@ export function ProfileAccountMenu({
     const isInside = (event: Event) => {
       const surface = surfaceRef.current;
       const path = event.composedPath();
-      return (anchor != null && path.includes(anchor)) || (surface != null && path.includes(surface));
+      const inDialog = path.some(
+        node => node instanceof HTMLElement && (
+          node.getAttribute("role") === "dialog"
+          || node.classList.contains("dialog-backdrop")
+          || node.classList.contains("mc-dialog-backdrop")
+        ),
+      );
+      return inDialog || (anchor != null && path.includes(anchor)) || (surface != null && path.includes(surface));
     };
     const handleMouseDown = (event: MouseEvent) => {
       if (!isInside(event)) closeMenu(false);
@@ -456,6 +476,73 @@ export function ProfileAccountMenu({
     const created = await addAccount(providerId);
     if (created) {
       enterDetail(providerId, created.id, true);
+    }
+  };
+
+  const runTerminalLogin = (command: string) => {
+    const store = useAppStore.getState();
+    const canUseEmbeddedTerminal = isDesktop() && Boolean(store.workingDirectory?.trim()) && Boolean(store.conversationId?.trim());
+    if (canUseEmbeddedTerminal) {
+      closeMenu(false);
+      requestTerminalLoginCommand(command);
+      visitNavigationRoot("home");
+      store.openTerminal();
+      return;
+    }
+    void navigator.clipboard?.writeText(command).catch(() => {});
+    pushToast(t("已复制登录命令，请先打开项目目录再试或在系统终端运行"), "info");
+  };
+
+  const handleUninstallRuntime = async (connection: OfficialAgentConnection, displayName: string) => {
+    const sizeText = formatManagedSize(connection.runtime.managed_size_bytes);
+    const confirmed = await showConfirm({
+      title: t("卸载托管运行时？"),
+      message: sizeText
+        ? t("将删除 MiniCode 独立安装的“{name}”程序文件（释放 {size}），不会影响系统自有 CLI 或已有对话记录。", { name: displayName, size: sizeText })
+        : t("将删除 MiniCode 独立安装的“{name}”程序文件，不会影响系统自有 CLI 或已有对话记录。", { name: displayName }),
+      confirmLabel: t("卸载运行时"),
+      danger: true,
+    });
+    if (!confirmed) return;
+    clearVerifyFeedback(connection.id);
+    const updated = await uninstallRuntime(connection.id);
+    if (updated) {
+      pushToast(t("已卸载 {name} 托管运行时", { name: displayName }), "success");
+    }
+  };
+
+  const handleSaveEnvSecrets = async (
+    providerId: string,
+    connection: OfficialAgentConnection | undefined,
+    envNames: string[],
+  ) => {
+    const scopeKey = connection?.id ?? `provider:${providerId}`;
+    const payload: Record<string, string> = {};
+    for (const envName of envNames) {
+      const value = (envDrafts[`${scopeKey}:${envName}`] ?? "").trim();
+      if (value) payload[envName] = value;
+    }
+    if (Object.keys(payload).length === 0) {
+      if (connection && (connection.auth.configured_env_vars?.length ?? 0) > 0) {
+        void triggerVerify(connection);
+      }
+      return;
+    }
+    clearVerifyFeedback(connection?.id);
+    const updated = connection
+      ? await saveEnvSecrets(connection.id, payload)
+      : await saveProviderEnvSecrets(providerId, payload);
+    if (updated) {
+      setEnvDrafts(prev => {
+        const next = { ...prev };
+        for (const envName of envNames) delete next[`${scopeKey}:${envName}`];
+        return next;
+      });
+      pushToast(t("环境变量凭据已保存，正在验证…"), "info");
+      if (!connection) {
+        enterDetail(providerId, updated.id, true);
+      }
+      void triggerVerify(updated);
     }
   };
 
@@ -756,6 +843,35 @@ export function ProfileAccountMenu({
       || "";
     const agentMethods = connection?.auth.methods?.filter(method => method.type === "agent") ?? [];
     const envVarMethods = connection?.auth.methods?.filter(method => method.type === "env_var") ?? [];
+    const effectiveEnvVarMethods: OfficialAgentAuthMethod[] = envVarMethods.length > 0
+      ? envVarMethods
+      : (provider?.default_env_vars?.length
+        ? [{
+            id: `${providerId}_default_env`,
+            name: t("配置以下环境变量，然后验证连接。"),
+            description: t("在此填写并保存环境变量凭据后会自动注入该智能体。"),
+            type: "env_var",
+            env_var_names: provider.default_env_vars,
+          }]
+        : []);
+    const managedSizeLabel = formatManagedSize(connection?.runtime.managed_size_bytes);
+    const renderUninstallRow = () => (connection?.runtime.managed_installed ? (
+      <button
+        type="button"
+        role="menuitem"
+        className="mc-menu-item mc-account-nav-row"
+        style={{ color: "var(--state-danger)" }}
+        disabled={busy}
+        onClick={() => void handleUninstallRuntime(connection, name)}
+      >
+        <span className="mc-menu-content">
+          <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><Trash2 size={15} /></span>
+          <span className="flex-fill truncate">
+            {managedSizeLabel ? t("卸载运行时（{size}）", { size: managedSizeLabel }) : t("卸载运行时")}
+          </span>
+        </span>
+      </button>
+    ) : null);
     const installUrl = connection?.runtime.installation_url || provider?.installation_url;
     const opKey = connection && op ? `${connection.id}:${op.id}` : providerId;
     const codeValue = codes[opKey] ?? "";
@@ -928,6 +1044,7 @@ export function ProfileAccountMenu({
                   </span>
                 </button>
               )}
+              {renderUninstallRow()}
               <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" style={{ color: "var(--state-danger)" }}
                 disabled={busy} onClick={() => void remove(connection.id).then(ok => { if (ok) goBack(); })}>
                 <span className="mc-menu-content">
@@ -973,6 +1090,7 @@ export function ProfileAccountMenu({
                   <span className="flex-fill truncate">{t(isVerifying ? "正在验证…" : "重新检测")}</span>
                 </span>
               </button>
+              {renderUninstallRow()}
               {connection && (
                 <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" style={{ color: "var(--state-danger)" }}
                   disabled={busy} onClick={() => void remove(connection.id).then(ok => { if (ok) goBack(); })}>
@@ -1039,13 +1157,22 @@ export function ProfileAccountMenu({
                     <div className="mc-account-terminal-box">
                       <p className="mc-account-detail-note">{t("在终端执行以下命令登录，完成后点击验证连接：")}</p>
                       <code className="mc-account-command-code">{terminalCommand}</code>
-                      <div className="mc-account-inline-actions">
+                      <div className="mc-account-inline-actions mc-account-inline-actions--wrap">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="mc-account-inline-btn is-primary"
+                          onClick={() => runTerminalLogin(terminalCommand)}
+                        >
+                          <Terminal size={12} aria-hidden="true" />
+                          <span>{t("在内置终端登录")}</span>
+                        </button>
                         <button type="button" role="menuitem" className="mc-account-inline-btn"
                           onClick={() => copyText(terminalCommand, "已复制登录命令")}>
                           <Copy size={12} aria-hidden="true" />
                           <span>{t("复制命令")}</span>
                         </button>
-                        <button type="button" role="menuitem" className="mc-account-inline-btn is-primary" disabled={busy || isVerifying}
+                        <button type="button" role="menuitem" className="mc-account-inline-btn" disabled={busy || isVerifying}
                           onClick={() => { if (connection) void triggerVerify(connection); else void login(providerId); }}>
                           <RefreshCw size={12} className={isVerifying ? "mc-account-spin" : undefined} aria-hidden="true" />
                           <span>{t(isVerifying ? "正在验证…" : "检测本机登录")}</span>
@@ -1053,36 +1180,88 @@ export function ProfileAccountMenu({
                       </div>
                     </div>
                   )}
-                  {connection && envVarMethods.map(method => (
-                    <div key={method.id} className="mc-account-terminal-box">
-                      <p className="mc-account-detail-note">{method.description || t("配置以下环境变量，然后验证连接。")}</p>
-                      {Boolean(method.env_var_names?.length) && (
-                        <code className="mc-account-command-code">{method.env_var_names!.join(", ")}</code>
-                      )}
-                      <div className="mc-account-inline-actions">
-                        {Boolean(method.env_var_names?.length) && (
-                          <button type="button" role="menuitem" className="mc-account-inline-btn"
-                            onClick={() => copyText(method.env_var_names!.join(" "), "已复制环境变量")}>
-                            <Copy size={12} aria-hidden="true" />
-                            <span>{t("复制变量名")}</span>
-                          </button>
+                  {effectiveEnvVarMethods.map(method => {
+                    const envNames = method.env_var_names ?? [];
+                    const scopeKey = connection?.id ?? `provider:${providerId}`;
+                    const configuredSet = new Set(connection?.auth.configured_env_vars ?? []);
+                    return (
+                      <div key={method.id} className="mc-account-terminal-box">
+                        <p className="mc-account-detail-note">
+                          {method.description || t("在此填写并保存环境变量凭据后会自动注入该智能体。")}
+                        </p>
+                        {envNames.length > 0 && (
+                          <code className="mc-account-command-code">{envNames.join(", ")}</code>
                         )}
-                        {method.link && (
-                          <button type="button" role="menuitem" className="mc-account-inline-btn"
-                            onClick={() => void openPreferredWebLink(method.link!)}>
-                            <ExternalLink size={12} aria-hidden="true" />
-                            <span>{t("配置说明")}</span>
-                          </button>
+                        {envNames.length > 0 && (
+                          <div className="mc-account-env-form">
+                            {envNames.map(envName => {
+                              const draftKey = `${scopeKey}:${envName}`;
+                              const configured = configuredSet.has(envName);
+                              return (
+                                <label key={envName} className="mc-account-env-field">
+                                  <span className="mc-account-env-label">
+                                    <span>{envName}</span>
+                                    {configured && <span className="mc-account-env-saved">{t("已配置（输入新值覆盖）")}</span>}
+                                  </span>
+                                  <input
+                                    type="password"
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    className="mc-account-code-input"
+                                    placeholder={configured ? t("已配置（输入新值覆盖）") : envName}
+                                    value={envDrafts[draftKey] ?? ""}
+                                    onChange={e => setEnvDrafts(prev => ({ ...prev, [draftKey]: e.target.value }))}
+                                    onKeyDown={e => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        void handleSaveEnvSecrets(providerId, connection, envNames);
+                                      }
+                                    }}
+                                  />
+                                </label>
+                              );
+                            })}
+                          </div>
                         )}
-                        <button type="button" role="menuitem" className="mc-account-inline-btn is-primary" disabled={busy || isVerifying}
-                          onClick={() => void triggerVerify(connection)}>
-                          <RefreshCw size={12} className={isVerifying ? "mc-account-spin" : undefined} aria-hidden="true" />
-                          <span>{t(isVerifying ? "正在验证…" : "验证连接")}</span>
-                        </button>
+                        <div className="mc-account-inline-actions mc-account-inline-actions--wrap">
+                          {envNames.length > 0 && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="mc-account-inline-btn is-primary"
+                              disabled={busy || isVerifying}
+                              onClick={() => void handleSaveEnvSecrets(providerId, connection, envNames)}
+                            >
+                              <LockKeyhole size={12} aria-hidden="true" />
+                              <span>{t("保存并验证")}</span>
+                            </button>
+                          )}
+                          {envNames.length > 0 && (
+                            <button type="button" role="menuitem" className="mc-account-inline-btn"
+                              onClick={() => copyText(envNames.join(" "), "已复制环境变量")}>
+                              <Copy size={12} aria-hidden="true" />
+                              <span>{t("复制变量名")}</span>
+                            </button>
+                          )}
+                          {method.link && (
+                            <button type="button" role="menuitem" className="mc-account-inline-btn"
+                              onClick={() => void openPreferredWebLink(method.link!)}>
+                              <ExternalLink size={12} aria-hidden="true" />
+                              <span>{t("配置说明")}</span>
+                            </button>
+                          )}
+                          {connection && (
+                            <button type="button" role="menuitem" className="mc-account-inline-btn" disabled={busy || isVerifying}
+                              onClick={() => void triggerVerify(connection)}>
+                              <RefreshCw size={12} className={isVerifying ? "mc-account-spin" : undefined} aria-hidden="true" />
+                              <span>{t(isVerifying ? "正在验证…" : "验证连接")}</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
-                  {!terminalCommand && envVarMethods.length === 0 && provider?.login_mode !== "browser" && (
+                    );
+                  })}
+                  {!terminalCommand && effectiveEnvVarMethods.length === 0 && provider?.login_mode !== "browser" && (
                     <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy || isVerifying}
                       onClick={() => { if (connection) void triggerVerify(connection); else void login(providerId); }}>
                       <span className="mc-menu-content">
@@ -1111,6 +1290,7 @@ export function ProfileAccountMenu({
                       </span>
                     </button>
                   )}
+                  {renderUninstallRow()}
                   {connection && (
                     <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" style={{ color: "var(--state-danger)" }}
                       disabled={busy} onClick={() => void remove(connection.id).then(ok => { if (ok) goBack(); })}>

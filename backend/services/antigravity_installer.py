@@ -34,6 +34,45 @@ def _managed_root(state_dir: Path) -> Path:
     return Path(state_dir) / "official-agents" / "managed" / "antigravity"
 
 
+def _directory_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for root_dir, _, filenames in os.walk(path, followlinks=False):
+        for name in filenames:
+            entry = Path(root_dir) / name
+            try:
+                if entry.is_symlink():
+                    continue
+                total += entry.lstat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def managed_antigravity_info(state_dir: Path) -> dict[str, Any] | None:
+    exe_path = resolve_managed_antigravity(state_dir)
+    if not exe_path:
+        return None
+    return {
+        "path": exe_path,
+        "size_bytes": _directory_size_bytes(_managed_root(state_dir)),
+    }
+
+
+async def uninstall_managed_antigravity(state_dir: Path) -> bool:
+    root = _managed_root(state_dir)
+    if not root.exists():
+        return False
+    lock_file = Path(state_dir) / "official-agents" / "managed" / ".antigravity.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with file_mutation_locks([lock_file]):
+        if not root.exists():
+            return False
+        await run_blocking_io(shutil.rmtree, root, ignore_errors=True)
+    return not root.exists()
+
+
 def _is_musl_linux() -> bool:
     if platform.system() != "Linux":
         return False

@@ -279,6 +279,24 @@ class OfficialAccountsStore {
     this.publish({ error: "" });
     return this.mutate(`install:${provider}`, `/providers/${encodeURIComponent(provider)}/install`, undefined, "POST");
   };
+  uninstallRuntime = (connectionId: string) => {
+    this.publish({ error: "" });
+    return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/uninstall`, undefined, "POST");
+  };
+  saveEnvSecrets = (connectionId: string, env: Record<string, string>) => {
+    this.publish({ error: "" });
+    return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/env`, { env }, "POST");
+  };
+  saveProviderEnvSecrets = async (provider: string, env: Record<string, string>): Promise<OfficialAgentConnection | undefined> => {
+    const existing = this.snapshot.connections.find(row => row.provider === provider);
+    if (existing) {
+      return await this.saveEnvSecrets(existing.id, env);
+    }
+    this.publish({ error: "" });
+    const created = await this.mutate(`add:${provider}`, "", { provider }, "POST");
+    if (!created || !this.currentOwner()) return created;
+    return await this.saveEnvSecrets(created.id, env) ?? created;
+  };
   verify = (connectionId: string) => {
     this.publish({ error: "" });
     return this.mutate(connectionId, `/${encodeURIComponent(connectionId)}/refresh`, undefined, "POST",
@@ -382,6 +400,7 @@ export function useOfficialAccounts(active: boolean) {
   return {
     ...snapshot, refresh: store.refresh, login: store.login, loginConnection: store.loginConnection, addAccount: store.addAccount,
     installRuntime: store.installRuntime, installProviderRuntime: store.installProviderRuntime,
+    uninstallRuntime: store.uninstallRuntime, saveEnvSecrets: store.saveEnvSecrets, saveProviderEnvSecrets: store.saveProviderEnvSecrets,
     startLogin: store.startLogin, verify: store.verify, refreshQuota: store.refreshQuota, refreshAllQuotas: store.refreshAllQuotas,
     logout: store.logout, remove: store.remove,
     loginWithMethod: store.loginWithMethod, submitCode: store.submitCode,

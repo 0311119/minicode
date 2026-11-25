@@ -37,8 +37,8 @@
 .official-agent-editor { gap: 16px; }
 .official-agent-editor > label { display: flex; flex-direction: column; gap: 8px; width: 100%; font-size: var(--text-sm); }
 .official-agent-editor input, .official-agent-editor textarea { width: 100%; min-width: 0; }
-.official-agents-settings :is(.official-agent-editor, .official-agent-code) .settings-input { box-sizing: border-box; min-height: 36px; padding: 8px 10px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--surface-base); color: var(--text-primary); font-size: var(--text-sm); font-weight: var(--fw-regular); line-height: 18px; }
-.official-agents-settings :is(.official-agent-editor, .official-agent-code) .settings-input:focus { border-color: var(--border-focus, var(--text-primary)); outline: none; }
+.official-agents-settings :is(.official-agent-editor, .official-agent-code, .official-agent-env-form) .settings-input { box-sizing: border-box; min-height: 36px; padding: 8px 10px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--surface-base); color: var(--text-primary); font-size: var(--text-sm); font-weight: var(--fw-regular); line-height: 18px; }
+.official-agents-settings :is(.official-agent-editor, .official-agent-code, .official-agent-env-form) .settings-input:focus { border-color: var(--border-focus, var(--text-primary)); outline: none; }
 .official-agent-editor textarea { resize: vertical; font-family: var(--font-mono); }
 .official-agent-code { display: flex; gap: 8px; width: 100%; align-items: center; }
 .official-agent-code input { min-width: 0; flex: 1; }
@@ -61,3 +61,8 @@
   .official-agent-details { padding-left: 0; }
 }
 @media (prefers-reduced-motion: reduce) { .official-agent-chevron { transition: none; } .official-agent-spin { animation: none; } }
+.official-agents-settings .official-agent-action-danger { color: var(--state-danger); }
+.official-agent-env-form { display: flex; flex-direction: column; gap: 8px; width: 100%; max-width: 460px; }
+.official-agent-env-field { display: flex; flex-direction: column; gap: 4px; width: 100%; }
+.official-agent-env-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-secondary); }
+.official-agent-env-saved { font-family: var(--font-ui); font-size: var(--text-xs); color: var(--state-success); }

@@ -2445,5 +2445,17 @@
   "内置已支持": "Built-in",
   "使用本机": "Use local",
   "正在绑定本机 CLI…": "Connecting local CLI…",
-  "已连接本机 CLI。请验证连接并按智能体要求登录。": "Connected local CLI. Verify connection and sign in as required by the agent."
+  "已连接本机 CLI。请验证连接并按智能体要求登录。": "Connected local CLI. Verify connection and sign in as required by the agent.",
+  "卸载运行时": "Uninstall runtime",
+  "卸载运行时（{size}）": "Uninstall runtime ({size})",
+  "卸载托管运行时？": "Uninstall managed runtime?",
+  "将删除 MiniCode 独立安装的“{name}”程序文件（释放 {size}），不会影响系统自有 CLI 或已有对话记录。": "Remove MiniCode's isolated “{name}” runtime ({size})? Your system CLI and chat history will be preserved.",
+  "将删除 MiniCode 独立安装的“{name}”程序文件，不会影响系统自有 CLI 或已有对话记录。": "Remove MiniCode's isolated “{name}” runtime? Your system CLI and chat history will be preserved.",
+  "已卸载 {name} 托管运行时": "Uninstalled {name} managed runtime",
+  "在内置终端登录": "Sign in in terminal",
+  "已复制登录命令，请先打开项目目录再试或在系统终端运行": "Copied login command. Open a workspace first or run it in your system terminal.",
+  "保存并验证": "Save & verify",
+  "已配置（输入新值覆盖）": "Configured (enter new value to replace)",
+  "环境变量凭据已保存，正在验证…": "Saved credentials, verifying…",
+  "在此填写并保存环境变量凭据后会自动注入该智能体。": "Enter and save your key below; MiniCode injects it securely for this agent."
 }
