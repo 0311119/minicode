@@ -3,16 +3,22 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
+from dataclasses import replace
 from pathlib import Path
 import shutil
+import time
 from typing import Any, Callable
 import uuid
 
+from backend.agent.conversation_query_guard import conversation_query_guards
+from backend.agent.message import UserCommand
 from backend.async_cleanup import to_thread_cancel_safe
 from backend.config import load_config, load_config_layer_stack
 from backend.conversations.repository import ConversationRepository
 from backend.feature_flags import feature_flags_payload
 from backend.hooks.discovery import discover_hook_snapshot
+from backend.llm.model_registry import create_session_llm
 from backend.plugins.manager import MarketplaceRegistry, PluginManager
 from backend.services.plugin_settings_service import (
     get_plugin_settings,
@@ -22,8 +28,15 @@ from backend.services.plugin_settings_service import (
 from backend.skills.loader import SkillLoader
 from backend.skills.manager import SkillManager
 from backend.skills.runtime_roots import RuntimeSkillRoots
-from .protocol import INVALID_PARAMS, JsonRpcError, JsonRpcSession, METHOD_NOT_FOUND
-from .turn_bridge import ActiveTurn, run_thread_turn
+from .protocol import INTERNAL_ERROR, INVALID_PARAMS, JsonRpcError, JsonRpcSession, METHOD_NOT_FOUND
+from .turn_bridge import (
+    ActiveTurn,
+    _format_turn_input,
+    build_restored_context_builder,
+    build_v2_tool_item,
+    resolve_thread_policy,
+    run_thread_turn,
+)
 
 
 def _serialize_thread(summary_or_record: Any, *, include_turns: bool = False) -> dict[str, Any]:
@@ -37,27 +50,186 @@ def _serialize_thread(summary_or_record: Any, *, include_turns: bool = False) ->
         "permissionMode": str(getattr(summary_or_record, "permission_mode", "confirm") or "confirm"),
         "modelSelection": dict(getattr(summary_or_record, "model_selection", {}) or {}),
     }
+    snapshot = getattr(summary_or_record, "context_snapshot", None)
+    policy = snapshot.get("app_server_policy") if isinstance(snapshot, dict) else None
+    if isinstance(policy, dict):
+        if policy.get("approval_policy") is not None:
+            payload["approvalPolicy"] = policy["approval_policy"]
+        if policy.get("sandbox_mode"):
+            payload["sandbox"] = policy["sandbox_mode"]
     if include_turns and hasattr(summary_or_record, "transcript"):
         payload["turns"] = _transcript_to_turns(getattr(summary_or_record, "transcript", []))
     return payload
 
 
+def _transcript_tool_calls(msg: dict[str, Any]) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    candidates: list[dict[str, Any]] = []
+    raw_calls = msg.get("tool_calls")
+    if isinstance(raw_calls, list):
+        candidates.extend(call for call in raw_calls if isinstance(call, dict))
+    blocks = msg.get("blocks")
+    if isinstance(blocks, list):
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "tool_call" and isinstance(block.get("record"), dict):
+                candidates.append(block["record"])
+    for call in candidates:
+        raw_id = call.get("id") or call.get("tool_call_id") or call.get("toolCallId") or ""
+        call_id = str(raw_id).strip()
+        if call_id:
+            if call_id in seen_ids:
+                continue
+            seen_ids.add(call_id)
+        calls.append(call)
+    return calls
+
+
 def _transcript_to_turns(transcript: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    turns: list[dict[str, Any]] = []
+    ordered_turns: list[dict[str, Any]] = []
+    turns_by_id: dict[str, dict[str, Any]] = {}
+    current_turn: dict[str, Any] | None = None
+
+    def _get_or_create_turn(explicit_tid: str, *, start_new: bool) -> dict[str, Any]:
+        nonlocal current_turn
+        if explicit_tid:
+            existing = turns_by_id.get(explicit_tid)
+            if existing is not None:
+                current_turn = existing
+                return existing
+            turn = {"id": explicit_tid, "status": "completed", "items": [], "error": None}
+            turns_by_id[explicit_tid] = turn
+            ordered_turns.append(turn)
+            current_turn = turn
+            return turn
+        if start_new or current_turn is None:
+            tid = f"turn-{len(ordered_turns)}"
+            while tid in turns_by_id:
+                tid = f"turn-{len(ordered_turns)}-{uuid.uuid4().hex[:4]}"
+            turn = {"id": tid, "status": "completed", "items": [], "error": None}
+            turns_by_id[tid] = turn
+            ordered_turns.append(turn)
+            current_turn = turn
+            return turn
+        return current_turn
+
     for index, msg in enumerate(transcript or ()):
         if not isinstance(msg, dict):
             continue
-        turns.append({
-            "id": str(msg.get("turn_id") or msg.get("id") or f"turn-{index}"),
-            "role": str(msg.get("role") or ""),
-            "content": str(msg.get("content") or ""),
-            "items": [{
-                "id": str(msg.get("id") or f"item-{index}"),
-                "type": "userMessage" if msg.get("role") == "user" else "agentMessage",
-                "text": str(msg.get("content") or ""),
-            }],
-        })
-    return turns
+        role = str(msg.get("role") or "").strip().lower()
+        explicit_tid = str(msg.get("turn_id") or "").strip()
+        msg_id = str(msg.get("id") or f"item-{index}")
+        turn = _get_or_create_turn(explicit_tid, start_new=(role == "user"))
+
+        if role == "user":
+            content_parts: list[dict[str, Any]] = []
+            raw_content = msg.get("content")
+            if isinstance(raw_content, list):
+                for part in raw_content:
+                    if isinstance(part, dict):
+                        content_parts.append(dict(part))
+                    elif isinstance(part, str) and part:
+                        content_parts.append({"type": "text", "text": part})
+            elif raw_content is not None and str(raw_content):
+                content_parts.append({"type": "text", "text": str(raw_content)})
+            for attachment in msg.get("attachments") or ():
+                if isinstance(attachment, dict):
+                    kind = str(attachment.get("type") or "")
+                    if kind in {"image", "localImage"}:
+                        content_parts.append(dict(attachment))
+            if not content_parts:
+                content_parts.append({"type": "text", "text": ""})
+            turn["items"].append({
+                "id": msg_id,
+                "type": "userMessage",
+                "content": content_parts,
+            })
+            continue
+
+        if role == "assistant":
+            terminal = str(msg.get("terminal_status") or "").strip().lower()
+            if terminal in {"interrupted", "cancelled"}:
+                turn["status"] = "interrupted"
+            elif terminal == "failed":
+                turn["status"] = "failed"
+
+            reasoning_emitted = False
+            blocks = msg.get("blocks")
+            if isinstance(blocks, list):
+                for b_idx, block in enumerate(blocks):
+                    if not isinstance(block, dict):
+                        continue
+                    btype = str(block.get("type") or "")
+                    bsource = str(block.get("source") or "").strip().lower()
+                    if btype == "thinking" or (btype == "process" and bsource in {"thinking", "reasoning"}):
+                        rtext = str(block.get("content") or "")
+                        if rtext:
+                            turn["items"].append({
+                                "id": str(block.get("item_id") or block.get("id") or f"{msg_id}_reason_{b_idx}"),
+                                "type": "reasoning",
+                                "summary": [],
+                                "content": [rtext],
+                            })
+                            reasoning_emitted = True
+            if not reasoning_emitted and msg.get("thinking"):
+                turn["items"].append({
+                    "id": f"{msg_id}_reason_0",
+                    "type": "reasoning",
+                    "summary": [],
+                    "content": [str(msg["thinking"])],
+                })
+
+            for t_idx, call in enumerate(_transcript_tool_calls(msg)):
+                call_id = str(call.get("id") or call.get("tool_call_id") or call.get("toolCallId") or f"{msg_id}_tool_{t_idx}")
+                tool_name = str(call.get("name") or call.get("tool_name") or call.get("toolName") or "run_command")
+                args = call.get("args") if isinstance(call.get("args"), dict) else (
+                    call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+                )
+                raw_status = str(call.get("status") or "").strip().lower()
+                is_error = bool(call.get("isError") or call.get("is_error")) or raw_status in {"failed", "error"}
+                v2_status = "failed" if is_error else ("inProgress" if raw_status in {"pending", "running", "in_progress"} else "completed")
+                output = str(
+                    call.get("summary")
+                    or call.get("output")
+                    or call.get("content")
+                    or call.get("result")
+                    or call.get("contentPreview")
+                    or ""
+                )
+                exit_code = call.get("exitCode", call.get("exit_code"))
+                turn["items"].append(
+                    build_v2_tool_item(
+                        call_id,
+                        tool_name,
+                        args,
+                        status=v2_status,
+                        output=output,
+                        is_error=is_error,
+                        exit_code=exit_code if isinstance(exit_code, int) else None,
+                    )
+                )
+
+            text = str(msg.get("content") or "")
+            if text:
+                turn["items"].append({
+                    "id": msg_id,
+                    "type": "agentMessage",
+                    "text": text,
+                })
+            continue
+
+        if role == "system":
+            blocks = msg.get("blocks")
+            if isinstance(blocks, list) and any(
+                isinstance(b, dict) and b.get("itemKind") == "context_compaction"
+                for b in blocks
+            ):
+                turn["items"].append({
+                    "id": msg_id,
+                    "type": "contextCompaction",
+                })
+
+    return ordered_turns
 
 
 def _resolve_fs_path(raw: str, default_root: Path) -> Path:
@@ -215,18 +387,28 @@ class AppServerService:
 
     async def handle_thread_start(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         cwd = str(params.get("cwd") or self.default_workspace)
-        mode = str(params.get("approvalPolicy") or params.get("permissionMode") or "confirm")
-        if mode == "never":
-            mode = "bypass"
-        elif mode == "on-request":
-            mode = "confirm"
+        try:
+            mode, approval_policy, sandbox_mode = resolve_thread_policy(params)
+        except ValueError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        model_selection: dict[str, str] = {}
+        if params.get("model"):
+            model_selection["model"] = str(params["model"]).strip()
+        if params.get("provider"):
+            model_selection["provider"] = str(params["provider"]).strip()
         record = await to_thread_cancel_safe(
             self.repository.create_conversation,
             title=str(params.get("title") or "New thread"),
             workspace_root=cwd,
             execution_cwd=cwd,
             permission_mode=mode,
-            model_selection={"model": str(params["model"])} if params.get("model") else None,
+            model_selection=model_selection or None,
+            context_snapshot={
+                "app_server_policy": {
+                    "approval_policy": approval_policy,
+                    "sandbox_mode": sandbox_mode,
+                }
+            },
         )
         self._loaded_threads.add(record.id)
         thread = _serialize_thread(record, include_turns=True)
@@ -240,6 +422,16 @@ class AppServerService:
         record = await to_thread_cancel_safe(self.repository.get_conversation_for_resume, tid)
         if record is None:
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        model_updates: dict[str, str] = {}
+        if params.get("model"):
+            model_updates["model"] = str(params["model"]).strip()
+        if params.get("provider"):
+            model_updates["provider"] = str(params["provider"]).strip()
+        if model_updates:
+            merged_selection = {**(dict(record.model_selection or {})), **model_updates}
+            updated = await to_thread_cancel_safe(self.repository.update_model_selection, tid, merged_selection)
+            if updated is not None:
+                record = updated
         self._loaded_threads.add(record.id)
         return {"thread": _serialize_thread(record, include_turns=True)}
 
@@ -330,20 +522,104 @@ class AppServerService:
         return {"data": sorted(self._loaded_threads), "nextCursor": None}
 
     async def handle_thread_compact_start(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        from backend.agent.context import CompactionNoopError
+
         tid = str(params.get("threadId") or "").strip()
-        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
-        if record is None:
-            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
-        await session.notify("thread/compacted", {"threadId": tid, "turnId": f"compact_{uuid.uuid4().hex[:8]}"})
-        return {}
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        if any(k_tid == tid for k_tid, _ in self._active_turns):
+            raise JsonRpcError(INVALID_PARAMS, f"Thread has an active turn: {tid}")
+        guards = conversation_query_guards()
+        claim = guards.try_start(tid, owner_id=f"app-server:compact:{uuid.uuid4().hex}")
+        if claim is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread is busy: {tid}")
+        try:
+            record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+            if record is None:
+                raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+            cwd = Path(params.get("cwd") or record.execution_cwd or record.workspace_root or self.default_workspace)
+            config = await to_thread_cancel_safe(load_config, cwd=cwd)
+            selection = dict(getattr(record, "model_selection", None) or {})
+            selected_model = str(params.get("model") or selection.get("model") or "").strip()
+            selected_provider = str(params.get("provider") or selection.get("provider") or "").strip()
+            if selected_model or selected_provider:
+                llm_updates: dict[str, Any] = {}
+                if selected_model:
+                    llm_updates["model"] = selected_model
+                if selected_provider:
+                    llm_updates["provider"] = selected_provider
+                config = replace(config, llm=replace(config.llm, **llm_updates))
+            llm_adapter = self.llm_factory(config) if callable(self.llm_factory) else None
+            if llm_adapter is None:
+                llm_adapter = await to_thread_cancel_safe(create_session_llm, config)
+            context_builder = build_restored_context_builder(
+                record,
+                llm=llm_adapter,
+                workspace_root=cwd,
+                config=config,
+            )
+            if context_builder.history_length == 0:
+                raise JsonRpcError(INVALID_PARAMS, f"Thread has no history to compact: {tid}")
+            focus = str(params.get("focus") or "").strip()
+            try:
+                summary = await context_builder.compact(focus=focus, manual=True)
+            except CompactionNoopError as exc:
+                raise JsonRpcError(INVALID_PARAMS, str(exc) or "Nothing to compact") from exc
+            except JsonRpcError:
+                raise
+            except Exception as exc:
+                raise JsonRpcError(INTERNAL_ERROR, f"Context compaction failed: {exc}") from exc
+
+            saved_snapshot = context_builder.export_snapshot()
+            old_snap = getattr(record, "context_snapshot", None)
+            if isinstance(old_snap, dict) and "app_server_policy" in old_snap:
+                saved_snapshot["app_server_policy"] = copy.deepcopy(old_snap["app_server_policy"])
+            summary_text = str(summary or "").strip()
+            compact_turn_id = f"compact_{uuid.uuid4().hex[:8]}"
+            now_ms = int(time.time() * 1000)
+            compaction_item = {
+                "id": compact_turn_id,
+                "source": "manual",
+                "status": "completed",
+                "started_at": now_ms,
+                "finished_at": now_ms,
+            }
+            committed = await to_thread_cancel_safe(
+                self.repository.commit_compaction,
+                tid,
+                context_snapshot=saved_snapshot,
+                state="compacted",
+                summary=summary_text,
+                expected_revision=record.revision,
+                compaction_item=compaction_item,
+                operation_turn_id=compact_turn_id,
+            )
+            if committed is None:
+                raise JsonRpcError(INVALID_PARAMS, f"Thread disappeared during compaction: {tid}")
+            await session.notify("thread/compacted", {"threadId": tid, "turnId": compact_turn_id})
+            return {"turnId": compact_turn_id, "summary": summary_text}
+        finally:
+            guards.end(claim)
 
     async def handle_turn_start(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
         if not tid:
             raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        try:
+            _format_turn_input(params.get("input"))
+            resolve_thread_policy(params, existing_record=record)
+        except ValueError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        if any(k_tid == tid for k_tid, _ in self._active_turns):
+            raise JsonRpcError(INVALID_PARAMS, f"Thread already has an active turn: {tid}")
+
         turn_id = f"turn_{uuid.uuid4().hex[:12]}"
         cancel_event = asyncio.Event()
         active = ActiveTurn(thread_id=tid, turn_id=turn_id, cancel_event=cancel_event)
+        active.turn_input_queue.begin_turn(turn_id)
         key = (tid, turn_id)
         self._active_turns[key] = active
 
@@ -369,8 +645,26 @@ class AppServerService:
         active = self._active_turns.get((tid, turn_id))
         if active is None:
             raise JsonRpcError(INVALID_PARAMS, f"Active turn not found: {tid}/{turn_id}")
-        raw_input = params.get("input") or []
-        active.steer_queue.append(str(raw_input))
+        if not active.accepting_steer or active.cancel_event.is_set() or active.turn_input_queue.sealed:
+            raise JsonRpcError(INVALID_PARAMS, f"Turn can no longer accept steer: {tid}/{turn_id}")
+        try:
+            steer_text, steer_attachments = _format_turn_input(params.get("input"))
+        except ValueError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        if not steer_text.strip() and not steer_attachments:
+            raise JsonRpcError(INVALID_PARAMS, "Steer input cannot be empty")
+        cmd = UserCommand(
+            type="user_message",
+            data={
+                "content": steer_text,
+                "attachments": steer_attachments,
+                "user_message_id": f"usr_{uuid.uuid4().hex}",
+            },
+        )
+        enqueued = active.turn_input_queue.enqueue_command(cmd, expected_turn_id=turn_id)
+        if enqueued is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Turn rejected steer: {tid}/{turn_id}")
+        active.steer_queue.append(steer_text)
         return {"turnId": turn_id}
 
     async def handle_turn_interrupt(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:

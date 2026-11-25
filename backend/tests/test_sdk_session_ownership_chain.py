@@ -257,3 +257,563 @@ async def test_sdk_node_kernel_persists_between_prompts_and_closes_before_enviro
     finally:
         await session.aclose()
         await environments.close()
+
+
+def _isolated_app_runtime(monkeypatch, tmp_path):
+    import backend.agent.runtime as runtime_module
+
+    rt = AgentRuntime(
+        metrics_file=tmp_path / "runtime" / "metrics.jsonl",
+        enable_lease_heartbeat=False,
+    )
+    monkeypatch.setattr(runtime_module, "_DEFAULT_RUNTIME", rt)
+    return rt
+
+
+class _RpcSessionRecorder:
+    def __init__(self) -> None:
+        self.events: list[dict] = []
+
+    async def notify(self, method: str, params: dict) -> None:
+        from copy import deepcopy
+
+        self.events.append({"method": method, "params": deepcopy(params)})
+
+
+def test_app_server_permissions_keep_approval_and_sandbox_independent(tmp_path) -> None:
+    from unittest.mock import patch
+    from backend.app_server.protocol import INVALID_PARAMS, JsonRpcError
+    from backend.app_server.service import AppServerService
+    from backend.app_server.turn_bridge import build_thread_permission_context
+    from backend.config import PermissionSettings
+    from backend.config_layers import ConfigLayerStack
+    from backend.conversations.repository import ConversationRepository
+    from backend.permissions.checker import PermissionChecker
+    from backend.permissions.context import PermissionContext
+    from backend.sandbox.policy import sandbox_policy_for_permission_context
+
+    async def scenario() -> None:
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        repo = ConversationRepository(base_dir=tmp_path / "repos")
+        service = AppServerService(repository=repo, default_workspace=workspace)
+        rpc_session = _RpcSessionRecorder()
+        checker = PermissionChecker(PermissionSettings(), workspace)
+        stack = ConfigLayerStack(layers=())
+
+        expectations = [
+            ("never", "workspace-write", "confirm", "never", "workspace-write", False, False),
+            ("never", "read-only", "plan", "never", "read-only", False, False),
+            ("on-request", "workspace-write", "confirm", "on-request", "workspace-write", False, False),
+            ("never", "danger-full-access", "bypass", "never", "danger-full-access", True, True),
+        ]
+        for approval, sandbox, expected_mode, exp_approval, exp_sandbox, exp_no_sb, exp_net in expectations:
+            res = await service.handle_thread_start(
+                {"cwd": str(workspace), "approvalPolicy": approval, "sandbox": sandbox},
+                rpc_session,
+            )
+            tid = res["thread"]["id"]
+            record = repo.get_conversation(tid)
+            assert record is not None
+            assert record.permission_mode == expected_mode
+            assert record.context_snapshot["app_server_policy"] == {
+                "approval_policy": exp_approval,
+                "sandbox_mode": exp_sandbox,
+            }
+            mode_only = PermissionContext(mode=record.permission_mode)
+            policy_from_mode = sandbox_policy_for_permission_context(workspace, mode_only, config_stack=stack)
+            assert policy_from_mode.disable_os_sandbox is exp_no_sb
+            assert policy_from_mode.allow_network is exp_net
+
+            full_ctx = build_thread_permission_context(
+                record, {}, permission_checker=checker, cwd=workspace, thread_id=tid,
+            )
+            assert full_ctx.mode == expected_mode
+            assert full_ctx.approval_policy == exp_approval
+            assert full_ctx.sandbox_mode == exp_sandbox
+            policy_full = sandbox_policy_for_permission_context(workspace, full_ctx, config_stack=stack)
+            assert policy_full.disable_os_sandbox is exp_no_sb
+            assert policy_full.allow_network is exp_net
+
+        with pytest.raises(JsonRpcError) as bad_sb:
+            await service.handle_thread_start({"cwd": str(workspace), "sandbox": "invalid-mode"}, rpc_session)
+        assert bad_sb.value.code == INVALID_PARAMS
+        with patch("backend.config.load_config", return_value=AppConfig(llm=LLMSettings(api_key=""))):
+            with pytest.raises(JsonRpcError) as bad_ap:
+                await service.handle_thread_start({"cwd": str(workspace), "approvalPolicy": "always-skip"}, rpc_session)
+            assert bad_ap.value.code == INVALID_PARAMS
+
+    asyncio.run(scenario())
+
+
+def test_app_server_preserves_multi_turn_resumed_context_isolation_and_model_priority(monkeypatch, tmp_path) -> None:
+    from copy import deepcopy
+    from unittest.mock import patch
+    from backend.app_server.service import AppServerService
+    from backend.conversations.repository import ConversationRepository
+    from backend.llm.base import LLMAdapter, StreamEvent, StreamEventType
+    from backend.tools.registry import ToolRegistry
+
+    class _RecordingModel(LLMAdapter):
+        def __init__(self) -> None:
+            self.calls: list[list] = []
+
+        async def simple_chat(self, messages, **kwargs):
+            raise AssertionError("Not expected")
+
+        async def stream_chat(self, messages, tools=None, metadata=None):
+            self.calls.append(deepcopy(messages))
+            yield StreamEvent(
+                type=StreamEventType.TEXT_CHUNK,
+                content=f"RPC_ASSISTANT_REPLY_{len(self.calls)}",
+                phase="final_answer",
+            )
+            yield StreamEvent(type=StreamEventType.DONE)
+
+    async def scenario() -> None:
+        rt = _isolated_app_runtime(monkeypatch, tmp_path)
+        try:
+            workspace = tmp_path / "ws"
+            workspace.mkdir()
+            repo = ConversationRepository(base_dir=tmp_path / "repos")
+            model = _RecordingModel()
+            seen_models: list[str] = []
+
+            def factory(cfg):
+                seen_models.append(cfg.llm.model)
+                return model
+
+            service = AppServerService(repository=repo, default_workspace=workspace, llm_factory=factory)
+            rpc_session = _RpcSessionRecorder()
+
+            started_a = await service.handle_thread_start({"cwd": str(workspace), "model": "thread-a-model"}, rpc_session)
+            tid_a = started_a["thread"]["id"]
+            repo.append_transcript_message(tid_a, {"id": "seed-a", "role": "user", "content": "SEED_HISTORY_ALPHA", "turn_id": "turn-seed-a"})
+
+            started_b = await service.handle_thread_start({"cwd": str(workspace)}, rpc_session)
+            tid_b = started_b["thread"]["id"]
+            repo.append_transcript_message(tid_b, {"id": "seed-b", "role": "user", "content": "SEED_HISTORY_BETA", "turn_id": "turn-seed-b"})
+
+            cfg = AppConfig(llm=LLMSettings(api_key="", model="config-default-model"), agent=AgentSettings(code_mode_only=False, max_iterations=2))
+            with patch("backend.config.load_config", return_value=cfg), patch(
+                "backend.services.tool_registry_factory.build_tool_registry", return_value=ToolRegistry()
+            ):
+                # Turn 1 on A: inherits thread-a-model.
+                r1 = await service.handle_turn_start({"threadId": tid_a, "input": [{"type": "text", "text": "ALPHA_TURN_1"}]}, rpc_session)
+                await asyncio.wait_for(service._active_turns[(tid_a, r1["turn"]["id"])].task, 10)
+                # Turn 2 on A: explicit override uses turn-explicit-model and keeps prior context.
+                r2 = await service.handle_turn_start({"threadId": tid_a, "model": "turn-explicit-model", "input": [{"type": "text", "text": "ALPHA_TURN_2"}]}, rpc_session)
+                await asyncio.wait_for(service._active_turns[(tid_a, r2["turn"]["id"])].task, 10)
+                # Resume A then Turn 3: still uses thread-a-model and retains complete A history.
+                resumed_a = await service.handle_thread_resume({"threadId": tid_a}, rpc_session)
+                assert resumed_a["thread"]["modelSelection"]["model"] == "thread-a-model"
+                r3 = await service.handle_turn_start({"threadId": tid_a, "input": [{"type": "text", "text": "ALPHA_TURN_3"}]}, rpc_session)
+                await asyncio.wait_for(service._active_turns[(tid_a, r3["turn"]["id"])].task, 10)
+                # Turn 1 on B: uses config-default-model and must not see anything from A.
+                rb = await service.handle_turn_start({"threadId": tid_b, "input": [{"type": "text", "text": "BETA_TURN_1"}]}, rpc_session)
+                await asyncio.wait_for(service._active_turns[(tid_b, rb["turn"]["id"])].task, 10)
+
+            assert seen_models == [
+                "thread-a-model",
+                "turn-explicit-model",
+                "thread-a-model",
+                "config-default-model",
+            ]
+            rendered = [
+                "\n".join(str(getattr(m, "content", "")) for m in call)
+                for call in model.calls
+            ]
+            assert "SEED_HISTORY_ALPHA" in rendered[0] and "ALPHA_TURN_1" in rendered[0]
+            assert "SEED_HISTORY_ALPHA" in rendered[1] and "ALPHA_TURN_1" in rendered[1] and "RPC_ASSISTANT_REPLY_1" in rendered[1] and "ALPHA_TURN_2" in rendered[1]
+            assert "ALPHA_TURN_2" in rendered[2] and "RPC_ASSISTANT_REPLY_2" in rendered[2] and "ALPHA_TURN_3" in rendered[2]
+            assert "SEED_HISTORY_BETA" in rendered[3] and "BETA_TURN_1" in rendered[3]
+            assert "SEED_HISTORY_ALPHA" not in rendered[3] and "ALPHA_TURN_1" not in rendered[3]
+        finally:
+            rt.close(release_lease=True)
+
+    asyncio.run(scenario())
+
+
+def test_app_server_tool_projection_and_turn_history_follow_v2_schema(tmp_path) -> None:
+    from unittest.mock import patch
+    from backend.agent.message import AgentEvent
+    from backend.app_server.service import AppServerService, _transcript_to_turns
+    from backend.app_server.turn_bridge import ActiveTurn, run_thread_turn
+    from backend.conversations.repository import ConversationRepository
+    from backend.tools.registry import ToolRegistry
+
+    class _ToolEventSDK:
+        async def query(self, prompt, **_kwargs):
+            yield AgentEvent.thinking_chunk("THINKING_SUMMARY_STEP", item_id="reason-1")
+            yield AgentEvent.tool_call("call-cmd-1", "run_command", {"command": "echo hi"})
+            yield AgentEvent.tool_output_delta("call-cmd-1", "STREAMED_LINE\n")
+            yield AgentEvent.tool_result("call-cmd-1", "CMD_FINAL_OUTPUT", is_error=False, tool_name="run_command")
+            yield AgentEvent.tool_call("call-read-2", "read_file", {"file_path": "missing.py"})
+            yield AgentEvent.tool_result("call-read-2", "FILE_NOT_FOUND", is_error=True, tool_name="read_file")
+            yield AgentEvent.agent_message_delta("ASSISTANT_DONE", item_id="msg-1")
+
+        async def aclose(self) -> None:
+            pass
+
+    async def scenario() -> None:
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        repo = ConversationRepository(base_dir=tmp_path / "repos")
+        service = AppServerService(repository=repo, default_workspace=workspace, llm_factory=lambda _: object())
+        rpc_session = _RpcSessionRecorder()
+
+        started = await service.handle_thread_start({"cwd": str(workspace)}, rpc_session)
+        tid = started["thread"]["id"]
+        rpc_session.events.clear()
+
+        cfg = AppConfig(llm=LLMSettings(api_key=""))
+        with patch("backend.config.load_config", return_value=cfg), patch(
+            "backend.sdk.create_session", return_value=_ToolEventSDK()
+        ), patch("backend.services.tool_registry_factory.build_tool_registry", return_value=ToolRegistry()):
+            active = ActiveTurn(tid, "turn-proj-1", asyncio.Event())
+            await run_thread_turn(
+                session=rpc_session,
+                service=service,
+                thread_id=tid,
+                turn_id="turn-proj-1",
+                params={"input": [{"type": "text", "text": "Run two tools"}]},
+                active_turn=active,
+            )
+
+        tool_events = [
+            e for e in rpc_session.events
+            if e["method"] in {"item/started", "item/completed"}
+            and e["params"]["item"]["type"] != "agentMessage"
+        ]
+        started_by_id = {e["params"]["item"]["id"]: e["params"]["item"] for e in tool_events if e["method"] == "item/started"}
+        completed_by_id = {e["params"]["item"]["id"]: e["params"]["item"] for e in tool_events if e["method"] == "item/completed"}
+        assert set(started_by_id) == {"call-cmd-1", "call-read-2"}
+        assert set(completed_by_id) == {"call-cmd-1", "call-read-2"}
+        assert started_by_id["call-cmd-1"]["type"] == completed_by_id["call-cmd-1"]["type"] == "commandExecution"
+        assert completed_by_id["call-cmd-1"]["status"] == "completed"
+        assert completed_by_id["call-cmd-1"]["aggregatedOutput"] == "CMD_FINAL_OUTPUT"
+        assert started_by_id["call-read-2"]["type"] == completed_by_id["call-read-2"]["type"] == "dynamicToolCall"
+        assert completed_by_id["call-read-2"]["status"] == "failed"
+        assert completed_by_id["call-read-2"]["success"] is False
+        assert completed_by_id["call-read-2"]["aggregatedOutput"] == "FILE_NOT_FOUND"
+        deltas = [e for e in rpc_session.events if e["method"] == "item/commandExecution/outputDelta"]
+        assert len(deltas) == 1 and deltas[0]["params"]["itemId"] == "call-cmd-1" and deltas[0]["params"]["delta"] == "STREAMED_LINE\n"
+
+        # Add a second turn cleanly to verify unique turn aggregation and round-trip endpoints.
+        repo.append_transcript_message(tid, {"id": "u2", "role": "user", "content": "Second prompt", "turn_id": "turn-proj-2"})
+        repo.append_transcript_message(tid, {"id": "a2", "role": "assistant", "content": "Second answer", "turn_id": "turn-proj-2"})
+
+        read_res = await service.handle_thread_read({"threadId": tid, "includeTurns": True}, rpc_session)
+        resume_res = await service.handle_thread_resume({"threadId": tid}, rpc_session)
+        turns_res = await service.handle_thread_turns_list({"threadId": tid}, rpc_session)
+        for turns in (read_res["thread"]["turns"], resume_res["thread"]["turns"], turns_res["data"]):
+            assert [t["id"] for t in turns] == ["turn-proj-1", "turn-proj-2"]
+            t1_items = turns[0]["items"]
+            assert t1_items[0] == {"id": "u_0" if False else t1_items[0]["id"], "type": "userMessage", "content": [{"type": "text", "text": "Run two tools"}]}
+            assert "text" not in t1_items[0]
+            types_seq = [item["type"] for item in t1_items]
+            assert types_seq == ["userMessage", "reasoning", "commandExecution", "dynamicToolCall", "agentMessage"]
+            assert t1_items[2]["id"] == "call-cmd-1" and t1_items[2]["aggregatedOutput"] == "CMD_FINAL_OUTPUT"
+            assert t1_items[3]["id"] == "call-read-2" and t1_items[3]["status"] == "failed"
+            assert t1_items[4]["text"] == "ASSISTANT_DONE"
+            assert _transcript_to_turns(repo.get_conversation(tid).transcript) == turns
+
+    asyncio.run(scenario())
+
+
+def test_app_server_turn_steer_delivers_normalized_input_once_and_rejects_invalid(monkeypatch, tmp_path) -> None:
+    from copy import deepcopy
+    from unittest.mock import patch
+    from backend.agent.message import AgentEvent
+    from backend.app_server.protocol import INVALID_PARAMS, JsonRpcError
+    from backend.app_server.service import AppServerService
+    from backend.app_server.turn_bridge import ActiveTurn, run_thread_turn
+    from backend.conversations.repository import ConversationRepository
+    from backend.llm.base import LLMAdapter, StreamEvent, StreamEventType, ToolCallEvent
+    from backend.tools.registry import ToolRegistry
+
+    class _ControlledSDK:
+        def __init__(self) -> None:
+            self.inputs: list[str] = []
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.closed = False
+
+        async def query(self, prompt: str, **_kwargs):
+            self.inputs.append(prompt)
+            self.entered.set()
+            await self.release.wait()
+            yield AgentEvent.agent_message_delta(f"ECHO:{prompt}", item_id=f"m-{len(self.inputs)}")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    async def scenario() -> None:
+        rt = _isolated_app_runtime(monkeypatch, tmp_path)
+        try:
+            workspace = tmp_path / "ws"
+            workspace.mkdir()
+            repo = ConversationRepository(base_dir=tmp_path / "repos")
+            service = AppServerService(repository=repo, default_workspace=workspace, llm_factory=lambda _: object())
+            rpc_session = _RpcSessionRecorder()
+            tid = (await service.handle_thread_start({"cwd": str(workspace)}, rpc_session))["thread"]["id"]
+
+            # 1. ControlledSDK: steer during paused query must be delivered ONCE via normalized text, emptying queues.
+            sdk = _ControlledSDK()
+            cfg = AppConfig(llm=LLMSettings(api_key=""))
+            active = ActiveTurn(tid, "turn-steer-1", asyncio.Event())
+            active.turn_input_queue.begin_turn(active.turn_id)
+            service._active_turns[(tid, active.turn_id)] = active
+            with patch("backend.config.load_config", return_value=cfg), patch(
+                "backend.sdk.create_session", return_value=sdk
+            ), patch("backend.services.tool_registry_factory.build_tool_registry", return_value=ToolRegistry()):
+                active.task = asyncio.create_task(
+                    run_thread_turn(
+                        session=rpc_session,
+                        service=service,
+                        thread_id=tid,
+                        turn_id=active.turn_id,
+                        params={"input": [{"type": "text", "text": "INITIAL_INPUT"}]},
+                        active_turn=active,
+                    )
+                )
+                await asyncio.wait_for(sdk.entered.wait(), 5)
+                with pytest.raises(JsonRpcError) as wrong_turn:
+                    await service.handle_turn_steer(
+                        {"threadId": tid, "expectedTurnId": "wrong-turn-id", "input": [{"type": "text", "text": "NO"}]},
+                        rpc_session,
+                    )
+                assert wrong_turn.value.code == INVALID_PARAMS
+                steer_res = await service.handle_turn_steer(
+                    {"threadId": tid, "expectedTurnId": active.turn_id, "input": [{"type": "text", "text": "STEER_NORMALIZED"}]},
+                    rpc_session,
+                )
+                assert steer_res == {"turnId": active.turn_id}
+                sdk.release.set()
+                await asyncio.wait_for(active.task, 5)
+                service._active_turns.pop((tid, active.turn_id), None)
+
+            assert sdk.inputs == ["INITIAL_INPUT", "STEER_NORMALIZED"]
+            assert active.steer_queue == []
+            assert active.turn_input_queue.pending_count() == 0
+            assert sdk.closed
+
+            with pytest.raises(JsonRpcError) as finished_steer:
+                await service.handle_turn_steer(
+                    {"threadId": tid, "expectedTurnId": active.turn_id, "input": [{"type": "text", "text": "TOO_LATE"}]},
+                    rpc_session,
+                )
+            assert finished_steer.value.code == INVALID_PARAMS
+
+            # 2. Native QueryEngine tool loop consumes steer mid-turn exactly once without duplicate replay.
+            seen_batches: list[list[str]] = []
+            tool_entered = asyncio.Event()
+            tool_release = asyncio.Event()
+
+            @tool(name="pause_probe", description="Wait once for mid-turn steer.")
+            async def pause_probe() -> str:
+                tool_entered.set()
+                await tool_release.wait()
+                return "probe-done"
+
+            class _MidSteerLLM(LLMAdapter):
+                def __init__(self) -> None:
+                    self.step = 0
+
+                async def simple_chat(self, messages, **kwargs):
+                    raise AssertionError("Not expected")
+
+                async def stream_chat(self, messages, tools=None, metadata=None):
+                    self.step += 1
+                    seen_batches.append([f"{m.role}:{m.content}" for m in messages])
+                    if self.step == 1:
+                        yield StreamEvent(
+                            type=StreamEventType.TOOL_CALL,
+                            tool_calls=[ToolCallEvent(id="probe-1", name="pause_probe", arguments={})],
+                        )
+                    else:
+                        yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="STEER_ACKNOWLEDGED", phase="final_answer")
+                    yield StreamEvent(type=StreamEventType.DONE)
+
+            tid2 = (await service.handle_thread_start({"cwd": str(workspace)}, rpc_session))["thread"]["id"]
+            service.llm_factory = lambda _cfg: _MidSteerLLM()
+            reg = create_tool_registry(pause_probe)
+            native_cfg = AppConfig(llm=LLMSettings(api_key=""), agent=AgentSettings(code_mode_only=False, max_iterations=4))
+            with patch("backend.config.load_config", return_value=native_cfg), patch(
+                "backend.services.tool_registry_factory.build_tool_registry", return_value=reg
+            ):
+                started_turn = await service.handle_turn_start(
+                    {"threadId": tid2, "input": [{"type": "text", "text": "NATIVE_START"}]},
+                    rpc_session,
+                )
+                turn_id2 = started_turn["turn"]["id"]
+                await asyncio.wait_for(tool_entered.wait(), 5)
+                await service.handle_turn_steer(
+                    {"threadId": tid2, "expectedTurnId": turn_id2, "input": [{"type": "text", "text": "NATIVE_STEER_MSG"}]},
+                    rpc_session,
+                )
+                tool_release.set()
+                await asyncio.wait_for(service._active_turns[(tid2, turn_id2)].task, 10)
+
+            assert len(seen_batches) == 2
+            second_rendered = "\n".join(seen_batches[1])
+            assert second_rendered.count("NATIVE_STEER_MSG") == 1
+        finally:
+            rt.close(release_lease=True)
+
+    asyncio.run(scenario())
+
+
+def test_app_server_compact_executes_real_compaction_before_notifying_and_reports_failures(monkeypatch, tmp_path) -> None:
+    import hashlib
+    from copy import deepcopy
+    from unittest.mock import patch
+    from backend.app_server.protocol import JsonRpcError
+    from backend.app_server.service import AppServerService
+    from backend.conversations.repository import ConversationRepository
+    from backend.llm.base import LLMAdapter, StreamEvent, StreamEventType
+    from backend.tools.registry import ToolRegistry
+
+    class _CompactLLM(LLMAdapter):
+        def __init__(self, *, fail_compact: bool = False) -> None:
+            self.fail_compact = fail_compact
+            self.compact_calls = 0
+            self.stream_calls: list[list] = []
+
+        async def simple_chat(self, messages, **kwargs):
+            self.compact_calls += 1
+            if self.fail_compact:
+                raise RuntimeError("compaction provider outage")
+            return "COMPACTED_SUMMARY_SENTINEL: earlier task settled."
+
+        async def stream_chat(self, messages, tools=None, metadata=None):
+            self.stream_calls.append(deepcopy(messages))
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="AFTER_COMPACT_REPLY", phase="final_answer")
+            yield StreamEvent(type=StreamEventType.DONE)
+
+    async def scenario() -> None:
+        rt = _isolated_app_runtime(monkeypatch, tmp_path)
+        try:
+            workspace = tmp_path / "ws"
+            workspace.mkdir()
+            repo = ConversationRepository(base_dir=tmp_path / "repos")
+            compact_llm = _CompactLLM()
+            service = AppServerService(repository=repo, default_workspace=workspace, llm_factory=lambda _: compact_llm)
+            rpc_session = _RpcSessionRecorder()
+
+            tid = (await service.handle_thread_start({"cwd": str(workspace)}, rpc_session))["thread"]["id"]
+            repo.append_transcript_message(tid, {"id": "u1", "role": "user", "content": "OLD_TURN_USER_FACTS", "turn_id": "t1"})
+            repo.append_transcript_message(tid, {"id": "a1", "role": "assistant", "content": "OLD_TURN_ASSISTANT_FACTS", "turn_id": "t1"})
+            before_hashes = {
+                str(p.relative_to(tmp_path / "repos")): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in (tmp_path / "repos").rglob("*") if p.is_file()
+            }
+            rpc_session.events.clear()
+
+            events_at_commit: list[int] = []
+            orig_commit = repo.commit_compaction
+
+            def spy_commit(*args, **kwargs):
+                events_at_commit.append(len([e for e in rpc_session.events if e["method"] == "thread/compacted"]))
+                return orig_commit(*args, **kwargs)
+
+            monkeypatch.setattr(repo, "commit_compaction", spy_commit)
+            cfg = AppConfig(llm=LLMSettings(api_key=""), agent=AgentSettings(code_mode_only=False, max_iterations=2))
+            with patch("backend.config.load_config", return_value=cfg), patch(
+                "backend.services.tool_registry_factory.build_tool_registry", return_value=ToolRegistry()
+            ):
+                compact_res = await service.handle_thread_compact_start({"threadId": tid}, rpc_session)
+                assert compact_llm.compact_calls == 1
+                assert events_at_commit == [0]
+                compacted_notifs = [e for e in rpc_session.events if e["method"] == "thread/compacted"]
+                assert len(compacted_notifs) == 1
+                assert compacted_notifs[0]["params"]["turnId"] == compact_res["turnId"]
+
+                after_record = repo.get_conversation(tid)
+                assert after_record.compaction_state == "compacted"
+                assert "COMPACTED_SUMMARY_SENTINEL" in after_record.compaction_summary
+                after_hashes = {
+                    str(p.relative_to(tmp_path / "repos")): hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in (tmp_path / "repos").rglob("*") if p.is_file()
+                }
+                assert after_hashes != before_hashes
+
+                turns_after = (await service.handle_thread_resume({"threadId": tid}, rpc_session))["thread"]["turns"]
+                assert any(item["type"] == "contextCompaction" for turn in turns_after for item in turn["items"])
+
+                r2 = await service.handle_turn_start({"threadId": tid, "input": [{"type": "text", "text": "POST_COMPACT_Q"}]}, rpc_session)
+                await asyncio.wait_for(service._active_turns[(tid, r2["turn"]["id"])].task, 10)
+                rendered_post = "\n".join(str(getattr(m, "content", "")) for m in compact_llm.stream_calls[-1])
+                assert "COMPACTED_SUMMARY_SENTINEL" in rendered_post and "POST_COMPACT_Q" in rendered_post
+
+                # Failing compaction must reject and never emit thread/compacted.
+                failing_service = AppServerService(
+                    repository=repo, default_workspace=workspace, llm_factory=lambda _: _CompactLLM(fail_compact=True),
+                )
+                fail_events = _RpcSessionRecorder()
+                with pytest.raises(JsonRpcError):
+                    await failing_service.handle_thread_compact_start({"threadId": tid}, fail_events)
+                assert fail_events.events == []
+
+                # Empty thread rejects cleanly.
+                empty_tid = (await failing_service.handle_thread_start({"cwd": str(workspace)}, fail_events))["thread"]["id"]
+                fail_events.events.clear()
+                with pytest.raises(JsonRpcError):
+                    await failing_service.handle_thread_compact_start({"threadId": empty_tid}, fail_events)
+                assert fail_events.events == []
+        finally:
+            rt.close(release_lease=True)
+
+    asyncio.run(scenario())
+
+
+def test_app_server_turn_start_rejects_invalid_input_and_emits_failed_completion_on_init_error(tmp_path) -> None:
+    from unittest.mock import patch
+    from backend.app_server.protocol import INVALID_PARAMS, JsonRpcError
+    from backend.app_server.service import AppServerService
+    from backend.conversations.repository import ConversationRepository
+
+    async def scenario() -> None:
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        repo = ConversationRepository(base_dir=tmp_path / "repos")
+
+        def broken_factory(_cfg):
+            raise RuntimeError("adapter initialization exploded")
+
+        service = AppServerService(repository=repo, default_workspace=workspace, llm_factory=broken_factory)
+        rpc_session = _RpcSessionRecorder()
+        tid = (await service.handle_thread_start({"cwd": str(workspace)}, rpc_session))["thread"]["id"]
+        rpc_session.events.clear()
+
+        # 1. Invalid input container must be rejected with INVALID_PARAMS BEFORE creating an active turn or task.
+        with pytest.raises(JsonRpcError) as bad_input:
+            await service.handle_turn_start(
+                {"threadId": tid, "input": {"type": "text", "text": "invalid container"}},
+                rpc_session,
+            )
+        assert bad_input.value.code == INVALID_PARAMS
+        assert service._active_turns == {}
+        assert rpc_session.events == []
+
+        # 2. Valid params accepted as inProgress, then adapter initialization failure must emit error + single failed completion.
+        with patch("backend.config.load_config", return_value=AppConfig(llm=LLMSettings(api_key=""))):
+            started = await service.handle_turn_start(
+                {"threadId": tid, "input": [{"type": "text", "text": "valid input"}]},
+                rpc_session,
+            )
+            turn_id = started["turn"]["id"]
+            assert started["turn"]["status"] == "inProgress"
+            active = service._active_turns[(tid, turn_id)]
+            await asyncio.wait_for(active.task, 5)
+
+        assert service._active_turns == {}
+        error_notifs = [e for e in rpc_session.events if e["method"] == "error"]
+        completed_notifs = [e for e in rpc_session.events if e["method"] == "turn/completed"]
+        assert len(error_notifs) == 1
+        assert "adapter initialization exploded" in error_notifs[0]["params"]["error"]["message"]
+        assert len(completed_notifs) == 1
+        assert completed_notifs[0]["params"]["turn"]["status"] == "failed"
+        assert "adapter initialization exploded" in completed_notifs[0]["params"]["turn"]["error"]["message"]
+
+    asyncio.run(scenario())

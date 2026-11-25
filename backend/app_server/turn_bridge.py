@@ -2,14 +2,51 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+import copy
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import time
 from typing import Any, Callable
 import uuid
 
+from backend.agent.turn_input import TurnInput, TurnInputQueue
 from backend.async_cleanup import to_thread_cancel_safe
 from .protocol import JsonRpcSession
+
+
+_COMMAND_TOOLS = frozenset({
+    "run_command",
+    "bash",
+    "shell",
+    "exec_command",
+    "write_stdin",
+    "commandexecution",
+})
+_FILE_CHANGE_TOOLS = frozenset({
+    "apply_patch",
+    "write_file",
+    "edit_file",
+    "file_change",
+    "filechange",
+})
+_WEB_SEARCH_TOOLS = frozenset({"web_search", "websearch"})
+_MCP_BRIDGE_TOOLS = frozenset({
+    "list_mcp_resources",
+    "read_mcp_resource",
+    "list_mcp_resource_templates",
+    "mcpToolCall",
+    "mcptoolcall",
+})
+_SANDBOX_ALIASES = {
+    "read-only": "read-only",
+    "readonly": "read-only",
+    "workspace-write": "workspace-write",
+    "workspacewrite": "workspace-write",
+    "danger-full-access": "danger-full-access",
+    "dangerfullaccess": "danger-full-access",
+    "external-sandbox": "external-sandbox",
+    "externalsandbox": "external-sandbox",
+}
 
 
 @dataclass
@@ -19,19 +56,302 @@ class ActiveTurn:
     cancel_event: asyncio.Event
     task: asyncio.Task[None] | None = None
     steer_queue: list[str] = field(default_factory=list)
+    turn_input_queue: TurnInputQueue = field(default_factory=TurnInputQueue)
+    accepting_steer: bool = True
+
+
+def normalize_sandbox_mode(raw: Any) -> str:
+    """Normalize Codex v2 sandbox string/object tokens to canonical sandbox modes."""
+    if raw is None or raw == "":
+        return ""
+    if isinstance(raw, dict):
+        raw = raw.get("type") if raw.get("type") is not None else raw.get("mode")
+        if raw is None or raw == "":
+            raise ValueError("sandboxPolicy object must define 'type'")
+    if not isinstance(raw, str):
+        raise ValueError(f"Unsupported sandbox mode: {raw!r}")
+    token = raw.strip().lower().replace("_", "-")
+    normalized = _SANDBOX_ALIASES.get(token)
+    if normalized is None:
+        raise ValueError(f"Unsupported sandbox mode: {raw!r}")
+    return normalized
+
+
+def normalize_approval_policy(raw: Any) -> str | dict[str, Any]:
+    """Validate and normalize Codex v2 approvalPolicy values."""
+    if raw is None or raw == "":
+        return ""
+    from backend.permissions.approval_policy import ApprovalPolicy
+
+    return ApprovalPolicy.parse(raw, label="approvalPolicy").to_wire()
+
+
+def resolve_thread_policy(
+    params: dict[str, Any] | None = None,
+    *,
+    existing_record: Any | None = None,
+) -> tuple[str, str | dict[str, Any], str]:
+    """Derive `(permission_mode, approval_policy, sandbox_mode)` independently."""
+    from backend.permissions.checker import normalize_permission_mode_token
+
+    params = params or {}
+    snapshot = getattr(existing_record, "context_snapshot", None) if existing_record is not None else None
+    stored = snapshot.get("app_server_policy") if isinstance(snapshot, dict) else None
+    stored = stored if isinstance(stored, dict) else {}
+
+    raw_approval = (
+        params["approvalPolicy"]
+        if "approvalPolicy" in params and params["approvalPolicy"] is not None
+        else stored.get("approval_policy")
+    )
+    if "sandboxPolicy" in params and params["sandboxPolicy"] is not None:
+        raw_sandbox = params["sandboxPolicy"]
+    elif "sandbox" in params and params["sandbox"] is not None:
+        raw_sandbox = params["sandbox"]
+    else:
+        raw_sandbox = stored.get("sandbox_mode")
+
+    approval_policy = normalize_approval_policy(raw_approval)
+    sandbox_mode = normalize_sandbox_mode(raw_sandbox)
+
+    explicit_perm = ""
+    raw_perm_mode = params.get("permissionMode")
+    if raw_perm_mode is not None and str(raw_perm_mode).strip():
+        explicit_perm = normalize_permission_mode_token(str(raw_perm_mode))
+    elif existing_record is not None and getattr(existing_record, "permission_mode", None):
+        explicit_perm = normalize_permission_mode_token(str(existing_record.permission_mode))
+
+    if not sandbox_mode:
+        if explicit_perm == "bypass":
+            sandbox_mode = "danger-full-access"
+        elif explicit_perm == "plan":
+            sandbox_mode = "read-only"
+        else:
+            sandbox_mode = "workspace-write"
+
+    if not approval_policy:
+        approval_policy = "never" if explicit_perm == "bypass" else "on-request"
+
+    if sandbox_mode == "read-only":
+        permission_mode = "plan"
+    elif sandbox_mode in {"danger-full-access", "external-sandbox"} and (
+        approval_policy == "never" or explicit_perm == "bypass"
+    ):
+        permission_mode = "bypass"
+    elif explicit_perm == "auto":
+        permission_mode = "auto"
+    else:
+        permission_mode = "confirm"
+
+    return permission_mode, approval_policy, sandbox_mode
+
+
+def build_thread_permission_context(
+    record: Any | None,
+    params: dict[str, Any] | None,
+    *,
+    permission_checker: Any,
+    cwd: Path,
+    thread_id: str,
+) -> Any:
+    """Construct PermissionContext with independent approval_policy and sandbox_mode."""
+    mode, approval_policy, sandbox_mode = resolve_thread_policy(
+        params,
+        existing_record=record,
+    )
+    context = permission_checker.build_context(
+        mode=mode,
+        approval_policy=approval_policy,
+        sandbox_mode=sandbox_mode,
+    )
+    return replace(context, conversation_id=thread_id, workspace_root=cwd)
+
+
+def map_tool_name_to_v2_item_type(tool_name: str) -> str:
+    """Map MiniCode tool names to Codex app-server v2 ThreadItem types."""
+    normalized = str(tool_name or "").strip()
+    lowered = normalized.lower()
+    if lowered in _COMMAND_TOOLS:
+        return "commandExecution"
+    if lowered in _FILE_CHANGE_TOOLS:
+        return "fileChange"
+    if lowered in _WEB_SEARCH_TOOLS:
+        return "webSearch"
+    if normalized.startswith("mcp__") or lowered in _MCP_BRIDGE_TOOLS or normalized in _MCP_BRIDGE_TOOLS:
+        return "mcpToolCall"
+    return "dynamicToolCall"
+
+
+def build_v2_tool_item(
+    call_id: str,
+    tool_name: str,
+    args: dict[str, Any] | None = None,
+    *,
+    status: str = "inProgress",
+    output: str = "",
+    is_error: bool = False,
+    exit_code: int | None = None,
+) -> dict[str, Any]:
+    """Build a valid Codex v2 ThreadItem payload for live events and thread history."""
+    item_id = str(call_id or "").strip() or f"tool_{uuid.uuid4().hex[:8]}"
+    name = str(tool_name or "run_command").strip() or "run_command"
+    arg_map = dict(args) if isinstance(args, dict) else {}
+    item_type = map_tool_name_to_v2_item_type(name)
+    is_terminal = status != "inProgress"
+
+    if item_type == "commandExecution":
+        raw_cmd = arg_map.get("command")
+        if isinstance(raw_cmd, list):
+            command_str = " ".join(str(part) for part in raw_cmd)
+        else:
+            command_str = str(raw_cmd or "")
+        actions = arg_map.get("command_actions") or arg_map.get("commandActions") or []
+        item: dict[str, Any] = {
+            "id": item_id,
+            "type": "commandExecution",
+            "command": command_str,
+            "cwd": str(arg_map.get("cwd") or arg_map.get("workdir") or ""),
+            "commandActions": list(actions) if isinstance(actions, list) else [],
+            "status": status,
+        }
+        if is_terminal:
+            item["aggregatedOutput"] = output
+            if exit_code is not None:
+                item["exitCode"] = int(exit_code)
+        return item
+
+    if item_type == "fileChange":
+        changes = arg_map.get("changes") or arg_map.get("files")
+        if not isinstance(changes, list):
+            path = str(arg_map.get("file_path") or arg_map.get("path") or "").strip()
+            changes = [{"path": path, "kind": "update"}] if path else []
+        item = {
+            "id": item_id,
+            "type": "fileChange",
+            "changes": list(changes),
+            "status": status,
+        }
+        if is_terminal:
+            item["aggregatedOutput"] = output
+        return item
+
+    if item_type == "mcpToolCall":
+        server = str(arg_map.get("server") or "").strip()
+        mcp_tool = str(arg_map.get("tool") or "").strip()
+        if name.startswith("mcp__"):
+            parts = name.split("__", 2)
+            if len(parts) == 3:
+                server = server or parts[1]
+                mcp_tool = mcp_tool or parts[2]
+        if not mcp_tool:
+            mcp_tool = name
+        arguments = arg_map.get("arguments")
+        item = {
+            "id": item_id,
+            "type": "mcpToolCall",
+            "server": server or "mcp",
+            "tool": mcp_tool,
+            "arguments": dict(arguments) if isinstance(arguments, dict) else arg_map,
+            "status": status,
+        }
+        if is_terminal:
+            item["aggregatedOutput"] = output
+            if is_error:
+                item["error"] = {"message": output or "MCP tool failed"}
+        return item
+
+    if item_type == "webSearch":
+        item = {
+            "id": item_id,
+            "type": "webSearch",
+            "query": str(arg_map.get("query") or arg_map.get("q") or ""),
+            "status": status,
+        }
+        if is_terminal:
+            item["aggregatedOutput"] = output
+        return item
+
+    item = {
+        "id": item_id,
+        "type": "dynamicToolCall",
+        "tool": name,
+        "arguments": arg_map,
+        "status": status,
+    }
+    if is_terminal:
+        item["success"] = not is_error
+        item["contentItems"] = [{"type": "inputText", "text": output}] if output else []
+        item["aggregatedOutput"] = output
+    return item
+
+
+def build_restored_context_builder(
+    record: Any,
+    *,
+    llm: Any,
+    workspace_root: Path,
+    config: Any,
+) -> Any:
+    """Create a ContextBuilder hydrated from persisted context_snapshot or transcript."""
+    from backend.agent.context import ContextBuilder
+
+    builder = ContextBuilder(
+        token_budget=config.token_budget,
+        agent_settings=config.agent,
+        llm=llm,
+        conversation_id=str(getattr(record, "id", "") or ""),
+        workspace_root=workspace_root,
+    )
+    raw_snapshot = getattr(record, "context_snapshot", None)
+    snapshot = copy.deepcopy(dict(raw_snapshot)) if isinstance(raw_snapshot, dict) else {}
+    existing_history = snapshot.get("history")
+    if isinstance(existing_history, list) and existing_history:
+        builder.load_snapshot(snapshot)
+        return builder
+
+    synthesized: list[dict[str, Any]] = []
+    for msg in getattr(record, "transcript", None) or ():
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role not in {"user", "assistant"}:
+            continue
+        content = str(msg.get("content") or "")
+        if role == "assistant" and not content.strip():
+            calls = msg.get("tool_calls") or []
+            summaries = [
+                f"{c.get('name', 'tool')}: {c.get('summary') or c.get('output') or ''}"
+                for c in calls
+                if isinstance(c, dict)
+            ]
+            content = "\n".join(part for part in summaries if part).strip()
+        if not content:
+            continue
+        synthesized.append({
+            "role": role,
+            "content": content,
+            "is_user_input": role == "user",
+        })
+
+    if synthesized:
+        snapshot["history"] = synthesized
+        builder.load_snapshot(snapshot)
+    elif snapshot:
+        builder.load_snapshot(snapshot)
+    return builder
 
 
 def _format_turn_input(raw_input: Any) -> tuple[str, list[dict[str, Any]]]:
-    """Convert Codex v2 turn/start `input` items into MiniCode prompt text + attachments."""
+    """Convert Codex v2 turn/start or turn/steer `input` items into MiniCode prompt text + attachments."""
     if isinstance(raw_input, str):
         return raw_input, []
     if not isinstance(raw_input, list):
-        raise ValueError("turn/start input must be a list of input items")
+        raise ValueError("turn input must be a list of input items")
     text_parts: list[str] = []
     attachments: list[dict[str, Any]] = []
     for item in raw_input:
         if not isinstance(item, dict):
-            continue
+            raise ValueError("each turn input item must be an object")
         kind = str(item.get("type") or "")
         if kind == "text":
             text = str(item.get("text") or "")
@@ -122,6 +442,14 @@ def _minicode_approval_to_codex_request(
     return "item/commandExecution/requestApproval", payload
 
 
+def _pop_steer_mirror(queue: list[str], text: str) -> None:
+    try:
+        queue.remove(text)
+    except ValueError:
+        if queue:
+            queue.pop(0)
+
+
 async def run_thread_turn(
     *,
     session: JsonRpcSession,
@@ -137,250 +465,498 @@ async def run_thread_turn(
     from backend.config import load_config
     from backend.llm.model_registry import create_session_llm
     from backend.permissions.checker import PermissionChecker
-    from backend.permissions.context import PermissionContext
     from backend.sdk import create_session
     from backend.services.tool_registry_factory import build_tool_registry
 
     repo = service.repository
-    record = await to_thread_cancel_safe(repo.get_conversation, thread_id)
-    if record is None:
-        await session.notify("error", {"threadId": thread_id, "turnId": turn_id, "willRetry": False, "error": {"message": "Thread not found"}})
-        await session.notify("turn/completed", {"threadId": thread_id, "turn": {"id": turn_id, "status": "failed", "error": {"message": "Thread not found"}}})
-        return
-
-    prompt, attachments = _format_turn_input(params.get("input"))
-    cwd = Path(params.get("cwd") or record.execution_cwd or record.workspace_root or service.default_workspace)
-    config = await to_thread_cancel_safe(load_config, cwd=cwd)
-    if params.get("model"):
-        from dataclasses import replace
-        config = replace(config, llm=replace(config.llm, model=str(params["model"])))
-
-    await to_thread_cancel_safe(
-        repo.append_transcript_message,
-        thread_id,
-        {"id": f"usr_{uuid.uuid4().hex}", "role": "user", "content": prompt, "attachments": attachments},
-    )
-
-    await session.notify("turn/started", {
-        "threadId": thread_id,
-        "turn": {"id": turn_id, "status": "inProgress", "items": []},
-    })
-
-    pending_approvals: dict[str, asyncio.Future[dict[str, Any]]] = {}
-    approval_specs: dict[str, tuple[str, dict[str, Any]]] = {}
-
-    async def approval_handler(request_id: str) -> dict[str, Any]:
-        loop = asyncio.get_running_loop()
-        fut = pending_approvals.get(request_id)
-        if fut is None:
-            fut = loop.create_future()
-            pending_approvals[request_id] = fut
-        if request_id not in approval_specs:
-            await asyncio.sleep(0)
-        spec = approval_specs.get(request_id) or ("run_command", {})
-        method, req_params = _minicode_approval_to_codex_request(thread_id, turn_id, request_id, spec[0], spec[1])
-        try:
-            reply = await session.send_request(method, req_params)
-            decision = _approval_decision_to_minicode(method, reply)
-        except Exception:
-            decision = {"action": "reject"}
-        digest = spec[1].get("request_digest")
-        if digest and "request_digest" not in decision:
-            decision["request_digest"] = str(digest)
-        await session.notify("serverRequest/resolved", {"threadId": thread_id, "turnId": turn_id, "itemId": request_id})
-        if not fut.done():
-            fut.set_result(decision)
-        return decision
-
-    llm_adapter = service.llm_factory(config) if callable(service.llm_factory) else None
-    if llm_adapter is None:
-        llm_adapter = await to_thread_cancel_safe(create_session_llm, config)
-
-    artifact_store = ArtifactStore()
-    tool_registry = build_tool_registry(
-        artifact_store,
-        workspace_root=cwd,
-        config=config,
-        llm_provider=llm_adapter,
-        mcp_manager=service.mcp_manager,
-    )
-    permission_checker = PermissionChecker(config.permissions, cwd)
-    mode = str(params.get("permissionMode") or record.permission_mode or "confirm")
-
-    sdk_session = create_session(
-        session_id=thread_id,
-        llm=llm_adapter,
-        tool_registry=tool_registry,
-        artifact_store=artifact_store,
-        permission_checker=permission_checker,
-        permission_context=PermissionContext(mode=mode),
-        approval_handler=approval_handler,
-        workspace_root=cwd,
-        config=config,
-        metadata={"conversation_id": thread_id, "run_id": turn_id},
-    )
-
-    started_messages: set[str] = set()
-    final_chunks: list[str] = []
+    sdk_session: Any | None = None
+    artifact_store: ArtifactStore | None = None
+    context_builder: Any | None = None
+    record: Any | None = None
     status = "completed"
     error_payload: dict[str, Any] | None = None
+    completed_emitted = False
+
+    started_messages: set[str] = set()
+    completed_messages: set[str] = set()
+    message_text_by_id: dict[str, list[str]] = {}
+    final_chunks: list[str] = []
+    reasoning_chunks: list[str] = []
+    active_tool_items: dict[str, dict[str, Any]] = {}
+    turn_tool_calls: list[dict[str, Any]] = []
+
+    async def _safe_notify(method: str, payload: dict[str, Any]) -> None:
+        try:
+            await session.notify(method, payload)
+        except Exception:
+            pass
 
     try:
-        async for event in sdk_session.query(prompt, run_context=RunContext(cancel_event=active_turn.cancel_event)):
-            etype = event.type
-            data = event.data or {}
-            item_id = str(data.get("item_id") or data.get("tool_call_id") or f"msg_{turn_id}")
+        record = await to_thread_cancel_safe(repo.get_conversation, thread_id)
+        if record is None:
+            status = "failed"
+            error_payload = {"message": "Thread not found"}
+            await _safe_notify("error", {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "willRetry": False,
+                "error": error_payload,
+            })
+            return
 
-            if etype in {"approval_request", "request_user_input"}:
-                req_id = str(data.get("tool_call_id") or data.get("request_id") or item_id)
-                tname = "request_user_input" if etype == "request_user_input" else str(data.get("tool_name") or "run_command")
-                raw_args = data.get("args")
-                merged_spec = dict(raw_args) if isinstance(raw_args, dict) and raw_args else dict(data)
-                for key in (
-                    "display_command",
-                    "cwd",
-                    "reason",
-                    "request_digest",
-                    "proposed_execpolicy_amendment",
-                    "available_decisions",
-                    "questions",
-                    "changes",
-                    "files",
-                    "permissions",
-                ):
-                    if key in data and data[key] is not None and not merged_spec.get(key):
-                        merged_spec[key] = data[key]
-                if "command" in data and data["command"] is not None and "command" not in merged_spec:
-                    merged_spec["command"] = data["command"]
-                approval_specs[req_id] = (tname, merged_spec)
-            elif etype in {"agent_message.started"}:
-                started_messages.add(item_id)
-                await session.notify("item/started", {
-                    "threadId": thread_id,
-                    "turnId": turn_id,
-                    "item": {"id": item_id, "type": "agentMessage"},
-                })
-            elif etype in {"agent_message.delta", "text_chunk"}:
-                delta = str(data.get("delta") or data.get("content") or "")
-                if delta:
-                    if item_id not in started_messages:
-                        started_messages.add(item_id)
+        prompt, attachments = _format_turn_input(params.get("input"))
+        cwd = Path(params.get("cwd") or record.execution_cwd or record.workspace_root or service.default_workspace)
+        config = await to_thread_cancel_safe(load_config, cwd=cwd)
+
+        selection = dict(getattr(record, "model_selection", None) or {})
+        selected_model = str(params.get("model") or "").strip() or str(selection.get("model") or "").strip()
+        selected_provider = str(params.get("provider") or "").strip() or str(selection.get("provider") or "").strip()
+        if selected_model or selected_provider:
+            llm_updates: dict[str, Any] = {}
+            if selected_model:
+                llm_updates["model"] = selected_model
+            if selected_provider:
+                llm_updates["provider"] = selected_provider
+            config = replace(config, llm=replace(config.llm, **llm_updates))
+
+        llm_adapter = service.llm_factory(config) if callable(service.llm_factory) else None
+        if llm_adapter is None:
+            llm_adapter = await to_thread_cancel_safe(create_session_llm, config)
+
+        artifact_store = ArtifactStore()
+        tool_registry = build_tool_registry(
+            artifact_store,
+            workspace_root=cwd,
+            config=config,
+            llm_provider=llm_adapter,
+            mcp_manager=service.mcp_manager,
+        )
+        permission_checker = PermissionChecker(config.permissions, cwd)
+        permission_context = build_thread_permission_context(
+            record,
+            params,
+            permission_checker=permission_checker,
+            cwd=cwd,
+            thread_id=thread_id,
+        )
+
+        # Hydrate prior context strictly before appending the new user turn to transcript.
+        context_builder = build_restored_context_builder(
+            record,
+            llm=llm_adapter,
+            workspace_root=cwd,
+            config=config,
+        )
+
+        await to_thread_cancel_safe(
+            repo.append_transcript_message,
+            thread_id,
+            {
+                "id": f"usr_{uuid.uuid4().hex}",
+                "role": "user",
+                "content": prompt,
+                "attachments": attachments,
+                "turn_id": turn_id,
+            },
+        )
+
+        await _safe_notify("turn/started", {
+            "threadId": thread_id,
+            "turn": {"id": turn_id, "status": "inProgress", "items": []},
+        })
+
+        pending_approvals: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        approval_specs: dict[str, tuple[str, dict[str, Any]]] = {}
+
+        async def approval_handler(request_id: str) -> dict[str, Any]:
+            loop = asyncio.get_running_loop()
+            fut = pending_approvals.get(request_id)
+            if fut is None:
+                fut = loop.create_future()
+                pending_approvals[request_id] = fut
+            if request_id not in approval_specs:
+                await asyncio.sleep(0)
+            spec = approval_specs.get(request_id) or ("run_command", {})
+            method, req_params = _minicode_approval_to_codex_request(thread_id, turn_id, request_id, spec[0], spec[1])
+            try:
+                reply = await session.send_request(method, req_params)
+                decision = _approval_decision_to_minicode(method, reply)
+            except Exception:
+                decision = {"action": "reject"}
+            digest = spec[1].get("request_digest")
+            if digest and "request_digest" not in decision:
+                decision["request_digest"] = str(digest)
+            await _safe_notify("serverRequest/resolved", {"threadId": thread_id, "turnId": turn_id, "itemId": request_id})
+            if not fut.done():
+                fut.set_result(decision)
+            return decision
+
+        sdk_session = create_session(
+            session_id=thread_id,
+            llm=llm_adapter,
+            tool_registry=tool_registry,
+            artifact_store=artifact_store,
+            permission_checker=permission_checker,
+            permission_context=permission_context,
+            approval_handler=approval_handler,
+            context_builder=context_builder,
+            workspace_root=cwd,
+            config=config,
+            metadata={"conversation_id": thread_id, "run_id": turn_id},
+        )
+
+        active_turn.turn_input_queue.begin_turn(turn_id)
+
+        async def _persist_steered_user(steer_content: str, steer_attachments: tuple[dict[str, Any], ...] | list[dict[str, Any]], user_msg_id: str) -> None:
+            _pop_steer_mirror(active_turn.steer_queue, steer_content)
+            await to_thread_cancel_safe(
+                repo.append_transcript_message,
+                thread_id,
+                {
+                    "id": user_msg_id or f"usr_{uuid.uuid4().hex}",
+                    "role": "user",
+                    "content": steer_content,
+                    "attachments": [dict(a) for a in steer_attachments],
+                    "turn_id": turn_id,
+                    "steered": True,
+                },
+            )
+
+        async def _on_steer_consumed(item: TurnInput) -> None:
+            await _persist_steered_user(item.content, item.attachments, item.user_message_id)
+
+        run_context = RunContext(
+            cancel_event=active_turn.cancel_event,
+            turn_input_queue=active_turn.turn_input_queue,
+            acknowledge_consumed_turn_input=_on_steer_consumed,
+        )
+
+        current_prompt = prompt
+        current_attachments = attachments
+        while True:
+            query_kwargs: dict[str, Any] = {"run_context": run_context}
+            if current_attachments:
+                query_kwargs["attachments"] = current_attachments
+            async for event in sdk_session.query(current_prompt, **query_kwargs):
+                etype = event.type
+                data = event.data or {}
+                item_id = str(data.get("item_id") or data.get("tool_call_id") or data.get("id") or f"msg_{turn_id}")
+
+                if etype in {"approval_request", "request_user_input"}:
+                    req_id = str(data.get("tool_call_id") or data.get("request_id") or item_id)
+                    tname = "request_user_input" if etype == "request_user_input" else str(data.get("tool_name") or data.get("name") or "run_command")
+                    raw_args = data.get("args")
+                    merged_spec = dict(raw_args) if isinstance(raw_args, dict) and raw_args else dict(data)
+                    for key in (
+                        "display_command",
+                        "cwd",
+                        "reason",
+                        "request_digest",
+                        "proposed_execpolicy_amendment",
+                        "available_decisions",
+                        "questions",
+                        "changes",
+                        "files",
+                        "permissions",
+                    ):
+                        if key in data and data[key] is not None and not merged_spec.get(key):
+                            merged_spec[key] = data[key]
+                    if "command" in data and data["command"] is not None and "command" not in merged_spec:
+                        merged_spec["command"] = data["command"]
+                    approval_specs[req_id] = (tname, merged_spec)
+                elif etype in {"agent_message.started", "item.started"}:
+                    raw_item = dict(data.get("item") or {})
+                    msg_id = str(raw_item.get("id") or item_id)
+                    raw_type = str(raw_item.get("type") or "agentMessage")
+                    norm_type = "agentMessage" if raw_type in {"agent_message", "agentMessage"} else raw_type
+                    if norm_type == "agentMessage":
+                        started_messages.add(msg_id)
                         await session.notify("item/started", {
                             "threadId": thread_id,
                             "turnId": turn_id,
-                            "item": {"id": item_id, "type": "agentMessage"},
+                            "item": {"id": msg_id, "type": "agentMessage", "text": str(raw_item.get("text") or "")},
                         })
-                    final_chunks.append(delta)
-                    await session.notify("item/agentMessage/delta", {
+                    else:
+                        await session.notify("item/started", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": {**raw_item, "id": msg_id, "type": norm_type},
+                        })
+                elif etype in {"agent_message.delta", "text_chunk"}:
+                    delta = str(data.get("delta") if data.get("delta") is not None else (data.get("content") or ""))
+                    if delta:
+                        if item_id not in started_messages:
+                            started_messages.add(item_id)
+                            await session.notify("item/started", {
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "item": {"id": item_id, "type": "agentMessage", "text": ""},
+                            })
+                        message_text_by_id.setdefault(item_id, []).append(delta)
+                        final_chunks.append(delta)
+                        await session.notify("item/agentMessage/delta", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "itemId": item_id,
+                            "delta": delta,
+                        })
+                elif etype == "item.completed":
+                    raw_item = dict(data.get("item") or {})
+                    msg_id = str(raw_item.get("id") or item_id)
+                    raw_type = str(raw_item.get("type") or "")
+                    if raw_type in {"agent_message", "agentMessage"}:
+                        text_val = str(raw_item.get("text") or "")
+                        streamed_chunks = message_text_by_id.pop(msg_id, None)
+                        if text_val and streamed_chunks is None:
+                            source = str(raw_item.get("source") or "model_final")
+                            if source in {"model_final", "reply", "partial"}:
+                                final_chunks.append(text_val)
+                        final_item_text = "".join(streamed_chunks or []) or text_val
+                        started_messages.discard(msg_id)
+                        completed_messages.add(msg_id)
+                        await session.notify("item/completed", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": {
+                                "id": msg_id,
+                                "type": "agentMessage",
+                                "text": final_item_text,
+                            },
+                        })
+                    else:
+                        await session.notify("item/completed", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": raw_item,
+                        })
+                elif etype in {"thinking", "thinking_delta"}:
+                    visibility = str(data.get("visibility") or "").strip().lower()
+                    delta = str(data.get("content") if data.get("content") is not None else (data.get("delta") or ""))
+                    if delta and visibility not in {"hidden", "internal", "redacted", "debug"}:
+                        reasoning_chunks.append(delta)
+                        await session.notify("item/reasoning/textDelta", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "itemId": item_id,
+                            "delta": delta,
+                        })
+                elif etype == "tool_call":
+                    call_id = str(data.get("id") or data.get("tool_call_id") or item_id)
+                    tname = str(data.get("name") or data.get("tool_name") or "run_command")
+                    targs = dict(data.get("args") if isinstance(data.get("args"), dict) else (data.get("arguments") or {}))
+                    active_tool_items[call_id] = {
+                        "id": call_id,
+                        "name": tname,
+                        "args": targs,
+                        "output_chunks": [],
+                    }
+                    await session.notify("item/started", {
                         "threadId": thread_id,
                         "turnId": turn_id,
-                        "itemId": item_id,
-                        "delta": delta,
+                        "item": build_v2_tool_item(call_id, tname, targs, status="inProgress"),
                     })
-            elif etype == "item.completed":
-                item = dict(data.get("item") or {})
-                await session.notify("item/completed", {
-                    "threadId": thread_id,
-                    "turnId": turn_id,
-                    "item": item,
-                })
-            elif etype in {"thinking", "thinking_delta"}:
-                delta = str(data.get("content") or data.get("delta") or "")
-                if delta:
-                    await session.notify("item/reasoning/textDelta", {
+                elif etype == "tool_output_delta":
+                    call_id = str(data.get("id") or data.get("tool_call_id") or item_id)
+                    delta = str(data.get("output") if data.get("output") is not None else (data.get("delta") or ""))
+                    if call_id in active_tool_items and delta:
+                        active_tool_items[call_id]["output_chunks"].append(delta)
+                    await session.notify("item/commandExecution/outputDelta", {
                         "threadId": thread_id,
                         "turnId": turn_id,
-                        "itemId": item_id,
+                        "itemId": call_id,
                         "delta": delta,
                     })
-            elif etype == "tool_call":
-                call_id = str(data.get("tool_call_id") or item_id)
-                tname = str(data.get("tool_name") or "commandExecution")
-                await session.notify("item/started", {
-                    "threadId": thread_id,
-                    "turnId": turn_id,
-                    "item": {"id": call_id, "type": tname, "arguments": data.get("args") or {}},
-                })
-            elif etype == "tool_output_delta":
-                call_id = str(data.get("tool_call_id") or item_id)
-                await session.notify("item/commandExecution/outputDelta", {
-                    "threadId": thread_id,
-                    "turnId": turn_id,
-                    "itemId": call_id,
-                    "delta": str(data.get("delta") or ""),
-                })
-            elif etype == "tool_result":
-                call_id = str(data.get("tool_call_id") or item_id)
-                await session.notify("item/completed", {
+                elif etype == "tool_result":
+                    call_id = str(data.get("id") or data.get("tool_call_id") or item_id)
+                    prior = active_tool_items.get(call_id) or {}
+                    tname = str(prior.get("name") or data.get("tool_name") or data.get("name") or "run_command")
+                    targs = prior.get("args") if isinstance(prior.get("args"), dict) else {}
+                    raw_summary = data.get("summary")
+                    raw_content = data.get("content")
+                    raw_output = data.get("output")
+                    streamed = "".join(prior.get("output_chunks") or [])
+                    if raw_summary is not None and str(raw_summary):
+                        output_text = str(raw_summary)
+                    elif raw_content is not None and str(raw_content):
+                        output_text = str(raw_content)
+                    elif raw_output is not None and str(raw_output):
+                        output_text = str(raw_output)
+                    else:
+                        output_text = streamed
+                    is_error = bool(data.get("is_error")) or str(data.get("status") or "").strip().lower() in {"failed", "error"}
+                    item_status = "failed" if is_error else "completed"
+                    exit_code = data.get("exit_code", data.get("exitCode"))
+                    await session.notify("item/completed", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": build_v2_tool_item(
+                            call_id,
+                            tname,
+                            targs,
+                            status=item_status,
+                            output=output_text,
+                            is_error=is_error,
+                            exit_code=exit_code if isinstance(exit_code, int) else None,
+                        ),
+                    })
+                    call_record: dict[str, Any] = {
+                        "id": call_id,
+                        "name": tname,
+                        "args": targs,
+                        "status": item_status,
+                        "summary": output_text,
+                        "isError": is_error,
+                    }
+                    if isinstance(exit_code, int):
+                        call_record["exitCode"] = exit_code
+                    turn_tool_calls.append(call_record)
+                elif etype == "turn.diff.updated":
+                    await session.notify("turn/diff/updated", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        **data,
+                    })
+                elif etype == "turn.plan.updated":
+                    await session.notify("turn/plan/updated", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        **data,
+                    })
+                elif etype == "done":
+                    usage = data.get("usage")
+                    if isinstance(usage, dict):
+                        await session.notify("thread/tokenUsage/updated", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "tokenUsage": {
+                                "last": {
+                                    "inputTokens": int(usage.get("input_tokens") or 0),
+                                    "outputTokens": int(usage.get("output_tokens") or 0),
+                                    "cachedInputTokens": int(usage.get("cache_read_input_tokens") or 0),
+                                }
+                            },
+                        })
+                    done_status = str(data.get("status") or "").strip().lower()
+                    if done_status == "cancelled":
+                        status = "interrupted"
+                    elif done_status == "failed":
+                        status = "failed"
+                        if error_payload is None:
+                            error_payload = {"message": str(data.get("reason") or "Turn failed")}
+                elif etype == "error":
+                    status = "failed"
+                    error_payload = {"message": str(data.get("message") or data.get("error") or "Turn failed")}
+                    await session.notify("error", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "willRetry": bool(data.get("recoverable")),
+                        "error": error_payload,
+                    })
+
+            if active_turn.cancel_event.is_set() or status != "completed":
+                break
+            next_steer = active_turn.turn_input_queue.pop_steer()
+            if next_steer is None:
+                break
+            await _persist_steered_user(next_steer.content, next_steer.attachments, next_steer.user_message_id)
+            current_prompt = next_steer.content
+            current_attachments = list(next_steer.attachments)
+
+        for msg_id in started_messages:
+            if msg_id not in completed_messages:
+                await _safe_notify("item/completed", {
                     "threadId": thread_id,
                     "turnId": turn_id,
                     "item": {
-                        "id": call_id,
-                        "type": str(data.get("tool_name") or "commandExecution"),
-                        "aggregatedOutput": str(data.get("content") or ""),
-                        "status": "failed" if data.get("is_error") else "completed",
+                        "id": msg_id,
+                        "type": "agentMessage",
+                        "text": "".join(message_text_by_id.get(msg_id, [])),
                     },
-                })
-            elif etype == "turn.diff.updated":
-                await session.notify("turn/diff/updated", {
-                    "threadId": thread_id,
-                    "turnId": turn_id,
-                    **data,
-                })
-            elif etype == "turn.plan.updated":
-                await session.notify("turn/plan/updated", {
-                    "threadId": thread_id,
-                    "turnId": turn_id,
-                    **data,
-                })
-            elif etype == "done":
-                usage = data.get("usage")
-                if isinstance(usage, dict):
-                    await session.notify("thread/tokenUsage/updated", {
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                        "tokenUsage": {
-                            "last": {
-                                "inputTokens": int(usage.get("input_tokens") or 0),
-                                "outputTokens": int(usage.get("output_tokens") or 0),
-                                "cachedInputTokens": int(usage.get("cache_read_input_tokens") or 0),
-                            }
-                        },
-                    })
-                if str(data.get("status") or "") == "cancelled":
-                    status = "interrupted"
-            elif etype == "error":
-                status = "failed"
-                error_payload = {"message": str(data.get("message") or data.get("error") or "Turn failed")}
-                await session.notify("error", {
-                    "threadId": thread_id,
-                    "turnId": turn_id,
-                    "willRetry": bool(data.get("recoverable")),
-                    "error": error_payload,
                 })
     except asyncio.CancelledError:
         status = "interrupted"
     except Exception as exc:
         status = "failed"
         error_payload = {"message": str(exc)}
-        await session.notify("error", {
+        await _safe_notify("error", {
             "threadId": thread_id,
             "turnId": turn_id,
             "willRetry": False,
             "error": error_payload,
         })
     finally:
-        await sdk_session.aclose()
-        artifact_store.shutdown()
+        active_turn.accepting_steer = False
+        active_turn.turn_input_queue.seal_and_drain_commands()
+        if sdk_session is not None:
+            try:
+                await sdk_session.aclose()
+            except Exception:
+                pass
+        if artifact_store is not None:
+            try:
+                artifact_store.shutdown()
+            except Exception:
+                pass
 
-    assistant_text = "".join(final_chunks)
-    if assistant_text:
-        await to_thread_cancel_safe(
-            repo.append_transcript_message,
-            thread_id,
-            {"id": f"ast_{uuid.uuid4().hex}", "role": "assistant", "content": assistant_text, "timestamp": int(time.time() * 1000)},
-        )
-    turn_obj: dict[str, Any] = {"id": turn_id, "status": status}
-    if error_payload:
-        turn_obj["error"] = error_payload
-    await session.notify("turn/completed", {"threadId": thread_id, "turn": turn_obj})
+        assistant_text = "".join(final_chunks)
+        reasoning_text = "".join(reasoning_chunks)
+        if record is not None and (assistant_text or turn_tool_calls or reasoning_text):
+            blocks: list[dict[str, Any]] = []
+            if reasoning_text:
+                blocks.append({
+                    "type": "thinking",
+                    "content": reasoning_text,
+                    "source": "summary",
+                    "provider_reasoning_type": "reasoning_summary_text",
+                })
+            for call in turn_tool_calls:
+                blocks.append({"type": "tool_call", "record": call})
+            if assistant_text:
+                blocks.append({
+                    "type": "text",
+                    "content": assistant_text,
+                    "source": "partial" if status == "interrupted" else "model_final",
+                    "status": "partial" if status == "interrupted" else "completed",
+                })
+            assistant_msg: dict[str, Any] = {
+                "id": f"ast_{uuid.uuid4().hex}",
+                "role": "assistant",
+                "content": assistant_text,
+                "turn_id": turn_id,
+                "timestamp": int(time.time() * 1000),
+                "terminal_status": status,
+            }
+            if reasoning_text:
+                assistant_msg["thinking"] = reasoning_text
+            if turn_tool_calls:
+                assistant_msg["tool_calls"] = turn_tool_calls
+            if blocks:
+                assistant_msg["blocks"] = blocks
+            try:
+                await to_thread_cancel_safe(
+                    repo.append_transcript_message,
+                    thread_id,
+                    assistant_msg,
+                )
+            except Exception:
+                pass
+
+        if record is not None and sdk_session is not None:
+            live_cb = getattr(sdk_session, "context_builder", None)
+            if live_cb is not None and callable(getattr(live_cb, "export_snapshot", None)):
+                try:
+                    exported = live_cb.export_snapshot()
+                    if isinstance(exported, dict):
+                        old_snap = getattr(record, "context_snapshot", None)
+                        if isinstance(old_snap, dict) and "app_server_policy" in old_snap:
+                            exported["app_server_policy"] = copy.deepcopy(old_snap["app_server_policy"])
+                        await to_thread_cancel_safe(repo.save_context_snapshot, thread_id, exported)
+                except Exception:
+                    pass
+
+        if not completed_emitted:
+            completed_emitted = True
+            turn_obj: dict[str, Any] = {"id": turn_id, "status": status}
+            if error_payload:
+                turn_obj["error"] = error_payload
+            await _safe_notify("turn/completed", {"threadId": thread_id, "turn": turn_obj})
