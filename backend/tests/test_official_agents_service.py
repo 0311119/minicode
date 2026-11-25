@@ -1143,3 +1143,29 @@ async def test_quota_cache_independent_of_models_and_cleared_on_logout_or_remove
     logged_out = (await svc.logout(cid))["connection"]
     assert "quota" not in logged_out
     await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_auth_error_preserves_message_on_finish_and_safe_protocol_error(tmp_path):
+    from backend.official_agents.transport import AgentProtocolError
+    from backend.services.official_agents_service import OfficialAgentsService, _safe_message
+
+    assert _safe_message(AgentProtocolError("Cursor 登录已取消。", safe=True)) == "Cursor 登录已取消。"
+    assert _safe_message(AgentProtocolError("raw http secret leak sk-ant-123", safe=False)) == "官方智能体连接失败，请检查安装和登录状态后重试。"
+
+    svc = OfficialAgentsService(state_dir=tmp_path)
+    cid = (await svc.create({"provider": "cursor", "name": "Cursor"}))["connection"]["id"]
+    svc._publish(
+        cid,
+        runtime={"available": True, "version": "1.4.2", "path": "/usr/bin/node", "installation_url": "https://cursor.com"},
+        auth={"status": "error", "label": "free@example.com", "message": "该 Cursor 账号为免费版，官方 SDK 需要 Cursor Pro 或更高付费订阅。"},
+        operation={"id": "op-1", "type": "login", "status": "pending", "started_at": 1},
+    )
+    svc._finish_operation(cid, "op-1", connect=True)
+    conn = svc.get_connection(cid)["connection"]
+    assert conn["state"] == "error"
+    assert not conn["can_run"]
+    assert conn["auth"]["label"] == "free@example.com"
+    assert conn["operation"]["status"] == "error"
+    assert "Cursor Pro" in conn["operation"]["message"]
+    await svc.close()

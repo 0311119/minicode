@@ -980,6 +980,13 @@ export function ProfileAccountMenu({
                   {t(hasError ? "失败" : "未登录")}
                 </span>
               </div>
+              {hasError && connection?.auth.label && (
+                <p className="mc-account-detail-identity">
+                  <span className="mc-account-detail-identity-text" title={connection.auth.label}>
+                    {connection.auth.label}
+                  </span>
+                </p>
+              )}
               {connectionError && <p className="mc-account-detail-error" role="alert">{connectionError}</p>}
               {providerId === "acp" && !connection ? (
                 <>
@@ -1053,6 +1060,15 @@ export function ProfileAccountMenu({
                       <span className="mc-menu-content">
                         <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><Plus size={15} /></span>
                         <span className="flex-fill truncate">{t("添加另一个账号")}</span>
+                      </span>
+                    </button>
+                  )}
+                  {hasError && connection && connection.auth.status === "error" && Boolean(connection.auth.label) && (provider?.login_mode === "browser" || connection.auth.supports_logout) && (
+                    <button type="button" role="menuitem" className="mc-menu-item mc-account-nav-row" disabled={busy}
+                      onClick={() => void logout(connection.id)}>
+                      <span className="mc-menu-content">
+                        <span aria-hidden="true" className="mc-menu-leading-icon shrink-0"><LogOut size={15} /></span>
+                        <span className="flex-fill truncate">{t("退出登录")}</span>
                       </span>
                     </button>
                   )}

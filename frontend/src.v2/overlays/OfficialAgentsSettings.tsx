@@ -458,10 +458,18 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
                 </button>
               )}
               {connection.runtime.available && provider?.login_mode !== "terminal" && provider?.login_mode !== "native" && (
-                <button type="button" className="settings-action-button" disabled={locked}
-                  onClick={() => void saveConnection(connection.id, `${endpoint}/${authenticated ? "logout" : "login"}`)}>
-                  {tr(authenticated ? "退出登录" : "登录")}
-                </button>
+                <>
+                  <button type="button" className="settings-action-button" disabled={locked}
+                    onClick={() => void saveConnection(connection.id, `${endpoint}/${authenticated ? "logout" : "login"}`)}>
+                    {tr(authenticated ? "退出登录" : "登录")}
+                  </button>
+                  {!authenticated && connection.auth.status === "error" && Boolean(connection.auth.label) && (
+                    <button type="button" className="settings-action-button" disabled={locked}
+                      onClick={() => void saveConnection(connection.id, `${endpoint}/logout`)}>
+                      {tr("退出登录")}
+                    </button>
+                  )}
+                </>
               )}
               {connection.runtime.available && authenticated && provider?.login_mode === "native" && connection.auth.supports_logout && (
                 <button type="button" className="settings-action-button" disabled={locked}

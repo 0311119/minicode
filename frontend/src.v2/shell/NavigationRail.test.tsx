@@ -14,7 +14,7 @@ const fixture = vi.hoisted(() => {
 });
 vi.mock("../desktop/runtime", async original => ({ ...await original<typeof import("../desktop/runtime")>(), desktop: () => fixture.available ? { pets: fixture.api } : null }));
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: null, error: "", update: vi.fn() }) }));
-vi.mock("../lib/open-preferred-target", () => ({ openPreferredWebLink: fixture.openLink }));
+vi.mock("../lib/open-preferred-target", () => ({ openPreferredWebLink: fixture.openLink, openAuthWebLink: fixture.openLink }));
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: fixture.toast }));
 const listeners = new Set<(state: DesktopPetState) => void>();
 let state: DesktopPetState;
@@ -233,7 +233,34 @@ it("drills down within one surface, renders all 11 brand icons, and starts brows
   fireEvent.click(screen.getByRole("menuitem", { name: /Antigravity/ }));
   await waitFor(() => expect(screen.getByRole("button", { name: "返回订阅账号" })).toBeTruthy());
   expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith("/api/official-agents/connect") && init?.method === "POST")).toBe(true);
-  expect(await screen.findByRole("menuitem", { name: "打开授权页面" })).toBeTruthy();
+  expect(await screen.findByRole("menuitem", { name: "在浏览器打开授权页" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "返回订阅账号" }));
   expect(screen.getByRole("button", { name: "返回上一级" })).toBeTruthy();
+});
+
+it("shows error identity and logout option in account detail when Cursor probe returns auth error", async () => {
+  const providers = [{ id: "cursor", name: "Cursor", login_mode: "browser", supports_multi_account: true }];
+  const fetchMock = vi.fn(async () => Response.json({
+    providers,
+    connections: [{
+      id: "conn-cursor", provider: "cursor", name: "Cursor", binary_path: "",
+      enabled: true, can_run: false, state: "error", runtime: { available: true },
+      auth: { status: "error", label: "free@example.com", message: "该 Cursor 账号为免费版，官方 SDK 需要 Cursor Pro。" },
+      models: [],
+      operation: { id: "op-c1", type: "login", status: "error", message: "该 Cursor 账号为免费版，官方 SDK 需要 Cursor Pro。" },
+    }],
+  }));
+  vi.stubGlobal("fetch", fetchMock);
+  useAppStore.setState({ isConnected: true });
+  render(<NavigationRail />);
+  openProfile();
+  fireEvent.click(screen.getByRole("menuitem", { name: "订阅账号" }));
+  await screen.findByText("失败");
+  const cursorRow = await screen.findByRole("menuitem", { name: /Cursor/ });
+  fireEvent.click(cursorRow);
+  await waitFor(() => expect(screen.getByRole("button", { name: "返回订阅账号" })).toBeTruthy());
+  expect(screen.getByText("free@example.com")).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toContain("Cursor Pro");
+  fireEvent.click(screen.getByRole("menuitem", { name: "退出登录" }));
+  await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith("/api/official-agents/conn-cursor/logout") && init?.method === "POST")).toBe(true));
 });

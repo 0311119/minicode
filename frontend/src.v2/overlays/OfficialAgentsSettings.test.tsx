@@ -411,3 +411,28 @@ it("renders official quotas, switches remaining/used mode, masks emails, and cop
   fireEvent.click(screen.getByRole("button", { name: "刷新额度" }));
   await waitFor(() => expect(writes().some(([u]) => u.pathname === "/api/official-agents/quotas/refresh")).toBe(true));
 });
+
+it("shows logged-in email, plan error, and logout action when browser provider probe returns auth error", async () => {
+  const cursorProvider = { id: "cursor", name: "Cursor", login_mode: "browser" as const, channel_label: "官方 SDK · 浏览器授权" };
+  const errorConn = {
+    ...connection,
+    id: "cursor-err",
+    provider: "cursor",
+    name: "Cursor",
+    state: "error" as const,
+    can_run: false,
+    auth: { status: "error" as const, label: "free@example.com", message: "该 Cursor 账号为免费版，官方 SDK 需要 Cursor Pro 或更高付费订阅。" },
+    models: [],
+    operation: { id: "op-err", type: "login" as const, status: "error" as const, message: "该 Cursor 账号为免费版，官方 SDK 需要 Cursor Pro 或更高付费订阅。" },
+  };
+  fixture.fetch.mockImplementation(async (url, init) => init?.method === "POST" && url.pathname.endsWith("/logout")
+    ? response({ connection: { ...errorConn, state: "signed_out", auth: { status: "signed_out" }, operation: null } })
+    : response({ providers: [cursorProvider], connections: [errorConn] }));
+  render(<OfficialAgentsSettings active />);
+  await screen.findByText("登录验证失败");
+  fireEvent.click(screen.getByRole("button", { name: "Cursor", exact: true }));
+  expect(screen.getAllByText("free@example.com").length).toBeGreaterThan(0);
+  expect(screen.getByRole("alert").textContent).toContain("Cursor Pro");
+  fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
+  await waitFor(() => expect(writes().some(([u]) => u.pathname === "/api/official-agents/cursor-err/logout")).toBe(true));
+});

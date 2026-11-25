@@ -52,6 +52,25 @@ async function fetchCursorQuotaRaw(accessToken) {
   }
 }
 
+const NETWORK_ERROR_CODES = new Set(["ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"]);
+
+function isRateLimitError(error) {
+  return error?.status === 429 || error?.statusCode === 429 || error?.name === "RateLimitError";
+}
+
+function isNetworkError(error) {
+  const code = error?.code || error?.cause?.code;
+  return error?.name === "NetworkError"
+    || NETWORK_ERROR_CODES.has(code)
+    || /fetch failed/i.test(String(error?.message || ""));
+}
+
+function isPlanRequiredError(error) {
+  const status = error?.status ?? error?.statusCode;
+  return error?.code === "plan_required"
+    || (status === 403 && /plan_required|free users|upgrade to pro/i.test(String(error?.message || "")));
+}
+
 export async function probeCursor(input, sdk = loadSdk()) {
   const store = credentialStore(input, sdk);
   const status = await sdk.Cursor.auth.status({ store });
@@ -60,6 +79,7 @@ export async function probeCursor(input, sdk = loadSdk()) {
   if (!apiKey) {
     return { auth: { status: "signed_out" }, models: [], version: "1.4.2" };
   }
+  const identityLabel = status.email || credentials?.email || "Cursor";
   try {
     const options = apiKey ? { apiKey } : undefined;
     const accessToken = await readConnectionAccessToken(input, credentials);
@@ -69,7 +89,7 @@ export async function probeCursor(input, sdk = loadSdk()) {
       fetchCursorQuotaRaw(accessToken),
     ]);
     return {
-      auth: { status: "signed_in", label: user.userEmail || status.email || "Cursor" },
+      auth: { status: "signed_in", label: user.userEmail || identityLabel },
       models: models.map((model) => ({ id: model.id, name: model.displayName || model.id, description: model.description,
         // These opaque catalog parameters have no standard reasoning semantic.
         parameters: model.parameters, variants: model.variants })),
@@ -79,6 +99,50 @@ export async function probeCursor(input, sdk = loadSdk()) {
   } catch (error) {
     if (error?.status === 401 || error?.statusCode === 401 || error?.name === "AuthenticationError") {
       return { auth: { status: "signed_out" }, models: [], version: "1.4.2" };
+    }
+    if (isPlanRequiredError(error)) {
+      return {
+        auth: {
+          status: "error",
+          label: identityLabel,
+          message: "该 Cursor 账号为免费版，官方 SDK 需要 Cursor Pro 或更高付费订阅。请升级套餐，或退出登录后切换付费账号。",
+        },
+        models: [],
+        version: "1.4.2",
+      };
+    }
+    if (error?.status === 403 || error?.statusCode === 403) {
+      return {
+        auth: {
+          status: "error",
+          label: identityLabel,
+          message: "当前 Cursor 账号无权访问官方 SDK 接口（HTTP 403），请检查账号订阅或团队权限。",
+        },
+        models: [],
+        version: "1.4.2",
+      };
+    }
+    if (isRateLimitError(error)) {
+      return {
+        auth: {
+          status: "error",
+          label: identityLabel,
+          message: "Cursor 接口请求过于频繁（HTTP 429），请稍后重试。",
+        },
+        models: [],
+        version: "1.4.2",
+      };
+    }
+    if (isNetworkError(error)) {
+      return {
+        auth: {
+          status: "error",
+          label: identityLabel,
+          message: "无法连接 Cursor 官方服务，请检查网络或代理设置后重试。",
+        },
+        models: [],
+        version: "1.4.2",
+      };
     }
     throw error;
   }
@@ -92,10 +156,27 @@ export async function cursorAuth(input, context, sdk = loadSdk()) {
   if (input.action !== "login") throw new BridgeError("Unsupported Cursor auth action");
   const controller = new AbortController();
   context.onCancel(async () => controller.abort());
-  await sdk.Cursor.auth.login({
-    openBrowser: false, onLoginUrl: context.url, apiKeyName: "MiniCode",
-    signal: controller.signal, store: credentialStore(input, sdk),
-  });
+  try {
+    await sdk.Cursor.auth.login({
+      openBrowser: false, onLoginUrl: context.url, apiKeyName: "MiniCode",
+      signal: controller.signal, store: credentialStore(input, sdk),
+    });
+  } catch (error) {
+    if (controller.signal.aborted || error?.name === "AbortError"
+      || (error?.name === "AuthenticationError" && /cancel/i.test(String(error?.message || "")))) {
+      throw new BridgeError("Cursor 登录已取消。");
+    }
+    if (error?.name === "AuthenticationError") {
+      throw new BridgeError("Cursor 授权未完成或已失效，请重新登录。");
+    }
+    if (isRateLimitError(error)) {
+      throw new BridgeError("Cursor 接口请求过于频繁（HTTP 429），请稍后重试。");
+    }
+    if (isNetworkError(error) || error?.name === "TimeoutError") {
+      throw new BridgeError("无法连接 Cursor 官方服务，请检查网络或代理设置后重试。");
+    }
+    throw error;
+  }
   return await probeCursor(input, sdk);
 }
 

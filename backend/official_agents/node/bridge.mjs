@@ -111,7 +111,8 @@ export async function main() {
       notify("bridge/done", result);
     })().catch((error) => {
       // Do not expose arbitrary SDK error text: HTTP errors can include credentials.
-      notify("bridge/error", { message: error instanceof BridgeError ? error.message : `Official ${row.params.provider} SDK failed (${error?.name || "Error"})` });
+      const safe = error instanceof BridgeError;
+      notify("bridge/error", { message: safe ? error.message : `Official ${row.params.provider} SDK failed (${error?.name || "Error"})`, safe });
     });
   });
 }

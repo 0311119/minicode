@@ -17,7 +17,7 @@ def _bridge_spec(spec: dict) -> dict:
     env = dict(spec.get("env", os.environ))
     node = env.get("MINICODE_EDITOR_NODE") or shutil.which("node", path=env.get("PATH"))
     if not node:
-        raise AgentProtocolError("Official agent SDKs require Node.js 22.13 or later")
+        raise AgentProtocolError("官方 SDK 智能体需要本机安装 Node.js 22.13 或更高版本。", safe=True)
     if env.get("MINICODE_EDITOR_NODE"):
         env["ELECTRON_RUN_AS_NODE"] = "1"
     return {"command": node, "args": [str(_BRIDGE)], "env": env, "cwd": spec.get("cwd")}
@@ -143,7 +143,10 @@ async def _invoke_sdk(provider: str, spec: dict, *, action="run", prompt="", mod
                     data["usage"] = _usage(provider, data["usage"])
                 return data
             if method in {"bridge/error", "_transport/closed"}:
-                raise AgentProtocolError(data.get("message") or "Official SDK connection failed")
+                raise AgentProtocolError(
+                    data.get("message") or "Official SDK connection failed",
+                    safe=bool(method == "bridge/error" and data.get("safe")),
+                )
             if method == "bridge/session" and save_session:
                 await save_session(data["id"])
             elif method == "bridge/url" and on_url:

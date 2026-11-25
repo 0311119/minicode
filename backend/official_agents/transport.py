@@ -15,9 +15,10 @@ from typing import Any
 
 
 class AgentProtocolError(RuntimeError):
-    def __init__(self, message: str, *, code: int | None = None):
+    def __init__(self, message: str, *, code: int | None = None, safe: bool = False):
         super().__init__(message)
         self.code = code
+        self.safe = safe
 
 
 class JsonRpcClient:

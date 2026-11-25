@@ -83,6 +83,8 @@ def _safe_message(error: BaseException) -> str:
     # credential exchanges in diagnostic output.
     if isinstance(error, OfficialAgentError):
         return str(error)
+    if getattr(error, "safe", False) and str(error).strip():
+        return redact_secrets(str(error).strip())[:500]
     if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
         return "官方智能体响应超时，请重试。"
     if isinstance(error, FileNotFoundError):
@@ -572,7 +574,12 @@ class OfficialAgentsService:
         self._publish(connection_id, probe_succeeded=True)
         connection = self.get_connection(connection_id)["connection"]
         changes = {"status": "completed", "authorization_url": None, "requires_code": False, "requires_consent": False}
-        if connect and not connection["can_run"]:
+        if connection["auth"].get("status") == "error":
+            changes.update(
+                status="error",
+                message=connection["auth"].get("message") or "官方智能体账号校验失败，请检查订阅权限或重新登录。",
+            )
+        elif connect and not connection["can_run"]:
             methods = connection["auth"].get("methods", [])
             login_command = connection["auth"].get("login_command")
             if connection["provider"] != "acp" and login_command:
@@ -695,12 +702,17 @@ class OfficialAgentsService:
             async with asyncio.timeout(360 if kind == "login" else 90):
                 if PROVIDERS[row["provider"]]["protocol"] in {"claude", "pi", "cursor", "muse", "opencode"}:
                     if row["provider"] == "cursor" and kind == "login":
-                        from backend.official_agents.sdk_runtime import start_cursor_login
-                        async def on_url(value):
-                            self._operation(connection_id, operation_id, authorization_url=_authorization_url(value, "cursor"),
-                                message="在浏览器中完成 Cursor 登录。")
-                        await start_cursor_login(self.connection_launch_spec(connection_id), on_url)
-                    await self._dedicated_refresh(connection_id, row["provider"])
+                        if connect:
+                            await self._dedicated_refresh(connection_id, "cursor")
+                        if not connect or self._snapshots.get(connection_id, {}).get("auth", {}).get("status") == "signed_out":
+                            from backend.official_agents.sdk_runtime import start_cursor_login
+                            async def on_url(value):
+                                self._operation(connection_id, operation_id, authorization_url=_authorization_url(value, "cursor"),
+                                    message="在浏览器中完成 Cursor 登录。")
+                            await start_cursor_login(self.connection_launch_spec(connection_id), on_url)
+                            await self._dedicated_refresh(connection_id, "cursor")
+                    else:
+                        await self._dedicated_refresh(connection_id, row["provider"])
                     self._finish_operation(connection_id, operation_id, connect=connect)
                     return
                 if row["provider"] == "antigravity" and kind == "login":

@@ -171,3 +171,20 @@ test("OpenCode native prompt runs beside SSE, excludes user echoes, deduplicates
   assert.equal(ctx.events.filter((row) => row.kind === "text_end").length, 1);
   assert.equal(openCodePermissions({ permission_mode: "plan" })[0].action, "deny");
 });
+
+test("Cursor probe turns plan_required 403 into actionable error while preserving logged-in email", async () => {
+  const sdk = cursorSdk();
+  sdk.Cursor.auth.status = async () => ({ status: "logged-in", email: "free@example.com" });
+  const planError = Object.assign(new Error("[plan_required] Cloud Agent is not available for free users. Please upgrade to Pro."), {
+    status: 403,
+    code: "plan_required",
+  });
+  sdk.Cursor.me = async () => { throw planError; };
+  sdk.Cursor.models.list = async () => { throw planError; };
+
+  const result = await probeCursor({ ...input("cursor"), action: "probe" }, sdk);
+  assert.equal(result.auth.status, "error");
+  assert.equal(result.auth.label, "free@example.com");
+  assert.match(result.auth.message, /Cursor Pro/);
+  assert.deepEqual(result.models, []);
+});
