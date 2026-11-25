@@ -14,6 +14,7 @@ import { queueHistoryShortcutIsStandard, routeQueuedMessageHistory } from "../co
 import { canExecuteThreadAction, captureThreadActionOwner, executeThreadAction, THREAD_ACTION_IDS, type ThreadActionId } from "../lib/thread-actions";
 import { isModalTarget, isTopLevelModalOpen, shortcutBindingAllowedInContext } from "../lib/shortcut-context";
 import { cancelPendingCodeCopy } from "../chat/copyLastCodeBlock";
+import { focusBrowserAddressBar } from "../chat/openWebInBrowser";
 import { currentNewConversationOptions } from "../lib/new-conversation";
 
 const announceViewMode = (mode: string) => {
@@ -217,6 +218,7 @@ export const useKeyboardShortcuts = () => {
       if (match("saveFile")) { e.preventDefault(); window.dispatchEvent(new Event("editor:save")); return; }
       if (match("saveAllFiles")) { e.preventDefault(); window.dispatchEvent(new Event("editor:save-all")); return; }
       if (match("closeEditor")) { e.preventDefault(); window.dispatchEvent(new Event("editor:close-tab")); return; }
+      if (match("browserAddress")) { e.preventDefault(); focusBrowserAddressBar(); return; }
       const reverseConversation = !completedAction && s.shortcutBindings.nextConversation.some(binding =>
         matchesShiftedShortcutVariant(e, binding) && shortcutBindingAllowedInContext(e, binding));
       if (match("nextConversation") || reverseConversation) {

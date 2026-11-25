@@ -40,6 +40,27 @@ function observeAnimationVisibility(element: HTMLElement, onChange: (visible: bo
   };
 }
 
+/** Pauses decorative CSS animations when offscreen or while the document is hidden. */
+export function observeDecorativeAnimation(element: HTMLElement): () => void {
+  const doc = element.ownerDocument;
+  let intersecting = typeof IntersectionObserver === "undefined";
+  const sync = () => {
+    if (intersecting && !doc.hidden) element.style.removeProperty(playStateProperty);
+    else element.style.setProperty(playStateProperty, "paused");
+  };
+  const stopObserving = observeAnimationVisibility(element, next => {
+    intersecting = next;
+    sync();
+  });
+  sync();
+  doc.addEventListener("visibilitychange", sync);
+  return () => {
+    stopObserving?.();
+    doc.removeEventListener("visibilitychange", sync);
+    element.style.removeProperty(playStateProperty);
+  };
+}
+
 /** Native RNul default branch: visible running spinners share the document timeline. */
 export function synchronizeVisibleSpin(element: HTMLElement) {
   const document = element.ownerDocument;

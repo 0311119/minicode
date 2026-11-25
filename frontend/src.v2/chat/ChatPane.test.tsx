@@ -177,4 +177,44 @@ describe("ChatPane search shortcuts", () => {
     expect(screen.getByText("messages")).toBeTruthy();
     expect(screen.queryByText("正在打开会话…")).toBeNull();
   });
+
+  it("never mounts home empty-state background particles across theme, motion, and conversation return transitions", async () => {
+    const addListenerSpy = vi.spyOn(window, "addEventListener");
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame");
+    const Particles = await import("../components/Particles");
+    expect("AmbientField" in Particles).toBe(false);
+    expect(typeof Particles.LiveWave).toBe("function");
+
+    const { container } = render(<ChatPane />);
+    expect(container.querySelector(".mc-home-aura")).toBeNull();
+    expect(container.querySelector('canvas[data-variant="field"]')).toBeNull();
+    expect(screen.getByRole("textbox", { name: "composer" })).toBeTruthy();
+    expect(addListenerSpy.mock.calls.filter(([type]) => type === "pointermove")).toHaveLength(0);
+    expect(rafSpy).not.toHaveBeenCalled();
+
+    // Return to empty state after leaving an active thread and toggling theme/motion.
+    act(() => {
+      useAppStore.setState({
+        resolvedTheme: "light",
+        messages: [{ id: "m1", role: "user", content: "hello", timestamp: 1, artifacts: [] }],
+      });
+    });
+    act(() => {
+      useAppStore.getState().setReducedMotionPreference("on");
+      useAppStore.setState({
+        resolvedTheme: "dark",
+        messages: [],
+      });
+    });
+    expect(container.querySelector(".mc-home-aura")).toBeNull();
+    expect(container.querySelector('canvas[data-variant="field"]')).toBeNull();
+
+    act(() => {
+      useAppStore.getState().setReducedMotionPreference("off");
+    });
+    expect(container.querySelector(".mc-home-aura")).toBeNull();
+    expect(container.querySelector('canvas[data-variant="field"]')).toBeNull();
+    expect(addListenerSpy.mock.calls.filter(([type]) => type === "pointermove")).toHaveLength(0);
+    expect(rafSpy).not.toHaveBeenCalled();
+  });
 });

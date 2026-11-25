@@ -1,8 +1,13 @@
 import { useI18n } from "../i18n";
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown } from "../lib/icons";
 import { useAppStore } from "../stores";
+import { programmaticScrollBehavior } from "../stores/shared-helpers";
+import {
+  ScrollToBottomButton,
+  isPastScrollBottomThreshold,
+  measureResponseSpacerHeight,
+} from "./ScrollToBottomButton";
 import { HomeTaskMark } from "./HomeTaskMark";
 import {
   createRecentTurnProjectionCache,
@@ -101,6 +106,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   const getScrollElement = useCallback(() => ref.current, []);
   const contentRef = useRef<HTMLDivElement>(null);
   const tailRef = useRef<HTMLDivElement>(null);
+  const tailContentRef = useRef<HTMLDivElement>(null);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [isFollowing, setIsFollowing] = useState(readingState?.viewport?.isFollowing ?? true);
   const isNearBottom = useRef(readingState?.viewport?.isFollowing ?? true);
@@ -222,7 +228,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
       if (useAppStore.getState().messageRevealTarget?.requestId === sourceMessage.requestId) useAppStore.setState({ messageRevealTarget: null });
       return;
     }
-    target.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
+    target.scrollIntoView({ block: "center", behavior: programmaticScrollBehavior(useAppStore.getState()) });
     ref.current?.focus({ preventScroll: true });
     setRevealStatus("");
     if (useAppStore.getState().messageRevealTarget?.requestId === sourceMessage.requestId) useAppStore.setState({ messageRevealTarget: null });
@@ -411,6 +417,16 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     scheduleBottomScroll("auto", true, true);
   }, [scheduleBottomScroll]);
   const replyViewportHeight = useReplyViewport(ref);
+  const reserveLatestReplyRef = useRef(reserveLatestReply);
+  reserveLatestReplyRef.current = reserveLatestReply;
+  const replyViewportHeightRef = useRef(replyViewportHeight);
+  replyViewportHeightRef.current = replyViewportHeight;
+  const shouldShowScrollButton = useCallback((el: HTMLDivElement) => {
+    const spacer = reserveLatestReplyRef.current && replyViewportHeightRef.current
+      ? measureResponseSpacerHeight(tailRef.current, tailContentRef.current)
+      : 0;
+    return isPastScrollBottomThreshold(el, spacer);
+  }, []);
 
   useLayoutEffect(() => {
     const el = ref.current!;
@@ -426,7 +442,10 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     lastRenderedMessageCountRef.current = currentMessages.length;
     historyScrollRef.current = null;
     const frame = viewport && !viewport.isFollowing ? requestAnimationFrame(() => {
-      if (!isNearBottom.current) setScrollTop(el, viewport.scrollTop);
+      if (!isNearBottom.current) {
+        setScrollTop(el, viewport.scrollTop);
+        setShowScrollBtn(shouldShowScrollButton(el));
+      }
     }) : null;
     if (!viewport || viewport.isFollowing) scheduleBottomScroll("auto", Boolean(previewConversationId));
     return () => {
@@ -474,14 +493,15 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     historyScrollRef.current = null;
     if (previous.conversationId !== conversationId) return;
     setScrollTop(el, previous.scrollTop + Math.max(0, el.scrollHeight - previous.scrollHeight));
-    setShowScrollBtn(el.scrollHeight - el.scrollTop - el.clientHeight > 200);
-  }, [conversationId, showAllHistory, timelineMessages, setScrollTop]);
+    setShowScrollBtn(shouldShowScrollButton(el));
+  }, [conversationId, showAllHistory, timelineMessages, setScrollTop, shouldShowScrollButton]);
 
   const scrollToBottom = useCallback(() => {
     navigationHoldRef.current = false;
     setSourceMessage(null);
-    scheduleBottomScroll(reducedMotion ? "auto" : "smooth", true);
-  }, [scheduleBottomScroll, reducedMotion]);
+    ref.current?.focus({ preventScroll: true });
+    scheduleBottomScroll(programmaticScrollBehavior(useAppStore.getState()), true);
+  }, [scheduleBottomScroll]);
 
   useEffect(() => {
     const el = ref.current;
@@ -503,7 +523,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         return;
       }
       showScrollbarBriefly();
-      if (navigationHoldRef.current) { setShowScrollBtn(gap > 200); return; }
+      if (navigationHoldRef.current) { setShowScrollBtn(shouldShowScrollButton(el)); return; }
       if (el.scrollTop <= 160) revealEarlierHistory();
       // Any user-driven upward scroll (wheel OR drag) disengages auto-follow —
       // the old 80px band yanked users back who scrolled up < 80px to read.
@@ -511,13 +531,16 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         userScrollIntentRef.current = Date.now();
         isNearBottom.current = false;
         setIsFollowing(false);
-        setShowScrollBtn(gap > 200);
+        setShowScrollBtn(shouldShowScrollButton(el));
         return;
       }
-      if (Date.now() - userScrollIntentRef.current < 200) return;
+      if (Date.now() - userScrollIntentRef.current < 200) {
+        setShowScrollBtn(shouldShowScrollButton(el));
+        return;
+      }
       isNearBottom.current = gap < 80;
       setIsFollowing(gap < 80);
-      setShowScrollBtn(gap > 200);
+      setShowScrollBtn(shouldShowScrollButton(el));
     };
     const nestedScrollConsumesUpwardInput = (event: Event) => {
       for (const target of event.composedPath()) {
@@ -539,7 +562,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         userScrollIntentRef.current = Date.now();
         isNearBottom.current = false;
         setIsFollowing(false);
-        setShowScrollBtn(el.scrollHeight - el.clientHeight - el.scrollTop > 200);
+        setShowScrollBtn(shouldShowScrollButton(el));
       }
     };
     const onWheel = (event: WheelEvent) => {
@@ -551,6 +574,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         userScrollIntentRef.current = Date.now();
         isNearBottom.current = false;
         setIsFollowing(false);
+        setShowScrollBtn(shouldShowScrollButton(el));
         if (el.scrollTop <= 160) revealEarlierHistory();
       }
     };
@@ -581,11 +605,17 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
       el.removeEventListener("keydown", onKeyDown);
       if (scrollbarFadeTimerRef.current !== null) window.clearTimeout(scrollbarFadeTimerRef.current);
     };
-  }, [cancelBottomScroll, revealEarlierHistory]);
+  }, [cancelBottomScroll, revealEarlierHistory, shouldShowScrollButton]);
 
   useLayoutEffect(() => {
     followBottom();
   }, [followBottom, isStreaming, liveScrollSignature, replyViewportHeight]);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || isNearBottom.current || programmaticScrollRef.current || bottomAnimationRafRef.current !== null) return;
+    setShowScrollBtn(shouldShowScrollButton(el));
+  }, [shouldShowScrollButton, liveScrollSignature, replyViewportHeight, reserveLatestReply]);
 
   useLayoutEffect(() => {
     if (!shouldShowMessages) {
@@ -622,10 +652,15 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     if (!content || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
       followBottom();
+      const el = ref.current;
+      if (el && !isNearBottom.current && !programmaticScrollRef.current && bottomAnimationRafRef.current === null) {
+        setShowScrollBtn(shouldShowScrollButton(el));
+      }
     });
     observer.observe(content);
+    if (tailContentRef.current) observer.observe(tailContentRef.current);
     return () => observer.disconnect();
-  }, [followBottom]);
+  }, [followBottom, shouldShowScrollButton, tailTurn?.id]);
 
   useEffect(() => () => cancelBottomScroll(), [cancelBottomScroll]);
 
@@ -731,11 +766,13 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
                     minHeight: isTail && reserveLatestReply ? replyViewportHeight : undefined,
                   }}
                 >
+                <div ref={isTail ? tailContentRef : undefined}>
                 <SafeBoundary fallback={<TurnRenderFallback />}>
                   <Suspense fallback={null}>
                   <ChatTurn turn={turn} conversationId={conversationId ?? undefined} workspaceRoot={workingDirectory} readOnly={Boolean(previewConversationId)} onBeforeHistoryPrepend={previewConversationId ? undefined : captureHistoryScroll} />
                   </Suspense>
                 </SafeBoundary>
+                </div>
                 </div>
               );
             })}
@@ -755,33 +792,15 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
             }} />
         </Suspense>
       )}
-      {showScrollBtn && (
-        <button
-          type="button"
-          onClick={scrollToBottom}
-          aria-label={tr("回到底部")}
-          title={isStreaming && !isFollowing ? tr("回到底部 · 正在回复") : tr("回到底部")}
-          data-testid="scroll-to-bottom-button"
-          className="chat-scroll-to-bottom absolute bottom-3 z-[20] inline-flex items-center justify-center cursor-pointer"
-          style={{
-            left: "50%",
-            transform: "translateX(-50%)",
-            background: "var(--surface-raised)",
-            border: "1px solid var(--border-soft)",
-            borderRadius: "var(--radius-full)",
-            width: 44,
-            minWidth: 44,
-            minHeight: 44,
-            padding: 0,
-            fontSize: "var(--text-xs)",
-            color: "var(--text-secondary)",
-            boxShadow: "var(--shadow-md)",
-            pointerEvents: "auto",
-          }}
-        >
-          <ArrowDown size={18} aria-hidden="true" />
-        </button>
-      )}
+      <ScrollToBottomButton
+        show={showScrollBtn && shouldShowMessages && timelineMessages.length > 0}
+        isWorking={isStreaming}
+        label={tr("回到底部")}
+        title={isStreaming && !isFollowing ? tr("回到底部 · 正在回复") : tr("回到底部")}
+        onClick={scrollToBottom}
+        className="chat-scroll-to-bottom"
+        testId="scroll-to-bottom-button"
+      />
     </div>
   );
 };

@@ -58,31 +58,67 @@ const TYPE_ICONS: Record<ToastItem["type"], React.ReactNode> = {
 export const ToastContainer = ({ placement = "top" }: { placement?: "top" | "bottom" }) => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [exiting, setExiting] = useState<Set<string>>(new Set());
-  const [paused, setPaused] = useState<Set<string>>(new Set());
-  const pausedAtRef = useRef(new Map<string, number>());
-  const exitTimersRef = useRef(new Set<number>());
+  const [hovered, setHovered] = useState<Set<string>>(new Set());
+  const [documentHidden, setDocumentHidden] = useState(() => typeof document !== "undefined" && document.hidden);
+  const countdownRef = useRef(new Map<string, { remainingMs: number; startedAt: number | null }>());
+  const exitingRef = useRef(new Set<string>());
+  const exitTimersRef = useRef(new Map<string, number>());
   useEffect(() => () => {
-    for (const timer of exitTimersRef.current) window.clearTimeout(timer);
+    for (const timer of exitTimersRef.current.values()) window.clearTimeout(timer);
     exitTimersRef.current.clear();
-  }, []);
-
-  const dismiss = useCallback((id: string) => {
-    setExiting((prev) => new Set(prev).add(id));
-    const timer = window.setTimeout(() => {
-      exitTimersRef.current.delete(timer);
-      pausedAtRef.current.delete(id);
-      setPaused((prev) => { const next = new Set(prev); next.delete(id); return next; });
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-      setExiting((prev) => { const next = new Set(prev); next.delete(id); return next; });
-    }, 200);
-    exitTimersRef.current.add(timer);
+    countdownRef.current.clear();
+    exitingRef.current.clear();
   }, []);
 
   useEffect(() => {
-    const addHandler = (t: ToastItem) => setToasts((prev) => {
-      const deduped = prev.filter((item) => t.action ? item.id !== t.id : item.message !== t.message || item.type !== t.type);
-      return [...deduped.slice(-2), t];
-    });
+    const onVisibilityChange = () => setDocumentHidden(document.hidden);
+    setDocumentHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  const dismiss = useCallback((id: string) => {
+    if (exitingRef.current.has(id)) return;
+    exitingRef.current.add(id);
+    countdownRef.current.delete(id);
+    setExiting((prev) => new Set(prev).add(id));
+    const timer = window.setTimeout(() => {
+      exitTimersRef.current.delete(id);
+      exitingRef.current.delete(id);
+      setHovered((prev) => { const next = new Set(prev); next.delete(id); return next; });
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+      setExiting((prev) => { const next = new Set(prev); next.delete(id); return next; });
+    }, 200);
+    exitTimersRef.current.set(id, timer);
+  }, []);
+
+  useEffect(() => {
+    const addHandler = (t: ToastItem) => {
+      const pendingExit = exitTimersRef.current.get(t.id);
+      if (pendingExit !== undefined) {
+        window.clearTimeout(pendingExit);
+        exitTimersRef.current.delete(t.id);
+      }
+      if (t.duration > 0) countdownRef.current.set(t.id, { remainingMs: t.duration, startedAt: null });
+      else countdownRef.current.delete(t.id);
+      exitingRef.current.delete(t.id);
+      setExiting((prev) => {
+        if (!prev.has(t.id)) return prev;
+        const next = new Set(prev);
+        next.delete(t.id);
+        return next;
+      });
+      setHovered((prev) => {
+        if (!prev.has(t.id)) return prev;
+        const next = new Set(prev);
+        next.delete(t.id);
+        return next;
+      });
+      setToasts((prev) => {
+        const deduped = prev.filter((item) => t.action ? item.id !== t.id : item.message !== t.message || item.type !== t.type);
+        return [...deduped.slice(-2), t];
+      });
+    };
     const dismissHandler = (id: string) => dismiss(id);
     toastListeners.push(addHandler);
     toastDismissListeners.push(dismissHandler);
@@ -92,58 +128,67 @@ export const ToastContainer = ({ placement = "top" }: { placement?: "top" | "bot
     };
   }, [dismiss]);
 
-  // Auto-dismiss timers restart from the remaining time whenever the paused
-  // set changes — hovering a toast freezes its countdown instead of the old
-  // "timer keeps running while you read" behavior.
+  // Auto-dismiss timers pause while the document is hidden or a toast is hovered,
+  // settling elapsed visible time on pause and resuming only the remaining span.
   useEffect(() => {
+    const now = Date.now();
+    const activeIds = new Set(toasts.map((t) => t.id));
+    for (const id of countdownRef.current.keys()) {
+      if (!activeIds.has(id)) countdownRef.current.delete(id);
+    }
     const timers: number[] = [];
     for (const t of toasts) {
-      if (!exiting.has(t.id) && t.duration && !paused.has(t.id)) {
-        const remaining = Math.max(0, t.duration - (Date.now() - t.createdAt));
-        timers.push(window.setTimeout(() => dismiss(t.id), remaining));
+      if (exiting.has(t.id) || !t.duration) continue;
+      let entry = countdownRef.current.get(t.id);
+      if (!entry) {
+        entry = { remainingMs: t.duration, startedAt: null };
+        countdownRef.current.set(t.id, entry);
       }
+      if (entry.startedAt !== null) {
+        entry.remainingMs = Math.max(0, entry.remainingMs - Math.max(0, now - entry.startedAt));
+        entry.startedAt = null;
+      }
+      const isPaused = documentHidden || hovered.has(t.id);
+      if (isPaused) continue;
+      entry.startedAt = now;
+      timers.push(window.setTimeout(() => dismiss(t.id), entry.remainingMs));
     }
     return () => timers.forEach(clearTimeout);
-  }, [toasts, exiting, paused, dismiss]);
+  }, [toasts, exiting, hovered, documentHidden, dismiss]);
 
-  const setToastPaused = useCallback((id: string, hovered: boolean) => {
-    if (hovered) {
-      pausedAtRef.current.set(id, Date.now());
-      setPaused((prev) => new Set(prev).add(id));
-    } else {
-      const pausedAt = pausedAtRef.current.get(id);
-      pausedAtRef.current.delete(id);
-      setPaused((prev) => { const next = new Set(prev); next.delete(id); return next; });
-      if (pausedAt != null) {
-        // Push createdAt forward by the hovered span so the remaining
-        // countdown resumes exactly where it froze.
-        const elapsed = Date.now() - pausedAt;
-        setToasts((prev) => prev.map((t) => (t.id === id ? { ...t, createdAt: t.createdAt + elapsed } : t)));
-      }
-    }
+  const setToastHovered = useCallback((id: string, isHovered: boolean) => {
+    setHovered((prev) => {
+      if (prev.has(id) === isHovered) return prev;
+      const next = new Set(prev);
+      if (isHovered) next.add(id);
+      else next.delete(id);
+      return next;
+    });
   }, []);
 
   if (toasts.length === 0) return null;
 
   return (
     <div className="toast-container" aria-live="polite" aria-relevant="additions removals" style={placement === "bottom" ? { top: "auto", bottom: "max(12px, env(safe-area-inset-bottom))" } : undefined}>
-      {toasts.map((t) => (
+      {toasts.map((t) => {
+        const isPaused = documentHidden || hovered.has(t.id);
+        return (
         <div
           key={t.id}
           className={`toast-card ${exiting.has(t.id) ? "toast-exit" : "toast-enter"}`}
           data-has-action={t.action ? "true" : undefined}
           data-type={t.type}
-          data-paused={paused.has(t.id) ? "true" : undefined}
+          data-paused={isPaused ? "true" : undefined}
           role={t.type === "error" || t.type === "warning" ? "alert" : "status"}
           style={{ "--toast-tone": TYPE_COLORS[t.type] } as React.CSSProperties}
-          onMouseEnter={() => setToastPaused(t.id, true)}
-          onMouseLeave={() => setToastPaused(t.id, false)}
+          onMouseEnter={() => setToastHovered(t.id, true)}
+          onMouseLeave={() => setToastHovered(t.id, false)}
         >
           <span className="toast-icon" aria-hidden="true">
             {TYPE_ICONS[t.type]}
           </span>
           <span className="toast-message">{t.message}</span>
-          {t.action && <button type="button" className="toast-action" onClick={() => { dismiss(t.id); t.action!.onClick(); }}>{t.action.label}</button>}
+          {t.action && <button type="button" className="toast-action" onClick={() => { if (exitingRef.current.has(t.id)) return; dismiss(t.id); t.action!.onClick(); }}>{t.action.label}</button>}
           <button
             type="button"
             aria-label="关闭通知"
@@ -153,7 +198,8 @@ export const ToastContainer = ({ placement = "top" }: { placement?: "top" | "bot
             <X size={14} />
           </button>
         </div>
-      ))}
+        );
+      })}
     </div>
   );
 };

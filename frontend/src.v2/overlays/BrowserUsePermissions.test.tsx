@@ -2,11 +2,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { browserUseSettings } from "../../test/browser-settings";
+import { useAppStore } from "../stores";
 import type { BrowserUseSettings, BrowserUseSettingsMutation } from "../desktop/runtime";
 import { BrowserUsePermissions } from "./BrowserUsePermissions";
 
 const validateOrigin = vi.hoisted(() => vi.fn<(origin: string) => Promise<string | null>>());
-vi.mock("../desktop/runtime", () => ({ embeddedBrowserValidateUseOrigin: validateOrigin }));
+vi.mock("../desktop/runtime", () => ({ embeddedBrowserValidateUseOrigin: validateOrigin, desktop: () => null }));
 
 let resize: (width: number) => void;
 beforeEach(() => {
@@ -20,7 +21,7 @@ beforeEach(() => {
   });
   vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} })));
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); useAppStore.getState().setReducedMotionPreference("system"); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 const values = { origin: "default", download: "default", upload: "default", webMcp: "default", fullCdp: "default" } as const;
 const show = (settings: BrowserUseSettings = browserUseSettings(), onChange = vi.fn(async (_mutation: BrowserUseSettingsMutation) => {})) => {
@@ -154,5 +155,35 @@ describe("Browser Use permission matrix paging", () => {
     expect(screen.getByRole("button", { name: "上一组权限" })).toHaveProperty("disabled", false);
     act(() => resize(400));
     expect(table.getAttribute("data-page-size")).toBe("1");
+  });
+
+  it("uses app-resolved reducedMotion across on/OS-false, off/OS-true, and system while updating page offsets", () => {
+    show();
+    act(() => resize(584));
+    const table = screen.getByRole("table", { name: "网站权限" });
+    Object.defineProperties(table, { scrollWidth: { configurable: true, value: 1184 }, clientWidth: { configurable: true, value: 584 } });
+    const scrolling = vi.fn();
+    table.scrollTo = scrolling;
+
+    // App "on" with OS false -> instant
+    vi.mocked(matchMedia).mockReturnValue({ matches: false, addEventListener() {}, removeEventListener() {} } as unknown as MediaQueryList);
+    act(() => useAppStore.getState().setReducedMotionPreference("on"));
+    fireEvent.click(screen.getByRole("button", { name: "下一组权限" }));
+    expect(scrolling).toHaveBeenLastCalledWith({ left: 400, behavior: "instant" });
+
+    // App "off" with OS true -> smooth
+    vi.mocked(matchMedia).mockReturnValue({ matches: true, addEventListener() {}, removeEventListener() {} } as unknown as MediaQueryList);
+    act(() => useAppStore.getState().setReducedMotionPreference("off"));
+    table.scrollLeft = 600;
+    fireEvent.scroll(table);
+    fireEvent.click(screen.getByRole("button", { name: "上一组权限" }));
+    expect(scrolling).toHaveBeenLastCalledWith({ left: 400, behavior: "smooth" });
+
+    // App "system" follows OS true -> instant
+    act(() => useAppStore.getState().setReducedMotionPreference("system"));
+    table.scrollLeft = 0;
+    fireEvent.scroll(table);
+    fireEvent.click(screen.getByRole("button", { name: "下一组权限" }));
+    expect(scrolling).toHaveBeenLastCalledWith({ left: 400, behavior: "instant" });
   });
 });

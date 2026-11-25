@@ -835,6 +835,14 @@ export const initialReducedMotionPreference = (): UISlice["reducedMotionPreferen
 };
 export const reducedMotionFor = (preference: UISlice["reducedMotionPreference"]): boolean => preference === "on"
   || preference === "system" && typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+/** Resolves scroll behavior from the effective app motion preference and OS setting. */
+export const programmaticScrollBehavior = (
+  state: Pick<UISlice, "reducedMotionPreference" | "reducedMotion">,
+): ScrollBehavior => {
+  if (state.reducedMotionPreference === "on") return "instant";
+  if (state.reducedMotionPreference === "off") return "smooth";
+  return reducedMotionFor("system") ? "instant" : "smooth";
+};
 export const initialReducedMotion = (): boolean => reducedMotionFor(initialReducedMotionPreference());
 export const readAppearancePreferences = () => ({
   textScale: initialTextScale(), codeTextScale: initialCodeTextScale(), codeFontBase: initialCodeFontBase(),

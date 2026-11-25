@@ -529,7 +529,9 @@ describe("MessageList cell UI", () => {
   });
 
   it("keeps the large bottom target and follows live height changes throughout the jump", async () => {
-    useAppStore.setState({ reducedMotion: false });
+    const previousMotion = useAppStore.getState().reducedMotion;
+    const previousPref = useAppStore.getState().reducedMotionPreference;
+    useAppStore.setState({ reducedMotionPreference: "off", reducedMotion: false });
     const frames = controlTranscriptFrames();
     const view = render(<MessageList />);
     try {
@@ -551,10 +553,13 @@ describe("MessageList cell UI", () => {
 
       const button = await screen.findByRole("button", { name: "回到底部" });
       expect(button).toBe(screen.getByTestId("scroll-to-bottom-button"));
-      expect(button.className).toContain("inline-flex");
-      expect(button.style.width).toBe("44px");
-      expect(button.style.minWidth).toBe("44px");
-      expect(button.style.minHeight).toBe("44px");
+      expect(button.className).toContain("mc-scroll-to-bottom");
+      expect(button.getAttribute("data-visible")).toBe("true");
+      expect(button.getAttribute("data-working")).toBe("false");
+      expect(button.querySelector(".mc-scroll-to-bottom-surface")).toBeTruthy();
+      const arrow = button.querySelector<SVGSVGElement>("svg.mc-scroll-to-bottom-arrow");
+      expect(arrow).toBeTruthy();
+      expect(arrow?.getAttribute("viewBox")).toBe("0 0 20 20");
 
       fireEvent.click(button);
       frames.advance();
@@ -563,20 +568,30 @@ describe("MessageList cell UI", () => {
       expect(top).toBeLessThan(height - scroll.clientHeight);
       height = 1840;
       fireEvent.scroll(scroll);
-      expect(view.container.querySelector('[aria-label="回到底部"]')).toBeNull();
+      expect(screen.queryByRole("button", { name: "回到底部" })).toBeNull();
+      const fadingButton = screen.getByTestId("scroll-to-bottom-button");
+      expect(fadingButton.getAttribute("data-visible")).toBe("false");
+      expect(fadingButton.getAttribute("aria-hidden")).toBe("true");
+      expect(fadingButton.tabIndex).toBe(-1);
       frames.advance(130);
       frames.advance();
       expect(scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop).toBeLessThan(2);
       expect(scrollTo).not.toHaveBeenCalled();
-      expect(view.container.querySelector('[aria-label="回到底部"]')).toBeNull();
+      expect(screen.queryByRole("button", { name: "回到底部" })).toBeNull();
+      expect(screen.getByTestId("scroll-to-bottom-button").getAttribute("data-visible")).toBe("false");
+      expect(screen.getByTestId("scroll-to-bottom-button").getAttribute("aria-hidden")).toBe("true");
+      expect(screen.getByTestId("scroll-to-bottom-button").tabIndex).toBe(-1);
     } finally {
       view.unmount();
       frames.restore();
+      useAppStore.setState({ reducedMotion: previousMotion, reducedMotionPreference: previousPref });
     }
   });
 
   it.each(["wheel", "keyboard", "scrollbar"])("hands an active bottom jump back to actual %s input", async (input) => {
-    useAppStore.setState({ reducedMotion: false });
+    const previousMotion = useAppStore.getState().reducedMotion;
+    const previousPref = useAppStore.getState().reducedMotionPreference;
+    useAppStore.setState({ reducedMotionPreference: "off", reducedMotion: false });
     const frames = controlTranscriptFrames();
     const view = render(<MessageList />);
     try {
@@ -616,29 +631,36 @@ describe("MessageList cell UI", () => {
       frames.advance(300);
       frames.advance();
       expect(scroll.scrollTop).toBe(readingTop);
-      expect(screen.getByTestId("scroll-to-bottom-button")).toBeTruthy();
+      const visibleButton = screen.getByTestId("scroll-to-bottom-button");
+      expect(visibleButton.getAttribute("data-visible")).toBe("true");
+      expect(screen.getByRole("button", { name: "回到底部" })).toBe(visibleButton);
     } finally {
       view.unmount();
       frames.restore();
+      useAppStore.setState({ reducedMotion: previousMotion, reducedMotionPreference: previousPref });
     }
   });
 
   it("returns to the latest reply without smooth motion when reduced motion is enabled", async () => {
-    const previous = useAppStore.getState().reducedMotion;
-    useAppStore.setState({ reducedMotion: true });
+    const previousMotion = useAppStore.getState().reducedMotion;
+    const previousPref = useAppStore.getState().reducedMotionPreference;
+    useAppStore.setState({ reducedMotionPreference: "on", reducedMotion: true });
     const view = render(<MessageList />);
-    const scroll = screen.getByTestId("message-list-scroll");
-    const scrollTo = vi.fn();
-    Object.defineProperty(scroll, "scrollHeight", { configurable: true, value: 1200 });
-    Object.defineProperty(scroll, "clientHeight", { configurable: true, value: 400 });
-    Object.defineProperty(scroll, "scrollTop", { configurable: true, writable: true, value: 0 });
-    Object.defineProperty(scroll, "scrollTo", { configurable: true, value: scrollTo });
-    fireEvent.scroll(scroll);
-    fireEvent.click(await screen.findByRole("button", { name: "回到底部" }));
-    await waitFor(() => expect(scroll.scrollTop).toBe(1200));
-    expect(scrollTo).not.toHaveBeenCalled();
-    view.unmount();
-    useAppStore.setState({ reducedMotion: previous });
+    try {
+      const scroll = screen.getByTestId("message-list-scroll");
+      const scrollTo = vi.fn();
+      Object.defineProperty(scroll, "scrollHeight", { configurable: true, value: 1200 });
+      Object.defineProperty(scroll, "clientHeight", { configurable: true, value: 400 });
+      Object.defineProperty(scroll, "scrollTop", { configurable: true, writable: true, value: 0 });
+      Object.defineProperty(scroll, "scrollTo", { configurable: true, value: scrollTo });
+      fireEvent.scroll(scroll);
+      fireEvent.click(await screen.findByRole("button", { name: "回到底部" }));
+      await waitFor(() => expect(scroll.scrollTop).toBe(1200));
+      expect(scrollTo).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      useAppStore.setState({ reducedMotion: previousMotion, reducedMotionPreference: previousPref });
+    }
   });
 
   it("follows streaming content when the user is already at the bottom", async () => {
@@ -870,5 +892,154 @@ describe("MessageList cell UI", () => {
     act(() => useAppStore.setState({ messages: [] }));
     rerender(<MessageList />);
     expect(screen.getByTestId("message-list-top-fade").hidden).toBe(true);
+  });
+
+  it("applies the 112px threshold and subtracts the trailing response spacer height", () => {
+    const observers: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }> = [];
+    vi.stubGlobal("ResizeObserver", class {
+      entry: { callback: ResizeObserverCallback; targets: Set<Element> };
+      constructor(callback: ResizeObserverCallback) { this.entry = { callback, targets: new Set() }; observers.push(this.entry); }
+      observe(target: Element) { this.entry.targets.add(target); }
+      disconnect() { this.entry.targets.clear(); }
+    });
+    const frames = controlTranscriptFrames();
+    const view = render(<MessageList />);
+    try {
+      frames.advance();
+      frames.advance();
+      const scroll = screen.getByTestId("message-list-scroll");
+      let top = 800;
+      Object.defineProperty(scroll, "scrollHeight", { configurable: true, value: 1200 });
+      Object.defineProperty(scroll, "clientHeight", { configurable: true, value: 400 });
+      Object.defineProperty(scroll, "scrollTop", {
+        configurable: true,
+        get: () => top,
+        set: (value: number) => { top = value; },
+      });
+
+      top = 688;
+      fireEvent.scroll(scroll);
+      expect(screen.getByTestId("scroll-to-bottom-button").getAttribute("data-visible")).toBe("false");
+      expect(screen.queryByRole("button", { name: "回到底部" })).toBeNull();
+
+      top = 687;
+      fireEvent.scroll(scroll);
+      expect(screen.getByTestId("scroll-to-bottom-button").getAttribute("data-visible")).toBe("true");
+      expect(screen.getByRole("button", { name: "回到底部" })).toBeTruthy();
+
+      act(() => {
+        observers.filter(observer => observer.targets.has(scroll)).forEach(observer =>
+          observer.callback([{ target: scroll, contentRect: { height: 400 } } as ResizeObserverEntry], {} as ResizeObserver));
+      });
+      const tail = screen.getByTestId("latest-turn-tail");
+      const tailContent = tail.firstElementChild as HTMLElement;
+      vi.spyOn(tail, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 500, 320));
+      vi.spyOn(tailContent, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 500, 120));
+
+      top = 488;
+      fireEvent.scroll(scroll);
+      expect(screen.getByTestId("scroll-to-bottom-button").getAttribute("data-visible")).toBe("false");
+      expect(screen.queryByRole("button", { name: "回到底部" })).toBeNull();
+
+      top = 487;
+      fireEvent.scroll(scroll);
+      expect(screen.getByTestId("scroll-to-bottom-button").getAttribute("data-visible")).toBe("true");
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+      view.unmount();
+      frames.restore();
+    }
+  });
+
+  it("shows working dots inside the dual-layer button while streaming off-bottom and clears them when idle", async () => {
+    act(() => useAppStore.setState({
+      messages: [
+        ...conversationMessages,
+        { id: "stream-user", role: "user", content: "continue", artifacts: [], timestamp: 5 },
+        { id: "stream-assistant", role: "assistant", content: "streaming reply", blocks: [], artifacts: [], timestamp: 6, isStreaming: true },
+      ],
+      isStreaming: true,
+    }));
+    const view = render(<MessageList />);
+    try {
+      const scroll = screen.getByTestId("message-list-scroll");
+      Object.defineProperties(scroll, {
+        scrollHeight: { configurable: true, value: 1200 },
+        clientHeight: { configurable: true, value: 400 },
+        scrollTop: { configurable: true, writable: true, value: 600 },
+      });
+      fireEvent.scroll(scroll);
+      const button = await screen.findByRole("button", { name: "回到底部" });
+      expect(button.getAttribute("data-visible")).toBe("true");
+      expect(button.getAttribute("data-working")).toBe("true");
+      const surface = button.querySelector<HTMLElement>(".mc-scroll-to-bottom-surface");
+      expect(surface).toBeTruthy();
+      expect(surface?.querySelectorAll(".mc-scroll-to-bottom-dots-wrap .mc-working-dot")).toHaveLength(3);
+      expect(surface?.querySelector("svg.mc-scroll-to-bottom-arrow")?.getAttribute("viewBox")).toBe("0 0 20 20");
+
+      act(() => useAppStore.setState({
+        messages: [
+          ...conversationMessages,
+          { id: "stream-user", role: "user", content: "continue", artifacts: [], timestamp: 5 },
+          { id: "stream-assistant", role: "assistant", content: "done reply", blocks: [], artifacts: [], timestamp: 6, isStreaming: false },
+        ],
+        isStreaming: false,
+      }));
+      expect(button.getAttribute("data-working")).toBe("false");
+      expect(button.querySelectorAll(".mc-working-dot")).toHaveLength(0);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("pauses decorative working dot animation when document becomes hidden", async () => {
+    const originalHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+    let isHidden = false;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => isHidden });
+    vi.stubGlobal("IntersectionObserver", class {
+      private cb: IntersectionObserverCallback;
+      constructor(callback: IntersectionObserverCallback) { this.cb = callback; }
+      observe(target: Element) {
+        this.cb([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    act(() => useAppStore.setState({
+      messages: [
+        ...conversationMessages,
+        { id: "stream-user", role: "user", content: "continue", artifacts: [], timestamp: 5 },
+        { id: "stream-assistant", role: "assistant", content: "streaming reply", blocks: [], artifacts: [], timestamp: 6, isStreaming: true },
+      ],
+      isStreaming: true,
+    }));
+    const view = render(<MessageList />);
+    try {
+      const scroll = screen.getByTestId("message-list-scroll");
+      Object.defineProperties(scroll, {
+        scrollHeight: { configurable: true, value: 1200 },
+        clientHeight: { configurable: true, value: 400 },
+        scrollTop: { configurable: true, writable: true, value: 600 },
+      });
+      fireEvent.scroll(scroll);
+      const button = await screen.findByRole("button", { name: "回到底部" });
+      const dots = button.querySelector<HTMLElement>(".mc-working-dots")!;
+      expect(dots).toBeTruthy();
+      expect(dots.style.getPropertyValue("--decorative-animation-play-state")).not.toBe("paused");
+
+      isHidden = true;
+      act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(dots.style.getPropertyValue("--decorative-animation-play-state")).toBe("paused");
+
+      isHidden = false;
+      act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(dots.style.getPropertyValue("--decorative-animation-play-state")).not.toBe("paused");
+    } finally {
+      view.unmount();
+      vi.unstubAllGlobals();
+      if (originalHidden) Object.defineProperty(document, "hidden", originalHidden);
+      else delete (document as { hidden?: boolean }).hidden;
+    }
   });
 });

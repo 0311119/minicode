@@ -2,6 +2,7 @@ import { useI18n } from "../i18n";
 import { useState, useCallback, useEffect, useRef } from "react";
 import { ChevronDown, ChevronUp, X } from "../lib/icons";
 import { useAppStore } from "../stores";
+import { programmaticScrollBehavior } from "../stores/shared-helpers";
 import { loadEarlierConversationMessages, loadEarlierToolItems } from "./historyPagination";
 
 type SearchSpan = { node: Text; start: number; end: number };
@@ -88,7 +89,7 @@ export function ChatSearch({ onClose, containerRef }: ChatSearchProps) {
     selection?.removeAllRanges();
     selection?.addRange(match.range);
     const target = match.range.startContainer.parentElement;
-    if (scroll) target?.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+    if (scroll) target?.scrollIntoView({ block: "center", inline: "nearest", behavior: programmaticScrollBehavior(useAppStore.getState()) });
     currentIndexRef.current = index + 1;
     setCurrentIndex(index + 1);
   }, []);

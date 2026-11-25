@@ -5,6 +5,7 @@ import { useI18n } from "../i18n";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { Tip } from "../components/Tooltip";
 import { useAppStore } from "../stores";
+import { programmaticScrollBehavior } from "../stores/shared-helpers";
 import { invalidateConversationDraftSelection } from "../stores/conversation-drafts";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout, LONG_HTTP_TIMEOUT_MS } from "../protocol/api";
 import { sendClientCommand } from "../protocol/ws-outbox";
@@ -443,7 +444,7 @@ function ImportedFilesDialog({ text, progress, onClose }: { text: typeof EN; pro
         {progress.error && <p className="settings-import-error" role="alert">{progress.error}</p>}
         {openError && <p className="settings-import-error" role="alert">{openError}</p>}
         {progress.setup_errors?.map((error, index) => <p key={index} className="settings-import-error" role="alert">{error}</p>)}
-      </div>{showScroll && <button type="button" className="settings-import-scroll-bottom" aria-label={text.scrollToBottom} onClick={() => content.current!.scrollTo({ top: content.current!.scrollHeight, behavior: "smooth" })}><ArrowDown size={18} aria-hidden="true" /></button>}</div>
+      </div>{showScroll && <button type="button" className="settings-import-scroll-bottom" aria-label={text.scrollToBottom} onClick={() => content.current!.scrollTo({ top: content.current!.scrollHeight, behavior: programmaticScrollBehavior(useAppStore.getState()) })}><ArrowDown size={18} aria-hidden="true" /></button>}</div>
       {hasImports && <footer><button type="button" className="settings-action-button" data-primary="true" onClick={onClose}>{text.ok}</button></footer>}
     </div>
   </div>, document.body);

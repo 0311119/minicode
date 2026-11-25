@@ -1,0 +1,166 @@
+/* Scroll-to-bottom control aligned with Codex Desktop (vFsk → wqAy → f26W). */
+.mc-scroll-to-bottom-anchor {
+  position: relative;
+  flex: 0 0 auto;
+  width: 100%;
+  height: 0;
+  pointer-events: none;
+  z-index: 30;
+}
+
+.mc-scroll-to-bottom {
+  position: absolute;
+  inset-inline-end: 50%;
+  bottom: calc(100% + 24px + max(var(--thread-composer-overlay-height, 0px), var(--thread-composer-floating-controls-height, 0px)));
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full, 9999px);
+  background: transparent;
+  color: var(--text-secondary);
+  transform: translateX(50%);
+  cursor: pointer;
+  transition: width var(--duration-scroll-to-bottom) var(--ease-out), opacity var(--duration-scroll-to-bottom) var(--ease-out);
+}
+
+.mc-scroll-to-bottom:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.mc-scroll-to-bottom[data-visible="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.mc-scroll-to-bottom[data-visible="false"] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Keep the outer working-state hit target at 40x32 while the visible surface narrows on hover. */
+.mc-scroll-to-bottom[data-working="true"] {
+  width: 40px;
+}
+
+.mc-scroll-to-bottom-surface {
+  pointer-events: none;
+  box-sizing: border-box;
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 100%;
+  border: 1px solid var(--codex-border-default);
+  border-radius: var(--radius-full, 9999px);
+  background-color: var(--surface-base);
+  background-clip: padding-box;
+  box-shadow: var(--codex-shadow-md);
+  transition: width var(--duration-scroll-to-bottom) var(--ease-out);
+}
+
+.mc-scroll-to-bottom[data-working="true"] .mc-scroll-to-bottom-surface {
+  width: 40px;
+}
+
+.mc-scroll-to-bottom[data-working="true"]:hover .mc-scroll-to-bottom-surface {
+  width: 32px;
+}
+
+.mc-scroll-to-bottom-dots-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mc-scroll-to-bottom[data-working="true"]:hover .mc-scroll-to-bottom-dots-wrap {
+  display: none;
+}
+
+.mc-scroll-to-bottom-arrow {
+  display: block;
+  color: var(--text-primary);
+}
+
+.mc-scroll-to-bottom[data-working="true"] .mc-scroll-to-bottom-arrow {
+  display: none;
+}
+
+.mc-scroll-to-bottom[data-working="true"]:hover .mc-scroll-to-bottom-arrow {
+  display: block;
+}
+
+.mc-working-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.mc-working-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: var(--radius-full, 9999px);
+  background-color: color-mix(in oklab, var(--text-primary) 70%, transparent);
+  animation-name: mc-typing-dot-wave;
+  animation-duration: 1s;
+  animation-timing-function: steps(3, end);
+  animation-iteration-count: infinite;
+  animation-play-state: var(--decorative-animation-play-state, running);
+}
+
+.mc-working-dot:nth-child(2) {
+  animation-delay: 0.1s;
+}
+
+.mc-working-dot:nth-child(3) {
+  animation-delay: 0.2s;
+}
+
+@keyframes mc-typing-dot-wave {
+  0%, 10%, 100% {
+    transform: translateY(0);
+  }
+  25% {
+    animation-timing-function: steps(6, end);
+    transform: translateY(1.2px);
+  }
+  55% {
+    transform: translateY(-2px);
+  }
+  70% {
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduced-motion="false"]) .mc-scroll-to-bottom,
+  html:not([data-reduced-motion="false"]) .mc-scroll-to-bottom-surface {
+    transition: none;
+  }
+
+  html:not([data-reduced-motion="false"]) .mc-working-dot {
+    animation: none;
+  }
+}
+
+html[data-reduced-motion="true"] .mc-scroll-to-bottom,
+html[data-reduced-motion="true"] .mc-scroll-to-bottom-surface {
+  transition: none;
+}
+
+html[data-reduced-motion="true"] .mc-working-dot {
+  animation: none;
+}
+
+@media print {
+  .mc-scroll-to-bottom {
+    display: none;
+  }
+}

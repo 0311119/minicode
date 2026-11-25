@@ -23,6 +23,16 @@ type BrowserRequestListener = (request: BrowserRequest) => void;
 const listeners = new Set<BrowserRequestListener>();
 let requestSequence = 0;
 const pendingRequests = new Map<number, BrowserRequest>();
+type AddressBarFocusHandler = () => boolean;
+const addressBarFocusHandlers: AddressBarFocusHandler[] = [];
+
+export function registerAddressBarFocusHandler(handler: AddressBarFocusHandler): () => void {
+  addressBarFocusHandlers.push(handler);
+  return () => {
+    const index = addressBarFocusHandlers.lastIndexOf(handler);
+    if (index >= 0) addressBarFocusHandlers.splice(index, 1);
+  };
+}
 
 export function isPreviewableHttpUrl(value: string): boolean {
   return parseHttpUrl(value) !== null;
@@ -60,6 +70,11 @@ export function openNewBrowserTab(): void {
 
 export function focusBrowserAddressBar(): void {
   const state = useAppStore.getState();
+  if (state.rightStackTab === "newtab" && !state.pendingConversationSwitchId) {
+    for (let i = addressBarFocusHandlers.length - 1; i >= 0; i -= 1) {
+      if (addressBarFocusHandlers[i]()) return;
+    }
+  }
   state.setRightStackTab("browser");
   const request: BrowserRequest = { kind: "focus-address", id: ++requestSequence, url: "", conversationId: browserOwnerId(state) };
   pendingRequests.set(request.id, request);
@@ -136,4 +151,5 @@ export function __resetOpenWebInBrowserForTests(): void {
   pendingRequests.clear();
   requestSequence = 0;
   listeners.clear();
+  addressBarFocusHandlers.length = 0;
 }

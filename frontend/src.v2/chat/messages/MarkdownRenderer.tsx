@@ -24,6 +24,7 @@ import "katex/dist/katex.min.css";
 import { fileIcon } from "../../lib/file-icons";
 import { userAttachmentFileIcon } from "../components/user-attachment-icons";
 import { useAppStore } from "../../stores";
+import { programmaticScrollBehavior } from "../../stores/shared-helpers";
 import type { Citation } from "../../stores/types";
 import { pushToast } from "../../overlays/ToastContainer";
 import { isPreviewableHttpUrl } from "../openWebInBrowser";
@@ -1473,7 +1474,7 @@ const markdownComponents: MarkdownComponents = {
             const element = document.getElementById(targetId)
               ?? headings.find((heading) => heading.dataset.markdownHeading === slug)
               ?? (numbered ? headings.filter((heading) => heading.dataset.markdownHeading === numbered[1])[Number(numbered[2]) - 1] : undefined);
-            element?.scrollIntoView({ behavior: "smooth", block: "start" });
+            element?.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "start" });
             element?.focus({ preventScroll: true });
           }}
         >

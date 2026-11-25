@@ -514,23 +514,30 @@ describe("SideChatPanel server lifecycle", () => {
   });
 
   it("preserves a reading position while streaming and offers an explicit return to the latest message", () => {
-    render(<SideChatPanel />);
-    const sideId = Object.keys(useAppStore.getState().sideChats)[0];
-    const list = screen.getByRole("log", { name: "侧边对话历史" });
-    Object.defineProperties(list, {
-      scrollHeight: { configurable: true, value: 1200 },
-      clientHeight: { configurable: true, value: 400 },
-      scrollTo: { configurable: true, value: vi.fn() },
-    });
-    list.scrollTop = 100;
-    fireEvent.scroll(list);
-    act(() => useAppStore.setState((state) => ({ sideChats: { ...state.sideChats, [sideId]: {
-      ...state.sideChats[sideId], isStreaming: true,
-      messages: [{ id: "side-answer", role: "assistant", content: "继续输出", timestamp: 1, artifacts: [], isStreaming: true }],
-    } } })));
-    expect(list.scrollTop).toBe(100);
-    fireEvent.click(screen.getByRole("button", { name: "回到侧边对话最新消息" }));
-    expect(list.scrollTo).toHaveBeenCalledWith({ top: 1200, behavior: "smooth" });
+    const previousMotion = useAppStore.getState().reducedMotion;
+    const previousPref = useAppStore.getState().reducedMotionPreference;
+    try {
+      useAppStore.setState({ reducedMotionPreference: "off", reducedMotion: false });
+      render(<SideChatPanel />);
+      const sideId = Object.keys(useAppStore.getState().sideChats)[0];
+      const list = screen.getByRole("log", { name: "侧边对话历史" });
+      Object.defineProperties(list, {
+        scrollHeight: { configurable: true, value: 1200 },
+        clientHeight: { configurable: true, value: 400 },
+        scrollTo: { configurable: true, value: vi.fn() },
+      });
+      list.scrollTop = 100;
+      fireEvent.scroll(list);
+      act(() => useAppStore.setState((state) => ({ sideChats: { ...state.sideChats, [sideId]: {
+        ...state.sideChats[sideId], isStreaming: true,
+        messages: [{ id: "side-answer", role: "assistant", content: "继续输出", timestamp: 1, artifacts: [], isStreaming: true }],
+      } } })));
+      expect(list.scrollTop).toBe(100);
+      fireEvent.click(screen.getByRole("button", { name: "回到侧边对话最新消息" }));
+      expect(list.scrollTo).toHaveBeenCalledWith({ top: 1200, behavior: "smooth" });
+    } finally {
+      useAppStore.setState({ reducedMotion: previousMotion, reducedMotionPreference: previousPref });
+    }
   });
 
   it("sends a newly selected code context after earlier side turns without changing the main draft", async () => {
@@ -552,5 +559,70 @@ describe("SideChatPanel server lifecycle", () => {
     })));
     expect(screen.queryByText("const selected = true")).toBeNull();
     expect(useAppStore.getState().draft).toBe("主对话草稿");
+  });
+
+  it("reuses ScrollToBottomButton without working dots, honors 112px threshold, and obeys reducedMotion scroll behavior", () => {
+    const previousMotion = useAppStore.getState().reducedMotion;
+    const previousPref = useAppStore.getState().reducedMotionPreference;
+    try {
+      useAppStore.setState({ reducedMotion: false, reducedMotionPreference: "off" });
+      const { container } = render(<SideChatPanel />);
+      const sideId = Object.keys(useAppStore.getState().sideChats)[0];
+      act(() => useAppStore.setState((state) => ({
+        sideChats: {
+          ...state.sideChats,
+          [sideId]: {
+            ...state.sideChats[sideId],
+            isStreaming: true,
+            messages: [
+              { id: "side-q1", role: "user", content: "侧边问题", timestamp: 1, artifacts: [] },
+              { id: "side-a1", role: "assistant", content: "正在回复中", timestamp: 2, artifacts: [], isStreaming: true },
+            ],
+          },
+        },
+      })));
+      const list = screen.getByRole("log", { name: "侧边对话历史" });
+      const scrollTo = vi.fn();
+      let top = 799;
+      Object.defineProperties(list, {
+        scrollHeight: { configurable: true, value: 1200 },
+        clientHeight: { configurable: true, value: 400 },
+        scrollTop: {
+          configurable: true,
+          get: () => top,
+          set: (value: number) => { top = value; },
+        },
+        scrollTo: { configurable: true, value: scrollTo },
+      });
+
+      top = 688;
+      fireEvent.scroll(list);
+      const hiddenButton = container.querySelector<HTMLButtonElement>("button.mc-scroll-to-bottom");
+      expect(hiddenButton).toBeTruthy();
+      expect(hiddenButton?.getAttribute("data-visible")).toBe("false");
+      expect(screen.queryByRole("button", { name: "回到侧边对话最新消息" })).toBeNull();
+
+      top = 687;
+      fireEvent.scroll(list);
+      const button = screen.getByRole("button", { name: "回到侧边对话最新消息" });
+      expect(button.className).toContain("mc-scroll-to-bottom");
+      expect(button.getAttribute("data-visible")).toBe("true");
+      expect(button.getAttribute("data-working")).toBe("false");
+      expect(button.querySelectorAll(".mc-working-dot")).toHaveLength(0);
+      const arrow = button.querySelector<SVGSVGElement>("svg.mc-scroll-to-bottom-arrow");
+      expect(arrow?.getAttribute("viewBox")).toBe("0 0 20 20");
+
+      act(() => useAppStore.setState({ reducedMotion: true, reducedMotionPreference: "on" }));
+      fireEvent.click(button);
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1200, behavior: "instant" });
+
+      top = 687;
+      fireEvent.scroll(list);
+      act(() => useAppStore.setState({ reducedMotion: false, reducedMotionPreference: "off" }));
+      fireEvent.click(screen.getByRole("button", { name: "回到侧边对话最新消息" }));
+      expect(scrollTo).toHaveBeenLastCalledWith({ top: 1200, behavior: "smooth" });
+    } finally {
+      useAppStore.setState({ reducedMotion: previousMotion, reducedMotionPreference: previousPref });
+    }
   });
 });

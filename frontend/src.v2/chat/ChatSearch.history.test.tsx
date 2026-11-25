@@ -203,4 +203,39 @@ describe("loaded transcript search", () => {
     expect(range.toString()).toBe("new-shadow-needle");
   });
 
+  it("follows app-resolved reducedMotion across on/OS-false, off/OS-true, and system preferences while keeping match state", () => {
+    const containerRef = createRef<HTMLDivElement>();
+    const matchMediaMock = vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+    vi.stubGlobal("matchMedia", matchMediaMock);
+    const scrolling = vi.mocked(HTMLElement.prototype.scrollIntoView);
+
+    const view = render(<><ChatSearch containerRef={containerRef} onClose={() => {}} />
+      <main ref={containerRef}><p>needle alpha</p><p>needle beta</p></main></>);
+    const input = view.getByLabelText("搜索对话内容");
+
+    // App "on" overrides OS false -> instant
+    act(() => useAppStore.getState().setReducedMotionPreference("on"));
+    scrolling.mockClear();
+    fireEvent.change(input, { target: { value: "needle" } });
+    expect(view.getByText("1/2")).toBeTruthy();
+    expect(window.getSelection()?.toString()).toBe("needle");
+    expect(scrolling).toHaveBeenLastCalledWith({ block: "center", inline: "nearest", behavior: "instant" });
+
+    // App "off" overrides OS true -> smooth
+    matchMediaMock.mockReturnValue({ matches: true, addEventListener() {}, removeEventListener() {} });
+    act(() => useAppStore.getState().setReducedMotionPreference("off"));
+    scrolling.mockClear();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(view.getByText("2/2")).toBeTruthy();
+    expect(scrolling).toHaveBeenLastCalledWith({ block: "center", inline: "nearest", behavior: "smooth" });
+
+    // App "system" follows OS reduced=true -> instant
+    act(() => useAppStore.getState().setReducedMotionPreference("system"));
+    scrolling.mockClear();
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(view.getByText("1/2")).toBeTruthy();
+    expect(scrolling).toHaveBeenLastCalledWith({ block: "center", inline: "nearest", behavior: "instant" });
+    expect(document.activeElement).toBe(input);
+  });
+
 });

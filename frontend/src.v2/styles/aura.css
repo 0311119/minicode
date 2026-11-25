@@ -43,16 +43,6 @@
   margin-left: 2px;
 }
 
-.mc-particles[data-variant="field"] {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  /* Fade toward the toolbar and the composer; the field owns the middle. */
-  mask-image: linear-gradient(to bottom, transparent, #000 16%, #000 68%, transparent 96%);
-}
-
 /* ── Home hero ─────────────────────────────────────────── */
 
 .workbench-empty-hero {
@@ -60,43 +50,9 @@
   z-index: 1;
 }
 
-/* The backdrop is a child of the pane layout, so it spans the full pane
-   instead of the hero's own box. */
+/* Keeps home layout positioning isolated from overlays. */
 .chat-pane-layout {
   isolation: isolate;
-}
-
-.mc-home-aura {
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  overflow: hidden;
-  pointer-events: none;
-  animation: fade-in var(--duration-surface) var(--easing-standard) both;
-}
-
-.chat-pane-layout:has(> .mc-home-aura) .message-list-scroll {
-  background: transparent !important;
-}
-
-.chat-pane-layout:has(> .mc-home-aura) .workbench-empty-state {
-  background: transparent;
-}
-
-.mc-home-aura::before {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: 42%;
-  width: min(1180px, 124%);
-  aspect-ratio: 2;
-  translate: -50% -50%;
-  border-radius: 50%;
-  background:
-    radial-gradient(46% 62% at 30% 56%, var(--brand-wash), transparent 72%),
-    radial-gradient(44% 58% at 72% 40%, color-mix(in oklch, var(--brand-iris) 13%, transparent), transparent 72%);
-  filter: blur(72px);
-  animation: aura-breathe 9s var(--easing-breathe) infinite;
 }
 
 .workbench-empty-mark {
@@ -110,11 +66,6 @@
   color: var(--text-primary);
   font-weight: var(--fw-regular);
   letter-spacing: 0;
-}
-
-@keyframes aura-breathe {
-  0%, 100% { opacity: 0.75; scale: 1; }
-  50% { opacity: 1; scale: 1.08; }
 }
 
 /* ── Composer ──────────────────────────────────────────── */
@@ -148,13 +99,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  html:not([data-reduced-motion="false"]) .workbench-empty-mark,
-  html:not([data-reduced-motion="false"]) .mc-home-aura::before {
+  html:not([data-reduced-motion="false"]) .workbench-empty-mark {
     animation: none;
   }
 }
 
-html[data-reduced-motion="true"] .workbench-empty-mark,
-html[data-reduced-motion="true"] .mc-home-aura::before {
+html[data-reduced-motion="true"] .workbench-empty-mark {
   animation: none;
 }

@@ -7,7 +7,7 @@ import { fileGlyphColor, fileIcon } from "../lib/file-icons";
 import { defaultUrlTransform } from "react-markdown";
 import { useAppStore } from "../stores";
 import type { EditorOpenRequest, EditorTab } from "../stores/types";
-import { editorPathComparisonKey, editorPathsEqual, editorStateForWorkspace, loadEditorViewState, persistEditorViewState, restoreWorkspaceEditorDrafts, mergeRestoredEditorTabs } from "../stores/shared-helpers";
+import { editorPathComparisonKey, editorPathsEqual, editorStateForWorkspace, loadEditorViewState, persistEditorViewState, programmaticScrollBehavior, restoreWorkspaceEditorDrafts, mergeRestoredEditorTabs } from "../stores/shared-helpers";
 import { workspaceRawResourceUrlWithToken } from "../protocol/api";
 import { workspaceFileOwner, workspaceHasConversation, workspaceRequestOwner, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
 import {
@@ -305,7 +305,7 @@ const createMarkdownPreviewComponents = (
           onClick={(event) => {
             event.preventDefault();
             const element = document.getElementById(target);
-            element?.scrollIntoView({ behavior: "smooth", block: "start" });
+            element?.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "start" });
             element?.focus({ preventScroll: true });
           }}
         />

@@ -7,6 +7,7 @@
   "frontend/src.v2/chat/diff/ChangesBranchComparison.css",
   "frontend/src.v2/chat/diff/ChangesFileNavigation.css",
   "frontend/src.v2/chat/InlineAgentPrompt.css",
+  "frontend/src.v2/chat/ScrollToBottomButton.css",
   "frontend/src.v2/components/select-menu.css",
   "frontend/src.v2/components/ProcessShimmer.css",
   "frontend/src.v2/components/Tooltip.css",

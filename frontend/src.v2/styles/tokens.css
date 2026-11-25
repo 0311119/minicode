@@ -42,6 +42,9 @@
   --codex-context-tooltip-background: var(--codex-surface-elevated-secondary);
   --codex-context-tooltip-text: var(--text-primary);
   --codex-surface-secondary: #000000;
+  --codex-border-subtle: color-mix(in oklab, var(--codex-base-ink) 4%, transparent);
+  --codex-border-default: color-mix(in oklab, var(--codex-base-ink) 8%, transparent);
+  --codex-background-composer-surface: #282828;
   --codex-background-secondary-ghost-hover: rgb(from var(--codex-base-ink) r g b / .08);
   --codex-background-text-selection: #00284d;
   --desktop-shell-background: #262628;
@@ -278,6 +281,11 @@
   --shadow-popover: 0 0 0 .5px var(--border-subtle), 0 8px 24px -6px oklch(0 0 0 / 0.24);
   --shadow-composer: 0 1px 2px oklch(0 0 0 / 0.04), 0 4px 12px oklch(0 0 0 / 0.04);
   --shadow-island: 0 0 0 .5px var(--border-soft), 0 3px 7.5px oklch(0 0 0 / 0.04), 0 0 20px oklch(0 0 0 / 0.05);
+  --codex-shadow-md: 0px 2px 4px -1px #00000014;
+  --codex-shadow-card: 0px 4px 16px 0px #0000000d;
+  --codex-shadow-xl: 0px 8px 16px -4px #0000001f;
+  --codex-shadow-xl-spread: 0px 0px 0px .5px var(--codex-border-default), var(--codex-shadow-xl);
+  --codex-shadow-viewer-surface: 0 0 0 .5px var(--codex-border-default), var(--codex-shadow-xl-spread);
 
   /* ── Glass effects (精致版毛玻璃) ────────────────────── */
   --glass-backdrop: blur(12px) saturate(150%);
@@ -296,6 +304,7 @@
 
   /* ── Easing ────────────────────────────────────────── */
   --easing-standard: ease;
+  --ease-out: cubic-bezier(0, 0, .2, 1);
   --easing-in-out: cubic-bezier(.4, 0, .2, 1);
   --easing-enter-snappy: cubic-bezier(.23, 1, .32, 1);
   --easing-enter: cubic-bezier(0.19, 1, 0.22, 1);
@@ -309,6 +318,7 @@
      Used by animations.css utility classes. The --transition-*
      shorthands below compose these with easing + property. ──── */
   --duration-micro: 100ms;
+  --duration-scroll-to-bottom: 120ms;
   --duration-fast:  150ms;
   --duration-base:  200ms;
   --duration-slow:  300ms;
@@ -495,6 +505,9 @@
   --codex-context-tooltip-background: var(--text-primary);
   --codex-context-tooltip-text: var(--codex-surface-elevated-secondary);
   --codex-surface-secondary: #f9f9f9;
+  --codex-border-subtle: color-mix(in oklab, var(--codex-base-ink) 5%, transparent);
+  --codex-border-default: color-mix(in oklab, var(--codex-base-ink) 8%, transparent);
+  --codex-background-composer-surface: #ffffff;
   --codex-background-secondary-ghost-hover: rgb(from var(--codex-base-ink) r g b / .05);
   --codex-background-text-selection: #e5f3ff;
   --desktop-shell-background: #f5f5f5;
@@ -651,6 +664,11 @@
   --shadow-popover: 0 0 0 .5px var(--border-subtle), 0 8px 24px -6px oklch(0 0 0 / 0.16);
   --shadow-composer: 0 1px 2px oklch(0 0 0 / 0.04), 0 4px 12px oklch(0 0 0 / 0.04);
   --shadow-island: 0 0 0 .5px var(--border-soft), 0 3px 7.5px oklch(0 0 0 / 0.04), 0 0 20px oklch(0 0 0 / 0.05);
+  --codex-shadow-md: 0px 2px 4px -1px #00000014;
+  --codex-shadow-card: 0px 4px 16px 0px #0000000d;
+  --codex-shadow-xl: 0px 8px 16px -4px #0000001f;
+  --codex-shadow-xl-spread: 0px 0px 0px .5px var(--codex-border-default), var(--codex-shadow-xl);
+  --codex-shadow-viewer-surface: 0 0 0 1px var(--codex-border-subtle), var(--codex-shadow-card);
 
   /* Backward-compat aliases (mirror :root layout). */
   --surface-elevated:     var(--surface-raised);

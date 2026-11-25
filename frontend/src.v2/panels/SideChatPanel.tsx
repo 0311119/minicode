@@ -1,7 +1,14 @@
 import { useI18n } from "../i18n";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, AtSign, LoaderCircle, MessageCirclePlus, Plus, Square, X } from "../lib/icons";
+import { ArrowUp, AtSign, LoaderCircle, MessageCirclePlus, Plus, Square, X } from "../lib/icons";
 import { useAppStore } from "../stores";
+import { programmaticScrollBehavior } from "../stores/shared-helpers";
+import {
+  ScrollToBottomButton,
+  isPastScrollBottomThreshold,
+  measureResponseSpacerHeight,
+  useComposerOverlayHeight,
+} from "../chat/ScrollToBottomButton";
 import type { CommandResultEvent } from "../protocol/events";
 import { attachmentRefFromPayload, sendChatMessage } from "../chat/sendChatMessage";
 import { captureSteerTurnId } from "../lib/steer-command";
@@ -203,13 +210,32 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
   }, [id, isConnected, workingDirectory, permissionMode, creationAttempt]);
 
   const listRef = useRef<HTMLDivElement>(null);
+  const tailRef = useRef<HTMLDivElement>(null);
+  const tailContentRef = useRef<HTMLDivElement>(null);
   const isFollowingRef = useRef(true);
   const [showScrollButton, setShowScrollButton] = useState(false);
+  const [panelEl, setPanelEl] = useState<HTMLDivElement | null>(null);
+  const [composerRegionEl, setComposerRegionEl] = useState<HTMLDivElement | null>(null);
+  useComposerOverlayHeight(composerRegionEl, panelEl);
   const followLatest = useCallback(() => {
     if (active && isFollowingRef.current && listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
   }, [active]);
   const replyViewportHeight = useReplyViewport(listRef, Boolean(thread));
+  const lastTurnHasUserCell = Boolean(turns.at(-1)?.userCell);
+  const shouldShowScrollButton = useCallback((list: HTMLDivElement) => {
+    const spacer = lastTurnHasUserCell && replyViewportHeight
+      ? measureResponseSpacerHeight(tailRef.current, tailContentRef.current)
+      : 0;
+    return isPastScrollBottomThreshold(list, spacer);
+  }, [lastTurnHasUserCell, replyViewportHeight]);
+  const shouldShowScrollButtonRef = useRef(shouldShowScrollButton);
+  shouldShowScrollButtonRef.current = shouldShowScrollButton;
   useLayoutEffect(followLatest, [active, thread?.messages, thread?.isStreaming, replyViewportHeight]);
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list || isFollowingRef.current) return;
+    setShowScrollButton(shouldShowScrollButton(list));
+  }, [shouldShowScrollButton, turns]);
 
   useEffect(() => {
     if (active) window.dispatchEvent(new Event(`composer:focus:${id}`));
@@ -340,7 +366,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
   if (!thread) return null;
 
   return (
-    <div className="side-chat-panel chat-pane" data-conversation-id={id} onKeyDown={(event) => {
+    <div ref={setPanelEl} className="side-chat-panel chat-pane" data-conversation-id={id} onKeyDown={(event) => {
       if (hasPendingApproval || event.defaultPrevented || event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) return;
       event.stopPropagation();
       if (thread.isStreaming) {
@@ -359,7 +385,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
             const list = event.currentTarget;
             const gap = list.scrollHeight - list.scrollTop - list.clientHeight;
             isFollowingRef.current = gap <= 64;
-            setShowScrollButton(gap > 128);
+            setShowScrollButton(shouldShowScrollButtonRef.current(list));
           }}
           onLoadCapture={followLatest}
         >
@@ -371,21 +397,35 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
               <p>{tr("临时聊天。关闭此标签后会清除，主任务保持不变。")}</p>
             </div>
           ) : (
-            turns.map((turn, index) => <div key={turn.id}
-              data-reply-viewport={index === turns.length - 1 && turn.userCell ? "true" : "false"}
-              style={{ flex: "0 0 auto", minHeight: index === turns.length - 1 && turn.userCell ? replyViewportHeight : undefined }}>
-              <ChatTurn turn={turn} conversationId={id} workspaceRoot={workingDirectory} />
-            </div>)
+            turns.map((turn, index) => {
+              const isTail = index === turns.length - 1;
+              return (
+              <div key={turn.id}
+                ref={isTail ? tailRef : undefined}
+                data-reply-viewport={isTail && turn.userCell ? "true" : "false"}
+                style={{ flex: "0 0 auto", minHeight: isTail && turn.userCell ? replyViewportHeight : undefined }}>
+                <div ref={isTail ? tailContentRef : undefined}>
+                  <ChatTurn turn={turn} conversationId={id} workspaceRoot={workingDirectory} />
+                </div>
+              </div>
+              );
+            })
           )}
           </OrdinaryVisualizationSurface>
         </div>
-        {showScrollButton && <button type="button" className="side-chat-follow-latest" aria-label={tr("回到侧边对话最新消息")} onClick={() => {
-          isFollowingRef.current = true;
-          setShowScrollButton(false);
-          listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
-        }}><ArrowDown size={18} aria-hidden="true" /></button>}
+        <ScrollToBottomButton
+          show={showScrollButton && thread.messages.length > 0}
+          label={tr("回到侧边对话最新消息")}
+          onClick={() => {
+            isFollowingRef.current = true;
+            setShowScrollButton(false);
+            listRef.current?.focus({ preventScroll: true });
+            listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: programmaticScrollBehavior(useAppStore.getState()) });
+          }}
+          className="side-chat-follow-latest"
+        />
       </div>
-      <div className="side-chat-composer-region" data-approval-replacement={hasPendingApproval ? "true" : "false"}>
+      <div ref={setComposerRegionEl} className="side-chat-composer-region" data-approval-replacement={hasPendingApproval ? "true" : "false"}>
         <QueuedMessageList ownerId={id} minimal />
         <div className="side-chat-prompt-region"><InlineAgentPrompt conversationId={id} /></div>
         <div ref={composerRef} className="side-chat-composer composer-container" data-dictation-side-chat={id} data-command-mode="false" hidden={hasPendingApproval}>

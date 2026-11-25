@@ -1,6 +1,8 @@
 import { createContext, forwardRef, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion, useIsPresent, usePresenceData } from "motion/react";
 import { desktop } from "../desktop/runtime";
+import { useAppStore } from "../stores";
+import { programmaticScrollBehavior } from "../stores/shared-helpers";
 
 const ease = [1 / 3, 2 / 3, 2 / 3, 1] as const;
 const enter = { duration: 0.2, ease };
@@ -39,7 +41,7 @@ function PanelTabSlot({ tab, width, animateLayout, animateWidth, animatePosition
       setCompletedWidth(width);
       const first = !revealed.current;
       revealed.current = true;
-      if (animateLayout && tab.active && first) slot.current!.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+      if (animateLayout && tab.active && first) slot.current!.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "nearest", inline: "nearest" });
     }}>
     <div className="mc-sidebar-right-tab-face">{tab.render(!present)}</div>
   </motion.div>;

@@ -621,7 +621,7 @@ describe("BrowserPanel", () => {
   it("normalizes domains, local addresses, and search queries", () => {
     expect(normalizeBrowserInput("example.com/docs")).toBe("https://example.com/docs");
     expect(normalizeBrowserInput("localhost:5173")).toBe("http://localhost:5173");
-    expect(normalizeBrowserInput("MiniCode browser")).toBe("https://www.bing.com/search?q=MiniCode%20browser");
+    expect(normalizeBrowserInput("MiniCode browser")).toBe("https://www.google.com/search?q=MiniCode+browser");
   });
 
   it("yields the native view to overlapping menus and restores it after all overlays close", async () => {

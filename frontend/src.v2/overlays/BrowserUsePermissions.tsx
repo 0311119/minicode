@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { SelectMenu } from "../components/SelectMenu";
 import { embeddedBrowserValidateUseOrigin, type BrowserUsePermissionValue, type BrowserUseResource, type BrowserUseSettings, type BrowserUseSettingsMutation, type BrowserUseSitePermissionValue } from "../desktop/runtime";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { useAppStore } from "../stores";
+import { programmaticScrollBehavior } from "../stores/shared-helpers";
 import { useI18n, type Translate } from "../i18n";
 import { ChevronLeft, ChevronRight, CircleAlert, Plus, Trash2, X } from "../lib/icons";
 
@@ -81,7 +83,7 @@ function PermissionsMatrix({ settings, saving, onChange, onRemove }: { settings:
   const page = (direction: -1 | 1) => {
     const target = table.current!;
     const next = Math.max(0, Math.min(maxOffset, (direction === 1 ? Math.floor(currentOffset / pageSize) + 1 : Math.ceil(currentOffset / pageSize) - 1) * pageSize));
-    target.scrollTo({ left: (target.scrollWidth - target.clientWidth) / maxOffset * next * (getComputedStyle(target).direction === "rtl" ? -1 : 1), behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+    target.scrollTo({ left: (target.scrollWidth - target.clientWidth) / maxOffset * next * (getComputedStyle(target).direction === "rtl" ? -1 : 1), behavior: programmaticScrollBehavior(useAppStore.getState()) });
   };
   const style = { "--browser-site-column": pageSize === 1 ? "96px" : "192px", "--browser-resource-count": Math.min(pageSize, RESOURCES.length) } as CSSProperties;
   return <div className="settings-browser-permissions-viewport"><table ref={table} className="settings-browser-permissions-table" aria-label={t("网站权限")} data-page-size={pageSize} style={style} onScroll={event => { const target = event.currentTarget; const distance = target.scrollWidth - target.clientWidth; setOffset(distance === 0 ? 0 : Math.round(Math.abs(target.scrollLeft) / distance * maxOffset)); }}>

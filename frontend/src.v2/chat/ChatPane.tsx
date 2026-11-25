@@ -14,7 +14,7 @@ import { useAppStore } from "../stores";
 import { TranscriptSearchContext } from "./TranscriptSearchContext";
 import { threadSummaryDisplayMode } from "./thread-summary-layout";
 import { selectPendingDraftUserMessage } from "../stores/conversation-drafts";
-import { AmbientField } from "../components/Particles";
+import { useComposerOverlayHeight } from "./ScrollToBottomButton";
 
 const ThreadSummary = ({ pane }: { pane: HTMLDivElement }) => {
   const [displayMode, setDisplayMode] = useState(() => threadSummaryDisplayMode(pane.clientWidth));
@@ -47,6 +47,9 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
     setPane(element);
   }, []);
   const messageContainerRef = useRef<HTMLDivElement>(null);
+  const [chatMainEl, setChatMainEl] = useState<HTMLDivElement | null>(null);
+  const [composerRegionEl, setComposerRegionEl] = useState<HTMLDivElement | null>(null);
+  useComposerOverlayHeight(composerRegionEl, chatMainEl);
   const conversationId = useAppStore((state) => state.conversationId);
   const pendingConversationSwitchId = useAppStore((state) => state.pendingConversationSwitchId);
   const floating = useAppStore((state) => state.rightPanelExpanded && state.rightPanelOpen);
@@ -126,9 +129,7 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
           </div>
         )}
         <div className="chat-pane-layout" aria-hidden={showLoading || undefined} style={showLoading ? { visibility: "hidden" } : undefined}>
-        {/* The home backdrop spans the whole pane, behind the hero and composer. */}
-        {!hasMessages && !pendingDraftMessage && !switching && <div className="mc-home-aura"><AmbientField /></div>}
-        <div className="chat-pane-main">
+        <div ref={setChatMainEl} className="chat-pane-main">
           {showSearch && (
             <ChatSearch onClose={handleCloseSearch} containerRef={messageContainerRef} />
           )}
@@ -162,7 +163,7 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
               </TranscriptSearchContext.Provider>
             </SafeBoundary>
           </div>
-          <div className="chat-pane-composer-region" ref={node => { if (node) node.inert = Boolean(previewConversationId); }}
+          <div className="chat-pane-composer-region" ref={node => { setComposerRegionEl(node); if (node) node.inert = Boolean(previewConversationId); }}
             aria-hidden={Boolean(previewConversationId) || undefined} style={previewConversationId ? { visibility: "hidden" } : undefined}>
             <TurnChangeSummary />
             <SafeBoundary fallback={<ComposerErrorFallback />}>
