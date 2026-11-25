@@ -1332,6 +1332,7 @@ class TaskTool(BaseTool):
             pending_resume_config.update(
                 provider=prepared_llm_resolution.provider, model=prepared_llm_resolution.model,
                 reasoning_effort=prepared_llm_resolution.effort,
+                reasoning_effort_explicit=bool(prepared_llm_resolution.effort_explicit),
                 agent_settings=agent_settings_snapshot,
                 token_budget=asdict(prepared_llm_resolution.config.token_budget),
                 source_role_overrides=prepared_llm_resolution.role_overrides,
@@ -1696,6 +1697,26 @@ class TaskTool(BaseTool):
                     f"Subagent {subagent_id}'s persisted cwd no longer exists."
                 )
 
+        persisted_effort = str(
+            previous_config.get("reasoning_effort")
+            or previous_config.get("effort")
+            or ""
+        ).strip()
+        persisted_effort_explicit = previous_config.get("reasoning_effort_explicit") is True
+        restored_effort_metadata: dict[str, Any] = {}
+        if (
+            previous_config.get("model")
+            and persisted_effort
+            and persisted_effort.lower() != "inherit"
+        ):
+            # Internal non-reasoning "off" fallbacks are preserved only as a
+            # non-explicit hint; replaying them as an explicit override would
+            # make valid non-reasoning models fail resume validation.
+            if persisted_effort_explicit or persisted_effort.lower() != "off":
+                restored_effort_metadata["reasoning_effort"] = persisted_effort
+            else:
+                restored_effort_metadata["_inherited_reasoning_effort"] = persisted_effort
+
         subagent_metadata = {
             "read_only": bool(
                 record.read_only
@@ -1729,24 +1750,7 @@ class TaskTool(BaseTool):
                 if previous_config.get("model")
                 else {}
             ),
-            **(
-                {
-                    "reasoning_effort": str(
-                        previous_config.get("reasoning_effort")
-                        or previous_config.get("effort")
-                    )
-                }
-                # A legacy/bare adapter may have no resolvable provider/model.
-                # Its persisted "off" value was inherited state, not an
-                # explicit override. Replaying effort without a model would
-                # manufacture an invalid child configuration on resume.
-                if previous_config.get("model")
-                and (
-                    previous_config.get("reasoning_effort")
-                    or previous_config.get("effort")
-                )
-                else {}
-            ),
+            **restored_effort_metadata,
         }
         if previous_config.get("session_toolset_policy") is not None:
             try:
@@ -1869,6 +1873,7 @@ class TaskTool(BaseTool):
             model_override=str(requested.get("model") or ""),
             provider_override=str(requested.get("provider") or ""),
             effort_override=str(requested.get("effort") or ""),
+            inherited_effort_fallback=str((subagent_metadata or {}).get("_inherited_reasoning_effort") or ""),
             workspace_root=context.workspace_root if context is not None else None,
             build_adapter=True,
             fork_turns=_normalize_fork_turns((subagent_metadata or {}).get("_fork_turns", "none")),
@@ -2240,6 +2245,7 @@ class TaskTool(BaseTool):
                     "provider": str(subagent_config.get("provider") or ""),
                     "model": str(subagent_config.get("model") or ""),
                     "reasoning_effort": str(subagent_config.get("effort") or ""),
+                    "reasoning_effort_explicit": bool(llm_resolution.effort_explicit),
                     "team_mode": bool(subagent_config.get("team_mode")),
                     "plan_mode_required": bool(
                         subagent_config.get("plan_mode_required")

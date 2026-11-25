@@ -233,3 +233,247 @@ def test_thread_recency_advances_at_turn_or_message_start_without_reusing_comple
         assert resumed.last_assistant_message_at == message_start
     finally:
         runtime.close(release_lease=True)
+
+
+@pytest.mark.asyncio
+async def test_nonreasoning_subagent_followup_and_cold_resume_do_not_turn_internal_off_into_override(
+    tmp_path, monkeypatch
+):
+    from backend.agent.model_execution import ModelExecutionSnapshot
+    from backend.agent.run_context import RunContext
+    from backend.artifact.store import ArtifactStore
+    from backend.config import AgentSettings, AppConfig, LLMSettings, TokenBudget, permission_settings_from_config
+    from backend.hooks.manager import HookManager, HookResult
+    from backend.llm.base import LLMAdapter, StreamEvent, StreamEventType
+    from backend.permissions.checker import PermissionChecker
+    from backend.permissions.context import ToolExecutionContext
+    from backend.tools.registry import ToolRegistry
+    from unittest.mock import AsyncMock
+
+    class _CustomChatLLM(LLMAdapter):
+        def __init__(self, *, supported: tuple[str, ...] = (), effort: str = "off") -> None:
+            self._settings = LLMSettings(
+                api_key="fixture-key",
+                provider="custom",
+                model="r10-fixture",
+                reasoning_effort=effort,
+            )
+            self._supported = supported
+            self.seen_prompts: list[list[dict[str, object]]] = []
+
+        def supported_reasoning_efforts(self) -> tuple[str, ...]:
+            return self._supported
+
+        async def stream_chat(self, messages, tools=None, metadata=None):
+            self.seen_prompts.append(
+                [{"role": m.role, "content": m.content} for m in messages]
+            )
+            yield StreamEvent(
+                type=StreamEventType.TEXT_CHUNK,
+                content=f"turn-{len(self.seen_prompts)}",
+                phase="final_answer",
+            )
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="stop")
+
+        async def simple_chat(self, messages):
+            return ""
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    hooks = HookManager(workspace_root=workspace)
+    for hook in (
+        "run_task_created", "run_subagent_start", "run_subagent_stop",
+        "run_pre_tool", "run_post_tool", "run_post_tool_failure",
+        "run_permission_denied", "run_permission_request",
+    ):
+        setattr(hooks, hook, AsyncMock(return_value=HookResult()))
+    monkeypatch.setattr("backend.hooks.manager.load_hook_manager_for_workspace", lambda *_a, **_kw: hooks)
+    monkeypatch.setattr("backend.hooks.manager.register_hook_manager_for_session", lambda *_a, **_kw: None)
+
+    llm = _CustomChatLLM(supported=(), effort="off")
+    monkeypatch.setattr("backend.llm.model_registry.create_session_llm", lambda *_a, **_kw: llm)
+
+    config = AppConfig(llm=llm._settings, agent=AgentSettings(max_iterations=2), token_budget=TokenBudget())
+    parent_snapshot = ModelExecutionSnapshot(
+        llm=llm,
+        config=config,
+        provider="custom",
+        model="r10-fixture",
+        thinking_level="off",
+        model_info=None,
+        model_runtime=None,
+    )
+
+    artifacts = ArtifactStore(storage_dir=tmp_path / "artifacts")
+    checker = PermissionChecker(permission_settings_from_config({}), workspace_root=workspace)
+    registry = ToolRegistry()
+    runtime = AgentRuntime(
+        metrics_file=tmp_path / "metrics.jsonl",
+        swarm_store_dir=tmp_path / "swarm",
+        enable_lease_heartbeat=False,
+    )
+    tool = TaskTool(
+        llm_provider=llm,
+        tool_registry_provider=registry,
+        artifact_store=artifacts,
+        permission_checker_provider=checker,
+        agent_settings_provider=config.agent,
+        token_budget_provider=config.token_budget,
+    )
+    registry.register(tool)
+    context = ToolExecutionContext(
+        permission=checker.build_context(mode="bypass"),
+        workspace_root=workspace,
+        session_id="session-nonreasoning",
+        conversation_id="conv-nonreasoning",
+        task_id="parent-task",
+        model_execution=parent_snapshot,
+        metadata={"run_id": "parent-run", "_tool_registry": registry},
+        run_context=RunContext(
+            agent_runtime=runtime,
+            hook_manager=hooks,
+            model_execution=parent_snapshot,
+        ),
+    )
+
+    cold_runtime = None
+    try:
+        runtime.start_run(run_id="parent-run", conversation_id="conv-nonreasoning")
+        launch = await tool.execute(
+            {"description": "Nonreasoning child", "prompt": "Initial check", "run_in_background": True},
+            context=context,
+        )
+        assert not launch.is_error, launch.content
+        subagent_id = launch.runtime_metadata["subagent_id"]
+        await runtime.wait_for_subagent_execution(subagent_id)
+        initial_record = runtime.get_subagent(subagent_id)
+        assert initial_record is not None and initial_record.status == "completed"
+        assert initial_record.resume_config.get("reasoning_effort_explicit") is False
+        assert len(llm.seen_prompts) == 1
+
+        # Same-process followup succeeds and sends a second real model request with prior history.
+        await tool.resume_background_subtask(
+            subagent_id=subagent_id,
+            prompt="Same-process followup",
+            context=context,
+        )
+        await runtime.wait_for_subagent_execution(subagent_id)
+        resumed_record = runtime.get_subagent(subagent_id)
+        assert resumed_record is not None and resumed_record.status == "completed"
+        assert len(llm.seen_prompts) == 2
+        assert any("Initial check" in str(m["content"]) for m in llm.seen_prompts[1])
+        assert any("Same-process followup" in str(m["content"]) for m in llm.seen_prompts[1])
+
+        # Cold restart (including legacy persisted records lacking reasoning_effort_explicit) also succeeds.
+        legacy_cfg = dict(resumed_record.resume_config)
+        legacy_cfg.pop("reasoning_effort_explicit", None)
+        legacy_cfg["reasoning_effort"] = "off"
+        runtime._swarm_store.upsert_subagent(
+            {**resumed_record.to_dict(), "resume_config": legacy_cfg},
+            expected_owner_token=runtime._runtime_owner_token,
+            allow_takeover_terminal=True,
+        )
+        await runtime.aclose(release_lease=True)
+
+        cold_runtime = AgentRuntime(
+            metrics_file=tmp_path / "metrics.jsonl",
+            swarm_store_dir=tmp_path / "swarm",
+            enable_lease_heartbeat=False,
+        )
+        cold_runtime.start_run(run_id="parent-run-cold", conversation_id="conv-nonreasoning")
+        cold_context = ToolExecutionContext(
+            permission=checker.build_context(mode="bypass"),
+            workspace_root=workspace,
+            session_id="session-nonreasoning-cold",
+            conversation_id="conv-nonreasoning",
+            task_id="parent-task-cold",
+            model_execution=parent_snapshot,
+            metadata={"run_id": "parent-run-cold", "_tool_registry": registry},
+            run_context=RunContext(
+                agent_runtime=cold_runtime,
+                hook_manager=hooks,
+                model_execution=parent_snapshot,
+            ),
+        )
+        await tool.resume_background_subtask(
+            subagent_id=subagent_id,
+            prompt="Cold restart followup",
+            context=cold_context,
+        )
+        await cold_runtime.wait_for_subagent_execution(subagent_id)
+        cold_record = cold_runtime.get_subagent(subagent_id)
+        assert cold_record is not None and cold_record.status == "completed"
+        assert len(llm.seen_prompts) == 3
+        assert any("Cold restart followup" in str(m["content"]) for m in llm.seen_prompts[2])
+
+        # Explicit unsupported effort requests are still rejected accurately.
+        for bad_effort in ("off", "high"):
+            rejected = await tool.execute(
+                {
+                    "description": "Explicit bad effort",
+                    "prompt": "Should fail",
+                    "reasoning_effort": bad_effort,
+                },
+                context=cold_context,
+            )
+            assert rejected.is_error
+            assert "is not supported" in rejected.content
+            assert "Supported reasoning efforts: none." in rejected.content
+
+        # Reasoning models that explicitly support "off" preserve both explicit and inherited "off".
+        reasoning_llm = _CustomChatLLM(supported=("off", "low", "medium", "high"), effort="off")
+        monkeypatch.setattr("backend.llm.model_registry.create_session_llm", lambda *_a, **_kw: reasoning_llm)
+        from backend.llm.provider_contracts import ModelDefinition
+
+        reasoning_snapshot = ModelExecutionSnapshot(
+            llm=reasoning_llm,
+            config=AppConfig(llm=reasoning_llm._settings, agent=config.agent, token_budget=config.token_budget),
+            provider="custom",
+            model="reasoning-with-off",
+            thinking_level="off",
+            model_info=ModelDefinition(
+                provider="custom",
+                id="reasoning-with-off",
+                name="Reasoning With Off",
+                api="openai-completions",
+                base_url="",
+                reasoning=True,
+                reasoning_effort_levels=("off", "low", "medium", "high"),
+                default_reasoning_effort="medium",
+                context_window=128000,
+            ),
+            model_runtime=None,
+        )
+        for label, extra in (("explicit", {"reasoning_effort": "off"}), ("inherited", {})):
+            reasoning_ctx = ToolExecutionContext(
+                permission=checker.build_context(mode="bypass"),
+                workspace_root=workspace,
+                session_id="session-reasoning-off",
+                conversation_id="conv-nonreasoning",
+                task_id=f"parent-task-{label}",
+                model_execution=reasoning_snapshot,
+                metadata={"run_id": f"parent-{label}", "_tool_registry": registry},
+                run_context=RunContext(
+                    agent_runtime=cold_runtime,
+                    hook_manager=hooks,
+                    model_execution=reasoning_snapshot,
+                ),
+            )
+            res = await tool.execute(
+                {"description": f"Reasoning {label}", "prompt": "Start", "run_in_background": True, **extra},
+                context=reasoning_ctx,
+            )
+            assert not res.is_error, res.content
+            cid = res.runtime_metadata["subagent_id"]
+            await cold_runtime.wait_for_subagent_execution(cid)
+            await tool.resume_background_subtask(subagent_id=cid, prompt="Followup", context=reasoning_ctx)
+            await cold_runtime.wait_for_subagent_execution(cid)
+            rec = cold_runtime.get_subagent(cid)
+            assert rec is not None and rec.status == "completed"
+            assert rec.reasoning_effort == "off"
+            assert rec.resume_config.get("reasoning_effort_explicit") is (label == "explicit")
+    finally:
+        if cold_runtime is not None:
+            await cold_runtime.aclose(release_lease=True)
+        await runtime.aclose(release_lease=True)
+        await artifacts.aclose()

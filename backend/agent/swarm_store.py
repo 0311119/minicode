@@ -1004,6 +1004,16 @@ class FileSwarmStore:
                             (row["subagent_id"],),
                         ).fetchone()
                         payload = json.loads(latest["payload_json"])
+                    elif self._defer_unacked_messages_in_tx(
+                        connection,
+                        subagent_id=str(row["subagent_id"]),
+                        mailbox_epoch=mailbox_epoch,
+                        payload=payload,
+                    ):
+                        connection.execute(
+                            "UPDATE subagent_runs SET payload_json = ? WHERE subagent_id = ?",
+                            (_json(payload), row["subagent_id"]),
+                        )
                 subagents.append(payload)
 
             hydrated_subagent_ids = [
@@ -1333,6 +1343,91 @@ class FileSwarmStore:
             return any(self._message_targets_incarnation(json.loads(row["payload_json"]),
                 participant_id=participant_id, mailbox_epoch=mailbox_epoch) for row in rows)
 
+    @staticmethod
+    def _subagent_conversation_id_in_tx(
+        connection: sqlite3.Connection,
+        payload: dict[str, Any],
+    ) -> str:
+        explicit = str(payload.get("conversation_id") or "").strip()
+        if explicit:
+            return explicit
+        current_parent = str(payload.get("parent_run_id") or "").strip()
+        seen: set[str] = set()
+        while current_parent and current_parent not in seen and len(seen) < 16:
+            seen.add(current_parent)
+            run_row = connection.execute(
+                "SELECT conversation_id FROM agent_runs WHERE run_id = ?",
+                (current_parent,),
+            ).fetchone()
+            if run_row is not None and str(run_row["conversation_id"] or "").strip():
+                return str(run_row["conversation_id"]).strip()
+            sub_row = connection.execute(
+                "SELECT parent_run_id FROM subagent_runs WHERE subagent_id = ?",
+                (current_parent,),
+            ).fetchone()
+            current_parent = str(sub_row["parent_run_id"] or "").strip() if sub_row is not None else ""
+        return ""
+
+    def _defer_unacked_messages_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        subagent_id: str,
+        mailbox_epoch: int,
+        payload: dict[str, Any],
+    ) -> bool:
+        resume_config = payload.get("resume_config")
+        if not isinstance(resume_config, dict):
+            resume_config = {}
+            payload["resume_config"] = resume_config
+        if resume_config.get("mailbox_closed_epoch") == mailbox_epoch:
+            return False
+        conversation_id = self._subagent_conversation_id_in_tx(connection, payload)
+        conversation_clause = " AND m.conversation_id = ?" if conversation_id else ""
+        params: tuple[Any, ...] = (
+            (subagent_id, mailbox_epoch, subagent_id, conversation_id)
+            if conversation_id
+            else (subagent_id, mailbox_epoch, subagent_id)
+        )
+        rows = connection.execute(
+            f"""
+            SELECT m.message_id, m.payload_json FROM messages m
+            LEFT JOIN mailbox_deliveries d
+              ON d.message_id = m.message_id AND d.participant_id = ? AND d.mailbox_epoch = ?
+            WHERE (m.recipient_id = ? OR m.recipient_id IN ('all', '*'))
+              AND COALESCE(d.status, '') != 'acked'{conversation_clause}
+            """,
+            params,
+        ).fetchall()
+        for message_row in rows:
+            message = json.loads(message_row["payload_json"])
+            if not self._message_targets_incarnation(
+                message, participant_id=subagent_id, mailbox_epoch=mailbox_epoch,
+            ):
+                continue
+            if message["recipient_id"] in {"all", "*"}:
+                message.setdefault("recipient_mailbox_epochs", {})[subagent_id] = mailbox_epoch + 1
+            else:
+                message["recipient_mailbox_epoch"] = mailbox_epoch + 1
+            connection.execute(
+                "UPDATE messages SET payload_json = ? WHERE message_id = ?",
+                (_json(message), message_row["message_id"]),
+            )
+        resume_config["mailbox_closed_epoch"] = mailbox_epoch
+        cleanup_resources = payload.get("cleanup_resources")
+        if isinstance(cleanup_resources, list):
+            for resource in cleanup_resources:
+                if (
+                    isinstance(resource, dict)
+                    and resource.get("resource_kind") == "worktree"
+                    and resource.get("state") == "continuation"
+                ):
+                    metadata = resource.get("metadata")
+                    continuation = metadata.get("continuation") if isinstance(metadata, dict) else None
+                    if isinstance(continuation, dict):
+                        continuation["mailbox_epoch"] = mailbox_epoch + 1
+        return True
+
     def defer_subagent_mailbox(
         self, subagent_id: str, *, agent_path: str, mailbox_epoch: int,
         expected_owner_token: str,
@@ -1358,34 +1453,13 @@ class FileSwarmStore:
                 or record["status"] not in {"pending", "running"}
             ):
                 return None
-            if record["resume_config"].get("mailbox_closed_epoch") == mailbox_epoch:
+            if not self._defer_unacked_messages_in_tx(
+                connection,
+                subagent_id=subagent_id,
+                mailbox_epoch=mailbox_epoch,
+                payload=record,
+            ):
                 return record
-            rows = connection.execute(
-                """
-                SELECT m.message_id, m.payload_json FROM messages m
-                LEFT JOIN mailbox_deliveries d
-                  ON d.message_id = m.message_id AND d.participant_id = ? AND d.mailbox_epoch = ?
-                WHERE (m.recipient_id = ? OR m.recipient_id IN ('all', '*'))
-                  AND COALESCE(d.status, '') != 'acked'
-                """,
-                (subagent_id, mailbox_epoch, subagent_id),
-            ).fetchall()
-            for message_row in rows:
-                message = json.loads(message_row["payload_json"])
-                if not self._message_targets_incarnation(
-                    message, participant_id=subagent_id, mailbox_epoch=mailbox_epoch,
-                ):
-                    continue
-                if message["recipient_id"] in {"all", "*"}:
-                    message.setdefault("recipient_mailbox_epochs", {})[subagent_id] = mailbox_epoch + 1
-                else:
-                    message["recipient_mailbox_epoch"] = mailbox_epoch + 1
-                connection.execute("UPDATE messages SET payload_json = ? WHERE message_id = ?",
-                    (_json(message), message_row["message_id"]))
-            record["resume_config"]["mailbox_closed_epoch"] = mailbox_epoch
-            for resource in record["cleanup_resources"]:
-                if resource["resource_kind"] == "worktree" and resource["state"] == "continuation":
-                    resource["metadata"]["continuation"]["mailbox_epoch"] = mailbox_epoch + 1
             connection.execute(
                 "UPDATE subagent_runs SET payload_json = ?, updated_at = ? WHERE subagent_id = ?",
                 (_json(record), epoch_ms(), subagent_id),

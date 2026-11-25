@@ -464,3 +464,137 @@ async def test_captured_explicit_source_wire_context_is_received_by_actual_sourc
         assert await environment.filesystem.read_file(target.as_uri(), sandbox=scope.sandbox_context()) == b"actual-source-permission-context"
     finally:
         await manager.close()
+
+
+def test_macos_temp_special_paths_normalize_trusted_private_aliases_without_widening_or_following_user_symlinks(
+    tmp_path,
+) -> None:
+    import shlex
+    import shutil
+    import subprocess
+    import sys
+
+    from backend.sandbox import policy as policy_mod
+    from backend.sandbox.runner import SandboxRunner
+
+    if sys.platform != "darwin":
+        pytest.skip("requires macOS /tmp -> /private/tmp and /var -> /private/var system aliases")
+
+    workspace = tmp_path / "workspace"
+    (workspace / ".git").mkdir(parents=True)
+    var_tmpdir = Path("/var/folders/minicode-alias-test/T")
+    # Also create a mutable user symlink inside tmp_path to confirm user symlinks are never dereferenced.
+    sensitive_target = tmp_path / "sensitive-outside"
+    sensitive_target.mkdir()
+    user_symlink = tmp_path / "user-tmp-link"
+    user_symlink.symlink_to(sensitive_target)
+
+    # 1. Default TMPDIR + SLASH_TMP include /private aliases, never /private root, and preserve exclusions.
+    profile = PermissionProfile.managed(
+        FileSystemSandboxPolicy.restricted([
+            Entry(FileSystemPath.special(Special.MINIMAL), Access.READ),
+            Entry(FileSystemPath.path(workspace), Access.WRITE),
+            Entry(FileSystemPath.special(Special.TMPDIR), Access.WRITE),
+            Entry(FileSystemPath.special(Special.SLASH_TMP), Access.WRITE),
+            Entry(FileSystemPath.path(Path("/tmp/readonly-sub")), Access.READ),
+        ])
+    )
+    resolved = policy_mod.resolve_permission_profile(
+        profile,
+        workspace_roots=(workspace,),
+        cwd=workspace,
+        temporary_directories=(var_tmpdir,),
+    )
+    root_paths = {item.root for item in resolved.writable_roots}
+    assert Path("/tmp") in root_paths
+    assert Path("/private/tmp") in root_paths
+    assert var_tmpdir in root_paths
+    assert Path("/private") / "var/folders/minicode-alias-test/T" in root_paths
+    assert Path("/private") not in root_paths
+    private_tmp_root = next(item for item in resolved.writable_roots if item.root == Path("/private/tmp"))
+    assert Path("/private/tmp/readonly-sub") in private_tmp_root.read_only_subpaths
+
+    # 2. Exclusions exclude both the literal path and its /private alias.
+    excluded_policy = policy_mod.sandbox_policy_from_config_snapshot(
+        workspace,
+        sandbox_mode="workspace-write",
+        sandbox_settings={"enabled": True},
+        workspace_write_settings={
+            "exclude_tmpdir_env_var": True,
+            "exclude_slash_tmp": True,
+        },
+    )
+    excluded_resolved = excluded_policy.resolve()
+    excluded_roots = {item.root for item in excluded_resolved.writable_roots}
+    assert Path("/tmp") not in excluded_roots
+    assert Path("/private/tmp") not in excluded_roots
+    assert Path(os.path.abspath(os.path.expanduser(os.environ.get("TMPDIR", "") or "/nonexistent"))) not in excluded_roots
+
+    # 3. Mutable user symlink under /tmp/... preserves the /tmp -> /private/tmp prefix without dereferencing target.
+    rel_symlink_path = Path("/tmp/minicode-mutable-user-link")
+    if Path("/var").resolve() == Path("/private/var") and str(user_symlink).startswith("/private/var/"):
+        var_symlink = Path("/var") / user_symlink.relative_to("/private/var")
+        symlink_resolved = policy_mod.resolve_permission_profile(
+            profile,
+            workspace_roots=(workspace,),
+            cwd=workspace,
+            temporary_directories=(var_symlink,),
+        )
+        symlink_roots = {item.root for item in symlink_resolved.writable_roots}
+        assert sensitive_target not in symlink_roots
+        assert var_symlink in symlink_roots
+        assert Path("/private/var") / user_symlink.relative_to("/private/var") in symlink_roots
+    assert policy_mod._trusted_temp_directory_candidates(rel_symlink_path) == (
+        Path("/tmp/minicode-mutable-user-link"),
+        Path("/private/tmp/minicode-mutable-user-link"),
+    )
+
+    # 4. Real Seatbelt execution allows TMPDIR & /tmp writes while blocking carveout & /private writes.
+    if not shutil.which("sandbox-exec"):
+        pytest.skip("requires sandbox-exec on macOS")
+
+    sandbox_policy = policy_mod.sandbox_policy_from_config_snapshot(
+        workspace,
+        sandbox_mode="workspace-write",
+        sandbox_settings={
+            "enabled": True,
+            "filesystem": {"denyWrite": ["/tmp/minicode-ro-carveout"]},
+        },
+        workspace_write_settings={
+            "exclude_tmpdir_env_var": False,
+            "exclude_slash_tmp": False,
+        },
+    )
+    resolved_exec = sandbox_policy.resolve()
+    private_exec_tmp = next(item for item in resolved_exec.writable_roots if item.root == Path("/private/tmp"))
+    assert Path("/private/tmp/minicode-ro-carveout") in private_exec_tmp.read_only_subpaths
+    runner = SandboxRunner(sandbox_policy)
+    probe_script = "\n".join([
+        "import os, tempfile, sys",
+        "from pathlib import Path",
+        "t1 = tempfile.TemporaryFile(dir='/tmp'); t1.write(b'ok'); t1.close()",
+        "td = os.environ.get('TMPDIR') or tempfile.gettempdir()",
+        "t2 = tempfile.TemporaryFile(dir=td); t2.write(b'ok'); t2.close()",
+        "assert Path(tempfile.gettempdir()).resolve() != Path(os.getcwd()).resolve()",
+        "blocked_carveout = False",
+        "try:",
+        "    open('/tmp/minicode-ro-carveout', 'w').close()",
+        "except PermissionError:",
+        "    blocked_carveout = True",
+        "assert blocked_carveout",
+        "blocked_private = False",
+        "try:",
+        "    open('/private/var/root/minicode-forbidden', 'w').close()",
+        "except PermissionError:",
+        "    blocked_private = True",
+        "assert blocked_private",
+        "print('MACOS_TEMP_OK')",
+    ])
+    wrapped, capability = runner.prepare_command(
+        f"{shlex.quote(sys.executable)} -c {shlex.quote(probe_script)}",
+        cwd=workspace,
+    )
+    assert capability.available and capability.backend == "seatbelt"
+    proc = subprocess.run(wrapped, cwd=str(workspace), capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "MACOS_TEMP_OK" in proc.stdout

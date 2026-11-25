@@ -5814,6 +5814,12 @@ class SessionAgentRunnerMixin:
                 ):
                     active_runtime_spans.pop(span_id, None)
             _project_agent_message_event(turn_state, event_type, payload)
+            if event_type == "guardian_assessment":
+                turn_state.record_guardian_assessment(payload)
+                await _write_partial_turn(force=True)
+            elif event_type == "guardian_warning":
+                turn_state.record_guardian_warning(payload)
+                await _write_partial_turn(force=True)
             if child_lifecycle and turn_state.record_subagent_lifecycle(payload):
                 await _persist_partial_turn(force=True)
             if event_type == "agent.item" or (

@@ -1041,9 +1041,16 @@ def resolve_permission_profile(
                 concrete.extend((candidate, entry.access) for candidate in _path_candidates(path))
         elif special is FileSystemSpecialPath.TMPDIR:
             directories = temporary_directories if temporary_directories is not None else (Path(tempfile.gettempdir()),)
-            concrete.extend((_absolute_path(directory), entry.access) for directory in directories)
+            for directory in directories:
+                concrete.extend(
+                    (candidate, entry.access)
+                    for candidate in _trusted_temp_directory_candidates(Path(directory))
+                )
         elif special is FileSystemSpecialPath.SLASH_TMP and os.name != "nt":
-            concrete.append((Path("/tmp"), entry.access))
+            concrete.extend(
+                (candidate, entry.access)
+                for candidate in _trusted_temp_directory_candidates(Path("/tmp"))
+            )
 
     concrete = _dedupe_resolved_entries(concrete)
     include_platform_defaults = (
@@ -1388,6 +1395,31 @@ def _path_candidates(path: Path) -> tuple[Path, ...]:
         canonical = literal
     if canonical != literal:
         candidates.append(canonical)
+    return tuple(candidates)
+
+
+def _trusted_temp_directory_candidates(path: Path) -> tuple[Path, ...]:
+    """Preserve deeper user symlinks while adding macOS /private system aliases."""
+    literal = _absolute_path(path)
+    candidates = [literal]
+    if sys.platform != "darwin":
+        return tuple(candidates)
+    for alias_root, canonical_root in (
+        (Path("/tmp"), Path("/private/tmp")),
+        (Path("/var"), Path("/private/var")),
+    ):
+        if not literal.is_relative_to(alias_root):
+            continue
+        try:
+            resolved_alias = alias_root.resolve(strict=True)
+        except OSError:
+            resolved_alias = alias_root
+        if resolved_alias == canonical_root:
+            relative = literal.relative_to(alias_root)
+            mapped = canonical_root / relative if relative != Path(".") else canonical_root
+            if mapped != literal:
+                candidates.append(mapped)
+        break
     return tuple(candidates)
 
 

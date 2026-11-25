@@ -329,6 +329,7 @@ class _SubagentLLMResolution:
     model: str
     effort: str
     owns_llm: bool = False
+    effort_explicit: bool = False
     role_overrides: dict[str, Any] = field(default_factory=dict)
     source_role_name: str | None = None
     nickname_candidates: tuple[str, ...] = DEFAULT_AGENT_NICKNAMES
@@ -406,6 +407,7 @@ async def _resolve_subagent_llm(
     model_override: str = "",
     provider_override: str = "",
     effort_override: str = "",
+    inherited_effort_fallback: str = "",
     workspace_root: str | Path | None = None,
     build_adapter: bool = True,
     fork_turns: str = "none",
@@ -490,12 +492,14 @@ async def _resolve_subagent_llm(
         requested_effort = effort_override or agents_config.get("default_subagent_reasoning_effort", "") or requested_effort
         if not resume_source_role and ("model" in source_overrides or "model_reasoning_effort" in source_overrides):
             # Source first prepares the requested model, then applies the role.
-            # A role changing only the model preserves that prepared effort.
+            # A role changing only the model preserves that prepared effort,
+            # except internal "off" fallbacks which are not explicit overrides.
             prepared = await _resolve_subagent_llm(inherited_llm, parent_metadata=parent_metadata, run_context=run_context,
                 model_execution=snapshot, agent_type="default", model_override=requested_model,
                 provider_override=provider_override, effort_override=requested_effort, workspace_root=workspace_root,
                 build_adapter=False, multi_agent_version=spawn_version, _apply_source_role=False)
-            requested_effort = prepared.effort
+            if prepared.effort_explicit or (prepared.effort and prepared.effort != "off"):
+                requested_effort = prepared.effort
         requested_model = source_overrides.get("model", requested_model)
         requested_effort = source_overrides.get("model_reasoning_effort", requested_effort)
     if spawn_version == "v2":
@@ -529,7 +533,8 @@ async def _resolve_subagent_llm(
         # since changed. No new selection or adapter resolution is involved.
         child_config = replace(parent_config, model_request_policy=request_policy) if source_policy_active else parent_config
         return _SubagentLLMResolution(llm=inherited_llm, config=child_config,
-            provider=parent_provider, model=parent_model, effort=parent_effort, owns_llm=False, role_overrides=source_overrides,
+            provider=parent_provider, model=parent_model, effort=parent_effort, owns_llm=False,
+            effort_explicit=False, role_overrides=source_overrides,
             source_role_name=source_role_name, nickname_candidates=nickname_candidates)
     if not model_inherits:
         target_model = requested_model
@@ -593,7 +598,10 @@ async def _resolve_subagent_llm(
                 provider=parent_provider,
                 model=parent_model,
                 effort=parent_effort,
-                owns_llm=False, role_overrides=source_overrides, source_role_name=source_role_name,
+                owns_llm=False,
+                effort_explicit=False,
+                role_overrides=source_overrides,
+                source_role_name=source_role_name,
                 nickname_candidates=nickname_candidates,
             )
         raise ValueError("Unable to resolve the child provider/model from the parent turn.")
@@ -646,6 +654,15 @@ async def _resolve_subagent_llm(
     ):
         available_efforts = REASONING_LEVEL_ORDER
 
+    fallback_effort = str(inherited_effort_fallback or "").strip().lower()
+
+    def _default_inherited_effort(efforts: tuple[str, ...]) -> str:
+        # Preserve an inherited "off" level only for reasoning models that
+        # explicitly support "off" as a selectable level alongside higher modes.
+        if fallback_effort and fallback_effort in efforts and efforts != ("off",):
+            return fallback_effort
+        return default_model_thinking_level(runtime_model, efforts)
+
     if not effort_inherits:
         effective_effort = requested_effort.strip().lower()
         if effective_effort not in available_efforts:
@@ -655,7 +672,7 @@ async def _resolve_subagent_llm(
                 f"'{target_provider}/{target_model}'. Supported reasoning efforts: {supported}."
             )
     elif model_changed or model_was_selected:
-        effective_effort = default_model_thinking_level(runtime_model, available_efforts)
+        effective_effort = _default_inherited_effort(available_efforts)
     else:
         effective_effort = parent_effort
 
@@ -686,7 +703,19 @@ async def _resolve_subagent_llm(
                     reasoning_effort=effective_effort,
                 ),
             )
-    requires_fresh_adapter = model_changed or effective_effort != parent_effort or request_policy_changed or source_owned_transport
+    inherited_off_equivalent = (
+        effort_inherits
+        and not model_changed
+        and effective_effort in {"", "off"}
+        and parent_effort in {"", "off"}
+        and (not available_efforts or available_efforts == ("off",))
+    )
+    requires_fresh_adapter = (
+        model_changed
+        or (effective_effort != parent_effort and not inherited_off_equivalent)
+        or request_policy_changed
+        or source_owned_transport
+    )
     if not requires_fresh_adapter or not build_adapter:
         return _SubagentLLMResolution(
             llm=inherited_llm,
@@ -694,7 +723,10 @@ async def _resolve_subagent_llm(
             provider=target_provider,
             model=target_model,
             effort=effective_effort,
-            owns_llm=False, role_overrides=source_overrides, source_role_name=source_role_name,
+            owns_llm=False,
+            effort_explicit=not effort_inherits,
+            role_overrides=source_overrides,
+            source_role_name=source_role_name,
             nickname_candidates=nickname_candidates,
         )
 
@@ -732,8 +764,8 @@ async def _resolve_subagent_llm(
                 f"Reasoning effort '{effective_effort}' is not supported for model "
                 f"'{target_provider}/{target_model}'. Supported reasoning efforts: {supported}."
             )
-        if effort_inherits and model_changed:
-            effective_effort = default_model_thinking_level(runtime_model, built_efforts)
+        if effort_inherits and (model_changed or model_was_selected):
+            effective_effort = _default_inherited_effort(built_efforts)
         apply_model_thinking_level(
             adapter,
             runtime_model,
@@ -793,7 +825,10 @@ async def _resolve_subagent_llm(
         provider=target_provider,
         model=target_model,
         effort=effective_effort,
-        owns_llm=adapter is not inherited_llm, role_overrides=source_overrides, source_role_name=source_role_name,
+        owns_llm=adapter is not inherited_llm,
+        effort_explicit=not effort_inherits,
+        role_overrides=source_overrides,
+        source_role_name=source_role_name,
         nickname_candidates=nickname_candidates,
     )
 

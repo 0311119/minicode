@@ -154,7 +154,7 @@ async def run_rest_chat(
     bootstrap: Any,
     query_engine: QueryEngine | None,
     workspace_root: Any | None = None,
-    permission_mode: str = "confirm",
+    permission_mode: str | None = None,
     conversation_id: str = "",
     run_id: str = "",
 ) -> dict[str, Any]:
@@ -200,6 +200,98 @@ async def run_rest_chat(
         )
 
 
+def _build_rest_permission_context(
+    *,
+    owner: Any | None,
+    explicit_permission_mode: str | None,
+    conversation_id: str,
+    workspace_root: Path | None,
+    source: str,
+    config: Any,
+    permission_checker: Any,
+) -> PermissionContext:
+    from backend.agent.plans import merge_plan_constraints, plan_path_for_snapshot
+    from backend.app_server.turn_bridge import resolve_thread_policy
+    from backend.config import get_config_requirements
+    from backend.conversations.models import DEFAULT_CONVERSATION_PERMISSION_MODE
+    from backend.permissions.approval_policy import ApprovalPolicy
+    from backend.permissions.checker import normalize_permission_mode_token
+    from backend.permissions.profiles import workspace_scope_for
+    from backend.ws.permission_runtime import _managed_permission_projection
+    from backend.ws.utils import normalize_permission_overrides, normalize_tool_patterns
+
+    snapshot = getattr(owner, "context_snapshot", None) if owner is not None else None
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    stored_policy = snapshot.get("app_server_policy")
+    has_stored_app_policy = isinstance(stored_policy, dict) and (
+        bool(str(stored_policy.get("sandbox_mode") or "").strip())
+        or stored_policy.get("approval_policy") not in (None, "")
+    )
+    config_stack = getattr(config, "config_layer_stack", None)
+    if owner is not None and explicit_permission_mode is None and has_stored_app_policy:
+        effective_mode, approval_policy, sandbox_mode = resolve_thread_policy(
+            {},
+            existing_record=owner,
+        )
+        requirements = config_stack.requirements if config_stack is not None else get_config_requirements()
+        effective_mode, violation = requirements.resolve_permission_mode(
+            effective_mode,
+            approval_policy=ApprovalPolicy.parse(approval_policy),
+            sandbox_mode=sandbox_mode,
+        )
+        if violation is not None:
+            raise violation
+        requirements_source = str(
+            requirements.source_for("allowed_approval_policies")
+            or requirements.source_for("allowed_sandbox_modes")
+            or ""
+        )
+    else:
+        requested_mode = (
+            explicit_permission_mode
+            if explicit_permission_mode is not None
+            else normalize_permission_mode_token(
+                str(getattr(owner, "permission_mode", DEFAULT_CONVERSATION_PERMISSION_MODE) or DEFAULT_CONVERSATION_PERMISSION_MODE)
+            )
+        )
+        configured_policy = getattr(getattr(config, "permissions", None), "approval_policy", None)
+        effective_mode, approval_policy, sandbox_mode, requirements_source = _managed_permission_projection(
+            requested_mode,
+            configured_policy,
+            config_stack=config_stack,
+        )
+
+    deny_rules = normalize_tool_patterns(getattr(owner, "permission_deny_rules", [])) if owner is not None else []
+    overrides = normalize_permission_overrides(getattr(owner, "permission_overrides", {})) if owner is not None else {}
+    scope = workspace_scope_for(
+        workspace_root=getattr(owner, "workspace_root", "") if owner is not None else (str(workspace_root) if workspace_root is not None else ""),
+        worktree_path=getattr(owner, "worktree_path", "") if owner is not None else "",
+    )
+    plan_root = (getattr(owner, "workspace_root", "") if owner is not None else "") or (
+        str(workspace_root) if workspace_root is not None else None
+    )
+    plan_path = plan_path_for_snapshot(snapshot, plan_root) if effective_mode == "plan" and owner is not None else None
+    constraints = merge_plan_constraints({}, plan_path)
+    previous_mode = str(getattr(owner, "permission_previous_mode", "") or "").strip() if owner is not None else ""
+    resolved_owner_id = str(getattr(owner, "id", "") or conversation_id or "").strip()
+    return replace(
+        permission_checker.build_context(
+            mode=effective_mode,
+            session_overrides=overrides,
+            tool_deny_rules=deny_rules,
+            filesystem_constraints=constraints,
+            workspace_scope=scope,
+            source=source,
+            pre_plan_mode=previous_mode or None,
+            approval_policy=approval_policy,
+            sandbox_mode=sandbox_mode,
+            requirements_source=requirements_source,
+        ),
+        conversation_id=resolved_owner_id,
+        workspace_root=workspace_root,
+    )
+
+
 async def run_owned_rest_chat(
     *,
     message: str,
@@ -207,7 +299,7 @@ async def run_owned_rest_chat(
     bootstrap: Any,
     query_engine: QueryEngine | None,
     workspace_root: Any | None = None,
-    permission_mode: str = "confirm",
+    permission_mode: str | None = None,
     conversation_id: str = "",
     run_id: str = "",
     query_claim: ConversationQueryClaim,
@@ -227,30 +319,32 @@ async def run_owned_rest_chat(
         run_context.turn_input_queue = TurnInputQueue()
     if run_context.turn_terminal_receipt is None:
         run_context.prepare_turn_owner()
-    normalized_permission_mode = str(permission_mode or "confirm").strip().lower()
-    if normalized_permission_mode == "auto_approve":
-        normalized_permission_mode = "auto"
+    from backend.config_requirements import RequirementViolation
     from backend.permissions.checker import normalize_permission_mode_token
 
-    try:
-        normalized_permission_mode = normalize_permission_mode_token(
-            normalized_permission_mode
-        )
-    except ValueError as exc:
-        return {
-            "reply": "(No reply)",
-            "stopped_reason": "invalid_permission_mode",
-            "status": "failed",
-            "errors": [str(exc)],
-            "iterations": 0,
-            "tool_calls": [],
-        }
+    explicit_permission_mode: str | None = None
+    if permission_mode is not None:
+        normalized_permission_mode = str(permission_mode).strip().lower()
+        if normalized_permission_mode == "auto_approve":
+            normalized_permission_mode = "auto"
+        try:
+            explicit_permission_mode = normalize_permission_mode_token(
+                normalized_permission_mode
+            )
+        except ValueError as exc:
+            return {
+                "reply": "(No reply)",
+                "stopped_reason": "invalid_permission_mode",
+                "status": "failed",
+                "errors": [str(exc)],
+                "iterations": 0,
+                "tool_calls": [],
+            }
     owner = None
     if conversation_id:
         from backend.conversations.repository import ConversationRepository
 
-        repository = ConversationRepository()
-        repository = run_context.conversation_repository or repository
+        repository = run_context.conversation_repository or ConversationRepository()
         run_context.conversation_repository = repository
         owner = repository.get_conversation(conversation_id)
         if owner is not None:
@@ -259,8 +353,6 @@ async def run_owned_rest_chat(
             if run_context.conversation_revision is None:
                 run_context.conversation_revision = owner.revision
         if owner is not None and workspace_root is None:
-            from pathlib import Path
-
             owner = repository.bind_execution_cwd(owner.id, owner.execution_cwd or str(Path.cwd()))
             workspace_root = Path(owner.execution_cwd)
     config = load_config(cwd=workspace_root)
@@ -354,16 +446,31 @@ async def run_owned_rest_chat(
     run_context.connected_mcp_servers = tuple(connected_mcp_servers)
     from backend.agent.turn_input import user_input_origin_from_trigger
 
-    runtime = AgentLoopSessionContext(
-        permission_context=(
-            run_context.permission_context_provider()
-            if run_context.permission_context_provider is not None
-            else PermissionContext(
-                mode=normalized_permission_mode,
-                workspace_scope="project",
+    if run_context.permission_context_provider is not None:
+        effective_permission_context = run_context.permission_context_provider()
+    else:
+        try:
+            effective_permission_context = _build_rest_permission_context(
+                owner=owner,
+                explicit_permission_mode=explicit_permission_mode,
+                conversation_id=conversation_id,
+                workspace_root=Path(workspace_root) if workspace_root is not None else None,
                 source="scheduled_task" if run_id else "rest_api",
+                config=config,
+                permission_checker=permission_checker,
             )
-        ),
+        except RequirementViolation as exc:
+            return {
+                "reply": "(No reply)",
+                "stopped_reason": "permission_requirement_violation",
+                "status": "failed",
+                "errors": [str(exc)],
+                "iterations": 0,
+                "tool_calls": [],
+            }
+
+    runtime = AgentLoopSessionContext(
+        permission_context=effective_permission_context,
         workspace_root=workspace_root,
         session_id=session_id,
         metadata={

@@ -401,3 +401,220 @@ def test_wal_diagnostics_includes_file_sizes_and_telemetry(tmp_path) -> None:
     assert diag["table_row_counts"]["messages"] == 1
     assert diag["table_row_counts"]["tasks"] == 1
 
+
+def test_crash_recovery_migrates_claimed_unacked_mail_to_next_epoch_without_duplicating_acked_or_touching_active_owners(
+    tmp_path,
+) -> None:
+    root = tmp_path / "swarm"
+    store = FileSwarmStore(root)
+
+    # Active peer process with a valid lease that must remain untouched during recovery.
+    store.claim_runtime_lease(
+        runtime_instance_id="live-peer",
+        requested_owner_token="owner-live",
+        process_id=99901,
+        process_start_identity="live-start",
+        now_ms=10_000,
+        ttl_ms=99_999_999_999,
+    )
+    store.upsert_agent_run({
+        "run_id": "run-live",
+        "conversation_id": "conv-live",
+        "parent_run_id": "",
+        "task_id": "root",
+        "status": "running",
+        "runtime_owner_token": "owner-live",
+        "agent_path": "/root",
+    })
+    store.upsert_subagent({
+        "subagent_id": "active-c",
+        "parent_run_id": "run-live",
+        "task_id": "c",
+        "status": "running",
+        "runtime_owner_token": "owner-live",
+        "agent_path": "/root/c",
+        "mailbox_epoch": 1,
+        "resume_config": {},
+    }, expected_owner_token="owner-live")
+
+    # Crashed peer owner whose lease has expired/died.
+    store.claim_runtime_lease(
+        runtime_instance_id="dead-peer",
+        requested_owner_token="owner-dead",
+        process_id=99902,
+        process_start_identity="dead-start",
+        now_ms=1_000,
+        ttl_ms=1_000,
+    )
+    store.upsert_agent_run({
+        "run_id": "run-dead",
+        "conversation_id": "conv-dead",
+        "parent_run_id": "",
+        "task_id": "root",
+        "status": "running",
+        "runtime_owner_token": "owner-dead",
+        "agent_path": "/root",
+    })
+    continuation = {
+        "resource_kind": "worktree",
+        "resource_id": str(tmp_path / "wt-a"),
+        "state": "continuation",
+        "metadata": {"continuation": {"agent_path": "/root/a", "mailbox_epoch": 1}},
+    }
+    store.upsert_subagent({
+        "subagent_id": "child-a",
+        "parent_run_id": "run-dead",
+        "task_id": "a",
+        "status": "running",
+        "runtime_owner_token": "owner-dead",
+        "agent_path": "/root/a",
+        "mailbox_epoch": 1,
+        "resume_config": {},
+        "cleanup_resources": [continuation],
+    }, expected_owner_token="owner-dead")
+    store.upsert_subagent({
+        "subagent_id": "child-b",
+        "parent_run_id": "run-dead",
+        "task_id": "b",
+        "status": "pending",
+        "runtime_owner_token": "owner-dead",
+        "agent_path": "/root/b",
+        "mailbox_epoch": 1,
+        "resume_config": {},
+    }, expected_owner_token="owner-dead")
+
+    acked_msg = store.append_message({
+        "conversation_id": "conv-dead",
+        "sender_id": "main",
+        "recipient_id": "child-a",
+        "recipient_mailbox_epoch": 1,
+        "content": "already-acked-before-crash",
+    })
+    unacked_direct = store.append_message({
+        "conversation_id": "conv-dead",
+        "sender_id": "main",
+        "recipient_id": "child-a",
+        "recipient_mailbox_epoch": 1,
+        "content": "claimed-unacked-before-crash",
+    })
+    unacked_broadcast = store.append_message({
+        "conversation_id": "conv-dead",
+        "sender_id": "main",
+        "recipient_id": "all",
+        "recipient_mailbox_epochs": {"child-a": 1, "child-b": 1},
+        "content": "broadcast-unacked-before-crash",
+    })
+    pending_for_b = store.append_message({
+        "conversation_id": "conv-dead",
+        "sender_id": "main",
+        "recipient_id": "child-b",
+        "recipient_mailbox_epoch": 1,
+        "content": "never-claimed-pending-for-b",
+    })
+    active_c_mail = store.append_message({
+        "conversation_id": "conv-live",
+        "sender_id": "main",
+        "recipient_id": "active-c",
+        "recipient_mailbox_epoch": 1,
+        "content": "active-owner-mail",
+    })
+
+    # Crash timing: child-a claimed all 3 epoch-1 messages (lease NOT yet expired!), acked only the first.
+    claims_a = store.claim_messages(
+        participant_id="child-a",
+        mailbox_epoch=1,
+        claim_owner="owner-dead",
+        conversation_id="conv-dead",
+        now_ms=5_000,
+        lease_ms=600_000,
+    )
+    assert [c["message"]["message_id"] for c in claims_a] == [
+        acked_msg["message_id"],
+        unacked_direct["message_id"],
+        unacked_broadcast["message_id"],
+    ]
+    assert store.ack_message_claims(
+        [{"message_id": claims_a[0]["message"]["message_id"], **claims_a[0]}],
+        claim_owner="owner-dead",
+        acked_at=5_001,
+    ) == 1
+    store.claim_messages(
+        participant_id="active-c",
+        mailbox_epoch=1,
+        claim_owner="owner-live",
+        conversation_id="conv-live",
+        now_ms=5_000,
+        lease_ms=600_000,
+    )
+
+    # First recovery sweeps dead-peer; run twice to prove strict idempotency.
+    for instance_id, owner_token in (("recovery-1", "owner-rec-1"), ("recovery-2", "owner-rec-2")):
+        store.recover_runtime_state(
+            interrupted_at=10_000,
+            summary="runtime interrupted",
+            current_instance_id=instance_id,
+            current_owner_token=owner_token,
+            current_process_id=99903,
+            current_process_start_identity="rec-start",
+            active_owner_tokens={"owner-live"},
+        )
+
+    rec_a = store.get_subagent("child-a")
+    rec_b = store.get_subagent("child-b")
+    rec_c = store.get_subagent("active-c")
+    assert rec_a is not None and rec_a["status"] == "interrupted"
+    assert rec_a["resume_config"]["mailbox_closed_epoch"] == 1
+    assert rec_a["cleanup_resources"][0]["metadata"]["continuation"]["mailbox_epoch"] == 2
+    assert rec_b is not None and rec_b["status"] == "interrupted"
+    assert rec_b["resume_config"]["mailbox_closed_epoch"] == 1
+    assert rec_c is not None and rec_c["status"] == "running"
+
+    by_id = {m["message_id"]: m for m in store.list_messages(conversation_id="conv-dead", limit=20)}
+    assert by_id[acked_msg["message_id"]]["recipient_mailbox_epoch"] == 1
+    assert by_id[unacked_direct["message_id"]]["recipient_mailbox_epoch"] == 2
+    assert by_id[unacked_broadcast["message_id"]]["recipient_mailbox_epochs"] == {"child-a": 2, "child-b": 2}
+    assert by_id[pending_for_b["message_id"]]["recipient_mailbox_epoch"] == 2
+
+    live_msgs = store.list_messages(conversation_id="conv-live", limit=20)
+    assert live_msgs[0]["message_id"] == active_c_mail["message_id"]
+    assert live_msgs[0]["recipient_mailbox_epoch"] == 1
+
+    # Resume child-a into epoch 2: unacked mail is delivered once (even inside old lease window),
+    # previously acked mail is never re-delivered, and child-b stays isolated on its own mail.
+    resumed_a = store.claim_messages(
+        participant_id="child-a",
+        mailbox_epoch=2,
+        claim_owner="owner-rec-2",
+        conversation_id="conv-dead",
+        now_ms=10_005,
+        lease_ms=30_000,
+    )
+    assert [c["message"]["content"] for c in resumed_a] == [
+        "claimed-unacked-before-crash",
+        "broadcast-unacked-before-crash",
+    ]
+    assert store.ack_message_claims(
+        [{"message_id": c["message"]["message_id"], **c} for c in resumed_a],
+        claim_owner="owner-rec-2",
+        acked_at=10_006,
+    ) == 2
+    assert store.claim_messages(
+        participant_id="child-a",
+        mailbox_epoch=2,
+        claim_owner="owner-rec-2",
+        conversation_id="conv-dead",
+        now_ms=50_000,
+    ) == []
+
+    resumed_b = store.claim_messages(
+        participant_id="child-b",
+        mailbox_epoch=2,
+        claim_owner="owner-rec-2",
+        conversation_id="conv-dead",
+        now_ms=10_005,
+    )
+    assert [c["message"]["content"] for c in resumed_b] == [
+        "broadcast-unacked-before-crash",
+        "never-claimed-pending-for-b",
+    ]
+
